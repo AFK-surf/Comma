@@ -6,7 +6,7 @@ defmodule SalixStore.SchedulesCutoverTest do
 
   setup do
     S3.Fake.reset()
-    Repo.query!("TRUNCATE schedules, schedule_runs")
+    Repo.query!("WITH _a AS (DELETE FROM schedule_runs) DELETE FROM schedules")
     Repo.query!("DELETE FROM salix_cutover_markers WHERE name = 'schedules_v1'")
 
     on_exit(fn ->

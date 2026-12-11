@@ -172,18 +172,7 @@ export function registerAppProtocol(
 
   // The offline HTML file preview runtime: only its exact URL.
   // File bytes reach it over the frame's port, never through this scheme.
-  protocol.handle("comma-preview", (request) => {
-    if (request.url !== htmlPreviewRuntimeUrl || request.method !== "GET")
-      return new Response("Not found", { status: 404 });
-    return new Response(htmlPreviewRuntimeDocument(), {
-      headers: {
-        "content-type": "text/html; charset=utf-8",
-        "content-security-policy": htmlPreviewRuntimeCsp,
-        "cache-control": "no-store",
-        "x-content-type-options": "nosniff",
-      },
-    });
-  });
+  protocol.handle("comma-preview", handleHtmlPreviewRuntime);
 
   protocol.handle(driveStreamScheme, async (request) => {
     const streams = options.getDriveStreams?.();
@@ -246,6 +235,58 @@ export function registerAppProtocol(
           }
         );
     return withCaptchaFrameOrigin(response, options.getAuthOrigin?.());
+  });
+}
+
+/**
+ * The app's renderer for the memory-only draft preview's own session (proactivity/preview-window.ts): its static
+ * assets only. No `/v1` proxy and no sign-in paths, so the window holds no route to the person's credential, and no
+ * other scheme: what it shows comes through the native bridge alone.
+ */
+function handleHtmlPreviewRuntime(request: Request): Response {
+  if (request.url !== htmlPreviewRuntimeUrl || request.method !== "GET")
+    return new Response("Not found", { status: 404 });
+  return new Response(htmlPreviewRuntimeDocument(), {
+    headers: {
+      "content-type": "text/html; charset=utf-8",
+      "content-security-policy": htmlPreviewRuntimeCsp,
+      "cache-control": "no-store",
+      "x-content-type-options": "nosniff",
+    },
+  });
+}
+
+export function registerPreviewRendererProtocol(
+  target: Pick<Electron.Protocol, "handle" | "isProtocolHandled">,
+  devServerUrl?: string
+) {
+  if (!target.isProtocolHandled("comma-preview"))
+    target.handle("comma-preview", handleHtmlPreviewRuntime);
+  if (target.isProtocolHandled("assets")) return;
+  const rendererRoot = resolve(__dirname, "../renderer/main_window");
+  const proxyDevRendererAsset = devServerUrl
+    ? createDevRendererAssetProxy(
+        devServerUrl,
+        net.fetch,
+        maxConcurrentDevRendererAssetLoads
+      )
+    : undefined;
+  target.handle("assets", async (request) => {
+    const url = new URL(request.url);
+    if (
+      url.hostname !== "." ||
+      isCommaApiPath(url.pathname) ||
+      isRendererAuthPath(url.pathname) ||
+      isRendererComputeInstallPath(url.pathname)
+    )
+      return new Response("Not found", { status: 404 });
+    return proxyDevRendererAsset
+      ? proxyDevRendererAsset(request, url)
+      : net.fetch(pathToFileURL(resolveRendererPath(rendererRoot, url)).toString(), {
+          bypassCustomProtocolHandlers: true,
+          credentials: "omit",
+          redirect: "manual",
+        });
   });
 }
 

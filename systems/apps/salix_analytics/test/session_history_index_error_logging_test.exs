@@ -33,7 +33,12 @@ defmodule SalixAnalytics.SessionHistoryIndexErrorLoggingTest do
   test "logs status and clickhouse exception code on non-200 without leaking query or body" do
     bandit =
       start_supervised!(
-        {Bandit, plug: FailingPlug, ip: {127, 0, 0, 1}, port: 0, startup_log: false},
+        {Bandit,
+         plug: FailingPlug,
+         ip: {127, 0, 0, 1},
+         port: 0,
+         startup_log: false,
+         thousand_island_options: [num_acceptors: 2]},
         id: {__MODULE__, :bandit}
       )
 

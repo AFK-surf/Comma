@@ -590,14 +590,7 @@ defmodule CommaWeb.CollaborationToolsTest do
     do: http([{"authorization", "Bearer " <> person.token}], method, path, opts)
 
   defp http(headers, method, path, opts) do
-    Req.request!(
-      [
-        method: method,
-        url: CommaWeb.Application.base_url() <> path,
-        headers: headers,
-        retry: false
-      ] ++ opts
-    )
+    CommaWeb.TestSupport.RouterClient.request!(method, path, [headers: headers] ++ opts)
   end
 
   defp expect_status(resp, status) do

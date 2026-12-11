@@ -1,3 +1,4 @@
+import { CommaI18nProvider } from "@comma/i18n/react";
 import { flush } from "@comma/test-utils/fake-clock";
 import { installNativeBridgeMock } from "@comma/test-utils/native-bridge";
 import { render, screen, waitFor, within } from "@comma/test-utils/render";
@@ -6,6 +7,7 @@ import userEvent from "@testing-library/user-event";
 import { useState } from "react";
 import { beforeEach, expect, it, vi } from "vitest";
 import { SettingsCategory } from "../../../test/settingsHarness";
+import { DeviceLocalCliSection } from "../../devices/useDeviceSettingsCategory";
 import {
   defaultProactivitySettings,
   type ProactivityRuntimeSnapshot,
@@ -182,7 +184,7 @@ it("excludes a window by what its title contains, once", async () => {
   const t = await open();
   expect(
     screen.getByText(
-      "Browsers are always excluded. A window is also excluded when its title contains text you add, such as a group or project name."
+      "Browsers are always excluded from file suggestions. A window is also excluded when its title contains text you add, such as a group or project name. For Task and draft suggestions, Comma reads only the page address of Slack, GitHub, Linear, Notion and Google Docs or Drive tabs, never what is on the page. Excluded windows are skipped."
     )
   ).toBeInTheDocument();
 
@@ -274,10 +276,10 @@ it("reports the sensor, its permissions and today's use", async () => {
   expect(row("proactivity.files.sensor")).toHaveTextContent("Needs Accessibility");
   // What leaves this Mac, and where it is kept, is said on the switch that sends it.
   expect(row("proactivity.files.cloud")).toHaveTextContent(
-    "minus emails, phone numbers and keys, and the file names. Kept encrypted in your workspace. Never file contents."
+    "sends Comma your typing (no emails, phone numbers or keys) and the files’ names and dates. Kept encrypted in your workspace. Never file contents."
   );
   expect(row("proactivity.files.sensor")).toHaveTextContent(
-    "Other proactive reminders are set in Briefing."
+    "Offers a file you recently downloaded, captured, copied, saved or had open beside the message box in chat and mail apps."
   );
   expect(
     screen.getByText("Up to 8 suggestions a day, 3 so far today.")
@@ -290,7 +292,16 @@ it("reports the sensor, its permissions and today's use", async () => {
   expect(row("proactivity.files.screen-sharing")).toHaveTextContent(
     "Other apps may not be noticed, so pause suggestions before you share."
   );
-  expect(row("proactivity.permissions.screen")).toHaveTextContent("Not needed");
+  expect(row("proactivity.permissions.screen")).toHaveTextContent(
+    "No permission needed"
+  );
+  // Every read of Spotlight is said on its own row, whole: the 30-day record and a file named as
+  // you type.
+  expect(row("proactivity.permissions.recent-files")).toHaveTextContent(
+    "Spotlight" +
+      "Asks Spotlight for files you used or changed in the last 30 days, and for a file you name as you type. Names and dates only, never contents." +
+      "No permission needed"
+  );
 
   await t.user.click(
     within(row("proactivity.permissions.accessibility")).getByRole("button", {
@@ -336,4 +347,272 @@ it("on the web, explains that it needs Comma for Mac and changes nothing", async
   expect(
     within(preview()).queryByRole("button", { name: "Try on desktop" })
   ).toBeNull();
+  expect(
+    document.querySelector('[data-setting-id^="proactivity.local-cli."]')
+  ).toBeNull();
+});
+
+it("keeps every coding tool on this Mac off until it is turned on, one switch per tool (in Devices → This Mac)", async () => {
+  const onChange = vi.fn();
+  const user = userEvent.setup();
+  render(
+    <DeviceLocalCliSection
+      localCli={{
+        deviceName: "Lin’s MacBook Pro",
+        preferences: [
+          { runtime: "claude", enabled: false, updatedAtMs: testEpoch },
+          { runtime: "codex", enabled: false, updatedAtMs: testEpoch },
+          { runtime: "cursor", enabled: true, updatedAtMs: testEpoch },
+          { runtime: "dsh", enabled: false, updatedAtMs: testEpoch },
+          { runtime: "agy", enabled: false, updatedAtMs: testEpoch },
+        ],
+        onChange,
+      }}
+    />
+  );
+
+  expect(row("proactivity.local-cli.claude")).toHaveTextContent("Claude Code");
+  expect(row("proactivity.local-cli.dsh")).toHaveTextContent("DeepSeek");
+  expect(row("proactivity.local-cli.agy")).toHaveTextContent("Antigravity");
+  expect(toggle("proactivity.local-cli.claude")).not.toBeChecked();
+  expect(toggle("proactivity.local-cli.codex")).not.toBeChecked();
+  expect(toggle("proactivity.local-cli.cursor")).toBeChecked();
+  expect(toggle("proactivity.local-cli.dsh")).not.toBeChecked();
+  expect(toggle("proactivity.local-cli.agy")).not.toBeChecked();
+  // What turning one on allows, said where the switches are: a run once confirmed on
+  // this Mac, never started in the background, per account and Mac.
+  expect(
+    screen.getByText(/Turn on the tools that may run Tasks on Lin’s MacBook Pro\./)
+  ).toHaveTextContent("Comma never starts one in the background or on its own.");
+
+  await user.click(toggle("proactivity.local-cli.codex"));
+  await user.click(toggle("proactivity.local-cli.cursor"));
+  expect(onChange.mock.calls).toEqual([
+    ["codex", true],
+    ["cursor", false],
+  ]);
+});
+
+it("in Chinese, sets the Mac's name apart from the rule's words only where Han meets Latin", async () => {
+  const view = render(
+    <CommaI18nProvider locale="zh-CN">
+      <DeviceLocalCliSection
+        localCli={{
+          deviceName: "陈琳的 MacBook Pro",
+          preferences: [],
+          onChange: vi.fn(),
+        }}
+      />
+    </CommaI18nProvider>
+  );
+  await flush();
+  expect(
+    screen.getByText(/^开启的工具可以在陈琳的 MacBook Pro 上运行任务。/)
+  ).toBeInTheDocument();
+  view.rerender(
+    <CommaI18nProvider locale="zh-CN">
+      <DeviceLocalCliSection
+        localCli={{
+          deviceName: "Lin’s MacBook Pro",
+          preferences: [],
+          onChange: vi.fn(),
+        }}
+      />
+    </CommaI18nProvider>
+  );
+  await flush();
+  expect(
+    screen.getByText(/^开启的工具可以在 Lin’s MacBook Pro 上运行任务。/)
+  ).toBeInTheDocument();
+});
+
+it("draws a switch pressed and not answered as pressed and waiting, and one whose save failed as Main has it", async () => {
+  render(
+    <DeviceLocalCliSection
+      localCli={{
+        deviceName: "Lin’s MacBook Pro",
+        preferences: [
+          { runtime: "claude", enabled: false },
+          { runtime: "codex", enabled: false },
+        ],
+        onChange: vi.fn(),
+        // The page's notes of what it sent, for the scope Main is in.
+        wanted: { claude: true },
+        failed: "codex",
+      }}
+    />
+  );
+  expect(toggle("proactivity.local-cli.claude")).toBeChecked();
+  expect(toggle("proactivity.local-cli.claude")).toBeDisabled();
+  expect(toggle("proactivity.local-cli.codex")).not.toBeChecked();
+  expect(toggle("proactivity.local-cli.codex")).toBeEnabled();
+  expect(row("proactivity.local-cli.codex")).toHaveTextContent(
+    "Couldn’t save this change. Try again."
+  );
+  // The rule stays where it is.
+  expect(
+    screen.getByText(/Comma never starts one in the background or on its own/)
+  ).toBeInTheDocument();
+});
+
+it("waits for the coding tools while they load", async () => {
+  const onOpenDevices = vi.fn();
+  const t = await open({
+    runtime: runtime(),
+    supported: true,
+    onOpenDevices,
+    localCli: { preferences: undefined, onChange: vi.fn() },
+  });
+  for (const tool of ["claude", "codex", "cursor", "dsh", "agy"])
+    expect(
+      document.querySelector(`[data-setting-id="proactivity.local-cli.${tool}"]`)
+    ).toBeNull();
+  const choiceTrigger = within(row("proactivity.local-cli.choice")).getByRole(
+    "button",
+    {
+      name: /Default tool/i,
+    }
+  );
+  expect(choiceTrigger).toBeDisabled();
+  expect(choiceTrigger).toHaveTextContent("Loading…");
+  await t.user.click(
+    within(row("proactivity.local-cli.manage")).getByRole("button", {
+      name: "Open Devices",
+    })
+  );
+  expect(onOpenDevices).toHaveBeenCalledOnce();
+});
+
+it("says whose account each coding tool runs on, and greys one this Mac cannot run", async () => {
+  const onChange = vi.fn();
+  const user = userEvent.setup();
+  render(
+    <DeviceLocalCliSection
+      localCli={{
+        preferences: [
+          {
+            runtime: "claude",
+            enabled: true,
+            available: true,
+            accountSource: "local_cli",
+          },
+          {
+            runtime: "cursor",
+            enabled: false,
+            available: true,
+            accountSource: "workspace",
+          },
+          // Not set up here: off, it cannot be turned on; on, it can still be turned off.
+          { runtime: "dsh", enabled: false, available: false },
+          { runtime: "codex", enabled: true, available: false },
+        ],
+        onChange,
+      }}
+    />
+  );
+
+  expect(row("proactivity.local-cli.claude")).toHaveTextContent(
+    "Uses your Claude Code sign-in and quota on this Mac."
+  );
+  expect(row("proactivity.local-cli.cursor")).toHaveTextContent(
+    "Uses the Workspace’s account and quota."
+  );
+  expect(row("proactivity.local-cli.dsh")).toHaveTextContent("Not set up on this Mac.");
+  expect(toggle("proactivity.local-cli.dsh")).toBeDisabled();
+  expect(row("proactivity.local-cli.codex")).toHaveTextContent(
+    "Not set up on this Mac."
+  );
+  await user.click(toggle("proactivity.local-cli.codex"));
+  expect(onChange.mock.calls).toEqual([["codex", false]]);
+});
+
+it("shows the remembered default tool dropdown and folder row, and changes or forgets them", async () => {
+  const onChooseTool = vi.fn();
+  const onChangeChoice = vi.fn();
+  const onClearChoice = vi.fn();
+  const preferences = [
+    { runtime: "claude" as const, enabled: true },
+    { runtime: "agy" as const, enabled: true },
+  ];
+  const t = await open({
+    runtime: runtime(),
+    supported: true,
+    localCli: {
+      preferences,
+      onChange: vi.fn(),
+      choice: { runtime: "claude", targetDir: "/Users/lin/code/acme-web" },
+      onChooseTool,
+      onChangeChoice,
+      onClearChoice,
+    },
+  });
+  const choice = within(row("proactivity.local-cli.choice"));
+  const trigger = choice.getByRole("button", { name: /Default tool/i });
+  expect(trigger).toHaveTextContent("Claude Code");
+  const folder = within(row("proactivity.local-cli.folder"));
+  expect(folder.getByText("~/code/acme-web")).toBeInTheDocument();
+  await t.user.click(folder.getByRole("button", { name: "Change folder" }));
+  expect(onChangeChoice).toHaveBeenCalledOnce();
+
+  await t.user.click(trigger);
+  await t.user.click(screen.getByRole("option", { name: "Antigravity" }));
+  expect(onChooseTool).toHaveBeenCalledExactlyOnceWith("agy");
+
+  await t.user.click(trigger);
+  await t.user.click(screen.getByRole("option", { name: "Ask on the next run" }));
+  expect(onClearChoice).toHaveBeenCalledOnce();
+});
+
+it("before the first run, shows Ask on the next run and hides Folder", async () => {
+  const onClearChoice = vi.fn();
+  const t = await open({
+    runtime: runtime(),
+    supported: true,
+    localCli: {
+      preferences: [],
+      onChange: vi.fn(),
+      choice: null,
+      onClearChoice,
+    },
+  });
+  const choice = within(row("proactivity.local-cli.choice"));
+  expect(
+    choice.getByText(
+      "The tool and folder you confirm on the next run become the default."
+    )
+  ).toBeInTheDocument();
+  const trigger = choice.getByRole("button", { name: /Default tool/i });
+  expect(trigger).toHaveTextContent("Ask on the next run");
+  expect(trigger).toBeEnabled();
+  await t.user.click(trigger);
+  await t.user.click(screen.getByRole("option", { name: "Ask on the next run" }));
+  expect(onClearChoice).toHaveBeenCalledOnce();
+  expect(
+    document.querySelector('[data-setting-id="proactivity.local-cli.folder"]')
+  ).toBeNull();
+  // No draft in memory: that section takes no room.
+  expect(
+    document.querySelector('[data-setting-id^="proactivity.ready-drafts"]')
+  ).toBeNull();
+});
+
+it("lists drafts still in memory, each opening its preview", async () => {
+  const onOpenDraft = vi.fn();
+  const t = await open({
+    runtime: runtime(),
+    supported: true,
+    readyDrafts: [
+      {
+        draftId: "draft_1",
+        draftRev: 2,
+        title: "Q4 Review PRD",
+        expiresAtMs: testEpoch + day,
+      },
+    ],
+    onOpenDraft,
+  });
+  const draft = within(row("proactivity.ready-drafts.draft_1"));
+  expect(draft.getByText("Q4 Review PRD")).toBeInTheDocument();
+  await t.user.click(draft.getByRole("button", { name: "View Q4 Review PRD" }));
+  expect(onOpenDraft).toHaveBeenCalledExactlyOnceWith("draft_1");
 });

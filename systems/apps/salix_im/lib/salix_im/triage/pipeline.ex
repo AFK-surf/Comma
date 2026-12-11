@@ -12,7 +12,6 @@ defmodule SalixIM.Triage.Pipeline do
 
   alias SalixIM.Triage.{
     ActivityProjection,
-    CanonicalJSON,
     IdentityContract,
     IdentityFence,
     IdentityFenceHandle,
@@ -23,6 +22,8 @@ defmodule SalixIM.Triage.Pipeline do
     URLPrivacy,
     WorkerSelection
   }
+
+  alias SalixIM.CanonicalJSON
 
   alias SalixIM.Triage.RunFence.AuthorizedReadContext
 

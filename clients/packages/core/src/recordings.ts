@@ -14,11 +14,9 @@ import { Effect, Option, Semaphore } from "effect";
 import { z } from "zod";
 import type { TranscriptionFailureKind } from "./contract.ts";
 import type { Ctx } from "./ctx.ts";
-import { CORE_LIMITS } from "./limits.ts";
 import { readEvents } from "./sse.ts";
 
 const PATH = "/v1/comma/me/recordings/transcribe";
-export const MAX_TRANSCRIBED_BYTES = CORE_LIMITS.maxTranscribedBytes;
 const MAX_IN_FLIGHT = 2;
 const MAX_DICTATIONS_IN_FLIGHT = 3;
 const TRANSCRIBE_TIMEOUT_MS = 620_000;

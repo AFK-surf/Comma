@@ -63,11 +63,11 @@ defmodule SalixIM.SlackHistoryReaderTest do
 
     previous_base_url = SystemsRuntime.get_env(:salix_im, :slack_api_base_url)
     previous_handler = SystemsRuntime.get_env(:salix_im, :slack_history_test_handler)
-    previous_reader = SystemsRuntime.get_env(:salix_im, :slack_triage_clickhouse_reader_mod)
+    previous_reader = SystemsRuntime.get_env(:salix_im, :slack_message_mirror_reader_mod)
     previous_mirror = SystemsRuntime.get_env(:salix_im, :slack_message_mirror_mod)
-    SystemsRuntime.put_env(:salix_im, :slack_triage_clickhouse_reader_mod, Mirror)
+    SystemsRuntime.put_env(:salix_im, :slack_message_mirror_reader_mod, Mirror)
     SystemsRuntime.put_env(:salix_im, :slack_message_mirror_mod, Mirror)
-    port = BanditServer.start!(fn port -> {Bandit, plug: SlackLoopback, port: port} end)
+    port = BanditServer.start_plug!(SlackLoopback)
     SystemsRuntime.put_env(:salix_im, :slack_api_base_url, "http://127.0.0.1:#{port}/api")
 
     suffix = SystemsRuntime.Proc.unique_integer([:positive])
@@ -105,7 +105,7 @@ defmodule SalixIM.SlackHistoryReaderTest do
     on_exit(fn ->
       restore_env(:salix_im, :slack_api_base_url, previous_base_url)
       restore_env(:salix_im, :slack_history_test_handler, previous_handler)
-      restore_env(:salix_im, :slack_triage_clickhouse_reader_mod, previous_reader)
+      restore_env(:salix_im, :slack_message_mirror_reader_mod, previous_reader)
       restore_env(:salix_im, :slack_message_mirror_mod, previous_mirror)
 
       SalixStore.Repo.query!("DELETE FROM slack_mirror_channel_watermarks WHERE tenant_id = $1", [

@@ -1,0 +1,1644 @@
+// The first launch of an inheriting build (release.pion `AppIdentity::Inherit`) after it replaced the Electron app in
+// place: what this computer had in the Electron app is taken over, only by the main instance (main.pion `start_role`:
+// one that is not never reaches here), in two steps that never wait on each other.
+//
+// 1. This device's data: the Electron app's `station`, `synchronicity` and `connectors` directories (its station, its
+//    Drive node, each Workspace's `device.json`) become this app's, as one group, at one commit point:
+//    - First a look that changes nothing: where each one is, the Electron app's side and this app's (`handoff_side`).
+//      The group is decided whole (`handoff_decide`): nothing of the Electron app's ("absent"); this app has data of
+//      its own in any of them ("conflict": both sides kept as they are, nothing used, a person decides); or else the
+//      plan ("renaming"): the group, this app's empty directories in the way, and the Electron app's connection files.
+//    - The plan is written down before any change, and carried out only while the Electron app's writers are known
+//      gone, each checked where its directory is now: its Drive node, asked to stop with `synch daemon stop`, not
+//      holding `lifecycle.lock`; its station's launcher not holding `run/station.lock`; on macOS its static
+//      connector's launchd job `<app id>.salix-connect` booted out or not there. While one is not, the plan waits as
+//      it is (never rolled back: that would need the same exclusivity) and the reason is kept.
+//    - The empty directories go (only ever removed empty), then the renames; then all three are read again on both
+//      sides against where the plan ends them (`handoff_end_state_ok`): one back on the Electron app's side (a writer
+//      that came back), one that appeared there since the plan, one of the group gone from here, one that cannot be
+//      read: "halted", never committed. Otherwise "committed": the commit point. A directory on both sides, or on
+//      neither, while renaming: "halted".
+//    - After the commit the Electron app's connection files (named and identified, by volume and file number, when the
+//      plan was made) are moved out of the station's instances directory to `electron-handoff-quarantine/`; a file by
+//      that name that is not that one is left, one that cannot be told is kept to try again.
+//    Until committed this app starts no Drive node, and until the connection files are out no station: it never makes
+//    its own beside the Electron app's nor reads its connections, and this computer keeps the device it was. What the
+//    Station and Drive pages are told while they wait: `handoff_views`.
+// 2. The sign-ins: the Electron app's `secure-session.bin` (its SecureSessionStore envelope, sealed with Chromium's
+//    OSCrypt as `safeStorage` seals it) is opened as the Electron app opens it, read by this app itself: macOS's
+//    "<product name> Safe Storage" item (comma_net `keychain_read`, never a `security` subprocess), Windows' `Local State`
+//    key through DPAPI (browser_import.pion's Chromium decryption, the same format). Its accounts become this app's
+//    credential vault document (comma_core `VaultBook`), written once, whole, only where this app has none of its own,
+//    and read back from the store (`import_sign_ins`).
+//
+// The journal is `electron-handoff.json` in this app's data directory, written whole (`Handoff::to_json`), every value
+// from a closed set; one that does not read back stops the handoff ("halted"), never echoed, and no step with an
+// effect runs after a write of it fails. The Electron app's files are never deleted here.
+
+import "comma_core"
+import "comma_net"
+import "comma_protocol"
+import "json"
+
+///| The Electron app's directory for its data (`runtimeNamespace`, clients/apps/electron/src/release-config.ts).
+pub fn electron_user_data_dir(os : DesktopOs, env : (String) -> Option[String], channel : comma_protocol::CommaChannel) -> String {
+  let ns = match channel {
+    comma_protocol::CommaChannel::Prod => "@comma"
+    comma_protocol::CommaChannel::Staging => "@comma-staging"
+    comma_protocol::CommaChannel::Dev => "@comma-dev"
+  }
+  let home = env("HOME").unwrap_or(".")
+  match os {
+    DesktopOs::Windows => env("APPDATA").unwrap_or(env("USERPROFILE").unwrap_or(".") + "\\AppData\\Roaming") + "\\" + ns
+    DesktopOs::MacOS => home + "/Library/Application Support/" + ns
+    DesktopOs::Linux =>
+    match env("XDG_CONFIG_HOME") {
+      Some(x) if x != "" => x + "/" + ns
+      _ => home + "/.config/" + ns
+    }
+  }
+}
+
+///| The keychain item the Electron app's `safeStorage` key is in on macOS: `"<app name> Safe Storage"`, account
+/// `"<app name>"` (Electron's electron_browser_main_parts.cc), its app name the product name.
+pub fn electron_safe_storage(channel : comma_protocol::CommaChannel) -> (String, String) {
+  let name = match channel {
+    comma_protocol::CommaChannel::Prod => "Comma"
+    _ => "Comma Staging"
+  }
+  (name + " Safe Storage", name)
+}
+
+///| `secure-session.bin` opened with the macOS `safeStorage` password: `v10` + AES-128-CBC under
+/// PBKDF2-HMAC-SHA1(password, "saltysalt", 1003, 16), as Chromium's OSCrypt on macOS.
+pub fn open_electron_session_mac(sealed : Bytes, password : String) -> Option[String] {
+  let key = chromium_cookie_key(password)
+  let opened = decrypt_chromium_cbc_cookie(sealed, key, "", 0)
+  for i in 0..<key.length() {
+    key[i] = (0).to_byte()
+  }
+  opened
+}
+
+///| `secure-session.bin` opened on Windows: `v10` + AES-256-GCM under the `Local State` key DPAPI unseals.
+pub fn open_electron_session_windows(sealed : Bytes, local_state : String, dpapi_unprotect : (Bytes) -> Option[Bytes]) -> Option[String] {
+  match decrypt_windows_master_key(local_state, dpapi_unprotect) {
+    Some(k) => {
+      let opened = decrypt_chromium_gcm_cookie(sealed, k, "", 0)
+      for i in 0..<k.length() {
+        k[i] = (0).to_byte()
+      }
+      opened
+    }
+    None => None
+  }
+}
+
+///| The Electron app's SecureSessionStore envelope (`{version:3, active?, kept?, pendingRevocations}`, its credentials
+/// `{audience,email,expiresAtEpochSeconds,sessionId,token,userId}`: clients/apps/electron/src/main/secure-store.ts)
+/// as this app's credential vault document (comma_core `VaultBook`): the active account, the ones kept beside it and the
+/// tokens still to be revoked, each given a `cred_<n>` reference. None when the envelope is not that, or when the
+/// document would not be read back whole.
+pub fn vault_document_of_electron(envelope : String) -> Option[String] {
+  let v = match json::parse(envelope) {
+    Ok(v) => v
+    Err(_) => return None
+  }
+  if v.get_i64("version") != Some(3L) {
+    return None
+  }
+  // (the next `cred_<n>`, in a cell the closure below can move on)
+  let next = [1L]
+  let cred = fn(c : json::Json, revocation : Bool) -> Option[json::Json] {
+    let token = c.get_str("token")?
+    let audience = c.get_str("audience")?
+    if token == "" || audience == "" {
+      return None
+    }
+    let r = "cred_" + next[0].to_string()
+    next[0] = next[0] + 1L
+    Some(json::Json::obj([
+      ("ref", json::Json::Str(r)),
+      ("bearer", json::Json::Str(token)),
+      ("session_id", json::Json::Str(c.get_str("sessionId").unwrap_or(""))),
+      ("user_id", json::Json::Str(if revocation { "" } else { c.get_str("userId").unwrap_or("") })),
+      ("email", json::Json::Str(if revocation { "" } else { c.get_str("email").unwrap_or("") })),
+      ("expires_at", json::Json::Int(if revocation { 0L } else { c.get_i64("expiresAtEpochSeconds").unwrap_or(0L) })),
+      ("audience", json::Json::Str(audience)),
+    ]))
+  }
+  let active = match v.get("active") {
+    None | Some(json::Json::Null) => json::Json::Null
+    Some(a) => cred(a, false)?
+  }
+  let kept : Array[json::Json] = []
+  match v.get("kept") {
+    Some(json::Json::Array(ks)) => {
+      for k in ks {
+        kept.push(cred(k, false)?)
+      }
+    }
+    None => ()
+    Some(_) => return None
+  }
+  let pending : Array[json::Json] = []
+  match v.get("pendingRevocations") {
+    Some(json::Json::Array(ps)) => {
+      for p in ps {
+        pending.push(cred(p, true)?)
+      }
+    }
+    None => ()
+    Some(_) => return None
+  }
+  let doc = comma_protocol::encode(json::Json::obj([
+    ("version", json::Json::Int(1L)),
+    ("next_ref", json::Json::Int(next[0])),
+    ("active", active),
+    ("pending", json::Json::Array(pending)),
+    ("kept", json::Json::Array(kept)),
+  ]))
+  // (written only as the vault reads it back)
+  match comma_core::VaultBook::from_document(doc) {
+    Some(_) => Some(doc)
+    None => None
+  }
+}
+
+///| Whether a file in the Electron app's own instances directory is one of its connections to take away once the
+/// station is here (`<name>.json` and its `.status.json`, whatever the name, `ws-` included): `static.json` is the static
+/// connector's, kept. Only files listed in the Electron app's directory before it moved are ever removed.
+pub fn electron_instance_file(name : String) -> Bool {
+  // (a closed form: letters, digits, `.`, `_`, `-`, at most 128 of them; so a name read back from the journal can only
+  // ever name a file directly inside `instances/`)
+  if name.length() == 0 || name.length() > 128 {
+    return false
+  }
+  for i in 0..<name.length() {
+    let c = name.code_unit_at(i)
+    let ok = (c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A) || c == 0x2E || c == 0x5F || c == 0x2D
+    if !ok {
+      return false
+    }
+  }
+  name.ends_with(".json") && !name.starts_with("static.json") && !name.starts_with(".")
+}
+
+// --- The journal ---------------------------------------------------------------------------------------------------------
+
+pub fn handoff_dir_names() -> Array[String] {
+  ["station", "synchronicity", "connectors"]
+}
+
+pub struct Handoff {
+  // "pending"; or settled: "imported", "none" (nothing to import), "kept" (this app had sign-ins of its own before:
+  // never overwritten), "skipped" (the Electron app's do not open: the person signs in again), "unverified" (written by
+  // an earlier launch and not read back the same; left as it is)
+  pub mut login_state : String
+  pub mut login_attempts : Int
+  // whether a launch of the handoff has written the vault (so a vault found later is not taken for one of this app's own)
+  pub mut login_wrote : Bool
+  // "decide", "renaming", "committed", "absent", "conflict", "halted"
+  pub mut dirs_state : String
+  // why "decide" or "renaming" waits, or what "halted" found (handoff_reasons()); "" none
+  pub mut reason : String
+  // the plan: the directories that move, and this app's empty ones in their way to remove first
+  pub group : Array[String]
+  pub placeholders : Array[String]
+  // per program or lock looked at: run_bounded's answers, writer_lock_take's
+  pub programs : Map[String, String]
+  // the Electron app's connection files, named and identified (`ls_fs_kind`) when the plan was made, still to move out
+  pub instances : Array[(String, String)]
+  // what became of the listed ones: moved to the quarantine, or found replaced by another file of that name (left)
+  pub mut instances_moved : Int
+  pub mut instances_replaced : Int
+}
+
+pub fn Handoff::new() -> Handoff {
+  Handoff::{
+    login_state: "pending",
+    login_attempts: 0,
+    login_wrote: false,
+    dirs_state: "decide",
+    reason: "",
+    group: [],
+    placeholders: [],
+    programs: Map::new(),
+    instances: [],
+    instances_moved: 0,
+    instances_replaced: 0,
+  }
+}
+
+pub fn handoff_login_states() -> Array[String] {
+  ["pending", "imported", "none", "kept", "skipped", "unverified", "unread"]
+}
+pub fn handoff_dirs_states() -> Array[String] {
+  ["decide", "renaming", "committed", "absent", "conflict", "halted"]
+}
+// (waiting: a writer's lock held, one that does not open, the static connector's job not gone, a rename refused
+// (`rename-busy`: a file held open in it, `rename-denied`: access denied, `rename`: anything else, `rename_refusal`);
+// halted: a directory on both sides or on neither while renaming, one back on the Electron app's side, an empty one
+// that was not empty when removed)
+pub fn handoff_reasons() -> Array[String] {
+  ["", "synch-held", "station-held", "lock-unknown", "connector-job", "rename", "rename-busy", "rename-denied", "quarantine-busy", "both", "lost", "recreated", "placeholder", "recheck", "unreadable"]
+}
+
+///| What a refused move of a folder or file (`ls_fs_rename_dir`'s code) was: "busy" (a file in it held open: Windows'
+/// sharing or lock violation, elsewhere EBUSY), "denied" (access denied: Windows' 5, EACCES, EPERM; perhaps for good),
+/// "exists" (something is at the target now: never replaced) or "other".
+pub fn rename_refusal(os : DesktopOs, code : Int) -> String {
+  if os == DesktopOs::Windows {
+    match code {
+      32 | 33 => "busy"
+      5 => "denied"
+      80 | 183 => "exists"
+      _ => "other"
+    }
+  } else {
+    match code {
+      16 => "busy"
+      1 | 13 => "denied"
+      17 => "exists"
+      // (ENOTEMPTY: Linux 39, macOS 66)
+      39 | 66 => "exists"
+      _ => "other"
+    }
+  }
+}
+
+///| A program's or a lock's answer as the journal keeps it: run_bounded's ("exit <n>", "unstarted", "timeout") or
+/// writer_lock_take's ("free", "held", "unknown").
+pub fn handoff_program_word(r : String) -> Bool {
+  match r {
+    "unstarted" | "timeout" | "free" | "held" | "unknown" => true
+    _ => r.starts_with("exit ") && r.length() <= 16 && (r.slice(5, r.length()).to_int() is Some(_))
+  }
+}
+
+///| A file's identity as `ls_fs_kind` gives it for a plain file: `file:<volume>:<number>`.
+pub fn handoff_file_identity(k : String) -> Bool {
+  if !k.starts_with("file:") || k.length() > 48 {
+    return false
+  }
+  let parts = k.split(":")
+  parts.length() == 3 && (parts[1].to_string().to_int64() is Some(_)) && (parts[2].to_string().to_int64() is Some(_))
+}
+
+fn handoff_names(v : Option[json::Json]) -> Option[Array[String]] {
+  let out : Array[String] = []
+  match v {
+    Some(json::Json::Array(items)) => {
+      for i in items {
+        match i {
+          json::Json::Str(n) => if handoff_dir_names().contains(n) && !out.contains(n) { out.push(n) } else { return None }
+          _ => return None
+        }
+      }
+    }
+    None => ()
+    _ => return None
+  }
+  Some(out)
+}
+
+///| The journal read back; None when it is not one this app wrote, whole and in its closed form (then nothing is done:
+/// a broken journal is never a first launch).
+pub fn handoff_parse(text : String) -> Option[Handoff] {
+  let v = match json::parse(text) {
+    Ok(v) => v
+    Err(_) => return None
+  }
+  if v.get_i64("v") != Some(2L) {
+    return None
+  }
+  let (l, d) = match (v.get("login"), v.get("dirs")) {
+    (Some(l), Some(d)) => (l, d)
+    _ => return None
+  }
+  let h = Handoff::new()
+  h.login_state = match l.get_str("state") {
+    Some(x) if handoff_login_states().contains(x) => x
+    _ => return None
+  }
+  h.login_attempts = match l.get_i64("attempts") {
+    Some(n) if n >= 0L && n <= 2L => n.to_int()
+    _ => return None
+  }
+  h.login_wrote = match l.get("wrote") {
+    Some(json::Json::Bool(b)) => b
+    _ => return None
+  }
+  h.dirs_state = match d.get_str("state") {
+    Some(x) if handoff_dirs_states().contains(x) => x
+    _ => return None
+  }
+  h.reason = match d.get_str("reason") {
+    Some(x) if handoff_reasons().contains(x) => x
+    _ => return None
+  }
+  match (handoff_names(d.get("group")), handoff_names(d.get("placeholders"))) {
+    (Some(g), Some(p)) => {
+      for n in g {
+        h.group.push(n)
+      }
+      for n in p {
+        if !g.contains(n) {
+          return None
+        }
+        h.placeholders.push(n)
+      }
+    }
+    _ => return None
+  }
+  match v.get("programs") {
+    Some(ps) => {
+      for k in ["synch_stop", "synch_lock", "station_lock", "connector_bootout"] {
+        match ps.get_str(k) {
+          Some(r) => if handoff_program_word(r) { h.programs.set(k, r) } else { return None }
+          None => ()
+        }
+      }
+    }
+    None => ()
+  }
+  match v.get("instances") {
+    Some(json::Json::Array(items)) => {
+      for i in items {
+        match (i.get_str("name"), i.get_str("id")) {
+          (Some(n), Some(id)) =>
+            if electron_instance_file(n) && handoff_file_identity(id) {
+              h.instances.push((n, id))
+            } else {
+              return None
+            }
+          _ => return None
+        }
+      }
+    }
+    None => ()
+    _ => return None
+  }
+  match v.get("instances_done") {
+    Some(done) =>
+      match (done.get_i64("moved"), done.get_i64("replaced")) {
+        (Some(m), Some(r)) =>
+          if m >= 0L && r >= 0L && m < 100000L && r < 100000L {
+            h.instances_moved = m.to_int()
+            h.instances_replaced = r.to_int()
+          } else {
+            return None
+          }
+        _ => return None
+      }
+    None => ()
+  }
+  Some(h)
+}
+
+pub fn Handoff::to_json(self : Handoff) -> String {
+  let strs = fn(xs : Array[String]) -> json::Json {
+    let out : Array[json::Json] = []
+    for x in xs {
+      out.push(json::Json::Str(x))
+    }
+    json::Json::Array(out)
+  }
+  let ps : Array[(String, json::Json)] = []
+  for k in self.programs.keys() {
+    ps.push((k, json::Json::Str(self.programs.get(k).unwrap_or(""))))
+  }
+  let listed : Array[json::Json] = []
+  for i in self.instances {
+    listed.push(json::Json::obj([("name", json::Json::Str(i.0)), ("id", json::Json::Str(i.1))]))
+  }
+  comma_protocol::encode(json::Json::obj([
+    ("v", json::Json::Int(2L)),
+    ("login", json::Json::obj([("state", json::Json::Str(self.login_state)), ("attempts", json::Json::Int(self.login_attempts.to_int64())), ("wrote", json::Json::Bool(self.login_wrote))])),
+    ("dirs", json::Json::obj([("state", json::Json::Str(self.dirs_state)), ("reason", json::Json::Str(self.reason)), ("group", strs(self.group)), ("placeholders", strs(self.placeholders))])),
+    ("programs", json::Json::obj(ps)),
+    ("instances", json::Json::Array(listed)),
+    ("instances_done", json::Json::obj([("moved", json::Json::Int(self.instances_moved.to_int64())), ("replaced", json::Json::Int(self.instances_replaced.to_int64()))])),
+  ]))
+}
+
+// --- Deciding --------------------------------------------------------------------------------------------------------------
+
+///| One directory as the first look sees it, before anything is decided: "old" (only the Electron app's), "new" (only
+/// this app's, with something in it), "placeholder" (the Electron app's, and an empty one of this app's), "both" (both,
+/// this app's with something in it), "none" (neither; or only an empty one of this app's).
+pub fn handoff_side(src : Bool, dst : Bool, dst_empty : Bool) -> String {
+  if !src {
+    if dst && !dst_empty { "new" } else { "none" }
+  } else if !dst {
+    "old"
+  } else if dst_empty {
+    "placeholder"
+  } else {
+    "both"
+  }
+}
+
+///| The whole group's decision from its sides: ("absent", nothing of the Electron app's), ("conflict", this app has
+/// data of its own in one of them while the Electron app has some: data on this side does not show a whole set of this
+/// app's, so neither side is used) or ("renaming", the group, this app's empty ones to remove first).
+pub fn handoff_decide(sides : Map[String, String]) -> (String, Array[String], Array[String]) {
+  let group : Array[String] = []
+  let empties : Array[String] = []
+  let mut theirs = false
+  let mut ours = false
+  for n in handoff_dir_names() {
+    match sides.get(n).unwrap_or("none") {
+      "old" => {
+        theirs = true
+        group.push(n)
+      }
+      "placeholder" => {
+        theirs = true
+        group.push(n)
+        empties.push(n)
+      }
+      "both" => {
+        theirs = true
+        ours = true
+      }
+      "new" => ours = true
+      _ => ()
+    }
+  }
+  if !theirs {
+    ("absent", [], [])
+  } else if ours {
+    ("conflict", [], [])
+  } else {
+    ("renaming", group, empties)
+  }
+}
+
+///| Where one directory of the group is while renaming: "old" (not moved yet), "placeholder" (not moved, this app's
+/// empty one in the plan still there), "new" (moved), "both" (on both sides otherwise), "lost" (on neither).
+pub fn handoff_where(src : Bool, dst : Bool, dst_empty : Bool, planned_empty : Bool) -> String {
+  if src && !dst {
+    "old"
+  } else if !src && dst {
+    "new"
+  } else if src && dst && dst_empty && planned_empty {
+    "placeholder"
+  } else if src && dst {
+    "both"
+  } else {
+    "lost"
+  }
+}
+
+///| What became of one listed connection file, from the identity listed and what is at its name now: "moved" (it is
+/// that file: move it out), "replaced" (another file, or something else, is there now: left, not this handoff's), "gone"
+/// (nothing there), "unknown" (it could not be told: kept to try again, never taken for either).
+pub fn handoff_instance_outcome(listed : String, now : String) -> String {
+  if now == listed {
+    "moved"
+  } else if now == "none" {
+    "gone"
+  } else if now == "unknown" {
+    "unknown"
+  } else {
+    "replaced"
+  }
+}
+
+///| The three directories read again on both sides just before the commit, against where the plan ends them: "ok"
+/// (each in the group here and not there, each outside it not on the Electron app's side), "unreadable" (one could not
+/// be read: nothing is decided on it, tried again), or "mismatch".
+pub fn handoff_end_state(group : Array[String], src_kinds : Map[String, String], dst_kinds : Map[String, String]) -> String {
+  for n in handoff_dir_names() {
+    if src_kinds.get(n).unwrap_or("unknown") == "unknown" || dst_kinds.get(n).unwrap_or("unknown") == "unknown" {
+      return "unreadable"
+    }
+  }
+  for n in handoff_dir_names() {
+    if src_kinds.get(n).unwrap_or("") != "none" {
+      return "mismatch"
+    }
+    if group.contains(n) && dst_kinds.get(n).unwrap_or("") != "dir" {
+      return "mismatch"
+    }
+  }
+  "ok"
+}
+
+///| What the Station and the Drive node are told this launch: "" (they run), "deferred:<reason>" (waiting on the
+/// Electron app's writers: tried again each launch), "conflict" or "halted:<reason>" (they do not get better by
+/// themselves: a person). The Drive node runs once committed; the station only once the Electron app's connection files
+/// are out of its instances directory as well.
+pub fn handoff_views(h : Handoff) -> (String, String) {
+  match h.dirs_state {
+    "absent" => ("", "")
+    // (the connection files not all out: one refused while held open is tried again, `quarantine-busy`)
+    "committed" =>
+      (if h.instances.length() == 0 { "" } else if h.reason == "quarantine-busy" { "deferred:quarantine-busy" } else { "deferred:quarantine" }, "")
+    "conflict" => ("conflict", "conflict")
+    "halted" => ("halted:" + h.reason, "halted:" + h.reason)
+    _ => {
+      let why = "deferred:" + (if h.reason == "" { "plan" } else { h.reason })
+      (why, why)
+    }
+  }
+}
+
+///| Whether a writer holds the lock file at `path`, as its own program takes it (the Drive node's
+/// `<data dir>/lifecycle.lock`, synchronicity crates/synch-engine/src/lifecycle.rs `LifecycleLock`: fs2's exclusive
+/// lock, flock or LockFileEx, held for the daemon's life and released at its death; the station launcher's
+/// `run/station.lock`, launcher/src/data.rs `lock`): "free" (no file, or this process could take it), "held", or
+/// "unknown" (it does not open). Only "free" lets a directory move. With `keep`, a lock taken is kept (its handle
+/// returned) so no writer can start until it is let go.
+pub fn writer_lock_take(path : String, keep~ : Bool = false, wait_ms~ : Int64 = 0L) -> (String, Option[Int64]) {
+  // (no lock file: no writer ever ran there; one that cannot be looked at, or is not a file: not known)
+  match ls_fs_kind(path) {
+    "none" => return ("free", None)
+    k => if !k.starts_with("file:") { return ("unknown", None) }
+  }
+  // (a writer just asked to stop lets go as its process ends: looked at again for up to `wait_ms`)
+  let deadline = handoff_now_ms() + wait_ms
+  while true {
+    match ls_fs_try_lock(path) {
+      Ok(Some(l)) =>
+        return if keep {
+          ("free", Some(l))
+        } else {
+          ls_fs_unlock(l)
+          ("free", None)
+        }
+      Ok(None) =>
+        if handoff_now_ms() >= deadline {
+          return ("held", None)
+        }
+      Err(_) => return ("unknown", None)
+    }
+    ls_sleep_ms(100)
+  }
+  ("held", None)
+}
+
+pub fn writer_lock_state(path : String) -> String {
+  writer_lock_take(path).0
+}
+
+///| Whether the static connector's launchd job is known to be gone, by what `launchctl bootout` said: booted out (0),
+/// or no such job (3: no such process, 113: no such service). Anything else, a missing plist never counted: not known.
+pub fn connector_job_gone(bootout : String) -> Bool {
+  match bootout {
+    "exit 0" | "exit 3" | "exit 113" => true
+    _ => false
+  }
+}
+
+///| Whether the sign-in step runs this launch: pending and not already begun twice.
+pub fn handoff_login_runs(h : Handoff) -> Bool {
+  h.login_state == "pending" && h.login_attempts < 2
+}
+
+// --- Bounded programs ----------------------------------------------------------------------------------------------------
+
+// How long the handoff waits on each program it runs before it counts that step failed and starts the app anyway: the
+// Drive node's stop (the Electron app gives it 20 s, synchronicity/index.ts DAEMON_STOP_TIMEOUT_MS; here 15 s, as it
+// holds the window back), up to 5 s more for it to let its lock go, and launchd's bootout (5 s: it answers at once or not at all).
+// At most 25 s before the window, on a first launch only: the limits of these programs, not of the whole handoff.
+pub let HANDOFF_SYNCH_STOP_MS : Int64 = 15000L
+pub let HANDOFF_LAUNCHCTL_MS : Int64 = 5000L
+// How long a Drive node asked to stop is given to end and let its lock go.
+pub let HANDOFF_SYNCH_RELEASE_MS : Int64 = 5000L
+
+// Runs `exe args` (no shell) and waits at most `limit_ms`: "exit <code>", "unstarted", or "timeout" (then it is killed).
+pub fn run_bounded(exe : String, args : Array[String], limit_ms : Int64) -> String {
+  let envs = ["PATH=/usr/bin:/bin:/usr/sbin:/sbin"]
+  let argv_s = pack_nul_strings(args).to_string()
+  let env_s = pack_nul_strings(envs).to_string()
+  let h = comma_proc_spawn(exe.as_cstr(), argv_s.as_cstr(), args.length(), env_s.as_cstr(), envs.length(), "/".as_cstr(), "".as_cstr())
+  let _ = exe.length() + argv_s.length() + env_s.length()
+  if h <= 0 {
+    return "unstarted"
+  }
+  let deadline = handoff_now_ms() + limit_ms
+  let code_ptr = ptr_alloc(8L)
+  let mut result = "timeout"
+  while true {
+    ptr_write_i32(code_ptr, 0L, 0)
+    if comma_proc_poll(h, code_ptr) != 0 {
+      result = "exit " + ptr_read_i32(code_ptr, 0L).to_string()
+      break
+    }
+    if handoff_now_ms() >= deadline {
+      let _ = comma_proc_signal(h, 1)
+      ls_sleep_ms(50)
+      let _ = comma_proc_poll(h, code_ptr)
+      break
+    }
+    ls_sleep_ms(25)
+  }
+  ptr_free(code_ptr)
+  comma_proc_close(h)
+  result
+}
+
+///| What `--electron-handoff` says: the journal as written (no secret is ever in it) and the vault's account counts,
+/// never a token or an address.
+pub fn handoff_report(journal : String, vault : Result[Option[String], String], station~ : String = "", drive~ : String = "") -> String {
+  let v = match vault {
+    Ok(Some(doc)) =>
+      match comma_core::VaultBook::from_document(doc) {
+        Some(b) =>
+          json::Json::obj([
+            ("active", json::Json::Int(if b.active is Some(_) { 1L } else { 0L })),
+            ("kept", json::Json::Int(b.kept.length().to_int64())),
+            ("pending", json::Json::Int(b.pending.length().to_int64())),
+          ])
+        None => json::Json::Str("unreadable")
+      }
+    Ok(None) => json::Json::Str("none")
+    Err(_) => json::Json::Str("error")
+  }
+  // (the journal as this app reads it, written again from what it understood; one it does not read: a fixed word)
+  let j = match handoff_parse(journal) {
+    Some(h) =>
+      match json::parse(h.to_json()) {
+        Ok(x) => x
+        Err(_) => json::Json::Str("unreadable")
+      }
+    None => json::Json::Str(if journal == "" { "none" } else { "unreadable" })
+  }
+  comma_protocol::encode(json::Json::obj([("journal", j), ("vault", v), ("station", json::Json::Str(station)), ("drive", json::Json::Str(drive))]))
+}
+
+// --- The run --------------------------------------------------------------------------------------------------------------
+
+///| The diagnostic entry's hooks for its tests (the window's are `HandoffHooks::none()`): `pause_dir`, a folder where
+/// it writes `paused` once the Electron app's writers are let go and before the first change on disk and waits up to
+/// 120 s for `go`, then `renamed` after the renames and before it looks back at the Electron app's side and waits for
+/// `go-commit` (main.pion's diagnostic entry has one more, in a folder of its own, `COMMA_HANDOFF_MAIN_PAUSE_DIR`: `main`
+/// as soon as it holds the main instance's role, then `go-main`: a winner kept before its window for longer than a loser
+/// waits); `stop_after`, the number of changes on disk after which it ends as a power cut would (-1 never).
+pub struct HandoffHooks {
+  pub pause_dir : String
+  pub stop_after : Int
+  // (how a folder or file is moved, never replacing what is at the target: `ls_fs_rename_dir`; a test's own refuses)
+  pub rename : (String, String) -> Int
+}
+
+pub fn HandoffHooks::none() -> HandoffHooks {
+  HandoffHooks::{ pause_dir: "", stop_after: -1, rename: ls_fs_rename_dir }
+}
+
+///| Where the run reads and writes, and what it runs: the Electron app's directory, this app's, the separator, the
+/// Drive daemon this app carries ("" none).
+pub struct HandoffPlace {
+  pub os : DesktopOs
+  pub app_id : String
+  pub electron : String
+  pub pion : String
+  pub sep : String
+  pub synch_bin : String
+  // (what the run says for the app's log: a refusal's system error code, never a path's contents or a secret)
+  pub log : (String) -> Unit
+  // (the monotonic time (`handoff_now_ms`) the handoff's waits end by, the Drive node's stop and its lock's release
+  // cut to what is left, and no move begun after it; -1 none)
+  pub until_ms : Int64
+  // (true once the app quits: no move begun after it)
+  pub halt : () -> Bool
+}
+
+///| The handoff, run by the main instance before the window on an inheriting build. `secrets` is this app's credential
+/// store (comma_host's). What the Station and the Drive node are told this launch (`handoff_views`).
+pub fn run_electron_handoff(
+  w : World,
+  os : DesktopOs,
+  channel : comma_protocol::CommaChannel,
+  app_id : String,
+  pion_dir : String,
+  secrets : dyn comma_net::SecretStore,
+  synch_bin : String,
+  hooks~ : HandoffHooks = HandoffHooks::none(),
+  log~ : (String) -> Unit = fn(_ : String) { () },
+  until_ms~ : Int64 = -1L,
+) -> (String, String) {
+  // (the Electron app's folder not located: nothing looked at or written, the sign-ins left pending; both services wait,
+  // nothing of this app's made beside it; looked for again next launch)
+  let electron = match electron_user_data_located(os, fn(k : String) { env_get(w, k) }, channel) {
+    Some(d) => d
+    None => {
+      log("handoff: the Electron app's folder cannot be located (its environment variable not set, empty or not absolute): nothing taken over this launch")
+      return ("deferred:unreadable", "deferred:unreadable")
+    }
+  }
+  let place = HandoffPlace::{
+    os,
+    app_id,
+    electron,
+    pion: pion_dir,
+    sep: if os == DesktopOs::Windows { "\\" } else { "/" },
+    synch_bin,
+    log,
+    until_ms: until_ms,
+    halt: fn() { false },
+  }
+  let _ = fs_mkdir_p(w, pion_dir)
+  let journal = pion_dir + place.sep + "electron-handoff.json"
+  // (the journal's own short tries within the time left)
+  let write = fn(text : String) {
+    let left = if until_ms < 0L { 1000L } else { until_ms - handoff_now_ms() }
+    fs_write_journal(journal, text, retries=if left <= 0L { 0 } else { (left / 200L).to_int() })
+  }
+  handoff_launch(place, hooks, journal, write, fn(wrote : Bool, mark : () -> Bool) {
+    import_electron_sign_ins(w, os, channel, place.electron, place.sep, secrets, wrote, mark)
+  })
+}
+
+///| The directories' step tried again within this launch (`handoff_follow`) on the system's clock, from where the
+/// launch's handoff (`run_electron_handoff`) left it: `first` what it told the services, `started_ms` when it began
+/// (`handoff_now_ms`). Run on a thread of its own; `tell` hears each change.
+pub fn follow_electron_handoff(
+  w : World,
+  os : DesktopOs,
+  channel : comma_protocol::CommaChannel,
+  app_id : String,
+  pion_dir : String,
+  synch_bin : String,
+  first : (String, String),
+  started_ms : Int64,
+  stop : () -> Bool,
+  tell : ((String, String), Bool) -> Unit,
+  log~ : (String) -> Unit = fn(_ : String) { () },
+) -> (String, String) {
+  // (not located: no try within the launch either; the next launch looks again)
+  let electron = match electron_user_data_located(os, fn(k : String) { env_get(w, k) }, channel) {
+    Some(d) => d
+    None => return first
+  }
+  let place = HandoffPlace::{
+    os,
+    app_id,
+    electron,
+    pion: pion_dir,
+    sep: if os == DesktopOs::Windows { "\\" } else { "/" },
+    synch_bin,
+    log,
+    until_ms: -1L,
+    halt: fn() { false },
+  }
+  let journal = pion_dir + place.sep + "electron-handoff.json"
+  // (the journal's own short tries within the time left too)
+  let write = fn(text : String) {
+    let left = started_ms + HANDOFF_RETRY_WINDOW_MS - handoff_now_ms()
+    fs_write_journal(journal, text, retries=if left <= 0L { 0 } else { (left / 200L).to_int() })
+  }
+  handoff_follow(place, HandoffHooks::none(), journal, write, first, started_ms, handoff_now_ms, fn(ms : Int) { ls_sleep_ms(ms) }, stop, tell)
+}
+
+///| The journal at `journal` as this launch starts from it: Ok (a new one where there is none), or Err with what the
+/// Station and the Drive node are told (one that does not read now: tried again, never taken for none; one that reads
+/// and is not this app's: halted; never written over).
+pub fn handoff_journal_read(journal : String) -> Result[Handoff, (String, String)] {
+  match ls_fs_kind(journal) {
+    "none" => Ok(Handoff::new())
+    k =>
+      if !k.starts_with("file:") {
+        Err(("deferred:unreadable", "deferred:unreadable"))
+      } else {
+        match ls_fs_read_text(journal) {
+          Some(t) =>
+            match handoff_parse(t) {
+              Some(j) => Ok(j)
+              None => Err(("halted:journal", "halted:journal"))
+            }
+          None => Err(("deferred:unreadable", "deferred:unreadable"))
+        }
+      }
+  }
+}
+
+///| One launch's handoff against the journal at `journal`, written whole by `write` (false: not written): the
+/// directories, then the sign-ins (`login`: given whether the journal said a write of the vault was begun, and the mark
+/// that writes down this one is about to begin). The two keep their own state: the directories not settled, or their
+/// journal not written, never keep the sign-ins from being taken over. Where a write of the journal failed in the
+/// directories' step, the sign-ins start again from the journal as last written (nothing this process did not write
+/// down is written for it) and both services wait. What the Station and the Drive node are told (`handoff_views`).
+pub fn handoff_launch(
+  p : HandoffPlace,
+  hooks : HandoffHooks,
+  journal : String,
+  write : (String) -> Bool,
+  login : (Bool, () -> Bool) -> String,
+) -> (String, String) {
+  let t0 = handoff_now_ms()
+  // (each step's outcome for the app's log: its state, why, and the milliseconds since the start; never a path or secret)
+  let say = fn(step : String, j : Handoff) {
+    (p.log)("handoff: " + step + ": directories " + j.dirs_state + (if j.reason == "" { "" } else { " (" + j.reason + ")" }) + ", sign-ins " + j.login_state + " (attempts " + j.login_attempts.to_string() + "), programs [" + handoff_programs_said(j) + "], " + (handoff_now_ms() - t0).to_string() + " ms")
+  }
+  let h = match handoff_journal_read(journal) {
+    Ok(j) => j
+    Err(views) => {
+      (p.log)("handoff: the journal: " + views.0)
+      return views
+    }
+  }
+  say("from the journal", h)
+  let save = fn() -> Bool { handoff_save(p, h, write) }
+  if handoff_dirs(p, h, save, hooks) {
+    say("directories", h)
+    handoff_login(p, h, write, login)
+    say("sign-ins", h)
+    return handoff_views(h)
+  }
+  // (the diagnostic entry's power cut: nothing more, as a process that ended there)
+  if hooks.stop_after >= 0 {
+    return ("deferred:save", "deferred:save")
+  }
+  let views = handoff_save_views()
+  say("directories not written down (in this process)", h)
+  match handoff_journal_read(journal) {
+    Ok(last) => {
+      handoff_login(p, last, write, login)
+      say("sign-ins, from the journal as last written", last)
+    }
+    Err(again) => (p.log)("handoff: the journal, read again: " + again.0)
+  }
+  views
+}
+
+///| What the window keeps of the handoff's tries within the launch: which services it has started (each once, as it is
+/// settled: `handoff_views`, the Drive node once committed, the station once the old connection files are out too). A
+/// started service stays started whatever a later try tells (a journal not written, a look that could not be made).
+pub struct HandoffRelease {
+  mut station_started : Bool
+  mut drive_started : Bool
+}
+
+///| From what the launch's handoff told the services (`held`: "" runs from the start).
+pub fn HandoffRelease::new(held : (String, String)) -> HandoffRelease {
+  HandoffRelease::{ station_started: held.0 == "", drive_started: held.1 == "" }
+}
+
+///| A try's news (`told`, `settled`: no try is left): the services it lets go started (`start_station`, `start_drive`,
+/// each at most once in the launch), and what the notice is told now; None, nothing done, once the quit has begun.
+pub fn HandoffRelease::hear(
+  self : HandoffRelease,
+  told : (String, String),
+  settled : Bool,
+  quitting : Bool,
+  start_station : () -> Unit,
+  start_drive : () -> Unit,
+) -> Option[(String, String)] {
+  if quitting {
+    return None
+  }
+  if !self.drive_started && told.1 == "" {
+    self.drive_started = true
+    start_drive()
+  }
+  if !self.station_started && told.0 == "" {
+    self.station_started = true
+    start_station()
+  }
+  Some((if self.station_started { "" } else { local_hold_shown(told.0, !settled) }, if self.drive_started { "" } else { local_hold_shown(told.1, !settled) }))
+}
+
+///| What the notice is told of a hold: while the handoff is still tried again within the launch, a refusal of access is
+/// told as a wait (it may be the old app's file still held); once no try is left, as it is (perhaps for good).
+pub fn local_hold_shown(code : String, retrying : Bool) -> String {
+  match (code, retrying) {
+    ("deferred:rename-denied", true) => "deferred:rename-busy"
+    // (no try left: what was held open for a moment is told as what it is now)
+    ("deferred:quarantine-busy", false) => "deferred:quarantine"
+    ("deferred:save-busy", false) => "deferred:save"
+    _ => code
+  }
+}
+
+///| The app's log for what the handoff says before the host's log has begun (the handoff runs before the window, and
+/// the host's log begins with it): kept, each line marked with the milliseconds from `t0` it was said at, and written in
+/// order once the log begins (`begin`); after that, written as said.
+pub struct EarlyLog {
+  t0 : Int64
+  kept : Array[String]
+  mut sink : Option[(String) -> Unit]
+}
+
+pub fn EarlyLog::new(t0 : Int64) -> EarlyLog {
+  EarlyLog::{ t0, kept: [], sink: None }
+}
+
+///| A line said at `now_ms` (the clock `t0` is on).
+pub fn EarlyLog::say(self : EarlyLog, line : String, now_ms : Int64) -> Unit {
+  match self.sink {
+    Some(f) => f(line)
+    None => self.kept.push("[+" + (now_ms - self.t0).to_string() + " ms, before the log began] " + line)
+  }
+}
+
+///| The log has begun: what was kept written to `sink` in order, and every line said from now on.
+pub fn EarlyLog::begin(self : EarlyLog, sink : (String) -> Unit) -> Unit {
+  if self.sink is Some(_) {
+    return
+  }
+  for l in self.kept {
+    sink(l)
+  }
+  self.kept.clear()
+  self.sink = Some(sink)
+}
+
+///| Waits until `ready` (the app's log has begun), `stop` (the quit) or `until_ms` on `now`'s clock, 50 ms at a time.
+pub fn handoff_wait_for(ready : () -> Bool, stop : () -> Bool, until_ms : Int64, now : () -> Int64, sleep : (Int) -> Unit) -> Unit {
+  while !ready() && !stop() && now() < until_ms {
+    sleep(50)
+  }
+}
+
+///| How long, from the start of a launch's handoff, the directories' step is tried again within the launch while it waits.
+pub let HANDOFF_RETRY_WINDOW_MS : Int64 = 120000L
+///| The most the tries wait for the app's log to begin (its first frame), so a window that draws late never holds them.
+pub let HANDOFF_LOG_WAIT_MS : Int64 = 5000L
+
+///| Until when the tries, starting at `now_ms`, wait for the app's log: at most `HANDOFF_LOG_WAIT_MS`, never past the
+/// handoff's window from `t0_ms`.
+pub fn handoff_log_wait_until(t0_ms : Int64, now_ms : Int64) -> Int64 {
+  let cap = now_ms + HANDOFF_LOG_WAIT_MS
+  let window = t0_ms + HANDOFF_RETRY_WINDOW_MS
+  if cap < window { cap } else { window }
+}
+///| The pause between two tries.
+pub let HANDOFF_RETRY_EVERY_MS : Int = 2000
+
+///| Whether what the services are told is a wait the directories' step may end by itself (`deferred:*`): tried again
+/// within the launch. "" (settled), "conflict" and "halted:*" are not.
+pub fn handoff_waits(views : (String, String)) -> Bool {
+  handoff_wait_ends(views.0) || handoff_wait_ends(views.1)
+}
+
+// (a wait the old app's processes ending, or a look that could not be made now, may end: the old writers' locks, a
+// folder or the journal held open (Windows' sharing or lock violation, or access denied: tried until the time is up),
+// the plan not carried out yet, a look that could not be made; never anything else, which no wait changes)
+fn handoff_wait_ends(code : String) -> Bool {
+  match code {
+    "deferred:synch-held" | "deferred:station-held" | "deferred:connector-job" | "deferred:rename-busy" |
+    "deferred:rename-denied" | "deferred:quarantine-busy" | "deferred:save-busy" | "deferred:plan" |
+    "deferred:unreadable" => true
+    _ => false
+  }
+}
+
+// (what the services are told when the journal was not written: held open for a moment (Windows' sharing or lock
+// violation or access denied when it is put in place), tried again; anything else, not within this launch)
+fn handoff_save_views() -> (String, String) {
+  let (stage, code) = fs_last_write_error()
+  let busy = stage == 3 && (code == 32 || code == 33 || code == 5) && desktop_os() == DesktopOs::Windows
+  let v = if busy { "deferred:save-busy" } else { "deferred:save" }
+  (v, v)
+}
+
+///| The directories' step tried again within a launch while it waits (`handoff_waits`), every
+/// `HANDOFF_RETRY_EVERY_MS`, until `HANDOFF_RETRY_WINDOW_MS` after `started_ms` (the launch's handoff began; on
+/// `now`'s clock) or `stop()`: each try is a launch's directory step, from the journal as last written and the disk as it
+/// is (never the sign-ins: their step is the launch's, once), its waits cut to the time left. `tell` hears each change
+/// of what the services are told (and whether it is settled). What they are told at the end.
+pub fn handoff_follow(
+  p : HandoffPlace,
+  hooks : HandoffHooks,
+  journal : String,
+  write : (String) -> Bool,
+  first : (String, String),
+  started_ms : Int64,
+  now : () -> Int64,
+  sleep : (Int) -> Unit,
+  stop : () -> Bool,
+  tell : ((String, String), Bool) -> Unit,
+) -> (String, String) {
+  let mut views = first
+  let until = started_ms + HANDOFF_RETRY_WINDOW_MS
+  while handoff_waits(views) && !stop() && now() + HANDOFF_RETRY_EVERY_MS.to_int64() < until {
+    sleep(HANDOFF_RETRY_EVERY_MS)
+    if stop() || now() >= until {
+      break
+    }
+    // (the time left, on the system's monotonic clock the step's own waits read)
+    let q = HandoffPlace::{ ..p, until_ms: handoff_now_ms() + (until - now()), halt: stop }
+    let next = match handoff_journal_read(journal) {
+      Ok(h) => {
+        let save = fn() -> Bool { handoff_save(q, h, write) }
+        let v = if handoff_dirs(q, h, save, hooks) { handoff_views(h) } else { handoff_save_views() }
+        (q.log)("handoff: tried again: directories " + h.dirs_state + (if h.reason == "" { "" } else { " (" + h.reason + ")" }) + ", programs [" + handoff_programs_said(h) + "], " + (now() - started_ms).to_string() + " ms")
+        v
+      }
+      Err(v) => v
+    }
+    if next != views {
+      tell(next, !handoff_waits(next))
+    }
+    views = next
+  }
+  views
+}
+
+fn handoff_programs_said(j : Handoff) -> String {
+  let out : Array[String] = []
+  for k in j.programs.keys() {
+    out.push(k + " " + j.programs.get(k).unwrap_or(""))
+  }
+  out.join(", ")
+}
+
+fn handoff_save(p : HandoffPlace, h : Handoff, write : (String) -> Bool) -> Bool {
+  if write(h.to_json()) {
+    return true
+  }
+  let (stage, code) = fs_last_write_error()
+  (p.log)("handoff: the journal was not written (stage " + stage.to_string() + ", error " + code.to_string() + ")")
+  false
+}
+
+// The sign-in step of a launch on `h` (the journal as last written, or as this launch wrote it): once a launch, twice at
+// most; the mark written down before the vault is, and nothing written to the vault where it was not.
+fn handoff_login(p : HandoffPlace, h : Handoff, write : (String) -> Bool, login : (Bool, () -> Bool) -> String) -> Unit {
+  if h.login_state != "pending" {
+    return
+  }
+  let save = fn() -> Bool { handoff_save(p, h, write) }
+  if !handoff_login_runs(h) {
+    // (tried twice and never read whole: said so, never called done)
+    h.login_state = if h.login_wrote { "unverified" } else { "unread" }
+    let _ = save()
+    return
+  }
+  h.login_attempts = h.login_attempts + 1
+  if !save() {
+    return
+  }
+  // (the mark written down before the vault is; not written, it is not kept in this process either, so no later write of
+  // the journal records a write that never began)
+  let mark = fn() -> Bool {
+    h.login_wrote = true
+    if save() {
+      true
+    } else {
+      h.login_wrote = false
+      false
+    }
+  }
+  match login(h.login_wrote, mark) {
+    "retry" => ()
+    st => h.login_state = st
+  }
+  let _ = save()
+}
+
+// The Electron app's writers to the group, each looked at where its directory is now: (all known gone, why not,
+// the locks taken and kept). Where a lock does not stop a rename (flock: macOS, Linux) they are kept until the plan
+// is carried out; on Windows a file held open inside a folder stops its rename, so they are let go at once. A lock or
+// a job that cannot be looked at is never taken for gone.
+///| The handoff's clock for its waits and its time: the system's monotonic one, which a change of the date never moves.
+pub fn handoff_now_ms() -> Int64 {
+  clock_monotonic_us() / 1000L
+}
+
+///| How long a move refused while something holds a file in it open (the old Drive node's last moments after its lock
+/// is let go, a scanner) is tried again at once, `HANDOFF_MOVE_EVERY_MS` apart, within the time left.
+pub let HANDOFF_MOVE_GRACE_MS : Int64 = 3000L
+pub let HANDOFF_MOVE_EVERY_MS : Int = 250
+
+// (the app quitting, or the time up: no move begun)
+fn handoff_stopping(p : HandoffPlace) -> Bool {
+  (p.halt)() || (p.until_ms >= 0L && handoff_now_ms() >= p.until_ms)
+}
+
+// A move (`hooks.rename`, never replacing a target): tried again while refused as held open or denied, within
+// HANDOFF_MOVE_GRACE_MS and the time left, each try only while `still` (both sides read again as the plan has them) and
+// the app is not quitting. 0 moved, else the last refusal's code (-2: not tried again, the sides no longer as planned).
+fn handoff_move(p : HandoffPlace, hooks : HandoffHooks, from : String, to : String, still : () -> Bool) -> Int {
+  let until = handoff_now_ms() + handoff_left(p, HANDOFF_MOVE_GRACE_MS)
+  let mut code = (hooks.rename)(from, to)
+  while code != 0 {
+    let why = rename_refusal(p.os, code)
+    if (why != "busy" && why != "denied") || handoff_now_ms() + HANDOFF_MOVE_EVERY_MS.to_int64() > until {
+      return code
+    }
+    ls_sleep_ms(HANDOFF_MOVE_EVERY_MS)
+    if handoff_stopping(p) || !still() {
+      return code
+    }
+    code = (hooks.rename)(from, to)
+  }
+  0
+}
+
+// (`ms`, or what is left before `until_ms` where that is less)
+fn handoff_left(p : HandoffPlace, ms : Int64) -> Int64 {
+  if p.until_ms < 0L {
+    return ms
+  }
+  let left = p.until_ms - handoff_now_ms()
+  if left <= 0L { 0L } else if left < ms { left } else { ms }
+}
+
+fn handoff_writers(p : HandoffPlace, h : Handoff, group : Array[String]) -> (Bool, String, Array[Int64]) {
+  let keep = p.os != DesktopOs::Windows
+  let kept : Array[Int64] = []
+  let at = fn(n : String) -> String {
+    if ls_fs_kind(p.electron + p.sep + n) == "dir" { p.electron + p.sep + n } else { p.pion + p.sep + n }
+  }
+  let mut why = ""
+  if group.contains("synchronicity") {
+    let node = at("synchronicity")
+    // (asked to stop as the Electron app stops it, only on its own side; whether it is gone is its lock's word)
+    let asked = node.starts_with(p.electron) && p.synch_bin != "" && ls_fs_kind(p.synch_bin).starts_with("file:")
+    if asked {
+      h.programs.set("synch_stop", run_bounded(p.synch_bin, ["--data-dir", node, "daemon", "stop"], handoff_left(p, HANDOFF_SYNCH_STOP_MS)))
+    }
+    let (held, l) = writer_lock_take(node + p.sep + "lifecycle.lock", keep~, wait_ms=if asked { handoff_left(p, HANDOFF_SYNCH_RELEASE_MS) } else { 0L })
+    h.programs.set("synch_lock", held)
+    match l {
+      Some(x) => kept.push(x)
+      None => ()
+    }
+    if held == "held" {
+      why = "synch-held"
+    } else if held != "free" {
+      why = "lock-unknown"
+    }
+  }
+  if why == "" && group.contains("station") {
+    let (held, l) = writer_lock_take(at("station") + p.sep + "run" + p.sep + "station.lock", keep~)
+    h.programs.set("station_lock", held)
+    match l {
+      Some(x) => kept.push(x)
+      None => ()
+    }
+    if held == "held" {
+      why = "station-held"
+    } else if held != "free" {
+      why = "lock-unknown"
+    }
+  }
+  if why == "" && p.os == DesktopOs::MacOS {
+    let b = boot_out_static_connector(p.app_id, limit_ms=handoff_left(p, HANDOFF_LAUNCHCTL_MS))
+    h.programs.set("connector_bootout", b)
+    if !connector_job_gone(b) {
+      why = "connector-job"
+    }
+  }
+  if why != "" {
+    for x in kept {
+      ls_fs_unlock(x)
+    }
+    return (false, why, [])
+  }
+  (true, "", kept)
+}
+
+// Whether the folder at `path` is empty: Some(true) or Some(false), None when it cannot be listed whole.
+fn handoff_empty(path : String) -> Option[Bool] {
+  match ls_fs_list_dir_whole(path) {
+    Some(names) => Some(names.length() == 0)
+    None => None
+  }
+}
+
+// The directories (see the head of this file). false: stop now (a save failed, or the diagnostic entry's power cut).
+// Every look at the disk here has three answers: there, certainly not there, or not known; not known never counts as
+// either: it waits (`reason` "unreadable"), nothing changed, tried again next launch.
+pub fn handoff_dirs(p : HandoffPlace, h : Handoff, save : () -> Bool, hooks : HandoffHooks) -> Bool {
+  let src = fn(n : String) -> String { p.electron + p.sep + n }
+  let dst = fn(n : String) -> String { p.pion + p.sep + n }
+  let changes = [0]
+  // (one more change on disk: true when the diagnostic entry ends here, as a power cut would)
+  let cut = fn() -> Bool {
+    changes[0] = changes[0] + 1
+    hooks.stop_after >= 0 && changes[0] >= hooks.stop_after
+  }
+  let wait = fn(why : String) -> Bool {
+    h.reason = why
+    save()
+  }
+  if h.dirs_state == "decide" {
+    // (a first look that changes nothing)
+    let sides : Map[String, String] = Map::new()
+    for n in handoff_dir_names() {
+      let sk = ls_fs_kind(src(n))
+      let dk = ls_fs_kind(dst(n))
+      if sk == "unknown" || dk == "unknown" {
+        return wait("unreadable")
+      }
+      // (a link, a file or anything but a folder where one of them is: not this handoff's to decide; a person)
+      if (sk != "none" && sk != "dir") || (dk != "none" && dk != "dir") {
+        h.dirs_state = "conflict"
+        h.reason = ""
+        return save()
+      }
+      let empty = if dk == "dir" {
+        match handoff_empty(dst(n)) {
+          Some(e) => e
+          None => return wait("unreadable")
+        }
+      } else {
+        false
+      }
+      sides.set(n, handoff_side(sk == "dir", dk == "dir", empty))
+    }
+    let (decided, group, empties) = handoff_decide(sides)
+    if decided != "renaming" {
+      h.dirs_state = decided
+      h.reason = ""
+      return save()
+    }
+    let (gone, why, kept) = handoff_writers(p, h, group)
+    if !gone {
+      return wait(why)
+    }
+    let release = fn() {
+      for x in kept {
+        ls_fs_unlock(x)
+      }
+    }
+    // (the Electron app's connection files, every one of them: a listing that is not whole, or a file whose identity
+    // cannot be read, and no plan is made)
+    let listed : Array[(String, String)] = []
+    if group.contains("station") {
+      let inst = src("station") + p.sep + "connector" + p.sep + "instances"
+      match ls_fs_kind(inst) {
+        "none" => ()
+        "dir" =>
+          match ls_fs_list_dir_whole(inst) {
+            Some(names) => {
+              for f in names {
+                if electron_instance_file(f) {
+                  let k = ls_fs_kind(inst + p.sep + f)
+                  if k == "unknown" {
+                    release()
+                    return wait("unreadable")
+                  }
+                  if handoff_file_identity(k) {
+                    listed.push((f, k))
+                  }
+                }
+              }
+            }
+            None => {
+              release()
+              return wait("unreadable")
+            }
+          }
+        _ => {
+          release()
+          return wait("unreadable")
+        }
+      }
+    }
+    // (the plan, written down before any change: the group, the empty ones in its way, the connection files)
+    for n in group {
+      h.group.push(n)
+    }
+    for n in empties {
+      h.placeholders.push(n)
+    }
+    for i in listed {
+      h.instances.push(i)
+    }
+    h.dirs_state = "renaming"
+    h.reason = ""
+    if !save() {
+      release()
+      return false
+    }
+    if !handoff_carry_out(p, h, save, hooks, kept, src, dst, cut) {
+      return false
+    }
+  } else if h.dirs_state == "renaming" {
+    // (where each one is now; one on both sides or on neither: nothing more is done; one not known: wait)
+    for n in h.group {
+      let sk = ls_fs_kind(src(n))
+      let dk = ls_fs_kind(dst(n))
+      if sk == "unknown" || dk == "unknown" {
+        return wait("unreadable")
+      }
+      let empty = if dk == "dir" && h.placeholders.contains(n) {
+        match handoff_empty(dst(n)) {
+          Some(e) => e
+          None => return wait("unreadable")
+        }
+      } else {
+        false
+      }
+      let at = handoff_where(sk != "none", dk != "none", empty, h.placeholders.contains(n))
+      if at == "both" || at == "lost" {
+        h.dirs_state = "halted"
+        h.reason = at
+        return save()
+      }
+    }
+    let (gone, why, kept) = handoff_writers(p, h, h.group)
+    if !gone {
+      return wait(why)
+    }
+    if !handoff_carry_out(p, h, save, hooks, kept, src, dst, cut) {
+      return false
+    }
+  }
+  if h.dirs_state == "committed" && h.instances.length() > 0 {
+    // (the Electron app's connection files out of the station's instances directory, before any station reads it:
+    // only the listed file itself; another by its name is left, and one that cannot be told is kept to try again)
+    let inst = dst("station") + p.sep + "connector" + p.sep + "instances"
+    let q = p.pion + p.sep + "electron-handoff-quarantine"
+    let _ = fs_mkdir_private(q)
+    let left : Array[(String, String)] = []
+    let mut busy = false
+    for i in h.instances {
+      let (name, id) = i
+      match handoff_instance_outcome(id, ls_fs_kind(inst + p.sep + name)) {
+        "moved" =>
+          if ls_fs_kind(q + p.sep + name) != "none" || handoff_stopping(p) {
+            left.push(i)
+          } else {
+            // (each try only while it is still the listed file and nothing is at the target)
+            let still = fn() { handoff_instance_outcome(id, ls_fs_kind(inst + p.sep + name)) == "moved" && ls_fs_kind(q + p.sep + name) == "none" }
+            let code = handoff_move(p, hooks, inst + p.sep + name, q + p.sep + name, still)
+            if code != 0 {
+              let why = rename_refusal(p.os, code)
+              (p.log)("handoff: a connection file not moved out (error " + code.to_string() + ")")
+              if why == "busy" || why == "denied" {
+                busy = true
+              }
+              left.push(i)
+            } else {
+            h.instances_moved = h.instances_moved + 1
+            if cut() {
+              return false
+            }
+            }
+          }
+        "replaced" => h.instances_replaced = h.instances_replaced + 1
+        "unknown" => left.push(i)
+        _ => ()
+      }
+    }
+    h.instances.clear()
+    for i in left {
+      h.instances.push(i)
+    }
+    // (one held open for a moment is tried again; one at the target or not told: left, nothing more within the launch)
+    h.reason = if left.length() > 0 && busy { "quarantine-busy" } else { "" }
+    return save()
+  }
+  true
+}
+
+// The plan carried out, the Electron app's writers known gone and their locks (where kept) held: the empty directories,
+// the renames, the look back, the commit. false: stop now. Anything not known on the way: the plan waits as it is.
+fn handoff_carry_out(
+  p : HandoffPlace,
+  h : Handoff,
+  save : () -> Bool,
+  hooks : HandoffHooks,
+  kept : Array[Int64],
+  src : (String) -> String,
+  dst : (String) -> String,
+  cut : () -> Bool,
+) -> Bool {
+  let release = fn() {
+    for x in kept {
+      ls_fs_unlock(x)
+    }
+  }
+  let stop = fn(state : String, why : String) -> Bool {
+    release()
+    h.dirs_state = state
+    h.reason = why
+    save()
+  }
+  let pause = fn(said : String, until : String) {
+    if hooks.pause_dir != "" {
+      let _ = fs_write_atomic(hooks.pause_dir + p.sep + said, "1", mode_0600=true)
+      let deadline = handoff_now_ms() + 120000L
+      while ls_fs_kind(hooks.pause_dir + p.sep + until) == "none" && handoff_now_ms() < deadline {
+        ls_sleep_ms(50)
+      }
+    }
+  }
+  pause("paused", "go")
+  for n in h.placeholders {
+    let sk = ls_fs_kind(src(n))
+    let dk = ls_fs_kind(dst(n))
+    if sk == "unknown" || dk == "unknown" {
+      return stop("renaming", "unreadable")
+    }
+    if sk == "dir" && dk == "dir" {
+      match handoff_empty(dst(n)) {
+        None => return stop("renaming", "unreadable")
+        // (this app's empty one has something in it now: not this plan's to touch)
+        Some(false) => return stop("halted", "placeholder")
+        Some(true) => {
+          if !ls_fs_rmdir_empty(dst(n)) {
+            return stop("halted", "placeholder")
+          }
+          if cut() {
+            return false
+          }
+        }
+      }
+    }
+  }
+  for n in h.group {
+    let sk = ls_fs_kind(src(n))
+    let dk = ls_fs_kind(dst(n))
+    if sk == "unknown" || dk == "unknown" {
+      return stop("renaming", "unreadable")
+    }
+    if sk == "dir" && dk == "none" {
+      if handoff_stopping(p) {
+        return stop("renaming", "")
+      }
+      let code = handoff_move(p, hooks, src(n), dst(n), fn() { ls_fs_kind(src(n)) == "dir" && ls_fs_kind(dst(n)) == "none" })
+      if code != 0 {
+        // (refused, the plan waiting as it is: a file held open in it (Windows), access denied, or anything else;
+        // something at the target now is never replaced: the next look reads both sides again)
+        (p.log)("handoff: " + n + " not moved (error " + code.to_string() + ")")
+        return stop("renaming", match rename_refusal(p.os, code) {
+          "busy" => "rename-busy"
+          "denied" => "rename-denied"
+          _ => "rename"
+        })
+      }
+      if cut() {
+        return false
+      }
+    }
+  }
+  pause("renamed", "go-commit")
+  // (all three read again on both sides, against where the plan ends them: one back on the Electron app's side, one
+  // that appeared there since the plan, one of the group gone from here: never committed; one not known: wait)
+  let srcs : Map[String, String] = Map::new()
+  let dsts : Map[String, String] = Map::new()
+  for n in handoff_dir_names() {
+    srcs.set(n, ls_fs_kind(src(n)))
+    dsts.set(n, ls_fs_kind(dst(n)))
+  }
+  match handoff_end_state(h.group, srcs, dsts) {
+    "unreadable" => return stop("renaming", "unreadable")
+    "mismatch" => {
+      let mut back = false
+      for n in h.group {
+        if srcs.get(n).unwrap_or("") != "none" {
+          back = true
+        }
+      }
+      return stop("halted", if back { "recreated" } else { "recheck" })
+    }
+    _ => ()
+  }
+  h.dirs_state = "committed"
+  h.reason = ""
+  let ok = save()
+  release()
+  ok
+}
+
+///| Where the sign-in step reads and writes (the run's are the files, the keychain and the vault; tests give their own).
+pub struct SignInSources {
+  // this app's vault document: Ok(None) none yet
+  read_vault : () -> Result[Option[String], String]
+  write_vault : (String) -> Bool
+  // the Electron app's `secure-session.bin`: Ok(None) it has none, Err it is there and does not read
+  read_sealed : () -> Result[Option[Bytes], String]
+  // the envelope inside: Ok(None) it does not open (no key for it, or not its key), Err the key could not be read now
+  open_sealed : (Bytes) -> Result[Option[String], String]
+}
+
+///| The sign-in step, once a launch. `wrote`: an earlier launch of it wrote the vault; `mark` writes down that this one is
+/// about to (false: it could not, nothing is written). It says "imported" (written and read back the same), "none" (the
+/// Electron app kept no sign-ins), "kept" (this app's vault had sign-ins of its own: never overwritten), "skipped" (the
+/// Electron app's do not open: the person signs in again), "unverified" (a vault an earlier launch wrote that does not
+/// read back as the Electron app's: left as it is, never called imported) or "retry" (a read or a write failed: tried
+/// again next launch, twice at most). What it says and what goes to the journal never holds a token or the envelope.
+pub fn import_sign_ins(src : SignInSources, wrote~ : Bool = false, mark~ : () -> Bool = fn() { true }) -> String {
+  let had = match (src.read_vault)() {
+    Ok(x) => x
+    Err(_) => return "retry"
+  }
+  if had is Some(_) && !wrote {
+    return "kept"
+  }
+  let sealed = match (src.read_sealed)() {
+    Ok(Some(b)) => b
+    Ok(None) => return if had is Some(_) { "unverified" } else { "none" }
+    Err(_) => return "retry"
+  }
+  let doc = match (src.open_sealed)(sealed) {
+    Ok(Some(e)) => vault_document_of_electron(e)
+    Ok(None) => None
+    Err(_) => return "retry"
+  }
+  match (had, doc) {
+    // (an earlier launch wrote it: the same as the Electron app's now, or left alone)
+    (Some(v), Some(d)) => if v == d { "imported" } else { "unverified" }
+    (Some(_), None) => "unverified"
+    (None, None) => "skipped"
+    // (an earlier launch wrote down it would write, and the vault reads now as empty: signed out here since, or lost.
+    // Never brought back: the person signs in again)
+    (None, Some(_)) if wrote => "unverified"
+    (None, Some(d)) =>
+      if !mark() || !(src.write_vault)(d) {
+        "retry"
+      } else {
+        // (read back from the store itself, as the next launch will)
+        match (src.read_vault)() {
+          Ok(Some(back)) => if back == d { "imported" } else { "retry" }
+          _ => "retry"
+        }
+      }
+  }
+}
+
+///| Why the handoff does not run here, "" when it does: the same answer for the window and for `--electron-handoff`,
+/// asked before either touches the disk. It runs only in an inheriting build ("own-identity"), on the build's own
+/// channel ("channel": `--env` chose another, whose Electron app and data are not this build's) and its own data
+/// directory ("data-dir": `--data-dir` given). A build of its own identity never reads the Electron app's files or the
+/// keychain.
+pub fn handoff_refusal(identity : AppIdentity, build_channel : comma_protocol::CommaChannel, channel : comma_protocol::CommaChannel, data_dir_flag : String) -> String {
+  if identity != AppIdentity::Inherit {
+    "own-identity"
+  } else if channel != build_channel {
+    "channel"
+  } else if data_dir_flag != "" {
+    "data-dir"
+  } else {
+    ""
+  }
+}
+
+fn import_electron_sign_ins(
+  w : World,
+  os : DesktopOs,
+  channel : comma_protocol::CommaChannel,
+  electron : String,
+  sep : String,
+  secrets : dyn comma_net::SecretStore,
+  wrote : Bool,
+  mark : () -> Bool,
+) -> String {
+  let sealed_path = electron + sep + "secure-session.bin"
+  import_sign_ins(SignInSources::{
+    read_vault: fn() { secrets.get(comma_net::VAULT_KEY) },
+    write_vault: fn(d : String) { secrets.set(comma_net::VAULT_KEY, d) is Ok(_) },
+    read_sealed: fn() {
+      // (certainly none, or there and read whole; anything else is not known and tried again)
+      match ls_fs_kind(sealed_path) {
+        "none" => Ok(None)
+        k =>
+          if !k.starts_with("file:") {
+            Err("not a plain file")
+          } else {
+            match fs_read_bytes(w, sealed_path) {
+              Ok(b) => Ok(Some(b))
+              Err(e) => Err(e)
+            }
+          }
+      }
+    },
+    open_sealed: fn(sealed : Bytes) {
+      match os {
+        DesktopOs::MacOS => {
+          let (service, account) = electron_safe_storage(channel)
+          let (status, data) = comma_net::keychain_read(service, account)
+          match macos_keychain_read_of(status, data) {
+            KeychainRead::KeyFound(password) => Ok(open_electron_session_mac(sealed, password))
+            // (no such item: certainly no key; refused or failed: not known now)
+            KeychainRead::KeyMissing => Ok(None)
+            _ => Err("the keychain did not answer")
+          }
+        }
+        DesktopOs::Windows => {
+          let ls_path = electron + sep + "Local State"
+          match ls_fs_kind(ls_path) {
+            "none" => Ok(None)
+            k =>
+              if !k.starts_with("file:") {
+                Err("Local State is not a plain file")
+              } else {
+                match fs_read(w, ls_path) {
+                  Ok(ls) => Ok(open_electron_session_windows(sealed, ls, native_dpapi_unprotect))
+                  Err(e) => Err(e)
+                }
+              }
+          }
+        }
+        DesktopOs::Linux => Ok(None)
+      }
+    },
+  }, wrote~, mark~)
+}
+
+// The Electron app's static connector (connector.ts: a LaunchAgent `<app id>.salix-connect` running the station from the
+// replaced app's resources), booted out as connector.ts boots it out, always: its plist missing does not show the job
+// is not loaded (the file can go after launchd loaded it), so the job's own domain and label are asked, and its answer
+// decides (`connector_job_gone`). The plist is left.
+pub fn boot_out_static_connector(app_id : String, limit_ms~ : Int64 = HANDOFF_LAUNCHCTL_MS) -> String {
+  // (`gui/<uid>` of the person running this app: launchd's domain for their agents)
+  run_bounded("/bin/launchctl", ["bootout", "gui/" + comma_proc_uid().to_string() + "/" + app_id + ".salix-connect"], limit_ms)
+}

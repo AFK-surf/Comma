@@ -374,16 +374,21 @@ defmodule SalixIM.ProviderConversationLogTest do
 
     def post_message(_tenant, connect, _params, _surface) do
       agent_id = connect["inbound_agent_id"]
+      test_pid = SystemsRuntime.fetch_env!(:salix_im, :delivery_recovery_test_pid)
+      owner_ref = SystemsRuntime.Proc.monitor(test_pid)
 
       SystemsRuntime.Proc.send(
-        SystemsRuntime.fetch_env!(:salix_im, :delivery_recovery_test_pid),
+        test_pid,
         {:provider_delivery_blocked, SystemsRuntime.Proc.self(), agent_id}
       )
 
       SystemsRuntime.Proc.receive do
-        :release_provider_delivery -> {:ok, :created}
-      after
-        5_000 -> {:error, :test_delivery_timeout}
+        :release_provider_delivery ->
+          SystemsRuntime.Proc.demonitor(owner_ref, [:flush])
+          {:ok, :created}
+
+        {:DOWN, ^owner_ref, :process, _, _} ->
+          exit(:shutdown)
       end
     end
 

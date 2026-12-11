@@ -27,8 +27,10 @@ export function focus(
     frame?: { x: number; y: number; width: number; height: number } | null;
     requestId?: string;
     pageOrigin?: string | null;
+    documentPath?: string | null;
     focusChangeEpoch?: number;
     elementHash?: number | null;
+    textBounds?: { x: number; y: number; width: number; height: number } | null;
   } = {}
 ): SensorFocus {
   const veto = overrides.veto ?? null;
@@ -45,7 +47,7 @@ export function focus(
       windowId: overrides.windowId === undefined ? 42 : overrides.windowId,
       title: overrides.title ?? "Grace Hopper (DM) - Slack",
       frame: { x: 0, y: 0, width: 1200, height: 800 },
-      documentPath: null,
+      documentPath: overrides.documentPath ?? null,
       pageOrigin: veto ? null : (overrides.pageOrigin ?? null),
       fullscreen: overrides.fullscreen ?? false,
     },
@@ -60,6 +62,9 @@ export function focus(
           : overrides.frame,
       markedTextLength:
         overrides.markedTextLength === undefined ? 0 : overrides.markedTextLength,
+      ...(overrides.textBounds === undefined
+        ? {}
+        : { textBounds: overrides.textBounds }),
     },
     cjkInputSource: overrides.cjk ?? false,
     focusChangeEpoch: overrides.focusChangeEpoch ?? 1,

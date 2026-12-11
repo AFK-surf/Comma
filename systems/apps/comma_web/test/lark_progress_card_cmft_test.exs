@@ -98,7 +98,8 @@ defmodule CommaWeb.LarkProgressCardCmftTest do
       gateway_keys: [String.duplicate("cd", 32)]
     )
 
-    base_url = SalixIM.TestSupport.BanditServer.serve!(LarkApi)
+    base_url = SalixIM.TestSupport.BanditServer.serve_shared_plug!(LarkApi)
+    SalixIM.Provider.Lark.API.reset_token_cache()
     SystemsRuntime.put_env(:salix_im, :lark_api_base_url, base_url <> "/open-apis")
     SystemsRuntime.put_env(:salix_im, :lark_suite_progress_card, true)
 

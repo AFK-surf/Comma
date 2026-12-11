@@ -174,7 +174,7 @@ defmodule SalixIM.SlackInitialChannelContextTest do
 
   test "load falls back to mirror on rate limit when SlackMessageMirror is enabled" do
     prev_mirror = SystemsRuntime.get_env(:salix_im, :slack_message_mirror_mod)
-    prev_reader = SystemsRuntime.get_env(:salix_im, :slack_triage_clickhouse_reader_mod)
+    prev_reader = SystemsRuntime.get_env(:salix_im, :slack_message_mirror_reader_mod)
 
     on_exit(fn ->
       if is_nil(prev_mirror),
@@ -182,12 +182,12 @@ defmodule SalixIM.SlackInitialChannelContextTest do
         else: SystemsRuntime.put_env(:salix_im, :slack_message_mirror_mod, prev_mirror)
 
       if is_nil(prev_reader),
-        do: SystemsRuntime.delete_env(:salix_im, :slack_triage_clickhouse_reader_mod),
-        else: SystemsRuntime.put_env(:salix_im, :slack_triage_clickhouse_reader_mod, prev_reader)
+        do: SystemsRuntime.delete_env(:salix_im, :slack_message_mirror_reader_mod),
+        else: SystemsRuntime.put_env(:salix_im, :slack_message_mirror_reader_mod, prev_reader)
     end)
 
     SystemsRuntime.put_env(:salix_im, :slack_message_mirror_mod, FakeMirror)
-    SystemsRuntime.put_env(:salix_im, :slack_triage_clickhouse_reader_mod, FakeMirrorReader)
+    SystemsRuntime.put_env(:salix_im, :slack_message_mirror_reader_mod, FakeMirrorReader)
 
     rate_limited_fun = fn _, _, _, _ ->
       raise API.Error, message: "ratelimited", retry_after: 30, status: 429

@@ -1,9 +1,10 @@
 defmodule SalixIM.GroupTriageDelegatorTest do
   @moduledoc """
-  A triage delegation goes through the real `SalixIM.TaskPlacement`: the Task
-  runs at the Group's default place, and its first message names the source
-  chat and message. The product port (`SalixIM.Ports.TaskCreate`) is a stub
-  that records what it was asked to create.
+  A triage delegation goes through the real `SalixIM.TaskPlacement`: a private
+  Task of the Group's read-only triage Worker, named by its batch, with
+  nothing written to the chat. The product ports (`SalixIM.Ports.TaskCreate`,
+  `SalixIM.Ports.GroupTriageWorkers`) are stubs that record what they were
+  asked.
   """
 
   use SystemsClock.Case, async: false
@@ -18,13 +19,7 @@ defmodule SalixIM.GroupTriageDelegatorTest do
     defp owner, do: SystemsRuntime.fetch_env!(:salix_im, :lark_delegator_test_owner)
 
     @impl true
-    def task_worker(_scope) do
-      case SystemsRuntime.get_env(:salix_im, :lark_delegator_test_worker) do
-        nil -> {:error, :no_task_agent}
-        worker -> {:ok, worker}
-      end
-    end
-
+    def task_worker(_scope), do: {:error, :not_asked}
     @impl true
     def runs_on(_scope, request), do: {:ok, request}
     @impl true
@@ -37,14 +32,47 @@ defmodule SalixIM.GroupTriageDelegatorTest do
     end
   end
 
+  defmodule Workers do
+    @moduledoc false
+    @behaviour SalixIM.Ports.GroupTriageWorkers
+
+    @impl true
+    def ensure_worker(tenant_id, group_id, agent_id) do
+      SystemsRuntime.Proc.send(
+        SystemsRuntime.fetch_env!(:salix_im, :lark_delegator_test_owner),
+        {:worker, tenant_id, group_id, agent_id}
+      )
+
+      case SystemsRuntime.get_env(:salix_im, :lark_delegator_test_worker_result) do
+        nil ->
+          SalixAgent.Control.create_owned_preallocated(
+            %{
+              "group_id" => group_id,
+              "role" => "worker",
+              "name" => "Group chat investigation",
+              "purpose" => SalixAgent.GroupTriagePolicy.purpose(),
+              "hidden" => true,
+              "runtime_config" => %{"kind" => "internal"}
+            },
+            tenant_id,
+            agent_id
+          )
+
+        result ->
+          result
+      end
+    end
+  end
+
   setup do
     SalixAgent.TestSupport.stop_all_agents()
 
     keys = [
       {:salix_store, :s3_backend, SalixStore.S3.Fake},
       {:salix_im, :task_create_mod, Product},
+      {:salix_im, :group_triage_workers_mod, Workers},
       {:salix_im, :lark_delegator_test_owner, SystemsRuntime.Proc.self()},
-      {:salix_im, :lark_delegator_test_worker, nil}
+      {:salix_im, :lark_delegator_test_worker_result, nil}
     ]
 
     previous =
@@ -76,13 +104,6 @@ defmodule SalixIM.GroupTriageDelegatorTest do
         "role" => "router"
       })
 
-    worker =
-      SalixAgent.TestSupport.create_control_agent_in_group!(tenant_id, group_id, %{
-        "name" => "Worker",
-        "role" => "worker"
-      })
-
-    # The Swarm runs its Tasks on its Cloud VM by default.
     {:ok, _group} =
       SalixStore.CasRecord.update(Keys.ctl_group(group_id), fn group ->
         Map.merge(group, %{
@@ -101,144 +122,124 @@ defmodule SalixIM.GroupTriageDelegatorTest do
       chat_id: "oc_rd",
       chat_name: "研发群",
       thread_key: "",
-      target_message_id: "om_target"
+      target_message_id: "om_target",
+      messages_json: [%{"sender_name" => "王小明", "text" => "支付回调又超时了"}]
     }
 
     decision = %{kind: "delegate", task_title: "排查支付回调超时", task_prompt: "查回调超时的原因"}
 
-    {:ok, batch: batch, decision: decision, worker: worker["agent_id"]}
-  end
-
-  test "the Task runs at the Swarm's default place and names its source message", ctx do
-    SystemsRuntime.put_env(:salix_im, :lark_delegator_test_worker, ctx.worker)
-
-    assert {:ok, "cnv1_lark_triage_task"} = TaskDelegator.delegate(ctx.batch, %{}, ctx.decision)
-
-    assert_received {:created, group_id, delegator, target, attrs}
-
-    assert {group_id, delegator, target} ==
-             {ctx.batch.group_id, ctx.batch.router_agent_id, ctx.worker}
-
-    assert attrs["runs_on"] == %{"kind" => "cloud_vm"}
-    assert attrs["title"] == "排查支付回调超时"
-    assert attrs["client_request_id"] == "lark-triage:ltb_delegate"
-
-    assert attrs["content"] ==
-             "查回调超时的原因\n\nSource: Feishu group chat \"研发群\" " <>
-               "(chat_id oc_rd, connect_id con_feishu_rd), message om_target."
-  end
-
-  test "a Swarm without a Task agent gets no Task", ctx do
-    assert {:error, :worker_unavailable} = TaskDelegator.delegate(ctx.batch, %{}, ctx.decision)
-    refute_received {:created, _group_id, _delegator, _target, _attrs}
+    {:ok, batch: batch, decision: decision}
   end
 
   for provider <- ~w(feishu lark) do
     @provider provider
 
-    test "#{provider}: top-level delegation sends a thread receipt and binds the new thread to the Task",
+    test "#{provider}: the investigation is a private Task of the read-only Worker; the chat gets nothing",
          ctx do
-      SystemsRuntime.put_env(:salix_im, :lark_delegator_test_worker, ctx.worker)
       owner = SystemsRuntime.Proc.self()
-      batch = %{ctx.batch | provider: @provider, thread_key: ""}
+      batch = %{ctx.batch | provider: @provider}
 
-      connect = %{
-        "provider" => @provider,
-        "connect_id" => batch.connect_id,
-        "group_id" => batch.group_id
-      }
-
-      provider_call = fn prov, agent_id, _conn, op, params ->
-        SystemsRuntime.Proc.send(owner, {:provider_call, prov, agent_id, op, params})
-
-        {:ok,
-         %{
-           "chat_id" => batch.chat_id,
-           "message" => %{"message_id" => "om_receipt_1", "thread_id" => "omt_opened_1"}
-         }}
-      end
-
-      thread_binder = fn prov, scope, _conn, params ->
-        SystemsRuntime.Proc.send(owner, {:bound, prov, scope, params})
-        {:ok, %{"binding_status" => "created"}}
+      # The chat has no outside members, as the platform tells it live.
+      provider_call = fn _provider, _agent_id, _connect, op, params ->
+        SystemsRuntime.Proc.send(owner, {:provider_call, op, params})
+        {:ok, %{"chat_id" => "oc_rd", "external" => false}}
       end
 
       assert {:ok, "cnv1_lark_triage_task"} =
-               TaskDelegator.delegate(batch, connect, ctx.decision,
-                 provider_call: provider_call,
-                 thread_binder: thread_binder
+               TaskDelegator.delegate(batch, %{"provider" => @provider}, ctx.decision,
+                 provider_call: provider_call
                )
 
-      assert_received {:created, _group_id, _delegator, _target, _attrs}
-      assert_received {:provider_call, @provider, _agent_id, "send_message", send_params}
-      assert send_params["chat_id"] == "oc_rd"
-      assert send_params["reply_to"] == "om_target"
-      assert send_params["reply_in_thread"] == true
-      assert is_binary(send_params["text"]) and send_params["text"] != ""
+      assert_received {:worker, _tenant, group_id, worker}
+      assert_received {:created, ^group_id, delegator, ^worker, attrs}
+      assert {group_id, delegator} == {batch.group_id, batch.router_agent_id}
 
-      assert_received {:bound, @provider, scope, bind_params}
-      assert scope.agent == %{"role" => "router"}
-      assert bind_params["conversation_id"] == "cnv1_lark_triage_task"
-      assert bind_params["chat_id"] == "oc_rd"
-      assert bind_params["thread_id"] == "omt_opened_1"
-      assert bind_params["message_id"] == "om_receipt_1"
+      # Not the Group's Task agent: the Group's own triage Worker, inside Salix.
+      assert worker != batch.router_agent_id
+      refute attrs["runs_on"] == %{"kind" => "cloud_vm"}
+      assert attrs["client_request_id"] == "group-triage:ltb_delegate"
+
+      # The chat scope the Worker's tools are held to.
+      assert attrs["conversation_metadata"] == %{
+               "group_triage" => %{
+                 "provider" => @provider,
+                 "batch_id" => "ltb_delegate",
+                 "connect_id" => "con_feishu_rd",
+                 "chat_id" => "oc_rd",
+                 "thread_key" => "",
+                 "external" => false
+               }
+             }
+
+      assert attrs["title"] == "排查支付回调超时"
+      assert attrs["content"] =~ "查回调超时的原因"
+      assert attrs["content"] =~ "王小明: 支付回调又超时了"
+      assert attrs["content"] =~ "(chat_id oc_rd, connect_id con_feishu_rd), message om_target."
+
+      # One live read of the chat; no receipt, card or thread binding.
+      assert_received {:provider_call, "get_chat", %{"chat_id" => "oc_rd"}}
+      refute_received {:provider_call, _op, _params}
+    end
+  end
+
+  test "each delivery into an investigation's Task carries its chat scope to the Worker" do
+    scope = %{"provider" => "lark", "batch_id" => "ltb_1", "chat_id" => "oc_rd"}
+
+    record =
+      SalixIM.ConversationMessage.delivery_record(
+        %{
+          "agent_group_id" => "grp",
+          "conversation_id" => "cnv1_task",
+          "kind" => "agent_task",
+          "metadata" => %{"group_triage" => scope}
+        },
+        %{"message_id" => "msg_1", "seq" => 1},
+        %{"participant_id" => "ptp_worker"},
+        0
+      )
+
+    assert record["conversation_group_triage"] == scope
+  end
+
+  test "a chat that cannot be read counts as having outside members", ctx do
+    unreadable = fn _provider, _agent_id, _connect, _op, _params -> {:error, :forbidden} end
+
+    assert {:ok, _task} =
+             TaskDelegator.delegate(ctx.batch, %{"provider" => "feishu"}, ctx.decision,
+               provider_call: unreadable
+             )
+
+    assert_received {:created, _group_id, _delegator, _worker, attrs}
+    assert attrs["conversation_metadata"]["group_triage"]["external"] == true
+  end
+
+  test "the delegation reuses the chat's live read from the batch's evaluation", ctx do
+    refused = fn _provider, _agent, _connect, op, _params ->
+      flunk("no second read of the chat: #{op}")
     end
 
-    test "#{provider}: in-thread delegation binds existing thread without sending a receipt",
-         ctx do
-      SystemsRuntime.put_env(:salix_im, :lark_delegator_test_worker, ctx.worker)
-      owner = SystemsRuntime.Proc.self()
-      batch = %{ctx.batch | provider: @provider, thread_key: "omt_existing"}
+    assert {:ok, _task} =
+             TaskDelegator.delegate(ctx.batch, %{"provider" => "feishu"}, ctx.decision,
+               provider_call: refused,
+               external_chat: false
+             )
 
-      connect = %{
-        "provider" => @provider,
-        "connect_id" => batch.connect_id,
-        "group_id" => batch.group_id
-      }
+    assert_received {:created, _group_id, _delegator, _worker, attrs}
+    assert attrs["conversation_metadata"]["group_triage"]["external"] == false
+  end
 
-      provider_call = fn prov, agent_id, _conn, op, params ->
-        SystemsRuntime.Proc.send(owner, {:provider_call, prov, agent_id, op, params})
-        {:ok, %{}}
-      end
+  test "a Group whose Worker cannot be made gets no Task", ctx do
+    SystemsRuntime.put_env(
+      :salix_im,
+      :lark_delegator_test_worker_result,
+      {:error, :agent_create_failed}
+    )
 
-      thread_binder = fn prov, scope, _conn, params ->
-        SystemsRuntime.Proc.send(owner, {:bound, prov, scope, params})
-        {:ok, %{"binding_status" => "created"}}
-      end
+    assert {:error, :agent_create_failed} =
+             TaskDelegator.delegate(ctx.batch, %{}, ctx.decision,
+               provider_call: fn _provider, _agent, _connect, _op, _params -> {:error, :no} end
+             )
 
-      assert {:ok, "cnv1_lark_triage_task"} =
-               TaskDelegator.delegate(batch, connect, ctx.decision,
-                 provider_call: provider_call,
-                 thread_binder: thread_binder
-               )
-
-      refute_received {:provider_call, _prov, _agent, "send_message", _params}
-      assert_received {:bound, @provider, scope, bind_params}
-      assert scope.agent == %{"role" => "router"}
-      assert bind_params["thread_id"] == "omt_existing"
-      assert bind_params["message_id"] == "om_target"
-    end
-
-    test "#{provider}: worker_unavailable does not send a thread receipt", ctx do
-      owner = SystemsRuntime.Proc.self()
-      batch = %{ctx.batch | provider: @provider, thread_key: ""}
-
-      connect = %{
-        "provider" => @provider,
-        "connect_id" => batch.connect_id,
-        "group_id" => batch.group_id
-      }
-
-      provider_call = fn prov, agent_id, _conn, op, params ->
-        SystemsRuntime.Proc.send(owner, {:provider_call, prov, agent_id, op, params})
-        {:ok, %{}}
-      end
-
-      assert {:error, :worker_unavailable} =
-               TaskDelegator.delegate(batch, connect, ctx.decision, provider_call: provider_call)
-
-      refute_received {:created, _group_id, _delegator, _target, _attrs}
-      refute_received {:provider_call, _prov, _agent, _op, _params}
-    end
+    refute_received {:created, _group_id, _delegator, _target, _attrs}
   end
 end

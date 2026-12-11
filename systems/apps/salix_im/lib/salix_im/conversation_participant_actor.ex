@@ -3151,6 +3151,9 @@ defmodule SalixIM.ConversationParticipantActor do
          "conversation_id" => conversation["conversation_id"],
          "conversation_kind" => conversation["kind"],
          "conversation_source_refs" => conversation["source_refs"] || %{},
+         # The chat scope a group triage investigation's Worker is held to
+         # (`SalixAgent.GroupTriagePolicy`), as `ConversationMessage.delivery_record/4` carries it.
+         "conversation_group_triage" => get_in(conversation, ["metadata", "group_triage"]),
          "conversation_title" => conversation["title"],
          "participant_id" => participant["participant_id"],
          "participant_actor_type" => participant["actor_type"],

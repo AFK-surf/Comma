@@ -321,5 +321,3 @@ export const warpPoint = (mesh: SoftBodyMesh, point: Point): Point => {
       bottomRight.y * tx * ty,
   };
 };
-
-export const getSoftBodyNode = (mesh: SoftBodyMesh, index: number) => mesh.nodes[index];

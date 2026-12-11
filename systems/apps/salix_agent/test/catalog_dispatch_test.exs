@@ -564,6 +564,42 @@ defmodule SalixAgent.CatalogDispatchTest do
     assert AccountPool.profile_serves?(tenant, plan["id"], "gpt-5.6-sol")
   end
 
+  test "a subscription additively serves its listed-only models while keeping baseline routes and API keys unaffected",
+       %{tenant: tenant} do
+    # Unlisted, a ChatGPT plan serves its baseline routes and none of its listed_only routes.
+    unlisted = subscription(tenant, "codex")
+    assert AccountPool.profile_serves?(tenant, unlisted["id"], "gpt-5.6-sol")
+    refute AccountPool.profile_serves?(tenant, unlisted["id"], "gpt-5.5")
+
+    # Listed, it additively serves the listed_only model while keeping baseline routes servable.
+    listed = subscription(tenant, "codex", %{"models" => ["gpt-5.5"]})
+    assert AccountPool.profile_serves?(tenant, listed["id"], "gpt-5.5")
+    assert AccountPool.profile_serves?(tenant, listed["id"], "gpt-5.6-sol")
+
+    assert {:ok, [only]} = Store.candidates(tenant, "codex", "gpt-5.5", nil, [], "gpt-5.5")
+    assert only["id"] == listed["id"]
+
+    # Both accounts can still serve the baseline plan model.
+    assert {:ok, baseline_candidates} =
+             Store.candidates(tenant, "codex", "gpt-5.6-sol", nil, [], "gpt-5.6-sol")
+
+    assert length(baseline_candidates) == 2
+
+    # A station borrowing the plan gets catalog ids, not raw provider spellings.
+    {:ok, stored} = Store.get(tenant, listed["id"])
+    assert "gpt-5.5" in AccountPool.profile_models(stored)
+    assert "gpt-5.6-sol" in AccountPool.profile_models(stored)
+
+    assert {:ok, opts} = AccountPool.dispatch(route(tenant, "gpt-5.5", false), &{:ok, &1})
+    assert opts["base_url"] == "subscription://worker/v1"
+    assert opts["model"] == "gpt-5.5"
+
+    # API keys keep their catalog routes without per-key listing filtering.
+    {:ok, router} = key(tenant, "openrouter", "sk-or-v1-0123456789abcdef")
+    assert AccountPool.profile_serves?(tenant, router["id"], "gpt-5.6-sol")
+    assert AccountPool.profile_serves?(tenant, router["id"], "claude-opus-5")
+  end
+
   test "a subscription serves before any pay-per-use key", %{tenant: tenant} do
     subscription(tenant, "codex")
     {:ok, _} = key(tenant, "openai", "sk-proj-0123456789abcdef")

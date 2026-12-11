@@ -80,10 +80,6 @@ defmodule SalixAgent.ToolsHttpRequestTest do
           |> put_resp_content_type("text/html")
           |> send_resp(200, page_head() <> tail)
 
-        "/slow" ->
-          SystemsRuntime.Proc.sleep(3_000)
-          json(conn, 200, %{"late" => true})
-
         "/repeat" ->
           conn
           |> prepend_resp_headers([{"x-many", "one"}, {"x-many", "two"}])
@@ -138,7 +134,12 @@ defmodule SalixAgent.ToolsHttpRequestTest do
       Enum.find_value(1..10, fn _ ->
         p = 40000 + :erlang.phash2(SystemsRuntime.Proc.make_ref(), 20000)
 
-        case start_supervised({Bandit, plug: MockApi, port: p, startup_log: false},
+        case start_supervised(
+               {Bandit,
+                plug: MockApi,
+                port: p,
+                startup_log: false,
+                thousand_island_options: [num_acceptors: 2]},
                id: {:bandit, p}
              ) do
           {:ok, _pid} -> p

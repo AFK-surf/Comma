@@ -46,7 +46,7 @@ defmodule SalixWeb.Dashboard.ComposioLiveTest do
     # composio_settings is a node-global Postgres table shared across salix_web
     # suites; clear any leaked tenant/default rows so the not-configured
     # assertions start from a clean store.
-    SalixStore.Repo.query!("TRUNCATE composio_settings")
+    SalixStore.Repo.query!("DELETE FROM composio_settings")
 
     {:ok, tenant} = Salix.Control.Tenants.create(%{"name" => "Composio"})
     tenant_id = tenant["tenant_id"]

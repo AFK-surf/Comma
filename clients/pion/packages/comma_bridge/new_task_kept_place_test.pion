@@ -1,0 +1,67 @@
+// The New task window's computer kept for the workspace over the demo core (NewStationTaskDialog.tsx:1392-1418): put
+// back as it opens, it is judged once the account's machines are known; one not reached gives way to the first station
+// reached (online, on a host that reaches stations), else to the cloud; a host that reaches none knows it at once.
+// Made-up data.
+
+import "comma_app_state"
+import "ui"
+
+// (the window opened on `st_gone`, kept from before; the roster says `st_lab` is online)
+fn kp_run(mesh : Bool) -> (Run, ui::Tester) {
+  let hold = NtHold::{ on: false }
+  let r = nt_run(hold, [])
+  r.app.host.core.set_station_mesh(mesh)
+  let (t, _) = nt_window(r)
+  hold.on = true
+  r.b.act(comma_app_state::AppAction::OpenNewTask)
+  r.b.act(comma_app_state::AppAction::NewTaskRestore("station:st_gone", ""))
+  t.run_shown(300.0)
+  if mesh {
+    debug_assert(nt_target(r.b.model) == Some(comma_app_state::NewTaskTarget::TargetComputer("st_gone")) && r.b.model.new_task_roster.get() is None, "put back while the machines are read")
+  }
+  let _ = r.app.host.respond("GET", ws_demo_path + "/stations", 200, "{\"stations\":[{\"id\":\"st_lab\",\"name\":\"Lab Mac\",\"version\":\"1.2.0\",\"online\":true,\"enrolled_at\":1720000000,\"enrolled_by\":\"u_1\"}]}")
+  let _ = r.app.host.respond("GET", ws_demo_path + "/devices?limit=50", 200, "{\"devices\":[],\"next_cursor\":null}")
+  r.b.sync()
+  t.run_shown(400.0)
+  (r, t)
+}
+
+test "New task kept place: a computer kept that is not reached gives way to the first station reached once the machines are known" {
+  let (r, t) = kp_run(true)
+  debug_assert(r.b.model.new_task_roster.get() == Some([("st_lab", true)]), "known: Lab Mac reached")
+  debug_assert(nt_target(r.b.model) == Some(comma_app_state::NewTaskTarget::TargetComputer("st_lab")), "the first reached")
+  t.dispose()
+}
+
+test "New task kept place: on a host that reaches no station, a computer kept gives way to the cloud as it opens" {
+  let (r, t) = kp_run(false)
+  debug_assert(r.b.model.new_task_roster.get() is Some(_), "known at once")
+  debug_assert(nt_target(r.b.model) == Some(comma_app_state::NewTaskTarget::TargetCloud), "the cloud")
+  t.dispose()
+}
+
+test "New task kept place: on the desktop, the machines read late (the network up after a while), the computer kept stays until they come, then stays where it is reached" {
+  let hold = NtHold::{ on: false }
+  let r = nt_run(hold, [])
+  // (the desktop says whether it reaches stations as it starts, by the mesh's library it carries, not by the network)
+  r.app.host.core.set_station_mesh(true)
+  let (t, _) = nt_window(r)
+  hold.on = true
+  r.b.act(comma_app_state::AppAction::OpenNewTask)
+  r.b.act(comma_app_state::AppAction::NewTaskRestore("station:st_lab", ""))
+  for _ in 0..<10 {
+    r.b.sync()
+    t.run_shown(1000.0)
+  }
+  debug_assert(r.b.model.new_task_roster.get() is None, "not known while nothing answered")
+  debug_assert(nt_target(r.b.model) == Some(comma_app_state::NewTaskTarget::TargetComputer("st_lab")), "kept, not the cloud, before the machines come")
+  // (its station not asked for its runs before the place is settled: review probe 4)
+  debug_assert(r.app.host.core.station_profiles_here("st_lab") is None, "no profiles asked while it waits")
+  let _ = r.app.host.respond("GET", ws_demo_path + "/stations", 200, "{\"stations\":[{\"id\":\"st_lab\",\"name\":\"Lab Mac\",\"version\":\"1.2.0\",\"online\":true,\"enrolled_at\":1720000000,\"enrolled_by\":\"u_1\"}]}")
+  let _ = r.app.host.respond("GET", ws_demo_path + "/devices?limit=50", 200, "{\"devices\":[],\"next_cursor\":null}")
+  r.b.sync()
+  t.run_shown(400.0)
+  debug_assert(nt_target(r.b.model) == Some(comma_app_state::NewTaskTarget::TargetComputer("st_lab")) && r.b.model.new_task_kept.get() is None, "reached: settled on it")
+  debug_assert(r.app.host.core.station_profiles_here("st_lab") is Some(_), "its runs asked once settled")
+  t.dispose()
+}

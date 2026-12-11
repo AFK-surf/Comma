@@ -12,7 +12,7 @@ defmodule SalixIM.DailyBriefSource do
   alias SalixIM.Provider.Slack.Permalink, as: SlackPermalink
   alias SalixIM.ProviderConnects
   alias SalixIM.SlackMessageMirror
-  alias SalixIM.Triage.ClickHouseReader
+  alias SalixIM.SlackMessageMirror.Reader
   alias SalixStore.SlackMirrorBackfillLedger
 
   @channel_page_limit 200
@@ -498,7 +498,7 @@ defmodule SalixIM.DailyBriefSource do
   end
 
   defp search(scope, opts) do
-    reader = ClickHouseReader.impl()
+    reader = Reader.impl()
 
     if is_atom(reader) and not is_nil(reader) and SystemsRuntime.Proc.ensure_loaded?(reader) and
          function_exported?(reader, :search, 2) do
@@ -515,7 +515,7 @@ defmodule SalixIM.DailyBriefSource do
   defp actor_channel_counts(_scope, _user_ids, [], _after_us), do: {:ok, []}
 
   defp actor_channel_counts(scope, user_ids, channel_ids, after_us) do
-    reader = ClickHouseReader.impl()
+    reader = Reader.impl()
 
     if is_atom(reader) and not is_nil(reader) and SystemsRuntime.Proc.ensure_loaded?(reader) and
          function_exported?(reader, :actor_channel_counts, 4) do
@@ -531,7 +531,7 @@ defmodule SalixIM.DailyBriefSource do
   defp thread_participation(_scope, _user_id, []), do: {:ok, []}
 
   defp thread_participation(scope, user_id, pairs) do
-    reader = ClickHouseReader.impl()
+    reader = Reader.impl()
 
     if is_atom(reader) and not is_nil(reader) and SystemsRuntime.Proc.ensure_loaded?(reader) and
          function_exported?(reader, :thread_participation, 3) do
@@ -545,7 +545,7 @@ defmodule SalixIM.DailyBriefSource do
   end
 
   defp latest_states(scope, keys) do
-    reader = ClickHouseReader.impl()
+    reader = Reader.impl()
 
     if is_atom(reader) and not is_nil(reader) and SystemsRuntime.Proc.ensure_loaded?(reader) and
          function_exported?(reader, :latest_states, 2) do

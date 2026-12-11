@@ -1,10 +1,13 @@
 // The file sources Main watches itself while the sensor is on: ~/Downloads and where macOS saves screenshots. Only
 // directory events are watched (no scan, no history at start), each new name is checked off Main's thread with the
-// 30 ms stat probe, and nothing is read.
+// 30 ms stat probe, and nothing is read. No other folder is watched. The screenshot folder is the Desktop by default,
+// which macOS protects: this watch is as it was before the ranker's own sources, and Settings says it.
 //
 // A name appearing in Downloads proves little (a sync, an unzip or a save lands there too), so it is only a T1
 // `user_dir_write`. It is a T0 `download_complete` only when the browser's partial file for that same name
-// (`.crdownload`, `.download`, `.part`) was seen first and the final name then appeared: the rename that ends a download.
+// (`.crdownload`, `.part`) was seen first and the final name then appeared: the rename that ends a download. Safari's
+// `.download` is a bundle directory, which the stat probe (files only) never confirms, so a Safari download stays a T1
+// `user_dir_write` until its timing is modelled on its own.
 import { execFile } from "node:child_process";
 import { watch, type FSWatcher } from "node:fs";
 import { basename, join } from "node:path";
@@ -20,7 +23,8 @@ const SCREENSHOT_NAME =
   /^(?:screenshot|screen shot|截屏|屏幕快照|截圖|螢幕截圖|スクリーンショット|스크린샷)(?=[\s\d_-]|\.|$)/iu;
 /** What macOS (and the person) save screenshots as. */
 const SCREENSHOT_EXTENSIONS = /\.(png|jpe?g|webp|heic|tiff?|gif)$/i;
-/** A browser's partial download: only these turn into a finished download when the final name appears. */
+/** A browser's partial download: only these turn into a finished download when the final name appears (Safari's
+ * `.download` never does, see above). */
 const PARTIAL_DOWNLOAD = /\.(crdownload|part|download)$/i;
 /** Partial downloads whose final name may still appear, at most this many and this long. */
 const MAX_PENDING_DOWNLOADS = 64;

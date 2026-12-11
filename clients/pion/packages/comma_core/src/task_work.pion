@@ -736,28 +736,12 @@ fn Core::chat_path(self : Core, group : String, conv : String, path : String) ->
   if self.joined_task(group, conv) { comma_protocol::as_member_path(path, group, conv) } else { path }
 }
 
-// A Task the account joined changed: what is new of it is read, once more after a read under way.
-fn Core::member_changed(self : Core, c : ChatState) -> Unit {
-  if c.loading {
-    self.work.changed.set(c.conversation_id, true)
-  } else {
-    self.request_history(c, false)
-  }
-}
-
-// A Task the account joined said its participants' statuses: kept as the host's are, its line's among them (a snapshot
-// of another conversation or Group changes nothing).
+// An open Task's stream (its own or a joined one's) said its participants' statuses: a whole snapshot of what its
+// conversation shows (read_loop.pion `took_shown_snapshot`; a snapshot of another conversation or Group changes
+// nothing).
 fn Core::member_statuses(self : Core, c : ChatState, v : json::Json) -> Unit {
   if v.get_str("conversation_id") == Some(c.conversation_id) && v.get_str("group_id") == Some(c.group_id) {
-    self.took_participant_statuses(v)
-  }
-}
-
-// (a read of `c` ended: one it was asked for meanwhile)
-fn Core::member_read(self : Core, c : ChatState) -> Unit {
-  if self.work.changed.contains(c.conversation_id) {
-    self.work.changed.remove(c.conversation_id)
-    self.request_history(c, false)
+    self.took_shown_snapshot(c, v)
   }
 }
 
@@ -1191,7 +1175,8 @@ fn Core::on_work_http(self : Core, gen : Int, req : WorkReq, r : HttpResult, tim
         None => ""
       }
       done(fn(_v : json::Json) {
-        self.close_chat(task)
+        // (left: its member route is no longer the account's, its conversation let go now)
+        self.let_go_chat(task)
         self.work_done("leave", task, id, true)
       }, fn(e : comma_protocol::ApiError) { refused("leave", task, id, e) })
       self.read_memberships()

@@ -36,6 +36,10 @@ defmodule BridgeForTeams.Salix.Reconciler do
       source Swarm's Router the outcome once, as the ask's state owes), with
       the same backoff. Each drain also expires the pending asks whose time
       ran out (`BridgeForTeams.CrossSwarmAsks.expire_due/0`).
+    * `"bootstrap_operator"` — `%{"project_id" =>, "mode" =>}` →
+      `BridgeForTeams.Operators.bootstrap_from_outbox/1` (an AI colleague's
+      documents, plugins and schedules, or their removal once the Swarm is
+      archived), with the same backoff.
     * `"deliver_dreaming_skill"` — `%{"proposal_id" =>}` →
       `BridgeForTeams.DreamingSkillProposals.deliver_from_outbox/1` (each
       target of an approved proposal, then its cards), with the same backoff
@@ -74,7 +78,8 @@ defmodule BridgeForTeams.Salix.Reconciler do
     "sync_inbound_principals",
     "sync_cxo_global_read",
     "cross_swarm_ask_progress",
-    "deliver_dreaming_skill"
+    "deliver_dreaming_skill",
+    "bootstrap_operator"
   ]
 
   @doc "Start the reconcile worker."
@@ -475,6 +480,10 @@ defmodule BridgeForTeams.Salix.Reconciler do
 
   defp apply_op("deliver_dreaming_skill", payload) do
     BridgeForTeams.DreamingSkillProposals.deliver_from_outbox(fetch(payload, "proposal_id"))
+  end
+
+  defp apply_op("bootstrap_operator", payload) do
+    BridgeForTeams.Operators.bootstrap_from_outbox(payload)
   end
 
   defp apply_op(_unknown, _payload), do: :unknown_op

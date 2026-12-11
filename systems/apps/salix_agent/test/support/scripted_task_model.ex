@@ -34,7 +34,11 @@ defmodule SalixAgent.ScriptedTaskModel do
       ExUnit.Callbacks.start_supervised!(
         Supervisor.child_spec(
           {Bandit,
-           plug: {__MODULE__, {writes, before_write}}, port: 0, ip: :loopback, startup_log: false},
+           plug: {__MODULE__, {writes, before_write}},
+           port: 0,
+           ip: :loopback,
+           startup_log: false,
+           thousand_island_options: [num_acceptors: 2]},
           id: {__MODULE__, make_ref()}
         )
       )

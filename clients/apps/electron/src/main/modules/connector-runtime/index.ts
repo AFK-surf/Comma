@@ -91,6 +91,10 @@ export interface WorkspaceConnectorRuntimeLike {
     workspaceId: string,
     copy: (text: string) => Promise<void> | void
   ): Promise<void>;
+  /** Tells `listener` each new scope snapshot (a runtime Main does not construct itself); undefined: it never changes. */
+  onScopeStateChanged?(
+    listener: (snapshot: WorkspaceConnectorScopeSnapshot) => void
+  ): () => void;
 }
 
 /** The machine's station as this runtime needs it (../station: LocalStation). */

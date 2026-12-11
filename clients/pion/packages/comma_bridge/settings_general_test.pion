@@ -19,9 +19,13 @@ test "P2-355: PATCH profile refused (500) keeps the language and says so; taken,
   r.settle()
   comma_app::choose_language(m, "zh-CN")
   r.settle()
-  debug_assert(r.asked("PATCH", SG_PROFILE) == 1 && comma_app::locale() == comma_i18n::Locale::En, "asked; English till the account has it")
+  // (Old: English till the account had it. New, AuthGate.tsx:181 following `profile.update`'s value before its answer:
+  // the choice shows at once, and goes back if refused)
+  debug_assert(r.asked("PATCH", SG_PROFILE) == 1 && comma_app::locale() == comma_i18n::Locale::ZhCn, "asked; the choice shown at once")
   r.answer("PATCH", SG_PROFILE, 500, "{\"error\":\"internal\"}")
-  debug_assert(comma_app::locale() == comma_i18n::Locale::En && r.host.core.settings().locale == comma_core::LocalePref::SystemLocale, "refused: as it was, here and in the core")
+  // (Old: the core still followed the system after sign-in. New, AuthGate.tsx:170-186: signed in, it took the account's
+  // English, and a refusal leaves it there)
+  debug_assert(comma_app::locale() == comma_i18n::Locale::En && comma_core::locale_name(r.host.core.settings().locale) == "en", "refused: as it was, here and in the core")
   debug_assert(r.says(comma_app::msg("settings_profile_save_failed")), "said in a toast")
   r.t.run_shown(6000.0)
   debug_assert(!r.says(comma_app::msg("settings_profile_save_failed")), "gone")
@@ -59,5 +63,24 @@ test "P2-229: GET instructions refused (500): the row says it could not be loade
   r.answer("GET", SG_INSTRUCTIONS, 200, "{\"content\":\"Be brief.\",\"hash\":\"h1\"}")
   debug_assert(!r.says(failed) && r.says(comma_app::msg("settings_system_prompt_set")), "read")
   debug_assert(signals::untracked(fn() { r.b.model.settings_feed.get() }).instructions == Some("Be brief."), "its words")
+  r.t.dispose()
+}
+
+// (the reviewer's, with the page: the refusal's toast worded in the language gone back to, while a picture still uploads)
+test "P2-355: a refused language goes back at once, its toast in English, while a picture still uploads" {
+  let r = ms_open()
+  let m = r.b.model
+  r.b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::General))
+  r.settle()
+  comma_app::choose_language(m, "zh-CN")
+  r.settle()
+  let data : Array[Byte] = [1.to_byte()]
+  r.host.cmd(comma_core::CoreCmd::Extra(comma_core::ExtraCmd::UploadAvatar(data.to_imm(), "image/png", "a.png")))
+  r.settle()
+  debug_assert(comma_app::locale() == comma_i18n::Locale::ZhCn, "the choice shown while it waits")
+  r.answer("PATCH", SG_PROFILE, 409, "{\"error\":{\"code\":\"conflict\"}}")
+  debug_assert(r.host.core.profile_writing(), "the picture still uploading")
+  debug_assert(comma_app::locale() == comma_i18n::Locale::En, "back to the saved English at once")
+  debug_assert(r.says(comma_app::msg("settings_profile_save_failed")), "the refusal said in English")
   r.t.dispose()
 }

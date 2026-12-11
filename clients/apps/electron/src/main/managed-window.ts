@@ -2,9 +2,9 @@ type ManagedWindowId = string;
 type ManagedWindowRole =
   | "site-permission-menu"
   | "meeting-recorder-window"
-  | "dev-workbench"
   | "main-window"
-  | "onboarding-window";
+  | "onboarding-window"
+  | "proactive-preview-window";
 
 /** The window's page, as far as its loads are concerned. */
 interface ManagedWebContentsLike {

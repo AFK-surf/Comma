@@ -38,7 +38,7 @@ fn pi_kind(h : FakeHost) -> String {
 fn pi_view(h : FakeHost) -> PluginInstallView {
   match h.core.plugin_install() {
     Some(i) => i
-    None => PluginInstallView::{ plugin: "", name: "", installed: false, kind: "", reconnect: false, setup: None, pending: false, refused: "", url: "", step: "" }
+    None => PluginInstallView::{ workspace: "", request: 0, plugin: "", name: "", installed: false, kind: "", reconnect: false, setup: None, pending: false, refused: "", url: "", step: "" }
   }
 }
 
@@ -58,67 +58,69 @@ fn pi_set(h : FakeHost, what : String) -> String {
 
 fn pi_notices(h : FakeHost) -> String {
   let out : Array[String] = []
-  for n in h.core.take_plugin_install_notices() {
-    out.push(n.kind + ":" + n.plugin + ":" + n.reason + ":" + n.message)
+  for n in h.core.take_plugin_notices() {
+    if n.kind.starts_with("scan_") {
+      out.push(n.kind + ":" + n.plugin + ":" + n.reason + ":" + n.message)
+    }
   }
   out.join(",")
 }
 
 test "plugins install: a plugin asking for an API key waits for it, sends it as config_values, says a refusal in the form" {
   let h = pi_host(["x-twitter"])
-  h.cmd(CoreCmd::SetPluginEnabled("x-twitter", true))
+  h.cmd(CoreCmd::InstallPlugin(plugin_ask("ws_1", "x-twitter")))
   debug_assert(lv_body(h, "POST", pi_path("x-twitter")) == "{\"contract\":\"unified_v1\"}", "installed with nothing")
   let setup = ",\"configuration\":{\"key\":\"K\",\"label\":\"API key\",\"helpUrl\":\"https://developer.x.example/keys\"}"
   debug_assert(h.respond("POST", pi_path("x-twitter"), 200, pi_answer("x-twitter", false, setup)), "asks for its key")
   let i = pi_view(h)
   debug_assert(i.kind == "credentials" && i.plugin == "x-twitter" && !i.installed && !i.pending, "the form: \{i.kind}")
   debug_assert(pi_set(h, "label") == "API key", "named by its label")
-  h.cmd(CoreCmd::SubmitPluginCredentials("x-twitter", "abc"))
+  h.cmd(CoreCmd::SubmitPluginCredentials("ws_1", "x-twitter", pi_view(h).request, "abc"))
   debug_assert(lv_count(h, "POST", pi_path("x-twitter")) == 2, "sent")
   let body = h.sent[h.sent.length() - 1].req.body.unwrap_or("")
   debug_assert(body == "{\"contract\":\"unified_v1\",\"config_values\":{\"K\":\"abc\"}}", body)
   debug_assert(pi_view(h).pending && h.core.plugins().plugins[0].activity == "installing", "waits while it is sent")
   // (a second press while it is sent asks nothing)
-  h.cmd(CoreCmd::SubmitPluginCredentials("x-twitter", "abc"))
+  h.cmd(CoreCmd::SubmitPluginCredentials("ws_1", "x-twitter", pi_view(h).request, "abc"))
   debug_assert(lv_count(h, "POST", pi_path("x-twitter")) == 2, "once")
   debug_assert(h.respond("POST", pi_path("x-twitter"), 422, "{\"error\":\"plugin_credential_rejected\"}"), "refused")
   let r = pi_view(h)
   debug_assert(r.kind == "credentials" && !r.pending && r.refused == "credential_rejected", "said in the form: \{r.refused}")
-  h.cmd(CoreCmd::SubmitPluginCredentials("x-twitter", "good"))
+  h.cmd(CoreCmd::SubmitPluginCredentials("ws_1", "x-twitter", pi_view(h).request, "good"))
   debug_assert(h.respond("POST", pi_path("x-twitter"), 200, pi_answer("x-twitter", true, "")), "taken")
   debug_assert(h.core.plugin_install().is_none() && h.core.plugins().plugins[0].plugin.installed, "installed, the form gone")
 }
 
 test "plugins install: still.fail's connect line is shown to copy; Done has its stations read again" {
   let h = pi_host(["stillfail"])
-  h.cmd(CoreCmd::SetPluginEnabled("stillfail", true))
+  h.cmd(CoreCmd::InstallPlugin(plugin_ask("ws_1", "stillfail")))
   let setup = ",\"configuration\":{\"key\":\"line\",\"label\":\"Connect command\",\"helpUrl\":\"https://still.example/help\",\"format\":\"show\",\"value\":\"stillfail connect xyz\"}"
   debug_assert(h.respond("POST", pi_path("stillfail"), 200, pi_answer("stillfail", true, setup)), "the line")
   let i = pi_view(h)
   debug_assert(i.kind == "show" && pi_set(h, "value") == "stillfail connect xyz", "shown: \{i.kind}")
   let stations = "/v1/comma/workspaces/ws_1/plugins/stillfail/stillfail-stations"
   let before = lv_count(h, "GET", stations)
-  h.cmd(CoreCmd::ClosePluginCredentials)
+  h.cmd(CoreCmd::ClosePluginCredentials("ws_1", pi_view(h).plugin, pi_view(h).request))
   debug_assert(h.core.plugin_install().is_none(), "Done closes it")
   debug_assert(lv_count(h, "GET", stations) == before + 1, "and reads its stations once")
 }
 
 test "plugins install: Colab's code is pasted back with its attempt; a refusal names a new attempt the next paste uses" {
   let h = pi_host(["google-colab"])
-  h.cmd(CoreCmd::SetPluginEnabled("google-colab", true))
+  h.cmd(CoreCmd::InstallPlugin(plugin_ask("ws_1", "google-colab")))
   let setup = fn(attempt : String, error : String) -> String {
     ",\"configuration\":{\"key\":\"code\",\"label\":\"Authorization code\",\"helpUrl\":\"https://accounts.google.example/o/oauth2/auth?" + attempt + "\",\"format\":\"oauth_code\",\"attemptId\":\"" + attempt + "\"" + (if error == "" { "" } else { ",\"error\":\"" + error + "\"" }) + "}"
   }
   debug_assert(h.respond("POST", pi_path("google-colab"), 200, pi_answer("google-colab", false, setup("a1", ""))), "the sign-in")
   let i = pi_view(h)
   debug_assert(i.kind == "oauth_code" && pi_set(h, "attempt") == "a1", "the code asked for: \{i.kind}")
-  h.cmd(CoreCmd::SubmitPluginCredentials("google-colab", "4/xyz"))
+  h.cmd(CoreCmd::SubmitPluginCredentials("ws_1", "google-colab", pi_view(h).request, "4/xyz"))
   let body = h.sent[h.sent.length() - 1].req.body.unwrap_or("")
   debug_assert(body == "{\"contract\":\"unified_v1\",\"config_values\":{\"code\":\"4/xyz\"},\"attempt_id\":\"a1\"}", body)
   debug_assert(h.respond("POST", pi_path("google-colab"), 200, pi_answer("google-colab", false, setup("a2", "That code did not work"))), "refused with a new attempt")
   let r = pi_view(h)
   debug_assert(r.kind == "oauth_code" && !r.pending && pi_set(h, "attempt") == "a2" && pi_set(h, "error") == "That code did not work", "the new attempt, and why")
-  h.cmd(CoreCmd::SubmitPluginCredentials("google-colab", "4/abc"))
+  h.cmd(CoreCmd::SubmitPluginCredentials("ws_1", "google-colab", pi_view(h).request, "4/abc"))
   let again = h.sent[h.sent.length() - 1].req.body.unwrap_or("")
   debug_assert(again.contains("\"attempt_id\":\"a2\""), again)
   debug_assert(h.respond("POST", pi_path("google-colab"), 200, pi_answer("google-colab", true, "")) && h.core.plugin_install().is_none(), "connected")
@@ -131,19 +133,19 @@ test "plugins install: Colab's reconnect asks for a new code as a reconnect, sen
   let setup = fn(attempt : String) -> String {
     ",\"configuration\":{\"key\":\"GOOGLE_COLAB_AUTH_CODE\",\"label\":\"Authorization code\",\"helpUrl\":\"https://accounts.google.example/o/oauth2/auth?" + attempt + "\",\"format\":\"oauth_code\",\"attemptId\":\"" + attempt + "\"}"
   }
-  h.cmd(CoreCmd::ReauthorizePluginSource("google-colab", "google-colab-oauth", Some("bind_1")))
+  h.cmd(CoreCmd::ReauthorizePlugin(PluginAsk::{ ..plugin_ask("ws_1", "google-colab"), connection: "google-colab-oauth", binding: "bind_1" }))
   debug_assert(lv_body(h, "POST", at) == "{\"connection_id\":\"google-colab-oauth\",\"binding_id\":\"bind_1\"}", "asked")
   debug_assert(h.respond("POST", at, 200, pi_answer("google-colab", true, setup("r1"))), "a new sign-in")
   let i = pi_view(h)
   debug_assert(i.kind == "oauth_code" && i.reconnect && pi_set(h, "attempt") == "r1", "the code asked for, as a reconnect: \{i.kind} \{i.reconnect}")
-  h.cmd(CoreCmd::SubmitPluginCredentials("google-colab", "4/xyz"))
+  h.cmd(CoreCmd::SubmitPluginCredentials("ws_1", "google-colab", pi_view(h).request, "4/xyz"))
   let body = h.sent[h.sent.length() - 1].req.body.unwrap_or("")
   debug_assert(body == "{\"connection_id\":\"google-colab-oauth\",\"binding_id\":\"bind_1\",\"attempt_id\":\"r1\",\"config_values\":{\"GOOGLE_COLAB_AUTH_CODE\":\"4/xyz\"}}", body)
   debug_assert(pi_view(h).pending && lv_count(h, "POST", pi_path("google-colab")) == 0, "sent to reauthorize, never to install")
   debug_assert(h.respond("POST", at, 422, "{\"error\":\"wrong_google_account\"}"), "refused")
   let r = pi_view(h)
   debug_assert(r.kind == "oauth_code" && r.reconnect && !r.pending && r.refused == "credential_rejected", "said in the form: \{r.refused}")
-  h.cmd(CoreCmd::SubmitPluginCredentials("google-colab", "4/abc"))
+  h.cmd(CoreCmd::SubmitPluginCredentials("ws_1", "google-colab", pi_view(h).request, "4/abc"))
   let reads = lv_count(h, "GET", "/v1/comma/workspaces/ws_1/plugins/google-colab/personal-sources")
   debug_assert(h.respond("POST", at, 200, "{\"plugin\":" + pi_plugin("google-colab", true) + ",\"authorization\":null,\"reauthorized\":true}"), "reconnected")
   debug_assert(h.core.plugin_install().is_none(), "the form gone")
@@ -159,7 +161,7 @@ fn pi_waiting(url : String, token : String, rest~ : String = "") -> String {
 // (Feishu installed by its scan: its code shown, asked at 5 s with the registration)
 fn pi_scanning() -> FakeHost {
   let h = pi_host(["feishu", "github"])
-  h.cmd(CoreCmd::SetPluginEnabled("feishu", true))
+  h.cmd(CoreCmd::InstallPlugin(plugin_ask("ws_1", "feishu")))
   debug_assert(h.respond("POST", pi_path("feishu"), 200, pi_answer("feishu", false, pi_waiting("https://open.feishu.example/scan/1", "t1"))), "the scan")
   h
 }
@@ -181,8 +183,6 @@ test "plugins install: a scan's code is shown and asked at its interval with its
   debug_assert(lv_count(h, "POST", pi_path("feishu")) == 2, "slowed to 10 s")
   h.advance(1L)
   debug_assert(h.sent[h.sent.length() - 1].req.body.unwrap_or("").contains("\"registration\":\"t2\""), "the new registration")
-  // (the pages left: a scan goes on at its interval)
-  h.cmd(CoreCmd::PluginsShown(false))
   // (made: the member's own sign-in with the app, in the same dialog)
   debug_assert(h.respond("POST", pi_path("feishu"), 200, pi_answer("feishu", true, pi_waiting("https://open.feishu.example/member/1", "m1", rest=",\"step\":\"member\""))), "the member's step")
   let m = pi_view(h)
@@ -231,14 +231,14 @@ test "plugins install: a scan ends after 3 failed checks in a row, at its end, r
   // (its Cancel: no check after, nothing said, an answer late changes nothing)
   let c = pi_scanning()
   c.advance(5000L)
-  c.cmd(CoreCmd::CancelPluginInstall("feishu"))
+  c.cmd(CoreCmd::CancelPluginInstall("ws_1", "feishu", None))
   debug_assert(c.core.plugin_install().is_none() && c.core.plugins().plugins[0].activity == "idle", "let go")
   debug_assert(c.respond("POST", pi_path("feishu"), 200, pi_answer("feishu", false, pi_waiting("https://open.feishu.example/scan/1", "t9"))), "late")
   c.advance(60000L)
   debug_assert(lv_count(c, "POST", pi_path("feishu")) == 2 && c.core.plugin_install().is_none() && pi_notices(c) == "", "nothing more")
   // (refused before it began: said as a scan that failed)
   let b = pi_host(["lark"])
-  b.cmd(CoreCmd::SetPluginEnabled("lark", true))
+  b.cmd(CoreCmd::InstallPlugin(plugin_ask("ws_1", "lark")))
   debug_assert(b.respond("POST", pi_path("lark"), 200, pi_answer("lark", false, ",\"registration\":{\"state\":\"failed\",\"error\":\"member_not_in_directory\",\"step\":\"member\"}")), "refused")
   debug_assert(b.core.plugin_install().is_none() && pi_notices(b) == "scan_member_failed:lark::member_not_in_directory", "never in silence")
 }
@@ -281,7 +281,7 @@ test "plugins catalog: the Mac apps' row uninstalled from its own page: uninstal
     }
   }
   debug_assert(row().plugin.installed && row().activity == "idle", "installed")
-  h.cmd(CoreCmd::SetPluginEnabled("mac-apps", false))
+  h.cmd(CoreCmd::UninstallPlugin("ws_1", "mac-apps"))
   debug_assert(row().activity == "uninstalling", "uninstalling: " + row().activity)
   debug_assert(h.respond("DELETE", "/v1/comma/workspaces/ws_1/plugins/mac-apps", 200, pi_answer("mac-apps", false, "")), "taken out")
   debug_assert(!row().plugin.installed && row().activity == "idle", "off")
@@ -306,11 +306,11 @@ test "plugins install: a reconnect begun while another's code is out keeps its f
   let h = pi_host(["google-colab"])
   let at = "/v1/comma/workspaces/ws_1/plugins/google-colab/reauthorize"
   let setup = fn(attempt : String) -> String { ",\"configuration\":{\"key\":\"GOOGLE_COLAB_AUTH_CODE\",\"label\":\"Authorization code\",\"helpUrl\":\"https://accounts.example.test/start\",\"format\":\"oauth_code\",\"attemptId\":\"" + attempt + "\"}" }
-  h.cmd(CoreCmd::ReauthorizePluginSource("google-colab", "source-a", Some("a")))
+  h.cmd(CoreCmd::ReauthorizePlugin(PluginAsk::{ ..plugin_ask("ws_1", "google-colab"), connection: "source-a", binding: "a" }))
   debug_assert(h.respond("POST", at, 200, pi_answer("google-colab", true, setup("first"))), "start A")
-  h.cmd(CoreCmd::SubmitPluginCredentials("google-colab", "demo"))
+  h.cmd(CoreCmd::SubmitPluginCredentials("ws_1", "google-colab", pi_view(h).request, "demo"))
   debug_assert(pi_view(h).pending, "A submitted")
-  h.cmd(CoreCmd::ReauthorizePluginSource("google-colab", "source-b", Some("b")))
+  h.cmd(CoreCmd::ReauthorizePlugin(PluginAsk::{ ..plugin_ask("ws_1", "google-colab"), connection: "source-b", binding: "b" }))
   debug_assert(h.respond("POST", at, 422, "{\"error\":\"wrong_google_account\"}"), "A refused")
   debug_assert(h.respond("POST", at, 200, pi_answer("google-colab", true, setup("second"))), "B returns")
   debug_assert(pi_set(h, "attempt") == "second", "new reconnect should own the form")

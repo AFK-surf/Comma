@@ -120,7 +120,7 @@ defmodule SalixIM.LarkSuiteWhitelistRequestsTest do
       SystemsRuntime.get_env(:salix_im, :lark_api_base_url)
     }
 
-    api_base = BanditServer.serve!(API, SystemsRuntime.Proc.self()) <> "/open-apis"
+    api_base = BanditServer.serve_plug!(API, SystemsRuntime.Proc.self()) <> "/open-apis"
     SystemsRuntime.put_env(:salix_im, :feishu_api_base_url, api_base)
     SystemsRuntime.put_env(:salix_im, :lark_api_base_url, api_base)
     SalixIM.Provider.Feishu.API.reset_token_cache()
@@ -832,7 +832,10 @@ defmodule SalixIM.LarkSuiteWhitelistRequestsTest do
             press(@lead, "om_to_" <> @lead, cards[@lead].values["approve"], "ev_gone")
           )
 
-        refute Map.has_key?(shown(answer), "card")
+        case answer do
+          {:ok, body} when is_map(body) -> refute Map.has_key?(body, "card")
+          {:error, {:ignored, :group_not_found}} -> :ok
+        end
       end
     end
 

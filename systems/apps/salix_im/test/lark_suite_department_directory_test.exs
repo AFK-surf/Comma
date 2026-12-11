@@ -103,7 +103,7 @@ defmodule SalixIM.LarkSuiteDepartmentDirectoryTest do
       SystemsRuntime.get_env(:salix_im, :lark_api_base_url)
     }
 
-    api_base = BanditServer.serve!(FakeAPI, agent) <> "/open-apis"
+    api_base = BanditServer.serve_plug!(FakeAPI, agent) <> "/open-apis"
     SystemsRuntime.put_env(:salix_im, :feishu_api_base_url, api_base)
     SystemsRuntime.put_env(:salix_im, :lark_api_base_url, api_base)
     Feishu.API.reset_token_cache()

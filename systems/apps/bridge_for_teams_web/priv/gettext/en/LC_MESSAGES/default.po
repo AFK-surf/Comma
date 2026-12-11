@@ -1277,6 +1277,10 @@ msgid ""
 "The message text could not be revealed: the access record failed to write."
 msgstr ""
 
+#: lib/bridge_for_teams_web/controllers/dashboard_triage.ex:298
+msgid "Slack Triage does not watch an AI colleague's channels. They are watched once this organization moves to group triage."
+msgstr ""
+
 #: lib/bridge_for_teams_web/controllers/dashboard_triage.ex:279
 msgid "This organization is not connected to Salix yet."
 msgstr ""
@@ -3223,4 +3227,48 @@ msgstr ""
 
 #: lib/bridge_for_teams_web/controllers/dashboard_data_policy.ex
 msgid "Departments could not be read from Feishu or Lark right now. Check the app's Contacts permissions and data range in Swarm Connections, then try again."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_operators.ex
+msgid "Only an admin of this Agent Swarm can change this AI colleague."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_operators.ex
+msgid "Ask an organization owner to create an Agent Swarm."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_operators.ex
+msgid "You have reached the number of Agent Swarms you can create."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_operators.ex
+msgid "Check the highlighted field."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_operators.ex
+msgid "Nothing to change."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_operators.ex
+msgid "This Agent Swarm already has a lead. Remove that lead first."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_operators.ex
+msgid "Couldn't create the AI colleague."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_operators.ex
+msgid "AI colleague not found."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_operators.ex
+msgid "The AI colleague could not be reached. Try again later."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_operators.ex
+msgid "Could not save the AI colleague. Please try again."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_operators.ex
+msgid "Someone else changed this AI colleague. Reload and try again."
 msgstr ""

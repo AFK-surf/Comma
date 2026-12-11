@@ -1,0 +1,392 @@
+// An install or a reconnect is the core's from its press to the browser's sign-in (`plugins.test.ts` at 02238f8dac,
+// "the one install"): it goes on whatever page shows or workspace the app works in, until its own end. Two presses of
+// one plugin, the sign-in's end and a new attempt's, a cancel by its state, a window come to the front, the fields each
+// request carries, and a server from before the one install.
+
+import "json"
+
+let PA_AT : String = "/v1/comma/workspaces/ws_1/plugins"
+
+fn pa_install(id : String) -> String {
+  PA_AT + "/" + id + "/install"
+}
+
+fn pa_reauth(id : String) -> String {
+  PA_AT + "/" + id + "/reauthorize"
+}
+
+// (an answer with a sign-in in the browser: its state, and its page unless "")
+fn pa_waits(id : String, installed : Bool, state : String, page~ : String = "") -> String {
+  let url = if page == "" { "" } else { ",\"authorizationUrl\":\"" + page + "\"" }
+  "{\"plugin\":" + lv_plugin(id, installed) + ",\"authorization\":{\"state\":\"" + state + "\"" + url + "}}"
+}
+
+fn pa_done(id : String, reauthorized~ : Bool = false) -> String {
+  "{\"plugin\":" + lv_plugin(id, true) + ",\"authorization\":null" + (if reauthorized { ",\"reauthorized\":true" } else { "" }) + "}"
+}
+
+// Every body sent to `path` (exactly), oldest first, answered or not.
+fn pa_bodies(h : FakeHost, method : String, path : String) -> Array[String] {
+  let out : Array[String] = []
+  for r in h.sent {
+    if r.req.method == method && r.req.path == path {
+      out.push(r.req.body.unwrap_or(""))
+    }
+  }
+  out
+}
+
+// Each install's or check's attempt, as plugins.test.ts:955 reads them: "new" for an install, else the state checked.
+fn pa_states(h : FakeHost, path : String) -> String {
+  let out : Array[String] = []
+  for b in pa_bodies(h, "POST", path) {
+    match json::parse(b) {
+      Ok(v) => out.push(v.get_str("authorization_state").unwrap_or("new"))
+      Err(_) => out.push("?")
+    }
+  }
+  out.join(",")
+}
+
+fn pa_told(h : FakeHost) -> String {
+  let out : Array[String] = []
+  for n in h.core.take_plugin_notices() {
+    out.push(n.kind + ":" + n.workspace + ":" + n.plugin + ":" + n.origin + ":" + n.reason + ":" + n.message)
+  }
+  out.join(",")
+}
+
+fn pa_attempt(h : FakeHost) -> String {
+  match h.core.plugin_attempt() {
+    Some(a) => a.workspace + ":" + a.plugin + ":" + a.state + ":" + a.page
+    None => ""
+  }
+}
+
+test "plugins attempt: Add pressed again while one waits on the browser starts a new install; the old attempt is not checked again" {
+  // (plugins.test.ts:936; no page read the catalog: an install needs none)
+  let h = lv_host()
+  h.cmd(CoreCmd::InstallPlugin(plugin_ask("ws_1", "linear")))
+  debug_assert(h.respond("POST", pa_install("linear"), 200, pa_waits("linear", false, "attempt-1")), "the first")
+  h.advance(1000L)
+  h.cmd(CoreCmd::InstallPlugin(plugin_ask("ws_1", "linear")))
+  debug_assert(h.respond("POST", pa_install("linear"), 200, pa_waits("linear", false, "attempt-2")), "the second")
+  h.advance(2100L)
+  debug_assert(pa_states(h, pa_install("linear")) == "new,new,attempt-2", pa_states(h, pa_install("linear")))
+}
+
+test "plugins attempt: pressed again while its request is in flight, it is that one; a reconnect of another source replaces the one in flight" {
+  let h = lv_host()
+  h.cmd(CoreCmd::InstallPlugin(plugin_ask("ws_1", "linear")))
+  h.cmd(CoreCmd::InstallPlugin(plugin_ask("ws_1", "linear")))
+  h.cmd(CoreCmd::InstallPlugin(PluginAsk::{ ..plugin_ask("ws_1", "linear"), config_values: [("KEY", "v")].to_imm() }))
+  debug_assert(pa_bodies(h, "POST", pa_install("linear")).length() == 1, "one install in flight")
+  // (a reconnect of the same source: the one in flight; of another: it replaces it, and the first's answer is no one's)
+  let g = lv_host()
+  let gmail = PluginAsk::{ ..plugin_ask("ws_1", "google"), connection: "gmail-composio" }
+  let cal = PluginAsk::{ ..plugin_ask("ws_1", "google"), connection: "googlecalendar-composio" }
+  g.cmd(CoreCmd::ReauthorizePlugin(gmail))
+  g.cmd(CoreCmd::ReauthorizePlugin(gmail))
+  debug_assert(pa_bodies(g, "POST", pa_reauth("google")).length() == 1, "the same source once")
+  g.cmd(CoreCmd::ReauthorizePlugin(cal))
+  debug_assert(pa_bodies(g, "POST", pa_reauth("google")).length() == 2, "another source asked")
+  debug_assert(g.respond("POST", pa_reauth("google"), 200, pa_waits("google", true, "gmail-1", page="https://connect.example/gmail")), "the first answers late")
+  debug_assert(pa_attempt(g) == "" && pa_told(g) == "", "its answer is no one's")
+  debug_assert(g.respond("POST", pa_reauth("google"), 200, pa_waits("google", true, "cal-1", page="https://connect.example/cal")), "the second")
+  debug_assert(pa_attempt(g) == "ws_1:google:cal-1:https://connect.example/cal", pa_attempt(g))
+}
+
+test "plugins attempt: the same attempt keeps its end; a new attempt has 120 s of its own and its page, however many follow" {
+  // (the same state answered: given up at 120 s, said once with its workspace and origin)
+  let h = lv_host()
+  h.cmd(CoreCmd::InstallPlugin(plugin_ask("ws_1", "github", origin="onboarding")))
+  debug_assert(h.respond("POST", pa_install("github"), 200, pa_waits("github", false, "st_1")), "waits")
+  let mut at = 0L
+  while at < 118000L {
+    h.advance(2000L)
+    at += 2000L
+    let _ = h.respond("POST", pa_install("github"), 200, pa_waits("github", false, "st_1"))
+  }
+  debug_assert(pa_attempt(h) == "ws_1:github:st_1:", "waited on until its end")
+  h.advance(2000L)
+  debug_assert(pa_attempt(h) == "" && pa_told(h) == "authorization_timed_out:ws_1:github:onboarding::", "given up at 120 s")
+  // (the next account's attempt, each with its own page and 120 s: twelve of them, 100 s each, then done)
+  let g = lv_host()
+  g.cmd(CoreCmd::InstallPlugin(plugin_ask("ws_1", "google")))
+  debug_assert(g.respond("POST", pa_install("google"), 200, pa_waits("google", false, "a0", page="https://google.example/a0")), "the first page")
+  for n in 0..<12 {
+    let i = n + 1
+    let mut held = 0L
+    while held < 98000L {
+      g.advance(2000L)
+      held += 2000L
+      let _ = g.respond("POST", pa_install("google"), 200, pa_waits("google", false, "a\{n}"))
+    }
+    g.advance(2000L)
+    let _ = g.respond("POST", pa_install("google"), 200, pa_waits("google", false, "a\{i}", page="https://google.example/a\{i}"))
+    debug_assert(pa_attempt(g) == "ws_1:google:a\{i}:https://google.example/a\{i}", "attempt \{i}: " + pa_attempt(g))
+  }
+  g.advance(2000L)
+  debug_assert(g.respond("POST", pa_install("google"), 200, pa_done("google")), "the last done")
+  debug_assert(pa_attempt(g) == "" && pa_told(g) == "", "installed, nothing said")
+}
+
+test "plugins attempt: it goes on in another workspace and on no page; what it ends with is said there" {
+  // (the catalog of ws_1 read, then the app moves to ws_2: ws_1's sign-in is still checked and kept in ws_1's catalog)
+  let h = lv_host()
+  h.cmd(CoreCmd::OpenPlugins)
+  debug_assert(h.respond("GET", PA_AT, 200, "{\"data\":[" + lv_plugin("github", false) + "]}"), "ws_1's catalog")
+  h.cmd(CoreCmd::InstallPlugin(plugin_ask("ws_1", "github")))
+  debug_assert(h.respond("POST", pa_install("github"), 200, pa_waits("github", false, "st_1", page="https://github.example/a")), "waits")
+  h.cmd(CoreCmd::SelectWorkspace("ws_2"))
+  h.cmd(CoreCmd::OpenPlugins)
+  h.advance(2000L)
+  debug_assert(pa_states(h, pa_install("github")) == "new,st_1", "checked from ws_2")
+  debug_assert(h.respond("POST", pa_install("github"), 200, pa_done("github")), "done in the browser")
+  debug_assert(pa_attempt(h) == "", "over")
+  let kept = match h.store.get("acct:u_1:plugins:ws_1") {
+    Some(v) => v
+    None => ""
+  }
+  debug_assert(kept.contains("\"installed\":true"), "ws_1's kept catalog has it: " + kept)
+  // (given up in ws_2: said with ws_1's name)
+  let g = lv_host()
+  g.cmd(CoreCmd::InstallPlugin(plugin_ask("ws_1", "github")))
+  debug_assert(g.respond("POST", pa_install("github"), 200, pa_waits("github", false, "st_1")), "waits")
+  g.cmd(CoreCmd::SelectWorkspace("ws_2"))
+  g.advance(121000L)
+  debug_assert(pa_told(g).starts_with("authorization_timed_out:ws_1:github:"), "said")
+}
+
+test "plugins attempt: a window come to the front checks the sign-in at once, one check in flight; a scan keeps its interval" {
+  // (plugins.test.ts:1142)
+  let h = lv_host()
+  h.cmd(CoreCmd::InstallPlugin(plugin_ask("ws_1", "linear")))
+  debug_assert(h.respond("POST", pa_install("linear"), 200, pa_waits("linear", false, "attempt-1", page="https://linear.example/a")), "waits")
+  h.cmd(CoreCmd::CheckPluginAuthorization)
+  h.cmd(CoreCmd::CheckPluginAuthorization)
+  debug_assert(pa_states(h, pa_install("linear")) == "new,attempt-1", "checked at once, once: " + pa_states(h, pa_install("linear")))
+  // (plugins.test.ts:1164: the attempt over, unfinished: nothing more is checked)
+  debug_assert(h.respond("POST", pa_install("linear"), 200, "{\"plugin\":" + lv_plugin("linear", false) + ",\"authorization\":null}"), "the page closed")
+  h.cmd(CoreCmd::CheckPluginAuthorization)
+  h.advance(4100L)
+  debug_assert(pa_bodies(h, "POST", pa_install("linear")).length() == 2, "nothing more")
+  // A scan is asked at its platform's interval only.
+  let g = lv_host()
+  g.cmd(CoreCmd::InstallPlugin(plugin_ask("ws_1", "feishu")))
+  debug_assert(g.respond("POST", pa_install("feishu"), 200, "{\"plugin\":" + lv_plugin("feishu", false) + ",\"authorization\":null,\"registration\":{\"state\":\"waiting\",\"url\":\"https://open.feishu.example/s\",\"intervalS\":5,\"expiresInS\":60,\"token\":\"t1\"}}"), "a scan")
+  g.cmd(CoreCmd::CheckPluginAuthorization)
+  debug_assert(pa_bodies(g, "POST", pa_install("feishu")).length() == 1, "not asked sooner")
+}
+
+test "plugins attempt: a check in flight at its end is let go, and it is given up then" {
+  // (plugins.test.ts:1285)
+  let h = lv_host()
+  h.cmd(CoreCmd::InstallPlugin(plugin_ask("ws_1", "linear")))
+  debug_assert(h.respond("POST", pa_install("linear"), 200, pa_waits("linear", false, "attempt-1")), "waits")
+  let mut at = 0L
+  while at < 110000L {
+    h.advance(2000L)
+    at += 2000L
+    let _ = h.respond("POST", pa_install("linear"), 200, pa_waits("linear", false, "attempt-1"))
+  }
+  h.advance(2000L)
+  debug_assert(h.has_request("POST", pa_install("linear")), "a check that hangs")
+  h.advance(8000L)
+  debug_assert(pa_attempt(h) == "" && pa_told(h).starts_with("authorization_timed_out:ws_1:linear:"), "given up at 120 s")
+  let _ = h.respond("POST", pa_install("linear"), 200, pa_done("linear"))
+  h.advance(10000L)
+  debug_assert(pa_attempt(h) == "" && pa_told(h) == "" && !h.has_request("POST", pa_install("linear")), "its late answer is no one's, nothing more asked")
+}
+
+test "plugins attempt: a cancel lets the request and the sign-in go without a word; with a state, only that attempt" {
+  // (plugins.test.ts:1024)
+  let h = lv_host()
+  h.cmd(CoreCmd::OpenPlugins)
+  debug_assert(h.respond("GET", PA_AT, 200, "{\"data\":[" + lv_plugin("github", false) + "]}"), "catalog")
+  h.cmd(CoreCmd::InstallPlugin(plugin_ask("ws_1", "github")))
+  debug_assert(h.core.plugins().plugins[0].activity == "installing", "installing")
+  h.cmd(CoreCmd::CancelPluginInstall("ws_1", "github", None))
+  debug_assert(h.core.plugins().plugins[0].activity == "idle", "let go")
+  debug_assert(h.respond("POST", pa_install("github"), 200, pa_waits("github", false, "st_1", page="https://github.example/a")), "answered late")
+  debug_assert(pa_attempt(h) == "" && pa_told(h) == "", "nothing waited on, nothing said")
+  // (plugins.test.ts:2521: a stale state's cancel keeps the newer reconnect; its own lets it go at the server)
+  let g = lv_host()
+  g.cmd(CoreCmd::ReauthorizePlugin(PluginAsk::{ ..plugin_ask("ws_1", "google"), connection: "gmail-composio" }))
+  debug_assert(g.respond("POST", pa_reauth("google"), 200, pa_waits("google", true, "gmail-1", page="https://connect.example/gmail")), "gmail's page")
+  g.cmd(CoreCmd::ReauthorizePlugin(PluginAsk::{ ..plugin_ask("ws_1", "google"), connection: "googlecalendar-composio" }))
+  debug_assert(g.respond("POST", pa_reauth("google"), 200, pa_waits("google", true, "cal-1", page="https://connect.example/cal")), "calendar's page")
+  g.cmd(CoreCmd::CancelPluginInstall("ws_1", "google", Some("gmail-1")))
+  debug_assert(pa_bodies(g, "POST", PA_AT + "/google/personal-sources/cancel").length() == 0 && pa_attempt(g).contains(":cal-1:"), "calendar still waited on")
+  g.cmd(CoreCmd::CheckPluginAuthorization)
+  debug_assert(g.respond("POST", pa_reauth("google"), 200, pa_done("google", reauthorized=true)), "calendar done")
+  debug_assert(pa_told(g) == "reauthorized:ws_1:google:plugins::googlecalendar-composio", "said")
+  g.cmd(CoreCmd::ReauthorizePlugin(PluginAsk::{ ..plugin_ask("ws_1", "google"), connection: "googlecalendar-composio" }))
+  debug_assert(g.respond("POST", pa_reauth("google"), 200, pa_waits("google", true, "cal-2", page="https://connect.example/cal2")), "again")
+  g.cmd(CoreCmd::CancelPluginInstall("ws_1", "google", Some("cal-2")))
+  let let_go = pa_bodies(g, "POST", PA_AT + "/google/personal-sources/cancel")
+  debug_assert(let_go.length() == 1 && let_go[0] == "{\"state\":\"cal-2\"}" && pa_attempt(g) == "", "let go at the server")
+  g.advance(10000L)
+  debug_assert(pa_bodies(g, "POST", pa_reauth("google")).length() == 4, "and checked no more")
+}
+
+test "plugins attempt: a reconnect says it reconnected once the server verified it, and nothing when it was abandoned" {
+  // (plugins.test.ts:2226)
+  for verified in [true, false] {
+    let h = lv_host()
+    h.cmd(CoreCmd::ReauthorizePlugin(PluginAsk::{ ..plugin_ask("ws_1", "google"), connection: "gmail-composio" }))
+    debug_assert(h.respond("POST", pa_reauth("google"), 200, pa_waits("google", true, "reauth-1", page="https://connect.example/gmail")), "its page")
+    h.cmd(CoreCmd::CheckPluginAuthorization)
+    let check = pa_bodies(h, "POST", pa_reauth("google"))
+    debug_assert(check[1] == "{\"connection_id\":\"gmail-composio\",\"authorization_state\":\"reauth-1\",\"verify_only\":true}", check[1])
+    debug_assert(h.respond("POST", pa_reauth("google"), 200, if verified { pa_done("google", reauthorized=true) } else { pa_done("google") }), "over")
+    let said = pa_told(h)
+    debug_assert(said == (if verified { "reauthorized:ws_1:google:plugins::gmail-composio" } else { "" }), said)
+    debug_assert(h.has_request("GET", PA_AT + "/google/personal-sources"), "its sources read again")
+  }
+}
+
+test "plugins attempt: each request carries every field it was given, and only those" {
+  // (plugins.ts:1171-1199; plugins.test.ts:2116, :2303)
+  let h = lv_host()
+  h.cmd(CoreCmd::InstallPlugin(PluginAsk::{ ..plugin_ask("ws_1", "mac-apps"), config_values: [("K", "v")].to_imm(), attempt_id: "at_1", mode: "add", device_id: "dev_1" }))
+  let install = pa_bodies(h, "POST", pa_install("mac-apps"))
+  debug_assert(install[0] == "{\"contract\":\"unified_v1\",\"config_values\":{\"K\":\"v\"},\"attempt_id\":\"at_1\",\"mode\":\"add\",\"device_id\":\"dev_1\"}", install[0])
+  h.cmd(CoreCmd::ReauthorizePlugin(PluginAsk::{ ..plugin_ask("ws_1", "google"), connection: "gmail-composio", binding: "bind_1", attempt_id: "at_2", mode: "repair", account: "ca_1", config_values: [("CODE", "4/x")].to_imm() }))
+  let reauth = pa_bodies(h, "POST", pa_reauth("google"))
+  debug_assert(reauth[0] == "{\"connection_id\":\"gmail-composio\",\"binding_id\":\"bind_1\",\"attempt_id\":\"at_2\",\"mode\":\"repair\",\"account_id\":\"ca_1\",\"config_values\":{\"CODE\":\"4/x\"}}", reauth[0])
+  h.cmd(CoreCmd::ReauthorizePlugin(PluginAsk::{ ..plugin_ask("ws_1", "colab"), binding: "bind_2" }))
+  debug_assert(pa_bodies(h, "POST", pa_reauth("colab"))[0] == "{\"binding_id\":\"bind_2\"}", "a binding alone")
+  h.cmd(CoreCmd::ReauthorizePlugin(plugin_ask("ws_1", "notion")))
+  debug_assert(pa_bodies(h, "POST", pa_reauth("notion")).length() == 0, "neither: refused (plugins.ts:482)")
+  // (another workspace's install: its own path, whatever workspace the app works in)
+  h.cmd(CoreCmd::InstallPlugin(plugin_ask("ws_team", "github")))
+  debug_assert(h.has_request("POST", "/v1/comma/workspaces/ws_team/plugins/github/install"), "the Team workspace's")
+}
+
+test "plugins attempt: a server from before the one install has its authorize step taken, and a check takes the install back" {
+  // (plugins.test.ts:1405)
+  let h = lv_host()
+  h.cmd(CoreCmd::OpenPlugins)
+  debug_assert(h.respond("GET", PA_AT, 200, "{\"data\":[" + lv_plugin("linear", false) + "]}"), "catalog")
+  h.cmd(CoreCmd::InstallPlugin(plugin_ask("ws_1", "linear")))
+  debug_assert(h.respond("POST", pa_install("linear"), 200, lv_plugin("linear", true)), "the plugin alone")
+  debug_assert(h.core.plugins().plugins[0].activity == "installing", "its authorize step under way")
+  debug_assert(h.respond("POST", PA_AT + "/linear/authorize", 200, "{\"state\":\"legacy-state\",\"authorizationUrl\":\"https://linear.example/authorize?state=legacy-state\"}"), "authorized")
+  let row = h.core.plugins().plugins[0]
+  debug_assert(!row.plugin.installed && row.activity == "authorizing", "shown as waiting on the browser")
+  debug_assert(pa_attempt(h) == "ws_1:linear:legacy-state:https://linear.example/authorize?state=legacy-state", pa_attempt(h))
+  // (plugins.test.ts:1429: a check would start another: the install is taken back)
+  h.advance(2000L)
+  debug_assert(h.respond("POST", pa_install("linear"), 200, lv_plugin("linear", true)), "the check, the plugin alone")
+  debug_assert(h.respond("POST", PA_AT + "/linear/authorize", 200, "{\"state\":\"replacement\"}"), "another authorize")
+  debug_assert(h.respond("DELETE", PA_AT + "/linear", 200, lv_plugin("linear", false)), "taken back")
+  let after = h.core.plugins().plugins[0]
+  debug_assert(!after.plugin.installed && after.activity == "idle" && pa_attempt(h) == "", "over")
+  // (nothing to connect: installed as it is; any other refusal takes the install back and is said)
+  let g = lv_host()
+  g.cmd(CoreCmd::InstallPlugin(plugin_ask("ws_1", "linear")))
+  debug_assert(g.respond("POST", pa_install("linear"), 200, lv_plugin("linear", true)), "the plugin alone")
+  debug_assert(g.respond("POST", PA_AT + "/linear/authorize", 400, "{\"error\":\"this plugin has no connectable data source\"}"), "nothing to connect")
+  debug_assert(pa_attempt(g) == "" && pa_told(g) == "" && !g.has_request("DELETE", PA_AT + "/linear"), "installed as it is")
+  g.cmd(CoreCmd::InstallPlugin(plugin_ask("ws_1", "linear")))
+  debug_assert(g.respond("POST", pa_install("linear"), 200, lv_plugin("linear", true)), "again")
+  debug_assert(g.respond("POST", PA_AT + "/linear/authorize", 500, "{\"error\":\"boom\"}"), "refused")
+  debug_assert(g.respond("DELETE", PA_AT + "/linear", 200, lv_plugin("linear", false)) && pa_told(g) == "install_failed:ws_1:linear:plugins:generic:", "taken back, then said")
+}
+
+test "plugins attempt: a server from before the one install: an authorize answer that comes after its install was let go takes nothing back" {
+  // (Electron interrupts the request's fiber on `#cancel` (plugins.ts:1505-1510): its `#legacyInstall` asks nothing more)
+  // (the reviewer's order first: the new install done before the old authorize answers)
+  let r = lv_host()
+  r.cmd(CoreCmd::InstallPlugin(plugin_ask("ws_1", "linear")))
+  debug_assert(r.respond("POST", pa_install("linear"), 200, lv_plugin("linear", true)), "the plugin alone")
+  r.cmd(CoreCmd::CancelPluginInstall("ws_1", "linear", None))
+  r.cmd(CoreCmd::InstallPlugin(plugin_ask("ws_1", "linear")))
+  debug_assert(r.respond("POST", pa_install("linear"), 200, pa_done("linear")), "the new install done")
+  debug_assert(r.respond("POST", PA_AT + "/linear/authorize", 500, "{\"error\":\"boom\"}"), "the old authorize refused, late")
+  debug_assert(!r.has_request("DELETE", PA_AT + "/linear") && pa_told(r) == "", "nothing taken back, nothing said")
+  let h = lv_host()
+  h.cmd(CoreCmd::InstallPlugin(plugin_ask("ws_1", "linear")))
+  debug_assert(h.respond("POST", pa_install("linear"), 200, lv_plugin("linear", true)), "the plugin alone")
+  h.cmd(CoreCmd::CancelPluginInstall("ws_1", "linear", None))
+  h.cmd(CoreCmd::InstallPlugin(plugin_ask("ws_1", "linear")))
+  debug_assert(h.respond("POST", PA_AT + "/linear/authorize", 500, "{\"error\":\"boom\"}"), "the old authorize refused, late")
+  debug_assert(!h.has_request("DELETE", PA_AT + "/linear") && pa_told(h) == "", "nothing taken back, nothing said")
+  debug_assert(h.respond("POST", pa_install("linear"), 200, pa_done("linear")), "the new install done")
+  debug_assert(!h.has_request("DELETE", PA_AT + "/linear") && pa_told(h) == "" && h.core.plugin_attempt().is_none(), "installed")
+  // (a check's authorize answered after its sign-in was let go: no take-back either)
+  let g = lv_host()
+  g.cmd(CoreCmd::InstallPlugin(plugin_ask("ws_1", "linear")))
+  debug_assert(g.respond("POST", pa_install("linear"), 200, pa_waits("linear", false, "st_1")), "waits")
+  g.advance(2000L)
+  debug_assert(g.respond("POST", pa_install("linear"), 200, lv_plugin("linear", true)), "the check, the plugin alone")
+  g.cmd(CoreCmd::CancelPluginInstall("ws_1", "linear", None))
+  debug_assert(g.respond("POST", PA_AT + "/linear/authorize", 200, "{\"state\":\"replacement\"}"), "its authorize, late")
+  debug_assert(!g.has_request("DELETE", PA_AT + "/linear"), "nothing taken back")
+}
+
+// (each request sent, in order: method and path below `PA_AT`)
+fn pa_order(h : FakeHost, from : Int) -> String {
+  let out : Array[String] = []
+  for i, r in h.sent {
+    if i >= from && r.req.path.starts_with(PA_AT) {
+      out.push(r.req.method + " " + r.req.path.slice(PA_AT.length(), r.req.path.length()))
+    }
+  }
+  out.join(", ")
+}
+
+test "plugins attempt: a server from before the one install: the take-back after a refused authorize holds the request until it answers" {
+  // (plugins.ts:1248-1252: taken back, then failed, inside the one request: a press meanwhile is the one under way)
+  let h = lv_host()
+  let from = h.sent.length()
+  h.cmd(CoreCmd::InstallPlugin(plugin_ask("ws_1", "linear")))
+  debug_assert(h.respond("POST", pa_install("linear"), 200, lv_plugin("linear", true)), "the plugin alone")
+  debug_assert(h.respond("POST", PA_AT + "/linear/authorize", 500, "{\"error\":\"boom\"}"), "authorize refused")
+  h.cmd(CoreCmd::InstallPlugin(plugin_ask("ws_1", "linear")))
+  debug_assert(pa_order(h, from) == "POST /linear/install, POST /linear/authorize, DELETE /linear", "no new install while taken back: " + pa_order(h, from))
+  debug_assert(pa_told(h) == "", "said once taken back")
+  debug_assert(h.respond("DELETE", PA_AT + "/linear", 200, lv_plugin("linear", false)), "taken back")
+  debug_assert(pa_told(h) == "install_failed:ws_1:linear:plugins:generic:", "then said")
+  h.cmd(CoreCmd::InstallPlugin(plugin_ask("ws_1", "linear")))
+  debug_assert(pa_order(h, from) == "POST /linear/install, POST /linear/authorize, DELETE /linear, POST /linear/install", pa_order(h, from))
+  // (let go while its take-back is out: the take-back was sent and is the server's; a press then installs anew, and the
+  // take-back's answer, late, changes nothing here: plugins.ts:1505-1514)
+  let g = lv_host()
+  let at = g.sent.length()
+  g.cmd(CoreCmd::InstallPlugin(plugin_ask("ws_1", "linear")))
+  debug_assert(g.respond("POST", pa_install("linear"), 200, lv_plugin("linear", true)), "the plugin alone")
+  debug_assert(g.respond("POST", PA_AT + "/linear/authorize", 500, "{\"error\":\"boom\"}"), "authorize refused")
+  g.cmd(CoreCmd::CancelPluginInstall("ws_1", "linear", None))
+  g.cmd(CoreCmd::InstallPlugin(plugin_ask("ws_1", "linear")))
+  debug_assert(pa_order(g, at) == "POST /linear/install, POST /linear/authorize, DELETE /linear, POST /linear/install", pa_order(g, at))
+  debug_assert(g.respond("DELETE", PA_AT + "/linear", 200, lv_plugin("linear", false)), "the take-back, late")
+  debug_assert(g.respond("POST", pa_install("linear"), 200, pa_waits("linear", false, "st_9", page="https://linear.example/9")), "the new install's page")
+  debug_assert(pa_told(g) == "" && pa_attempt(g) == "ws_1:linear:st_9:https://linear.example/9", "nothing said of the old one; the new one waits")
+}
+
+test "plugins attempt: what ends is told in the order it happened, a scan's end among the rest, none dropped" {
+  let h = lv_host()
+  h.cmd(CoreCmd::InstallPlugin(plugin_ask("ws_1", "feishu")))
+  debug_assert(h.respond("POST", pa_install("feishu"), 200, "{\"plugin\":" + lv_plugin("feishu", false) + ",\"authorization\":null,\"registration\":{\"state\":\"denied\"}}"), "a scan refused")
+  h.cmd(CoreCmd::InstallPlugin(plugin_ask("ws_1", "github")))
+  debug_assert(h.respond("POST", pa_install("github"), 403, "{\"error\":\"forbidden\"}"), "an install refused")
+  h.cmd(CoreCmd::InstallPlugin(plugin_ask("ws_1", "notion")))
+  debug_assert(h.respond("POST", pa_install("notion"), 200, "{\"plugin\":" + lv_plugin("notion", false) + ",\"authorization\":null,\"registration\":{\"state\":\"expired\"}}"), "a scan expired")
+  let kinds : Array[String] = []
+  for n in h.core.take_plugin_notices() {
+    kinds.push(n.kind + ":" + n.plugin)
+  }
+  debug_assert(kinds.join(",") == "scan_denied:feishu,install_failed:github,scan_expired:notion", kinds.join(","))
+  // (nine refused before anyone takes them: all nine, in order)
+  for i in 0..<9 {
+    h.cmd(CoreCmd::InstallPlugin(plugin_ask("ws_1", "p\{i}")))
+    debug_assert(h.respond("POST", pa_install("p\{i}"), 500, "{\"error\":\"boom\"}"), "refused \{i}")
+  }
+  let nine : Array[String] = []
+  for n in h.core.take_plugin_notices() {
+    nine.push(n.plugin)
+  }
+  debug_assert(nine.join(",") == "p0,p1,p2,p3,p4,p5,p6,p7,p8", nine.join(","))
+}

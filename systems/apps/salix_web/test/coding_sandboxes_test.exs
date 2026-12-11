@@ -8246,6 +8246,7 @@ defmodule SalixWeb.CodingSandboxesTest do
     assert :ok = CodingSandboxes.resume_group(a.tenant_id, a.group_id, binding_version: 5)
     assert workload(a).spec["state"] == "ready"
     assert is_integer(workload(a).spec["keepalive_until"])
+    settle()
   end
 
   defmodule AdmittedOnce do

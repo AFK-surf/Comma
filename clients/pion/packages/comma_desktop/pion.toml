@@ -26,34 +26,41 @@ comma_mesh = { path = "../comma_mesh" }
 json = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "json-v0.1.1", subdir = "packages/json" }
 base64 = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "base64-v0.1.2", subdir = "packages/base64" }
 crypto = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "crypto-v0.8.1", subdir = "packages/crypto" }
+# (a Velopack package read as the zip it is, before the inheriting build lets Velopack near its install: src/velopack.pion;
+# the workspace's pin of it)
+ooxml_zip = { package = "zip", git = "https://github.com/AFK-surf/pion-packages.git", tag = "zip-v0.1.2", subdir = "packages/zip" }
 psl = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "psl-v0.1.0", subdir = "packages/psl" }
-# Pion's std/proc at comma_tls's std/tls rev: the nearby helpers (OpenDropKit, dns-sd, curl) run with their output read
-# as it comes (nearby_io.pion).
-proc = { git = "https://github.com/AFK-surf/pion.git", rev = "8831d5dd9b127f54a093269c18d185ae8d88ff4c", subdir = "std/proc" }
+# (usage analytics' event and anonymous ids: UUIDv7, design v3.1 §3.4)
+uuid = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "uuid-v0.1.1", subdir = "packages/uuid" }
+# Pion's std/proc: the nearby helpers (OpenDropKit, dns-sd, curl) run with their output read as it comes
+# (nearby_io.pion), and `synch` with `keep_tree_on_close` so the daemon it starts outlives it on Windows
+# (synchronicity.pion; AFK-surf/pion#639).
+proc = { git = "https://github.com/AFK-surf/pion.git", rev = "5ce344985b67f6bfa312951ac6c9618674e11ed7", subdir = "std/proc" }
 # AFK-surf/invar at the workspace's pin (clients/pion/pion.toml): comma_ui is built on it, so one rev for both.
-signals = { git = "https://github.com/AFK-surf/invar.git", rev = "604bf97b3c6af20317148db945205472fe10bd80", subdir = "packages/signals" }
-view = { git = "https://github.com/AFK-surf/invar.git", rev = "604bf97b3c6af20317148db945205472fe10bd80", subdir = "packages/view" }
-ui = { git = "https://github.com/AFK-surf/invar.git", rev = "604bf97b3c6af20317148db945205472fe10bd80", subdir = "packages/ui" }
-hostapi = { git = "https://github.com/AFK-surf/invar.git", rev = "604bf97b3c6af20317148db945205472fe10bd80", subdir = "packages/hostapi" }
-host = { git = "https://github.com/AFK-surf/invar.git", rev = "604bf97b3c6af20317148db945205472fe10bd80", subdir = "packages/host" }
-film = { git = "https://github.com/AFK-surf/invar.git", rev = "604bf97b3c6af20317148db945205472fe10bd80", subdir = "packages/film" }
-updater = { git = "https://github.com/AFK-surf/invar.git", rev = "604bf97b3c6af20317148db945205472fe10bd80", subdir = "packages/updater" }
+signals = { git = "https://github.com/AFK-surf/invar.git", rev = "d5c9ce829ca76e03333222034ca7a26494df3343", subdir = "packages/signals" }
+view = { git = "https://github.com/AFK-surf/invar.git", rev = "d5c9ce829ca76e03333222034ca7a26494df3343", subdir = "packages/view" }
+ui = { git = "https://github.com/AFK-surf/invar.git", rev = "d5c9ce829ca76e03333222034ca7a26494df3343", subdir = "packages/ui" }
+hostapi = { git = "https://github.com/AFK-surf/invar.git", rev = "d5c9ce829ca76e03333222034ca7a26494df3343", subdir = "packages/hostapi" }
+host = { git = "https://github.com/AFK-surf/invar.git", rev = "d5c9ce829ca76e03333222034ca7a26494df3343", subdir = "packages/host" }
+film = { git = "https://github.com/AFK-surf/invar.git", rev = "d5c9ce829ca76e03333222034ca7a26494df3343", subdir = "packages/film" }
+updater = { git = "https://github.com/AFK-surf/invar.git", rev = "d5c9ce829ca76e03333222034ca7a26494df3343", subdir = "packages/updater" }
+utf16 = { git = "https://github.com/AFK-surf/invar.git", rev = "d5c9ce829ca76e03333222034ca7a26494df3343", subdir = "packages/utf16" }
 
 # The microphone (native/audio_*.c, audio_host.pion): each system's own capture API, nothing of ours beside it; the
 # system's preferred languages (native/locale_*.c, os.pion); the applications that open a file (native/open_with.c,
 # open_with.pion: Launch Services, GIO loaded at run time, the shell's handlers).
 [link.macos]
-c_sources = ["native/audio_mac.c", "native/locale_mac.c", "native/browser_import_native.c", "native/open_with.c"]
+c_sources = ["native/audio_mac.c", "native/locale_mac.c", "native/browser_import_native.c", "native/user_home.c", "native/open_with.c", "native/velopack.c", "native/host_data.c"]
 frameworks = ["Foundation", "Cocoa", "Metal", "QuartzCore", "CoreText", "CoreGraphics", "ImageIO", "AVFoundation", "CoreMedia", "CoreVideo", "WebKit", "AudioToolbox", "CoreAudio", "CoreServices"]
 
 # Linux: PulseAudio's simple API, loaded at run time (dlopen): the program needs no audio library to start.
 [link.linux]
-c_sources = ["native/audio_linux.c", "native/locale_linux.c", "native/browser_import_native.c", "native/open_with.c"]
+c_sources = ["native/audio_linux.c", "native/locale_linux.c", "native/browser_import_native.c", "native/user_home.c", "native/open_with.c", "native/velopack.c", "native/host_data.c"]
 
 # Windows (pionc driving clang for x86_64-pc-windows-msvc, PION_WIN_ABI=msvc, as Invar's host needs): a windowed
 # program (no console) with the app icon and the host's settings as resources (assets/comma.rc).
 [link.windows]
 rc_sources = ["assets/comma.rc"]
-c_sources = ["native/audio_win.c", "native/locale_win.c", "native/browser_import_native.c", "native/open_with.c"]
+c_sources = ["native/audio_win.c", "native/locale_win.c", "native/browser_import_native.c", "native/user_home.c", "native/open_with.c", "native/velopack.c", "native/host_data.c"]
 libs = ["winmm", "advapi32", "ole32", "shell32", "shlwapi", "uuid"]
 flags = ["-mwindows"]

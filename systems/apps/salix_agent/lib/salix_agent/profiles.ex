@@ -19,7 +19,9 @@ defmodule SalixAgent.Profiles do
   take it now, give them anyway.
   """
   def rank(records, opts \\ []) when is_list(records) do
-    profiles = Enum.map(records, &profile/1)
+    model = opts[:model]
+    records = Enum.filter(records, &listed_route?(&1, model))
+    profiles = Enum.map(records, &profile(&1, listed_only: listed_only?(&1, model)))
 
     request = %{
       "model" => blank(opts[:model]),
@@ -39,6 +41,21 @@ defmodule SalixAgent.Profiles do
         []
     end
   end
+
+  # A plan routes some of its maker's models only for an account that lists
+  # them (`listed_only`): an account that has listed none does not serve them.
+  # Baseline `routes` models stay servable (additive-only for clients not yet
+  # reading per-account listings).
+  defp listed_route?(record, model) do
+    if listed_only?(record, model), do: match?([_ | _], record["models"]), else: true
+  end
+
+  defp listed_only?(%{"credential" => "subscription", "source" => source}, model)
+       when is_binary(model) do
+    match?({:ok, %{"listed_only" => true}}, SalixAgent.Models.route(model, source))
+  end
+
+  defp listed_only?(_record, _model), do: false
 
   @doc "What a model is, however it is spelled."
   def model_key(spelled) when is_binary(spelled), do: Native.model_key_of(spelled)
@@ -77,21 +94,26 @@ defmodule SalixAgent.Profiles do
   @profile_fields ~w(id name source credential runtime endpoint protocol auth models disabled_models model env disabled status quota use_credits cooldown_until)
 
   @doc "An AccountPool record as the Profile the shared logic takes."
-  def profile(record) do
+  def profile(record, opts \\ []) do
     record
     |> Map.take(@profile_fields)
     |> Map.reject(fn {_, v} -> is_nil(v) end)
-    |> listed()
+    |> listed(opts[:listed_only] == true)
   end
 
-  # A Custom Profile lists what its endpoint serves; a catalog source or a plan
-  # serves its catalog models, so it lists none here.
+  # A Custom Profile lists what its endpoint serves; a subscription plan's
+  # discovered listing is passed only for `listed_only` routes (additive-only:
+  # baseline `routes` stay servable so older clients never hit model_not_served).
   defp listed(
-         %{"source" => "custom", "credential" => "api_key", "models" => [_ | _] = models} = p
+         %{"source" => "custom", "credential" => "api_key", "models" => [_ | _] = models} = p,
+         _listed_only
        ),
        do: Map.put(p, "models", Enum.flat_map(models, &model_id/1))
 
-  defp listed(p), do: Map.delete(p, "models")
+  defp listed(%{"credential" => "subscription", "models" => [_ | _] = models} = p, true),
+    do: Map.put(p, "models", Enum.flat_map(models, &model_id/1))
+
+  defp listed(p, _listed_only), do: Map.delete(p, "models")
 
   defp model_id(id) when is_binary(id), do: [id]
   defp model_id(%{"id" => id}) when is_binary(id), do: [id]

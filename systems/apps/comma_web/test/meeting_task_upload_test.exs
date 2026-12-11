@@ -53,13 +53,10 @@ defmodule CommaWeb.MeetingTaskUploadTest do
   end
 
   defp admin_req(method, path, opts) do
-    Req.request!(
-      [
-        method: method,
-        url: CommaWeb.Application.base_url() <> path,
-        headers: [{"authorization", "Bearer " <> @admin_token}],
-        retry: false
-      ] ++ opts
+    CommaWeb.TestSupport.RouterClient.request!(
+      method,
+      path,
+      [headers: [{"authorization", "Bearer " <> @admin_token}]] ++ opts
     )
   end
 

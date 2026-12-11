@@ -1,0 +1,239 @@
+// Usage analytics' sender on the desktop (design v3.1 §3, §5, §6): the PostHog project this build was packed with
+// (`build.json`: none of key or host, nothing is ever made or sent), each event made whole as PostHog's single event
+// capture takes it (only the listed fields, `analytics_sanitize` once more at the edge), its anonymous id the one of this
+// run it was made under (kept in memory alone, never written), and handed to the net worker under its generation.
+
+import "comma_app_state"
+import "comma_bridge"
+import "comma_net"
+import "comma_protocol"
+import "hostapi"
+import "json"
+import "signals"
+import "uuid"
+
+///|
+/// The PostHog project a build reports to, and its commit.
+pub struct AnalyticsBuild {
+  pub key : String
+  pub host : String
+  pub build_sha : String
+}
+
+///|
+/// The project from `build.json`'s text (`posthogKey`, `posthogHost`, `buildSha`, as the packaging scripts write them):
+/// None where either the key or the host is missing or empty, the text not JSON, or the host not `https://`: nothing is
+/// reported then. A commit not 40 lowercase hex is `unknown`.
+pub fn analytics_build_of(text : String) -> Option[AnalyticsBuild] {
+  let v = match json::parse(text) {
+    Ok(v) => v
+    Err(_) => return None
+  }
+  let key = v.get_str("posthogKey").unwrap_or("")
+  let host = v.get_str("posthogHost").unwrap_or("")
+  if key == "" || host == "" || !host.starts_with("https://") {
+    return None
+  }
+  let sha = v.get_str("buildSha").unwrap_or("")
+  let mut hex = sha.length() == 40
+  for i in 0..<sha.length() {
+    let c = sha.code_unit_at(i)
+    if !((c >= 0x30 && c <= 0x39) || (c >= 0x61 && c <= 0x66)) {
+      hex = false
+    }
+  }
+  Some(AnalyticsBuild::{ key, host, build_sha: if hex { sha } else { "unknown" } })
+}
+
+///|
+/// The system as PostHog's JS SDK told it from the Electron app's user agent on `platform` (`hostapi::platform()`:
+/// posthog-js 1.426 `detectOS` and `detectDeviceType` over Chromium's frozen user agent, `Windows NT 10.0` and
+/// `Intel Mac OS X 10_15_7`): `$os`, `$os_version` where it gave one, and `$device_type`, so a breakdown or filter by
+/// them counts this app's events as the old app's. Nothing on another system.
+pub fn analytics_device_props(platform : Int) -> Array[(String, json::Json)] {
+  let (os, version) = match platform {
+    0 => ("Mac OS X", "10.15.7")
+    3 => ("Windows", "10")
+    5 => ("Linux", "")
+    _ => return []
+  }
+  let props = [("$os", json::Json::Str(os))]
+  if version != "" {
+    props.push(("$os_version", json::Json::Str(version)))
+  }
+  props.push(("$device_type", json::Json::Str("Desktop")))
+  props
+}
+
+///|
+/// One event's body for PostHog's single event capture (`POST /i/v0/e/`): the project key, the event, who it was made
+/// under (its user id, or `anon`: the anonymous id of this run it was made under), its properties as listed
+/// (`analytics_sanitize`: None for an event not listed), the anonymous id an `$identify` joins, a person profile only for
+/// a signed-in person, `$lib` `web` (D3), the system (`device`, `analytics_device_props`), its `uuid` and `timestamp`
+/// (the same on a retry).
+pub fn analytics_envelope(r : comma_app_state::AnalyticsRecord, key : String, anon_of : (Int) -> String, uuid : String, timestamp : String, device~ : Array[(String, json::Json)] = []) -> Option[String] {
+  let (distinct, identified) = match r.who {
+    comma_app_state::AnalyticsWho::Identified(u) => (u, true)
+    comma_app_state::AnalyticsWho::Anonymous(n) => (anon_of(n), false)
+  }
+  let props : Array[(String, json::Json)] = []
+  for p in r.event.props {
+    props.push(p)
+  }
+  props.push(("$lib", json::Json::Str("web")))
+  for d in device {
+    props.push(d)
+  }
+  props.push(("$process_person_profile", json::Json::Bool(identified)))
+  if r.event.name == "$identify" {
+    props.push(("$anon_distinct_id", json::Json::Str(anon_of(r.anon))))
+  }
+  let ev = match comma_app_state::analytics_sanitize(comma_app_state::AnalyticsEvent::{ name: r.event.name, props }) {
+    Some(e) => e
+    None => return None
+  }
+  Some(comma_protocol::encode(json::Json::obj([
+    ("api_key", json::Json::Str(key)),
+    ("event", json::Json::Str(ev.name)),
+    ("distinct_id", json::Json::Str(distinct)),
+    ("properties", json::Json::obj(ev.props)),
+    ("timestamp", json::Json::Str(timestamp)),
+    ("uuid", json::Json::Str(uuid)),
+  ])))
+}
+
+///|
+/// An id as PostHog's own SDK makes one (a UUIDv7, RFC 9562): the time `unix_ms` and 10 random bytes as hex
+/// (`random_hex`, 20 hex digits at least); "" when they are not.
+pub fn analytics_uuid(unix_ms : Int64, random_hex : String) -> String {
+  if random_hex.length() < 20 {
+    return ""
+  }
+  let mut rand_a = 0
+  let mut rand_b = 0L
+  for i in 0..<20 {
+    let d = match analytics_hex_digit(random_hex.code_unit_at(i)) {
+      Some(d) => d
+      None => return ""
+    }
+    if i < 4 {
+      rand_a = rand_a * 16 + d
+    } else {
+      rand_b = rand_b * 16L + d.to_int64()
+    }
+  }
+  match uuid::Uuid::new_v7_from_parts(unix_ms, rand_a, rand_b) {
+    Ok(u) => u.to_hyphenated()
+    Err(_) => ""
+  }
+}
+
+fn analytics_hex_digit(c : Int) -> Option[Int] {
+  if c >= 0x30 && c <= 0x39 {
+    Some(c - 0x30)
+  } else if c >= 0x61 && c <= 0x66 {
+    Some(c - 0x61 + 10)
+  } else {
+    None
+  }
+}
+
+///|
+/// The desktop's sender: the build's project, this run's anonymous ids, and how a body and a stop reach the net worker.
+pub struct AnalyticsHost {
+  build : AnalyticsBuild
+  anon_ids : Map[Int, String]
+  random_hex : () -> String
+  now_ms : () -> Int64
+  send : (Int, String, String) -> Unit
+  stop : (Int) -> Unit
+  device : Array[(String, json::Json)]
+}
+
+///|
+/// A sender for `build`: `random_hex` 10 random bytes as hex, `now_ms` the wall clock (Unix ms); `send(generation, host,
+/// body)` and `stop(generation)` reach the net worker (`HostCall::AnalyticsCapture`, `HostCall::AnalyticsStop`);
+/// `device` the system every event tells (`analytics_device_props`).
+pub fn AnalyticsHost::new(build : AnalyticsBuild, random_hex : () -> String, now_ms : () -> Int64, send : (Int, String, String) -> Unit, stop : (Int) -> Unit, device~ : Array[(String, json::Json)] = []) -> AnalyticsHost {
+  AnalyticsHost::{ build, anon_ids: Map::new(), random_hex, now_ms, send, stop, device }
+}
+
+fn AnalyticsHost::anon(self : AnalyticsHost, n : Int) -> String {
+  match self.anon_ids.get(n) {
+    Some(id) => id
+    None => {
+      let id = analytics_uuid((self.now_ms)(), (self.random_hex)())
+      self.anon_ids.set(n, id)
+      id
+    }
+  }
+}
+
+///|
+/// An event made (`Bridge::set_analytics`'s sink): sent as its body under its generation; one not listed is dropped.
+pub fn AnalyticsHost::sink(self : AnalyticsHost, r : comma_app_state::AnalyticsRecord) -> Unit {
+  let now = (self.now_ms)()
+  let id = analytics_uuid(now, (self.random_hex)())
+  match analytics_envelope(r, self.build.key, fn(n : Int) { self.anon(n) }, id, comma_protocol::format_utc_iso_ms(now), device=self.device) {
+    Some(body) => (self.send)(r.generation, self.build.host, body)
+    None => ()
+  }
+}
+
+///|
+/// The consent turned off (`Bridge::set_analytics`'s stop): what is queued or under way of an older generation is
+/// dropped.
+pub fn AnalyticsHost::stopped(self : AnalyticsHost, generation : Int) -> Unit {
+  (self.stop)(generation)
+}
+
+///|
+/// The host's word on the old app's profile for usage analytics' consent (`AnalyticsLegacyProfile`), from the one
+/// judgment (`legacy_profile`; None: a build of its own identity, which never takes the Electron app's over): false only
+/// where it is surely not there. A profile there waits for the import; one that cannot be told keeps the consent
+/// undecided, nothing reported this launch, judged again at the next.
+pub fn analytics_legacy_profile(profile : Option[LegacyProfile]) -> Bool {
+  match profile {
+    None => false
+    Some(LegacyProfile::ProfileNone) => false
+    Some(_) => true
+  }
+}
+
+///|
+/// The process's start on the monotonic clock (ms), taken first thing in `main`: what `duration_ms` since the start
+/// counts from.
+pub let analytics_t0 : signals::Ref[Int64] = signals::ref_new(0L)
+
+///|
+/// Usage analytics in the main instance (design v3.1 §4, §7): the host's word on the old app's profile (`legacy`: an
+/// inheriting build with the Electron app's data folder of this channel there), and, where this build was packed with a
+/// PostHog project (`build_json`, `analytics_build_of`), its sender through the net worker (`calls`), the properties
+/// every event carries and this launch as counted (`launch`, `observe_desktop_launch`). Without a project nothing is
+/// made or sent; the consent is decided all the same.
+pub fn install_analytics(w : World, bridge : comma_bridge::Bridge, calls : Channel[comma_net::NetEvent], build_json : String, channel : String, app_version : String, launch : Option[String], legacy : Bool) -> Unit {
+  bridge.on_analytics_log(fn(line : String) { hostapi::log(line) })
+  bridge.act(comma_app_state::AppAction::AnalyticsLegacyProfile(legacy))
+  let build = match analytics_build_of(build_json) {
+    Some(b) => b
+    None => return
+  }
+  let host = AnalyticsHost::new(
+    build,
+    fn() { os_random_hex(10) },
+    fn() { clock_now_ms(w) },
+    fn(g : Int, base : String, body : String) { calls.send(comma_net::NetEvent::Call(comma_net::HostCall::AnalyticsCapture(g, base, body))) },
+    fn(g : Int) { calls.send(comma_net::NetEvent::Call(comma_net::HostCall::AnalyticsStop(g))) },
+    device=analytics_device_props(hostapi::platform()),
+  )
+  bridge.set_analytics(
+    comma_app_state::AnalyticsCommon::{ channel, app_version, build_sha: build.build_sha },
+    fn() { handoff_now_ms() - analytics_t0.v },
+    fn(r : comma_app_state::AnalyticsRecord) { host.sink(r) },
+    fn(g : Int) { host.stopped(g) },
+  )
+  match launch {
+    Some(k) => bridge.analytics_launch(k)
+    None => ()
+  }
+}

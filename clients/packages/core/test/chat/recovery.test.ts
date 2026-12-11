@@ -71,7 +71,6 @@ function setup() {
 }
 
 // ConversationRuntime.test.tsx checks the renderer side of these protocol states.
-// startTestCore replays each completed run and compares every recorded output.
 describe("chat recovery on the core clock", () => {
   it.each([500, 402])(
     "retries a %i with the same request id and one message",

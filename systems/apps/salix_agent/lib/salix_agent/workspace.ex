@@ -52,6 +52,11 @@ defmodule SalixAgent.Workspace do
     end
   end
 
+  @doc """
+  Write `body` to `path`. With `if_none_match: true` the write only creates:
+  when `path` exists at commit it answers `{:error, :destination_exists}` and
+  leaves the file as it is.
+  """
   def write(agent_id, raw_path, body, opts \\ []) when is_binary(body) and is_list(opts) do
     path = normalize_path(raw_path)
 
@@ -65,6 +70,7 @@ defmodule SalixAgent.Workspace do
              "storage_write"
            ),
          {:ok, event} <- AgentWorkspace.prepare_write(agent_id, path, body),
+         event = put_create_only(event, opts),
          file = file_json(path, event),
          {:ok, result} <-
            SalixAgent.AgentActor.commit_workspace_operation(
@@ -492,6 +498,13 @@ defmodule SalixAgent.Workspace do
     else
       kind <> ":request:" <> path_key
     end
+  end
+
+  # The commit checks it against the manifest it writes (`AgentWorkspace`).
+  defp put_create_only(event, opts) do
+    if Keyword.get(opts, :if_none_match) == true,
+      do: Map.put(event, "if_none_match", true),
+      else: event
   end
 
   defp storage_auth_opts(opts, entrypoint) do

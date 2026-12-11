@@ -83,7 +83,12 @@ defmodule SalixAnalytics.TenantPurgeTest do
 
     bandit =
       start_supervised!(
-        {Bandit, plug: FakeClickHouse, ip: {127, 0, 0, 1}, port: 0, startup_log: false},
+        {Bandit,
+         plug: FakeClickHouse,
+         ip: {127, 0, 0, 1},
+         port: 0,
+         startup_log: false,
+         thousand_island_options: [num_acceptors: 2]},
         id: {__MODULE__, :bandit}
       )
 
@@ -95,10 +100,14 @@ defmodule SalixAnalytics.TenantPurgeTest do
       table: "test_ch.events"
     )
 
-    Repo.query!("TRUNCATE TABLE salix_tenant_purge_queue, salix_llm_usage_hours")
+    Repo.query!(
+      "WITH _a AS (DELETE FROM salix_llm_usage_hours) DELETE FROM salix_tenant_purge_queue"
+    )
 
     on_exit(fn ->
-      Repo.query!("TRUNCATE TABLE salix_tenant_purge_queue, salix_llm_usage_hours")
+      Repo.query!(
+        "WITH _a AS (DELETE FROM salix_llm_usage_hours) DELETE FROM salix_tenant_purge_queue"
+      )
 
       if prev,
         do: SystemsRuntime.put_env(:salix_analytics, :clickhouse, prev),

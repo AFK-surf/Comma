@@ -100,9 +100,9 @@ defmodule SalixStore.S3.AWSTimeoutBudgetTest do
       )
 
     try do
-      started = System.monotonic_time(:millisecond)
+      started = SystemsClock.monotonic_time(:millisecond)
       result = fun.()
-      {System.monotonic_time(:millisecond) - started, result, collect(handler, [])}
+      {SystemsClock.monotonic_time(:millisecond) - started, result, collect(handler, [])}
     after
       SystemsRuntime.Telemetry.detach(handler)
     end

@@ -28,6 +28,9 @@ enum StationPurpose {
   ChatRead(String, Int, StationChatRead)
   // A message sent to a station chat: its conversation, its client request id.
   ChatSend(String, String)
+  // A followed station's event stream and its chats' read (station_activity.pion): the station, the pass.
+  Events(String, Int)
+  Rows(String, Int)
 }
 
 struct StationCall {
@@ -44,6 +47,9 @@ struct StationCall {
   mut again : Bool
   // The credential it was last sent with.
   mut sent_with : String
+  // An event stream (`stations.stream`), and whether its head came.
+  stream : Bool
+  mut opened : Bool
 }
 
 ///|
@@ -88,19 +94,41 @@ pub struct StationsState {
   mut mesh : Bool
   listed : Map[String, Option[Array[json::Json]]]
   rehold : Array[(String, String)]
+  // The workspaces whose stations are followed, by holder, with the stations each wants (None: every one); the
+  // stations followed; how many passes were made; the rows not yet written and their timer (station_activity.pion).
+  held : Map[String, Map[String, Option[Array[String]]]]
+  followed : Map[String, Followed]
+  mut attempts : Int
+  unwritten : Map[String, Array[comma_protocol::StationChatRow]]
+  mut write_timer : Int
+  // Whether the host stays on (`alwaysLinked`), and the workspaces it follows so, with the stations each (always).
+  mut always : Bool
+  always_held : Map[String, Array[String]]
+  mut always_seen : String
   mut ver : Int
+  // The sockets through Salix (station_relay.pion): by workspace; the workspaces a station was asked in this session;
+  // each `MeshCarry` id's workspace; the workspaces a 404 stopped until the next sign-in.
+  relays : Map[String, StationRelay]
+  relay_asked : Map[String, Bool]
+  relay_carries : Map[Int, String]
+  relay_gone : Map[String, Bool]
 }
 
 pub fn new_stations_state() -> StationsState {
-  StationsState::{ key: "", endpoint: "", opening: -1, me: None, me_reading: false, creds: Map::new(), creds_reading: Map::new(), refusing: Map::new(), queue: [], asked: Map::new(), profiles: Map::new(), sent_as: Map::new(), outboxes: Map::new(), firsts: Map::new(), open: Map::new(), opens: 0, lists: Map::new(), lists_made: 0, mesh: false, listed: Map::new(), rehold: [], ver: 0 }
+  StationsState::{ key: "", endpoint: "", opening: -1, me: None, me_reading: false, creds: Map::new(), creds_reading: Map::new(), refusing: Map::new(), queue: [], asked: Map::new(), profiles: Map::new(), sent_as: Map::new(), outboxes: Map::new(), firsts: Map::new(), open: Map::new(), opens: 0, lists: Map::new(), lists_made: 0, mesh: false, listed: Map::new(), rehold: [], held: Map::new(), followed: Map::new(), attempts: 0, unwritten: Map::new(), write_timer: -1, always: false, always_held: Map::new(), always_seen: "", ver: 0, relays: Map::new(), relay_asked: Map::new(), relay_carries: Map::new(), relay_gone: Map::new() }
 }
 
 pub enum StationsReq {
-  Me
-  Credential(String)
+  // Who the account is to its stations, and a workspace's credential: their answers reach the station calls waiting on
+  // them while the Account they were asked in stays open (a station call waits on them, so a same-user session change
+  // must not leave it waiting for good).
+  Me(RequestMark)
+  Credential(String, RequestMark)
   // A held workspace's station list (station_list.pion): the workspace, the record that asked, and when it was asked
   // (its answer reaches the record while its Account stays open).
   List(String, Int, RequestMark)
+  // A workspace's ticket for its socket through Salix (station_relay.pion): the workspace, its turn.
+  Relay(String, Int, RequestMark)
 }
 
 fn Core::stations_start(self : Core, entries : Array[(String, String)]) -> Unit {
@@ -120,10 +148,12 @@ fn Core::stations_forget(self : Core) -> Unit {
   st.creds.clear()
   st.creds_reading.clear()
   st.refusing.clear()
+  self.station_relays_forget()
   // (every link of the other account's goes, its connections closed, what it asked given up)
   if st.endpoint != "" {
     self.emit(Effect::MeshReset)
   }
+  self.forget_station_activity()
   st.asked.clear()
   for conv in st.open.keys() {
     match st.open.get(conv) {
@@ -191,8 +221,8 @@ fn Core::start_station_task(self : Core, key : String, ws : String, text : Strin
   self.bump_starts()
 }
 
-fn Core::station_ask(self : Core, ws : String, station : String, method : String, path : String, body : Option[String], once_key : String, purpose : StationPurpose) -> Unit {
-  self.stations.queue.push(StationCall::{ ws, station, method, path, body, once_key, purpose, issued: false, again: false, sent_with: "" })
+fn Core::station_ask(self : Core, ws : String, station : String, method : String, path : String, body : Option[String], once_key : String, purpose : StationPurpose, stream~ : Bool = false) -> Unit {
+  self.stations.queue.push(StationCall::{ ws, station, method, path, body, once_key, purpose, issued: false, again: false, sent_with: "", stream, opened: false })
   self.stations_pump()
 }
 
@@ -206,7 +236,14 @@ fn Core::stations_pump(self : Core) -> Unit {
     Some(m) => m
     None => {
       if !st.me_reading {
-        match self.api_request("GET", comma_protocol::STATIONS_ME_PATH, None, Pending::Stations(self.lease_gen(), StationsReq::Me)) {
+        let sent = match self.lease() {
+          Some(lease) => {
+            let mark = self.request_mark(lease)
+            self.api_request("GET", comma_protocol::STATIONS_ME_PATH, None, Pending::Stations(mark.gen, StationsReq::Me(mark)))
+          }
+          None => None
+        }
+        match sent {
           Some(_) => st.me_reading = true
           None => self.stations_fail_all("signed_out", "")
         }
@@ -231,7 +268,14 @@ fn Core::stations_pump(self : Core) -> Unit {
         st.queue.push(call)
         if !(st.creds_reading.get(call.ws) is Some(_)) {
           let body = comma_protocol::station_credential_body(st.endpoint)
-          match self.api_request("POST", comma_protocol::station_credential_path(call.ws), Some(body), Pending::Stations(self.lease_gen(), StationsReq::Credential(call.ws))) {
+          let sent = match self.lease() {
+            Some(lease) => {
+              let mark = self.request_mark(lease)
+              self.api_request("POST", comma_protocol::station_credential_path(call.ws), Some(body), Pending::Stations(mark.gen, StationsReq::Credential(call.ws, mark)))
+            }
+            None => None
+          }
+          match sent {
             Some(_) => st.creds_reading.set(call.ws, true)
             None => ()
           }
@@ -255,7 +299,7 @@ fn Core::station_credential(self : Core, ws : String) -> Option[String] {
 }
 
 fn Core::station_send(self : Core, call : StationCall, cred : String, me : comma_protocol::StationsMe) -> Unit {
-  let headers : Array[(String, String)] = [("accept", "application/json")]
+  let headers : Array[(String, String)] = [("accept", if call.stream { "text/event-stream" } else { "application/json" })]
   match call.body {
     Some(_) => headers.push(("content-type", "application/json"))
     None => ()
@@ -269,11 +313,13 @@ fn Core::station_send(self : Core, call : StationCall, cred : String, me : comma
     Some(es) => ((if es.home_relay != "" { [es.home_relay] } else { [] }), es.addrs)
     None => ((if me.relay_urls.length() > 0 { [me.relay_urls[0]] } else { [] }), [])
   }
+  // (a station asked in this workspace: its socket through Salix is kept from now on)
+  self.station_relay_asked(call.ws)
   let id = self.fresh_id()
   call.sent_with = cred
   self.stations.asked.set(id, call)
   let req = MeshAskRequest::{ link: comma_protocol::station_link(call.ws, call.station), station: call.station, relays, ips, credential: cred, method: call.method, path: call.path, headers, body: call.body }
-  self.emit(Effect::MeshAsk(id, req, comma_protocol::STATION_TIMEOUT_MS))
+  self.emit(if call.stream { Effect::MeshStream(id, req, comma_protocol::STATION_TIMEOUT_MS) } else { Effect::MeshAsk(id, req, comma_protocol::STATION_TIMEOUT_MS) })
 }
 
 fn Core::stations_fail_all(self : Core, code : String, message : String) -> Unit {
@@ -284,12 +330,12 @@ fn Core::stations_fail_all(self : Core, code : String, message : String) -> Unit
   }
 }
 
-fn Core::on_stations_http(self : Core, gen : Int, req : StationsReq, r : HttpResult, timed_out : Bool) -> Unit {
+fn Core::on_stations_http(self : Core, _gen : Int, req : StationsReq, r : HttpResult, timed_out : Bool) -> Unit {
   let st = self.stations
   match req {
-    StationsReq::Me => {
+    StationsReq::Me(mark) => {
       st.me_reading = false
-      self.on_product(gen, r, timed_out, fn(v : json::Json) {
+      self.on_product_alive(mark, r, timed_out, fn(v : json::Json) {
         match comma_protocol::decode_stations_me(v, "$") {
           Ok(me) => {
             st.me = Some(me)
@@ -300,9 +346,10 @@ fn Core::on_stations_http(self : Core, gen : Int, req : StationsReq, r : HttpRes
       }, fn(e : comma_protocol::ApiError) { self.stations_fail_all(e.code, e.message) })
     }
     StationsReq::List(ws, id, mark) => self.station_list_read(ws, id, mark, r, timed_out)
-    StationsReq::Credential(ws) => {
+    StationsReq::Relay(ws, turn, mark) => self.on_station_relay_ticket(ws, turn, mark, r, timed_out)
+    StationsReq::Credential(ws, mark) => {
       st.creds_reading.remove(ws)
-      self.on_product(gen, r, timed_out, fn(v : json::Json) {
+      self.on_product_alive(mark, r, timed_out, fn(v : json::Json) {
         match comma_protocol::decode_station_credential(v, "$") {
           Ok(c) => {
             st.creds.set(ws, (c.credential, c.expires_at))
@@ -346,6 +393,7 @@ fn Core::on_mesh_opened(self : Core, id : Int, r : Result[(String, String), Stri
         self.emit(Effect::StorePut(STATION_KEY_DOC, key))
       }
       self.stations_pump()
+      self.station_relays_follow()
     }
     // (no mesh in this build, or it could not bind: nothing waiting can be sent)
     Err(why) => self.stations_fail_all("unavailable", why)
@@ -359,6 +407,14 @@ fn Core::on_mesh_done(self : Core, id : Int, r : MeshResult) -> Unit {
     None => return
   }
   st.asked.remove(id)
+  // (an event stream that opened ends here, however it ended)
+  if call.opened {
+    match call.purpose {
+      StationPurpose::Events(station, attempt) => self.followed_ended(station, attempt)
+      _ => ()
+    }
+    return
+  }
   let link = comma_protocol::station_link(call.ws, call.station)
   match r {
     MeshResult::MeshAnswered(status, _headers, body) => {
@@ -412,6 +468,9 @@ fn Core::station_answered(self : Core, call : StationCall, r : Result[json::Json
   match call.purpose {
     StationPurpose::ChatRead(conv, id, read) => self.station_chat_answered(conv, id, read, r)
     StationPurpose::ChatSend(conv, crid) => self.station_chat_sent(conv, crid, r)
+    // (a stream that could not open: its pass is over)
+    StationPurpose::Events(station, attempt) => self.followed_ended(station, attempt)
+    StationPurpose::Rows(station, attempt) => self.followed_rows_read(station, attempt, r)
     StationPurpose::Profiles(ws, station) => {
       let k = profiles_key(ws, station)
       let kept = match self.stations.profiles.get(k) {

@@ -55,7 +55,7 @@ const task = (updatedAt: number, messages: unknown[]) => ({
   messages,
 });
 
-// The real core, its clock and its HTTP boundary; startTestCore also replays each run.
+// The real core, its clock and its HTTP boundary.
 describe("a Task's model on the core protocol", () => {
   it("keeps a sandbox Task's run when its sandbox has no repository", async () => {
     const run = {

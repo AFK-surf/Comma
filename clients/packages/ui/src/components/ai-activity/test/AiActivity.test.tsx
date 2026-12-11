@@ -20,13 +20,6 @@ const events = [
   },
 ] satisfies AiActivityEvent[];
 
-const longEvents = Array.from({ length: 9 }, (_, index) => ({
-  id: `history-${index}`,
-  phase: "thinking" as const,
-  status: "complete" as const,
-  summary: `Activity event ${index + 1}`,
-})) satisfies AiActivityEvent[];
-
 describe("AiActivity", () => {
   it("keeps an active headline separate from public history", () => {
     const { container } = render(
@@ -161,49 +154,6 @@ describe("AiActivity", () => {
     expect(await screen.findByRole("tooltip")).toHaveTextContent(
       "Compress 1.mp4 and report back."
     );
-  });
-
-  it("uses a non-interactive lowercase Worker completion label without chat", () => {
-    const { container } = render(<AiWorkerActivity status="complete" />);
-
-    const worker = screen.getByRole("status", { name: "Worker, done" });
-    expect(container.querySelector('[data-slot="ai-worker-activity"]')).toHaveAttribute(
-      "data-status",
-      "complete"
-    );
-    expect(worker.querySelector(".comma-ai-worker-activity-state")).toHaveTextContent(
-      "done"
-    );
-    expect(screen.queryByRole("button")).not.toBeInTheDocument();
-    expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
-  });
-
-  it("caps sections after eight events with a blurred internal ScrollArea", () => {
-    const { container } = render(
-      <AiActivity
-        activityKey="long-history"
-        defaultExpanded
-        events={longEvents}
-        phase="messaging"
-        status="complete"
-        summary="Worked for 17 seconds"
-      />
-    );
-
-    const scrollArea = container.querySelector('[data-slot="scroll-area"]');
-    expect(scrollArea).toHaveAttribute("data-edge-effect", "blur");
-    expect(scrollArea).toHaveAttribute("data-capped", "true");
-    expect(scrollArea).toHaveAttribute("data-orientation", "vertical");
-    expect(
-      container.querySelector('[data-slot="scroll-area-scrollbar"]')
-    ).not.toBeInTheDocument();
-    expect(
-      container.querySelectorAll('[data-slot^="scroll-area-edge-blur-"]')
-    ).toHaveLength(2);
-    expect(
-      container.querySelector('[data-slot="scroll-area-viewport"]')
-    ).toHaveAttribute("aria-label", "Activity history");
-    expect(container.querySelectorAll(".comma-ai-activity-event")).toHaveLength(9);
   });
 
   it("returns nested focus to a completed section before collapse", () => {

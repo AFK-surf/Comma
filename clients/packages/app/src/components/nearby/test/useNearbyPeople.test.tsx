@@ -78,11 +78,6 @@ it("looks for Comma nearby and sends the picked person a new invite", async () =
   expect(within(dialog).getByText("Connected")).toBeVisible();
 });
 
-it("is absent where this computer cannot look for people nearby", () => {
-  mount({ ...found, available: false });
-  expect(screen.queryByRole("button", { name: "Add someone nearby" })).toBeNull();
-});
-
 it("says when the invite could not reach their computer, and asks again", async () => {
   const { bridge } = mount({
     ...found,

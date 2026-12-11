@@ -140,13 +140,10 @@ defmodule SalixWeb.RouterAgentPageTest do
   end
 
   defp request(key, method, path, opts \\ []) do
-    Req.request!(
-      [
-        method: method,
-        url: SalixWeb.Application.base_url() <> path,
-        headers: [{"authorization", "Bearer " <> key}],
-        retry: false
-      ] ++ opts
+    SalixWeb.TestSupport.EndpointClient.request!(
+      method,
+      path,
+      [headers: [{"authorization", "Bearer " <> key}], retry: false] ++ opts
     )
   end
 end

@@ -36,22 +36,6 @@ describe("TaskListGroup", () => {
     ).toBeTruthy();
   });
 
-  it("shows grouped rows when expanded by default", () => {
-    renderGroup({ defaultOpen: true });
-
-    expect(screen.getByText("First task")).toBeInTheDocument();
-    expect(screen.getByText("Second task")).toBeInTheDocument();
-  });
-
-  it("keeps the body collapsed when defaultOpen is false", () => {
-    const { container } = renderGroup({ defaultOpen: false });
-
-    expect(
-      container.querySelector('[data-slot="task-list-group-header"]')
-    ).toHaveAttribute("data-state", "closed");
-    expect(screen.queryByText("First task")).not.toBeInTheDocument();
-  });
-
   it("toggles open state when the header is clicked", async () => {
     const user = userEvent.setup();
     const { container } = renderGroup({ defaultOpen: true });

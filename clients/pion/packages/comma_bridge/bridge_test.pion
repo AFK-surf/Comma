@@ -6,6 +6,8 @@
 import "comma_app"
 import "comma_app_state"
 import "comma_core"
+import "comma_i18n"
+import "signals"
 import "comma_protocol"
 import "comma_ui"
 import "json"
@@ -45,7 +47,7 @@ fn cmd_name(c : comma_core::CoreCmd) -> String {
     comma_core::CoreCmd::RefreshDrive => "RefreshDrive"
     comma_core::CoreCmd::ReadDriveFile(_) => "ReadDriveFile"
     comma_core::CoreCmd::OpenPlugins => "OpenPlugins"
-    comma_core::CoreCmd::SetPluginEnabled(_, _) => "SetPluginEnabled"
+    comma_core::CoreCmd::InstallPlugin(_) => "InstallPlugin"
     comma_core::CoreCmd::Connector(comma_core::ConnectorCmd::DisconnectWeChat) => "DisconnectWeChat"
     comma_core::CoreCmd::OpenTask(_) => "OpenTask"
     comma_core::CoreCmd::CloseChat(_) => "CloseChat"
@@ -54,6 +56,7 @@ fn cmd_name(c : comma_core::CoreCmd) -> String {
     comma_core::CoreCmd::UploadGroupFile(_, _, _) => "UploadGroupFile"
     comma_core::CoreCmd::RefreshTasks => "RefreshTasks"
     comma_core::CoreCmd::SelectWorkspace(_) => "SelectWorkspace"
+    comma_core::CoreCmd::RefreshChat(c) => "RefreshChat:" + c
     _ => "other"
   }
 }
@@ -112,6 +115,29 @@ fn asked(r : Run, method : String, prefix : String) -> Int {
     }
   }
   n
+}
+
+// (the reads of conversation `conv`'s detail the core made: a Task's, or one whose kind is not known yet)
+fn asked_detail(r : Run, group : String, conv : String) -> Int {
+  let base = "/v1/comma/groups/" + group + "/conversations/" + conv
+  let mut n = 0
+  for s in r.app.host.sent {
+    if s.req.method == "GET" && (s.req.path == base || s.req.path.starts_with(base + "?after_seq=")) {
+      n = n + 1
+    }
+  }
+  n
+}
+
+// (Home's chat `conv` in `group` read as the server lets it be: its stream opened, its first snapshot `page`'s
+// messages (`{"data": [...]}`))
+fn home_history(host : comma_core::FakeHost, group : String, conv : String, page : String) -> Bool {
+  let path = "/v1/comma/groups/" + group + "/conversations/" + conv + "/events"
+  let rows = match json::parse(page) {
+    Ok(v) => match v.get("data") { Some(d) => comma_protocol::encode(d); None => "[]" }
+    Err(_) => "[]"
+  }
+  host.stream_accept(path, 200, "") && host.stream_push(path, "data: {\"type\":\"snapshot\",\"messages\":" + rows + "}\n\n")
 }
 
 fn said(msgs : Array[comma_app_state::Message], text : String) -> Bool {
@@ -188,7 +214,7 @@ test "Inbox: the core's rows and unread marks; read, unread, deleted and the nex
   debug_assert(sent(r, "LoadMoreInbox") == 1, "the next page asked of the core")
   // A row opened in the Inbox: the core opens its Task.
   r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::InboxOpen("t-smoke")))
-  debug_assert(sent(r, "OpenInboxItem") == 1 && asked(r, "GET", "/v1/comma/groups/g_demo/conversations/t-smoke/messages") >= 1, "opened through the Inbox")
+  debug_assert(sent(r, "OpenInboxItem") == 1 && asked_detail(r, "g_demo", "t-smoke") >= 1, "opened through the Inbox")
 }
 
 test "Cards: a chat's question card, generated UI and Agent request show in it; their answers reach the server" {
@@ -241,7 +267,7 @@ test "Cards: a chat's question card, generated UI and Agent request show in it; 
   }
   debug_assert(ask.kind == comma_app_state::AskKind::AskPlugin("linear", "ws_demo") && ask.status == "pending" && ask.name == "Linear", "what it asks, as the server said it")
   r.b.act(comma_app_state::AppAction::Ask(comma_app_state::AskAct::AskInstall(ask)))
-  debug_assert(sent(r, "SetPluginEnabled") == 1 && sent(r, "DecideRequest") == 0, "the plugin's install asked of the core, no decision in its place")
+  debug_assert(sent(r, "InstallPlugin") == 1 && sent(r, "DecideRequest") == 0, "the plugin's install asked of the core, no decision in its place")
   // (the demo's Linear is added already: the server has nothing to install. One not added is installed:
   // requests_parity_gate_test.pion)
   r.b.act(comma_app_state::AppAction::Ask(comma_app_state::AskAct::AskDecline(ask)))
@@ -347,11 +373,11 @@ test "Plugins: the catalog, an install that waits on the provider's page (opened
   let pv = r.app.host.core.plugins()
   debug_assert(m.plugins.get().length() == 3, "the catalog: model " + m.plugins.get().length().to_string() + ", core " + pv.plugins.length().to_string() + " error " + pv.error.unwrap_or("-") + " loading " + pv.loading.to_string() + " asked " + asked(r, "GET", "/v1/comma/workspaces/ws_demo/plugins").to_string())
   debug_assert(status("linear") == Some(comma_app_state::PluginStatus::Connected) && status("github") == Some(comma_app_state::PluginStatus::Available), "added and not")
-  r.b.act(comma_app_state::AppAction::SetPlugin("github", true))
+  r.b.act(comma_app_state::AppAction::SetPlugin("github", true, r.b.model.ui.workspace_id.get()))
   debug_assert(asked(r, "POST", "/v1/comma/workspaces/ws_demo/plugins/github/install") == 1, "installed at the server")
   debug_assert(r.opened == ["https://example.com/oauth/github"], "the provider's page opened once")
   debug_assert(status("github") == Some(comma_app_state::PluginStatus::NeedsSetup), "waits on the sign-in")
-  r.b.act(comma_app_state::AppAction::SetPlugin("linear", false))
+  r.b.act(comma_app_state::AppAction::SetPlugin("linear", false, r.b.model.ui.workspace_id.get()))
   debug_assert(asked(r, "DELETE", "/v1/comma/workspaces/ws_demo/plugins/linear") == 1, "uninstalled at the server")
   debug_assert(status("linear") == Some(comma_app_state::PluginStatus::Available), "taken out")
 }
@@ -424,7 +450,7 @@ test "New task: the panel opened in the window, Create makes the Task once on th
     None => debug_assert(false, "the created toast")
   }
   debug_assert(m.route.get() == comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-new")), "its Open opens the Task beside the board")
-  debug_assert(asked(r, "GET", "/v1/comma/groups/g_demo/conversations/t-new/messages") == 1, "its conversation read")
+  debug_assert(asked_detail(r, "g_demo", "t-new") == 1, "its conversation read")
   t.dispose()
 }
 
@@ -585,8 +611,9 @@ test "thread_of omits internal Thinking/ToolUse blocks like React and skips Tool
     error: None,
     history_known: true,
     reply_to: None,
-    participant_status: None,
+    participant_status: None, sync_warning: "",
     activity: None,
+    reply_wait: comma_core::ReplyWait::NotAwaited,
   }
   let msgs = thread_of(Some(chat))
   debug_assert(msgs.length() == 1, "ToolResult-only message does not emit an empty bubble: \{msgs.length()}")
@@ -623,7 +650,77 @@ test "deep link OpenTaskIn opens a group/conversation directly via HTTP even whe
   settle()
   b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::OpenTaskIn("g-deep-42", "c-deep-99"))))
   settle()
-  debug_assert(host.has_request("GET", "/v1/comma/groups/g-deep-42/conversations/c-deep-99/messages"), "OpenTaskIn fetches messages directly for the deep-linked group and conversation")
+  let mut paths = ""
+  for x in host.sent {
+    paths = paths + x.req.method + " " + x.req.path + "; "
+  }
+  debug_assert(paths.contains("GET /v1/comma/groups/g-deep-42/conversations/c-deep-99;"), "OpenTaskIn reads its detail directly for the deep-linked group and conversation: " + paths)
+}
+
+test "deep link to a Task: the page it opens reads the Task's detail while it shows; left, the read under way is given up once it is let go" {
+  let host = comma_core::FakeHost::new(test_info())
+  let sig = comma_core::CoreSignals::new(host.core)
+  let ports = BridgePorts::{
+    core: host.core,
+    signals: sig,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      host.cmd(c)
+      let _ = sig.apply(host.core)
+    },
+    open_url: fn(_u : String) { () },
+    platform: comma_app_state::Platform::Linux,
+    traffic_lights: false,
+  }
+  let b = Bridge::new(ports)
+  let settle = fn() {
+    for _ in 0..<4 {
+      let _ = sig.apply(host.core)
+      b.sync()
+    }
+  }
+  host.start()
+  settle()
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  debug_assert(host.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_d\",\"expires_in\":600}"), "login requested")
+  settle()
+  b.act(comma_app_state::AppAction::TypeCode("123456"))
+  debug_assert(host.respond("POST", "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_d\",\"token\":\"t-deep\",\"user\":{\"id\":\"u_d\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}}"), "verified")
+  settle()
+  let detail = "/v1/comma/groups/g-deep-42/conversations/c-deep-99"
+  let waiting = fn() {
+    let mut n = 0
+    for r in host.waiting() {
+      if r.req.method == "GET" && (r.req.path == detail || r.req.path.starts_with(detail + "?after_seq=")) {
+        n = n + 1
+      }
+    }
+    n
+  }
+  // (the link as the app takes it: the Task's page, then its conversation opened)
+  b.act(comma_app_state::AppAction::OpenLink(comma_app_state::AppLink::LinkTask("", "g-deep-42", "c-deep-99")))
+  settle()
+  match b.model.route.get() {
+    comma_app_state::Route::Tasks(_, _, Some(t)) => debug_assert(t == "c-deep-99", "the Task's page")
+    _ => debug_assert(false, "the Task's page")
+  }
+  debug_assert(waiting() == 1, "its detail read while the page shows it")
+  debug_assert(host.answer_detail("g-deep-42", "c-deep-99", "{\"data\":[{\"message_id\":\"m1\",\"seq\":1,\"kind\":\"message\",\"actor_type\":\"agent\",\"content\":[{\"type\":\"text\",\"text\":\"Ready\"}]}]}"), "answered")
+  settle()
+  match host.core.chat_view("c-deep-99") {
+    Some(v) => debug_assert(v.rows.length() == 1, "its message shown: \{v.rows.length()}")
+    None => debug_assert(false, "its conversation")
+  }
+  // (read again, then left before the answer: the read is given up)
+  host.cmd(comma_core::CoreCmd::RefreshChat("c-deep-99"))
+  debug_assert(waiting() == 1, "read again")
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+  settle()
+  // (left: held 30 s as SurfaceLeases.ts holds a released conversation, its read going on; then let go)
+  debug_assert(waiting() == 1, "left: held, its read goes on")
+  host.advance(30000L)
+  settle()
+  debug_assert(waiting() == 0, "let go 30 s on: the read given up")
 }
 
 test "bridge LeaveTeam switches to personal workspace, closes Settings, toasts, and avoids LostWorkspace modal; AcceptInvitation sends binding_version and switches workspace" {
@@ -731,7 +828,7 @@ test "Chat polish bridge: filters system/context messages, decodes Home workspac
     "{\"message_id\":\"m_user\",\"seq\":3,\"kind\":\"text\",\"actor_type\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Quoted from this conversation:\\n> Prev quote\\n\\n[Lin](comma:share/u1) review this\\n\\nAttached files in your workspace:\\n- spec.md (workspace file: /uploads/0123456789abcdefghijkl-spec.md)\"}]}," +
     "{\"message_id\":\"m_reply\",\"seq\":4,\"kind\":\"text\",\"actor_type\":\"agent\",\"reply_to_message_id\":\"m_user\",\"thread_root_message_id\":\"m_user\",\"content\":[{\"type\":\"text\",\"text\":\"Looks great!\\n\\n[[comma-protocol]]\\nhidden\"},{\"type\":\"file\",\"file_name\":\"worker-out.pdf\",\"mime_type\":\"application/pdf\",\"path\":\"/worker/out.pdf\",\"size_bytes\":4096},{\"type\":\"local_file\",\"display_name\":\"notes.txt\",\"media_type\":\"text/plain\",\"local_file_ref\":\"/tmp/notes.txt\"}]}" +
     "]}"
-  debug_assert(host.respond("GET", "/v1/comma/groups/g_p/conversations/r_home/messages", 200, msgs_body), "home chat history loaded")
+  debug_assert(home_history(host, "g_p", "r_home", msgs_body), "home chat history loaded")
   settle()
   let chat = b.model.chat.get()
   debug_assert(chat.length() == 2, "hidden system & context messages filtered out: got \{chat.length()}")
@@ -954,4 +1051,180 @@ test "task_status_bucket_matches_protocol" {
     let person_state = if proto_id == "archived" { comma_app_state::TaskState::Done } else { expected_state }
     debug_assert(comma_app_state::status_bucket(s) == person_state, "person status_bucket mismatch for '" + s + "'")
   }
+}
+
+// (AuthGate.tsx:170-186: the app's language is the account's. Old behavior: the account's language was written only
+// when the person changed it here, and never read back at sign-in, so a device on another language stayed on it)
+fn locale_host(profile : String, device~ : Option[comma_core::LocalePref] = None) -> (comma_core::FakeHost, Bridge, () -> Unit) {
+  let host = comma_core::FakeHost::new(test_info())
+  let sig = comma_core::CoreSignals::new(host.core)
+  let ports = BridgePorts::{
+    core: host.core,
+    signals: sig,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      host.cmd(c)
+      let _ = sig.apply(host.core)
+    },
+    open_url: fn(_u : String) { () },
+    platform: comma_app_state::Platform::Linux,
+    traffic_lights: false,
+  }
+  let b = Bridge::new(ports)
+  let settle = fn() {
+    let _ = sig.apply(host.core)
+    b.sync()
+  }
+  host.start()
+  settle()
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  let _ = host.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_l\",\"expires_in\":600}")
+  settle()
+  b.act(comma_app_state::AppAction::TypeCode("123456"))
+  let _ = host.respond("POST", "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_l\",\"token\":\"t-l\",\"user\":{\"id\":\"u_l\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}}")
+  // (this device's own choice, restored in core with the profile's arrival: the pages see both in one sync)
+  match device {
+    Some(l) => host.cmd(comma_core::CoreCmd::SetLocale(l))
+    None => ()
+  }
+  let _ = host.respond("GET", "/v1/comma/me/profile", 200, profile)
+  settle()
+  (host, b, settle)
+}
+
+fn locale_patches(host : comma_core::FakeHost) -> Array[String] {
+  let out : Array[String] = []
+  for s in host.sent {
+    if s.req.method == "PATCH" && s.req.path == "/v1/comma/me/profile" {
+      out.push(s.req.body.unwrap_or(""))
+    }
+  }
+  out
+}
+
+test "account language: a signed-in device takes the account's language" {
+  let (host, _b, _settle) = locale_host("{\"id\":\"u_l\",\"email\":\"lin@example.com\",\"name\":\"Lin\",\"locale\":\"zh-CN\"}")
+  debug_assert(comma_core::locale_name(host.core.settings().locale) == "zh", "the account's Chinese followed")
+  debug_assert(locale_patches(host).length() == 0, "nothing written to an account that has a language")
+}
+
+test "account language: an account without one takes this device's language once" {
+  let (host, _b, settle) = locale_host("{\"id\":\"u_l\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}")
+  let first = locale_patches(host)
+  debug_assert(first.length() == 1 && first[0].contains("\"locale\":\"en\""), "the device's language offered: \{first.length()}")
+  settle()
+  settle()
+  debug_assert(locale_patches(host).length() == 1, "offered once for the account")
+}
+
+// The order of who says the language (AuthGate.tsx:170-186, AppSettingsRoute.tsx `saveLocale`): this device's choice
+// before signing in (the takeover's import of the desktop app's choice included); a language of the account's wins;
+// an account without one is given this device's choice once; then a choice saved wins.
+
+// Old: the account was given the language the pages showed, read before the same sync handed them this device's
+// restored choice, so a Chinese choice on an English system offered English. New: this device's choice as core keeps it.
+test "account language: an account without one is given this device's restored choice, not the pages' yet" {
+  comma_app::set_system_locale(comma_i18n::Locale::En)
+  let (host, _b, _settle) = locale_host("{\"id\":\"u_l\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}", device=Some(comma_core::LocalePref::Zh))
+  let sent = locale_patches(host)
+  debug_assert(sent.length() == 1 && sent[0].contains("\"locale\":\"zh-CN\""), "the restored Chinese offered: " + sent.join(" | "))
+  debug_assert(comma_core::locale_name(host.core.settings().locale) == "zh", "this device stays on its choice")
+}
+
+test "account language: the account's own language wins over this device's restored choice" {
+  comma_app::set_system_locale(comma_i18n::Locale::En)
+  let (host, _b, _settle) = locale_host("{\"id\":\"u_l\",\"email\":\"lin@example.com\",\"name\":\"Lin\",\"locale\":\"en\"}", device=Some(comma_core::LocalePref::Zh))
+  debug_assert(comma_core::locale_name(host.core.settings().locale) == "en", "the account's English followed")
+  debug_assert(locale_patches(host).length() == 0, "nothing written")
+}
+
+// Old: the offer and a choice saved while it was out went as two PATCHes at once, so their answers could land out of
+// order and keep the older language. New: one write of the profile at a time, in the order asked; the offer's refusal
+// is said nowhere, the choice's as its own.
+test "account language: a choice saved while the offer is out goes after it, and wins" {
+  comma_app::set_system_locale(comma_i18n::Locale::En)
+  let (host, _b, settle) = locale_host("{\"id\":\"u_l\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}")
+  debug_assert(locale_patches(host).length() == 1, "the offer out")
+  host.cmd(comma_core::CoreCmd::Extra(comma_core::ExtraCmd::SaveProfileLocale("zh-CN")))
+  settle()
+  debug_assert(locale_patches(host).length() == 1, "the choice waits for the offer's answer")
+  let _ = host.respond("PATCH", "/v1/comma/me/profile", 500, "{\"error\":{\"code\":\"internal\"}}")
+  settle()
+  let sent = locale_patches(host)
+  debug_assert(sent.length() == 2 && sent[1].contains("\"locale\":\"zh-CN\""), "then the choice: " + sent.join(" | "))
+  debug_assert(host.core.extra().failed is None, "the offer's refusal said nowhere")
+  let _ = host.respond("PATCH", "/v1/comma/me/profile", 200, "{\"id\":\"u_l\",\"email\":\"lin@example.com\",\"name\":\"Lin\",\"locale\":\"zh-CN\"}")
+  settle()
+  settle()
+  debug_assert(comma_core::locale_name(host.core.settings().locale) == "zh", "the choice saved is the language")
+  debug_assert(locale_patches(host).length() == 2, "nothing more written")
+}
+
+test "account language: an offer answered while a choice waits is not followed" {
+  comma_app::set_system_locale(comma_i18n::Locale::En)
+  let (host, _b, settle) = locale_host("{\"id\":\"u_l\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}")
+  host.cmd(comma_core::CoreCmd::Extra(comma_core::ExtraCmd::SaveProfileLocale("zh-CN")))
+  let _ = host.respond("PATCH", "/v1/comma/me/profile", 200, "{\"id\":\"u_l\",\"email\":\"lin@example.com\",\"name\":\"Lin\",\"locale\":\"en\"}")
+  settle()
+  debug_assert(comma_core::locale_name(host.core.settings().locale) != "en", "the offer's English not taken while the choice is out")
+  let _ = host.respond("PATCH", "/v1/comma/me/profile", 409, "{\"error\":{\"code\":\"conflict\"}}")
+  settle()
+  debug_assert((match host.core.extra().failed { Some((k, _)) => k == "profile:locale"; None => false }), "the choice's refusal said as its own")
+}
+
+// (the reviewer's, profile.ts `#save`: one lock for every save the whole profile answers) Old: a picture's upload went
+// beside the language's save, and its older answer (the profile with English) landed after the Chinese saved and took
+// the device back to English. New: the upload and the save go in turn.
+test "account language: an earlier picture's answer never undoes the language saved after it" {
+  let en = "{\"id\":\"u_l\",\"email\":\"lin@example.com\",\"name\":\"Lin\",\"locale\":\"en\"}"
+  let zh = "{\"id\":\"u_l\",\"email\":\"lin@example.com\",\"name\":\"Lin\",\"locale\":\"zh-CN\"}"
+  let (h, _b, settle) = locale_host(en)
+  let data : Array[Byte] = [1.to_byte()]
+  h.cmd(comma_core::CoreCmd::Extra(comma_core::ExtraCmd::UploadAvatar(data.to_imm(), "image/png", "a.png")))
+  h.cmd(comma_core::CoreCmd::Extra(comma_core::ExtraCmd::SaveProfileLocale("zh-CN")))
+  settle()
+  debug_assert(locale_patches(h).length() == 0, "the language waits for the picture's answer")
+  debug_assert(h.respond("PUT", "/v1/comma/me/avatar", 200, en), "the picture answered first")
+  settle()
+  debug_assert(h.respond("PATCH", "/v1/comma/me/profile", 200, zh), "then the language")
+  settle()
+  settle()
+  debug_assert(comma_core::locale_name(h.core.settings().locale) == "zh", "the language saved last is kept")
+}
+
+// (the reviewer's, AuthGate.tsx:181 following `profile.update`'s value before its answer) Old: a choice waiting
+// behind the offer showed nothing until saved. New: it shows at once; refused, the saved value comes back.
+test "account language: a choice waiting behind the offer shows at once, and goes back if refused" {
+  comma_app::set_system_locale(comma_i18n::Locale::En)
+  let (h, b, settle) = locale_host("{\"id\":\"u_l\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}")
+  b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetLanguage("zh-CN"))))
+  settle()
+  debug_assert(locale_patches(h).length() == 1, "the offer alone on the wire")
+  debug_assert(comma_app::locale() == comma_i18n::Locale::ZhCn, "the choice shown while it waits")
+  debug_assert(h.respond("PATCH", "/v1/comma/me/profile", 200, "{\"id\":\"u_l\",\"email\":\"lin@example.com\",\"name\":\"Lin\",\"locale\":\"en\"}"), "the offer answered")
+  settle()
+  debug_assert(comma_app::locale() == comma_i18n::Locale::ZhCn, "still the choice while its save is out")
+  debug_assert(h.respond("PATCH", "/v1/comma/me/profile", 409, "{\"error\":{\"code\":\"conflict\"}}"), "the choice refused")
+  settle()
+  settle()
+  debug_assert(comma_app::locale() == comma_i18n::Locale::En, "refused: the saved English again")
+}
+
+// (the reviewer's) Old: a refused language stayed shown while a picture's upload, asked after it, was still out (the
+// language followed the account only with no write waiting). New: the language shown is the latest choice waiting, or
+// else the account's saved one: refused, it goes back at once, and its toast is worded in the language gone back to.
+test "account language: a refused choice goes back at once while a picture still uploads" {
+  let en = "{\"id\":\"u_l\",\"email\":\"lin@example.com\",\"name\":\"Lin\",\"locale\":\"en\"}"
+  let (h, b, settle) = locale_host(en)
+  b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetLanguage("zh-CN"))))
+  settle()
+  let data : Array[Byte] = [1.to_byte()]
+  h.cmd(comma_core::CoreCmd::Extra(comma_core::ExtraCmd::UploadAvatar(data.to_imm(), "image/png", "a.png")))
+  settle()
+  debug_assert(comma_app::locale() == comma_i18n::Locale::ZhCn, "the choice shown while it waits")
+  debug_assert(h.respond("PATCH", "/v1/comma/me/profile", 409, "{\"error\":{\"code\":\"conflict\"}}"), "refused")
+  settle()
+  debug_assert(h.core.profile_writing(), "the picture still uploading")
+  debug_assert(comma_app::locale() == comma_i18n::Locale::En, "back to the saved English at once")
+  debug_assert(signals::untracked(fn() { b.model.settings_failed("profile:locale") }), "the refusal said, as its own")
 }

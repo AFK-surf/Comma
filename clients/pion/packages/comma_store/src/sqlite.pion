@@ -2,6 +2,7 @@
 
 extern "C" fn comma_kv_open(path : Ptr) -> Int64
 extern "C" fn comma_kv_close(h : Int64) -> Int
+extern "C" fn comma_kv_on_disk(h : Int64) -> Int
 extern "C" fn comma_kv_put(h : Int64, k : Ptr, v : Ptr) -> Int
 extern "C" fn comma_kv_delete(h : Int64, k : Ptr) -> Int
 extern "C" fn comma_kv_delete_prefix(h : Int64, p : Ptr) -> Int
@@ -55,26 +56,30 @@ fn read_u32(b : Bytes, at : Int) -> Int {
   b[at].to_int() | (b[at + 1].to_int() << 8) | (b[at + 2].to_int() << 16) | (b[at + 3].to_int() << 24)
 }
 
-fn decode_dump_entries(b : Bytes) -> Array[(String, String)] {
+// The dump's entries, or why it does not read whole (an entry cut short): never the part before it as all.
+fn decode_dump_entries(b : Bytes) -> Result[Array[(String, String)], String] {
   let out : Array[(String, String)] = []
   let n = b.length()
   let mut at = 0
-  while at <= n - 8 {
+  while at < n {
+    if at > n - 8 {
+      return Err("the store's dump is cut short")
+    }
     let kn = read_u32(b, at)
     if kn < 0 || kn > n - at - 8 {
-      break
+      return Err("the store's dump is cut short")
     }
     let k = b.slice(at + 4, at + 4 + kn).to_string()
     at = at + 4 + kn
     let vn = read_u32(b, at)
     if vn < 0 || vn > n - at - 4 {
-      break
+      return Err("the store's dump is cut short")
     }
     let v = b.slice(at + 4, at + 4 + vn).to_string()
     at = at + 4 + vn
     out.push((k, v))
   }
-  out
+  Ok(out)
 }
 
 fn push_u32(out : Array[Int], n : Int) -> Unit {
@@ -111,6 +116,11 @@ fn encode_batch_bytes(writes : Array[StoreWrite]) -> Array[Int] {
 }
 
 impl KvStore for SqliteStore {
+  // (as SQLite says of the database it opened: an in-memory or temporary one is not on the device past its handle)
+  fn on_device(self : SqliteStore) -> Bool {
+    comma_kv_on_disk(self.handle) == 1
+  }
+
   fn get(self : SqliteStore, key : String) -> Option[String] {
     let lb = len_buf()
     let p = comma_kv_get(self.handle, key.as_cstr(), lb)
@@ -154,11 +164,11 @@ impl KvStore for SqliteStore {
     rc_result(rc, "batch")
   }
 
-  fn entries(self : SqliteStore) -> Array[(String, String)] {
+  fn entries(self : SqliteStore) -> Result[Array[(String, String)], String] {
     let lb = len_buf()
     let p = comma_kv_dump(self.handle, lb)
     match take_bytes(p, lb) {
-      None => []
+      None => Err("the store does not read")
       Some(b) => decode_dump_entries(b)
     }
   }
@@ -174,5 +184,16 @@ pub fn temp_dir() -> String {
   match take_bytes(comma_kv_temp_dir(lb), lb) {
     Some(b) => b.to_string()
     None => "/tmp"
+  }
+}
+
+///|
+/// The cache a native app keeps on its disk at `path`: its SQLite store, or, where that does not open, one kept in
+/// memory for this run that says so (`UnkeptStore`): its cold read is not the cache's whole and no write is kept on the
+/// device, so nothing takes this run's empty memory for the cache or a write to it for one kept.
+pub fn open_cache(path : String) -> dyn KvStore {
+  match SqliteStore::open(path) {
+    Ok(s) => s
+    Err(why) => UnkeptStore::new(why)
   }
 }

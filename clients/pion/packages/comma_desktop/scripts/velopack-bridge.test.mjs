@@ -38,6 +38,14 @@ function macApp(root, identity) {
   return app;
 }
 
+// A Windows program folder of an inheriting build (package-win.ps1 -Identity inherit) on `channel`.
+function winApp(root, channel) {
+  const app = join(root, "program");
+  file(join(app, channel === "prod" ? "comma.exe" : "comma-staging.exe"), "");
+  file(join(app, "resources/build.json"), JSON.stringify({ version: "2.0.0-pion.1", versionCode: 1, channel, feedBase: "", identity: "inherit" }));
+  return app;
+}
+
 function run(s, args, env = {}) {
   const r = spawnSync(process.execPath, [bridge, ...args], {
     cwd: s.dir,
@@ -122,6 +130,26 @@ test("velopack-bridge: relative paths are handed on absolute, nothing is publish
     assert.ok(!r.vpk.includes("Comma Staging.app") && !r.vpk.includes("out"), "no relative path");
     assert.deepEqual(r.vpkEnv.filter((k) => k.startsWith("VPK_")), [], "no VPK_ variable");
     assert.ok(r.vpkEnv.includes("DOTNET_ROOT_ARM64"), "the .NET host finds .NET");
+  } finally {
+    rmSync(s.dir, { recursive: true, force: true });
+  }
+});
+
+test("velopack-bridge: a Windows package names the channel's own AppUserModelID for its shortcuts; a Mac package none", () => {
+  const s = scratch();
+  try {
+    // (the id the program gives its process: Velopack's default, velopack.<packId>, is no process's, and a shortcut
+    // with it is a second taskbar button beside the running window)
+    for (const [channel, id, exe] of [["staging", "surf.comma.desktop.staging", "comma-staging.exe"], ["prod", "surf.comma.desktop", "comma.exe"]]) {
+      const r = run(s, ["--app", winApp(join(s.dir, channel), channel), "--version", "2.0.0-pion.1", "--out", `out-${channel}`]);
+      assert.equal(r.status, 0, r.stderr);
+      assert.equal(value(r.vpk, "--aumid"), id);
+      assert.equal(value(r.vpk, "--packId"), id);
+      assert.equal(value(r.vpk, "--mainExe"), exe);
+    }
+    const mac = run(s, ["--app", macApp(join(s.dir, "mac"), "inherit"), "--version", "2.0.0-pion.1", "--out", "out-mac"]);
+    assert.equal(mac.status, 0, mac.stderr);
+    assert.ok(!mac.vpk.includes("--aumid"), "no --aumid on a Mac package");
   } finally {
     rmSync(s.dir, { recursive: true, force: true });
   }

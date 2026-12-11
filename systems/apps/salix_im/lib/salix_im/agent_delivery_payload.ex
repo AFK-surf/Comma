@@ -245,6 +245,18 @@ defmodule SalixIM.AgentDeliveryPayload do
     end
   end
 
+  @doc """
+  Whether a provider message that reaches a Router is a person's own: sealed
+  as `"provider_user"` (the same derivation as its origin) and naming the
+  person who wrote it. A provider event in no one's name (a Slack channel
+  made, the bot added to one) is not.
+  """
+  @spec person_message?(map(), String.t()) :: boolean()
+  def person_message?(metadata, source_message_id),
+    do:
+      provider_source_actor_type(metadata, source_message_id) == "provider_user" and
+        provider_subject_id(metadata) != ""
+
   defp provider_source_actor_type(metadata, source_message_id) do
     case trim(metadata["source_actor_type"]) do
       type when type in ["provider_user", "provider_system"] ->

@@ -1,4 +1,6 @@
 defmodule SalixLlm.TranscribeTest do
+  require SystemsRuntime.Proc
+
   use SystemsClock.Case, async: true
 
   alias SalixLlm.Transcribe
@@ -335,13 +337,38 @@ defmodule SalixLlm.TranscribeTest do
     test "merges complete chunk results in index order and rebases local timestamps" do
       chunks = test_chunks(["first", "second"], [0, 300])
 
+      gate =
+        start_supervised!(%{
+          id: {:chunk_order_gate, SystemsRuntime.Proc.make_ref()},
+          start: {Agent, :start_link, [fn -> %{second_done: false, waiter: nil} end]}
+        })
+
       transcribe = fn _cfg, audio_b64, "mp3", _prompt ->
         case Base.decode64!(audio_b64) do
           "first" ->
-            SystemsRuntime.Proc.sleep(40)
+            caller = SystemsRuntime.Proc.self()
+
+            wait? =
+              Agent.get_and_update(gate, fn
+                %{second_done: true} = state -> {false, state}
+                state -> {true, %{state | waiter: caller}}
+              end)
+
+            if wait? do
+              SystemsRuntime.Proc.receive do
+                :second_done -> :ok
+              end
+            end
+
             {:ok, "[00:02] Alice: first"}
 
           "second" ->
+            waiter =
+              Agent.get_and_update(gate, fn state ->
+                {state.waiter, %{state | second_done: true, waiter: nil}}
+              end)
+
+            if waiter, do: SystemsRuntime.Proc.send(waiter, :second_done)
             {:ok, "[00:02] Bob: second"}
         end
       end

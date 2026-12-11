@@ -1,0 +1,202 @@
+// A Requests change is one call (task_requests.pion `ReqCall`, task-requests.ts `change` :577-588): sent once while
+// it is in flight under its Account instance, whatever the session; it ends once, when its request and its read again
+// have; one of an Account closed since ends when its own requests do, and leaves nothing on the next. Driven through
+// the Accept command, as the pages send it.
+
+import "comma_protocol"
+
+let TQ_ACCEPT : String = "/v1/comma/workspaces/ws_1/task-requests/r1/accept"
+
+fn tq_accepted() -> String {
+  "{\"id\":\"r1\",\"sender\":null,\"title\":\"T r1\",\"content\":\"c\",\"status\":\"accepted\",\"task\":{\"id\":\"t1\",\"group_id\":\"g_1\"},\"created_at\":1719900000}"
+}
+
+fn tq_accept(h : FakeHost) -> Unit {
+  h.cmd(CoreCmd::Extra(ExtraCmd::AcceptTaskRequestOn("r1", comma_protocol::AcceptPlace::PlaceCloud("claude-opus", ""))))
+}
+
+fn tq_busy(h : FakeHost) -> Bool {
+  h.core.extra().busy.contains("task_request:r1")
+}
+
+// (a page watched and read, a request waiting on it)
+fn tq_call_host() -> FakeHost {
+  let h = tq_host()
+  h.cmd(CoreCmd::Extra(ExtraCmd::RequestsWatch("")))
+  debug_assert(rq_page(h, incoming=tq_list([tq_row("r1", "pending")])), "the page read")
+  h
+}
+
+// (the POST asked last under the path, answered by its id: one of an earlier lease shares the path)
+fn tq_answer_last(h : FakeHost, path : String, status : Int, body : String) -> Bool {
+  let mut id = -1
+  for r in h.waiting() {
+    if r.req.method == "POST" && r.req.path == path {
+      id = r.id
+    }
+  }
+  if id < 0 {
+    return false
+  }
+  h.answer_id(id, status, [], body.to_bytes())
+  true
+}
+
+test "requests call: Accept held across the same account's new session is one call: pressed again it sends nothing; it ends when its POST (200) and the read again have (11b by the command)" {
+  let h = tq_call_host()
+  tq_accept(h)
+  debug_assert(lv_count(h, "POST", TQ_ACCEPT) == 1 && tq_busy(h), "sent, busy")
+  tq_session_changed(h)
+  debug_assert(tq_busy(h), "still busy under the new session")
+  tq_accept(h)
+  debug_assert(lv_count(h, "POST", TQ_ACCEPT) == 1, "pressed again: nothing sent")
+  debug_assert(h.respond("POST", TQ_ACCEPT, 200, tq_accepted()), "the old session's POST answers 200")
+  debug_assert(tq_busy(h) && lv_count(h, "GET", TQ_FIRST) == 2, "read again first, still busy")
+  tq_accept(h)
+  debug_assert(lv_count(h, "POST", TQ_ACCEPT) == 1, "pressed while it reads: nothing sent")
+  debug_assert(rq_page(h, incoming=tq_list([tq_row("r1", "accepted")])), "the read again answers")
+  debug_assert(!tq_busy(h) && h.core.extra().request_failed("task_request:r1") is None, "done once it came")
+  debug_assert(h.core.extra().request_accepted("task_request:r1") == Some(("r1", "g_1", "t1")), "the Task it became")
+  debug_assert(h.core.treq.calls.length() == 0, "no call left")
+}
+
+test "requests call: Accept held across the same account's new session, its POST refused 409 or timed out: one POST, done with the failure" {
+  let h = tq_call_host()
+  tq_accept(h)
+  tq_session_changed(h)
+  tq_accept(h)
+  debug_assert(h.respond("POST", TQ_ACCEPT, 409, "{\"error\":{\"code\":\"session_changed\"}}"), "the old POST answers 409")
+  debug_assert(lv_count(h, "POST", TQ_ACCEPT) == 1 && !tq_busy(h), "one POST; no longer busy")
+  debug_assert(h.core.extra().request_failed("task_request:r1") == Some("session_changed"), "done with its refusal")
+  debug_assert(lv_count(h, "GET", TQ_FIRST) == 1, "a refused change reads nothing")
+  let h2 = tq_call_host()
+  tq_accept(h2)
+  tq_session_changed(h2)
+  tq_accept(h2)
+  h2.advance(31000L)
+  debug_assert(lv_count(h2, "POST", TQ_ACCEPT) == 1 && !tq_busy(h2), "one POST; given up at its 30 s")
+  debug_assert(h2.core.extra().request_failed("task_request:r1") == Some("timeout"), "done with the timeout")
+  debug_assert(h2.core.treq.calls.length() == 0, "no call left")
+}
+
+test "requests call: another account instance, the same key and workspace: the new call is its own and busy; the old ends when its late POST does (0 -> 0 -> 1), leaving nothing on the new" {
+  let h = tq_call_host()
+  tq_accept(h)
+  h.cmd(CoreCmd::SignOut)
+  debug_assert(!tq_busy(h) && h.core.treq.calls.length() == 1, "signed out: the old call not the page's busy, still waiting for its POST")
+  tq_sign_in(h, "u_9")
+  let _ = rq_page(h, incoming=tq_list([tq_row("r1", "pending")]))
+  tq_accept(h)
+  debug_assert(lv_count(h, "POST", TQ_ACCEPT) == 2 && tq_busy(h) && h.core.treq.calls.length() == 2, "the new account's own POST, busy; the old one not ended")
+  // (the old POST answers late: it ends, nothing of it shown, the new call still busy)
+  let mut old = -1
+  for r in h.waiting() {
+    if r.req.method == "POST" && r.req.path == TQ_ACCEPT && old < 0 {
+      old = r.id
+    }
+  }
+  h.answer_id(old, 200, [], tq_accepted().to_bytes())
+  debug_assert(h.core.treq.calls.length() == 1 && tq_busy(h), "the old call ended once; the new still busy")
+  debug_assert(h.core.extra().request_accepted("task_request:r1") is None && lv_count(h, "GET", TQ_FIRST) == 3, "nothing of the old shown, nothing read for it")
+  debug_assert(tq_answer_last(h, TQ_ACCEPT, 200, tq_accepted()), "the new POST answers")
+  debug_assert(rq_page(h, incoming=tq_list([tq_row("r1", "accepted")])) && !tq_busy(h), "the new call done")
+  debug_assert(h.core.treq.calls.length() == 0, "no call left")
+}
+
+test "requests call: A -> B -> A: the first A's call holds up neither the second A's nor its busy, and leaves nothing on it" {
+  let h = tq_call_host()
+  tq_accept(h)
+  h.cmd(CoreCmd::SignOut)
+  tq_sign_in(h, "u_9")
+  h.cmd(CoreCmd::SignOut)
+  tq_sign_in(h, "u_1")
+  let _ = rq_page(h, incoming=tq_list([tq_row("r1", "pending")]))
+  debug_assert(!tq_busy(h), "the first A's call is not the second A's busy")
+  tq_accept(h)
+  debug_assert(lv_count(h, "POST", TQ_ACCEPT) == 2 && tq_busy(h), "the second A sends its own")
+  let mut old = -1
+  for r in h.waiting() {
+    if r.req.method == "POST" && r.req.path == TQ_ACCEPT && old < 0 {
+      old = r.id
+    }
+  }
+  h.answer_id(old, 409, [], "{\"error\":{\"code\":\"task_request_closed\"}}".to_bytes())
+  debug_assert(tq_busy(h) && h.core.extra().request_failed("task_request:r1") is None, "the old refusal leaves nothing on the new")
+}
+
+test "requests call: two pages, the call reading the first when another account comes: its last answer only lets the old waiter go, no GET of the second page for it" {
+  let h = tq_host()
+  h.cmd(CoreCmd::Extra(ExtraCmd::RequestsWatch("")))
+  h.cmd(CoreCmd::Extra(ExtraCmd::RequestsWatch("ws_2")))
+  let _ = rq_page(h, incoming=tq_list([tq_row("r1", "pending")]))
+  let _ = rq_page(h, ws="ws_2")
+  tq_accept(h)
+  debug_assert(h.respond("POST", TQ_ACCEPT, 200, tq_accepted()), "accepted")
+  debug_assert(lv_count(h, "GET", TQ_FIRST) == 2, "reading the first page again")
+  h.cmd(CoreCmd::SignOut)
+  tq_sign_in(h, "u_9")
+  let before = lv_count(h, "GET", TQ_FIRST_2)
+  // (the old read of the first page answers)
+  let mut answered = 0
+  for r in h.waiting() {
+    if r.req.method == "GET" && r.req.path == TQ_FIRST && answered == 0 {
+      h.answer_id(r.id, 200, [], tq_list([tq_row("r1", "accepted")]).to_bytes())
+      answered = 1
+    }
+  }
+  let _ = rq_page(h)
+  debug_assert(lv_count(h, "GET", TQ_FIRST_2) == before, "no GET of the second page for the old call: \{lv_count(h, "GET", TQ_FIRST_2)} vs \{before}")
+  debug_assert(h.core.extra().request_accepted("task_request:r1") is None, "nothing of it on the new account")
+}
+
+test "requests call: Accept whose POST answers 401 on the Web, the Account closing with that answer: it ends once, voided, nothing left (on_product_alive's second return)" {
+  let h = FakeHost::new(HostInfo::{
+    ..test_host_info(),
+    client: comma_protocol::ClientIdentity::{ kind: "web", platform: "linux", version: Some("1.0") },
+    client_kind: comma_protocol::ClientKind::Web,
+    google: false,
+  })
+  h.start()
+  let _ = h.respond("GET", "/v1/comma/auth/session", 401, "{\"error\":\"unauthorized\"}")
+  let _ = h.respond("GET", "/v1/comma/auth/guest", 200, "{\"enabled\":false}")
+  h.cmd(CoreCmd::RequestEmailCode("lin@example.com"))
+  debug_assert(h.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_1\"}"), "login asked")
+  h.cmd(CoreCmd::VerifyEmailCode("123456"))
+  debug_assert(h.respond("POST", "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_w\",\"user\":{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}}"), "verify asked")
+  let _ = h.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\",\"locale\":\"en\"}")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Lin's workspace\",\"status\":\"ready\"}]}"), "workspaces asked")
+  let _ = h.respond("POST", "/v1/comma/me/bootstrap", 200, "{\"status\":\"ready\",\"workspace\":{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Lin's workspace\"}}")
+  let _ = h.respond("GET", "/v1/comma/groups/g_1/conversations?archive=include", 200, "{\"data\":[]}")
+  h.cmd(CoreCmd::Extra(ExtraCmd::RequestsWatch("")))
+  debug_assert(rq_page(h, incoming=tq_list([tq_row("r1", "pending")])), "the page read")
+  tq_accept(h)
+  debug_assert(h.core.treq.calls.length() == 1, "one call in flight")
+  debug_assert(h.respond("POST", TQ_ACCEPT, 401, "{\"error\":\"unauthorized\"}"), "the POST answers 401: the Web signs out with it")
+  debug_assert(h.core.treq.calls.length() == 0, "the call ended")
+  debug_assert(!tq_busy(h) && h.core.extra().request_failed("task_request:r1") is None, "voided: nothing of it shown")
+}
+
+test "requests call: the same key in two workspaces is two calls with two results, each taken once (the review's probe: two calls settled, two results)" {
+  let h = tq_host()
+  h.cmd(CoreCmd::Extra(ExtraCmd::SetOwnAuto(true)))
+  h.cmd(CoreCmd::SelectWorkspace("ws_2"))
+  h.cmd(CoreCmd::Extra(ExtraCmd::SetOwnAuto(false)))
+  let mut answered = 0
+  for r in h.waiting() {
+    if r.req.method == "PATCH" {
+      h.answer_id(r.id, 503, [], "{\"error\":{\"code\":\"unavailable\"}}".to_bytes())
+      answered = answered + 1
+    }
+  }
+  debug_assert(answered == 2, "two PATCHes: \{answered}")
+  let results = h.core.extra().request_results
+  debug_assert(results.length() == 2, "two calls settled, \{results.length()} results")
+  debug_assert(results[0].place == "ws_1" && results[1].place == "ws_2" && results[0].id < results[1].id, "each its call's workspace, in order")
+}
+
+test "requests call: a change asked with no session fails at once, as `change` does at `session.account()`" {
+  let h = tq_host()
+  h.cmd(CoreCmd::SignOut)
+  h.cmd(CoreCmd::Extra(ExtraCmd::SetOwnAuto(true)))
+  debug_assert(h.core.extra().request_failed("own") == Some("offline") && lv_count(h, "PATCH", "/v1/comma/workspaces/ws_1/task-request-own") == 0, "failed, nothing sent")
+}

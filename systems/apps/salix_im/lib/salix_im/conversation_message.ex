@@ -574,6 +574,9 @@ defmodule SalixIM.ConversationMessage do
       "conversation_id" => conversation["conversation_id"],
       "conversation_kind" => conversation["kind"],
       "conversation_source_refs" => conversation["source_refs"] || %{},
+      # A group triage investigation's chat scope, which its Worker's tools are
+      # held to (`SalixAgent.GroupTriagePolicy`).
+      "conversation_group_triage" => get_in(conversation, ["metadata", "group_triage"]),
       "conversation_title" => conversation["title"],
       "conversation_status" => conversation["status"],
       "conversation_message_tail_seq" =>

@@ -205,14 +205,10 @@ defmodule SalixWeb.VoiceApiKeysTest do
   defp req_as(token, method, path, opts \\ []) do
     headers = [{"authorization", "Bearer " <> token}]
 
-    Req.request!(
-      [
-        method: method,
-        url: SalixWeb.Application.base_url() <> path,
-        headers: headers,
-        retry: false
-      ] ++
-        opts
+    SalixWeb.TestSupport.EndpointClient.request!(
+      method,
+      path,
+      [headers: headers, retry: false] ++ opts
     )
   end
 end

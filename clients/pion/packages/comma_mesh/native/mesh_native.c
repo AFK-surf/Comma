@@ -28,6 +28,7 @@ static void q_enter(void) { EnterCriticalSection(&q_lock); }
 static void q_leave(void) { LeaveCriticalSection(&q_lock); }
 static void q_signal(void) { WakeAllConditionVariable(&q_cond); }
 static void q_wait(int ms) { SleepConditionVariableCS(&q_cond, &q_lock, ms < 0 ? INFINITE : (DWORD)ms); }
+static int64_t now_ms(void) { return (int64_t)GetTickCount64(); }
 static lib_t lib_open(const char *path) {
   int n = MultiByteToWideChar(CP_UTF8, 0, path, -1, NULL, 0);
   if (n <= 0) return NULL;
@@ -45,8 +46,22 @@ static void *lib_sym(lib_t h, const char *name) { return (void *)GetProcAddress(
 #include <time.h>
 typedef void *lib_t;
 static pthread_mutex_t q_lock_m = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t q_cond_c = PTHREAD_COND_INITIALIZER;
-static void q_init(void) {}
+static pthread_cond_t q_cond_c;
+static pthread_once_t q_once = PTHREAD_ONCE_INIT;
+/* The condition variable waits by the monotonic clock (macOS waits by a relative time instead), so a change of the
+ * system's clock neither shortens nor stretches a wait. */
+static void q_init_posix(void) {
+#ifdef __APPLE__
+  pthread_cond_init(&q_cond_c, NULL);
+#else
+  pthread_condattr_t at;
+  pthread_condattr_init(&at);
+  pthread_condattr_setclock(&at, CLOCK_MONOTONIC);
+  pthread_cond_init(&q_cond_c, &at);
+  pthread_condattr_destroy(&at);
+#endif
+}
+static void q_init(void) { pthread_once(&q_once, q_init_posix); }
 static void q_enter(void) { pthread_mutex_lock(&q_lock_m); }
 static void q_leave(void) { pthread_mutex_unlock(&q_lock_m); }
 static void q_signal(void) { pthread_cond_broadcast(&q_cond_c); }
@@ -56,7 +71,12 @@ static void q_wait(int ms) {
     return;
   }
   struct timespec ts;
-  clock_gettime(CLOCK_REALTIME, &ts);
+#ifdef __APPLE__
+  ts.tv_sec = ms / 1000;
+  ts.tv_nsec = (long)(ms % 1000) * 1000000L;
+  pthread_cond_timedwait_relative_np(&q_cond_c, &q_lock_m, &ts);
+#else
+  clock_gettime(CLOCK_MONOTONIC, &ts);
   ts.tv_sec += ms / 1000;
   ts.tv_nsec += (long)(ms % 1000) * 1000000L;
   if (ts.tv_nsec >= 1000000000L) {
@@ -64,6 +84,12 @@ static void q_wait(int ms) {
     ts.tv_nsec -= 1000000000L;
   }
   pthread_cond_timedwait(&q_cond_c, &q_lock_m, &ts);
+#endif
+}
+static int64_t now_ms(void) {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000L;
 }
 static lib_t lib_open(const char *path) { return dlopen(path, RTLD_NOW | RTLD_LOCAL); }
 static void *lib_sym(lib_t h, const char *name) { return dlsym(h, name); }
@@ -94,6 +120,9 @@ static uint64_t gen;
 static int inflight;
 static int closing;
 static answer *head, *tail;
+/* Set by comma_mesh_wake, cleared by the comma_mesh_next that tells it (returns NULL for it): a wake that comes before
+ * the wait begins, or together with an answer, is kept until told, so the thread never sleeps past work handed to it. */
+static int woken;
 
 /* 1 when the library at `path` has the mesh's four functions (loaded once: a later call says whether it is). */
 int comma_mesh_load(const char *path) {
@@ -218,12 +247,28 @@ void comma_mesh_cancel(int64_t id) {
   release();
 }
 
-/* The next answer, waiting up to `timeout_ms` (-1: until one comes or the mesh is closed): NULL when none came. */
+/* The next answer, waiting up to `timeout_ms` (-1: until one comes, the mesh is closed or comma_mesh_wake is called):
+ * NULL when none came. A call that may wait (`timeout_ms` not 0) tells a pending wake first: NULL, and the wake is
+ * cleared, even with answers queued, which stay for the next call, so the thread goes back to its jobs before it takes
+ * them. A call that may not wait (0) takes an answer if there is one and leaves a wake pending. Only this clears it. */
 void *comma_mesh_next(int timeout_ms) {
+  q_init();
   q_enter();
-  if (!head && mesh && !closing && timeout_ms != 0) q_wait(timeout_ms);
-  answer *a = head;
-  if (a) {
+  int64_t until = timeout_ms > 0 ? now_ms() + timeout_ms : 0;
+  while (!head && !woken && mesh && !closing && timeout_ms != 0) {
+    if (timeout_ms < 0) {
+      q_wait(-1);
+      continue;
+    }
+    int64_t left = until - now_ms();
+    if (left <= 0) break;
+    q_wait((int)left);
+  }
+  answer *a = NULL;
+  if (woken && timeout_ms != 0) {
+    woken = 0;
+  } else if (head) {
+    a = head;
     head = a->next;
     if (!head) tail = NULL;
   }
@@ -231,11 +276,58 @@ void *comma_mesh_next(int timeout_ms) {
   return a;
 }
 
+/* Ends a comma_mesh_next waiting now, or the next one to be called: the thread that takes the answers has other work.
+ * One lock and one condition-variable broadcast (a futex wake on Linux, a keyed event on Windows, a pthread condition
+ * on macOS), and nothing when no thread waits. */
+void comma_mesh_wake(void) {
+  q_init();
+  q_enter();
+  woken = 1;
+  q_signal();
+  q_leave();
+}
+
 void comma_mesh_answer_free(void *a) { free(a); }
+
+/* For the tests of this file's wait (comma_mesh's wake_test.pion), with no library: when no mesh runs, a stand-in
+ * instance is made, and `id` is answered on it as the library answers (an empty JSON answer). Never called by the app. */
+static int test_instance;
+void comma_mesh_test_answer(int64_t id) {
+  q_init();
+  q_enter();
+  if (!mesh) {
+    gen += 1;
+    mesh = &test_instance;
+  }
+  uint64_t g = gen;
+  int ours = mesh == &test_instance;
+  q_leave();
+  if (ours) complete((void *)(uintptr_t)g, (uint64_t)id, NULL, 0, NULL, 0, NULL, 0, 0);
+}
+
+/* Ends the tests' stand-in instance (as comma_mesh_close ends a mesh): its answers not taken go, and so does a wake. */
+void comma_mesh_test_end(void) {
+  q_init();
+  q_enter();
+  answer *list = NULL;
+  if (mesh == &test_instance) {
+    mesh = NULL;
+    list = head;
+    head = tail = NULL;
+  }
+  woken = 0;
+  q_leave();
+  while (list) {
+    answer *n = list->next;
+    free(list);
+    list = n;
+  }
+}
 
 /* Stops the mesh: once the calls into it under way returned, what is under way is dropped, a waiting comma_mesh_next
  * returns, and the answers not taken go. comma_mesh_open starts another. */
 void comma_mesh_close(void) {
+  q_init();
   q_enter();
   if (!mesh || closing) {
     q_leave();

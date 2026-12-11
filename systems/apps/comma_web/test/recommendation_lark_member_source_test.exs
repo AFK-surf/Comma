@@ -271,4 +271,69 @@ defmodule CommaWeb.RecommendationLarkMemberSourceTest do
     assert Enum.any?(texts, &(&1 =~ "Vanta Security Approval" and &1 =~ "Dec 24"))
     assert Enum.any?(texts, &(&1 =~ "soc2-checklist.pdf"))
   end
+
+  test "read preserves group @mentions even when the member sent a newer message in the same group" do
+    RecommendationLarkMemberSource.clear_cache()
+    now = ~U[2026-12-10 12:00:00Z]
+
+    request = fn
+      :get, "/authen/v1/user_info", _opts ->
+        {:ok, %{"open_id" => "ou_me"}}
+
+      :post, "/im/v1/messages/search", opts ->
+        case get_in(Keyword.fetch!(opts, :json), ["filter"]) do
+          %{"is_at_me" => true} ->
+            {:ok,
+             %{
+               "items" => [
+                 %{"meta_data" => %{"message_id" => "om_self_newer"}},
+                 %{"meta_data" => %{"message_id" => "om_mention_peer"}}
+               ]
+             }}
+
+          _ ->
+            {:ok, %{"items" => []}}
+        end
+
+      :get, "/im/v1/messages/mget", _opts ->
+        {:ok,
+         %{
+           "items" => [
+             %{
+               "message_id" => "om_mention_peer",
+               "chat_id" => "oc_group",
+               "msg_type" => "text",
+               "create_time" => "1796900000000",
+               "sender" => %{"id" => "ou_peer"},
+               "body" => %{"content" => Jason.encode!(%{"text" => "@me please review PR"})}
+             },
+             %{
+               "message_id" => "om_self_newer",
+               "chat_id" => "oc_group",
+               "msg_type" => "text",
+               "create_time" => "1796900050000",
+               "sender" => %{"id" => "ou_me"},
+               "body" => %{"content" => Jason.encode!(%{"text" => "unrelated note"})}
+             }
+           ]
+         }}
+
+      :post, "/im/v1/chats/batch_query", _opts ->
+        {:ok, %{"items" => [%{"chat_id" => "oc_group", "name" => "Eng"}]}}
+
+      :get, "/calendar/v4/calendars/primary/events/instance_view", _opts ->
+        {:ok, %{"items" => []}}
+    end
+
+    assert {:ok, %{"messages" => %{"matches" => [match]}}} =
+             RecommendationLarkMemberSource.read(
+               "feishu",
+               request,
+               now,
+               %{"provider_user_id" => "ou_me"}
+             )
+
+    assert match["text"] == "@me please review PR"
+    assert match["memberRelation"] == "mentioned_you"
+  end
 end

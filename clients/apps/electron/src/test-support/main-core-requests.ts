@@ -75,7 +75,7 @@ export function mainCoreRequests(
   fetcher: typeof fetch = fetch
 ): () => CoreClient {
   const host = new FetchHost(fetcher);
-  const core = startTestCore(host, { replays: false });
+  const core = startTestCore(host);
   const client = new CoreClient(
     inProcessOpener(core, host, undefined, { host: true }),
     {

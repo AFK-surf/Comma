@@ -109,7 +109,10 @@ defmodule SalixIM.ProviderHTTPIngressTelemetryTest do
       start_supervised!(FakeTenantAppStore)
       SystemsRuntime.put_env(:salix_im, :provider_app_store_mod, FakeTenantAppStore)
 
-      port = start_bandit_retry!(fn p -> {Bandit, plug: MockFeishuAPI, port: p} end)
+      port =
+        start_bandit_retry!(fn p ->
+          {Bandit, plug: MockFeishuAPI, port: p, thousand_island_options: [num_acceptors: 2]}
+        end)
 
       SystemsRuntime.put_env(
         :salix_im,

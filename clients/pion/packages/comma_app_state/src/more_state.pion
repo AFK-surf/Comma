@@ -959,6 +959,7 @@ pub fn avatar_media_key(key : String) -> Bool {
   key.starts_with("team-avatar:") ||
   key.starts_with("org-icon:") ||
   key.starts_with("person-avatar:") ||
+  key.starts_with("collab-avatar:") ||
   key.starts_with("sender-avatar:") ||
   key.starts_with("recipient-avatar:")
 }
@@ -1371,6 +1372,10 @@ pub struct PluginAccountCheck {
 /// `plugin_failure_reason`) or the server's own words (`said`). `attempt` changes when a new sign-in replaces the last.
 #derive(Eq, Debug)
 pub struct PluginInstallFeed {
+  // The install's workspace and the one this dialog shows (the core's number for its scan or form): what the dialog
+  // asks names both.
+  pub workspace : String
+  pub request : Int
   pub plugin_id : String
   pub name : String
   pub installed : Bool
@@ -1549,13 +1554,25 @@ pub struct ActivityFeed {
 ///|
 /// What a conversation's thread shows past its messages (ConversationView.tsx `ParticipantStatusSlot`, its history
 /// window): its participant's canonical status, the round's Activity frame, and whether older messages can be read now
-/// (the server has more and none is being read).
+/// (the server has more and none is being read), and whether it waits on a reply (the core's `ReplyWait`).
 #derive(Eq, Debug)
 pub struct ChatLive {
   pub thread : String
   pub status : Option[ParticipantStatusFeed]
   pub activity : Option[ActivityFeed]
   pub older : Bool
+  pub reply : ReplyWait
+}
+
+///|
+/// Whether a conversation waits on a reply (conversationChannel.ts `reply`): not; on the conversation's own word; for a
+/// send begun on this device (its line thinks); or for 150 s and more, either way (its line says no reply came).
+#derive(Eq, Debug)
+pub enum ReplyWait {
+  NotAwaited
+  Awaited
+  AwaitedHere
+  AwaitTimedOut
 }
 
 ///|
@@ -1648,6 +1665,9 @@ pub enum MoreCmd {
   // --- The chat (ChatMoreCmd) ---
   // The page of messages before the oldest a thread holds ("home" or a Task's id).
   LoadOlder(String)
+  // A thread's read now, its sync warning's Retry now ("home" or a conversation's id: ConversationView.tsx
+  // `createSyncWarningRetry`, `actions.refresh`).
+  RetryChatSync(String)
   // A Task's history before what its thread holds, read for its Activity alone (ConversationView.tsx
   // `readEarlierActivity`, `chatView.readTaskActivity`).
   ReadTaskActivity(String)
@@ -1758,29 +1778,38 @@ pub enum MoreCmd {
   LoadPublicShareMore(String, Int64)
   DownloadPublicDocument(String)
   DownloadPublicAttachment(String, Int64, Int)
-  // Installed plugin detail resources: open/load, disconnect station, toggle tool group, reauthorize personal source.
+  // Installed plugin detail resources: open/load (the workspace worked in); then what its page asks, each naming the
+  // workspace of the page that asks first (`workspace`, never the one last read): disconnect a station, toggle a tool
+  // group, reconnect a personal source.
   OpenPluginDetail(String)
-  DisconnectPluginStation(String, String)
-  SetPluginToolGroup(String, String, Bool)
-  // (plugin_id, connection_id, binding_id)
-  ReauthorizePluginSource(String, String, String)
-  // (plugin_id, connection_id)
-  AddPluginSourceAccount(String, String)
-  // (plugin_id, connection_id, account_id)
-  RepairPluginSourceAccount(String, String, String)
-  // A source's account to switch to or check: (plugin_id, toolkit, account); then confirmed, or let go.
-  PreparePluginSource(String, String, String)
-  // (plugin_id, toolkit, account, mode)
-  PreparePluginSourceWithMode(String, String, String, String)
-  ConfirmPluginSource(String)
-  CancelPluginSource(String)
-  // (plugin_id, toolkit, account_id)
-  RemovePluginSourceAccount(String, String, String)
-  // The credential an install waits for: (plugin_id, typed), or its form closed.
-  SubmitPluginCredentials(String, String)
-  ClosePluginCredentials
-  // An install's scan let go (PluginScanDialog's Cancel): plugin_id.
-  CancelPluginInstall(String)
+  // (workspace, plugin_id, station_id)
+  DisconnectPluginStation(String, String, String)
+  // (workspace, plugin_id, group_id, enabled)
+  SetPluginToolGroup(String, String, String, Bool)
+  // (workspace, plugin_id, connection_id, binding_id)
+  ReauthorizePluginSource(String, String, String, String)
+  // (workspace, plugin_id, connection_id)
+  AddPluginSourceAccount(String, String, String)
+  // (workspace, plugin_id, connection_id, account_id)
+  RepairPluginSourceAccount(String, String, String, String)
+  // A source's account to switch to or check: (workspace, plugin_id, toolkit, account); then confirmed, or let go.
+  PreparePluginSource(String, String, String, String)
+  // (workspace, plugin_id, toolkit, account, mode)
+  PreparePluginSourceWithMode(String, String, String, String, String)
+  // (workspace, plugin_id)
+  ConfirmPluginSource(String, String)
+  CancelPluginSource(String, String)
+  // (workspace, plugin_id, toolkit, account_id)
+  RemovePluginSourceAccount(String, String, String, String)
+  // What a dialog the install shows asks, naming the one it shows (the feed's workspace, plugin_id and request):
+  // the credential typed, its form closed, its scan let go (PluginScanDialog's Cancel).
+  SubmitPluginCredentials(String, String, Int, String)
+  ClosePluginCredentials(String, String, Int)
+  CancelPluginInstall(String, String, Int)
+  // A row's install let go (`plugin.cancel`, Onboarding's Cancel): (the row's workspace, plugin_id).
+  CancelPluginInstallIn(String, String)
+  // A window came to the front: the sign-in an install waits on is checked at once (pluginInstall.tsx:345-350).
+  CheckPluginAuthorization
   // The MCP servers read again (their read failed).
   ReloadMcp
   // Home "To decide" lightweight per-task message preview load/retry (task_id).
@@ -1883,7 +1912,7 @@ pub struct MoreState {
   keepalive : signals::Signal[Option[Keepalive]]
   team : signals::Signal[TeamFeed]
   invitations : signals::Signal[Array[TeamInvitationRow]]
-  mut pending_task_link : Option[(String, String, String, Bool)]
+  mut pending_task_link : Option[(AppLink, Bool)]
   system_files : signals::Signal[SystemFilesFeed]
   skills : signals::Signal[Array[SkillRow]]
   skills_loading : signals::Signal[Bool]
@@ -1979,6 +2008,9 @@ pub struct MoreState {
   route : signals::Signal[Option[WebRoute]]
   claim : signals::Signal[ClaimState]
   claim_signing : signals::Signal[Bool]
+  // Each opening of a page the web route shows (an IM claim's, a public share's), counted: one page's own state (its
+  // usage analytics' count) is from its opening on.
+  pub route_opens : signals::Ref[Int]
   session_history : signals::Signal[Option[SessionHistoryFeed]]
   session_history_rich : signals::Signal[Option[SessionHistoryRichFeed]]
   history_stream_active : signals::Signal[Bool]
@@ -2330,6 +2362,7 @@ pub fn MoreState::new() -> MoreState {
     route: signals::signal(None),
     claim: signals::signal(ClaimState::ClaimLoading),
     claim_signing: signals::signal(false),
+    route_opens: signals::ref_new(0),
     session_history: signals::signal(None),
     session_history_rich: signals::signal(None),
     history_stream_active: signals::signal(false),
@@ -3536,6 +3569,7 @@ fn AppModel::more_life(self : AppModel, a : MoreAct) -> Array[Effect] {
       match parse_web_route(path) {
         Some(r) => {
           s.route.set(Some(r))
+          s.route_opens.v = s.route_opens.v + 1
           s.claim_signing.set(false)
           match r {
             WebRoute::ImClaim(t) => {

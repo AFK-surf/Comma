@@ -30,6 +30,10 @@ export class ManualMainClock implements MainClock {
     return this.#now;
   }
 
+  monotonicNowMs(): number {
+    return this.#now;
+  }
+
   setTimer(ms: number, run: () => void): () => void {
     const timer: Timer = {
       due: this.#now + Math.max(0, ms),

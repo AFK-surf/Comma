@@ -1,13 +1,8 @@
 defmodule SalixSignal.AttachmentsTest do
   # Attachment upload and download (CRS-10 sections 3 to 6 and 9) against
   # the fake chat service and a fake CDN written from CRS-10.
-  use SystemsClock.Case, async: true
-
-  # Upper bounds on a loaded machine, not expectations: a TLS connect and
-  # upgrade (the chat client's own connect timeout is 10 s), and any other
-  # wait for a message or a task.
-  @connect_ms 30_000
-  @wait_ms 30_000
+  use SystemsClock.Case, async: false
+  use SystemsClock.Test, scope: ["Elixir.SalixSignal", "Elixir.ThousandIsland", "Elixir.Bandit"]
 
   alias SalixSignal.Attachments
   alias SalixSignal.Service.{Chat, Credentials}
@@ -44,8 +39,8 @@ defmodule SalixSignal.AttachmentsTest do
          credentials: Credentials.device(@aci, 1, "pw")}
       )
 
-    assert_receive {:signal_chat, ^chat, {:connected, _}}, @connect_ms
-    assert_receive {:fake_chat, :connected, socket}, @connect_ms
+    settle_receive({:signal_chat, ^chat, {:connected, _}})
+    settle_receive({:fake_chat, :connected, socket})
 
     cdn_url = "https://localhost:#{FakeChat.port(cdn_server)}"
 
@@ -60,13 +55,14 @@ defmodule SalixSignal.AttachmentsTest do
   end
 
   defp answer_form(socket, status, body, headers \\ []) do
-    assert_receive {:fake_chat, :frame, ^socket,
-                    %Frame.Request{
-                      verb: "GET",
-                      path: "/v4/attachments/form/upload?uploadLength=" <> n
-                    } =
-                      request},
-                   @wait_ms
+    settle_receive(
+      {:fake_chat, :frame, ^socket,
+       %Frame.Request{
+         verb: "GET",
+         path: "/v4/attachments/form/upload?uploadLength=" <> n
+       } =
+         request}
+    )
 
     response = %Frame.Response{
       id: request.id,

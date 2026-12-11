@@ -8,8 +8,11 @@ defmodule SalixWeb.RuntimeProxy do
   completes the request with the Agent's LLM.
   """
 
+  @behaviour SalixEnv.RuntimeProxy
+
   alias SalixAgent.MeetingLLMCapability
 
+  @impl true
   def handle(connector_run_id, params, meta \\ %{})
 
   def handle(connector_run_id, params, meta) when is_map(params) do

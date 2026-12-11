@@ -2895,6 +2895,13 @@ defmodule SalixWeb.Router do
         with {:ok, connect} <- ProviderConnects.find_slack_im_connect_by_oauth_state(state),
              {:ok, oauth} <- ProviderHTTP.exchange_slack_oauth(connect, code),
              {:ok, _completed} <- ProviderConnects.complete_slack_im_connect_oauth(connect, oauth) do
+          # An AI colleague's first chat connect starts its Day 1.
+          Salix.Bindings.Operators.connect_ready(
+            connect["tenant_id"],
+            connect["group_id"],
+            "slack"
+          )
+
           send_oauth_callback_page(conn, 200, "slack")
         else
           {:error, :not_found} ->
@@ -3043,6 +3050,15 @@ defmodule SalixWeb.Router do
       {:error, :invalid_envelope} ->
         send_json(conn, 400, %{error: "Invalid Slack command"})
 
+      {:error, {:ignored, reason}} when reason in [:external_chat, :audience_unknown] ->
+        send_resp(conn, 200, "")
+
+      {:error, {:ignored, :swarm_paused}} ->
+        send_json(conn, 200, %{
+          response_type: "ephemeral",
+          text: "This AI colleague is paused. Ask its lead to resume its work."
+        })
+
       {:error, :ignored} ->
         send_json(conn, 200, %{
           response_type: "ephemeral",
@@ -3188,6 +3204,9 @@ defmodule SalixWeb.Router do
       {:error, :ignored} ->
         send_json(conn, 200, %{ignored: true})
 
+      {:error, {:ignored, reason}} ->
+        send_json(conn, 200, %{ignored: true, ignored_reason: to_string(reason)})
+
       {:error, :scan_capacity_exhausted} ->
         send_json(conn, 503, %{error: "identity resolution over scan capacity, retry"})
 
@@ -3230,6 +3249,9 @@ defmodule SalixWeb.Router do
 
       {:error, :ignored} ->
         send_json(conn, 200, %{ignored: true})
+
+      {:error, {:ignored, reason}} ->
+        send_json(conn, 200, %{ignored: true, ignored_reason: to_string(reason)})
 
       {:error, :scan_capacity_exhausted} ->
         send_json(conn, 503, %{error: "identity resolution over scan capacity, retry"})

@@ -6,7 +6,7 @@ defmodule SalixIM.Triage.ParticipationDecision do
   The short reason records source-based selection, not private model reasoning.
   """
 
-  alias SalixIM.Triage.CanonicalJSON
+  alias SalixIM.CanonicalJSON
 
   @keys ~w(communication investigate reason)
 

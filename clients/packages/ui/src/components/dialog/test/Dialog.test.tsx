@@ -154,6 +154,29 @@ describe("Dialog", () => {
     expect(onSave).toHaveBeenCalledTimes(1);
   });
 
+  it("turns an action on its way, and takes no press or Enter for it", async () => {
+    const user = userEvent.setup();
+    const onSave = vi.fn();
+    render(
+      <Dialog
+        defaultOpen
+        title="Rename chat"
+        actions={[
+          { label: "Cancel", hierarchy: "secondary-gray" },
+          { label: "Save", hierarchy: "primary", onPress: onSave, pending: true },
+        ]}
+      />
+    );
+
+    const save = screen.getByRole("button", { name: "Save" });
+    expect(save).toHaveAttribute("aria-disabled", "true");
+    expect(save.querySelector(".motion-safe\\:animate-spin")).not.toBeNull();
+    await user.click(save);
+    screen.getByRole("dialog").focus();
+    await user.keyboard("{Enter}");
+    expect(onSave).not.toHaveBeenCalled();
+  });
+
   it("leaves Enter to the control that already owns it", async () => {
     const user = userEvent.setup();
     const onSave = vi.fn();

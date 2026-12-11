@@ -1,0 +1,88 @@
+// Where a web picture (`Effect::WebGet`) may be read from, checked where it is dialed, as the Electron app's link
+// previews check it (apps/electron/src/main/modules/recommendation-media/index.ts `#loadRemoteMedia`,
+// `isPublicNetworkAddress`, `requestPinnedHttps`):
+//
+// - Each hop (a redirect is a hop of its own, sent here again by the core) resolves its host once, within
+//   `WEB_RESOLVE_TIMEOUT_MS`, every address together (`comma_tls::resolve_all`): none, a resolver that fails or is
+//   late, more addresses than fit, an address of another family, or any one address that is not public, and nothing
+//   is dialed (`refused`). An IPv4-mapped IPv6 address is judged as the IPv6 address it is, never turned into IPv4.
+// - Public: IPv4 outside the prefixes `blocked_v4` names; IPv6 inside 2000::/3 and outside `blocked_v6` (Electron's
+//   own tables, `netaddr` judging them).
+// - The first address is dialed by its number, once, for this hop alone: never the system or environment proxy,
+//   never a pooled connection, no second address when it fails, no plain http instead. TLS names the URL's host (SNI
+//   and the certificate's identity; an address URL's certificate is checked against that address), and the request's
+//   Host is the URL's. The connection is closed with its answer (transport.pion `exchange_pinned`).
+// - A hop the core gave up on (its whole-load deadline passed, or the picture was no longer wanted) dials nothing,
+//   whenever its resolver answers.
+
+import "netaddr"
+
+///|
+/// How long one hop's host may take to resolve.
+pub let WEB_RESOLVE_TIMEOUT_MS : Int = 5000
+
+///|
+/// How long one hop may take to connect (TCP and TLS).
+pub let WEB_CONNECT_TIMEOUT_MS : Int = 10000
+
+// (recommendation-media/index.ts `blockedIpv4`)
+fn blocked_v4() -> Array[String] {
+  [
+    "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12", "192.0.0.0/24",
+    "192.0.2.0/24", "192.88.99.0/24", "192.168.0.0/16", "198.18.0.0/15", "198.51.100.0/24", "203.0.113.0/24",
+    "224.0.0.0/4", "240.0.0.0/4",
+  ]
+}
+
+// (recommendation-media/index.ts `blockedIpv6`; `publicIpv6` is 2000::/3)
+fn blocked_v6() -> Array[String] {
+  [
+    "::/128", "::1/128", "::ffff:0:0/96", "64:ff9b::/96", "64:ff9b:1::/48", "100::/64", "2001::/23", "2001:db8::/32",
+    "2002::/16", "3fff::/20", "fc00::/7", "fe80::/10", "fec0::/10", "ff00::/8",
+  ]
+}
+
+fn in_any(prefixes : Array[String], ip : netaddr::IpAddr) -> Bool {
+  for t in prefixes {
+    match netaddr::IpPrefix::parse(t) {
+      Some(p) => if p.contains(ip) { return true }
+      None => return true
+    }
+  }
+  false
+}
+
+///|
+/// Whether `address` (a number as the resolver writes it) is on the public Internet (`isPublicNetworkAddress`).
+pub fn web_address_public(address : String) -> Bool {
+  match netaddr::IpAddr::parse(address) {
+    None => false
+    Some(ip) =>
+      match ip {
+        netaddr::IpAddr::V4(_) => !in_any(blocked_v4(), ip)
+        netaddr::IpAddr::V6(_) =>
+          match netaddr::IpPrefix::parse("2000::/3") {
+            Some(p) => p.contains(ip) && !in_any(blocked_v6(), ip)
+            None => false
+          }
+      }
+  }
+}
+
+///|
+/// The address a hop dials, from what its host resolved to: the first, once every one is public; else why not.
+pub fn web_pin_target(resolved : Result[Array[(Int, String)], String]) -> Result[String, String] {
+  let addrs = match resolved {
+    Ok(a) => a
+    Err(e) => return Err(e)
+  }
+  if addrs.length() == 0 {
+    return Err("no address")
+  }
+  for a in addrs {
+    if (a.0 != 4 && a.0 != 6) || !web_address_public(a.1) {
+      return Err("not a public address: " + a.1)
+    }
+  }
+  Ok(addrs[0].1)
+}

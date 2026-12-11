@@ -937,19 +937,7 @@ defmodule BridgeForTeams.TeamWorkspaceBindingsTest do
 
       # 3. Audit write failure MUST return {:error, {:transient, _}} (never false {:ok, _}) and leave row pending;
       #    once audit store recovers, Reconciler.drain_once() settles it and writes exact 1 audit row.
-      old_recorder =
-        SystemsRuntime.get_env(:bridge_for_teams_core, :team_workspace_audit_recorder)
-
-      on_exit(fn ->
-        if is_nil(old_recorder),
-          do: SystemsRuntime.delete_env(:bridge_for_teams_core, :team_workspace_audit_recorder),
-          else:
-            SystemsRuntime.put_env(
-              :bridge_for_teams_core,
-              :team_workspace_audit_recorder,
-              old_recorder
-            )
-      end)
+      restore_audit_recorder_on_exit()
 
       SystemsRuntime.put_env(
         :bridge_for_teams_core,
@@ -1168,19 +1156,7 @@ defmodule BridgeForTeams.TeamWorkspaceBindingsTest do
           }
         )
 
-      old_recorder =
-        SystemsRuntime.get_env(:bridge_for_teams_core, :team_workspace_audit_recorder)
-
-      on_exit(fn ->
-        if is_nil(old_recorder),
-          do: SystemsRuntime.delete_env(:bridge_for_teams_core, :team_workspace_audit_recorder),
-          else:
-            SystemsRuntime.put_env(
-              :bridge_for_teams_core,
-              :team_workspace_audit_recorder,
-              old_recorder
-            )
-      end)
+      restore_audit_recorder_on_exit()
 
       # Fail only Member A's O1 audit, allow Member B's audit
       SystemsRuntime.put_env(
@@ -1304,19 +1280,7 @@ defmodule BridgeForTeams.TeamWorkspaceBindingsTest do
           binding_version: 1
         })
 
-      old_recorder =
-        SystemsRuntime.get_env(:bridge_for_teams_core, :team_workspace_audit_recorder)
-
-      on_exit(fn ->
-        if is_nil(old_recorder),
-          do: SystemsRuntime.delete_env(:bridge_for_teams_core, :team_workspace_audit_recorder),
-          else:
-            SystemsRuntime.put_env(
-              :bridge_for_teams_core,
-              :team_workspace_audit_recorder,
-              old_recorder
-            )
-      end)
+      restore_audit_recorder_on_exit()
 
       # Fail only the credit-cap audit write so BillingCore commits ($35) and outbox persists billing_committed: true
       SystemsRuntime.put_env(
@@ -1535,19 +1499,7 @@ defmodule BridgeForTeams.TeamWorkspaceBindingsTest do
                  request_id: "cap_p1_3_o1_reset"
                )
 
-      old_recorder =
-        SystemsRuntime.get_env(:bridge_for_teams_core, :team_workspace_audit_recorder)
-
-      on_exit(fn ->
-        if is_nil(old_recorder),
-          do: SystemsRuntime.delete_env(:bridge_for_teams_core, :team_workspace_audit_recorder),
-          else:
-            SystemsRuntime.put_env(
-              :bridge_for_teams_core,
-              :team_workspace_audit_recorder,
-              old_recorder
-            )
-      end)
+      restore_audit_recorder_on_exit()
 
       SystemsRuntime.put_env(
         :bridge_for_teams_core,
@@ -1602,19 +1554,7 @@ defmodule BridgeForTeams.TeamWorkspaceBindingsTest do
 
       assert {:ok, _} = Reconciler.drain_once()
 
-      old_recorder =
-        SystemsRuntime.get_env(:bridge_for_teams_core, :team_workspace_audit_recorder)
-
-      on_exit(fn ->
-        if is_nil(old_recorder),
-          do: SystemsRuntime.delete_env(:bridge_for_teams_core, :team_workspace_audit_recorder),
-          else:
-            SystemsRuntime.put_env(
-              :bridge_for_teams_core,
-              :team_workspace_audit_recorder,
-              old_recorder
-            )
-      end)
+      restore_audit_recorder_on_exit()
 
       SystemsRuntime.put_env(
         :bridge_for_teams_core,
@@ -1788,19 +1728,7 @@ defmodule BridgeForTeams.TeamWorkspaceBindingsTest do
 
       assert {:ok, _} = Reconciler.drain_once()
 
-      old_recorder =
-        SystemsRuntime.get_env(:bridge_for_teams_core, :team_workspace_audit_recorder)
-
-      on_exit(fn ->
-        if is_nil(old_recorder),
-          do: SystemsRuntime.delete_env(:bridge_for_teams_core, :team_workspace_audit_recorder),
-          else:
-            SystemsRuntime.put_env(
-              :bridge_for_teams_core,
-              :team_workspace_audit_recorder,
-              old_recorder
-            )
-      end)
+      restore_audit_recorder_on_exit()
 
       # Audit store fails for credit_cap_updated only
       SystemsRuntime.put_env(
@@ -3295,5 +3223,20 @@ defmodule BridgeForTeams.TeamWorkspaceBindingsTest do
                    link_confirmed: true
                })
     end
+  end
+
+  defp restore_audit_recorder_on_exit do
+    old_recorder = SystemsRuntime.get_env(:bridge_for_teams_core, :team_workspace_audit_recorder)
+
+    on_exit(fn ->
+      if is_nil(old_recorder),
+        do: SystemsRuntime.delete_env(:bridge_for_teams_core, :team_workspace_audit_recorder),
+        else:
+          SystemsRuntime.put_env(
+            :bridge_for_teams_core,
+            :team_workspace_audit_recorder,
+            old_recorder
+          )
+    end)
   end
 end

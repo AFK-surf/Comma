@@ -200,14 +200,11 @@ async function eventually<T>(read: () => T | Promise<T>, check: (value: T) => vo
   check(await read());
 }
 
-const app = useWebApp(
-  (name) => {
-    const stub = stubs[name];
-    if (!stub) throw new Error(`No chat stub for "${name}"`);
-    return stub;
-  },
-  { records: true }
-);
+const app = useWebApp((name) => {
+  const stub = stubs[name];
+  if (!stub) throw new Error(`No chat stub for "${name}"`);
+  return stub;
+});
 
 test("inline tasks reuse independent sidebar tabs and route explicit opens to task details", async ({
   page,
@@ -905,7 +902,7 @@ test("focus returning to a chip the run has scrolled past leaves the reader at t
     return box!.y + box!.height - view!.y;
   };
   // Larger thinking chunks fill the viewport in fewer stream updates. Use a
-  // fixed time so the recorded server steps stay aligned across font metrics.
+  // fixed time so the stream keeps the same schedule across font metrics.
   await testClock().advance(5_500);
   expect(
     (await distanceFromBottom()) - (await chipBottom()),
@@ -969,4 +966,52 @@ test("focus returning to a chip the run has scrolled past leaves the reader at t
   await testClock().advance(2_000);
   await expect(chip).toBeInViewport();
   await expect(pill).toBeVisible();
+});
+
+test("a Loop Task's inline hover card stays at its chip", async ({ page }) => {
+  await app.open(page);
+  await page.setViewportSize({ width: 1440, height: 800 });
+  const main = page.locator('.comma-chat-route[data-variant="home"]');
+  await main.getByRole("textbox", { name: "AI prompt" }).fill("Create tasks");
+  await main.getByRole("button", { name: "Send", exact: true }).click();
+  const chip = main.getByTestId(`chat-inline-task-${smokeTaskId}`);
+  await expect(chip).toBeVisible();
+  await stepUntilAnimationsFinish();
+  await chip.hover();
+  const card = page.locator('[data-slot="hover-card"]');
+  await expect(card).toBeVisible();
+  await expect(card.locator('[data-chip="schedule"]')).toBeVisible();
+  await eventually(
+    async () => {
+      const [cardBox, chipBox] = await Promise.all([
+        card.boundingBox(),
+        chip.boundingBox(),
+      ]);
+      return Math.abs(cardBox!.x - chipBox!.x);
+    },
+    (distance) => expect(distance).toBeLessThanOrEqual(1)
+  );
+});
+
+test("archive sits with a settled task's reveal actions", async ({ page }) => {
+  await app.open(page);
+  const content = page.getByRole("region", { name: "Content" });
+  const composer = content.locator(".comma-chat-composer");
+  await composer.getByRole("textbox", { name: "AI prompt" }).fill("创建可归档任务");
+  await composer.getByRole("button", { name: "Send" }).click();
+
+  const panel = content.getByTestId("chat-task-panel");
+  const item = panel.getByTestId(`chat-task-item-${smokeTaskId}`);
+  const archive = item.getByRole("button", { name: "Archive task", exact: true });
+  await expect(item.getByRole("button")).toHaveCount(4);
+  await item.hover();
+  await expect(archive).toBeVisible();
+  await archive.click();
+  await expect(
+    page.getByRole("menuitem", { name: "Archive task", exact: true })
+  ).toBeVisible();
+  await expect(item).toBeVisible();
+  await expect(
+    page.getByTestId(`chat-sidebar-conversation-${smokeTaskId}`)
+  ).toHaveCount(0);
 });

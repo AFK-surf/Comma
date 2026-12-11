@@ -1,8 +1,9 @@
 import { describe, expect, it } from "vitest";
+import { opaqueWindowBackgroundColors } from "../window-background";
 import {
   createMainWindowOptions,
   createOnboardingWindowOptions,
-  createRuntimeWorkbenchWindowOptions,
+  createProactivePreviewWindowOptions,
 } from "../window-options";
 
 describe("createMainWindowOptions", () => {
@@ -39,34 +40,16 @@ describe("createMainWindowOptions", () => {
   });
 });
 
-describe("createRuntimeWorkbenchWindowOptions", () => {
-  it("keeps the renderer isolated from Node APIs", () => {
-    const options = createRuntimeWorkbenchWindowOptions({
-      iconPath: "/tmp/icon.png",
-      windowId: "dev_workbench",
-      windowRole: "dev-workbench",
-      preloadPath: "/tmp/comma-preload.js",
-      productName: "Comma Test",
-    });
-
-    expect(options.title).toBe("Comma Test Runtime Workbench");
-    expect(options).toMatchObject({
-      width: 1180,
-      height: 760,
-      minWidth: 980,
-      minHeight: 620,
-      show: false,
-      backgroundColor: "#f6f7f8",
-      icon: "/tmp/icon.png",
-    });
-    expect(options.webPreferences).toMatchObject({
-      preload: "/tmp/comma-preload.js",
-      contextIsolation: true,
-      nodeIntegration: false,
-      sandbox: true,
-      webSecurity: true,
-      additionalArguments: ["--window-id=dev_workbench", "--window-role=dev-workbench"],
-    });
+describe("createProactivePreviewWindowOptions", () => {
+  it("opens a draft's preview on the app's ground, so a dark app shows no white first frame", () => {
+    const webPreferences = { sandbox: true };
+    expect(
+      createProactivePreviewWindowOptions({ darkMode: true, webPreferences })
+        .backgroundColor
+    ).toBe(opaqueWindowBackgroundColors.dark);
+    expect(
+      createProactivePreviewWindowOptions({ webPreferences }).backgroundColor
+    ).toBe(opaqueWindowBackgroundColors.light);
   });
 });
 

@@ -891,23 +891,3 @@ it("shows node error banner with Retry and hides local sync status when node fai
   await user.click(within(banner).getByTestId("drive-node-retry"));
   await waitFor(() => expect(core.sentTo("drive.restart")).toHaveLength(1));
 });
-
-it("shows node starting banner without Retry and hides local sync status beside System Files", async () => {
-  const drive: DriveValue = {
-    ...deviceDrive(),
-    node: { status: "starting" },
-    spaces: [{ id: "comma-system-files", name: "", remote: true, writable: false }],
-    files: [system("Instructions.md", false, "i1")],
-  };
-
-  renderDrive(drive);
-
-  expect(
-    await screen.findByTestId("drive-file-system:Instructions.md")
-  ).toBeInTheDocument();
-  const banner = await screen.findByTestId("drive-node-state");
-  expect(banner).toHaveAttribute("data-node-status", "starting");
-  expect(within(banner).queryByTestId("drive-node-retry")).not.toBeInTheDocument();
-  expect(screen.getByTestId("drive-filter-trigger")).toBeInTheDocument();
-  expect(screen.queryByTestId("drive-sync-trigger")).not.toBeInTheDocument();
-});

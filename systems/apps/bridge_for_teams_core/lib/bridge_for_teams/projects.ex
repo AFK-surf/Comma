@@ -54,6 +54,13 @@ defmodule BridgeForTeams.Projects do
   An approved creation request creates its Swarm through
   `create_approved_project/4`, never through this function: an
   `opts[:approved_by]` given here is dropped.
+
+  `BridgeForTeams.Operators.hire/3` passes three more options: `:operator`
+  (the AI colleague profile columns, `Project.put_operator/2`),
+  `:router_system_prompt` (the default Router's initial instructions) and
+  `:after_create`, a function of the new Project and its Router that runs in
+  the same transaction after the create rows are enqueued and answers `:ok`
+  or `{:error, reason}` (which rolls the whole create back).
   """
   @spec create_project(Ecto.UUID.t(), map(), keyword()) ::
           {:ok, Project.t()} | {:error, Ecto.Changeset.t() | term()}
@@ -109,9 +116,11 @@ defmodule BridgeForTeams.Projects do
              %Project{}
              |> Project.changeset(merged_attrs)
              |> Project.put_department(dept_id)
+             |> Project.put_operator(Keyword.get(opts, :operator))
              |> Repo.insert(),
            :ok <- Departments.check_effective_target_limit(org_id),
-           {:ok, router} <- insert_default_router(project, org),
+           {:ok, router} <-
+             insert_default_router(project, org, Keyword.get(opts, :router_system_prompt)),
            {:ok, _acl} <- maybe_insert_creator_acl(project, creator_user_id) do
         {initial_search_group_ids, :ok} =
           Departments.reconcile_after_project_created(org, project, before_search)
@@ -121,6 +130,7 @@ defmodule BridgeForTeams.Projects do
         # After the Group's create row, so it runs once the Group exists.
         with :ok <- record_non_team_group_marker(org.salix_tenant_id, project),
              :ok <- enqueue_cxo_global_read(project),
+             :ok <- run_after_create(opts, project, router),
              {:ok, _audit} <- maybe_record_project_audit("project.created", project, opts) do
           project
         else
@@ -160,6 +170,13 @@ defmodule BridgeForTeams.Projects do
     attrs = %{"name" => name, "slug" => slug, "kind" => "standard"}
     org = Repo.get(Organization, org_id)
     create_project_once(org_id, attrs, org, lead_user_id, opts)
+  end
+
+  defp run_after_create(opts, project, router) do
+    case Keyword.get(opts, :after_create) do
+      nil -> :ok
+      fun when is_function(fun, 2) -> fun.(project, router)
+    end
   end
 
   # Under strict Swarm governance only a current org owner creates a Project
@@ -647,6 +664,7 @@ defmodule BridgeForTeams.Projects do
       with {:ok, archived} <- Repo.update(changeset),
            :ok <- Departments.reconcile_after_project_archived(org, archived, before_search),
            :ok <- enqueue_cxo_global_read(archived),
+           :ok <- BridgeForTeams.Operators.after_archive(archived),
            {:ok, _cleanup} <-
              Outbox.enqueue("project", archived.id, "delete_group_im_connects", %{
                "tenant_id" => org.salix_tenant_id,
@@ -1011,19 +1029,17 @@ defmodule BridgeForTeams.Projects do
   # The default Router gets a copy of the org Router default model
   # (`BridgeForTeams.Models`). Without one it follows the platform Router
   # model, so a platform change applies without touching the Agent.
-  defp insert_default_router(%Project{} = project, %Organization{} = org) do
+  defp insert_default_router(%Project{} = project, %Organization{} = org, system_prompt) do
     attrs =
-      maybe_put(
-        %{
-          "project_id" => project.id,
-          "salix_agent_id" => Ids.new_agent_id(project.salix_group_id),
-          "role" => "router",
-          "slot" => "router",
-          "name" => "Router"
-        },
-        "model",
-        BridgeForTeams.Models.default_for(org, "router")
-      )
+      %{
+        "project_id" => project.id,
+        "salix_agent_id" => Ids.new_agent_id(project.salix_group_id),
+        "role" => "router",
+        "slot" => "router",
+        "name" => "Router"
+      }
+      |> maybe_put("model", BridgeForTeams.Models.default_for(org, "router"))
+      |> maybe_put("system_prompt", system_prompt)
 
     %Agent{}
     |> Agent.changeset(attrs)
@@ -1220,6 +1236,7 @@ defmodule BridgeForTeams.Projects do
         "name" => router.salix["name"]
       }
       |> maybe_put("model", router.salix["model"])
+      |> maybe_put("system_prompt", router.salix["system_prompt"])
 
     {:ok, _} =
       Outbox.enqueue("agent", router.id, "create_owned_agent", %{"attrs" => attrs},

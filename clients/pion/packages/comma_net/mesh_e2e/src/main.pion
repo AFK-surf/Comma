@@ -3,7 +3,9 @@
 // reads the computer's profiles over the mesh (`stations/me`, the endpoint, a credential the station takes as expired,
 // then a fresh one the connection is renewed with: the station refuses the expired one again), makes a Task there (its chat, then its first message), opens the Task's chat (the station's
 // messages and its agent's answer), sends to it and sees the answer come, and finds a station that cannot be reached
-// offline. Prints each step and exits 0 only if every check held.
+// offline. Then a second station that only Salix reaches (the test's Comma client relay, examples/salix_relay): the core
+// keeps this device carried there once a station is asked, and that station's profiles come through it. Prints each
+// step and exits 0 only if every check held.
 
 import "comma_core"
 import "comma_net"
@@ -18,6 +20,9 @@ struct Server {
   log : Mutex[Array[String]]
   creds : AtomicInt
   stop : AtomicInt
+  // The test's Comma client relay, and how many tickets were given for it.
+  salix : String
+  relays : AtomicInt
 }
 
 fn header_of(head : String, name : String) -> String {
@@ -94,6 +99,11 @@ fn serve(w : World, srv : Server, fd : Int) -> Unit {
     } else {
       respond(w, fd, "400 Bad Request", "{\"error\":\"device\"}")
     }
+  } else if method == "POST" && target == "/v1/comma/workspaces/ws_1/station-relay" {
+    // A ticket for one socket of the client relay, each its own.
+    let n = srv.relays.load() + 1
+    srv.relays.store(n)
+    respond(w, fd, "200 OK", "{\"ticket\":\"e2e" + n.to_string() + ".secret-e2e-" + n.to_string() + "\",\"url\":\"" + srv.salix + "\"}")
   } else if target.contains("/events") {
     let _ = tcp_write(w, fd, "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n")
     sleep_ms(w, 200)
@@ -153,13 +163,205 @@ fn outgoing(v : comma_core::ChatView) -> Int {
   n
 }
 
+///|
+/// Waits at most `ms` for stream `id`'s head and its `chat` events with the ids `want` (read with comma_protocol's
+/// `SseReader`, however the pieces cut them; a frame with an id and no data is no event): "" once all came; else why
+/// not: the stream ended or failed first, a piece was not SSE, or the time ran out (checked each turn, the inbox
+/// polled, so neither a quiet stream nor other messages can hold the wait).
+fn stream_events_by(world : World, events : Channel[comma_net::NetEvent], id : Int, want : Array[String], ms : Int64) -> String {
+  let r = comma_protocol::SseReader::new()
+  let seen : Array[String] = []
+  let mut head = false
+  let until = clock_monotonic_us() + ms * 1000L
+  while true {
+    let mut all = head
+    for w in want {
+      if !seen.contains(w) {
+        all = false
+      }
+    }
+    if all {
+      return ""
+    }
+    if clock_monotonic_us() >= until {
+      return "(timed out: head " + head.to_string() + ", events " + seen.length().to_string() + ")"
+    }
+    match events.try_recv() {
+      Ok(Some(comma_net::NetEvent::MeshHead(i, _, _))) => if i == id { head = true }
+      Ok(Some(comma_net::NetEvent::MeshData(i, d))) =>
+      if i == id {
+        let took = fn(e : comma_protocol::SseEvent) {
+          if e.event == Some("chat") {
+            match e.id {
+              Some(eid) => seen.push(eid)
+              None => ()
+            }
+          }
+        }
+        match r.feed(d.to_bytes(), took, fn(_eid : String) { () }) {
+          Ok(_) => ()
+          Err(_) => return "(a piece that is not SSE)"
+        }
+      }
+      Ok(Some(comma_net::NetEvent::MeshDone(i, _, _, _, _, code, words))) => if i == id { return "(the stream ended first: " + code + " " + words + ")" }
+      Ok(Some(_)) => ()
+      Ok(None) => return "(the inbox closed)"
+      Err(_) => sleep_ms(world, 10)
+    }
+  }
+  ""
+}
+
+///|
+/// The mesh's thread on its own (`run_mesh`), as the net worker runs it: with a request held by the station and nothing
+/// else coming, its waits end for the mesh's answers and the request's deadline only (none on a tick), and a job handed
+/// to it meanwhile (`send_mesh_job`) is taken at once rather than at the next answer or deadline.
+fn mesh_thread_sleeps(world : World, lib : String, station : String, at : String, failures : Array[String]) -> Unit {
+  let jobs : Channel[comma_net::MeshJob] = Channel::new(16)
+  let events : Channel[comma_net::NetEvent] = Channel::new(64)
+  let wakes = AtomicInt::new(0)
+  let answers = AtomicInt::new(0)
+  let none : Array[String] = []
+  let link = station + "@ws_sleep"
+  let ask = fn(id : Int, path : String) -> comma_net::MeshJob {
+    comma_net::MeshJob::Ask(id, link, station, none.to_imm(), [at].to_imm(), "good", "GET", path, [].to_imm(), "", 20000, false)
+  }
+  let done = fn() -> (Int, String) {
+    while true {
+      match events.recv() {
+        Some(comma_net::NetEvent::MeshDone(id, kind, status, _, _, code, _)) => return (id, if kind == 0 { "answered " + status.to_string() } else { "failed " + code })
+        Some(_) => ()
+        None => return (-1, "closed")
+      }
+    }
+    (-1, "closed")
+  }
+  scope(world, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit { comma_net::run_mesh(lib, jobs, events, wakes~, answers~) })
+    comma_net::send_mesh_job(jobs, comma_net::MeshJob::Open(1, "", none.to_imm(), ""))
+    let mut opened = false
+    while !opened {
+      match events.recv() {
+        Some(comma_net::NetEvent::MeshOpened(1, ok, _, _, why)) => {
+          check(world, ok, "the mesh's thread binds an endpoint " + why, failures)
+          opened = true
+        }
+        Some(_) => ()
+        None => opened = true
+      }
+    }
+    // A request the station holds 4 s: the link is dialled and the request written within the first half second.
+    let t0 = clock_monotonic_us()
+    comma_net::send_mesh_job(jobs, ask(2, "/hold/4000"))
+    sleep_ms(world, 500)
+    let w0 = wakes.load()
+    let a0 = answers.load()
+    // Two seconds with that request held and nothing else: no answer, no job, no deadline.
+    sleep_ms(world, 2000)
+    let idle = wakes.load() - w0
+    let heard = answers.load() - a0
+    check(world, idle <= 2, "held 2 s with nothing coming, the mesh's thread woke " + idle.to_string() + " times (" + heard.to_string() + " for an answer)", failures)
+    // A job handed to it while it sleeps until the held request's deadline is taken at once.
+    let t1 = clock_monotonic_us()
+    comma_net::send_mesh_job(jobs, ask(3, "/echo"))
+    let first = done()
+    let ms = (clock_monotonic_us() - t1) / 1000L
+    check(world, first.0 == 3 && first.1 == "answered 200" && ms < 1000L, "a request handed to the sleeping thread is answered at once (" + ms.to_string() + " ms, " + first.1 + ")", failures)
+    let held = done()
+    let all = (clock_monotonic_us() - t0) / 1000L
+    check(world, held.0 == 2 && held.1 == "answered 200" && all >= 3900L, "the held request is answered when the station lets it go (" + all.to_string() + " ms)", failures)
+    io_println("mesh thread: " + wakes.load().to_string() + " waits ended in " + all.to_string() + " ms, " + answers.load().to_string() + " for an answer")
+    // A followed station's event stream (StationActivity's), open with nothing to say for a minute, as in a hidden
+    // window: the thread sleeps through it (the stream has no deadline past its head), and nothing reaches the core.
+    comma_net::send_mesh_job(jobs, comma_net::MeshJob::Ask(4, link, station, none.to_imm(), [at].to_imm(), "good", "GET", "/events", [].to_imm(), "", 30000, true))
+    let why = stream_events_by(world, events, 4, ["ab.2", "ab.3"], 10000L)
+    check(world, why == "", "a followed station's stream opened and said its two events " + why, failures)
+    sleep_ms(world, 500)
+    let secs = match env(world, "COMMA_MESH_STREAM_IDLE_S").to_int() {
+      Some(n) => if n > 0 { n } else { 60 }
+      None => 60
+    }
+    let mw = wakes.load()
+    let ma = answers.load()
+    sleep_ms(world, secs * 1000)
+    let woke = wakes.load() - mw
+    let heard2 = answers.load() - ma
+    let mut told = 0
+    while true {
+      match events.try_recv() {
+        Ok(Some(_)) => told = told + 1
+        _ => break
+      }
+    }
+    io_println("followed stream held " + secs.to_string() + " s with nothing said: mesh thread woke " + woke.to_string() + " times (" + heard2.to_string() + " for a mesh answer), " + told.to_string() + " events to the core")
+    check(world, woke <= 2 && told == 0, "a quiet followed stream costs the mesh's thread no wake-ups and the core none (" + woke.to_string() + ", " + told.to_string() + ")", failures)
+    comma_net::send_mesh_job(jobs, comma_net::MeshJob::Cancel(4))
+    comma_net::send_mesh_job(jobs, comma_net::MeshJob::Stop)
+  })
+}
+
+///|
+/// The mesh's thread carried through the test's Comma client relay: registered, a ticket used again refused, and
+/// nothing it says to the core holds the socket's URL or ticket.
+fn mesh_thread_carries(world : World, lib : String, salix : String, failures : Array[String]) -> Unit {
+  let jobs : Channel[comma_net::MeshJob] = Channel::new(16)
+  let events : Channel[comma_net::NetEvent] = Channel::new(64)
+  let none : Array[String] = []
+  let said : Array[String] = []
+  let next = fn() -> Option[comma_net::NetEvent] {
+    let until = clock_monotonic_us() + 20000000L
+    while clock_monotonic_us() < until {
+      match events.try_recv() {
+        Ok(Some(ev)) => {
+          let words = match ev {
+            comma_net::NetEvent::MeshOpened(id, ok, e, _, why) => "opened " + id.to_string() + " " + ok.to_string() + " " + e + " " + why
+            comma_net::NetEvent::MeshCarried(id, ok, why) => "carried " + id.to_string() + " " + ok.to_string() + " " + why
+            comma_net::NetEvent::MeshCarryEnded(id) => "ended " + id.to_string()
+            _ => "other"
+          }
+          said.push(words)
+          return Some(ev)
+        }
+        _ => sleep_ms(world, 20)
+      }
+    }
+    None
+  }
+  scope(world, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit { comma_net::run_mesh(lib, jobs, events) })
+    comma_net::send_mesh_job(jobs, comma_net::MeshJob::Open(1, "", none.to_imm(), ""))
+    let _ = next()
+    comma_net::send_mesh_job(jobs, comma_net::MeshJob::Carry(2, salix, "carry1.secret-carry-one"))
+    match next() {
+      Some(comma_net::NetEvent::MeshCarried(2, ok, why)) => check(world, ok, "the mesh's thread is carried through Salix " + why, failures)
+      _ => check(world, false, "the mesh's thread says its socket registered", failures)
+    }
+    comma_net::send_mesh_job(jobs, comma_net::MeshJob::Carry(3, salix, "carry1.secret-carry-one"))
+    match next() {
+      Some(comma_net::NetEvent::MeshCarried(3, ok, why)) => check(world, !ok && why.contains("401"), "a ticket used again is refused: " + why, failures)
+      _ => check(world, false, "the mesh's thread says the second socket failed", failures)
+    }
+    comma_net::send_mesh_job(jobs, comma_net::MeshJob::Uncarry(2))
+    comma_net::send_mesh_job(jobs, comma_net::MeshJob::Stop)
+  })
+  let mut leaked = false
+  for w in said {
+    if w.contains("secret-carry-one") || w.contains(salix) {
+      leaked = true
+    }
+  }
+  check(world, !leaked && said.length() >= 3, "nothing the mesh's thread said holds the socket's URL or ticket (" + said.length().to_string() + " said)", failures)
+}
+
 pub fn main(world : World) -> Int {
   let lib = env(world, "COMMA_MESH_LIB")
   let station = env(world, "COMMA_MESH_STATION_ID")
   let at = env(world, "COMMA_MESH_STATION_ADDR")
   let lfd = tcp_listen(world, "127.0.0.1", 0)
   let empty : Array[String] = []
-  let srv = Server::{ fd: lfd, port: tcp_local_port(world, lfd), log: Mutex::new(empty), creds: AtomicInt::new(0), stop: AtomicInt::new(0) }
+  let salix = env(world, "COMMA_SALIX_URL")
+  let carried = env(world, "COMMA_CARRIED_ID")
+  let srv = Server::{ fd: lfd, port: tcp_local_port(world, lfd), log: Mutex::new(empty), creds: AtomicInt::new(0), stop: AtomicInt::new(0), salix, relays: AtomicInt::new(0) }
   let api = "http://127.0.0.1:" + srv.port.to_string()
   io_println("mock Comma API on " + api + "; station " + station + " at " + at)
   let info = comma_core::HostInfo::{
@@ -195,7 +397,7 @@ pub fn main(world : World) -> Int {
       }
     })
     driver.run(world, fn(_u : String) -> Unit { () }, fn(core : comma_core::Core) -> Bool {
-      if clock_now_ms(world) - started > 60000L {
+      if clock_now_ms(world) - started > 120000L {
         io_println("timed out at stage " + stage.to_string())
         failures.push("timeout at stage " + stage.to_string())
         return false
@@ -280,6 +482,25 @@ pub fn main(world : World) -> Int {
             if !v.loading {
               check(world, v.failed == "machine_offline", "offline: \"" + v.failed + "\" after " + (clock_now_ms(world) - stage_at).to_string() + " ms", failures)
               stage = 8
+              stage_at = clock_now_ms(world)
+              io_println("6. a station only Salix reaches")
+            }
+          None => ()
+        }
+      } else if stage == 8 {
+        // (the socket through Salix the core keeps since a station was asked in ws_1)
+        if core.station_relay_state("ws_1").0 == "registered" {
+          stage = 9
+          stage_at = clock_now_ms(world)
+          let _ = tx.send(comma_net::NetEvent::Command(comma_core::CoreCmd::ReadStationProfiles("", carried)))
+        }
+      } else if stage == 9 {
+        match core.station_profiles_here(carried) {
+          Some(v) =>
+            if !v.loading {
+              check(world, v.failed == "" && v.profiles.length() == 1, "the station only Salix reaches answered its profiles (" + (clock_now_ms(world) - stage_at).to_string() + " ms, failed=\"" + v.failed + "\")", failures)
+              check(world, srv.relays.load() == 1, "one ticket, one socket, kept the whole time (" + srv.relays.load().to_string() + " asked)", failures)
+              stage = 10
               return false
             }
           None => ()
@@ -293,7 +514,9 @@ pub fn main(world : World) -> Int {
       tcp_close(world, c)
     }
   })
-  check(world, stage == 8, "every step ran (stage " + stage.to_string() + ")", failures)
+  check(world, stage == 10, "every step ran (stage " + stage.to_string() + ")", failures)
+  mesh_thread_sleeps(world, lib, station, at, failures)
+  mesh_thread_carries(world, lib, salix, failures)
   let mut asked = ""
   srv.log.with_lock(fn(l : Array[String]) -> Unit {
     for x in l {

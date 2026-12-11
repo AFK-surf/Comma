@@ -125,7 +125,15 @@ defmodule SalixAgent.LoopsTest do
       Plug.Conn.send_resp(conn, 200, "ok")
     end
 
-    server = start_supervised!({Bandit, plug: {LoopHttpPlug, plug}, port: 0, startup_log: false})
+    server =
+      start_supervised!(
+        {Bandit,
+         plug: {LoopHttpPlug, plug},
+         port: 0,
+         startup_log: false,
+         thousand_island_options: [num_acceptors: 2]}
+      )
+
     {:ok, {_address, port}} = ThousandIsland.listener_info(server)
     args = %{"url" => "http://127.0.0.1:#{port}/"}
 
@@ -158,15 +166,21 @@ defmodule SalixAgent.LoopsTest do
     put_probes!()
     prev_store = SystemsRuntime.get_env(:salix_store, :s3_backend)
     prev_agent_max = SystemsRuntime.get_env(:salix_agent, :loops_max_active_per_agent)
+    prev_llm = SystemsRuntime.get_env(:salix_agent, :llm)
     SystemsRuntime.put_env(:salix_store, :s3_backend, Fake)
     SalixAgent.TestSupport.configure_control_fixtures!()
     if SystemsRuntime.Proc.whereis(Fake), do: Fake.reset(), else: start_supervised!(Fake)
-    SalixStore.Repo.query!("TRUNCATE agent_loops, agent_loop_acks")
+    start_supervised!(SalixAgent.LLM.Mock)
+    SalixAgent.LLM.Mock.script([])
+    SystemsRuntime.put_env(:salix_agent, :llm, SalixAgent.LLM.Mock)
+    SalixStore.Repo.query!("DELETE FROM agent_loop_acks")
+    SalixStore.Repo.query!("DELETE FROM agent_loops")
 
     on_exit(fn ->
       SalixAgent.TestSupport.stop_all_agents()
       restore(:salix_store, :s3_backend, prev_store)
       restore(:salix_agent, :loops_max_active_per_agent, prev_agent_max)
+      restore(:salix_agent, :llm, prev_llm)
     end)
 
     agent_id = SalixAgent.TestSupport.new_agent_id()
@@ -1451,10 +1465,9 @@ defmodule SalixAgent.LoopsTest do
       id = loop["loop_id"]
       {:ok, _} = Loops.begin_incarnation(id, "node@a", "s1")
       ref = loop_ref(loop)
-      limit = Loops.im_read_window_limit()
       window = Loops.im_read_window_ms()
 
-      for _ <- 1..limit, do: assert(:ok = Loops.admit_im_read(id, 1))
+      exhaust_im_reads!(id, 1)
 
       args = %{"connect_id" => "lk1", "message_id" => "om_1"}
       assert {:error, "rate_limited"} = Capabilities.call(ref, "im_api.lark.get_message", args)
@@ -1470,12 +1483,12 @@ defmodule SalixAgent.LoopsTest do
       # Limiting that lasts across windows for an hour pauses the Loop.
       for _ <- 1..3 do
         age!(id, window)
-        for _ <- 1..limit, do: assert(:ok = Loops.admit_im_read(id, 1))
+        exhaust_im_reads!(id, 1)
         assert {:error, :rate_limited} = Loops.admit_im_read(id, 1)
       end
 
       age!(id, window)
-      for _ <- 1..limit, do: assert(:ok = Loops.admit_im_read(id, 1))
+      exhaust_im_reads!(id, 1)
       assert {:error, :budget_paused} = Loops.admit_im_read(id, 1)
       assert {:ok, %{"status" => "paused", "paused_by" => "budget"}} = Store.get(id)
       assert {:error, :not_active} = Loops.admit_im_read(id, 1)
@@ -1486,18 +1499,19 @@ defmodule SalixAgent.LoopsTest do
       id = loop["loop_id"]
       {:ok, _} = Loops.begin_incarnation(id, "node@a", "s1")
       limit = Loops.im_read_window_limit()
+      half = div(limit, 2)
 
-      for _ <- 1..limit, do: assert(:ok = Loops.admit_im_read(id, 1))
+      exhaust_im_reads!(id, 1)
       assert {:error, :rate_limited} = Loops.admit_im_read(id, 1)
 
       # The next windows end with room to spare: limiting stopped there, so
       # running out again more than an hour later only limits the Loop.
       for _ <- 1..5 do
         age!(id, Loops.im_read_window_ms())
-        for _ <- 1..div(limit, 2), do: assert(:ok = Loops.admit_im_read(id, 1))
+        advance_im_reads!(id, 1, half)
       end
 
-      for _ <- 1..(limit - div(limit, 2)), do: assert(:ok = Loops.admit_im_read(id, 1))
+      advance_im_reads_from!(id, 1, half, limit)
       assert {:error, :rate_limited} = Loops.admit_im_read(id, 1)
       assert {:ok, %{"status" => "active"}} = Store.get(id)
     end
@@ -1511,18 +1525,17 @@ defmodule SalixAgent.LoopsTest do
     end
 
     test "a read burst after a quiet window does not continue an old limit", %{id: id} do
-      limit = Loops.im_read_window_limit()
-      for _ <- 1..limit, do: assert(:ok = Loops.admit_im_read(id, 1))
+      exhaust_im_reads!(id, 1)
       assert {:error, :rate_limited} = Loops.admit_im_read(id, 1)
 
       # A day without a read, then another burst past the limit.
       age!(id, :timer.hours(24))
-      for _ <- 1..limit, do: assert(:ok = Loops.admit_im_read(id, 1))
+      exhaust_im_reads!(id, 1)
       assert {:error, :rate_limited} = Loops.admit_im_read(id, 1)
 
       # One whole window without a read ends the limiting too.
       age!(id, 2 * Loops.im_read_window_ms())
-      for _ <- 1..limit, do: assert(:ok = Loops.admit_im_read(id, 1))
+      exhaust_im_reads!(id, 1)
       assert {:error, :rate_limited} = Loops.admit_im_read(id, 1)
       assert {:ok, %{"status" => "active"}} = Store.get(id)
     end
@@ -1549,8 +1562,7 @@ defmodule SalixAgent.LoopsTest do
     end
 
     test "a Loop paused for its read budget reads again once resumed", %{ctx: ctx, id: id} do
-      limit = Loops.im_read_window_limit()
-      for _ <- 1..limit, do: assert(:ok = Loops.admit_im_read(id, 1))
+      exhaust_im_reads!(id, 1)
       assert {:error, :rate_limited} = Loops.admit_im_read(id, 1)
 
       # An hour of limiting within this window.
@@ -1722,6 +1734,31 @@ defmodule SalixAgent.LoopsTest do
       assert {:ok, %{"status" => "paused", "paused_by" => "exited", "exit_code" => 0}} =
                Store.get(id2)
     end
+  end
+
+  # Exercises window open/rollover on the first call, advances the in-window
+  # counter to `target - 1`, and crosses the exact `target` boundary via
+  # `admit_im_read/2` without hundreds of identical row-update roundtrips.
+  defp exhaust_im_reads!(id, incarnation) do
+    advance_im_reads!(id, incarnation, Loops.im_read_window_limit())
+  end
+
+  defp advance_im_reads!(id, incarnation, target) when target >= 2 do
+    assert :ok = Loops.admit_im_read(id, incarnation)
+    advance_im_reads_from!(id, incarnation, 1, target)
+  end
+
+  defp advance_im_reads_from!(id, incarnation, expected_current, target)
+       when target > expected_current do
+    if target - 1 > expected_current do
+      {:ok, _} =
+        Store.update(id, fn row ->
+          assert get_in(row, ["ifc", "im_read", "window_count"]) == expected_current
+          {:ok, put_in(row, ["ifc", "im_read", "window_count"], target - 1)}
+        end)
+    end
+
+    assert :ok = Loops.admit_im_read(id, incarnation)
   end
 
   # Moves the Loop's read window `ms` into the past, as that much time passing.

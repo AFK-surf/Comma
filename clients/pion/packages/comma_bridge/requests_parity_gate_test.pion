@@ -177,6 +177,11 @@ test "Inbox e2e: the workspace's requests and the ones sent are read as the Inbo
   debug_assert(body == "{\"to\":\"task\",\"model\":{\"kind\":\"platform\",\"tier\":\"worker\"}}", "the placement: " + body)
   debug_assert(m.route.get() == comma_app_state::Route::InboxOpen("t-demo"), "the Task it became is open where the request was")
   debug_assert(sent(r, "RefreshTasks") == refreshed + 1 && sent(r, "OpenTask") + sent(r, "OpenInboxItem") == opened + 1, "the Tasks read again and the new Task opened, once")
+  // (the workspace's areas forgotten, as a switch away and back does: the result taken before is not taken again)
+  r.b.extra.forget()
+  r.b.sync()
+  r.app.settle()
+  debug_assert(sent(r, "RefreshTasks") == refreshed + 1 && sent(r, "OpenTask") + sent(r, "OpenInboxItem") == opened + 1, "after the switch back: not opened again")
   // The workspace's kind is the account's own fact: told with the workspaces, no Settings read needed.
   debug_assert(!m.workspace_team.get() && comma_protocol::incoming_task_request_accept_path("ws_demo", "rq-demo-1") == accept, "a personal workspace: not a team's")
 }
@@ -217,7 +222,7 @@ test "Forward e2e: sent after another Task is opened, a message goes from where 
   let r = signed_in()
   r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None)))
   r.b.act(comma_app_state::AppAction::SelectTask(Some("t-trip")))
-  debug_assert(r.app.host.stream_push("/v1/comma/groups/g_demo/conversations/t-trip/events", "data: {\"type\":\"snapshot\",\"messages\":[" + demo_msg("picked", 7, "agent", "Original text", "") + "]}\n\n"), "the Task is live")
+  debug_assert(r.app.task_said("t-trip", [demo_msg("picked", 7, "agent", "Original text", "")]), "the Task is live")
   r.app.settle()
   r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::ForwardTargets("picked"))))
   r.b.act(comma_app_state::AppAction::SelectTask(Some("t-other")))

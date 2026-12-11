@@ -33,7 +33,8 @@ defmodule SalixIM.Triage.Ledger do
 
   require Logger
 
-  alias SalixIM.Triage.{CanonicalJSON, Correlation, RunFence}
+  alias SalixIM.Triage.{Correlation, RunFence}
+  alias SalixIM.CanonicalJSON
   alias SalixIM.Triage.RunFence.AuthorizedProjection
   alias SalixStore.{CasRecord, ULID}
 

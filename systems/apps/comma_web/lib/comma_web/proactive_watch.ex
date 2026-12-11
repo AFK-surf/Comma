@@ -131,7 +131,8 @@ defmodule CommaWeb.ProactiveWatch do
     request =
       "loop:" <> Base.encode16(:crypto.hash(:sha256, row["id"] <> ":" <> dedup), case: :lower)
 
-    with {:ok, _, ctx, home} <- CommaWeb.HomeMail.context(%{"id" => owner}, %{}, row["group_id"]),
+    with {:ok, workspace, ctx, home} <-
+           CommaWeb.HomeMail.context(%{"id" => owner}, %{}, row["group_id"]),
          {:ok, conversation} <- Conversations.get_group_conversation_record(ctx.group_id, home) do
       current = SalixIM.MailInteraction.entries(conversation)[key]
       implicit? = get_in(config, ["comma_proactive", "implicit"]) == true
@@ -173,11 +174,40 @@ defmodule CommaWeb.ProactiveWatch do
           end
         end)
 
+      quiet_until_ms =
+        if implicit? do
+          CommaWeb.ProactiveCheck.owner_quiet_hours_until_ms(
+            workspace["id"],
+            owner,
+            %{},
+            "ordinary",
+            SystemsClock.system_time(:millisecond)
+          )
+        else
+          nil
+        end
+
       cond do
         # A redelivered wake was already handed over.
         is_map(current) and is_nil(current["pending"]) and
             request in [current["request_id"] | current["loop_requests"] || []] ->
           {:ok, :duplicate}
+
+        is_integer(quiet_until_ms) ->
+          _ =
+            CommaWeb.ProactiveDeferredDelivery.enqueue_implicit_watch(
+              %{
+                "workspace_id" => workspace["id"],
+                "group_id" => ctx.group_id,
+                "home_id" => home,
+                "owner_id" => owner,
+                "router_agent_id" => ctx.agent_id,
+                "command" => command
+              },
+              quiet_until_ms
+            )
+
+          {:ok, :created}
 
         true ->
           with {:ok, command} <- CommaWeb.HomeMail.retire_completed_task(command, ctx, home) do

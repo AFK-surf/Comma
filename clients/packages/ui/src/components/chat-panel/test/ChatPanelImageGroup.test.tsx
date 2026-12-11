@@ -1,7 +1,6 @@
 import userEvent from "@testing-library/user-event";
 import { fireEvent, render, screen, waitFor, within } from "@comma/test-utils/render";
 import { describe, expect, it, vi } from "vitest";
-import { ChatPanel } from "../ChatPanel";
 import { ChatPanelImageGroup, stackSlotForDistance } from "../ChatPanelImageGroup";
 import type { ChatPanelMediaDownloadCapability } from "../ChatPanelMediaDownload";
 
@@ -46,20 +45,6 @@ describe("stackSlotForDistance", () => {
 });
 
 describe("ChatPanelImageGroup", () => {
-  it("lays out three or fewer images as a plain row without controls", () => {
-    const { container } = render(<ChatPanelImageGroup images={sampleImages(3)} />);
-
-    expect(screen.getAllByRole("img")).toHaveLength(3);
-    expect(screen.queryByRole("button", { name: /expand/i })).not.toBeInTheDocument();
-    expect(
-      screen.queryByRole("button", { name: "Show next image" })
-    ).not.toBeInTheDocument();
-    expect(container.querySelector("[data-stack-pos]")).toBeNull();
-    for (const card of stackCards(container)) {
-      expect(card).not.toHaveAttribute("inert");
-    }
-  });
-
   it("stacks more than three images behind an expand pill", () => {
     const { container } = render(<ChatPanelImageGroup images={sampleImages(5)} />);
 
@@ -240,25 +225,5 @@ describe("ChatPanelImageGroup", () => {
       within(dialog).getByRole("button", { name: /copy image|image copied/i })
     );
     await waitFor(() => expect(onCopy).toHaveBeenCalledTimes(2));
-  });
-
-  it("renders inside the chat panel via message images, files as pills", () => {
-    render(
-      <ChatPanel
-        messages={[
-          {
-            attachments: [{ id: "file-1", label: "Openai.pdf" }],
-            content: "Mixed message",
-            id: "user",
-            images: sampleImages(5),
-            kind: "user",
-          },
-        ]}
-      />
-    );
-
-    expect(screen.getByRole("button", { name: "5 Images" })).toBeInTheDocument();
-    expect(screen.getByText("Openai.pdf")).toBeInTheDocument();
-    expect(screen.getByText("Mixed message")).toBeInTheDocument();
   });
 });

@@ -16,7 +16,9 @@ defmodule SalixWeb.TestSupport.CodingSandboxes do
   def park_left! do
     SalixStore.Repo.update_all(
       from(w in SalixStore.Compute.Workload,
-        where: w.kind in ^SalixStore.CodingSandboxes.kinds(),
+        where:
+          w.kind in ^SalixStore.CodingSandboxes.kinds() and
+            fragment("COALESCE(?->>'next_check_at', '') != '9999-12-31T00:00:00Z'", w.spec),
         update: [
           set: [
             spec:

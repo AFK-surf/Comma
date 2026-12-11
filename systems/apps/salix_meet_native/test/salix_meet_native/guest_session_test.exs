@@ -103,7 +103,8 @@ defmodule SalixMeetNative.GuestSessionTest do
     assert :counters.get(attempts, 1) == 2
   end
 
-  test "initial handoff does not retry permanent meet-rejected errors" do
+  # The join service answers a refusal by Meet with a 5xx like its own failures.
+  test "initial handoff does not retry when Meet refuses the guest" do
     attempts = :counters.new(1, [])
 
     plug = fn conn ->
@@ -111,7 +112,7 @@ defmodule SalixMeetNative.GuestSessionTest do
 
       Plug.Conn.send_resp(
         conn,
-        403,
+        502,
         Jason.encode!(%{"stage" => "handoff", "reason" => "meet-rejected"})
       )
     end
@@ -121,7 +122,7 @@ defmodule SalixMeetNative.GuestSessionTest do
     settle_until(fn ->
       receive do
         {:meet_native, _pid,
-         {:ended, {:token_factory, {:http, 403, "handoff", "meet-rejected", nil}}}} ->
+         {:ended, {:token_factory, {:http, 502, "handoff", "meet-rejected", nil}}}} ->
           true
       after
         0 -> false

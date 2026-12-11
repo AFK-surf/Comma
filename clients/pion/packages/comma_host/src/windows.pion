@@ -34,7 +34,12 @@ pub fn native_window_ports() -> WindowPorts {
       }
       ui::window_open_spec(ui::WindowSpec::new(what~, role=kind_of(what), title~, w~, h~, min_w~, min_h~))
     },
-    front: fn(wid : Int) { hostapi::window_front_id(wid) },
+    // (whether it is still open: on Windows `window_front_id` also says whether it took the foreground, refused
+    // outside a person's act; a window left behind another is still the one to show, never opened again)
+    front: fn(wid : Int) {
+      let _ = hostapi::window_front_id(wid)
+      ui::window_shows(wid) is Some(_)
+    },
     // (through Invar's own close, so the window's tree and all it holds are let go of; after the frame or event under
     // way, as a window may ask to close itself from its own handler)
     close: fn(wid : Int) { ui::after_frame(fn() { ui::window_close_here(wid) }) },

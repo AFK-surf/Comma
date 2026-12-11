@@ -19,7 +19,6 @@
       "@comma/core-client": ["../core-client/src/index.tsx"],
       "@comma/i18n": ["../i18n/src/index.ts"],
       "@comma/i18n/react": ["../i18n/src/react.tsx"],
-      "@comma/layout-inspector": ["../layout-inspector/src/index.ts"],
       "@comma/native-bridge": ["../native-bridge/src/index.ts"],
       "@comma/session-contract": ["../session-contract/src/index.ts"],
       "@comma/ui": ["../ui/src/index.ts"],
@@ -42,7 +41,8 @@
     "**/*.stories.*",
     "src/test/productInboxProjectionHarness.ts",
     "src/test/settingsHarness.tsx",
-    "src/test/labelsCore.tsx"
+    "src/test/labelsCore.tsx",
+    "src/test/localRunFake.ts"
   ],
   "references": [
     {
@@ -65,9 +65,6 @@
     },
     {
       "path": "../i18n"
-    },
-    {
-      "path": "../layout-inspector"
     },
     {
       "path": "../native-bridge"

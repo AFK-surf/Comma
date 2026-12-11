@@ -1,5 +1,6 @@
 // The New task window's places over the demo core, as the desktop draws it (NewStationTaskDialog.tsx #6674, #6696):
-// the account's machines read once per opening (`GET /stations`, `GET /devices`), no station chosen by default, one
+// the account's machines read once per opening (`GET /stations`, `GET /devices`), the first station reached chosen once
+// they are known where nothing is kept, one
 // chosen asking its station's runs over the device mesh and holding Create back where it cannot be reached; Code's repositories read as it is chosen, the chosen repository's
 // branches, and `coding.start` carrying what runs the sandbox and the default branch (`chosenBase`). Made-up data.
 
@@ -13,7 +14,7 @@ fn np_count(r : Run, method : String, prefix : String) -> Int {
   nt_bodies(r, method, prefix).length()
 }
 
-test "New task places: the machines are read once per opening; no station is chosen by default; one chosen asks its station over the mesh and, unreachable, holds Create back" {
+test "New task places: the machines are read once per opening; with nothing kept the first station reached is chosen once they are known; one chosen asks its station over the mesh and, unreachable, holds Create back" {
   let hold = NtHold::{ on: false }
   let r = nt_run(hold, [])
   let m = r.b.model
@@ -27,7 +28,7 @@ test "New task places: the machines are read once per opening; no station is cho
   debug_assert(r.app.host.respond("GET", ws_demo_path + "/devices?limit=50", 200, "{\"devices\":[{\"device_id\":\"dev_air\",\"name\":\"Air\",\"status\":\"connected\",\"station_id\":null,\"tasks_readiness\":\"device_needs_station\"}],\"next_cursor\":null}"), "devices")
   r.b.sync()
   t.run_shown(400.0)
-  debug_assert(nt_target(m) == Some(comma_app_state::NewTaskTarget::TargetCloud), "the cloud stays chosen: no station is reached without the device mesh")
+  debug_assert(nt_target(m) == Some(comma_app_state::NewTaskTarget::TargetComputer("st_lab")), "nothing kept: the first station reached (online, this host has the mesh), :1396-1397")
   r.b.act(comma_app_state::AppAction::NewTaskSetTarget(comma_app_state::NewTaskTarget::TargetComputer("st_lab")))
   t.run_shown(300.0)
   // Its station's runs are asked for over the device mesh: who the account is to its stations first, then the endpoint.

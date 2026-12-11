@@ -1,12 +1,12 @@
 import { fireEvent, render, screen, within } from "@comma/test-utils/render";
+import { useState } from "react";
+import { describe, expect, it } from "vitest";
 import {
   removeCustomComponents,
   setCustomComponents,
+  type BaseNode,
   type NodeComponentProps,
-} from "markstream-react";
-import { useState } from "react";
-import type { BaseNode } from "stream-markdown-parser";
-import { describe, expect, it } from "vitest";
+} from "../MarkdownDocumentRenderer";
 import { createMarkdownStreamDocumentNodes, MarkdownStream } from "../MarkdownStream";
 
 describe("MarkdownStream bubble presentation", () => {
@@ -78,13 +78,6 @@ describe("MarkdownStream bubble presentation", () => {
     expect(screen.getByRole("heading", { level: 2 })).toHaveTextContent("Heading");
     expect(container.querySelector("pre")).toHaveTextContent("--- *** ___");
     expect(container.querySelectorAll(".markdown-stream-bubble")).toHaveLength(2);
-  });
-
-  it("keeps thematic breaks visible in ordinary documents", () => {
-    const { container } = render(
-      <MarkdownStream content={"First.\n\n---\n\nSecond."} final />
-    );
-    expect(container.querySelector("hr")).not.toBeNull();
   });
 
   it("groups ordinary roots and gives every code block and table its own bubble", () => {
@@ -370,16 +363,6 @@ describe("MarkdownStream bubble presentation", () => {
     expect(bubbles[0]).toHaveTextContent("A · 酒红歌剧千金");
     expect(bubbles[0]).toHaveTextContent("B · 红袍剑士");
     expect(bubbles[0]).toHaveTextContent("你挑哪一张？");
-  });
-
-  it("leaves ordinary document presentation unwrapped by default", () => {
-    const { container } = render(
-      <MarkdownStream content={"First.\n\nSecond."} final />
-    );
-    expect(container.querySelector(".markdown-stream-bubble")).toBeNull();
-    expect(container.querySelectorAll(".markdown-renderer > .node-slot")).toHaveLength(
-      2
-    );
   });
 
   it("marks table surfaces and reports table slot presence", () => {

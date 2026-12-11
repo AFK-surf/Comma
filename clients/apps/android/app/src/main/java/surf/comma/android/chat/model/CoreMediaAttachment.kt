@@ -34,38 +34,3 @@ private const val CORE_MEDIA_PREFIX = "core-media:"
 fun coreMediaSource(origin: String, mediaId: String): String =
     "$CORE_MEDIA_PREFIX$mediaId@$origin"
 
-/** The two halves of a [coreMediaSource], or null when this is some other image. */
-fun parseCoreMediaSource(source: String?): Pair<String, String>? {
-    if (source == null || !source.startsWith(CORE_MEDIA_PREFIX)) return null
-    val body = source.removePrefix(CORE_MEDIA_PREFIX)
-    val at = body.indexOf('@')
-    if (at <= 0 || at == body.length - 1) return null
-    val mediaId = body.substring(0, at)
-    if (!MEDIA_ID_KEY.matches(mediaId)) return null
-    return mediaId to body.substring(at + 1)
-}
-
-/** True for any string shaped like a Core media key, well-formed or not. */
-fun isCoreMediaSource(source: String?): Boolean = source?.startsWith(CORE_MEDIA_PREFIX) == true
-
-private val MEDIA_ID_KEY = Regex("[0-9a-f]{32}")
-
-/**
- * The Core address as an identity: scheme, host and port, nothing else.
- *
- * A path, a query or a trailing slash would make two spellings of one server
- * look like two servers — and, worse, would let a configuration difference
- * quietly split the deduplication scope. Blank in, blank out: an unconfigured
- * build has no origin rather than a fake one.
- */
-fun normalizeCoreOrigin(baseUrl: String): String {
-    val trimmed = baseUrl.trim()
-    if (trimmed.isEmpty()) return ""
-    val schemeEnd = trimmed.indexOf("://")
-    if (schemeEnd <= 0) return ""
-    val scheme = trimmed.substring(0, schemeEnd).lowercase()
-    val rest = trimmed.substring(schemeEnd + 3)
-    val authority = rest.substringBefore('/').substringBefore('?').substringBefore('#')
-    if (authority.isEmpty()) return ""
-    return "$scheme://${authority.lowercase()}"
-}

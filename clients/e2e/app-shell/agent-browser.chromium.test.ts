@@ -5,10 +5,7 @@ import { useWebApp } from "./support/web-app";
 // packages/app/e2e/agent-browser.spec.ts, on the web app world: the browsers
 // API is the stub's (fixtures/web-app/routes/agent-browser.ts), and the half
 // second in which no stream may start is the world's time.
-const app = useWebApp(
-  { taskStatus: "active" },
-  { routes: "agent-browser", records: true }
-);
+const app = useWebApp({ taskStatus: "active" }, { routes: "agent-browser" });
 
 // The stub's workspace and its task conversation (e2e/p0/chat-stub.ts).
 const taskUrl = "/#/tasks/ws-smoke/grp-smoke/cnv_public_task_smoke";

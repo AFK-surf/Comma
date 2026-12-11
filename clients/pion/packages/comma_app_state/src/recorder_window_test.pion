@@ -1,0 +1,22 @@
+// When the desktop's meeting recorder window shows (`recorder_window_shows`, meeting-recorder-window.ts `update`).
+
+test "the recorder window shows for every state but none; hidden in settings, only an offer and a failure" {
+  let rows : Array[(MeetingRecorder, Bool, Bool)] = [
+    (MeetingRecorder::NotRecording, false, false),
+    (MeetingRecorder::NotRecording, true, false),
+    (MeetingRecorder::Detected("Zoom"), false, true),
+    (MeetingRecorder::Detected("Zoom"), true, true),
+    (MeetingRecorder::Recording(1L, false), false, true),
+    (MeetingRecorder::Recording(1L, true), true, false),
+    (MeetingRecorder::Uploading(1L), false, true),
+    (MeetingRecorder::Uploading(1L), true, false),
+    (MeetingRecorder::Saved("task-1"), false, true),
+    (MeetingRecorder::Saved("task-1"), true, false),
+    (MeetingRecorder::UploadFailed("offline", 1L), false, true),
+    (MeetingRecorder::UploadFailed("offline", 1L), true, true),
+  ]
+  for i in 0..<rows.length() {
+    let r = rows[i]
+    debug_assert(recorder_window_shows(r.0, r.1) == r.2, "row \{i}: hidden=\{r.1} shows \{r.2}")
+  }
+}

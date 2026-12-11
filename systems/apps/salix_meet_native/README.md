@@ -1,16 +1,7 @@
 # salix_meet_native
 
-This app runs a Google Meet bot inside a Salix node. It serves the `native_runtime`
-Meeting source. `Salix.Bindings.MeetingNativeRuntime` connects it to the
-`SalixMeet.Ports.MeetingDispatch` port.
-
-Entry points:
-
-- `SalixMeetNative.join/2`, `leave/1`, `send_chat/3`, and `local_status/1`
-- `SalixMeetNative.Drain.drain/1`, called by `Comma.PodLifecycle.pre_stop/1`
-
-Google Meet has no API that joins a meeting as a participant. This app sends the
-Meet join RPCs and speaks the media protocol directly. It is a port of the Go
+Google Meet bot inside a Salix node for the `native_runtime` Meeting source (`Salix.Bindings.MeetingNativeRuntime` → `SalixMeet.Ports.MeetingDispatch`). Entry points: `SalixMeetNative.join/2`, `leave/1`, `send_chat/3`, `local_status/1`, and `SalixMeetNative.Drain.drain/1` (from `Comma.PodLifecycle.pre_stop/1`).
+Meet has no participant join API, so this app sends the join RPCs and media protocol directly, ported from the Go
 `meetnative` runtime. Golden tests compare its wire bytes with the Go output.
 
 ## Ownership and lifecycle
@@ -43,10 +34,7 @@ Meet join RPCs and speaks the media protocol directly. It is a port of the Go
 
 ## Recording
 
-The `Recorder` writes `audio.ogg`, one `audio-<ssrc>.ogg` file for each track, and
-`timeline.json` to a temporary directory for each Meeting. The final update sends
-`audio.ogg` as `src_path`. Salix accepts that path only from this runtime and only
-inside the Meeting directory. The `Runtime` deletes the directory after delivery.
+`audio.ogg`, per-track `audio-<ssrc>.ogg`, and `timeline.json` go to a per-Meeting temporary directory; Salix accepts the final `src_path` only from this runtime and only inside that directory, which is deleted after delivery.
 
 ## Configuration
 
@@ -65,25 +53,12 @@ inside the Meeting directory. The `Runtime` deletes the directory after delivery
 }
 ```
 
-The Workers deploy from `systems/cloudflare/meet-token-factory`. `guest_factory.url`
-must end with `/v1/handoff`.
-
-Automatic Meeting placement uses this native runtime directly.
-An explicitly selected native Meeting uses this runtime directly.
-
-Do not set `meetings.runtime_url`. It overrides `meetings.driver`.
+Workers deploy from `systems/cloudflare/meet-token-factory`; `guest_factory.url` must end with `/v1/handoff`. Never set `meetings.runtime_url` (it overrides `meetings.driver`).
 
 ## Tests
 
-Run the app tests from `systems/`:
-
 ```sh
 mix test apps/salix_meet_native/test
-```
-
-The live test joins a real Meeting. It reads `MEET_URL`, `MEET_TOKENFACTORY_URL`,
-`MEET_TOKENFACTORY_SECRET`, and optionally `MEET_GOOGLE_PROFILE`:
-
-```sh
-mix test apps/salix_meet_native/test --only live_meet
+MEET_URL=... MEET_TOKENFACTORY_URL=... MEET_TOKENFACTORY_SECRET=... [MEET_GOOGLE_PROFILE=...] \
+  mix test apps/salix_meet_native/test --only live_meet   # joins a real Meeting
 ```

@@ -3,8 +3,9 @@ import { describe, expect, it } from "vitest";
 import {
   ContextTracker,
   hardVeto,
-  hasFileIntent,
-  hasNegativeIntent,
+  hasHardRefusal,
+  hasSendOrFileCue,
+  laneFEntry,
   redactOutboundText,
   scopeKey,
   stableTextDelayMs,
@@ -18,6 +19,34 @@ const noBlocks = { blockedAppBundleIds: [], blockedWindowPatterns: [] };
 describe("hardVeto", () => {
   it("passes a plain chat draft", () => {
     expect(hardVeto(focus("把截图发你"), calm, noBlocks)).toBeNull();
+  });
+
+  // Apple Mail's message body is a WebKit AXWebArea (measured on a real Mac): a composer there, nowhere else.
+  it("takes a web area as the composer of a mail app only", () => {
+    const body = {
+      role: "AXWebArea",
+      frame: { x: 0, y: 200, width: 700, height: 500 },
+    };
+    expect(
+      hardVeto(
+        focus("请把 Q4 Review.pdf 发你", {
+          ...body,
+          bundleId: "com.apple.mail",
+          title: "New Message",
+        }),
+        calm,
+        noBlocks
+      )
+    ).toBeNull();
+    expect(hardVeto(focus("x", body), calm, noBlocks)).toBe("not_editable");
+    // A message being read: the sensor says it cannot be edited, and Main never takes it as a composer.
+    expect(
+      hardVeto(
+        focus("x", { ...body, editable: false, bundleId: "com.apple.mail" }),
+        calm,
+        noBlocks
+      )
+    ).toBe("not_editable");
   });
 
   it("drops password fields, password managers, private windows and user blocks", () => {
@@ -132,11 +161,15 @@ describe("hardVeto", () => {
     );
   });
 
-  it("never mistakes URLs or bare domains for shareable files", () => {
-    expect(hasFileIntent("github.com")).toBe(false);
-    expect(hasFileIntent("https://notion.so/acme/spec")).toBe(false);
-    expect(hasFileIntent("www.google.com")).toBe(false);
-    expect(hasFileIntent("把 Q4-review.pdf 发你")).toBe(true);
+  it("never mistakes URLs or bare domains for shareable file cues", () => {
+    expect(hasSendOrFileCue("github.com")).toBe(false);
+    expect(hasSendOrFileCue("https://notion.so/acme/spec")).toBe(false);
+    expect(hasSendOrFileCue("www.google.com")).toBe(false);
+    expect(hasSendOrFileCue("哈哈")).toBe(false);
+    expect(hasSendOrFileCue("好的")).toBe(false);
+    expect(hasSendOrFileCue("把 Q4-review.pdf 发你")).toBe(true);
+    expect(hasSendOrFileCue("看下这个")).toBe(true);
+    expect(hasSendOrFileCue("发你")).toBe(true);
   });
 });
 
@@ -189,36 +222,48 @@ describe("scope", () => {
 });
 
 describe("outbound text", () => {
-  it("takes back the wish to send or attach in either language, including mixed exclusion clauses", () => {
-    expect(hasNegativeIntent("发 PDF，算了")).toBe(true);
-    expect(hasNegativeIntent("不要发 PDF")).toBe(true);
-    expect(hasNegativeIntent("不要附 red.pdf")).toBe(true);
-    expect(hasNegativeIntent("不要把 red.pdf 发给我")).toBe(true);
-    expect(hasNegativeIntent("不能把 red.pdf 发给我")).toBe(true);
-    expect(hasNegativeIntent("不能发 red.pdf")).toBe(true);
-    expect(hasNegativeIntent("别把 red.pdf 发过去")).toBe(true);
-    expect(hasNegativeIntent("先不传这个截图了")).toBe(true);
-    expect(hasNegativeIntent("never mind, I'll do it later")).toBe(true);
-    expect(hasNegativeIntent("Please do not attach red.pdf")).toBe(true);
-    expect(hasNegativeIntent("Please don’t attach red.pdf")).toBe(true);
-    expect(hasNegativeIntent("Please dont attach red.pdf")).toBe(true);
-    expect(hasNegativeIntent("Please do not open red.pdf")).toBe(true);
-    expect(hasNegativeIntent("Please don't upload screenshot.png")).toBe(true);
-    expect(hasNegativeIntent("No need to attach the pdf")).toBe(true);
-    expect(hasNegativeIntent("No red.pdf please")).toBe(true);
-    expect(hasNegativeIntent("Please attach “blue.pdf”, not “red.pdf”")).toBe(true);
-    expect(hasNegativeIntent("Please attach blue.pdf, not red.pdf")).toBe(true);
-    expect(hasNegativeIntent("Please send blue.pdf instead of red.pdf")).toBe(true);
-    expect(hasNegativeIntent("请发“blue.pdf”，不是“red.pdf”")).toBe(true);
-    // Ambiguous negation scope fails closed rather than guessing which clause is negated.
-    expect(
-      hasNegativeIntent("Sorry I did not see it earlier, please attach blue.pdf")
-    ).toBe(true);
-    expect(hasNegativeIntent("发一下 PDF")).toBe(false);
-    expect(hasNegativeIntent("Please attach blue.pdf")).toBe(false);
-    expect(hasNegativeIntent("Please attach Notes.pdf")).toBe(false);
-    expect(hasNegativeIntent("Thanks, no rush, please attach blue.pdf")).toBe(false);
-    expect(hasNegativeIntent("这份特别重要，发给别人看 Q4 Review.pdf")).toBe(false);
+  it("gates length and hard refusals at laneFEntry", () => {
+    expect(laneFEntry("a")).toEqual({ kind: "length" });
+    expect(laneFEntry("字".repeat(501))).toEqual({ kind: "length" });
+    expect(laneFEntry("先不发了，看下这个")).toEqual({ kind: "refused" });
+    expect(laneFEntry("严禁发送这个文件")).toEqual({ kind: "refused" });
+    expect(laneFEntry("严禁发送 “report.pdf”")).toEqual({ kind: "refused" });
+    expect(laneFEntry("禁止发这个")).toEqual({ kind: "refused" });
+    expect(laneFEntry("看下这个")).toEqual({ kind: "evaluate" });
+  });
+
+  it("stops a refusal, a deferral, a send already done or a hesitation of the send itself, whatever follows", () => {
+    for (const text of [
+      "不要把预算发给他",
+      "不能把 red.pdf 发给我",
+      "别把 red.pdf 发过去",
+      "明天再发给你",
+      "把预算发给你，等审批通过以后",
+      "发过了",
+      "发 PDF，算了",
+      "Please don’t attach red.pdf",
+      "Please do not open red.pdf",
+      "sending Q4 doc, not sure if I should yet",
+      "No red.pdf please",
+      // A phrase of the list stops the text, whatever follows it.
+      "Please do not send the Northstar attachment.",
+      "Please do not send or share Northstar.",
+      "Please do not send Northstar. The attachment is confidential.",
+      "Do not send Northstar, nor share it.",
+      "刚才发你的那个改了，再发一版",
+      "already sent it, sending the new one",
+    ])
+      expect(hasHardRefusal(text), text).toBe(true);
+    for (const text of [
+      // The refusal is of something else.
+      "我不想再改了先发你",
+      "别忘了发给我",
+      // Other negations are the ranker's to read.
+      "把 Q4 的预算发你，不是上版那个",
+      "还没呢，我只弄了第一部分，先发你？",
+      "Please attach “blue.pdf”, not “red.pdf”",
+    ])
+      expect(hasHardRefusal(text), text).toBe(false);
   });
 
   it("redacts addresses, numbers and secrets and keeps at most 500 characters", () => {

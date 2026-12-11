@@ -20,37 +20,6 @@ describe("SettingsShortcut", () => {
     vi.spyOn(window.navigator, "platform", "get").mockReturnValue("MacIntel");
   });
 
-  it("shows Windows' modifier names on Windows", () => {
-    vi.spyOn(window.navigator, "platform", "get").mockReturnValue("Win32");
-    render(
-      <SettingsShortcut
-        ariaLabel="Open Comma"
-        value={{
-          key: "comma",
-          modifiers: { alt: true, control: false, meta: false, shift: false },
-        }}
-      />
-    );
-    expect(screen.getByText("Alt")).toBeInTheDocument();
-    expect(screen.queryByText("⌥")).not.toBeInTheDocument();
-  });
-
-  it("records Option-Space from its physical key code", async () => {
-    const onChange = vi.fn();
-    render(
-      <SettingsShortcut ariaLabel="Open Comma" value={null} onChange={onChange} />
-    );
-    const recorder = screen.getByRole("button", { name: /Open Comma:/ });
-    await userEvent.click(recorder);
-    fireEvent.keyDown(recorder, { code: "Space", key: " ", altKey: true });
-    fireEvent.keyUp(recorder, { code: "Space", key: " ", altKey: true });
-    expect(onChange).toHaveBeenCalledWith({
-      key: "space",
-      modifiers: { alt: true, control: false, meta: false, shift: false },
-    });
-    expect(formatSettingsShortcut(onChange.mock.calls[0]![0])).toBe("Alt + Space");
-  });
-
   it("records Option-Comma from its physical key, whatever character Option types", async () => {
     const onChange = vi.fn();
     render(

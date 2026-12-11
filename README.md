@@ -180,16 +180,6 @@ unless you want to delete the instance.
 Read the [self-hosting guide](systems/DEPLOYMENT.md#self-hosted-compose) before
 a public deployment, an upgrade, or a restore.
 
-## Repository layout
-
-```text
-clients/        # Web and Electron clients and shared React packages
-systems/        # Elixir umbrella for Salix, the Comma product, and Bridge For Teams
-selfhost/       # Self-hosting configuration and storage images
-docs/           # Engineering contracts
-tla/            # TLA+ models of core distributed protocols
-```
-
 ## Development
 
 Install the client dependencies once, then start the local backend and the Web

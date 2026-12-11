@@ -189,11 +189,18 @@ pub fn Helper::env_name(self : Helper) -> String {
 
 ///|
 /// Where to look for `h` on `os`, in order: what `env` names, the package's native directory (`resources`), PATH's
-/// directories, its installers' places.
-pub fn helper_candidates(h : Helper, os : DesktopOs, env : String, resources : String, arch : String, path : String) -> Array[String] {
+/// directories, its installers' places. An inheriting Windows build (`inherit`) keeps Computer Use where the Electron app
+/// did, and it is looked for there alone (`inherited_computer_use_path`).
+pub fn helper_candidates(h : Helper, os : DesktopOs, env : String, resources : String, arch : String, path : String, inherit~ : Bool = false) -> Array[String] {
   let out : Array[String] = []
   if env != "" {
     out.push(env)
+  }
+  if inherit && h == Helper::ComputerUse && os == DesktopOs::Windows {
+    if resources != "" {
+      out.push(inherited_computer_use_path(resources))
+    }
+    return out
   }
   let sep = if os == DesktopOs::Windows { "\\" } else { "/" }
   let os_dir = match os {
@@ -227,6 +234,14 @@ pub fn helper_candidates(h : Helper, os : DesktopOs, env : String, resources : S
     out.push(k)
   }
   out
+}
+
+///|
+/// Cua Driver in an inheriting Windows build: the Electron app's place for it (connector.ts:599-606, build-native.ts:707,
+/// `resources\native\win32\x64\native\windows`), so the program keeps the path Windows Firewall knows it by
+/// (`package-win.ps1` lays it there).
+pub fn inherited_computer_use_path(resources : String) -> String {
+  resources + "\\native\\win32\\x64\\native\\windows\\cua-driver.exe"
 }
 
 ///|
@@ -628,10 +643,16 @@ pub fn synch_status_of(ok : Bool, said : String) -> SynchStatus {
 }
 
 ///|
-/// The local Synchronicity node asked (`program` the found `synch`, `dir` its data directory).
+/// The local Synchronicity node asked (`program` the found `synch`, `dir` its data directory), within the
+/// `SYNCH_STATUS_TIMEOUT_MS` every status probe has: one that does not answer is unavailable, `synch daemon status
+/// timed out`, never a desk worker held on it.
 pub fn synch_status(w : World, program : String, dir : String) -> SynchStatus {
-  match proc_exec_capture(w, [program, "--data-dir", dir, "daemon", "status"]) {
-    Ok(out) => synch_status_of(true, out)
-    Err(e) => synch_status_of(false, e)
+  let r = synch_cli_bounded(w, program, dir, ["daemon", "status"], SYNCH_STATUS_TIMEOUT_MS, None)
+  if r.timed_out {
+    SynchStatus::SynchUnavailable("synch daemon status timed out")
+  } else if r.code == 0 {
+    synch_status_of(true, r.out)
+  } else {
+    synch_status_of(false, "exit \{r.code}: " + r.detail())
   }
 }

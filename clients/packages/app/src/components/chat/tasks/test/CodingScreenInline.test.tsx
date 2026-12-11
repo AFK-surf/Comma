@@ -8,10 +8,7 @@ import { stubProperty } from "@comma/test-utils/stub-property";
 import userEvent from "@testing-library/user-event";
 import { act } from "react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import {
-  screenPageId,
-  useOptionalChatSidebar,
-} from "../../../chat-sidebar/ChatSidebarContext";
+import { useOptionalChatSidebar } from "../../../chat-sidebar/ChatSidebarContext";
 import { useDeviceScreenSource } from "../../../remote-screen/useDeviceScreenSource";
 import { CodingScreenInline } from "../CodingScreenInline";
 
@@ -193,16 +190,4 @@ it("does not unmount if visibilitychange hidden arrives just before fullscreench
     vi.advanceTimersByTime(5_000);
   });
   expect(screen.getByTestId("sandbox-screen-window")).toBe(card);
-});
-
-it("leaves the picture to the side panel while the screen has a tab there", async () => {
-  const page = { device: DEVICE, apps: [], target: "display" as const };
-  vi.mocked(useOptionalChatSidebar).mockReturnValue({
-    activeHost: host,
-    isOpen: true,
-    activeSession: { screenPages: [{ ...page, id: screenPageId(page) }] },
-    openScreen,
-  } as never);
-  await mountScreen();
-  expect(screen.queryByTestId("sandbox-screen-window")).toBeNull();
 });

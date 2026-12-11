@@ -98,7 +98,7 @@ defmodule CommaWeb.ChannelLinkToolsTest do
       else: start_supervised!(SalixStore.S3.Fake)
 
     port =
-      SalixIM.TestSupport.BanditServer.start!(fn port -> {Bandit, plug: Provider, port: port} end)
+      SalixIM.TestSupport.BanditServer.start_plug!(Provider)
 
     SystemsRuntime.put_env(:salix_im, :wechat_api_base_url, "http://127.0.0.1:#{port}")
     SystemsRuntime.put_env(:comma_web, :channel_link_test_pid, SystemsRuntime.Proc.self())

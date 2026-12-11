@@ -251,7 +251,8 @@ defmodule Comma.IMGuestTest do
         {Bandit,
          plug: {Comma.AnalyticsTestSupport.Collector, owner: self(), status: status},
          port: 0,
-         startup_log: false}
+         startup_log: false,
+         thousand_island_options: [num_acceptors: 2]}
       )
 
     {:ok, {_address, port}} = ThousandIsland.listener_info(server)

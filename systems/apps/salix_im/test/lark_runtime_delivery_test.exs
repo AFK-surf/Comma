@@ -205,7 +205,7 @@ defmodule SalixIM.LarkRuntimeDeliveryTest do
     SystemsRuntime.put_env(
       :salix_im,
       :lark_api_base_url,
-      BanditServer.serve!(API) <> "/open-apis"
+      BanditServer.serve_shared_plug!(API) <> "/open-apis"
     )
 
     SalixIM.Provider.Lark.API.reset_token_cache()

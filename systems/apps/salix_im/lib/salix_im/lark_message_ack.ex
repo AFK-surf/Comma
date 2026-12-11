@@ -21,7 +21,7 @@ defmodule SalixIM.LarkMessageAck do
 
   @doc """
   Whether a delivered Feishu or Lark message is a request for the bot. A
-  bot's message (`sender_type` `app`) never is. A plain reply in a group
+  bot's message (`sender_type` `app` or `bot`) never is. A plain reply in a group
   thread is one only when the thread is one person's alone
   (`SalixIM.ThreadPeople`) and it mentions no one else. Every delivered
   group message is recorded there, a request or not. As before, a sender
@@ -41,7 +41,7 @@ defmodule SalixIM.LarkMessageAck do
           false
       end
 
-    str(get_in(event, ["sender", "sender_type"])) != "app" and
+    str(get_in(event, ["sender", "sender_type"])) not in ["app", "bot"] and
       (str(message["chat_type"]) == "p2p" or bot_mentioned? or
          OpenQuestionCards.answers_open_card?(provider, connect, envelope) or
          (one_on_one? and str(message["root_id"]) != "" and

@@ -231,7 +231,7 @@ defmodule BridgeForTeams.TriageDelegationTest do
     run_id = "triage-pin-" <> ULID.generate()
     namespace = "triage-pin-" <> run_id
     namespace_key = SalixStore.TriageKeys.namespace_key(namespace)
-    obligation_id = "triage-product-" <> SalixIM.Triage.CanonicalJSON.sha256(run_id)
+    obligation_id = "triage-product-" <> SalixIM.CanonicalJSON.sha256(run_id)
     request_id = "triage-delegation:#{obligation_id}:0"
 
     base =
@@ -353,6 +353,68 @@ defmodule BridgeForTeams.TriageDelegationTest do
     on_exit(fn -> SystemsRuntime.delete_env(:bridge_for_teams_core, :triage_cmft_mod) end)
     assert {:error, :cft_unavailable} = TriageDelegation.triage_voice(group_id)
     assert {:error, :cft_unavailable} = TriageDelegation.triage_voice(nil)
+  end
+
+  defmodule FreshSlackThread do
+    def check(_claim, _opts), do: {:ok, %{status: :fresh, authority_ref: :same}}
+  end
+
+  test "a paused colleague records why a pending Slack delegation was suppressed", %{
+    project: project,
+    router: router
+  } do
+    claim = task_agent_claim(project, router)
+
+    Repo.update!(
+      Ecto.Changeset.change(project,
+        operator_role_template: "customer_support",
+        operator_charter: "Answer tickets.",
+        operator_probation_days: 0,
+        operator_paused_at: SystemsClock.utc_now()
+      )
+    )
+
+    assert {:ok, [%{"status" => "suppressed_stale", "reason" => "swarm_paused"}]} =
+             SalixIM.Triage.DelegationEffect.apply(claim,
+               freshness_port: FreshSlackThread,
+               delegation_port: TriageDelegation
+             )
+  end
+
+  test "an AI colleague asks its lead first: on probation always, once confirmed with outsiders",
+       %{project: project} do
+    group_id = project.salix_group_id
+
+    set = fn fields ->
+      BridgeForTeams.Repo.update_all(
+        Ecto.Query.from(p in BridgeForTeams.Schema.Project, where: p.id == ^project.id),
+        set: fields
+      )
+    end
+
+    set.(
+      operator_role_template: "customer_support",
+      operator_charter: "Answer tickets.",
+      operator_probation_days: 7,
+      operator_probation_ends_at: DateTime.add(SystemsClock.utc_now(), 7 * 86_400, :second)
+    )
+
+    assert {:ok, :lead} = TriageDelegation.triage_voice(group_id)
+
+    set.(operator_probation_ends_at: nil)
+    assert {:ok, :operator} = TriageDelegation.triage_voice(group_id)
+
+    # Its Router on the CMFT machine is the voice, as for any Swarm.
+    project = cmft!(project, nil)
+    assert {:ok, :router} = TriageDelegation.triage_voice(group_id)
+    assert {:ok, false} = TriageDelegation.swarm_paused?(group_id)
+
+    # Paused by its lead: silent, whoever would speak.
+    set.(operator_paused_at: SystemsClock.utc_now())
+    assert {:ok, :paused} = TriageDelegation.triage_voice(group_id)
+    assert {:ok, true} = TriageDelegation.swarm_paused?(group_id)
+    cmft!(project, "workers_only")
+    assert {:ok, :paused} = TriageDelegation.triage_voice(group_id)
   end
 
   test "a CMFT swarm whose Router stays in the cloud keeps the Task agent Task",

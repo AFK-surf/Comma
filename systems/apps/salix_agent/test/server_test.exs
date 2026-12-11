@@ -87,8 +87,6 @@ defmodule SalixAgent.ServerTest do
 
       SystemsRuntime.Proc.receive do
         :release_copy -> {:ok, ["copy-body"], 9}
-      after
-        5_000 -> {:error, :blocked_copy_timeout}
       end
     end
 
@@ -127,8 +125,6 @@ defmodule SalixAgent.ServerTest do
 
           SystemsRuntime.Proc.receive do
             :release_llm -> {:final, "slow llm done"}
-          after
-            5_000 -> {:final, "slow llm timed out"}
           end
 
         Enum.any?(messages, &(&1[:content] == "fast llm")) ->
@@ -162,52 +158,10 @@ defmodule SalixAgent.ServerTest do
 
           SystemsRuntime.Proc.receive do
             :release_pending_llm -> {:final, "stale answer"}
-          after
-            5_000 -> {:final, "stale timeout"}
           end
 
         true ->
           {:final, "unexpected"}
-      end
-    end
-
-    @impl true
-    def complete_stream(messages, tools, _on_delta), do: complete(messages, tools)
-  end
-
-  defmodule BlockingIMToolLLM do
-    @behaviour SalixAgent.LLM
-
-    def set_owner(pid), do: SystemsRuntime.PersistentTerm.put({__MODULE__, :owner}, pid)
-
-    @impl true
-    def complete(messages, _tools) do
-      if Enum.any?(messages, &((&1[:role] || &1["role"]) == "tool")) do
-        {:final, "done"}
-      else
-        owner = SystemsRuntime.PersistentTerm.get({__MODULE__, :owner})
-        SystemsRuntime.Proc.send(owner, {:pending_im_llm_started, SystemsRuntime.Proc.self()})
-
-        SystemsRuntime.Proc.receive do
-          :release_pending_im_llm ->
-            {:assistant, "replying",
-             [
-               %{
-                 id: "reply-source-snapshot",
-                 name: "call",
-                 args: %{
-                   "tool" => "im_api.internal.send_message",
-                   "params" => %{
-                     "connect_id" => "internal",
-                     "conversation_id" => "conv-source-snapshot",
-                     "content" => [%{"type" => "text", "text" => "visible reply"}]
-                   }
-                 }
-               }
-             ]}
-        after
-          5_000 -> {:final, "pending IM timeout"}
-        end
       end
     end
 
@@ -250,9 +204,6 @@ defmodule SalixAgent.ServerTest do
       end
     end
 
-    def set_visible_target(conversation_id),
-      do: SystemsRuntime.PersistentTerm.put({__MODULE__, :visible_target}, conversation_id)
-
     @impl true
     def complete(messages, _tools) do
       owner = SystemsRuntime.PersistentTerm.get({__MODULE__, :owner})
@@ -261,36 +212,6 @@ defmodule SalixAgent.ServerTest do
         Enum.any?(messages, &runtime_tool_completion?/1) ->
           SystemsRuntime.Proc.send(owner, {:async_completion_messages, messages})
           {:final, "async completion handled"}
-
-        Enum.any?(messages, &(&1[:content] == "start pending visible")) ->
-          SystemsRuntime.Proc.send(
-            owner,
-            {:pending_visible_llm_started, SystemsRuntime.Proc.self()}
-          )
-
-          SystemsRuntime.Proc.receive do
-            :release_pending_visible_llm ->
-              {:assistant, "stale visible response",
-               [
-                 %{
-                   id: "stale-visible-reply",
-                   name: "call",
-                   args: %{
-                     "tool" => "im_api.internal.send_message",
-                     "params" => %{
-                       "connect_id" => "internal",
-                       "conversation_id" =>
-                         SystemsRuntime.PersistentTerm.get({__MODULE__, :visible_target}),
-                       "content" => [
-                         %{"type" => "text", "text" => "must not escape during repair"}
-                       ]
-                     }
-                   }
-                 }
-               ]}
-          after
-            5_000 -> {:final, "pending visible timeout"}
-          end
 
         Enum.any?(messages, &(&1[:content] == "start pending")) ->
           SystemsRuntime.Proc.send(owner, {:pending_llm_started, SystemsRuntime.Proc.self()})
@@ -553,77 +474,6 @@ defmodule SalixAgent.ServerTest do
       )
 
       {:ok, %{"ok" => true, "api" => api}}
-    end
-  end
-
-  defmodule PublicFailureIMProvider do
-    @moduledoc false
-    @behaviour SalixAgent.Tools.ImRouter
-
-    def set_owner(pid), do: SystemsRuntime.PersistentTerm.put({__MODULE__, :owner}, pid)
-
-    @impl true
-    def list_connects(_agent_id),
-      do: {:ok, [%{"connect_id" => "slack-1", "provider" => "slack"}]}
-
-    @impl true
-    def provider_manual("slack") do
-      {:ok,
-       %{
-         "provider" => "slack",
-         "apis" => [
-           %{
-             "name" => "slack.get_thread_replies",
-             "safety" => "read",
-             "description" => "Read a Slack thread.",
-             "required_params" => ["channel", "ts"],
-             "parameters" => %{"channel" => "channel", "ts" => "thread"}
-           },
-           %{
-             "name" => "slack.post_message",
-             "safety" => "write",
-             "description" => "Post a Slack message.",
-             "required_params" => ["channel", "text"],
-             "parameters" => %{"channel" => "channel", "text" => "message"}
-           }
-         ]
-       }}
-    end
-
-    def provider_manual(_provider), do: {:error, :unsupported}
-
-    @impl true
-    def call_api(agent_id, "slack", "slack.get_thread_replies", args) do
-      owner = SystemsRuntime.PersistentTerm.get({__MODULE__, :owner})
-
-      SystemsRuntime.Proc.send(
-        owner,
-        {:im_provider_call, agent_id, "slack", "slack.get_thread_replies", args}
-      )
-
-      SystemsRuntime.Proc.send(owner, {:public_failure_waiting, SystemsRuntime.Proc.self()})
-
-      SystemsRuntime.Proc.receive do
-        :release_public_failure -> :ok
-      after
-        5_000 -> raise "public failure fixture was not released"
-      end
-
-      {:error,
-       %{
-         "error_class" => "provider_unavailable",
-         "message" => "private Slack response body and request id",
-         "public_summary" => "Slack is temporarily unavailable."
-       }}
-    end
-
-    def call_api(agent_id, "slack", "slack.post_message", args) do
-      SystemsRuntime.Proc.send(
-        SystemsRuntime.PersistentTerm.get({__MODULE__, :owner}),
-        {:im_provider_call, agent_id, "slack", "slack.post_message", args}
-      )
-
-      {:ok, %{"ok" => true}}
     end
   end
 

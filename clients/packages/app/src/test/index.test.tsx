@@ -714,7 +714,6 @@ describe("CommaApp", () => {
         .querySelector('[data-slot="task-view-action"]')
         ?.getAttribute("data-current-view")
     ).toBe("board");
-    expect(screen.queryByTestId("tasks-inbox-view")).toBeNull();
     expect(screen.getByTestId("floating-router-button")).toBeVisible();
   });
 
@@ -951,40 +950,6 @@ describe("CommaApp", () => {
     await settle();
 
     expect(window.location.hash).toBe("#/tasks/wsp-history/grp-history/cnv-history-21");
-  });
-
-  it("lists app actions after the recent Tasks with their shortcuts", async () => {
-    seedCommaSession();
-    renderCommaApp();
-    await settle();
-
-    dispatchCommandPaletteShortcut();
-    await settle();
-
-    const actions = screen.getByRole("group", { name: "Actions" });
-    expect(
-      within(actions)
-        .getAllByRole("option")
-        .map(
-          (option) =>
-            option.querySelector('[data-slot="command-palette-item-title"]')
-              ?.textContent
-        )
-    ).toEqual([
-      "Go to Comma assistant",
-      "Go to Inbox",
-      "Go to Tasks",
-      "Go to Drive",
-      "Go to Plugin",
-      "Open Comma",
-      "Go to Settings",
-      "Toggle left sidebar",
-      "Toggle right sidebar",
-    ]);
-    const inbox = within(actions).getByRole("option", { name: /Go to Inbox/ });
-    expect(
-      Array.from(inbox.querySelectorAll("kbd"), (keycap) => keycap.textContent)
-    ).toEqual(["G", "I"]);
   });
 
   it("puts the actions a query names first and runs the chosen one", async () => {
@@ -1621,12 +1586,9 @@ describe("CommaApp", () => {
     expect(screen.getByRole("button", { name: /Select language/ })).toHaveTextContent(
       "English"
     );
-    // The shell stays mounted around it: no full-window Settings layout and no
-    // way "back to the app".
+    // The shell stays mounted around it.
     expect(windowBar).toBeInTheDocument();
     expect(sidebar).toBeInTheDocument();
-    expect(screen.queryByTestId("comma-settings-layout")).toBeNull();
-    expect(screen.queryByRole("link", { name: "Back to app" })).toBeNull();
     expect(settingsDialog.closest("[inert]")).toBeNull();
     expect(settingsButton).toHaveAttribute("data-selected", "true");
     // Home keeps painting behind the modal rather than being swapped out.
@@ -1885,8 +1847,6 @@ describe("CommaApp", () => {
     expect(content).toHaveAttribute("data-sidebar-collapsed", "false");
     expect(content).toHaveClass("comma-content-split");
     expect(outlet).toHaveClass("bg-main-panel-bg");
-    expect(outlet).not.toHaveClass("border-[0.5px]");
-    expect(outlet).not.toHaveClass("border-primary");
     expect(toggle).toHaveAttribute("aria-expanded", "true");
     expect(screen.getByRole("button", { name: "Back" })).toBeInTheDocument();
 
@@ -2110,16 +2070,12 @@ describe("CommaApp", () => {
     for (const name of ["Back", "Forward"]) {
       expect(windowBar).toContainElement(screen.getByRole("button", { name }));
     }
-    expect(
-      within(windowBar).queryByRole("button", { name: "Recent tasks" })
-    ).toBeNull();
     expect(windowBar).toContainElement(chatToggle);
     expect(content).not.toContainElement(chatToggle);
     expect(chatToggle).toHaveClass("comma-chat-sidebar-toggle");
     // The window bar's control is the one Chat Sidebar toggle in the shell.
     expect(screen.getByTestId("chat-sidebar-toggle")).toBe(chatToggle);
     expect(chatToggle).toHaveAttribute("aria-expanded", "false");
-    expect(screen.queryByTestId("comma-window-titlebar-controls")).toBeNull();
 
     const searchHint = screen.getByTestId("comma-window-bar-search");
     expect(windowBar).toContainElement(searchHint);

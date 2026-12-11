@@ -181,6 +181,8 @@ defmodule SalixIM.SignalInbound do
        do: true
 
   defp permanent?({:bad_request, _message}), do: true
+  # Taken and dropped on purpose (a paused AI colleague's intake).
+  defp permanent?({:ignored, _reason}), do: true
 
   defp permanent?(reason) when is_atom(reason),
     do: String.starts_with?(to_string(reason), "invalid")

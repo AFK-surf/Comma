@@ -141,8 +141,9 @@ defmodule SalixIM.PrivateChatStatusActor do
 
   defp tick(state) do
     with true <- SalixIM.PrivateChatStatus.enabled?(),
-         {:ok, %{"router_agent_id" => agent_id}} when agent_id == state.agent_id <-
+         {:ok, %{"router_agent_id" => agent_id} = group} when agent_id == state.agent_id <-
            GroupDirectory.get_group(state.group_id),
+         false <- SalixIM.OperatorAudience.operator_group_record?(group),
          {:ok, connect} <-
            ProviderConnects.get_active_connect_by_id(
              state.group_id,
@@ -184,6 +185,11 @@ defmodule SalixIM.PrivateChatStatusActor do
              state.group_id,
              state.connect_id,
              state.provider
+           ),
+         {:ok, false, _group} <-
+           SalixIM.OperatorAudience.fetch_group_operator_status(
+             state.group_id,
+             connect["tenant_id"]
            ) do
       _ = clear_typing(state, connect)
 

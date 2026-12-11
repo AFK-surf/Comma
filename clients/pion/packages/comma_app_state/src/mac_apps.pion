@@ -132,7 +132,8 @@ pub enum MacAppsAct {
   MacOpenSettings(String)
   MacRefresh
   MacInstall
-  MacUninstall
+  // (the page's workspace)
+  MacUninstall(String)
   // App reset finished removing local desktop files: forget refused/pending state.
   MacReset
 }
@@ -385,7 +386,7 @@ pub fn AppModel::mac_apps(self : AppModel, a : MacAppsAct) -> Array[Effect] {
     MacAppsAct::MacRefresh => [Effect::MacApps(MacAppsFx::MacReadState)]
     MacAppsAct::MacInstall => self.mac_install()
     // (the switches are this Mac's, for every workspace connected on it: an uninstall leaves them)
-    MacAppsAct::MacUninstall => [Effect::SetPlugin(mac_apps_plugin_id, false)]
+    MacAppsAct::MacUninstall(ws) => [Effect::UninstallPlugin(mac_apps_plugin_id, ws)]
     MacAppsAct::MacReset => {
       mac.not_allowed.set([])
       mac.pending_ops.clear()

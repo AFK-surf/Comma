@@ -17,7 +17,8 @@
 //   node scripts/native.ts build <part> [target]       built here, into the cache, whatever is there
 //   node scripts/native.ts run <part>… -- <command…>   the command, with each part's variable set (COMMA_STATION_MESH_NATIVE, …)
 //   node scripts/native.ts status                      every part and target: key, and whether cached / published
-//   node scripts/native.ts missing [part[:target]…]    those (default: all of ours) R2 lacks, one a line
+//   node scripts/native.ts missing [--strict] [part[:target]…]    those (default: all of ours) R2 lacks, one a line
+//     --strict fails if R2 cannot confirm whether an artifact exists.
 //   node scripts/native.ts ensure [--publish] [--outbox DIR] [part[:target]…]
 //        CI: each (default: all) in the cache, built when not prebuilt; --publish uploads what R2 lacks (aws, with
 //        CLOUDFLARE_R2_*; main only); --outbox copies the artifacts R2 lacks there (a branch's run artifact)
@@ -635,10 +636,13 @@ function listed(): Map<string, string> {
   return all;
 }
 /// Whether R2 has NAME, over the public address (no credentials).
-async function exists(name: string): Promise<boolean> {
+async function exists(name: string, { strict = false }: { strict?: boolean } = {}): Promise<boolean> {
   const kept = keptDownload(name);
   if (kept && existsSync(kept)) return true;
   const r = await fetchRetrying(`${STORE}/${name}`, 30_000, "HEAD");
+  if (strict && !r.ok && r.status !== 404) {
+    throw new Error(`R2 could not confirm ${name}: HTTP ${r.status}`);
+  }
   return r.ok;
 }
 function pack(dir: string, name: string, into: string): string {
@@ -691,10 +695,14 @@ async function main(argv: string[]) {
     }
     case "missing": {
       // Each part (default: all of ours) R2 lacks, one a line.
+      const strict = args[0] === "--strict";
+      const targets = strict ? args.slice(1) : args;
       const wanted: [string, Target][] = [];
-      for (const a of args) { const [p, t] = a.split(":"); wanted.push(pair(t ? [p!, t] : [p!])); }
+      for (const a of targets) { const [p, t] = a.split(":"); wanted.push(pair(t ? [p!, t] : [p!])); }
       if (wanted.length === 0) for (const [p, part] of Object.entries(PARTS)) if (p !== "iroh-relay") for (const t of part.publish ?? part.targets) wanted.push([p, t]);
-      for (const [p, t] of wanted) if (!(await exists(asset(p, t, key(p, t))))) console.log(`${p}:${t}`);
+      for (const [p, t] of wanted) {
+        if (!(await exists(asset(p, t, key(p, t)), { strict }))) console.log(`${p}:${t}`);
+      }
       return;
     }
     case "ensure": {

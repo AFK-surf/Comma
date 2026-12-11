@@ -1,0 +1,2112 @@
+defmodule CommaWeb.ProactiveTrTest do
+  use SystemsClock.Case, async: false
+
+  @moduletag :capture_log
+
+  import Ecto.Query, only: [from: 2]
+
+  alias Comma.Data.{
+    EphemeralProactiveDraft,
+    MemberSourceState,
+    RecommendationProfile,
+    Workspace,
+    WorkspaceMembership
+  }
+
+  alias Comma.{MemberSourceItems, ProactiveDrafts, Repo}
+  alias SalixIM.{Conversations, MailInteraction}
+  alias SalixStore.Ids
+
+  @root_url "https://acme.slack.com/archives/C0FEATURE1/p1796900000000100"
+  @root_key "slack:acme/C0FEATURE1/1796900000.000100"
+  @issue_key "github:acme/billing/issues/42"
+  @t0 1_796_910_000_000
+
+  defmodule Fake do
+    @moduledoc false
+    use Agent
+
+    def start_link(state), do: Agent.start_link(fn -> state end, name: __MODULE__)
+    def get(key), do: Agent.get(__MODULE__, &Map.get(&1, key))
+    def put(key, value), do: Agent.update(__MODULE__, &Map.put(&1, key, value))
+    def update(key, fun), do: Agent.update(__MODULE__, &Map.update!(&1, key, fun))
+    def log(kind, value), do: update(:log, &[{kind, value} | &1])
+
+    def calls(kind),
+      do:
+        get(:log)
+        |> Enum.filter(&(elem(&1, 0) == kind))
+        |> Enum.map(&elem(&1, 1))
+        |> Enum.reverse()
+  end
+
+  setup do
+    owner = CommaWeb.TestRepoSandbox.start_owner!(:transaction)
+    on_exit(fn -> CommaWeb.TestRepoSandbox.stop_owner(owner) end)
+
+    old =
+      for {app, key} <- [{:salix_store, :s3_backend}, {:comma_web, :proactive_tr_ports}],
+          do: {app, key, SystemsRuntime.get_env(app, key)}
+
+    SystemsRuntime.put_env(:salix_store, :s3_backend, SalixStore.S3.Fake)
+
+    if SystemsRuntime.Proc.whereis(SalixStore.S3.Fake),
+      do: SalixStore.S3.Fake.reset(),
+      else: start_supervised!(SalixStore.S3.Fake)
+
+    SalixAgent.TestSupport.configure_control_fixtures!()
+
+    on_exit(fn ->
+      Enum.each(old, fn {app, key, value} ->
+        if is_nil(value),
+          do: SystemsRuntime.delete_env(app, key),
+          else: SystemsRuntime.put_env(app, key, value)
+      end)
+    end)
+
+    tenant = SalixAgent.TestSupport.new_tenant_id()
+    group = Ids.new_group_id(tenant)
+
+    router =
+      SalixAgent.TestSupport.create_control_agent!(Ids.new_agent_id(group), %{
+        "tenant_id" => tenant,
+        "group_id" => group,
+        "role" => "router"
+      })
+
+    SalixAgent.TestSupport.create_control_group!(group, %{"router_agent_id" => router["agent_id"]})
+
+    {user, session} = user!()
+    proactivity!(enabled: false, user_ids: [user["id"]])
+
+    workspace =
+      Repo.insert!(%Workspace{
+        id: "wsp_tr_#{SystemsRuntime.Proc.unique_integer([:positive])}",
+        owner_user_id: user["id"],
+        salix_tenant_id: tenant,
+        salix_group_id: group,
+        group_generation: "test",
+        salix_router_agent_id: router["agent_id"],
+        salix_worker_agent_id: Ids.new_agent_id(group),
+        billing_owner_id: "acct_tr_#{tenant}",
+        name: "Personal",
+        status: "active"
+      })
+
+    member!(workspace, user, "owner")
+
+    profile =
+      %RecommendationProfile{}
+      |> RecommendationProfile.create_changeset(%{
+        workspace_id: workspace.id,
+        user_id: user["id"],
+        relevance_mode: "member",
+        timezone: "UTC"
+      })
+      |> Repo.insert!()
+      |> Ecto.Changeset.change(
+        sources: [source("ca_slack", "slack"), source("ca_github", "github")]
+      )
+      |> Repo.update!()
+
+    start_supervised!({Fake, fake_state()})
+    SystemsRuntime.put_env(:comma_web, :proactive_tr_ports, ports())
+
+    %{
+      user: user,
+      session: session,
+      workspace: workspace,
+      group: group,
+      profile: profile
+    }
+  end
+
+  # --- Fixtures
+
+  defp fake_state do
+    %{
+      now: @t0,
+      log: [],
+      objects: %{@root_key => thread(), @issue_key => issue()},
+      access: %{},
+      decide: %{pregate: {"escalate", 6_000}, r: 9_300, t: 7_000, reopen: 0},
+      prd: prd(),
+      workers: [],
+      grants: ["slack", "github"],
+      tasks: %{}
+    }
+  end
+
+  defp thread(extra \\ []) do
+    %{
+      "title" => "Invoice bulk export",
+      "complete" => true,
+      "messages" =>
+        [
+          msg(
+            "1796900000.000100",
+            "UPM00001",
+            "Goal: invoice export. A) CSV, B) scheduled email. <@UOWNER01> can you own it? https://github.com/acme/billing/issues/42"
+          ),
+          msg("1796900060.000200", "UOWNER01", "Yes, I will take it.")
+        ] ++ extra
+    }
+  end
+
+  defp issue do
+    %{
+      "title" => "Invoice bulk export",
+      "complete" => true,
+      "state" => "open",
+      "messages" => [
+        msg("issue-42", "2002", "A) CSV, B) scheduled email. Discussion: " <> @root_url),
+        msg("9001", "2002", "Decision: ship only A (CSV). B moves to next quarter.")
+      ]
+    }
+  end
+
+  defp msg(id, author, text), do: %{"id" => id, "ts" => id, "author_id" => author, "text" => text}
+
+  defp prd do
+    %{
+      "title" => "Invoice export: CSV",
+      "abstain" => false,
+      "verbatim_facts" => [
+        %{"text" => "The goal is A and B.", "cites" => ["root#1796900000.000100"]}
+      ],
+      "agreed_scope" => [%{"text" => "Ship A: CSV export.", "cites" => ["e1#9001"]}],
+      "deferred" => [
+        %{"text" => "B: scheduled email moves to next quarter.", "cites" => ["e1#9001"]}
+      ],
+      "open_questions" => []
+    }
+  end
+
+  defp ports do
+    %{
+      clock: fn -> %{now_ms: Fake.get(:now)} end,
+      sources: %{
+        grants: fn _workspace, _owner, _profile ->
+          %{
+            "slack" =>
+              grant("ca_slack", "slack", %{
+                "provider_user_id" => "UOWNER01",
+                "provider_workspace_id" => "TACME001"
+              }),
+            "github" => grant("ca_github", "github", %{"provider_user_id" => "1001"})
+          }
+          |> Map.take(Fake.get(:grants))
+        end,
+        read: fn op, %{"key" => key}, _scope ->
+          Fake.log(:read, {op, key})
+
+          # A slow permission probe: the clock moves while it runs.
+          advance_by = Fake.get(:advance_on_access)
+
+          if op == :access and is_integer(advance_by),
+            do: Fake.update(:now, &(&1 + advance_by))
+
+          case Fake.get(:access)[key] do
+            {:only, ^op, error} -> {:error, error}
+            {:only, _other, _error} -> fake_object(key)
+            nil -> fake_object(key)
+            error -> {:error, error}
+          end
+        end
+      },
+      decide: fn _args, entrypoint, _deadline ->
+        Fake.log(:decide, entrypoint)
+        d = Fake.get(:decide)
+
+        case entrypoint do
+          "proactive_tr_pregate" ->
+            {choice, bp} = d.pregate
+
+            {:ok,
+             %{
+               "answers" => %{
+                 "gate" => %{"choice" => choice, "probabilities_bp" => %{choice => bp}}
+               }
+             }}
+
+          "proactive_tr_evaluate" ->
+            {:ok,
+             %{
+               "answers" => %{
+                 "r" => %{"probability_bp" => d.r},
+                 "t" => %{"probability_bp" => d.t},
+                 "reopen" => %{"probability_bp" => d.reopen}
+               }
+             }}
+        end
+      end,
+      llm: fn input, opts ->
+        Fake.log(:llm, {input, opts})
+
+        # Something happens while the model writes.
+        case Fake.get(:during_llm) do
+          hook when is_function(hook, 0) -> hook.()
+          _ -> :ok
+        end
+
+        {:ok, Fake.get(:prd)}
+      end,
+      tasks: %{
+        lookup: fn _group, request_id ->
+          # Something happens, once, before the Task is looked up.
+          case Fake.get(:during_lookup) do
+            hook when is_function(hook, 0) ->
+              Fake.put(:during_lookup, nil)
+              hook.()
+
+            _ ->
+              :ok
+          end
+
+          case Fake.get(:tasks)[request_id] do
+            nil -> {:ok, %{"disposition" => "not_created"}}
+            task_id -> {:ok, %{"conversation_id" => task_id}}
+          end
+        end,
+        create: fn _group, _router, attrs, trusted ->
+          Fake.log(:create, attrs)
+          Fake.log(:trusted, trusted)
+
+          # A create that failed before making the Task.
+          if Fake.get(:fail_create) do
+            {:error, :unavailable}
+          else
+            task_id = "cnv_task_#{map_size(Fake.get(:tasks)) + 1}"
+            Fake.update(:tasks, &Map.put(&1, attrs["client_request_id"], task_id))
+
+            if Fake.get(:drop_create_answer),
+              do: {:error, :closed},
+              else: {:ok, %{"conversation_id" => task_id}}
+          end
+        end,
+        attach: fn _router, draft_id, rev, body ->
+          Fake.log(:attach, {draft_id, rev, body})
+
+          {:ok,
+           [
+             %{
+               "type" => "file",
+               "path" => "/uploads/proactive/#{draft_id}-r#{rev}/prd.md",
+               "file_name" => "prd.md"
+             }
+           ]}
+        end
+      },
+      enqueue: fn job ->
+        Fake.log(:enqueue, job.changes)
+        {:ok, job}
+      end,
+      worker_anchors: fn _group -> Fake.get(:workers) end
+    }
+  end
+
+  defp fake_object(key) do
+    case Fake.get(:objects)[key] do
+      %{} = object ->
+        subject =
+          if String.starts_with?(key, "slack:"),
+            do: "slack:TACME001:UOWNER01",
+            else: "github::1001"
+
+        {:ok,
+         object
+         |> Map.put_new("subject", subject)
+         |> Map.put("content", Enum.map_join(object["messages"], "\n", & &1["text"]))
+         |> Map.put("refs", if(key == @issue_key, do: [@root_key], else: []))}
+
+      nil ->
+        {:error, :denied}
+    end
+  end
+
+  defp proactivity!(enabled: enabled, user_ids: user_ids) do
+    for {key, value} <- [proactivity_enabled: enabled, proactivity_user_ids: user_ids] do
+      old = SystemsRuntime.get_env(:comma_core, key)
+      SystemsRuntime.put_env(:comma_core, key, value)
+
+      on_exit(fn ->
+        if is_nil(old),
+          do: SystemsRuntime.delete_env(:comma_core, key),
+          else: SystemsRuntime.put_env(:comma_core, key, old)
+      end)
+    end
+  end
+
+  defp grant(id, app, identity) do
+    %{
+      source: source(id, app),
+      identity: identity,
+      subject: Comma.ProactiveRootIdentity.subject(app, identity)
+    }
+  end
+
+  defp source(id, app),
+    do: %{"connectionId" => id, "appId" => app, "kind" => "managed_oauth", "enabled" => true}
+
+  defp user! do
+    {:ok, user} =
+      Comma.Accounts.create_user(%{
+        "email" => "tr-#{SystemsRuntime.Proc.unique_integer([:positive])}@example.test"
+      })
+
+    {:ok, session} =
+      Comma.Accounts.create_session(user["id"], client_kind: "electron", client_platform: "macos")
+
+    {user, session}
+  end
+
+  defp member!(workspace, user, role) do
+    Repo.insert!(%WorkspaceMembership{
+      workspace_id: workspace.id,
+      user_id: user["id"],
+      role: role,
+      status: "active"
+    })
+  end
+
+  # --- HTTP
+
+  defp post(ctx, path, body, session \\ nil) do
+    CommaWeb.TestSupport.RouterClient.request!(:post, path,
+      json: body,
+      headers: [{"authorization", "Bearer " <> (session || ctx.session)["token"]}]
+    )
+  end
+
+  defp get(ctx, path) do
+    CommaWeb.TestSupport.RouterClient.request!(:get, path,
+      headers: [{"authorization", "Bearer " <> ctx.session["token"]}]
+    )
+  end
+
+  defp trigger(ctx, device \\ "mac-a", key \\ @root_key, type \\ "slack", kind \\ "idle_pause") do
+    post(ctx, "/v1/comma/proactive/anchor-trigger", %{
+      "workspace_id" => ctx.workspace.id,
+      "anchor_type" => type,
+      "anchor_key" => key,
+      "breakpoint_kind" => kind,
+      "device_id" => device,
+      "auth_epoch" => 1,
+      "client_ts" => @t0
+    })
+  end
+
+  defp advance(ms) do
+    Fake.update(:now, &(&1 + ms))
+    if Fake.get(:actor_clock), do: SystemsClock.advance(ms)
+  end
+
+  # The Home actor judges a delivery's deadline on its own clock
+  # (`SystemsClock`), the lane computes it on the ports' clock. A test with a
+  # local timezone stops the actor's clock at the ports' time plus `lag_ms`
+  # (the time the lane spends between admission and the write) and moves
+  # both together from then on.
+  defp actor_clock!(lag_ms \\ 0) do
+    SystemsClock.manual(epoch: DateTime.from_unix!(Fake.get(:now) + lag_ms, :millisecond))
+    on_exit(&SystemsClock.reset/0)
+    Fake.put(:actor_clock, true)
+  end
+
+  defp tokyo!(ctx) do
+    Repo.get_by!(RecommendationProfile, workspace_id: ctx.workspace.id)
+    |> Ecto.Changeset.change(timezone: "Asia/Tokyo")
+    |> Repo.update!()
+  end
+
+  defp draft_queued!(ctx) do
+    assert %{status: 200, body: %{"ok" => true, "lane" => "R", "proposal" => nil}} = trigger(ctx)
+    [%{args: args} | _] = Fake.calls(:enqueue)
+    assert {:ok, row} = CommaWeb.ProactiveTr.draft(args)
+    row
+  end
+
+  defp entry(ctx, key) do
+    {:ok, home} =
+      SalixIM.ConversationIds.group_router(elem(SalixIM.GroupDirectory.get_group(ctx.group), 1))
+
+    {:ok, conversation} = Conversations.get_group_conversation_record(ctx.group, home)
+    MailInteraction.tr_entries(conversation)[key]
+  end
+
+  defp home!(ctx) do
+    {:ok, home} =
+      SalixIM.ConversationIds.group_router(elem(SalixIM.GroupDirectory.get_group(ctx.group), 1))
+
+    home
+  end
+
+  defp notified(ctx) do
+    {:ok, conversation} = Conversations.get_group_conversation_record(ctx.group, home!(ctx))
+    length(get_in(conversation, ["metadata", "proactive", ctx.user["id"], "notified_at"]) || [])
+  end
+
+  # --- Tests
+
+  test "a shared Workspace or automatic messages off read nothing and propose nothing", ctx do
+    {other, _} = user!()
+    member!(ctx.workspace, other, "member")
+
+    assert %{status: 200, body: %{"ok" => false, "skipped_reason" => "not_eligible"}} =
+             trigger(ctx)
+
+    assert Fake.calls(:read) == [] and Fake.calls(:decide) == []
+  end
+
+  test "bodies are closed: screen text, an anchor URL or unknown keys are refused before any read",
+       ctx do
+    base = %{
+      "workspace_id" => ctx.workspace.id,
+      "anchor_type" => "slack",
+      "anchor_key" => @root_key,
+      "breakpoint_kind" => "window_switch",
+      "device_id" => "mac-a",
+      "auth_epoch" => 1,
+      "client_ts" => @t0
+    }
+
+    for extra <- [%{"anchor_url" => @root_url}, %{"excerpt" => "secret"}, %{"title" => "x"}] do
+      assert %{status: 400} =
+               post(ctx, "/v1/comma/proactive/anchor-trigger", Map.merge(base, extra))
+    end
+
+    assert %{status: 400} =
+             post(
+               ctx,
+               "/v1/comma/proactive/anchor-trigger",
+               Map.put(base, "anchor_type", "email")
+             )
+
+    assert Fake.calls(:read) == []
+
+    # A document never claims and never becomes a root.
+    assert %{body: %{"skipped_reason" => "document_edge_only"}} =
+             trigger(ctx, "mac-a", "notion:0123456789abcdef0123456789abcdef", "notion")
+  end
+
+  test "R drafts once, one device claims it after a live re-read, and Apply recovers the same Task",
+       ctx do
+    row = draft_queued!(ctx)
+    assert row.draft_rev == 1
+    assert row.body_markdown =~ "## Deferred" and row.body_markdown =~ "scheduled email"
+    assert [{input, opts}] = Fake.calls(:llm)
+    assert opts[:tools] == [] and opts[:max_tokens] == CommaWeb.ProactivePrd.max_tokens()
+    assert [%{"messages" => [_ | _]}] = input["edges"]
+
+    # Home keeps the handle, never the body.
+    mail_key = MailInteraction.tr_key(row.root_key)
+    value = entry(ctx, mail_key)
+    assert value["tr"]["draft"] == %{"draft_id" => row.id, "draft_rev" => 1}
+    refute Jason.encode!(value) =~ "scheduled email"
+
+    # A busy thread at the same evidence does not draft or interrupt again.
+    assert %{body: %{"ok" => true, "claimed" => true, "proposal" => proposal}} =
+             trigger(ctx, "mac-a")
+
+    assert proposal["lane"] == "R" and proposal["draft_id"] == row.id
+    assert proposal["source_kind"] == "slack"
+
+    assert %{body: %{"ok" => false, "skipped_reason" => "already_handled"}} =
+             trigger(ctx, "mac-b")
+
+    # Preview: no-store, short lease, verified sources.
+    assert %{status: 200, headers: headers, body: preview} =
+             get(
+               ctx,
+               "/v1/comma/proactive/drafts/#{row.id}/preview?workspace_id=#{ctx.workspace.id}"
+             )
+
+    assert headers["cache-control"] == ["no-store"]
+    assert preview["valid_until_ms"] == @t0 + 60_000
+    assert preview["stale_unverified"] == false and preview["discussion_updated"] == false
+
+    # The owner can find it without a breakpoint.
+    assert %{body: %{"drafts" => [%{"draft_id" => id}]}} =
+             get(ctx, "/v1/comma/proactive/drafts?workspace_id=#{ctx.workspace.id}")
+
+    assert id == row.id
+
+    apply = %{
+      "workspace_id" => ctx.workspace.id,
+      "lane" => "R",
+      "draft_id" => row.id,
+      "draft_rev" => 1,
+      "intent_epoch" => proposal["intent_epoch"],
+      "mode" => "task"
+    }
+
+    path = "/v1/comma/proactive/proposals/#{URI.encode_www_form(mail_key)}/apply"
+
+    # The Task is made, but its answer is lost.
+    Fake.put(:drop_create_answer, true)
+    assert %{status: 503} = post(ctx, path, apply)
+    Fake.put(:drop_create_answer, false)
+
+    # A retry naming another draft or another place is not this receipt.
+    assert %{status: 409, body: %{"error" => "already_accepted"}} =
+             post(ctx, path, %{apply | "draft_id" => "pdr_other"})
+
+    assert %{status: 409, body: %{"error" => "already_accepted"}} =
+             post(
+               ctx,
+               path,
+               Map.put(apply, "target", %{
+                 "kind" => "station",
+                 "device_id" => "mac-a",
+                 "runtime" => "codex",
+                 "target_dir" => "/src",
+                 "action_generation" => "lcg_1"
+               })
+             )
+
+    # Save and dismiss check the draft is this root's current one.
+    assert %{status: 409, body: %{"error" => "draft_mismatch"}} =
+             post(ctx, path, %{
+               "workspace_id" => ctx.workspace.id,
+               "lane" => "R",
+               "draft_id" => "pdr_other",
+               "draft_rev" => 1,
+               "intent_epoch" => proposal["intent_epoch"],
+               "mode" => "save_local_ack",
+               "burn_after_save" => true
+             })
+
+    assert %{status: 409, body: %{"error" => "draft_mismatch"}} =
+             post(
+               ctx,
+               "/v1/comma/proactive/proposals/#{URI.encode_www_form(mail_key)}/dismiss",
+               %{
+                 "workspace_id" => ctx.workspace.id,
+                 "intent_epoch" => proposal["intent_epoch"],
+                 "draft_id" => "pdr_other"
+               }
+             )
+
+    assert Repo.get(EphemeralProactiveDraft, row.id)
+
+    # The retry recovers the same Task, made once, on the sandbox by default.
+    assert %{
+             status: 200,
+             body: %{"ok" => true, "task_id" => "cnv_task_1", "recovered" => true} = applied
+           } = post(ctx, path, apply)
+
+    assert applied["group_id"] == ctx.group
+    assert applied["conversation_id"] == "cnv_task_1"
+
+    assert [attrs] = Fake.calls(:create)
+    # The same trusted requester as an explicit Task, for the member's sandbox.
+    assert Fake.calls(:trusted) == [%{requester_user_id: ctx.user["id"]}]
+    assert attrs["runs_on"] == %{"kind" => "sandbox"}
+    refute Map.has_key?(attrs, "proactive_local_cli")
+    assert [%{"file_name" => "prd.md"}] = attrs["initial_attachments"]
+    refute attrs["content"] =~ "scheduled email"
+
+    assert attrs["client_request_id"] ==
+             entry(ctx, mail_key)["acceptance_receipt"]["delegate_request_id"]
+
+    refute Repo.get(EphemeralProactiveDraft, row.id)
+    assert entry(ctx, mail_key)["task_id"] == "cnv_task_1"
+    assert %{body: %{"skipped_reason" => "already_accepted"}} = trigger(ctx)
+  end
+
+  test "a discard refuses Apply from another device at once; undo restores; burn deletes", ctx do
+    row = draft_queued!(ctx)
+    mail_key = MailInteraction.tr_key(row.root_key)
+    %{body: %{"proposal" => proposal}} = trigger(ctx, "mac-a")
+
+    assert %{status: 200, body: discard} =
+             post(ctx, "/v1/comma/proactive/drafts/#{row.id}/discard", %{
+               "workspace_id" => ctx.workspace.id,
+               "draft_rev" => 1
+             })
+
+    assert discard["undo_window_ms"] == 10_000 and discard["burn_at_ms"] == @t0 + 10_000
+    advance(3_000)
+
+    assert %{status: 404} =
+             post(ctx, "/v1/comma/proactive/proposals/#{URI.encode_www_form(mail_key)}/apply", %{
+               "workspace_id" => ctx.workspace.id,
+               "lane" => "R",
+               "draft_id" => row.id,
+               "draft_rev" => 1,
+               "intent_epoch" => proposal["intent_epoch"],
+               "mode" => "task"
+             })
+
+    assert %{status: 404} =
+             get(
+               ctx,
+               "/v1/comma/proactive/drafts/#{row.id}/preview?workspace_id=#{ctx.workspace.id}"
+             )
+
+    assert %{status: 200} =
+             post(ctx, "/v1/comma/proactive/drafts/#{row.id}/undo-discard", %{
+               "workspace_id" => ctx.workspace.id,
+               "row_generation" => discard["row_generation"]
+             })
+
+    # The reaper job of the undone burn leaves the row.
+    burn_at = DateTime.from_unix!(@t0 + 10_000, :millisecond)
+    assert ProactiveDrafts.reap(row.id, discard["row_generation"], burn_at) == 0
+
+    %{body: again} =
+      post(ctx, "/v1/comma/proactive/drafts/#{row.id}/discard", %{
+        "workspace_id" => ctx.workspace.id,
+        "draft_rev" => 1
+      })
+
+    reapers = Enum.filter(Fake.calls(:enqueue), &(&1.worker == "CommaWeb.ProactiveDraftReaper"))
+    assert Enum.any?(reapers, &(&1.args["row_generation"] == again["row_generation"]))
+
+    assert ProactiveDrafts.reap(
+             row.id,
+             again["row_generation"],
+             DateTime.from_unix!(again["burn_at_ms"], :millisecond)
+           ) == 1
+  end
+
+  test "a changed discussion withdraws a ready draft; revocation deletes it in the same transaction",
+       ctx do
+    row = draft_queued!(ctx)
+
+    # The owner writes "hold off" after a long thread: evidence changes.
+    Fake.update(:objects, fn objects ->
+      Map.put(
+        objects,
+        @root_key,
+        thread([
+          msg("1796903600.000500", "UOWNER01", String.duplicate("x", 1_201) <> " hold off")
+        ])
+      )
+    end)
+
+    assert %{body: %{"ok" => false, "skipped_reason" => "stale_evidence"}} =
+             post(ctx, "/v1/comma/proactive/proposals/claim", %{
+               "workspace_id" => ctx.workspace.id,
+               "anchor_type" => "slack",
+               "anchor_key" => @root_key,
+               "device_id" => "mac-a",
+               "auth_epoch" => 1,
+               "client_ts" => @t0
+             })
+
+    refute Repo.get(EphemeralProactiveDraft, row.id)
+
+    # Redrafted later, then the account is revoked: the draft leaves with its items.
+    Fake.put(:objects, fake_state().objects)
+    advance(6 * 60_000)
+    Fake.update(:log, fn _ -> [] end)
+    row = draft_queued!(ctx)
+    :ok = MemberSourceItems.purge_source(ctx.workspace.id, "ca_slack", ctx.user["id"])
+    refute Repo.get(EphemeralProactiveDraft, row.id)
+
+    assert %{status: 404} =
+             get(
+               ctx,
+               "/v1/comma/proactive/drafts/#{row.id}/preview?workspace_id=#{ctx.workspace.id}"
+             )
+  end
+
+  test "preview fails closed on object access and only a freshness blip may show a stale snapshot",
+       ctx do
+    row = draft_queued!(ctx)
+    path = "/v1/comma/proactive/drafts/#{row.id}/preview?workspace_id=#{ctx.workspace.id}"
+
+    # Removed from the private channel while OAuth still works.
+    Fake.put(:access, %{@root_key => {:only, :access, :denied}})
+    assert %{status: 403, body: %{"error" => "object_access_denied"}} = get(ctx, path)
+
+    Fake.put(:access, %{@root_key => {:only, :access, :transient}})
+
+    assert %{status: 503, body: %{"error" => "permission_unverifiable", "retryable" => true}} =
+             get(ctx, path)
+
+    Fake.put(:access, %{@root_key => {:only, :thread, :transient}})
+    assert %{status: 200, body: %{"stale_unverified" => true}} = get(ctx, path)
+
+    # Access passes, then the freshness re-read is refused: no body.
+    Fake.put(:access, %{@root_key => {:only, :thread, :denied}})
+    assert %{status: 403, body: body} = get(ctx, path)
+    assert body == %{"error" => "object_access_denied"}
+
+    # The linked issue's access is revoked after the preview: R Apply makes no Task.
+    Fake.put(:access, %{@issue_key => {:only, :access, :denied}})
+    %{body: %{"proposal" => proposal}} = trigger(ctx, "mac-a")
+
+    assert %{status: 409, body: %{"error" => "source_revoked"}} =
+             post(
+               ctx,
+               "/v1/comma/proactive/proposals/#{URI.encode_www_form(proposal["key"])}/apply",
+               %{
+                 "workspace_id" => ctx.workspace.id,
+                 "lane" => "R",
+                 "draft_id" => row.id,
+                 "draft_rev" => 1,
+                 "intent_epoch" => proposal["intent_epoch"],
+                 "mode" => "task"
+               }
+             )
+
+    assert Fake.calls(:create) == []
+    refute entry(ctx, proposal["key"])["acceptance_receipt"]
+
+    Fake.put(:access, %{})
+
+    ctx.profile
+    |> Ecto.Changeset.change(sources: [source("ca_github", "github")])
+    |> Repo.update!()
+
+    assert %{status: 403, body: %{"error" => "consent_revoked"}} = get(ctx, path)
+  end
+
+  test "at night in the owner's timezone a proposal is neither shown nor charged; after 09:00 it is",
+       ctx do
+    Fake.update(:decide, &%{&1 | r: 2_000, t: 9_000})
+    tokyo!(ctx)
+    actor_clock!()
+
+    {:ok, home} =
+      SalixIM.ConversationIds.group_router(elem(SalixIM.GroupDirectory.get_group(ctx.group), 1))
+
+    owner = ctx.user["id"]
+
+    state = fn ->
+      {:ok, conversation} = Conversations.get_group_conversation_record(ctx.group, home)
+
+      [value] = conversation |> MailInteraction.tr_entries() |> Map.values()
+
+      # The ordinary notifications spent (the Home conversation stamps them on its own clock).
+      {value, length(get_in(conversation, ["metadata", "proactive", owner, "notified_at"]) || [])}
+    end
+
+    # @t0 is 22:40 in Tokyo: judged, observed, not shown and not charged.
+    assert %{body: %{"ok" => false, "skipped_reason" => "quiet_hours"}} = trigger(ctx)
+    assert {value, 0} = state.()
+    refute value["tr"]["delivered"]
+
+    # 09:05 in Tokyo: the same judgment reaches the owner and spends one notification.
+    advance(10 * 3_600_000 + 25 * 60_000)
+    assert %{body: %{"ok" => true, "lane" => "T"}} = trigger(ctx)
+    assert {value, 1} = state.()
+    assert value["tr"]["delivered"] == value["message_id"]
+  end
+
+  test "a ready draft waits out the night: no claim, no lease, no charge; after 09:00 it is claimed once",
+       ctx do
+    row = draft_queued!(ctx)
+    mail_key = MailInteraction.tr_key(row.root_key)
+    tokyo!(ctx)
+    actor_clock!()
+
+    # @t0 is 22:40 in Tokyo.
+    assert %{body: %{"ok" => false, "skipped_reason" => "quiet_hours"}} = trigger(ctx)
+    refute Repo.get(EphemeralProactiveDraft, row.id).claimed_device_id
+    refute entry(ctx, mail_key)["tr"]["delivered"]
+    assert notified(ctx) == 0
+
+    # 09:05 in Tokyo.
+    advance(10 * 3_600_000 + 25 * 60_000)
+
+    assert %{body: %{"ok" => true, "claimed" => true, "proposal" => %{"draft_id" => id}}} =
+             trigger(ctx)
+
+    assert id == row.id
+    assert Repo.get(EphemeralProactiveDraft, row.id).claimed_device_id == "mac-a"
+    assert notified(ctx) == 1
+  end
+
+  # 21:59:59.900 in Tokyo the day after @t0 (22:40), within a draft's 24 hours.
+  @before_quiet 23 * 3_600_000 + 20 * 60_000 - 100
+
+  test "a claim that starts before 22:00 and writes after it is neither shown nor charged", ctx do
+    row = draft_queued!(ctx)
+    mail_key = MailInteraction.tr_key(row.root_key)
+    tokyo!(ctx)
+    advance(@before_quiet)
+    # Admission passes at 21:59:59.900; the lease and the re-read take 250 ms, so the Home actor
+    # writes at 22:00:00.150.
+    actor_clock!(250)
+
+    assert %{body: %{"ok" => false, "skipped_reason" => "quiet_hours", "claimed" => false}} =
+             trigger(ctx)
+
+    refute entry(ctx, mail_key)["tr"]["delivered"]
+    assert notified(ctx) == 0
+
+    # The lease taken before 22:00 stays with this device (it may claim again; another waits a minute).
+    assert Repo.get(EphemeralProactiveDraft, row.id).claimed_device_id == "mac-a"
+  end
+
+  test "a T proposal admitted before 22:00 and written after it is neither shown nor charged",
+       ctx do
+    Fake.update(:decide, &%{&1 | r: 2_000, t: 9_000})
+    tokyo!(ctx)
+    advance(@before_quiet)
+    actor_clock!(250)
+
+    assert %{body: %{"ok" => false, "skipped_reason" => "quiet_hours", "claimed" => false}} =
+             trigger(ctx)
+
+    {:ok, conversation} = Conversations.get_group_conversation_record(ctx.group, home!(ctx))
+
+    assert [value] = conversation |> MailInteraction.tr_entries() |> Map.values()
+    refute value["tr"]["delivered"]
+    assert notified(ctx) == 0
+  end
+
+  test "Home's commands never reach a T/R proposal; a command a pre-split row left pending finishes only by its replay",
+       ctx do
+    Fake.update(:decide, &%{&1 | r: 2_000, t: 9_000})
+    assert %{body: %{"ok" => true, "lane" => "T", "proposal" => proposal}} = trigger(ctx)
+    home = home!(ctx)
+    owner = ctx.user["id"]
+    later = SystemsClock.system_time(:millisecond) + 3_600_000
+
+    act = fn args ->
+      CommaWeb.HomeMail.action(
+        ctx.user,
+        ctx.session,
+        ctx.group,
+        Map.put_new(args, "request_id", "home-#{args["action"]}")
+      )
+    end
+
+    # A delivered proposal is no Home matter: Home neither lists it nor acts on it.
+    {:ok, conversation} = Conversations.get_group_conversation_record(ctx.group, home)
+    assert CommaWeb.HomeMail.sources(conversation, owner) == []
+
+    for {action, extra} <- [
+          {"source", %{}},
+          {"snooze", %{"run_at" => later}},
+          {"notify", %{"reason" => "deliver"}},
+          {"quiet", %{"reason" => "not now"}},
+          {"handled", %{}}
+        ] do
+      assert act.(
+               Map.merge(
+                 %{"action" => action, "key" => proposal["key"], "generation" => 1},
+                 extra
+               )
+             ) ==
+               {:error, :mail_source_not_found},
+             action
+    end
+
+    # A proposal row of the layout before `proactive_tr`, with a snooze left pending.
+    root = "rk1:legacy"
+    key = MailInteraction.tr_key(root)
+
+    snooze = %{
+      "action" => "snooze",
+      "key" => key,
+      "generation" => 3,
+      "request_id" => "snooze-1",
+      "run_at" => later
+    }
+
+    # As Home reserved the snooze: the next generation, its Schedule and the command pending.
+    legacy = %{
+      "owner_id" => owner,
+      "account_id" => "proactive_root",
+      "thread_id" => root,
+      "message_id" => "e1",
+      "state" => "snoozed",
+      "automatic" => true,
+      "generation" => 4,
+      "run_at" => later,
+      "schedule_id" => SalixStore.Ids.new_schedule_id(),
+      "changed_at" => SystemsClock.system_time(:millisecond),
+      "tr" => %{"anchor" => "acme/api/issues/legacy", "delivered" => "e1", "reopens" => 0},
+      "pending" => %{"command" => snooze, "old_schedule_id" => nil}
+    }
+
+    stored = get_in(conversation, ["metadata", "mail_interactions"]) || %{}
+
+    assert {:ok, _} =
+             SalixIM.ConversationServer.update_group_conversation_metadata_key(
+               ctx.group,
+               home,
+               "mail_interactions",
+               Map.put(stored, key, legacy)
+             )
+
+    raw = fn ->
+      {:ok, conversation} = Conversations.get_group_conversation_record(ctx.group, home)
+      get_in(conversation, ["metadata", "mail_interactions", key])
+    end
+
+    # The lane writes the same root apart, never held by it.
+    assert {:ok, %{"state" => "active"}} =
+             SalixIM.ConversationServer.mail_tr(ctx.group, home, owner, %{
+               "action" => "tr_observe",
+               "key" => key,
+               "root_key" => root,
+               "anchor" => "acme/api/issues/legacy",
+               "request_id" => "tr-legacy",
+               "evidence_rev" => "ev:legacy"
+             })
+
+    # Another command waits for it; its exact replay finishes it.
+    assert act.(%{"action" => "handled", "key" => key, "generation" => 3}) ==
+             {:error, :mail_operation_pending}
+
+    assert act.(%{snooze | "request_id" => "snooze-2"}) == {:error, :mail_operation_pending}
+    assert {:ok, %{"saving" => false}} = act.(snooze)
+    assert %{} = finished = raw.()
+    refute Map.has_key?(finished, "pending")
+
+    # Then no command finds it, and the next Home write drops it.
+    assert act.(snooze) == {:error, :mail_source_not_found}
+
+    assert act.(%{"action" => "resume", "key" => key, "generation" => finished["generation"]}) ==
+             {:error, :mail_source_not_found}
+
+    assert {:ok, _} =
+             SalixIM.ConversationServer.mail_interaction(
+               ctx.group,
+               home,
+               owner,
+               ctx.workspace.salix_router_agent_id,
+               %{
+                 "action" => "present",
+                 "automatic" => false,
+                 "key" => MailInteraction.key("internal", "next"),
+                 "request_id" => "req-next",
+                 "account_id" => "internal",
+                 "thread_id" => "next",
+                 "message_id" => "m1",
+                 "text" => "Home next"
+               }
+             )
+
+    assert raw.() == nil
+  end
+
+  test "a full Home stays byte for byte while T/R proposals are written, its stale matter included",
+       ctx do
+    actor_clock!()
+    {:ok, _, _home_ctx, home} = CommaWeb.HomeMail.context(ctx.user, ctx.session, ctx.group)
+    owner = ctx.user["id"]
+    router = ctx.workspace.salix_router_agent_id
+
+    present = fn thread ->
+      assert {:ok, _} =
+               SalixIM.ConversationServer.mail_interaction(ctx.group, home, owner, router, %{
+                 "action" => "present",
+                 "automatic" => false,
+                 "key" => MailInteraction.key("internal", thread),
+                 "request_id" => "req-#{thread}",
+                 "account_id" => "internal",
+                 "thread_id" => thread,
+                 "message_id" => "m1",
+                 "text" => "Home #{thread}"
+               })
+    end
+
+    store = fn ->
+      {:ok, conversation} = Conversations.get_group_conversation_record(ctx.group, home)
+      get_in(conversation, ["metadata", "mail_interactions"])
+    end
+
+    # One matter untouched for 20 days and not watched, then 127 recent ones: Home is full.
+    present.("old")
+    advance(20 * 86_400_000)
+    for i <- 1..127, do: present.("home-#{i}")
+    before = store.()
+    assert map_size(before) == 128
+
+    # Twenty roots observed (past the per-owner cap), and one proposal delivered as a card.
+    for i <- 1..20 do
+      root = "rk1:full#{i}"
+
+      assert {:ok, _} =
+               SalixIM.ConversationServer.mail_tr(ctx.group, home, owner, %{
+                 "action" => "tr_observe",
+                 "key" => MailInteraction.tr_key(root),
+                 "root_key" => root,
+                 "anchor" => "acme/api/issues/full#{i}",
+                 "request_id" => "tr-full#{i}",
+                 "evidence_rev" => "ev:full#{i}"
+               })
+    end
+
+    Fake.update(:decide, &%{&1 | r: 2_000, t: 9_000})
+    assert %{body: %{"ok" => true, "lane" => "T"}} = trigger(ctx)
+    assert store.() == before
+
+    # Home itself still makes room in the stale matter's place.
+    present.("home-128")
+    refute Map.has_key?(store.(), MailInteraction.key("internal", "old"))
+  end
+
+  test "a draft whose proposal the cap evicted is unavailable, never an error, and burns when it expires",
+       ctx do
+    row = draft_queued!(ctx)
+    mail_key = MailInteraction.tr_key(row.root_key)
+    owner = ctx.user["id"]
+
+    # Sixteen newer roots, each with a draft: the oldest drafted proposal (this one) goes.
+    for i <- 1..MailInteraction.tr_max_entries() do
+      root = "rk1:evict#{i}"
+
+      base = %{
+        "key" => MailInteraction.tr_key(root),
+        "root_key" => root,
+        "anchor" => "acme/api/issues/#{i}",
+        "request_id" => "evict-#{i}",
+        "evidence_rev" => "ev:#{i}"
+      }
+
+      assert {:ok, %{"message_id" => epoch}} =
+               SalixIM.ConversationServer.mail_tr(
+                 ctx.group,
+                 home!(ctx),
+                 owner,
+                 Map.put(base, "action", "tr_observe")
+               )
+
+      assert {:ok, _} =
+               SalixIM.ConversationServer.mail_tr(
+                 ctx.group,
+                 home!(ctx),
+                 owner,
+                 Map.merge(base, %{
+                   "action" => "tr_draft",
+                   "intent_epoch" => epoch,
+                   "draft_id" => "d-evict#{i}",
+                   "draft_rev" => 1
+                 })
+               )
+    end
+
+    assert entry(ctx, mail_key) == nil
+    assert Repo.get(EphemeralProactiveDraft, row.id)
+
+    assert %{status: 200, body: %{"ok" => false, "claimed" => false}} =
+             post(ctx, "/v1/comma/proactive/proposals/claim", %{
+               "workspace_id" => ctx.workspace.id,
+               "anchor_type" => "slack",
+               "anchor_key" => @root_key,
+               "device_id" => "mac-a",
+               "auth_epoch" => 1,
+               "client_ts" => @t0
+             })
+
+    refute Repo.get(EphemeralProactiveDraft, row.id).claimed_device_id
+
+    assert %{status: 404} =
+             get(
+               ctx,
+               "/v1/comma/proactive/drafts/#{row.id}/preview?workspace_id=#{ctx.workspace.id}"
+             )
+
+    assert %{body: %{"drafts" => []}} =
+             get(ctx, "/v1/comma/proactive/drafts?workspace_id=#{ctx.workspace.id}")
+
+    assert %{status: 404} =
+             post(ctx, "/v1/comma/proactive/proposals/#{URI.encode_www_form(mail_key)}/apply", %{
+               "workspace_id" => ctx.workspace.id,
+               "lane" => "R",
+               "draft_id" => row.id,
+               "draft_rev" => 1,
+               "intent_epoch" => "e1",
+               "mode" => "task"
+             })
+
+    # The row keeps its own expiry: not before, at it.
+    expires = Repo.get(EphemeralProactiveDraft, row.id).expires_at
+    ProactiveDrafts.sweep(DateTime.add(expires, -1, :second))
+    assert Repo.get(EphemeralProactiveDraft, row.id)
+    ProactiveDrafts.sweep(expires)
+    refute Repo.get(EphemeralProactiveDraft, row.id)
+  end
+
+  test "T asks once; a dismissal survives ordinary replies; an accepted Task absorbs the root",
+       ctx do
+    Fake.update(:decide, &%{&1 | r: 2_000, t: 9_000})
+
+    assert %{body: %{"ok" => true, "lane" => "T", "proposal" => proposal}} = trigger(ctx)
+    assert proposal["draft_id"] == nil and proposal["runs_on_default"] == "sandbox"
+    assert proposal["source_kind"] == "slack"
+    refute Map.has_key?(proposal, "subtitle") or Map.has_key?(proposal, "summary")
+    assert proposal["require_at_anchor"] == false
+    advance(6 * 60_000)
+    assert %{body: %{"skipped_reason" => "already_handled"}} = trigger(ctx)
+
+    key = proposal["key"]
+
+    assert %{status: 200} =
+             post(ctx, "/v1/comma/proactive/proposals/#{URI.encode_www_form(key)}/dismiss", %{
+               "workspace_id" => ctx.workspace.id,
+               "intent_epoch" => proposal["intent_epoch"]
+             })
+
+    for n <- 1..5 do
+      Fake.update(:objects, fn objects ->
+        Map.update!(objects, @root_key, fn t ->
+          Map.update!(
+            t,
+            "messages",
+            &(&1 ++ [msg("17969#{n}0000.000100", "UPM00001", "thanks #{n}")])
+          )
+        end)
+      end)
+
+      advance(6 * 60_000)
+      assert %{body: %{"skipped_reason" => "already_handled"}} = trigger(ctx)
+    end
+
+    # A worker running on the same thread absorbs a fresh root.
+    other = "slack:acme/C0FEATURE9/1796990000.000100"
+    Fake.update(:objects, &Map.put(&1, other, thread()))
+    Fake.put(:workers, ["slack:C0FEATURE9/1796990000.000100"])
+
+    assert %{body: %{"skipped_reason" => "already_accepted"}} =
+             trigger(ctx, "mac-a", other)
+  end
+
+  test "an Apply retried after its accepted proposal went creates no second Task", ctx do
+    actor_clock!()
+    Fake.update(:decide, &%{&1 | r: 2_000, t: 9_000})
+    assert %{body: %{"ok" => true, "lane" => "T", "proposal" => proposal}} = trigger(ctx)
+    home = home!(ctx)
+    path = "/v1/comma/proactive/proposals/#{URI.encode_www_form(proposal["key"])}/apply"
+
+    apply = %{
+      "workspace_id" => ctx.workspace.id,
+      "lane" => "T",
+      "intent_epoch" => proposal["intent_epoch"],
+      "mode" => "task"
+    }
+
+    assert %{status: 200, body: %{"ok" => true}} = post(ctx, path, apply)
+    assert %{status: 200, body: %{"ok" => true}} = post(ctx, path, apply)
+    assert length(Fake.calls(:create)) == 1
+
+    # Settled proposals of 64 newer roots push the accepted one out.
+    for i <- 1..64 do
+      advance(1_000)
+      root = "rk1:other#{i}"
+      key = MailInteraction.tr_key(root)
+
+      assert {:ok, %{"message_id" => epoch}} =
+               SalixIM.ConversationServer.mail_tr(ctx.group, home, ctx.user["id"], %{
+                 "action" => "tr_observe",
+                 "key" => key,
+                 "root_key" => root,
+                 "anchor" => "acme/api/issues/other#{i}",
+                 "request_id" => "tr-other#{i}",
+                 "evidence_rev" => "ev:other#{i}"
+               })
+
+      assert {:ok, %{"state" => "handled"}} =
+               SalixIM.ConversationServer.mail_tr(ctx.group, home, ctx.user["id"], %{
+                 "action" => "tr_dismiss",
+                 "key" => key,
+                 "intent_epoch" => epoch
+               })
+    end
+
+    assert entry(ctx, proposal["key"]) == nil
+    assert %{status: 404, body: %{"error" => "proposal_unavailable"}} = post(ctx, path, apply)
+
+    # News on the same discussion proposes it again, at a new intent epoch: the old Apply is refused.
+    Fake.update(:objects, fn objects ->
+      Map.update!(objects, @root_key, fn t ->
+        Map.update!(
+          t,
+          "messages",
+          &(&1 ++ [msg("1796990000.000200", "UPM00001", "Also the CSV export.")])
+        )
+      end)
+    end)
+
+    advance(31 * 60_000)
+    assert %{body: %{"ok" => true, "lane" => "T", "proposal" => again}} = trigger(ctx)
+    assert again["key"] == proposal["key"]
+    assert again["intent_epoch"] != proposal["intent_epoch"]
+    assert %{status: 409, body: %{"error" => "intent_epoch_changed"}} = post(ctx, path, apply)
+    assert length(Fake.calls(:create)) == 1
+  end
+
+  # When a late link of the evicted epoch arrives, the root has after its
+  # eviction gone through this many of: observed again, drafted, accepted.
+  for {moment, steps} <- [
+        {"the root is gone", 0},
+        {"the next epoch is observed", 1},
+        {"the next epoch is drafted", 2},
+        {"the next epoch is accepted", 3}
+      ] do
+    @tag steps: steps
+    test "a late link of an evicted epoch is a conflict when #{moment}: the next epoch keeps its draft, then links its own Task",
+         ctx do
+      actor_clock!()
+      row = draft_queued!(ctx)
+      mail_key = MailInteraction.tr_key(row.root_key)
+      assert %{body: %{"claimed" => true, "proposal" => proposal}} = trigger(ctx, "mac-a")
+      home = home!(ctx)
+      path = "/v1/comma/proactive/proposals/#{URI.encode_www_form(mail_key)}/apply"
+
+      apply = %{
+        "workspace_id" => ctx.workspace.id,
+        "lane" => "R",
+        "draft_id" => row.id,
+        "draft_rev" => 1,
+        "intent_epoch" => proposal["intent_epoch"],
+        "mode" => "task"
+      }
+
+      mail_tr = fn command ->
+        SalixIM.ConversationServer.mail_tr(ctx.group, home, ctx.user["id"], command)
+      end
+
+      # The next epoch's steps, each at the epoch the root then has.
+      next_steps =
+        Enum.map(
+          [
+            %{
+              "action" => "tr_observe",
+              "root_key" => row.root_key,
+              "request_id" => "tr-again",
+              "evidence_rev" => "ev:again"
+            },
+            %{"action" => "tr_draft", "draft_id" => row.id, "draft_rev" => 1},
+            %{
+              "action" => "tr_accept",
+              "lane" => "R",
+              "draft_id" => row.id,
+              "draft_rev" => 1,
+              "target" => "sandbox"
+            }
+          ],
+          &Map.put(&1, "key", mail_key)
+        )
+
+      run = fn commands, anchor ->
+        for command <- commands do
+          epoch = (entry(ctx, mail_key) || %{})["message_id"]
+
+          command =
+            if command["action"] == "tr_observe",
+              do: Map.put(command, "anchor", anchor),
+              else: Map.put(command, "intent_epoch", epoch)
+
+          assert {:ok, _} = mail_tr.(command)
+        end
+      end
+
+      # Task A is made, but its answer is lost.
+      Fake.put(:drop_create_answer, true)
+      assert %{status: 503} = post(ctx, path, apply)
+      Fake.put(:drop_create_answer, false)
+      old = entry(ctx, mail_key)["acceptance_receipt"]
+      anchor = entry(ctx, mail_key)["tr"]["anchor"]
+
+      # While the retry looks Task A up: another request links it, settled
+      # proposals of 64 newer roots push it out, and the root goes through
+      # the first `steps` of the next epoch. The clock moves 1 ms a root: the
+      # request's own timeouts run on it.
+      Fake.put(:during_lookup, fn ->
+        assert {:ok, %{"task_id" => "cnv_task_1"}} =
+                 mail_tr.(%{
+                   "action" => "tr_link_task",
+                   "key" => mail_key,
+                   "task_id" => "cnv_task_1",
+                   "intent_epoch" => old["intent_epoch"],
+                   "delegate_request_id" => old["delegate_request_id"]
+                 })
+
+        for i <- 1..64 do
+          advance(1)
+          root = "rk1:other#{i}"
+          key = MailInteraction.tr_key(root)
+
+          assert {:ok, %{"message_id" => epoch}} =
+                   mail_tr.(%{
+                     "action" => "tr_observe",
+                     "key" => key,
+                     "root_key" => root,
+                     "anchor" => "acme/api/issues/other#{i}",
+                     "request_id" => "tr-other#{i}",
+                     "evidence_rev" => "ev:other#{i}"
+                   })
+
+          assert {:ok, %{"state" => "handled"}} =
+                   mail_tr.(%{"action" => "tr_dismiss", "key" => key, "intent_epoch" => epoch})
+        end
+
+        assert entry(ctx, mail_key) == nil
+        run.(Enum.take(next_steps, ctx.steps), anchor)
+      end)
+
+      assert %{status: 409, body: %{"error" => "intent_epoch_changed"}} = post(ctx, path, apply)
+
+      # Nothing of the next epoch changed: no Task linked, its draft kept.
+      next = entry(ctx, mail_key)
+
+      if ctx.steps == 0 do
+        assert next == nil
+      else
+        assert next["message_id"] != old["intent_epoch"]
+        assert next["task_id"] == nil
+        receipt = next["acceptance_receipt"]
+
+        if ctx.steps == 3 do
+          assert receipt["delegate_request_id"] != old["delegate_request_id"]
+          assert receipt["draft_id"] == row.id
+        else
+          assert receipt == nil
+        end
+      end
+
+      assert Repo.get(EphemeralProactiveDraft, row.id)
+
+      # The rest of the next epoch, then its own Apply makes and links its own Task.
+      run.(Enum.drop(next_steps, ctx.steps), anchor)
+      epoch = entry(ctx, mail_key)["acceptance_receipt"]["intent_epoch"]
+
+      assert %{status: 200, body: %{"ok" => true, "task_id" => "cnv_task_2"}} =
+               post(ctx, path, %{apply | "intent_epoch" => epoch})
+
+      assert %{"task_id" => "cnv_task_2", "state" => "handled"} = entry(ctx, mail_key)
+      refute Repo.get(EphemeralProactiveDraft, row.id)
+      assert length(Fake.calls(:create)) == 2
+    end
+  end
+
+  test "a local station Task carries the confirmed binding; a partial target is refused", ctx do
+    Fake.update(:decide, &%{&1 | r: 2_000, t: 9_000})
+    %{body: %{"proposal" => proposal}} = trigger(ctx)
+    path = "/v1/comma/proactive/proposals/#{URI.encode_www_form(proposal["key"])}/apply"
+
+    base = %{
+      "workspace_id" => ctx.workspace.id,
+      "lane" => "T",
+      "intent_epoch" => proposal["intent_epoch"],
+      "mode" => "task"
+    }
+
+    target = %{
+      "kind" => "station",
+      "device_id" => "mac-a",
+      "runtime" => "codex",
+      "target_dir" => "/Users/lin/src/billing",
+      "action_generation" => "lcg_abc"
+    }
+
+    assert %{status: 400} =
+             post(ctx, path, Map.put(base, "target", Map.delete(target, "action_generation")))
+
+    assert %{status: 400} =
+             post(ctx, path, Map.put(base, "target", Map.put(target, "runtime", "bash")))
+
+    assert Fake.calls(:create) == []
+
+    assert %{status: 200, body: %{"ok" => true}} =
+             post(ctx, path, Map.put(base, "target", target))
+
+    assert [attrs] = Fake.calls(:create)
+    assert attrs["runs_on"] == %{"kind" => "station", "device_id" => "mac-a"}
+
+    assert attrs["proactive_local_cli"] == %{
+             "user_id" => ctx.user["id"],
+             "workspace_id" => ctx.workspace.id,
+             "device_id" => "mac-a",
+             "runtime" => "codex",
+             "target_dir" => "/Users/lin/src/billing",
+             "action_generation" => "lcg_abc"
+           }
+  end
+
+  test "an Antigravity (agy) launch on this computer without its confirmation is refused and makes no Task",
+       ctx do
+    Fake.update(:decide, &%{&1 | r: 2_000, t: 9_000})
+    %{body: %{"proposal" => proposal}} = trigger(ctx)
+    path = "/v1/comma/proactive/proposals/#{URI.encode_www_form(proposal["key"])}/apply"
+
+    base = %{
+      "workspace_id" => ctx.workspace.id,
+      "lane" => "T",
+      "intent_epoch" => proposal["intent_epoch"],
+      "mode" => "task"
+    }
+
+    target = %{
+      "kind" => "station",
+      "device_id" => "mac-a",
+      "runtime" => "agy",
+      "target_dir" => "/Users/lin/src/billing",
+      "action_generation" => "lcg_agy"
+    }
+
+    # No one-time generation: nothing the person confirmed on this computer.
+    for unconfirmed <- [
+          Map.delete(target, "action_generation"),
+          Map.put(target, "action_generation", "")
+        ] do
+      assert %{status: 400} = post(ctx, path, Map.put(base, "target", unconfirmed))
+    end
+
+    assert Fake.calls(:create) == []
+
+    assert %{status: 200, body: %{"ok" => true}} =
+             post(ctx, path, Map.put(base, "target", target))
+
+    assert [attrs] = Fake.calls(:create)
+    assert attrs["proactive_local_cli"]["runtime"] == "agy"
+    assert attrs["proactive_local_cli"]["action_generation"] == "lcg_agy"
+  end
+
+  test "one revision reaches one device, and an expired draft reopens only on news", ctx do
+    row = draft_queued!(ctx)
+    first = entry(ctx, MailInteraction.tr_key(row.root_key))["message_id"]
+    assert %{body: %{"claimed" => true}} = trigger(ctx, "mac-a")
+
+    # The lease lapses, yet the second Mac never shows the same revision.
+    advance(61_000)
+    assert %{body: %{"skipped_reason" => "already_handled"}} = trigger(ctx, "mac-b")
+
+    # The draft expires and the reaper deletes it.
+    advance(25 * 60 * 60_000)
+    assert ProactiveDrafts.sweep(DateTime.from_unix!(Fake.get(:now) * 1000, :microsecond)) == 1
+    refute Repo.get(EphemeralProactiveDraft, row.id)
+
+    # Without news the root stays quiet.
+    assert %{body: %{"skipped_reason" => "already_handled"}} = trigger(ctx, "mac-a")
+
+    # Substantive news reopens it and drafts again.
+    Fake.update(:objects, fn objects ->
+      Map.put(
+        objects,
+        @root_key,
+        thread([msg("1796990000.000900", "UPM00001", "New: also export PDF.")])
+      )
+    end)
+
+    Fake.update(:decide, &%{&1 | reopen: 9_000})
+    advance(6 * 60_000)
+    assert %{body: %{"ok" => true, "lane" => "R", "proposal" => nil}} = trigger(ctx, "mac-a")
+    reopened = entry(ctx, MailInteraction.tr_key(row.root_key))["message_id"]
+    assert "ep_" <> _ = reopened
+    assert reopened != first
+  end
+
+  test "an unconnected source is not a Workspace refusal", ctx do
+    Fake.put(:grants, ["slack"])
+
+    assert %{body: %{"ok" => false, "skipped_reason" => "source_unconnected"}} =
+             trigger(ctx, "mac-a", @issue_key, "github")
+  end
+
+  test "a quiet pre-gate spends no evaluation and seen evidence is not judged again", ctx do
+    Fake.update(:decide, &%{&1 | pregate: {"quiet", 9_500}})
+    assert %{body: %{"skipped_reason" => "quiet"}} = trigger(ctx)
+    advance(6 * 60_000)
+    assert %{body: %{"skipped_reason" => "quiet"}} = trigger(ctx)
+    assert Fake.calls(:decide) == ["proactive_tr_pregate"]
+
+    evaluations =
+      Repo.aggregate(
+        from(u in Comma.Data.ProactiveTrUsage,
+          where: u.owner_user_id == ^ctx.user["id"] and u.kind == "evaluate"
+        ),
+        :count
+      )
+
+    assert evaluations == 0
+  end
+
+  test "permission probes spend the owner's reserved reads; none left is unverifiable", ctx do
+    row = draft_queued!(ctx)
+    at = DateTime.from_unix!(Fake.get(:now) * 1000, :microsecond)
+
+    Stream.repeatedly(fn ->
+      Comma.ProactiveTrUsage.admit_read(
+        ctx.user["id"],
+        ctx.workspace.id,
+        :reserved,
+        "ca_x",
+        "k",
+        nil,
+        at
+      )
+    end)
+    |> Enum.find(&(&1 != :ok))
+
+    assert %{status: 503, body: %{"error" => "permission_unverifiable"}} =
+             get(
+               ctx,
+               "/v1/comma/proactive/drafts/#{row.id}/preview?workspace_id=#{ctx.workspace.id}"
+             )
+  end
+
+  defp apply_body(ctx, proposal, row) do
+    %{
+      "workspace_id" => ctx.workspace.id,
+      "lane" => "R",
+      "draft_id" => row.id,
+      "draft_rev" => row.draft_rev,
+      "intent_epoch" => proposal["intent_epoch"],
+      "mode" => "task"
+    }
+  end
+
+  defp apply_path(proposal),
+    do: "/v1/comma/proactive/proposals/#{URI.encode_www_form(proposal["key"])}/apply"
+
+  test "a commit point reads the clock when it commits: a draft that expires during the probes makes no Task",
+       ctx do
+    row = draft_queued!(ctx)
+    %{body: %{"proposal" => proposal}} = trigger(ctx, "mac-a")
+
+    Fake.put(:advance_on_access, 25 * 60 * 60_000)
+
+    assert %{status: 404, body: %{"error" => "draft_unavailable"}} =
+             post(ctx, apply_path(proposal), apply_body(ctx, proposal, row))
+
+    assert Fake.calls(:create) == []
+    refute entry(ctx, proposal["key"])["acceptance_receipt"]
+  end
+
+  test "a retried first create reads the contributing objects again; a recovered Task does not",
+       ctx do
+    row = draft_queued!(ctx)
+    %{body: %{"proposal" => proposal}} = trigger(ctx, "mac-a")
+    body = apply_body(ctx, proposal, row)
+
+    # The create fails before any Task exists; the receipt stays.
+    Fake.put(:fail_create, true)
+    assert %{status: 503} = post(ctx, apply_path(proposal), body)
+    assert entry(ctx, proposal["key"])["acceptance_receipt"]
+    Fake.put(:fail_create, false)
+
+    # The linked issue's access is revoked before the retry: no create.
+    Fake.put(:access, %{@issue_key => {:only, :access, :denied}})
+
+    assert %{status: 409, body: %{"error" => "source_revoked"}} =
+             post(ctx, apply_path(proposal), body)
+
+    assert length(Fake.calls(:create)) == 1
+
+    # Access back: the retry creates it once.
+    Fake.put(:access, %{})
+    assert %{status: 200, body: %{"task_id" => task_id}} = post(ctx, apply_path(proposal), body)
+    assert length(Fake.calls(:create)) == 2
+
+    # A later retry only recovers the Task, even after access is revoked again.
+    Fake.put(:access, %{@issue_key => {:only, :access, :denied}})
+
+    assert %{status: 200, body: %{"task_id" => ^task_id, "recovered" => true}} =
+             post(ctx, apply_path(proposal), body)
+
+    assert length(Fake.calls(:create)) == 2
+  end
+
+  test "a revision reaches one device once; the owner still finds and opens it", ctx do
+    row = draft_queued!(ctx)
+    assert %{body: %{"claimed" => true}} = trigger(ctx, "mac-a")
+    advance(61_000)
+
+    for device <- ["mac-a", "mac-b"] do
+      assert %{body: %{"skipped_reason" => "already_handled"}} = trigger(ctx, device)
+    end
+
+    assert %{body: %{"drafts" => [%{"draft_id" => id}]}} =
+             get(ctx, "/v1/comma/proactive/drafts?workspace_id=#{ctx.workspace.id}")
+
+    assert id == row.id
+
+    assert %{status: 200, body: %{"body_markdown" => _}} =
+             get(
+               ctx,
+               "/v1/comma/proactive/drafts/#{row.id}/preview?workspace_id=#{ctx.workspace.id}"
+             )
+  end
+
+  test "a contributing edge refused on the freshness re-read fails closed; a new unknown link does not",
+       ctx do
+    row = draft_queued!(ctx)
+    path = "/v1/comma/proactive/drafts/#{row.id}/preview?workspace_id=#{ctx.workspace.id}"
+
+    # A new, unrelated link the owner cannot read: still unread, preview opens.
+    Fake.update(:objects, fn objects ->
+      Map.put(
+        objects,
+        @root_key,
+        thread([
+          msg("1796905000.000800", "UPM00001", "See https://github.com/acme/secret/issues/9")
+        ])
+      )
+    end)
+
+    assert %{status: 200, body: %{"discussion_updated" => true}} = get(ctx, path)
+
+    # The contributing issue now refuses the content read.
+    Fake.put(:access, %{@issue_key => {:only, :edge, :denied}})
+    assert %{status: 403, body: body} = get(ctx, path)
+    assert body == %{"error" => "object_access_denied"}
+  end
+
+  test "one refused object is object_access_denied; a truncated edge never drafts", ctx do
+    assert %{body: %{"ok" => false, "skipped_reason" => "object_access_denied"}} =
+             trigger(ctx, "mac-a", "github:acme/billing/issues/77", "github")
+
+    Fake.update(
+      :objects,
+      &Map.update!(&1, @issue_key, fn issue -> Map.put(issue, "complete", false) end)
+    )
+
+    assert %{body: %{"ok" => false, "skipped_reason" => "abstain"}} = trigger(ctx)
+    assert Fake.calls(:enqueue) == []
+  end
+
+  test "leaving the anchor never spends the one exposure of a ready draft", ctx do
+    row = draft_queued!(ctx)
+
+    for kind <- ["window_switch", "tab_switch", "copy_then_switch"] do
+      assert %{body: %{"ok" => true, "lane" => "R", "claimed" => false, "proposal" => nil}} =
+               trigger(ctx, "mac-a", @root_key, "slack", kind)
+    end
+
+    refute entry(ctx, MailInteraction.tr_key(row.root_key))["tr"]["delivered"]
+    refute Repo.get(EphemeralProactiveDraft, row.id).claimed_device_id
+
+    # The next pause at the anchor delivers it, once.
+    assert %{body: %{"claimed" => true, "proposal" => %{"draft_id" => id}}} =
+             trigger(ctx, "mac-a")
+
+    assert id == row.id
+    assert %{body: %{"skipped_reason" => "already_handled"}} = trigger(ctx, "mac-a")
+  end
+
+  test "the desktop is the only judge: a moved discussion stops the old job, the next pause judges once",
+       ctx do
+    assert %{body: %{"ok" => true, "lane" => "R"}} = trigger(ctx)
+    [%{args: old_job}] = Fake.calls(:enqueue)
+    evaluations = fn -> Enum.count(Fake.calls(:decide), &(&1 == "proactive_tr_evaluate")) end
+
+    ledger = fn ->
+      Repo.aggregate(
+        from(u in Comma.Data.ProactiveTrUsage,
+          where: u.owner_user_id == ^ctx.user["id"] and u.kind in ["evaluate", "draft"]
+        ),
+        :count
+      )
+    end
+
+    # v2: now only worth a T.
+    Fake.update(:objects, fn objects ->
+      Map.put(
+        objects,
+        @root_key,
+        thread([msg("1796905000.000700", "UOWNER01", "Let us just open a Task for A first.")])
+      )
+    end)
+
+    Fake.update(:decide, &%{&1 | r: 2_000, t: 9_000})
+    before = ledger.()
+
+    assert {:error, :evidence_changed} = CommaWeb.ProactiveTr.draft(old_job)
+    assert evaluations.() == 1 and Fake.calls(:llm) == [] and ledger.() == before
+    refute entry(ctx, MailInteraction.tr_key(old_job["root_key"]))["tr"]["r_failed"]
+
+    advance(6 * 60_000)
+    assert %{body: %{"ok" => true, "lane" => "T", "proposal" => proposal}} = trigger(ctx)
+    assert evaluations.() == 2 and ledger.() == before + 1
+    refute proposal["require_at_anchor"]
+  end
+
+  test "T in place of a failed R is offered only at a pause at the anchor", ctx do
+    Fake.update(:decide, &%{&1 | t: 9_000})
+    Fake.put(:prd, Map.put(prd(), "abstain", true))
+    assert %{body: %{"lane" => "R"}} = trigger(ctx)
+    [%{args: job}] = Fake.calls(:enqueue)
+    assert {:error, :abstain} = CommaWeb.ProactiveTr.draft(job)
+
+    advance(6 * 60_000)
+
+    assert %{body: %{"ok" => false, "skipped_reason" => "abstain"}} =
+             trigger(ctx, "mac-a", @root_key, "slack", "window_switch")
+
+    advance(6 * 60_000)
+
+    assert %{body: %{"ok" => true, "lane" => "T", "proposal" => %{"require_at_anchor" => true}}} =
+             trigger(ctx, "mac-a", @root_key, "slack", "idle_pause")
+  end
+
+  test "a claim delivers only a fresh, whole read; a truncated first page withdraws the draft",
+       ctx do
+    row = draft_queued!(ctx)
+
+    # The same first page, but Slack says there is more.
+    Fake.update(:objects, &Map.update!(&1, @root_key, fn t -> Map.put(t, "complete", false) end))
+
+    assert %{body: %{"ok" => false, "skipped_reason" => "read_failed"}} = trigger(ctx, "mac-a")
+    refute Repo.get(EphemeralProactiveDraft, row.id)
+  end
+
+  test "preview: an unverifiable contributing edge is a stale snapshot, never an update", ctx do
+    row = draft_queued!(ctx)
+    path = "/v1/comma/proactive/drafts/#{row.id}/preview?workspace_id=#{ctx.workspace.id}"
+
+    Fake.put(:access, %{@issue_key => {:only, :edge, :transient}})
+
+    assert %{status: 200, body: %{"stale_unverified" => true, "discussion_updated" => false}} =
+             get(ctx, path)
+
+    Fake.put(:access, %{@issue_key => {:only, :edge, :denied}})
+    assert %{status: 403, body: %{"error" => "object_access_denied"} = body} = get(ctx, path)
+    refute Map.has_key?(body, "body_markdown")
+  end
+
+  test "preview checks the revision before probing and readability after", ctx do
+    row = draft_queued!(ctx)
+    base = "/v1/comma/proactive/drafts/#{row.id}/preview?workspace_id=#{ctx.workspace.id}"
+
+    assert %{status: 400} = get(ctx, base <> "&expected_draft_rev=abc")
+    assert %{status: 200} = get(ctx, base <> "&expected_draft_rev=1")
+
+    # A renewal naming another revision gets no body and reads nothing.
+    reads = length(Fake.calls(:read))
+
+    assert %{status: 409, body: %{"error" => "draft_rev_changed"} = body} =
+             get(ctx, base <> "&expected_draft_rev=2")
+
+    refute Map.has_key?(body, "body_markdown")
+    assert length(Fake.calls(:read)) == reads
+
+    # The draft expires while its objects are probed: no body.
+    Fake.put(:advance_on_access, 25 * 60 * 60_000)
+    assert %{status: 404, body: %{"error" => "draft_unavailable"}} = get(ctx, base)
+  end
+
+  test "turning automatic messages off and on while a draft is written fences it out", ctx do
+    assert %{body: %{"ok" => true, "lane" => "R"}} = trigger(ctx)
+    [%{args: job}] = Fake.calls(:enqueue)
+
+    Fake.put(:during_llm, fn ->
+      for {enabled, id} <- [{false, "off-1"}, {true, "on-1"}] do
+        {:ok, _} =
+          CommaWeb.Proactive.configure(ctx.user, %{}, ctx.group, %{
+            "enabled" => enabled,
+            "request_id" => id
+          })
+      end
+    end)
+
+    assert {:error, :profile_reset} = CommaWeb.ProactiveTr.draft(job)
+    assert [_] = Fake.calls(:llm)
+
+    refute ProactiveDrafts.for_root(ctx.workspace.id, ctx.user["id"], job["root_key"])
+
+    assert %{body: %{"drafts" => []}} =
+             get(ctx, "/v1/comma/proactive/drafts?workspace_id=#{ctx.workspace.id}")
+
+    tr = entry(ctx, MailInteraction.tr_key(job["root_key"]))["tr"]
+    refute tr["draft"]
+    refute tr["r_failed"]
+  end
+
+  test "a cross-source edge spends its own source's bucket; an empty bucket leaves it unread",
+       ctx do
+    at = DateTime.from_unix!(Fake.get(:now) * 1000, :microsecond)
+    owner = ctx.user["id"]
+
+    for n <- 1..3,
+        do:
+          :ok =
+            Comma.ProactiveTrUsage.admit_read(
+              owner,
+              ctx.workspace.id,
+              :draft,
+              "ca_github",
+              "k#{n}",
+              nil,
+              at
+            )
+
+    reads = fn source ->
+      Repo.aggregate(
+        from(u in Comma.Data.ProactiveTrUsage,
+          where: u.owner_user_id == ^owner and u.kind == "read" and u.source_id == ^source
+        ),
+        :count
+      )
+    end
+
+    assert %{body: %{"ok" => false}} = trigger(ctx)
+    refute {:edge, @issue_key} in Fake.calls(:read)
+    assert reads.("ca_github") == 3 and reads.("ca_slack") == 1
+
+    advance(6 * 60_000)
+    assert %{body: %{"ok" => true, "lane" => "R"}} = trigger(ctx)
+    assert {:edge, @issue_key} in Fake.calls(:read)
+    assert reads.("ca_github") == 4 and reads.("ca_slack") == 2
+  end
+
+  test "only the off-and-on reset fences a draft; a notification level change does not", ctx do
+    assert %{body: %{"ok" => true, "lane" => "R"}} = trigger(ctx)
+    [%{args: job}] = Fake.calls(:enqueue)
+
+    Fake.put(:during_llm, fn ->
+      {:ok, _} =
+        CommaWeb.Proactive.set_stillfail_notification_level(ctx.user, %{}, ctx.group, "all")
+    end)
+
+    assert {:ok, row} = CommaWeb.ProactiveTr.draft(job)
+    assert %{body: %{"claimed" => true, "proposal" => %{"draft_id" => id}}} = trigger(ctx)
+    assert id == row.id
+  end
+
+  defp two_linked_issues!(ctx) do
+    Fake.update(:objects, fn objects ->
+      objects
+      |> Map.put(
+        @root_key,
+        thread([
+          msg("1796900070.000300", "UPM00001", "Also https://github.com/acme/billing/issues/43")
+        ])
+      )
+      |> Map.put("github:acme/billing/issues/43", issue())
+    end)
+
+    SystemsRuntime.put_env(
+      :comma_web,
+      :proactive_tr_ports,
+      Map.put(ports(), :enqueue, fn job -> Oban.insert(Comma.Oban, job) end)
+    )
+
+    fn ->
+      Repo.all(from(j in Oban.Job, where: j.worker == "CommaWeb.ProactiveDraftWorker"))
+    end
+  end
+
+  test "one root and two linked issues of one source draft at once on a full bucket", ctx do
+    jobs = two_linked_issues!(ctx)
+    assert %{body: %{"ok" => true, "lane" => "R"}} = trigger(ctx)
+    assert [job] = jobs.()
+
+    # The worker right after the trigger: no wait.
+    assert :ok = CommaWeb.ProactiveDraftWorker.perform(%{job | attempt: 1})
+    assert ProactiveDrafts.for_root(ctx.workspace.id, ctx.user["id"], job.args["root_key"])
+    assert [_] = Fake.calls(:llm)
+  end
+
+  test "a drained bucket: the job waits as long as admission says, then drafts once (real Oban uniqueness)",
+       ctx do
+    owner = ctx.user["id"]
+    jobs = two_linked_issues!(ctx)
+
+    assert %{body: %{"ok" => true, "lane" => "R"}} = trigger(ctx)
+    advance(6 * 60_000)
+    # The same evidence while the job is queued: the same job, not a second.
+    assert %{body: %{"ok" => true, "lane" => "R"}} = trigger(ctx)
+    assert [job] = jobs.()
+
+    # Spend GitHub's whole bucket.
+    at = fn -> DateTime.from_unix!(Fake.get(:now) * 1000, :microsecond) end
+
+    Stream.repeatedly(fn ->
+      Comma.ProactiveTrUsage.admit_read(
+        owner,
+        ctx.workspace.id,
+        :draft,
+        "ca_github",
+        "x",
+        nil,
+        at.()
+      )
+    end)
+    |> Enum.find(&(&1 != :ok))
+
+    # Each wait is the one the job returns; it is not done while it waits.
+    outcome =
+      Enum.reduce_while(1..6, nil, fn attempt, _ ->
+        case CommaWeb.ProactiveDraftWorker.perform(%{job | attempt: attempt}) do
+          {:snooze, seconds} ->
+            assert seconds in 1..100
+            refute entry(ctx, MailInteraction.tr_key(job.args["root_key"]))["tr"]["r_failed"]
+            advance(seconds * 1000)
+            {:cont, {:snoozed, attempt}}
+
+          :ok ->
+            {:halt, {:done, attempt}}
+        end
+      end)
+
+    assert {:done, attempt} = outcome
+    assert attempt <= 2
+    assert ProactiveDrafts.for_root(ctx.workspace.id, owner, job.args["root_key"])
+    assert [_] = Fake.calls(:llm)
+
+    # Again for the same evidence: nothing more.
+    assert :ok = CommaWeb.ProactiveDraftWorker.perform(%{job | attempt: attempt + 1})
+    assert [_] = Fake.calls(:llm)
+  end
+
+  for runtime <- ~w(claude codex cursor dsh agy) do
+    @runtime runtime
+    test "a local #{runtime} Task carries its runtime to placement and Station", ctx do
+      runtime = @runtime
+      Fake.update(:decide, &%{&1 | r: 2_000, t: 9_000})
+      %{body: %{"proposal" => proposal}} = trigger(ctx)
+
+      assert %{status: 200, body: %{"ok" => true}} =
+               post(
+                 ctx,
+                 "/v1/comma/proactive/proposals/#{URI.encode_www_form(proposal["key"])}/apply",
+                 %{
+                   "workspace_id" => ctx.workspace.id,
+                   "lane" => "T",
+                   "intent_epoch" => proposal["intent_epoch"],
+                   "mode" => "task",
+                   "target" => %{
+                     "kind" => "station",
+                     "device_id" => "mac-a",
+                     "runtime" => runtime,
+                     "target_dir" => "/Users/lin/src/billing",
+                     "action_generation" => "lcg_#{runtime}"
+                   }
+                 }
+               )
+
+      assert [attrs] = Fake.calls(:create)
+      assert attrs["model"] == %{"kind" => "runtime", "provider" => runtime}
+      assert attrs["runs_on"] == %{"kind" => "station", "device_id" => "mac-a"}
+      assert attrs["proactive_local_cli"]["runtime"] == runtime
+
+      # Station's start descriptor keeps it: the runtime and the gate.
+      [start] =
+        SalixIM.TaskConversationInput.station_starts(
+          %{"agent_id" => "agt_worker"},
+          [],
+          "cnv_task",
+          %{
+            "session_model" => attrs["model"],
+            "proactive_local_cli" => attrs["proactive_local_cli"]
+          }
+        )
+
+      assert start["start"]["runtime"] == runtime
+      assert start["start"]["proactive"] == true
+      assert start["start"]["proactive_local_cli"]["runtime"] == runtime
+    end
+  end
+
+  test "without Proactivity every T/R endpoint refuses first and a queued job does nothing",
+       ctx do
+    assert %{body: %{"ok" => true, "lane" => "R"}} = trigger(ctx)
+    [%{args: job}] = Fake.calls(:enqueue)
+    key = MailInteraction.tr_key(job["root_key"])
+    home_before = entry(ctx, key)
+    Fake.update(:log, fn _ -> [] end)
+
+    proactivity!(enabled: false, user_ids: [])
+    unavailable = %{"error" => "proactivity_unavailable"}
+    ws = ctx.workspace.id
+    key_path = URI.encode_www_form(key)
+
+    # Even a body the endpoint would refuse as invalid gets the flag answer first.
+    requests = [
+      fn -> trigger(ctx) end,
+      fn -> post(ctx, "/v1/comma/proactive/anchor-trigger", %{"excerpt" => "x"}) end,
+      fn ->
+        post(ctx, "/v1/comma/proactive/proposals/claim", %{
+          "workspace_id" => ws,
+          "anchor_type" => "slack",
+          "anchor_key" => @root_key,
+          "device_id" => "mac-a",
+          "auth_epoch" => 1,
+          "client_ts" => @t0
+        })
+      end,
+      fn -> get(ctx, "/v1/comma/proactive/drafts?workspace_id=#{ws}") end,
+      fn -> get(ctx, "/v1/comma/proactive/drafts/pdr_x/preview?workspace_id=#{ws}") end,
+      fn ->
+        post(ctx, "/v1/comma/proactive/drafts/pdr_x/discard", %{
+          "workspace_id" => ws,
+          "draft_rev" => 1
+        })
+      end,
+      fn ->
+        post(ctx, "/v1/comma/proactive/drafts/pdr_x/undo-discard", %{
+          "workspace_id" => ws,
+          "row_generation" => 1
+        })
+      end,
+      fn ->
+        post(ctx, "/v1/comma/proactive/proposals/#{key_path}/apply", %{
+          "workspace_id" => ws,
+          "lane" => "T",
+          "intent_epoch" => "e1",
+          "mode" => "task"
+        })
+      end,
+      fn ->
+        post(ctx, "/v1/comma/proactive/proposals/#{key_path}/dismiss", %{
+          "workspace_id" => ws,
+          "intent_epoch" => "e1"
+        })
+      end
+    ]
+
+    for request <- requests do
+      assert %{status: 403, body: ^unavailable} = request.()
+    end
+
+    # The queued job reads nothing and drafts nothing.
+    assert :ok = CommaWeb.ProactiveTr.draft(job)
+
+    assert Fake.get(:log) == []
+    assert entry(ctx, key) == home_before
+    refute ProactiveDrafts.for_root(ctx.workspace.id, ctx.user["id"], job["root_key"])
+
+    # On again: the same state answers.
+    proactivity!(enabled: true, user_ids: [])
+    assert {:ok, _row} = CommaWeb.ProactiveTr.draft(job)
+  end
+
+  test "a targeted read leaves the regular collection's pooled items and baseline untouched",
+       ctx do
+    now = ~U[2026-12-10 09:00:00.000000Z]
+
+    item = fn key ->
+      %{
+        "item_key" => key,
+        "toolkit" => "slack",
+        "app" => "Slack",
+        "url" => "https://acme.slack.com/x/#{key}",
+        "title" => key,
+        "excerpt" => key
+      }
+    end
+
+    collect = fn items, at ->
+      MemberSourceItems.record(
+        ctx.profile.id,
+        %{
+          collected: %{"ca_slack" => %{"toolkit" => "slack", "app" => "Slack", "items" => items}}
+        },
+        ["ca_slack"],
+        at
+      )
+    end
+
+    {:ok, _} = collect.([item.("a"), item.("b")], now)
+    state = Repo.one!(from(s in MemberSourceState, where: s.profile_id == ^ctx.profile.id))
+    items = MemberSourceItems.current(ctx.profile.id)
+    assert state.current_keys == ["a", "b"]
+
+    Fake.update(:decide, &%{&1 | r: 2_000, t: 9_000})
+    assert %{body: %{"ok" => true}} = trigger(ctx)
+
+    after_read = Repo.one!(from(s in MemberSourceState, where: s.profile_id == ^ctx.profile.id))
+    assert after_read.current_keys == state.current_keys
+    assert after_read.baseline_at == state.baseline_at
+    assert MemberSourceItems.current(ctx.profile.id) == items
+  end
+end

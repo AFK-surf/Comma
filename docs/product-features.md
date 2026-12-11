@@ -1,58 +1,22 @@
 # Product feature map
 
-Feature owners and tests, not deployment status.
+User-visible behavior is tested in `clients/e2e`, `clients/packages/app`, and the owning server apps. This page keeps cross-client contracts and limits.
 
 ## Chat and Tasks
 
-`clients/packages/app/` owns shared product interactions.
-Canonical Conversation and Task facts remain on the server.
-Draft append, suggestions, optimistic thinking, message replies, previews, and Task cards are client projections.
-Send a draft only through the intended user action.
-Reply (menu, or iOS swipe right) gathers a message's thread. Sends answer it until closed.
-A stale asynchronous preview or send result must not affect another Conversation or account.
-
-Full chat offers four ranked follow-ups at most. Capsules send without consuming drafts.
-The best is also the placeholder. Tab accepts it without sending or replacing text.
-Both share ranked prompts of at most 12 graphemes. Longer prompts are dropped, not truncated. The single-line placeholder may ellipsize.
-
-Retain tests for send/cancel, keyboard, error recovery, loading accessibility, and canonical reconciliation.
-Use [Conversations](salix/conversation-owner-actor.md) and [Tasks](salix/tasks-background-execution.md) for durable guarantees.
+Conversation and Task facts live on the server; drafts, suggestions, previews, and Task cards are client projections. A stale preview or send result never affects another Conversation or account. Durable rules: [Conversations](salix/conversation-owner-actor.md), [Tasks](salix/tasks-background-execution.md).
+Full chat offers at most four follow-ups of ≤ 12 graphemes (longer ones are dropped); Tab accepts the placeholder without sending.
 
 ## Files and navigation
 
-File cards separate Preview and Open in. Download lives in the preview sidebar.
-Eligibility does not guarantee availability. Attachments stream at any size without whole-file buffering.
-Audio/video playback and attachment downloads use [media URLs](identity-security.md#attachment-media-urls), bypassing Comma's byte path.
-Desktop Main reads playback ranges, streams downloads to disk, and copies saved files. Web reads media URLs directly.
-Previews stream images, range-read PDFs, and read the first 256 KB of text.
-Focused PDFs accept ←/→ and Page Up/Down, except with modifiers or in editors. Single-page PDFs leave keys alone. HTML has no deck protocol.
-Text/Markdown previews take highlighted annotations in an editable list.
-Notes use window sessionStorage per Workspace/Group/Conversation/attachment: 100 notes, 4,000 chars per quote/comment.
-Send gives Router/Worker preview quotes with context as a message, or a text file above 16,000 chars.
-It keeps composer drafts. Local edits leave sent messages unchanged. No PDF/HTML/region annotations yet.
-
-Add to Context reuses the attachment blob as a Router VFS composer file without client byte transfer.
-Phone apps download before opening and stream uploads from disk.
-Paths grant no disclosure or provider access. Use owner-backed file/capability paths and report unavailable content.
-Drive mentions/catalogs retain source scope and bounded lookup, without full scans.
-
-Drive's System Files show the owner the Router's `/memory`, `/imports`, `/Comma`, skills, and instructions.
-Only `memory.write` paths, any episode date included, and the instructions are editable.
-Saving the instructions sets the Router's own `router_system_prompt`. Settings › General › System prompt › Custom instructions edits the same text, and Reset clears it; BFT's Router Configure form edits it for org owners only.
-Clearing them is refused while the shared `system_prompt` would take over.
-
-Use native tests for browser permissions, focus, keychain, protocols, and windows.
-See [Clients](clients.md#browser-and-desktop) for native owners and page authority.
+- Attachments stream at any size; playback and downloads use [media URLs](identity-security.md#attachment-media-urls). Text previews read the first 256 KB.
+- Preview annotations live in window sessionStorage: 100 notes, 4,000 characters each; a send above 16,000 characters becomes a text file.
+- Paths grant no disclosure or provider access. Drive lookups stay bounded.
+- Drive System Files show the Router's `/memory`, `/imports`, `/Comma`, skills, and instructions; only `memory.write` paths and the instructions are editable. Instructions set `router_system_prompt` (also Settings › General › System prompt); clearing is refused while the shared `system_prompt` would take over.
 
 ## Models and settings
 
-Router and Worker selectors are independent. A new Workspace has no Worker.
-Owners can rename the Router (1 to 40 characters). Participants keep the join-time name. Clients show the current one.
-Creating a custom model does not select it or rewrite existing Task Agents.
-Credentials remain transient in forms and protected in the owner store.
-Subscription catalogs are discovery results, not execution guarantees.
-A provider failure leaves manual entry and an actionable error, not a silent funded fallback.
-See [Billing and models](billing-models.md).
+Router and Worker selectors are independent; a new Workspace has no Worker. The Router name is 1–40 characters. Creating a custom model selects nothing. A provider failure leaves manual entry and an error, never a silent funded fallback ([Billing and models](billing-models.md)).
 
 ## Collaboration products
 
@@ -72,66 +36,18 @@ See [Bridge For Teams](bridge-for-teams/design.md) and [Meetings](meetings-calen
 
 ## Mini-apps
 
-A user asks Comma to build an app. The Router calls `internal.apps.create`. The [owner](../systems/apps/comma_core/lib/comma/mini_apps.ex) creates the [Mini App](architecture/DOMAIN_CONCEPTS.md#mini-app) and a private repository `comma-app-<slug>` in the Workspace's connected GitHub account, from the public template `AFK-surf/comma-app-template`.
-A `main` push that changes `resources/mini-app-template` mirrors it to the public repository as one snapshot commit. Defaults: Node, Vite, TypeScript, React and shadcn/ui.
-Without GitHub, the Router gets `github_not_connected` and asks the user to connect GitHub.
-The Router creates a Coding Task with `runs_on {kind: sandbox}`, the repository and `mini_app {app_id}`. Builds share the Workspace sandbox limit, never the Cloud VM.
-The coding agent builds, tests and calls `app_deploy`, which creates a preview Version and a Task `mini_app` card.
-The Router returns a Comma URL for Workspace members: the latest preview, then the live Version after Publish. External chats show only the URL.
-
-Publish uses the card's Version. It opens a missing Task pull request, accepts review, merges that Version's commit, and sets it live.
-A different pull request head refuses before review: "Deploy the latest changes first" if the head has no Version, else it names the newer Version. A GitHub merge refusal preserves live. Retrying Publish after accepted review merges and sets the Version live.
-Rollback changes the live Version and leaves the repository unchanged. The Router can [publish and manage apps](tools-integrations.md#mini-app-build-tools-and-backends).
-
-Visibility is `private` (the creator), `workspace` (the Router's apps) or `link`.
-Links (`https://app.comma.surf/a/<token>`) open in Comma web or Mac. Registered viewers can Install the app in their Workspace or remix it into their own GitHub repository.
-Web viewers can sign in or continue as guests. Guests reach only their link app's routes. They cannot list, create, install or remix apps.
-
-Apps use only declared capabilities.
-Grants are per Workspace, per call (`tasks.create`, `files.pick`, `links.open`, `camera`, `clipboard.read`) or none (`chat.draft`, `clipboard.write`, `screen.wake`, `fullscreen`, `share`, `haptics`).
-The host runs [devices](../resources/mini-app-template/README.md#device-capabilities).
-The grant sheet names the backend `egress` hosts. Settings > Apps revokes grants and removes Installs.
-Acting as the user (send, create a Task) needs a click in Comma's UI. Apps can only propose it.
-Guests get `signup_required` for `ai.chat`, `ai.decide` and `web.search`, and `unsupported` for `tasks.create` and `drive.app_folder`. `calendar.read` is Mac only. Drive access needs Workspace access, so a link-only viewer has none.
-
-`comma.ai.decide({state, questions})` calls the configured decision model with only app-supplied state. All `comma.ai.*` calls share the `ai.chat` grant.
-The [SDK contract](../resources/mini-app-template/README.md#decision-model) defines `choice`, `noul` and `score` questions, result units, and input limits (1 to 8 questions, 12 KiB).
-Calls share existing decision limits and the two-second dependency budget. Rate limits return `rate_limited`. Missing configuration or provider failures return `unavailable`.
-
-`comma.web.search(query)` calls Exa through the server. The grant sheet names Exa.
-Queries contain 1 to 2,000 characters. Calls return at most five `{title, url, text}` results with excerpts of at most 1,200 characters.
-The call uses the existing app rate limits, makes one provider request, and has a 15-second receive timeout.
-Missing configuration and provider failures return `unavailable`. Credentials stay on the server. Search needs no app backend or egress declaration.
-
-Storage: `device` (1 MiB per app, 32 KiB per value, on one device), `user` (10 MiB per viewer per app), `app` (100 MiB per app). Values are at most 1 MiB.
-A bundle has `index.html` of at most 8 MiB, at most 25 MiB and 2,000 files in total. A backend is at most 3 MiB compressed.
-
-Billing: builds use Coding Task billing. Hosting (bundles, backend requests, Durable Object storage, app documents) is free for now (owner decision, 2026-10-24). No hosting meter or catalog key exists.
-Comma meters `ai.chat` and `ai.decide` to the viewer's Workspace through the normal LLM path.
-Decision billing and archives use the viewer Workspace's existing Router session.
-Comma checks the owner Workspace's paid-work availability on deploy, open, backend calls, storage writes, Drive writes, `ai.chat`, `ai.decide` and `web.search`.
-A refusal (`insufficient_credits`, `account_inactive`, `missing_account`) returns `app_paused`: the whole app pauses for every viewer. A pause stores and deletes nothing. The next check after credits return runs the app again.
-
-A platform administrator disables an app through the audited admin command (`disable_mini_app`). Takedown stops bundle reads and backend calls at once and deletes the Version scripts.
-A Report action is on every app. A report is the log line `mini_app_report` with telemetry `[:comma_product, :mini_app, :report]`.
+The Router calls `internal.apps.create`; the [owner](../systems/apps/comma_core/lib/comma/mini_apps.ex) creates a private `comma-app-<slug>` repository from `AFK-surf/comma-app-template` (mirrored from `resources/mini-app-template` on `main`). Without GitHub: `github_not_connected`. Builds run as sandbox Coding Tasks under the Workspace sandbox limit; `app_deploy` creates a preview Version ([tools](tools-integrations.md#mini-app-build-tools-and-backends)).
+Publish merges the card's Version and sets it live; a different PR head is refused ("Deploy the latest changes first"). Rollback changes only the live Version.
+- Visibility: `private`, `workspace`, or `link` (`https://app.comma.surf/a/<token>`). Guests reach only their link app's routes and cannot list, create, install, or remix.
+- Grants per call: `tasks.create`, `files.pick`, `links.open`, `camera`, `clipboard.read`; no grant: `chat.draft`, `clipboard.write`, `screen.wake`, `fullscreen`, `share`, `haptics` ([devices](../resources/mini-app-template/README.md#device-capabilities)). Acting as the user needs a click in Comma's UI.
+- `comma.ai.decide` ([contract](../resources/mini-app-template/README.md#decision-model)): 1–8 questions, 12 KiB. `comma.web.search`: 1–2,000 characters, ≤ 5 results of ≤ 1,200 characters, 15 s. Errors `rate_limited`, `unavailable`; guests get `signup_required`.
+- Storage: `device` 1 MiB (32 KiB per value), `user` 10 MiB, `app` 100 MiB; values ≤ 1 MiB. Bundle ≤ 25 MiB and 2,000 files (`index.html` ≤ 8 MiB); backend ≤ 3 MiB compressed.
+- Billing: hosting is free (owner decision, 2026-10-24); `ai.chat` and `ai.decide` bill the viewer's Workspace. An owner billing refusal pauses the whole app (`app_paused`) without deleting anything.
+- Takedown: audited `disable_mini_app` stops reads and backends at once. Reports log `mini_app_report`.
 
 ## Inbound API
 
-An external system posts one message to a Group's Router at
-`POST /v1/agent-groups/{group_id}/router/post-message`.
-It authenticates with one of that Group's inbound API keys.
-The message crosses the Slack and Feishu ingress funnel, with `provider=api`.
-The caller gets a queue receipt and no reply channel. The Router decides where, if anywhere, to answer.
-
-Four surfaces mint these keys: the Comma app, the Salix dashboard, the tenant runtime API,
-and the Router through the `inbound_api` tools. BFT has no surface for these keys.
-The plaintext is returned once and never stored.
-Team Workspace suspension deletes both kinds of its Group's keys.
-The creator is a stored fact, because a key acts with its creator's authority.
-A key the Router mints holds no membership, so an Agent cannot mint itself new reach.
-The separate `voice` key kind opens only voice calls: see [voice agent API keys](messaging-voice.md#voice-agent-api-keys).
-
-`Salix.App.RouterInbox` owns the workflow and the URL that every surface hands out.
+`POST /v1/agent-groups/{group_id}/router/post-message` with one of that Group's inbound API keys posts one message (`provider=api`) and returns a queue receipt, no reply channel. Keys come from the Comma app, Salix dashboard, tenant runtime API, or the Router's `inbound_api` tools (not BFT); plaintext is shown once. A key acts with its creator's authority; Router-minted keys hold no membership. Owner: `Salix.App.RouterInbox`. [Voice keys](messaging-voice.md#voice-agent-api-keys) are separate.
 
 ## Routine generation
 
@@ -182,40 +98,11 @@ Do not record source content, access tokens, or model keys in test reports.
 
 ## Create a Shell workload
 
-Shells use `shell.default`: public Internet, 2048 PIDs, and 16 GiB of writable disk.
-Host rules block private and metadata addresses. CPU and memory are shared.
-Tools include Python/pip/venv, Node/npm, Git/SSH, curl/wget, ffmpeg, pandoc, jq, C/C++/make, and archives.
-Install user packages under `/workspace` or in a venv. The user is non-root. Root is read-only.
-Existing Workloads keep their spec, image, files, and accepted execution. Reconnect does not upgrade them.
-
-Salix owns image, command, and resource policy. Forms accept no arbitrary images or commands.
-Compute placement uses the Environment's eligible binding. Acceptance does not prove runtime readiness.
-Clients keep a creation key for response loss. Other views refresh manually. Reads never retry creation.
-The admin receipt and creation commit together. Replaying creates no second Workload.
-
-The backend needs its runtime bundle manifest. Missing templates or capacity reject creation.
-An enrolled but disconnected Host returns `node_offline`. Host installation alone supplies no backend manifest.
-The reconciler starts it and reports failures.
+`shell.default`: public Internet (private and metadata addresses blocked), 2048 PIDs, 16 GiB disk, non-root user with read-only root; install packages under `/workspace`. Forms accept no arbitrary image or command. A disconnected enrolled Host returns `node_offline`. Existing Workloads keep their spec on reconnect.
 
 ## Compute Node settings and initialization
 
-**Devices** shows local Compute and Workspace Workloads. Old Compute links open it. It lists agents, access and sandbox before Shell.
-Agents show installed status and version only (no login warnings). **Model & API** shows the Router's model and the Workspace profiles, which connected devices use automatically. It sets no default Task model or place in the client.
-One short-lived ticket authorizes a Registration. The Host saves credentials before claim. Lost replies repeat the claim. No enrollment token, material handoff or installation ACK exists. Salix creates one Shell with a stable key on first connection. Reads and deletion never recreate it.
-
-The card shows one status and action. Continue keeps its target after restart. Pending enable permits removal. Failed removal never enables.
-Software and storage share a page. Diagnostics stay collapsed. Disk shows images, runtime, cache and private data. Missing data is unknown.
-Visible Workloads refresh after binding changes or writes, including unknown replies. Reads serialize one page and at most one off-page target.
-Show row status. Match errors to actions. Unknown deletion keeps its ID and generation. Legacy ID-only deletion needs fresh consent and exact generation and permission checks. Reuse its ID. Only owner receipts supply the original generation. A 403 or 404 after a write proves neither refusal nor deletion.
-Local actions need no login. Other connections cannot authorize disposal. Only native plans give full deletion scope. Main uses exact IDs and confirms once. Unknowns stay neutral. Local revocation prompts cloud disconnection. Cloud deletion confirms separately.
-Keep known setup facts. Omit absent usage. Internet access excludes LAN. Rename retains its last name. Retry and deletion fence generation. Business Workloads require their owner. Owners can read, rename or request Shell deletion offline.
-Before disposal, close input and settle accepted work. Updates must finish or cancel first. Offline deletion waits for the original Mac. New connections cannot clean its target.
-Default pages omit completed deletions and cloud-retired rows before pagination. Keep recoverable failures and cleanup. Exact details retain terminal outcomes and unconfirmed local data. Cloud retirement is not file deletion. Owners, receipts and unknowns survive list removal. Only exact Host disposal receipts or proven dispatch absence prove **Deleted**. Missing rows and 404s do not. See [authorization](architecture/DOMAIN_CONCEPTS.md#7-devices-and-compute).
-
-Native owns locks and receipts. An idle failed claim cannot lock the Host. Expiry pauses automatic work after 45 minutes. Continue keeps its ID.
-If a confirmed reset or uninstall is rejected or unknown, the card and settings offer **Force wipe & reinstall**. Settings always offers it on supported Macs.
-A native dialog confirms the wipe of shared local Host data and state and the reinstall. For confirmed destructive maintenance, Main isolates damaged `comma.json` as private `comma.unreadable.json` under the maintenance lock.
-Stop keeps the Registration. Removal revokes it and keeps files. Unknown work keeps its target and never replays as new work.
-After seven days without authenticated Host contact, reject the credential. Login expiry alone does not. Current product permission plus original-root proof recovers the same Registration, Workloads and files. Revoked/disposed/retired targets cannot recover. BFT keeps one live Host per stable Project across Group changes. Comma permits separate authorized Macs.
-
-Update/repair/uninstall preserve data. Only explicit confirmed clearing may erase it, never failure counts, version mismatch or unreadable state. Unsupported operations fail at their owner. Remote too_old offers Host update. Too_new waits for service compatibility. Newer unsupported helpers require Comma update. Reads never download bundles. New repair artifacts supersede exact requests. Original artifacts stay fixed. Workspace removal retires its Registration. Local detachment does not prove cloud revocation.
+**Devices** lists local Compute and Workspace Workloads. One short-lived ticket authorizes a Registration; Salix creates one Shell per Registration on first connection and never recreates it on reads.
+- Data is erased only by explicit confirmed clearing, never by failures, version mismatch, or unreadable state. **Force wipe & reinstall** is offered after a rejected or unknown reset; Main isolates damaged `comma.json` as `comma.unreadable.json`.
+- Only exact Host disposal receipts prove **Deleted**; missing rows, 403, and 404 do not. Unknown work never replays as new work.
+- Seven days without authenticated Host contact rejects the credential; current permission plus original-root proof recovers the same Registration. BFT keeps one live Host per Project. [Authorization](architecture/DOMAIN_CONCEPTS.md#7-devices-and-compute).

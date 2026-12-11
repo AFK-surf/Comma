@@ -1239,6 +1239,8 @@ it("pauses an unsubmitted preparation failure until explicit continuation, retai
   expect(f.adapter.install).toHaveBeenCalledWith(request, expect.any(String));
 });
 
+const shellQuote = (value: string) => `'${value.replace(/'/g, "'\\''")}'`;
+
 it("keeps an exact native owner fence separate from cloud authority until explicit disconnect and new setup", async () => {
   const f = await fixture();
   const helper = join(f.filePath + ".helper");
@@ -1266,15 +1268,27 @@ it("keeps an exact native owner fence separate from cloud authority until explic
   );
   await writeFile(
     helper,
-    `#!${process.execPath}
+    process.platform === "win32"
+      ? `#!${process.execPath}
 const fs = require('node:fs');
-const args=process.argv.slice(2), command=args[0];
-const file=${JSON.stringify(calls)};
-const calls=fs.existsSync(file)?JSON.parse(fs.readFileSync(file,'utf8')):[];
-calls.push(command);fs.writeFileSync(file,JSON.stringify(calls));
-if(command==='status') console.log(JSON.stringify({contractVersion:1,hostInstalled:true,hostLoaded:true,hostReadable:true,hostHealthy:true,registrationRead:'absent'}));
-else if(command==='operation') { console.log(JSON.stringify({error:JSON.parse(fs.readFileSync(${JSON.stringify(proof)},'utf8'))}));process.exit(1); }
+const command = process.argv[2] ?? '';
+fs.appendFileSync(${JSON.stringify(calls)}, command + '\\n');
+if (command === 'status') console.log(JSON.stringify({contractVersion:1,hostInstalled:true,hostLoaded:true,hostReadable:true,hostHealthy:true,registrationRead:'absent'}));
+else if (command === 'operation') { console.log(JSON.stringify({error:JSON.parse(fs.readFileSync(${JSON.stringify(proof)},'utf8'))}));process.exit(1); }
 else { console.error('unexpected mutation');process.exit(1); }
+`
+      : `#!/bin/sh
+command="$1"
+printf '%s\\n' "$command" >> ${shellQuote(calls)}
+if [ "$command" = "status" ]; then
+  printf '%s\\n' '{"contractVersion":1,"hostInstalled":true,"hostLoaded":true,"hostReadable":true,"hostHealthy":true,"registrationRead":"absent"}'
+elif [ "$command" = "operation" ]; then
+  printf '{"error":%s}\\n' "$(cat ${shellQuote(proof)})"
+  exit 1
+else
+  printf 'unexpected mutation\\n' >&2
+  exit 1
+fi
 `,
     { mode: 0o700 }
   );
@@ -1328,11 +1342,12 @@ else { console.error('unexpected mutation');process.exit(1); }
   expect(ensure).not.toHaveBeenCalled();
   for (const method of ["authorize", "retry", "configure", "revoke"] as const)
     expect(f.owner[method]).not.toHaveBeenCalled();
-  expect(
-    (JSON.parse(await readFile(calls, "utf8")) as string[]).every((x) =>
-      ["status", "operation"].includes(x)
-    )
-  ).toBe(true);
+  const recordedCalls = (await readFile(calls, "utf8"))
+    .trim()
+    .split("\n")
+    .filter(Boolean);
+  expect(recordedCalls.length).toBeGreaterThan(0);
+  expect(recordedCalls.every((x) => ["status", "operation"].includes(x))).toBe(true);
 
   for (const negative of [
     {

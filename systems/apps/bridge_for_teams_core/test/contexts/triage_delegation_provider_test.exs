@@ -31,7 +31,8 @@ defmodule BridgeForTeams.TriageDelegationProviderTest do
   alias SalixAgent.InternalSession
   alias SalixIM.{ConversationServer, Conversations, Provider}
   alias SalixIM.Provider.Slack.ThreadRouteOwner
-  alias SalixIM.Triage.{CanonicalJSON, ProductObligation}
+  alias SalixIM.Triage.ProductObligation
+  alias SalixIM.CanonicalJSON
   alias SalixStore.{Ids, RuntimeIds, TriageKeys, TriageProductRuntime, ULID}
 
   @moduletag :triage_delegation_provider

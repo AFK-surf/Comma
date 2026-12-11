@@ -1,0 +1,160 @@
+// This device's Drive node enrolled through the model, the bridge and the core over a scripted server
+// (`drive/index.ts` `#loadNode`, `#enroll`; drive-files.test.ts "enrolls a node named by its key once"): Drive shown
+// in a Standard Workspace, the node ready and named by its key: the network read, the device put, the zone set on the
+// node, once. A node named by a zone already (one taken over from the Electron app), one not ready, or Drive not
+// shown asks nothing and sets nothing; a network not ready sets nothing.
+
+import "comma_app_state"
+import "comma_core"
+
+let DNE_STATUS : String = "/v1/comma/me/synchronicity/status"
+
+let DNE_DEVICE : String = "/v1/comma/me/synchronicity/devices/current"
+
+struct DneServer {
+  mut status : String
+  mut zone : String
+}
+
+fn dne_count(h : comma_core::FakeHost, method : String, path : String) -> Int {
+  let mut n = 0
+  for r in h.sent {
+    if r.req.method == method && r.req.path == path {
+      n = n + 1
+    }
+  }
+  n
+}
+
+fn dne_signed_in(s : DneServer, fx : Array[comma_app_state::SurfaceFx]) -> (DemoApp, Bridge) {
+  let app = DemoApp::new(test_info(), fn(_s : comma_core::Settings) { () })
+  let ports = BridgePorts::{
+    core: app.host.core,
+    signals: app.signals,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      app.host.cmd(c)
+      let _ = app.host.respond("GET", DNE_STATUS, 200, "{\"status\":\"" + s.status + "\"}")
+      let _ = app.host.respond("PUT", DNE_DEVICE, 200, "{\"domain\":\"" + s.zone + "\"}")
+      app.settle()
+    },
+    open_url: fn(_u : String) { () },
+    platform: comma_app_state::Platform::Linux,
+    traffic_lights: false,
+  }
+  let b = Bridge::new(ports)
+  b.on_local_drive(fn(f : comma_app_state::SurfaceFx) -> Bool {
+    fx.push(f)
+    true
+  })
+  app.on_step(fn() { b.sync() })
+  app.start()
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  b.act(comma_app_state::AppAction::TypeCode("424242"))
+  (app, b)
+}
+
+// (what the host says of the node: its status, the zone that names it, and its key as this device)
+fn dne_node(node : comma_app_state::DriveNodeStatus, domain : String, own : String) -> comma_app_state::DriveLocalState {
+  comma_app_state::DriveLocalState::{
+    ..comma_app_state::drive_local_off(),
+    node,
+    domain,
+    device_name: "Lin's Mac",
+    devices: [comma_app_state::DriveDevice::{ id: own, label: own, current: true }],
+  }
+}
+
+fn dne_said(b : Bridge, app : DemoApp, st : comma_app_state::DriveLocalState) -> Unit {
+  b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DriveLocalUpdated(st)))
+  app.settle()
+}
+
+fn dne_set(fx : Array[comma_app_state::SurfaceFx]) -> Array[String] {
+  let out : Array[String] = []
+  for f in fx {
+    match f {
+      comma_app_state::SurfaceFx::LocalDriveSetDomain(z) => out.push(z)
+      _ => ()
+    }
+  }
+  out
+}
+
+test "drive node enroll: shown and ready under its key, the node is enrolled once and its zone set on it" {
+  let s = DneServer::{ status: "ready", zone: "w1.sync.test" }
+  let fx : Array[comma_app_state::SurfaceFx] = []
+  let (app, b) = dne_signed_in(s, fx)
+  let h = app.host
+  dne_said(b, app, dne_node(comma_app_state::DriveNodeStatus::NodeReady, "", "key:abc123"))
+  debug_assert(dne_count(h, "GET", DNE_STATUS) == 0, "nothing asked before Drive is shown")
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+  app.settle()
+  debug_assert(dne_count(h, "GET", DNE_STATUS) == 1 && dne_count(h, "PUT", DNE_DEVICE) == 1, "read and put once")
+  b.sync()
+  debug_assert(dne_set(fx) == ["w1.sync.test"], "the zone set on the node: " + dne_set(fx).join(","))
+  // (the node restarts under its zone, waits, and is still said to be named by its key for a while)
+  dne_said(b, app, dne_node(comma_app_state::DriveNodeStatus::NodeStarting, "", ""))
+  dne_said(b, app, dne_node(comma_app_state::DriveNodeStatus::NodeReady, "", "key:abc123"))
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+  app.settle()
+  b.sync()
+  debug_assert(dne_count(h, "GET", DNE_STATUS) == 1 && dne_count(h, "PUT", DNE_DEVICE) == 1 && dne_set(fx).length() == 1, "never again for this account")
+}
+
+test "drive node enroll: a node named by a zone already (taken over from the Electron app) asks nothing and is never restarted" {
+  let s = DneServer::{ status: "ready", zone: "w1.sync.test" }
+  let fx : Array[comma_app_state::SurfaceFx] = []
+  let (app, b) = dne_signed_in(s, fx)
+  let h = app.host
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+  dne_said(b, app, dne_node(comma_app_state::DriveNodeStatus::NodeReady, "w1.sync.test", "studio@w1.sync.test"))
+  b.sync()
+  debug_assert(dne_count(h, "GET", DNE_STATUS) == 0 && dne_count(h, "PUT", DNE_DEVICE) == 0, "nothing asked")
+  debug_assert(dne_set(fx).length() == 0, "no zone set: the daemon is not restarted")
+  // (one that is not ready yet, or still waits for its name, asks nothing either)
+  dne_said(b, app, dne_node(comma_app_state::DriveNodeStatus::NodeStarting, "", "key:abc123"))
+  dne_said(b, app, dne_node(comma_app_state::DriveNodeStatus::NodeError("x"), "", "key:abc123"))
+  b.sync()
+  debug_assert(dne_count(h, "GET", DNE_STATUS) == 0, "not while it is not ready")
+}
+
+test "drive node enroll: a network not ready puts nothing and sets no zone on the node" {
+  let s = DneServer::{ status: "provisioning", zone: "w1.sync.test" }
+  let fx : Array[comma_app_state::SurfaceFx] = []
+  let (app, b) = dne_signed_in(s, fx)
+  let h = app.host
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+  dne_said(b, app, dne_node(comma_app_state::DriveNodeStatus::NodeReady, "", "key:abc123"))
+  b.sync()
+  debug_assert(dne_count(h, "GET", DNE_STATUS) == 1 && dne_count(h, "PUT", DNE_DEVICE) == 0, "read, nothing put")
+  debug_assert(dne_set(fx).length() == 0, "no domain set")
+}
+
+
+
+test "review enroll: first ready node already named consumes the attempt" {
+  let fx : Array[comma_app_state::SurfaceFx] = []
+  let (app,b) = dne_signed_in(DneServer::{status:"ready",zone:"w1.sync.test"},fx)
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+  dne_said(b,app,dne_node(comma_app_state::DriveNodeStatus::NodeReady,"w1.sync.test","studio@w1.sync.test"))
+  dne_said(b,app,dne_node(comma_app_state::DriveNodeStatus::NodeReady,"","key:abc123"))
+  debug_assert(dne_count(app.host,"PUT",DNE_DEVICE)==0,"registered after first ready node already had a domain")
+}
+test "review enroll: same account signs out and back in after network becomes ready" {
+  let fx : Array[comma_app_state::SurfaceFx] = []
+  let s = DneServer::{status:"provisioning",zone:"w1.sync.test"}
+  let (app,b) = dne_signed_in(s,fx)
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+  dne_said(b,app,dne_node(comma_app_state::DriveNodeStatus::NodeReady,"","key:abc123"))
+  debug_assert(dne_count(app.host,"GET",DNE_STATUS)==1,"first attempt")
+  b.act(comma_app_state::AppAction::SignOut)
+  s.status="ready"
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  b.act(comma_app_state::AppAction::TypeCode("424242"))
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+  dne_said(b,app,dne_node(comma_app_state::DriveNodeStatus::NodeReady,"","key:abc123"))
+  debug_assert(dne_count(app.host,"PUT",DNE_DEVICE)==1,"no registration after login again")
+}

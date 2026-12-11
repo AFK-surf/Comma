@@ -13,6 +13,7 @@
 
 import "comma_app"
 import "comma_app_state"
+import "comma_i18n"
 import "comma_tokens"
 import "comma_ui"
 import "film"
@@ -135,6 +136,10 @@ fn main() -> Int {
       }
       comma_ui::set_dark(Some(dark))
       let path = "\{dir}/\{name}-\{mode}.png"
+      // (the hold's pictures in Chinese speak it in their scripts too; the next of them puts English back)
+      if name.starts_with("61-local-hold") {
+        comma_app::set_locale(if name.contains("-zh-") { comma_i18n::Locale::ZhCn } else { comma_i18n::Locale::En })
+      }
       // (the account menu opened from the rail's workspace switcher, as a person would: a floating part of the frame)
       let tasks_script = match name {
         "26-tasks-filter-label" => "tap " + comma_app::msg("tasks_filter_by_status") + "\nwait 400\ntap " + comma_app::msg("tasks_filter_label") + "\nwait 600"
@@ -145,6 +150,8 @@ fn main() -> Int {
         "27-task-details-run-dialog" => "tap Claude Sonnet · " + comma_app::msg("task_run_switch") + "\nwait 800"
         // (the page is the Board: its view button names the view it turns to, List view (TaskViewPicker `nextView`))
         "35-tasks-view-picker" => "tap " + comma_app::msg("tasks_list_view") + "\nwait 600"
+        // (the toast settled in)
+        "42-task-sync-warning-none" | "42-task-sync-warning-suspect-empty" | "42-task-sync-warning-stale" => "wait 800"
         _ => ""
       }
       let field = comma_app::msg("chat_composer_placeholder")
@@ -180,8 +187,9 @@ fn main() -> Int {
         "36-primitives-tooltip" => "move 1410 22\nwait 500"
         "36-primitives-hovercard" => "move 120 112\nwait 500"
         "36-primitives-plain-button" => "move 265 112\nwait 300"
-        "38-meeting-recording" => "move 1310 808\nwait 400"
-        "38-meeting-recording-menus" => "move 1310 808\nwait 400\ntap " + comma_app::msg("ui_meeting_recorder_choose_microphone") + "\nwait 500"
+        // (the pointer on the recording card, collapsed at the foot (1197..1424, 842..884), so it opens)
+        "38-meeting-recording" => "move 1310 863\nwait 400"
+        "38-meeting-recording-menus" => "move 1310 863\nwait 400\ntap " + comma_app::msg("ui_meeting_recorder_choose_microphone") + "\nwait 500"
         "42-tasks-list-header-hover" => "move 400 345\nwait 400"
         // (the pointer over the player: its control bar slides in as it does under the hand)
         "42-task-detail-video-md" => "move 650 600\nwait 500"
@@ -192,9 +200,10 @@ fn main() -> Int {
       // (`-hover`: the pointer over the New tab, its Close shown (right-sidebar-tabs.css `:hover` under `(hover: hover) and
       // (pointer: fine)`))
       let sidebar_script = if name == "09-chat-sidebar-new-tab" { "tap " + comma_app::msg("settings_toggle_right_sidebar") + "\nwait 800" } else if name == "09-chat-sidebar-new-tab-hover" { "tap " + comma_app::msg("settings_toggle_right_sidebar") + "\nwait 800\nmove 1061 63\nwait 600" } else { "" }
-      let script = if sidebar_script != "" { sidebar_script } else if composer_script != "" { composer_script } else if work_script != "" { work_script } else if drive_script != "" { drive_script } else if skills_script != "" { skills_script } else if people_script != "" { people_script } else if name == "40-onboarding-sweep-500ms" { "wait 400\ntap " + comma_app::msg("onboarding_shortcut_skip") + "\nwait 500" } else if name == "30-chat-core-task-hover" { "move 560 560\nwait 400" } else if tasks_script != "" { tasks_script } else if name == "14-account-menu" { "tap Smoke Workspace\nwait 600" } else if name == "14-account-menu-switch" { "tap Acme\nwait 500\ntap " + comma_app::msg("nav_workspace_switcher") + "\nwait 700" } else if name == "37-workspace-menu-faces" { "tap Default workspace\nwait 500\ntap " + comma_app::msg("nav_workspace_switcher") + "\nwait 700" } else if name == "23-channels-manage" { "tap " + comma_app::msg("settings_telegram_manage") + "\nwait 600" } else if name.starts_with("23-channels-") && name.ends_with("-2") { "wheel 560\nwait 600" } else if name.ends_with("codes-3") { "wheel 1500\nwait 600" } else if name == "24-plugins-mcp-add-error" { "tap " + comma_app::msg("plugins_mcps") + "\nwait 400\ntap " + comma_app::msg("plugins_mcp_add") + "\nwait 600\ntap " + comma_app::msg("plugins_mcp_url") + "\npaste https://mcp.example.com/broken\nwait 200\ntap " + comma_app::msg("plugins_mcp_connect") + "\nwait 600" } else if name == "24-plugins-mcp-add-empty" { "tap " + comma_app::msg("plugins_mcps") + "\nwait 400\ntap " + comma_app::msg("plugins_mcp_add") + "\nwait 600" } else if name == "29-settings-usage-2" || name == "41-settings-general-macos" { "wheel 900\nwait 600" } else if name == "39-settings-device-detail" { "tap " + comma_app::msg("settings_devices_open", args=[("name", "Lin MacBook Pro")]) + "\nwait 600" } else { "" }
+      let script = if name == "47-home-calendar-menu" { "tap " + comma_app::msg("home_daily_meetings_connect") + "\nwait 600" } else if sidebar_script != "" { sidebar_script } else if composer_script != "" { composer_script } else if work_script != "" { work_script } else if drive_script != "" { drive_script } else if skills_script != "" { skills_script } else if people_script != "" { people_script } else if name == "40-onboarding-sweep-500ms" { "wait 400\ntap " + comma_app::msg("onboarding_shortcut_skip") + "\nwait 500" } else if name == "30-chat-core-task-hover" { "move 560 560\nwait 400" } else if name == "30-chat-core-home-image-copy" { "move 803 365\nwait 400" } else if tasks_script != "" { tasks_script } else if name == "14-account-menu" { "tap Smoke Workspace\nwait 600" } else if name == "14-account-menu-switch" { "tap Acme\nwait 500\ntap " + comma_app::msg("nav_workspace_switcher") + "\nwait 700" } else if name == "37-workspace-menu-faces" { "tap Default workspace\nwait 500\ntap " + comma_app::msg("nav_workspace_switcher") + "\nwait 700" } else if name == "23-channels-manage" { "tap " + comma_app::msg("settings_telegram_manage") + "\nwait 600" } else if name.starts_with("23-channels-") && name.ends_with("-2") { "wheel 560\nwait 600" } else if name.ends_with("codes-3") { "wheel 1500\nwait 600" } else if name == "24-plugins-mcp-add-error" { "tap " + comma_app::msg("plugins_mcps") + "\nwait 400\ntap " + comma_app::msg("plugins_mcp_add") + "\nwait 600\ntap " + comma_app::msg("plugins_mcp_url") + "\npaste https://mcp.example.com/broken\nwait 200\ntap " + comma_app::msg("plugins_mcp_connect") + "\nwait 600" } else if name == "24-plugins-mcp-add-empty" { "tap " + comma_app::msg("plugins_mcps") + "\nwait 400\ntap " + comma_app::msg("plugins_mcp_add") + "\nwait 600" } else if name == "29-settings-usage-2" || name == "41-settings-general-macos" { "wheel 900\nwait 600" } else if name == "39-settings-device-detail" || name.starts_with("61-local-hold-device-") || name == "61-local-hold-zh-device-needs-help" { "tap " + comma_app::msg("settings_devices_open", args=[("name", "Lin MacBook Pro")]) + "\nwait 600" } else { "" }
       // (the onboarding's light dims in over onboarding-dim and its intro parts settle after 880+700 ms: taken once settled)
-      let at = if which == 228 { 3800.0 } else if which == 230 { 5000.0 } else if which == 229 { 1150.0 } else if which == 201 { 0.0 } else if which == 143 || (which >= 180 && which <= 184) || (which >= 195 && which <= 200) { comma_tokens::ms_onboarding_dim + 2000.0 } else { 1500.0 }
+      // (51-drive-node-*: the Comma mark's hold, its zoom done, `sharedCycle`)
+      let at = if which >= 330 && which <= 337 { 2600.0 } else if which == 228 { 3800.0 } else if which == 230 { 5000.0 } else if which == 229 { 1150.0 } else if which == 201 { 0.0 } else if which == 143 || (which >= 180 && which <= 184) || (which >= 195 && which <= 200) { comma_tokens::ms_onboarding_dim + 2000.0 } else { 1500.0 }
       let ok = film::picture(fn(root : view::View) { app_page(root, which, w, h) }, path=path, w=w, h=h, scale=2.0, dark=dark, script=script, at~, theme=comma_ui::ui_theme)
       film::say("shots: \{path} \{if ok { "ok" } else { "failed" }}")
       if !ok {
@@ -207,6 +216,10 @@ fn main() -> Int {
 
 // (page `which` of the list above in `root`, a window `w` × `h`)
 fn app_page(root : view::View, which : Int, w : Double, h : Double) -> Unit {
+  // (the hold's pictures in Chinese, 362-365; the one after them puts English back for every page that follows)
+  if which >= 350 && which <= 366 {
+    comma_app::set_locale(if which >= 362 && which <= 365 { comma_i18n::Locale::ZhCn } else { comma_i18n::Locale::En })
+  }
   // (only the sheet's pictures have the host's sheet; every other page shows the onboarding over the product)
   comma_app::set_onboarding_windowed((which >= 180 && which <= 183) || (which >= 199 && which <= 201))
   if which == 202 || which == 203 {
@@ -229,7 +242,7 @@ fn app_page(root : view::View, which : Int, w : Double, h : Double) -> Unit {
     nearby_shot_page(root, which, w, h)
     return
   }
-  if which >= 322 && which <= 326 {
+  if which >= 322 && which <= 329 {
     peng_shot_page(root, which, w, h)
     return
   }
@@ -241,11 +254,19 @@ fn app_page(root : view::View, which : Int, w : Double, h : Double) -> Unit {
     drive_team_node_shot(root, w, h)
     return
   }
+  if which >= 330 && which <= 337 {
+    drive_node_state_shot(root, which, w, h)
+    return
+  }
   if which >= 320 && which <= 321 {
     plugins_parity_shot_page(root, which, w, h)
     return
   }
-  if which >= 175 && which <= 178 {
+  if which >= 344 && which <= 347 {
+    meeting_window_shot_page(root, which)
+    return
+  }
+  if (which >= 175 && which <= 178) || (which >= 340 && which <= 343) {
     meeting_recorder_shot_page(root, which, w, h)
     return
   }
@@ -275,7 +296,7 @@ fn app_page(root : view::View, which : Int, w : Double, h : Double) -> Unit {
     10 => comma_app_state::Route::Place(comma_app_state::Nav::Inbox)
     11 => comma_app_state::Route::InboxOpen("t-smoke")
     130 => comma_app_state::Route::InboxOpen(comma_app_state::inbox_collab_id("col-101"))
-    17 | 18 | 19 | 20 | 26 | 27 | 28 | 29 | 30 | 90 | 91 | 92 | 93 | 94 | 220 | 221 | 222 | 223 | 233 | 234 | 235 | 300 | 301 | 302 => comma_app_state::Route::Place(comma_app_state::Nav::Drive)
+    17 | 18 | 19 | 20 | 26 | 27 | 28 | 29 | 30 | 90 | 91 | 92 | 93 | 94 | 220 | 221 | 222 | 223 | 233 | 234 | 235 | 300 | 301 | 302 | 350 | 351 | 352 | 362 => comma_app_state::Route::Place(comma_app_state::Nav::Drive)
     21 | 22 | 37 | 45 | 46 | 47 | 48 | 49 | 85 | 86 => comma_app_state::Route::Place(comma_app_state::Nav::Plugins)
     23 | 24 => comma_app_state::Route::Place(comma_app_state::Nav::Apps)
     25 | 80 | 81 | 82 | 83 | 84 | 236 | 237 => comma_app_state::Route::Place(comma_app_state::Nav::People)
@@ -284,7 +305,7 @@ fn app_page(root : view::View, which : Int, w : Double, h : Double) -> Unit {
   }
   let chat = match which {
     2 | 31 | 136 | 137 => comma_app_state::fixture_home_chat()
-    39 => [
+    39 | 250 => [
       comma_app_state::Message::{ id: "hu1", from: "", at_ms: comma_app_state::fixture_now_ms, parts: [comma_app_state::Part::Said("Can you summarize today's staging checks?")] },
       comma_app_state::Message::{ id: "ha1", from: "Comma", at_ms: comma_app_state::fixture_now_ms + 30000L, parts: [comma_app_state::Part::Markdown("All 8 desktop packages passed and the release build finished in 124s.")] },
       comma_app_state::Message::{ id: "ha2", from: "Comma", at_ms: comma_app_state::fixture_now_ms + 60000L, parts: [comma_app_state::Part::Markdown("Follow-up: I also verified the macOS and Windows delta patches on R2.")] },
@@ -554,7 +575,7 @@ fn app_page(root : view::View, which : Int, w : Double, h : Double) -> Unit {
     22 => { let _ = m.dispatch(comma_app_state::AppAction::OpenPlugin(Some("slack"))) }
     45 | 46 | 47 | 48 => {
       let ask = fn(kind : String, name : String, label : String, value : String, url : String) {
-        comma_app_state::PluginInstallFeed::{ plugin_id: "p-shot", name, installed: false, kind, label, help_url: "https://accounts.google.example/o/oauth2/auth", value, attempt: "a1", pending: false, refused: "", said: "", url, step: "", reconnect: false }
+        comma_app_state::PluginInstallFeed::{ workspace: "", request: 0, plugin_id: "p-shot", name, installed: false, kind, label, help_url: "https://accounts.google.example/o/oauth2/auth", value, attempt: "a1", pending: false, refused: "", said: "", url, step: "", reconnect: false }
       }
       let feed = match which {
         45 => ask("credentials", "X", "API key", "", "")
@@ -620,6 +641,11 @@ fn app_page(root : view::View, which : Int, w : Double, h : Double) -> Unit {
         comma_app_state::NewTaskModel::{ id: "gpt-6-1", name: "GPT-6.1", vendor: "openai", family: "", efforts: [], explicit: false, default: false },
       ]))
       let _ = m.dispatch(comma_app_state::AppAction::OpenNewTask)
+    }
+    // (the New task window as it opens on the computer kept for the workspace, the machines not read yet)
+    371 => {
+      let _ = m.dispatch(comma_app_state::AppAction::OpenNewTask)
+      let _ = m.dispatch(comma_app_state::AppAction::NewTaskRestore("station:st_7f3a9c2e5b1d4f8a6c0e2b4d6f8a0c2e", ""))
     }
     32 => {
       let _ = m.dispatch(comma_app_state::AppAction::SetSidebarTab(comma_app_state::SidebarTab::Browser))
@@ -731,6 +757,11 @@ fn app_page(root : view::View, which : Int, w : Double, h : Double) -> Unit {
       let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::ChatReplies([
         comma_app_state::ReplyLink::{ message: "tw-1", reply_to: "ta-2", thread_root: "tu-1" },
         comma_app_state::ReplyLink::{ message: "tw-2", reply_to: "m-earlier", thread_root: "m-earlier" },
+      ]))))
+    }
+    250 => {
+      let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::ChatLive([
+        comma_app_state::ChatLive::{ thread: "home", status: None, activity: None, older: false, reply: comma_app_state::ReplyWait::AwaitTimedOut },
       ]))))
     }
     39 => {
@@ -927,6 +958,11 @@ fn app_page(root : view::View, which : Int, w : Double, h : Double) -> Unit {
       }))))
       let _ = m.dispatch(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::TeamSecurity))
     }
+    // (Settings › Keyboard shortcuts, Go to Settings's keys being recorded: its Clear over the keycaps' corner)
+    370 => {
+      let _ = m.dispatch(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::KeyboardShortcuts))
+      let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Dialog(comma_app_state::SettingsDialog::Recording("app:go-settings"))))
+    }
     173 => {
       let _ = m.dispatch(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::About))
       let _ = m.dispatch(comma_app_state::AppAction::UpdateState(comma_app_state::UpdateView::ReadyOnRestart("0.2.0")))
@@ -1044,10 +1080,38 @@ fn app_page(root : view::View, which : Int, w : Double, h : Double) -> Unit {
     }
     _ => ()
   }
+  // (this computer's data held this launch, each of its three kinds in each place it shows: Drive, this computer's page
+  // in Settings › Devices, Settings › Models, a local file sent in a chat (350-361); one of each place in Chinese
+  // (362-365); this computer's page with the station alone held, Drive's node running (366). Held, this computer's
+  // station does not connect: its row as the server then has it, disconnected)
+  if which >= 350 && which <= 366 {
+    let codes = ["deferred:synch-held", "deferred:unreadable", "halted:both"]
+    let code = if which <= 361 { codes[(which - 350) % 3] } else if which == 366 { "deferred:quarantine" } else { ["deferred:synch-held", "halted:both", "deferred:unreadable", "deferred:synch-held"][which - 362] }
+    let place = if which <= 361 { (which - 350) / 3 } else if which >= 366 { 1 } else { which - 362 }
+    let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::LocalHold(code, if which == 366 { "" } else { code }, "1796900000000")))
+    if place == 1 {
+      let _ = m.dispatch(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Devices))
+      let feed = shot_devices()
+      let rows : Array[comma_app_state::DeviceRow] = []
+      for r in feed.rows {
+        // (366: the list's last word still online, the station held all the same)
+        rows.push(if r.id == feed.local && which != 366 { comma_app_state::DeviceRow::{ ..r, connected: false } } else { r })
+      }
+      let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::DevicesLoaded(comma_app_state::DevicesFeed::{ ..feed, rows })))
+    } else if place == 2 {
+      let _ = m.dispatch(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Models))
+    } else if place == 3 {
+      match comma_app::local_hold_failure_said(code, code) {
+        Some((title, said)) => { let _ = m.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(title, said, comma_app_state::NoticeTone::NoticeFailed))) }
+        None => ()
+      }
+    }
+  }
+
   if which >= 110 && which <= 115 {
     shot_composer(m, which)
   }
-  if which >= 134 && which <= 139 {
+  if (which >= 134 && which <= 139) || which == 257 {
     shot_home_desk(m, which)
   }
   if comma_ui::is_dark() && which != 8 {
@@ -1239,7 +1303,7 @@ fn shot_people(m : comma_app_state::AppModel, which : Int) -> Unit {
     sent_requests: Some([
       comma_app_state::SentRequestRow::{ avatar: "", id: "s1", to_id: "u_ann", to: "Ann Lee", email: "u_ann@example.com", title: "Book the offsite venue", content: "", status: "pending", sender_status: "", decline_reason: "", task_status: "", reply: "", updated_ms: now - 7200000L },
     ]),
-    entered: if which == 81 { Some(comma_app_state::EnteredLink::{ kind: "invite", ready: true, accepted: false, inviter: "Ray Ortiz", workspace: "Ray's workspace", own: false, provider: "", account: "" }) } else { None },
+    entered: if which == 81 { Some(comma_app_state::EnteredLink::{ kind: "invite", ready: true, accepted: false, inviter: "Ray Ortiz", workspace: "Ray's workspace", own: false, provider: "", account: "", back: None, reciprocal: None, read: 0 }) } else { None },
   }
   let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(feed)))
   let tasks = m.tasks.get().copy()
@@ -1400,7 +1464,7 @@ fn shot_task_work(m : comma_app_state::AppModel, which : Int) -> Unit {
 
 // (the Decision Desk's pictures: the briefing's rows (a meeting today from the calendar, a decision brief from Slack, a
 // drafted reply from Gmail, a long excerpt from Linear), the apps it reads, two Tasks running; the floating Router open
-// compact (136) and expanded (137); the deck cleared (139). Made-up names)
+// compact (136) and expanded (137); the deck cleared (139); the calendars to connect for meetings (257). Made-up names)
 fn shot_home_desk(m : comma_app_state::AppModel, which : Int) -> Unit {
   let row = fn(id : String, title : String, prompt : String, url : String, detail : comma_app_state::RoutineDetail) -> comma_app_state::RoutineItem {
     comma_app_state::RoutineItem::{
@@ -1450,7 +1514,7 @@ fn shot_home_desk(m : comma_app_state::AppModel, which : Int) -> Unit {
     source_name: "Linear",
     quote: "Outage review\nThe checkout service returned errors for twelve minutes while the database failed over to its replica, and the retry queue filled before the alerts fired.\n- Refund the double charges\n- Tune the alert threshold",
   })
-  let items = if which == 139 { [] } else if which == 138 { [brief, mail, long] } else { [meeting, brief, mail] }
+  let items = if which == 139 { [] } else if which == 138 || which == 257 { [brief, mail, long] } else { [meeting, brief, mail] }
   let _ = m.dispatch(comma_app_state::AppAction::RecommendationsLoaded(comma_app_state::RoutinesFeed::{
     ..comma_app_state::routines_none,
     workspace: "w",
@@ -1470,6 +1534,10 @@ fn shot_home_desk(m : comma_app_state::AppModel, which : Int) -> Unit {
       sources: [("c-cal", "Google Calendar", true), ("c-slack", "Slack", true), ("c-gmail", "Gmail", true), ("c-linear", "Linear", true), ("c-gh", "GitHub", true)],
     }),
   })))
+  // (in a workspace, no meeting nor calendar read: Connect calendar for meetings, its menu open (257))
+  if which == 257 {
+    let _ = m.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded([comma_app_state::WorkspaceRef::{ id: "w", name: "Acme", kind: "standard", org_name: "", icon_hash: "", status: "", org_status: None }], "w")))
+  }
   // (the briefed card's choice: Friday, its draft in the well)
   if which == 136 || which == 137 {
     if which == 137 {
@@ -1595,6 +1663,27 @@ fn primitives_shot_page(root : view::View, which : Int, w : Double, h : Double) 
   })
 }
 
+// (the recorder's own window over another app: a meeting offered (344, 345) and recording (346, 347), the app under it
+// light (344, 346) or dark (345, 347), so the card's edge is seen on either; the window is the card's size, no edge of
+// its own)
+fn meeting_window_shot_page(root : view::View, which : Int) -> Unit {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, w=560.0, h=200.0, platform=comma_app_state::Platform::MacOS)
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities(["meeting", comma_app_state::app_menu]))))
+  let _ = m.dispatch(comma_app_state::AppAction::Clock(1065000L))
+  if which <= 345 {
+    let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::MeetingFound("Zoom"))))
+  } else {
+    let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::Record(1000000L))))
+  }
+  // (another app's window under it, not Comma's: a light page or a dark meeting)
+  let under = if which == 344 || which == 346 { 0xF5F5F5FFL } else { 0x1C1C1EFFL }
+  let _ = root.fill().ground(view::Live::Is(under)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+  let _ = root.box(fn(win : view::View) -> Unit {
+    let side = comma_app::RecorderWindowSide::{ drag: fn(_k : view::DragIs, _x : Double, _y : Double) { () }, card: fn(_w : Double, _h : Double, _menu : Bool, _laid : Option[(Double, Double)]) { () }, lies: fn() { view::Lies::Middle } }
+    comma_app::meeting_recorder_window(win, m, side)
+  })
+}
+
 fn meeting_recorder_shot_page(root : view::View, which : Int, w : Double, h : Double) -> Unit {
   let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, w~, h~, platform=comma_app_state::Platform::MacOS)
   let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities(["meeting", comma_app_state::app_menu]))))
@@ -1656,6 +1745,19 @@ fn meeting_recorder_shot_page(root : view::View, which : Int, w : Double, h : Do
       },
     ]))))
     let _ = m.dispatch(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Meeting))
+  } else if which >= 340 && which <= 343 {
+    // (made-up meeting; the personal workspace, the bot on)
+    let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("personalMeetingBotEnabled", "true"))))
+    let bot = comma_app_state::PersonalMeetingBot::{ meeting_id: "m-shot", status: "joining", meet_url: "https://meet.google.com/abc-defg-hij", meet_code: "abc-defg-hij", conversation_id: "", title: "Design review", started_ms: 1065000L - 23000L, reason_code: "", error_reason: "" }
+    if which == 340 {
+      let _ = m.dispatch(comma_app_state::AppAction::PersonalMeetingBotsLoaded([bot]))
+    } else if which == 341 {
+      let _ = m.dispatch(comma_app_state::AppAction::PersonalMeetingBotsLoaded([comma_app_state::PersonalMeetingBot::{ ..bot, status: "in_meeting", conversation_id: "t-shot" }]))
+    } else if which == 343 {
+      let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities([comma_app_state::app_menu]))))
+    }
+    let failed = if which >= 342 { Some(comma_app_state::PersonalMeetingBot::{ ..bot, status: "failed", conversation_id: "t-shot", reason_code: "admission_denied" }) } else { None }
+    let _ = m.dispatch(comma_app_state::AppAction::PersonalMeetingFailedLoaded(failed, false, true))
   }
   comma_app::app_root(root, m)
   if which == 176 || which == 177 {
@@ -1852,6 +1954,8 @@ fn onboarding_frameless_shot(root : view::View, which : Int, w : Double, h : Dou
     let acting = if which == 199 { [("feishu", comma_app_state::PluginActivity::PluginAuthorizing)] } else { [] }
     let _ = m.dispatch(comma_app_state::AppAction::PluginsFed([feishu], comma_app_state::PluginsFeed::{ load: comma_app_state::PluginsLoad::PluginsReady, acting }))
     let feed = comma_app_state::PluginInstallFeed::{
+      workspace: "",
+      request: 0,
       plugin_id: "feishu",
       name: "Feishu",
       installed: which == 200,
@@ -2033,12 +2137,8 @@ fn tray_menu_shot_page(root : view::View, which : Int, w : Double, h : Double) -
     open_keys: "Alt+,",
     quick_chat_enabled: true,
     quick_chat_hint: comma_app::tray_shortcut_display("tap:meta", comma_app_state::Platform::MacOS),
-    can_meeting: true,
     usage_refreshing: which == 203,
     usage_refresh_failed: false,
-    awake_while_working: true,
-    has_last_download: which == 203,
-    has_desk: true,
     now_ms: now,
   }
   let _ = root
@@ -2116,7 +2216,7 @@ fn agent_browser_drive_home_shot(root : view::View, which : Int, w : Double, h :
   }
   // 205: Team Workspace Organization Drive with truncated banner
   let m = comma_app_state::AppModel::new(clock=comma_app_state::fixture_now_ms, w~, h~)
-  let _ = m.dispatch(comma_app_state::AppAction::WorkspaceKind(true))
+  let _ = m.dispatch(comma_app_state::AppAction::WorkspaceKind(true, false))
   let _ = m.dispatch(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
   let _ = m.dispatch(comma_app_state::AppAction::DriveLoaded(
     [
@@ -2139,7 +2239,7 @@ fn agent_browser_drive_home_shot(root : view::View, which : Int, w : Double, h :
 // filter, the sync pill nor the node's own spaces; the workspace's space, System Files, then Task Files)
 fn drive_team_node_shot(root : view::View, w : Double, h : Double) -> Unit {
   let m = comma_app_state::AppModel::new(clock=comma_app_state::fixture_now_ms, w~, h~)
-  let _ = m.dispatch(comma_app_state::AppAction::WorkspaceKind(true))
+  let _ = m.dispatch(comma_app_state::AppAction::WorkspaceKind(true, false))
   let _ = m.dispatch(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
   let _ = m.dispatch(comma_app_state::AppAction::DriveLoaded(
     [
@@ -2151,10 +2251,29 @@ fn drive_team_node_shot(root : view::View, w : Double, h : Double) -> Unit {
       comma_app_state::DriveFile::{ id: "hosted:comma-drive:fox.png", space: "comma-drive", path: [], name: "Premium Gradient Fox Icon.png", folder: false, size: 412000L, modified_ms: comma_app_state::fixture_now_ms - 600000L, versions: 1, kind: comma_app_state::FileKind::KindImage, body: "" },
     ],
   ))
-  let _ = m.dispatch(comma_app_state::AppAction::DriveLocalSpacesLoaded([comma_app_state::DriveSpace::{ id: "s-mine", name: "Lin's Comma Drive", remote: false, synced: true, writable: true }], []))
+  let _ = m.dispatch(comma_app_state::AppAction::DriveLocalSpacesLoaded([comma_app_state::DriveSpace::{ id: "s-mine", name: "Lin's Comma Drive", remote: false, synced: true, writable: true }], [], []))
   let _ = m.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DriveLocalUpdated(comma_app_state::fixture_drive_local())))
   let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::SystemFiles(comma_app_state::SystemFilesFeed::{ ..comma_app_state::system_files_none, files: [comma_app_state::SystemFileRow::{ path: "/Instructions.md", size: 120L, hash: "h1" }] }))))
   let _ = m.dispatch(comma_app_state::AppAction::OpenDriveSpace("comma-drive"))
+  comma_app::app_root(root, m)
+}
+
+// (this device's node as Drive shows it, over a folder with files (even) and an empty one (odd): ready, starting, could
+// not start, missing (`DriveFileList.tsx` `DriveNodeState` and its bar; `DriveRoute.tsx` the sync pill only when ready)
+fn drive_node_state_shot(root : view::View, which : Int, w : Double, h : Double) -> Unit {
+  let m = comma_app_state::AppModel::new(clock=comma_app_state::fixture_now_ms, w~, h~)
+  let _ = m.dispatch(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+  let spaces = [comma_app_state::DriveSpace::{ id: "s-smoke", name: "Comma Drive", remote: false, synced: true, writable: true }]
+  let files = if (which - 330) % 2 == 0 { comma_app_state::fixture_files() } else { [] }
+  let _ = m.dispatch(comma_app_state::AppAction::DriveLoaded(spaces, files))
+  let node = match (which - 330) / 2 {
+    0 => comma_app_state::DriveNodeStatus::NodeReady
+    1 => comma_app_state::DriveNodeStatus::NodeStarting
+    2 => comma_app_state::DriveNodeStatus::NodeError("synch daemon start exited with 1: /home/lin/.comma/synch: permission denied")
+    _ => comma_app_state::DriveNodeStatus::NodeUnavailable("synch binary was not found at /opt/comma/resources/synch.")
+  }
+  let loc = comma_app_state::DriveLocalState::{ ..comma_app_state::fixture_drive_local(), local_sync_enabled: true, node }
+  let _ = m.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DriveLocalUpdated(loc)))
   comma_app::app_root(root, m)
 }
 
@@ -2196,6 +2315,7 @@ fn shot_pages() -> Array[(String, Double, Double, Int)] {
     ("09-chat-sidebar-new-tab", 1440.0, 900.0, 241),
     ("09-chat-sidebar-new-tab-hover", 1440.0, 900.0, 241),
     ("06-new-task-default-model", 1440.0, 900.0, 240),
+    ("06-new-task-machine-read", 1440.0, 900.0, 371),
     ("11-plugins", 1440.0, 900.0, 21),
     ("11-plugins-detail", 1440.0, 900.0, 22),
     ("12-apps", 1440.0, 900.0, 23),
@@ -2227,6 +2347,8 @@ fn shot_pages() -> Array[(String, Double, Double, Int)] {
     ("19-monoid-plugin-detail", 1440.0, 900.0, 37),
     ("20-tasks-board-960", 960.0, 700.0, 38),
     ("21-home-chat-replies", 1440.0, 900.0, 39),
+    // (Home's last send awaited 150 s and more: its line says the message went and no reply came)
+    ("21-home-chat-reply-wait", 1440.0, 900.0, 250),
     // (the account menu's workspaces, each with its face: the person's own picture, a team's icon, a team's initials on
     // the colour its name takes, a guest's; the floating Router chat over an open Task, its reply lines from a card)
     ("37-workspace-menu-faces", 1440.0, 900.0, 170),
@@ -2280,6 +2402,8 @@ fn shot_pages() -> Array[(String, Double, Double, Int)] {
     // line and a preview of a message gone, Copy on hover)
     ("30-chat-core-home", 1440.0, 900.0, 70),
     ("30-chat-core-home-files", 1440.0, 1700.0, 70),
+    // (the person's lone picture under the pointer: its Copy toolbar at its top end (ChatPanelImageGroup.tsx))
+    ("30-chat-core-home-image-copy", 1440.0, 1700.0, 70),
     ("30-chat-core-code-table", 1440.0, 900.0, 71),
     ("30-chat-core-task", 1440.0, 900.0, 72),
     ("30-chat-core-task-hover", 1440.0, 900.0, 72),
@@ -2298,6 +2422,14 @@ fn shot_pages() -> Array[(String, Double, Double, Int)] {
     ("50-drive-space-menu", 1440.0, 900.0, 300),
     ("50-drive-filter-menu", 1440.0, 900.0, 301),
     ("50-drive-stop-sharing", 1440.0, 900.0, 302),
+    ("51-drive-node-ready-files", 1440.0, 900.0, 330),
+    ("51-drive-node-ready-empty", 1440.0, 900.0, 331),
+    ("51-drive-node-starting-files", 1440.0, 900.0, 332),
+    ("51-drive-node-starting-empty", 1440.0, 900.0, 333),
+    ("51-drive-node-error-files", 1440.0, 900.0, 334),
+    ("51-drive-node-error-empty", 1440.0, 900.0, 335),
+    ("51-drive-node-unavailable-files", 1440.0, 900.0, 336),
+    ("51-drive-node-unavailable-empty", 1440.0, 900.0, 337),
     ("50-drive-team-node-off", 1440.0, 900.0, 303),
     // (a coding Task's details: its sandbox, repository and branch, its changes and pull request; stopped, what to do; its
     // changes beside it in the sidebar; a Task together's people; a file's menu; the sidebar's tabs beside Home: a Task's
@@ -2349,9 +2481,20 @@ fn shot_pages() -> Array[(String, Double, Double, Int)] {
     ("35-tasks-view-picker", 1440.0, 900.0, 157),
     // (Meeting Recorder complete parity: detected max-480, live waveform + mic/discard menus, Settings › Meeting recovery)
     ("38-meeting-detected", 1440.0, 900.0, 175),
+    ("38-meeting-window-detected-on-light", 560.0, 200.0, 344),
+    ("38-meeting-window-detected-on-dark", 560.0, 200.0, 345),
+    ("38-meeting-window-recording-on-light", 560.0, 200.0, 346),
+    ("38-meeting-window-recording-on-dark", 560.0, 200.0, 347),
     ("38-meeting-recording", 1440.0, 900.0, 176),
     ("38-meeting-recording-menus", 1440.0, 900.0, 177),
     ("38-settings-meeting-recovery", 1440.0, 900.0, 178),
+    // (the cloud meeting bot's card in the recorder (PersonalMeetingBotBar.tsx): joining with its wait, in the meeting
+    // with View task, failed with Retry and Record locally, failed with View task and Retry where this device cannot
+    // record)
+    ("38-meeting-bot-joining", 1440.0, 900.0, 340),
+    ("38-meeting-bot-in-meeting", 1440.0, 900.0, 341),
+    ("38-meeting-bot-failed", 1440.0, 900.0, 342),
+    ("38-meeting-bot-failed-view-task", 1440.0, 900.0, 343),
     // (Cross-cutting UI primitives: Tooltip w/ shortcut keycap, HoverCard, rich Toast stack, plain_button hover & multiline hint)
     ("36-primitives-tooltip", 1440.0, 900.0, 160),
     ("36-primitives-hovercard", 1080.0, 680.0, 161),
@@ -2362,6 +2505,7 @@ fn shot_pages() -> Array[(String, Double, Double, Int)] {
     ("36-settings-voice-delete-confirm", 1440.0, 900.0, 191),
     ("36-settings-team-sso", 1440.0, 900.0, 172),
     ("36-settings-about-update-ready", 1440.0, 900.0, 173),
+    ("36-settings-shortcut-clear", 1440.0, 900.0, 370),
     ("36-plugins-account-labels", 1440.0, 900.0, 174),
     // Chat rich cards & quota reminder bar (165-169)
     ("38-chat-mini-app-card", 1440.0, 900.0, 165),
@@ -2385,6 +2529,24 @@ fn shot_pages() -> Array[(String, Double, Double, Int)] {
     // Settings › Devices: the list (this computer, two others, the Cloud VM) and a computer's page (188-189)
     ("39-settings-devices", 1440.0, 900.0, 188),
     ("39-settings-device-detail", 1440.0, 900.0, 189),
+    // This computer's data held this launch: the three kinds in Drive, this computer's page, Models and a chat (350-361)
+    ("61-local-hold-drive-wait-old", 1440.0, 900.0, 350),
+    ("61-local-hold-drive-wait-read", 1440.0, 900.0, 351),
+    ("61-local-hold-drive-needs-help", 1440.0, 900.0, 352),
+    ("61-local-hold-device-wait-old", 1440.0, 900.0, 353),
+    ("61-local-hold-device-wait-read", 1440.0, 900.0, 354),
+    ("61-local-hold-device-needs-help", 1440.0, 900.0, 355),
+    ("61-local-hold-models-wait-old", 1440.0, 900.0, 356),
+    ("61-local-hold-models-wait-read", 1440.0, 900.0, 357),
+    ("61-local-hold-models-needs-help", 1440.0, 900.0, 358),
+    ("61-local-hold-chat-wait-old", 1440.0, 900.0, 359),
+    ("61-local-hold-chat-wait-read", 1440.0, 900.0, 360),
+    ("61-local-hold-chat-needs-help", 1440.0, 900.0, 361),
+    ("61-local-hold-zh-drive-wait-old", 1440.0, 900.0, 362),
+    ("61-local-hold-zh-device-needs-help", 1440.0, 900.0, 363),
+    ("61-local-hold-zh-models-wait-read", 1440.0, 900.0, 364),
+    ("61-local-hold-zh-chat-wait-old", 1440.0, 900.0, 365),
+    ("61-local-hold-device-station-only", 1440.0, 900.0, 366),
     // Wave E-25C: frameless desktop onboarding directly on the full-screen light field (195-201)
     ("40-onboarding-frameless-intro", 1440.0, 900.0, 195),
     ("40-onboarding-frameless-conversation", 1440.0, 900.0, 196),
@@ -2428,6 +2590,14 @@ fn shot_pages() -> Array[(String, Double, Double, Int)] {
     ("42-task-detail-video-md", 1440.0, 900.0, 324),
     ("42-task-detail-video-md-top", 1440.0, 900.0, 326),
     ("42-task-details-popover", 1280.0, 800.0, 325),
+    // (the open Task's sync warning (327-329): none, as before it was said; an empty read in doubt; a read long failing)
+    ("42-task-sync-warning-none", 1440.0, 900.0, 327),
+    ("42-task-sync-warning-suspect-empty", 1440.0, 900.0, 328),
+    ("42-task-sync-warning-stale", 1440.0, 900.0, 329),
+    // (Home's Connect calendar for meetings, its menu of the calendars to connect open, and the button before it opens
+    // (React #7031): home_desk shot)
+    ("47-home-calendar-menu", 1440.0, 900.0, 257),
+    ("47-home-calendar-connect", 1440.0, 900.0, 257),
   ]
 }
 
@@ -2504,8 +2674,31 @@ fn nearby_shot_page(root : view::View, which : Int, w : Double, h : Double) -> U
     offers,
   })))
   if which >= 228 && which <= 230 {
-    let read = comma_app_state::NearbyInviteRead::{ token, ready: true, unreadable: false, name: "Ada Lovelace", email: "ada@example.com", own: false, back: "ws_ada", accepted: if which == 230 { Some(false) } else { None }, accept_failed: false }
-    let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, nearby_invite: Some(read) })))
+    let read = comma_app_state::NearbyInviteRead::{ token, ready: true, unreadable: false, name: "Ada Lovelace", email: "ada@example.com", own: false, back: "ws_ada", accepted: None, accept_failed: false }
+    let said = fn(r : comma_app_state::NearbyInviteRead) {
+      let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, nearby_invite: Some(r) })))
+    }
+    said(read)
+    // (230: Connect asks the core (`NearbyAccept`); its answer, accepted one way, comes 3 frames later as the desktop's
+    // comes, by the bridge's sync before a frame (`Bridge::sync` → `dispatch`, no person's act): the card busy first)
+    if which == 230 {
+      let hook = [-1]
+      m.on_effect(fn(e : comma_app_state::Effect) {
+        match e {
+          comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::NearbyAccept(_, _)) if hook[0] < 0 => {
+            let frames = [0]
+            hook[0] = ui::on_before_frame(fn() {
+              frames[0] = frames[0] + 1
+              if frames[0] == 3 {
+                ui::remove_before_frame(hook[0])
+                said({ ..read, accepted: Some(false) })
+              }
+            })
+          }
+          _ => ()
+        }
+      })
+    }
   }
   if which == 231 || which == 232 {
     let file = fn(kind : String, name : String) { comma_app_state::AirDropFile::{ kind, name, size: 2048L, preview: "", preview_w: 0, preview_h: 0 } }
@@ -2603,11 +2796,12 @@ fn shot_pages_fault(pages : Array[(String, Double, Double, Int)]) -> String {
     (57, ["29-settings-usage-1", "29-settings-usage-2"]),
     (60, ["26-tasks-filter-label", "26-tasks-filter-status", "26-tasks-filter-dates"]),
     (61, ["27-task-details-docked", "27-task-details-status-menu", "27-task-details-label-picker", "27-task-details-run-dialog"]),
-    (70, ["30-chat-core-home", "30-chat-core-home-files"]),
+    (70, ["30-chat-core-home", "30-chat-core-home-files", "30-chat-core-home-image-copy"]),
     (72, ["30-chat-core-task", "30-chat-core-task-hover"]),
     (86, ["11-plugins-skill-detail", "11-plugins-skill-menu"]),
     (130, ["34-e19c-inbox-collab", "34-e19c-inbox-collab-narrow"]),
     (241, ["09-chat-sidebar-new-tab", "09-chat-sidebar-new-tab-hover"]),
+    (257, ["47-home-calendar-menu", "47-home-calendar-connect"]),
   ]
   let seen_names : Array[String] = []
   let seen : Array[(Int, String)] = []
@@ -2768,7 +2962,7 @@ fn peng_shot_page(root : view::View, which : Int, w : Double, h : Double) -> Uni
         ],
       }))
     }
-    324 | 325 | 326 => {
+    324 | 325 | 326 | 327 | 328 | 329 => {
       // (the workspace's Router named by its Router: sign-in's read of the stored name (#20))
       let _ = m.dispatch(comma_app_state::AppAction::RouterNamed("AFK AI, Inc. Router"))
       let sender = fn(id : String, role : String) {
@@ -2807,6 +3001,11 @@ fn peng_shot_page(root : view::View, which : Int, w : Double, h : Double) -> Uni
         files_status: "ready",
       })))
     }
+    _ => ()
+  }
+  match which {
+    328 => m.chat_sync_warning(video_id, "suspect-empty")
+    329 => m.chat_sync_warning(video_id, "stale")
     _ => ()
   }
   comma_app::app_root(root, m)

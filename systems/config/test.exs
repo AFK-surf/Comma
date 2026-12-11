@@ -28,11 +28,14 @@ config :systems_runtime, network_guard: true
 # went through the formatter and the job log, about 85 000 lines per BEAM job.
 repo_log = false
 
-# The application's typed sink workers flush on SystemsClock. Every test that
-# drives the clock steps through each of their flushes, so they flush once a
-# second instead of every 50 ms; a test that needs a fast flush starts its own
-# worker with :flush_ms.
-config :salix_analytics, typed_sink_flush_ms: 1_000
+# The application's typed sink workers flush on SystemsClock. In tests they
+# default to `SalixAnalytics.Sink.Noop` (suites testing ClickHouse delivery
+# configure their own worker or `:typed_sink`) and flush once a minute instead
+# of every second, avoiding `:econnrefused` HTTP churn and redundant clock
+# wakeups across long virtual-clock advances.
+config :salix_analytics,
+  typed_sink: SalixAnalytics.Sink.Noop,
+  typed_sink_flush_ms: 60_000
 
 # A test database's now() follows a manual SystemsClock (SystemsRuntime.DbClock).
 config :systems_clock,

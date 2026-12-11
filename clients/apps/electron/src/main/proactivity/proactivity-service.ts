@@ -10,13 +10,12 @@
 // account, workspace, exclusions, the sensor connection) moves it, aborts the in-flight cloud call, and a decision
 // that started under an older epoch neither sends nor shows anything.
 import {
+  offProactivityState,
   PROACTIVITY_MAX_BLOCKED_APPS,
   PROACTIVITY_MAX_BLOCKED_WINDOW_PATTERNS,
   type ProactivitySettings,
   type ProactivityState,
 } from "@comma/native-bridge";
-
-import { extname } from "node:path";
 
 import type { MainClock } from "../clock";
 import {
@@ -27,7 +26,15 @@ import {
   type DismissKey,
   type PersistedGovernance,
 } from "./arbiter-and-governance";
-import type { FileCardHostEvent, FileCardShow } from "./file-card-host-bridge";
+import type {
+  FileCardHostEvent,
+  FileCardPlacement,
+  FileCardShow,
+  ProactiveProposalsShow,
+  ProposalActionEvent,
+  ProposalClosedEvent,
+  ProposalsHeldEvent,
+} from "./file-card-host-bridge";
 import {
   isThumbnailCandidate,
   type SpotlightProbe,
@@ -37,8 +44,8 @@ import {
 import { fileMatchesTargets, parseFileMention } from "./file-target";
 import { HotFilePool, type HotFileSource } from "./hot-file-pool";
 import {
-  kindContradicts,
   LaneFEngine,
+  T1_BUDGET_MS,
   type FileDecidePort,
   type LaneFDecision,
 } from "./lane-f-engine";
@@ -53,13 +60,18 @@ import {
 } from "./safe-paste-and-toctou";
 import {
   ALLOWED_COMPOSER_BUNDLE_IDS,
+  anchorVetoed,
+  BROWSER_BUNDLE_IDS,
   BULK_PASTE_CHARS,
   ContextTracker,
+  hasHardRefusal,
   hardVeto,
-  hasNegativeIntent,
-  isTextEligibleForFileSuggestion,
   inputTextHash,
+  laneFEntry,
   looksLikeBulkPaste,
+  MAIL_BUNDLE_IDS,
+  MAX_TEXT_CHARS,
+  MIN_TEXT_CHARS,
   peerHash,
   scopeKey,
   stableTextDelayMs,
@@ -72,6 +84,9 @@ import {
   type SensorSession,
 } from "./sensor-bridge";
 import type { MainToSensor, SensorFocus, SensorToMain } from "./sensor-protocol";
+import { WorkingSet } from "./working-set";
+import type { PrewarmedFile } from "./spotlight-prewarm";
+import type { AnchorObservation } from "./anchor-trigger";
 
 /** The epochs a file event arrived under; null when it arrived while nothing may enter the pool. */
 type AdmissionStamp = { authEpoch: number; policyEpoch: number } | null;
@@ -96,6 +111,59 @@ export interface ProactivityProvider {
   }): Promise<{ ok: boolean; pausedByUser: boolean }>;
 }
 
+/**
+ * Lanes T and R's view of the sensor (tr-orchestrator.ts): where the person is (the focused window and, when no
+ * privacy veto applies, the anchor URL the sensor read), that the clipboard changed, and whether the sensor runs.
+ */
+export interface AnchorObserver {
+  focus(observation: AnchorObservation): void;
+  /** A window's frame changed while it was tracked for the rows (optional). */
+  windowMoved?(windowId: number, frame: NonNullable<AnchorObservation["frame"]>): void;
+  /** A privacy veto: a locked, inactive or shared screen, or a focus a privacy veto covers (`anchorVetoed`). */
+  privacyVeto(): void;
+  clipboard(): void;
+  sensorRunning(running: boolean): void;
+}
+
+/** What the app gets while Proactivity cannot run here or the server's flag is off: the off state, and every action refused. */
+export const unavailableProactivityProvider: ProactivityProvider = {
+  state: async () => offProactivityState,
+  unmuteApp: async () => ({ ok: false }),
+  resetCooldowns: async () => ({ ok: false }),
+  openAccessibilityPermission: async () => ({ opened: false }),
+  pickExcludedApp: async () => null,
+  setPaused: async () => ({ ok: false, pausedByUser: false }),
+  previewFileCard: async () => ({ shown: false }),
+};
+
+/**
+ * The one gate between the app (the native bridge's `proactivity.*`) and the service: each call goes to `live` only
+ * while the server's flag is on for the account (`featureEnabled`), else to `unavailableProactivityProvider`, so
+ * nothing the app does while it is off reads or changes anything (mutes, pause, cooldowns, a preview, a permission).
+ */
+export function gatedProactivityProvider(
+  live: (ProactivityProvider & { readonly featureEnabled: boolean }) | undefined
+): ProactivityProvider {
+  const gate = <K extends keyof ProactivityProvider>(key: K): ProactivityProvider[K] =>
+    ((input: Parameters<ProactivityProvider[K]>[0]) => {
+      const provider: ProactivityProvider = live?.featureEnabled
+        ? live
+        : unavailableProactivityProvider;
+      return Reflect.apply(provider[key], provider, [input]) as ReturnType<
+        ProactivityProvider[K]
+      >;
+    }) as ProactivityProvider[K];
+  return {
+    state: gate("state"),
+    unmuteApp: gate("unmuteApp"),
+    resetCooldowns: gate("resetCooldowns"),
+    openAccessibilityPermission: gate("openAccessibilityPermission"),
+    pickExcludedApp: gate("pickExcludedApp"),
+    setPaused: gate("setPaused"),
+    previewFileCard: gate("previewFileCard"),
+  };
+}
+
 /** A running sensor as the service sees it (`SensorProcess` in production). */
 export interface SensorHandle {
   start(): Promise<void>;
@@ -105,11 +173,32 @@ export interface SensorHandle {
 
 /** The card host as the service sees it (`FileCardHostBridge` in production). */
 export interface FileCardHostLike {
-  show(card: Omit<FileCardShow, "type">): void;
-  reposition(cardId: string, anchorRect: FileCardShow["anchorRect"]): void;
+  show(card: Omit<FileCardShow, "type">, options?: { deadlineMonoMs?: number }): void;
+  reposition(
+    cardId: string,
+    anchorRect: FileCardShow["anchorRect"],
+    placement?: FileCardPlacement
+  ): void;
   updateMode(cardId: string, primaryActionLabel: string, notice: string): void;
   hide(cardId: string, options?: { immediate?: boolean }): void;
+  showProposals(proposals: Omit<ProactiveProposalsShow, "type">): void;
+  repositionProposals(
+    anchorRect: FileCardShow["anchorRect"],
+    targetWindowNumber: number
+  ): void;
+  hideProposals(options?: { immediate?: boolean }): void;
   quit(): void;
+}
+
+/** Lanes R and T's end of the card host (tr-orchestrator.ts): the reader's actions on a row, and rows gone with it. */
+export interface ProposalOverlayListener {
+  action(event: ProposalActionEvent): void;
+  /** A row's time ran out on the card host, which took it down. */
+  closed?(event: ProposalClosedEvent): void;
+  /** The pointer holds rows on the card host (their time left once let go). */
+  held?(event: ProposalsHeldEvent): void;
+  /** The host went away with the rows it showed. */
+  lost(): void;
 }
 
 export interface ProactivityServiceDeps {
@@ -132,12 +221,19 @@ export interface ProactivityServiceDeps {
     onFile: (path: string, source: HotFileSource, stamp: AdmissionStamp) => void,
     stamp: () => AdmissionStamp
   ) => (() => void) & { reset?(): void };
+  /**
+   * Reads Spotlight's record of the files used lately once (`spotlight-prewarm.ts`), in the background, when the
+   * service asks (`#prewarmIfDue`): `onFile` gets each file once, one after another, and is awaited. `stop` ends it;
+   * `done` settles when it has ended, stopped or not.
+   */
+  prewarmFiles?: (onFile: (file: PrewarmedFile) => Promise<void>) => {
+    stop: () => void;
+    done: Promise<void>;
+  };
   /** Asks macOS for the Computer Use helper's Accessibility grant only (never Screen Recording). */
   openAccessibilityPermission: () => Promise<boolean>;
   /** The macOS app chooser for Settings' excluded apps. */
   pickApp?: () => Promise<{ bundleId: string; appName: string } | null>;
-  /** Folds the Notch's R/T proposal when lane F takes the screen. */
-  collapseNotch: () => void;
   /** Copies a file for the card's Copy when the sensor cannot (Electron's clipboard). */
   copyFileFallback?: (path: string) => Promise<boolean>;
   publish: (state: ProactivityState) => void;
@@ -155,6 +251,16 @@ export interface ProactivityServiceDeps {
   sampleThumbnail?: () => string | null;
 }
 
+/**
+ * The Mac's state until this sensor connection reports it: as if locked, so nothing of a frame is read or kept and
+ * nothing is admitted, sent or shown. Not screen sharing, so Settings does not flash a share pause at start.
+ */
+const ENVIRONMENT_UNREPORTED: DeviceEnvironment = {
+  locked: true,
+  sessionActive: false,
+  screenSharing: false,
+};
+
 /** How many times Main starts a sensor that went away before it stays in `error`. */
 const MAX_SENSOR_RESTARTS = 3;
 const SENSOR_RESTART_DELAY_MS = 5_000;
@@ -162,6 +268,14 @@ const SENSOR_RESTART_DELAY_MS = 5_000;
 export const SENSOR_STABLE_MS = 30_000;
 /** A suggestion leaves by itself after this long without the pointer on it (the host times it). */
 export const CARD_AUTO_DISMISS_MS = 10_000;
+/**
+ * The same file shown again in the same window this soon after the card that was charged for it is the same
+ * interruption (a one-off failed read withdrew it, or it timed out while the person kept writing): it costs no daily
+ * budget. Measured from that charged card, so an endless run of re-shows is not free.
+ */
+export const REPEAT_SHOW_FREE_MS = 60_000;
+/** Charged cards remembered for REPEAT_SHOW_FREE_MS at most, this many at most (the oldest go first). */
+const MAX_CHARGED_REMEMBERED = 64;
 /** Settings' preview card does the same after this long. */
 export const PREVIEW_AUTO_DISMISS_MS = 8_000;
 /** How long Main waits for the host to say a card is on screen before it lets the card go. */
@@ -180,34 +294,74 @@ interface VisibleCard {
   shown: boolean;
   /** When the text settled and when its last key came, for the honest latencies. */
   settledAtMs: number;
+  deadlineMonoMs?: number | undefined;
   lastKeyAtMs: number;
   anchorRect: FileCardShow["anchorRect"];
+  placement?: FileCardPlacement | undefined;
   cancelTimer?: (() => void) | undefined;
+}
+
+/** The ranker's own pool (`#recallPool`): at most this many files (a 500-path warm-up and the documents in front). */
+export const RECALL_POOL_MAX_ENTRIES = 800;
+export const RECALL_POOL_MAX_BYTES = 1024 * 1024;
+
+/**
+ * Folders whose files macOS asks the person about before an app reads one: Desktop, Documents, iCloud Drive and other
+ * volumes. Downloads is no such folder here: Main already reads it (`file-intent-watchers.ts`).
+ */
+export function inAskingFolder(path: string, homeDirectory: string) {
+  return [
+    `${homeDirectory}/Desktop/`,
+    `${homeDirectory}/Documents/`,
+    `${homeDirectory}/Library/Mobile Documents/`,
+    "/Volumes/",
+  ].some((folder) => path.startsWith(folder));
 }
 
 export class ProactivityService implements ProactivityProvider {
   readonly #deps: ProactivityServiceDeps;
   readonly #clock: MainClock;
   readonly #pool: HotFilePool;
+  /**
+   * Files only the ranker (T1) reads: a window's document in any app that is no composer, and Spotlight's 30-day
+   * record. Kept apart so that `#pool`, which the local (T0) answer reads, holds what it always held.
+   */
+  readonly #recallPool: HotFilePool;
   readonly #governance: ProactivityGovernance;
   readonly #telemetry: ProactivityTelemetry;
   readonly #engine: LaneFEngine;
+  /** What was in front lately (memory only; cleared with the pool). */
+  readonly #workingSet: WorkingSet;
   readonly #arbiter: ActiveProposalArbiter;
   readonly #tracker = new ContextTracker();
   readonly #adapters: readonly PasteAdapter[];
   readonly #realpath: (path: string) => Promise<string | null>;
   #settings: ProactivitySettings | undefined;
+  /** The server's Proactivity flag for the signed-in account; see `setFeatureEnabled`. Off until it says so. */
+  #featureEnabled = false;
+  /** Each charged card's file and window (with the account) → when it was charged, kept for REPEAT_SHOW_FREE_MS. */
+  readonly #charged = new Map<string, number>();
   #paused = false;
+  #anchorObserver: AnchorObserver | undefined;
+  #proposalListener: ProposalOverlayListener | undefined;
+  /** Lanes R and T's rows are up in the card host. */
+  #proposalsUp = false;
+  /** The window the rows sit beside (tracked by the sensor while they are up), and where it was. */
+  #proposalWindow: number | undefined;
+  #proposalRect: FileCardShow["anchorRect"] | undefined;
   #sensor: SensorHandle | undefined;
   #cardHost: FileCardHostLike | undefined;
   #stopWatchers: ((() => void) & { reset?(): void }) | undefined;
+  /**
+   * Spotlight's warm-up is due: at start, and again whenever the pool only the ranker reads is emptied or a batch
+   * missed files (`#prewarmIfDue`).
+   */
+  #prewarmDue = true;
+  /** The warm-up batch running, bound to the account it started under. At most one at a time. */
+  #prewarm: { authEpoch: number; missed: boolean; stop: () => void } | undefined;
   #status: ProactivityState["sensorStatus"] = "off";
   #accessibilityGranted = false;
-  #environment: DeviceEnvironment = {
-    locked: false,
-    sessionActive: true,
-    screenSharing: false,
-  };
+  #environment: DeviceEnvironment = ENVIRONMENT_UNREPORTED;
   #lastFocus: SensorFocus | undefined;
   #lastText = "";
   #lastChangeAtMs = 0;
@@ -246,6 +400,13 @@ export class ProactivityService implements ProactivityProvider {
       homeDirectory: deps.homeDirectory,
       tmpDirectories: deps.tmpDirectories ?? [],
     });
+    this.#recallPool = new HotFilePool({
+      clock: deps.clock,
+      homeDirectory: deps.homeDirectory,
+      tmpDirectories: deps.tmpDirectories ?? [],
+      maxEntries: RECALL_POOL_MAX_ENTRIES,
+      maxBytes: RECALL_POOL_MAX_BYTES,
+    });
     this.#governance = new ProactivityGovernance(deps.clock, (state) =>
       deps.governanceStore?.save(state)
     );
@@ -259,9 +420,11 @@ export class ProactivityService implements ProactivityProvider {
       })
       .catch(() => undefined);
     this.#telemetry = new ProactivityTelemetry(deps.clock);
+    this.#workingSet = new WorkingSet(deps.clock);
     this.#engine = new LaneFEngine({
       clock: deps.clock,
       pool: this.#pool,
+      recallPool: this.#recallPool,
       statProbe: deps.statProbe,
       spotlight: deps.spotlight,
       fileDecide: deps.fileDecide,
@@ -269,9 +432,9 @@ export class ProactivityService implements ProactivityProvider {
       telemetry: this.#telemetry,
       homeDirectory: deps.homeDirectory,
       realpath: this.#realpath,
+      workingSet: this.#workingSet,
     });
     this.#arbiter = new ActiveProposalArbiter({
-      collapseNotch: deps.collapseNotch,
       hideFileCard: () => this.#hideCard("explicit_surface", { immediate: true }),
     });
     this.#adapters = deps.pasteAdapters ?? DEFAULT_PASTE_ADAPTERS;
@@ -301,6 +464,7 @@ export class ProactivityService implements ProactivityProvider {
   #policyAllows() {
     const settings = this.#settings;
     return (
+      this.#featureEnabled &&
       !!settings?.sensorEnabled &&
       (settings.fileLocalMatchEnabled || settings.fileCloudRankEnabled) &&
       !this.#paused &&
@@ -359,6 +523,7 @@ export class ProactivityService implements ProactivityProvider {
     )
       this.#configureSensor();
     this.#publish();
+    this.#prewarmIfDue();
   }
 
   /**
@@ -370,7 +535,7 @@ export class ProactivityService implements ProactivityProvider {
     // Only the latest call may commit a state: one that waited on a stop while a newer one ran writes nothing.
     const seq = ++this.#lifecycleSeq;
     const settings = this.#settings;
-    if (!settings?.sensorEnabled || this.#paused) {
+    if (!this.#featureEnabled || !settings?.sensorEnabled || this.#paused) {
       if (this.#sensor) await this.#stop({ keepPause: true });
       else this.#status = "off";
       return;
@@ -385,6 +550,33 @@ export class ProactivityService implements ProactivityProvider {
     if (!this.#sensor) await this.#start();
   }
 
+  /**
+   * The server's Proactivity feature flag for the signed-in account (`proactivityEnabled` of the client core's
+   * workspace list). While it is off, nothing of Proactivity runs whatever Settings say: no sensor process and no
+   * card host, turning it off stops what runs, and the app sees only the off state. The app's own actions are refused
+   * before they reach the service (`gatedProactivityProvider`). Turned on, Settings decide.
+   */
+  async setFeatureEnabled(enabled: boolean) {
+    if (enabled === this.#featureEnabled) return;
+    this.#featureEnabled = enabled;
+    this.#invalidate();
+    if (!enabled) {
+      this.#hideCard("feature_off", { immediate: true });
+      // Lanes T and R's rows go with the card host, at once.
+      if (this.#proposalsUp) this.hideProposals({ immediate: true });
+      this.#cardHost?.quit();
+      this.#cardHost = undefined;
+    }
+    await this.#syncSensorLifecycle();
+    this.#publish();
+    this.#prewarmIfDue();
+  }
+
+  /** Whether the server's Proactivity flag is on for the account (see `setFeatureEnabled`). */
+  get featureEnabled() {
+    return this.#featureEnabled;
+  }
+
   /** REQ-ARCH-03: another account or workspace. Drops the pool, in-flight decisions, the card and every dismissal. */
   authorizationChanged() {
     this.#invalidate();
@@ -393,11 +585,15 @@ export class ProactivityService implements ProactivityProvider {
     this.#hideCard("auth_changed", { immediate: true });
     this.#governance.bumpAuthEpoch();
     this.#pool.clear();
+    this.#recallPool.clear();
+    this.#cutPrewarm();
+    this.#workingSet.clear();
     this.#engine.reset();
     this.#tracker.reset();
     this.#lastFocus = undefined;
     this.#lastText = "";
     this.#publish();
+    this.#prewarmIfDue();
   }
 
   /** The signed-in account (its session id) and workspace; any change is a new authorization epoch. */
@@ -422,9 +618,74 @@ export class ProactivityService implements ProactivityProvider {
     this.#arbiter.setExplicit(surface, active);
   }
 
-  /** The Notch shows (or stopped showing) an R or T proposal. */
-  setNotchProposalVisible(visible: boolean) {
-    this.#arbiter.setNotchProposalVisible(visible);
+  /** The one arbiter of lane F and lanes R and T's proposal rows (REQ-GOV-01). */
+  get arbiter() {
+    return this.#arbiter;
+  }
+
+  /** Lanes R and T's rows, beside the focused window, in the card host lane F's card uses (one at a time each). */
+  showProposals(proposals: Omit<ProactiveProposalsShow, "type">) {
+    this.#proposalsUp = true;
+    this.#proposalRect = proposals.anchorRect;
+    this.#trackWindow(
+      proposals.targetWindowNumber > 0 ? proposals.targetWindowNumber : undefined
+    );
+    this.#host().showProposals({
+      ...proposals,
+      appearance: this.#deps.appearance?.() ?? proposals.appearance,
+    });
+  }
+
+  hideProposals({ immediate = false }: { immediate?: boolean } = {}) {
+    if (!this.#proposalsUp) return;
+    this.#proposalsUp = false;
+    this.#trackWindow(undefined);
+    this.#cardHost?.hideProposals({ immediate });
+  }
+
+  /** The sensor follows the rows' window while they are up (one window at a time), and stops with them. */
+  #trackWindow(windowId: number | undefined) {
+    if (windowId === this.#proposalWindow) return;
+    this.#proposalWindow = windowId;
+    this.#sensor?.session?.send(
+      windowId === undefined
+        ? { type: "untrack_window" }
+        : { type: "track_window", windowId }
+    );
+  }
+
+  /**
+   * The rows' window moved or was resized (a drag, as it happens): the rows move with it, geometry only; nothing of
+   * their content or their showing changes. Lanes R and T hear it too, for the next rows they write.
+   */
+  #onWindowGeometry(message: Extract<SensorToMain, { type: "window_geometry" }>) {
+    if (!message.frame) return;
+    this.#anchorObserver?.windowMoved?.(message.windowId, message.frame);
+    if (!this.#proposalsUp || message.windowId !== this.#proposalWindow) return;
+    const rect = this.#proposalRect;
+    if (
+      rect &&
+      rect.x === message.frame.x &&
+      rect.y === message.frame.y &&
+      rect.width === message.frame.width &&
+      rect.height === message.frame.height
+    )
+      return;
+    this.#proposalRect = message.frame;
+    this.#cardHost?.repositionProposals(message.frame, message.windowId);
+  }
+
+  /** Lanes R and T hear the reader's actions on their rows through this (one listener). */
+  setProposalListener(listener: ProposalOverlayListener | undefined) {
+    this.#proposalListener = listener;
+  }
+
+  /** Lanes T and R follow the sensor through this (one observer). */
+  setAnchorObserver(observer: AnchorObserver | undefined) {
+    this.#anchorObserver = observer;
+    observer?.sensorRunning(
+      this.#status !== "off" && this.#status !== "starting" && this.#status !== "error"
+    );
   }
 
   async close() {
@@ -432,6 +693,7 @@ export class ProactivityService implements ProactivityProvider {
   }
 
   async #start() {
+    this.#environment = ENVIRONMENT_UNREPORTED;
     this.#status = "starting";
     this.#publish();
     const sensor = this.#deps.createSensor(this.#sensorEvents(), () => {
@@ -468,20 +730,27 @@ export class ProactivityService implements ProactivityProvider {
     this.#hideCard("sensor_off", { immediate: true });
     this.#cardHost?.quit();
     this.#cardHost = undefined;
+    this.#proposalsUp = false;
+    this.#proposalWindow = undefined;
     this.#stopWatchers?.();
     this.#stopWatchers = undefined;
     const sensor = this.#sensor;
     this.#sensor = undefined;
     this.#governance.bumpAuthEpoch();
     this.#pool.clear();
+    this.#recallPool.clear();
+    this.#cutPrewarm();
+    this.#workingSet.clear();
     this.#engine.reset();
     this.#tracker.reset();
     this.#lastFocus = undefined;
     this.#lastText = "";
     this.#clipboardChangeCount = null;
+    this.#environment = ENVIRONMENT_UNREPORTED;
     this.#status = "off";
     this.#restarts = 0;
     if (!keepPause) this.#paused = false;
+    this.#anchorObserver?.sensorRunning(false);
     this.#publish();
     await sensor?.stop();
   }
@@ -494,6 +763,7 @@ export class ProactivityService implements ProactivityProvider {
         this.#accessibilityGranted = message.accessibilityGranted;
         this.#status = this.#runningStatus();
         this.#configureSensor();
+        this.#anchorObserver?.sensorRunning(true);
         // Only a sensor that stays up clears the restart count, so a sensor that dies at once cannot restart forever.
         const sensor = this.#sensor;
         this.#cancelStable?.();
@@ -501,10 +771,13 @@ export class ProactivityService implements ProactivityProvider {
           if (this.#sensor === sensor && sensor?.session) this.#restarts = 0;
         });
         this.#publish();
+        this.#prewarmIfDue();
       },
       focus: (focus) => this.#onFocus(focus),
+      focusMoved: (message) => this.#onFocusMoved(message.focusChangeEpoch),
       clipboard: (message) => this.#onClipboard(message),
       environment: (message) => this.#onEnvironment(message),
+      windowGeometry: (message) => this.#onWindowGeometry(message),
       closed: () => this.#onSensorClosed(),
     };
   }
@@ -512,10 +785,18 @@ export class ProactivityService implements ProactivityProvider {
   #onSensorClosed() {
     const sensor = this.#sensor;
     if (!sensor || !this.#settings?.sensorEnabled) return;
+    // If disconnect interrupted a pending debounce before it evaluated, clear eligibility dedupe so reconnecting
+    // with the same focus and text still evaluates once; completed/abstained frames stay deduped while full focus
+    // identity (including sensor focusChangeEpoch) matches (a restarted sensor resetting focusChangeEpoch to 0 is
+    // treated as a new focus identity by ContextTracker).
+    const hadPendingDebounce = this.#cancelDebounce !== undefined;
     this.#invalidate();
+    if (hadPendingDebounce) this.#latestFocusEligible = false;
+    this.#environment = ENVIRONMENT_UNREPORTED;
     this.#cancelStable?.();
     this.#cancelStable = undefined;
     this.#hideCard("sensor_closed", { immediate: true });
+    this.#anchorObserver?.sensorRunning(false);
     this.#status = "error";
     this.#publish();
     if (this.#restarts >= MAX_SENSOR_RESTARTS) return;
@@ -560,14 +841,22 @@ export class ProactivityService implements ProactivityProvider {
     this.#environment = next;
     this.#accessibilityGranted = message.accessibilityGranted;
     this.#arbiter.setExplicit("computer_use", message.computerUseActive);
+    if (next.locked || !next.sessionActive || next.screenSharing)
+      this.#anchorObserver?.privacyVeto();
     if (changed) this.#invalidate();
     if (!this.#policyAllows()) this.#hideCard("environment", { immediate: true });
     if (this.#status !== "off" && this.#status !== "starting")
       this.#status = this.#runningStatus();
     this.#publish();
+    this.#prewarmIfDue();
   }
 
   #onClipboard(message: Extract<SensorToMain, { type: "clipboard" }>) {
+    if (
+      this.#clipboardChangeCount !== null &&
+      this.#clipboardChangeCount !== message.changeCount
+    )
+      this.#anchorObserver?.clipboard();
     this.#clipboardChangeCount = message.changeCount;
     const stamp = this.#admissionStamp();
     const edge = this.#lastFocus?.app?.bundleId;
@@ -592,18 +881,108 @@ export class ProactivityService implements ProactivityProvider {
     path: string,
     source: HotFileSource,
     edge: string | undefined,
-    stamp: AdmissionStamp
-  ) {
-    if (!stamp) return;
+    stamp: AdmissionStamp,
+    {
+      recallOnly = false,
+      ...dates
+    }: {
+      openedAtMs?: number | undefined;
+      modifiedAtMs?: number | undefined;
+      /** Into the pool only the ranker reads (`#recallPool`). */
+      recallOnly?: boolean;
+    } = {}
+  ): Promise<"offered" | "unresolved" | "dropped"> {
+    if (!stamp) return "dropped";
     const canonical = await this.#realpath(path);
     if (
-      !canonical ||
       stamp.policyEpoch !== this.#policyEpoch ||
       stamp.authEpoch !== this.#governance.authEpoch ||
       !this.#policyAllows()
     )
-      return;
-    this.#pool.admit({ path: canonical, source, sourceEdge: edge });
+      return "dropped";
+    if (!canonical) return "unresolved";
+    (recallOnly ? this.#recallPool : this.#pool).admit({
+      path: canonical,
+      source,
+      sourceEdge: edge,
+      ...dates,
+    });
+    if (source === "ax_document")
+      this.#workingSet.observeFront({ kind: "file", key: canonical }, edge ?? null);
+    if (source === "clipboard_file_url") this.#workingSet.noteClipboard(canonical);
+    return "offered";
+  }
+
+  /**
+   * Starts Spotlight's warm-up when one is due and files may enter the pool now (`#admissionStamp`). Called wherever
+   * the policy may have come to allow it (the sensor's hello, settings, the account, the environment, the feature
+   * flag) and when a batch ends, stopped or not. At most one batch runs; it is bound to the account it started under
+   * and stops at a switch. Each file enters under the stamp of its own moment, as a watcher's event does, into the
+   * pool only the ranker reads. A batch that missed a file for the policy, or was stopped, leaves the warm-up due.
+   */
+  #prewarmIfDue() {
+    const start = this.#deps.prewarmFiles;
+    if (!start || !this.#prewarmDue || this.#prewarm) return;
+    const begun = this.#admissionStamp();
+    if (!begun) return;
+    this.#prewarmDue = false;
+    const batch = { authEpoch: begun.authEpoch, missed: false, stop: () => {} };
+    this.#prewarm = batch;
+    const admit = async (file: PrewarmedFile) => {
+      const dates = { openedAtMs: file.openedAtMs, modifiedAtMs: file.modifiedAtMs };
+      // A focus leaving an eligible box moves the policy epoch while the policy still allows: one more try.
+      for (let tries = 0; tries < 2; tries++) {
+        if (batch.authEpoch !== this.#governance.authEpoch) {
+          batch.missed = true;
+          batch.stop();
+          return;
+        }
+        const outcome = await this.#admit(
+          file.path,
+          "spotlight_recent",
+          "spotlight_recent",
+          this.#admissionStamp(),
+          { ...dates, recallOnly: true }
+        );
+        if (outcome !== "dropped") return;
+        if (!this.#policyAllows()) break;
+      }
+      batch.missed = true;
+    };
+    const running = start(admit);
+    batch.stop = running.stop;
+    void running.done
+      .catch(() => undefined)
+      .then(() => {
+        if (this.#prewarm !== batch) return;
+        this.#prewarm = undefined;
+        if (batch.missed) this.#prewarmDue = true;
+        this.#prewarmIfDue();
+      });
+  }
+
+  /** The pool only the ranker reads was emptied: the batch running stops, and the warm-up is due again. */
+  #cutPrewarm() {
+    this.#prewarmDue = true;
+    if (!this.#prewarm) return;
+    this.#prewarm.missed = true;
+    this.#prewarm.stop();
+  }
+
+  /**
+   * The focus left the card's element (the sensor saw it before reading the new one): the card goes in the same
+   * message, and the decision in flight with it. The full focus that follows judges the new place.
+   */
+  #onFocusMoved(focusChangeEpoch: number) {
+    if (!this.#sensor) return;
+    this.#cancelInFlightDecision();
+    const card = this.#card;
+    if (
+      card &&
+      !card.preview &&
+      card.binding.focusAtShow.focusChangeEpoch !== focusChangeEpoch
+    )
+      this.#hideCard("context_changed", { immediate: true });
   }
 
   #onFocus(raw: SensorFocus) {
@@ -619,10 +998,41 @@ export class ProactivityService implements ProactivityProvider {
     // text, document or page.
     const veto = hardVeto(raw, this.#environment, this.#vetoSettings());
     const focus = veto ? withoutContent(raw) : raw;
+    // Lanes T and R see the window and its anchor URL (never its text), or only that a privacy veto is in force.
+    const privacyVetoed = anchorVetoed(raw, this.#environment, this.#vetoSettings());
+    if (privacyVetoed) this.#anchorObserver?.privacyVeto();
+    else
+      this.#anchorObserver?.focus({
+        windowId: raw.window?.windowId ?? null,
+        url: raw.window?.anchorUrl ?? null,
+        frame: raw.window?.frame ?? null,
+      });
     const wasEligible = this.#latestFocusEligible;
     this.#latestFocusEligible = veto === null;
     // A focus that stops being eligible (another field, a tiny box, a veto) ends whatever was in flight for it.
     if (wasEligible && veto) this.#invalidate();
+    // Any app's window may show a local document (Preview, Keynote, an editor): lane F's pool and the working set take
+    // its path when only a composer check stopped the focus, never under a privacy veto. Its stamp is taken after the
+    // invalidation above, so leaving a composer for that window keeps the window's document.
+    const documentPath = privacyVetoed ? null : (raw.window?.documentPath ?? null);
+    // A composer's document enters the pool as it always did; any other app's, only the ranker's pool.
+    if (documentPath && raw.app)
+      void this.#admit(
+        documentPath,
+        "ax_document",
+        raw.app.bundleId,
+        this.#admissionStamp(),
+        {
+          recallOnly: veto !== null,
+        }
+      );
+    else if (!privacyVetoed) {
+      const anchor = raw.window?.anchorUrl;
+      this.#workingSet.observeFront(
+        anchor ? { kind: "anchor", key: anchor } : null,
+        raw.app?.bundleId ?? null
+      );
+    }
     const previousText = this.#lastText;
     this.#lastFocus = focus;
     const contextChanged = this.#tracker.observe(focus);
@@ -638,13 +1048,6 @@ export class ProactivityService implements ProactivityProvider {
         : looksLikeBulkPaste(previousText, text))
     )
       this.#localOnlyEpoch = this.#tracker.epoch;
-    if (!veto && focus.window?.documentPath && focus.app)
-      void this.#admit(
-        focus.window.documentPath,
-        "ax_document",
-        focus.app.bundleId,
-        this.#admissionStamp()
-      );
 
     if (!veto) this.#latestAnchor = focus.element?.frame ?? undefined;
     // Only a new context, a new text or a box that just became eligible starts a new decision; a frame that only
@@ -662,36 +1065,46 @@ export class ProactivityService implements ProactivityProvider {
         this.#hideCard(contextChanged ? "context_changed" : "vetoed", {
           immediate: true,
         });
-      else if (hasNegativeIntent(text))
+      else if (hasHardRefusal(text))
         this.#hideCard("intent_changed", { immediate: true });
-      else if (!cardFitsText(card.binding.fileName, text))
+      // A ranked card stays only through spacing and punctuation: any other edit, an added clause included ("，等审批
+      // 通过以后"), may change what the ranker judged, so the card goes and the settled text is judged again.
+      else if (card.via === "T1") {
+        if (
+          substance(text) !== substance(card.binding.focusAtShow.element?.value ?? "")
+        )
+          this.#hideCard("text_changed", { immediate: true });
+        else this.#follow(card, focus);
+      } else if (!cardFitsText(card.binding.fileName, text))
         this.#hideCard("target_changed", { immediate: true });
       else this.#follow(card, focus);
     }
     if (!newMoment || veto || !this.#policyAllows()) return;
-    if (!isTextEligibleForFileSuggestion(text)) return;
     if (this.#card && !this.#card.preview) return;
+    const entry = laneFEntry(text);
+    if (entry.kind === "length") return;
     const lastKeyAtMs = this.#lastChangeAtMs;
     this.#cancelDebounce = this.#clock.setTimer(stableTextDelayMs(focus), () => {
       this.#cancelDebounce = undefined;
-      void this.#evaluate(focus, lastKeyAtMs);
+      if (entry.kind === "evaluate") void this.#evaluate(focus, lastKeyAtMs);
+      else if (this.#policyAllows()) this.#telemetry.funnel("hard_refusal");
     });
   }
 
   /** The same box grew or its window moved: the card moves along, with no new entrance and no new budget. */
   #follow(card: VisibleCard, focus: SensorFocus) {
-    const frame = focus.element?.frame;
-    if (!frame) return;
-    const was = card.anchorRect;
+    const box = focus.element?.frame;
+    if (!box) return;
+    const placement = cardPlacementFor(focus.app?.bundleId, focus.element);
+    const frame = placement ? withinWindow(box, focus.window?.frame) : box;
     if (
-      was.x === frame.x &&
-      was.y === frame.y &&
-      was.width === frame.width &&
-      was.height === frame.height
+      sameRect(card.anchorRect, frame) &&
+      sameRect(card.placement?.avoidRect ?? null, placement?.avoidRect ?? null)
     )
       return;
     card.anchorRect = frame;
-    this.#cardHost?.reposition(card.binding.cardId, frame);
+    card.placement = placement;
+    this.#cardHost?.reposition(card.binding.cardId, frame, placement);
   }
 
   #vetoSettings() {
@@ -725,6 +1138,7 @@ export class ProactivityService implements ProactivityProvider {
     if (!settings || !app || !element?.frame || windowId == null) return;
     const text = element.value ?? "";
     const settledAtMs = this.#clock.now();
+    const settledAtMonoMs = this.#clock.monotonicNowMs?.() ?? settledAtMs;
     const guard = this.#currentGuard();
     const policyEpoch = this.#policyEpoch;
     const seq = this.#decisionSeq;
@@ -753,12 +1167,15 @@ export class ProactivityService implements ProactivityProvider {
     }
     const key = scopeKey(focus, guard.authEpoch, guard.contextEpoch);
     const peer = peerHash(focus);
+    const entry = laneFEntry(text);
+    if (entry.kind !== "evaluate") return;
     const decision = await this.#engine.decide({
       text,
       appBundleId: app.bundleId,
       placeLabels: [app.bundleId],
       scopeKey: key,
       settledAtMs,
+      settledAtMonoMs,
       guard,
       isGuardCurrent: current,
       isDismissed: (path) =>
@@ -767,6 +1184,7 @@ export class ProactivityService implements ProactivityProvider {
           appBundleId: app.bundleId,
           peerHash: peer,
           canonicalPath: path,
+          windowId,
         }),
       localOnly: this.#localOnlyEpoch === guard.contextEpoch,
       localMatchEnabled: settings.fileLocalMatchEnabled,
@@ -786,12 +1204,28 @@ export class ProactivityService implements ProactivityProvider {
     if (decision.via !== "T1" && !this.#settings?.fileLocalMatchEnabled) return;
     const { candidate } = decision;
     const isImage = isThumbnailCandidate(candidate.file.ext);
-    const thumbnail = isImage ? await this.#deps.thumbnail(candidate.file.path) : null;
+    // A thumbnail reads the image. Reading a file in a folder macOS protects asks the person for that folder (even
+    // after `access` said yes, measured on macOS 27), so only a file the person just made, copied or downloaded gets
+    // one there; anywhere else, as before.
+    const readable =
+      candidate.file.tier === "T0" ||
+      !inAskingFolder(candidate.file.path, this.#deps.homeDirectory);
+    const thumbnail =
+      isImage && readable ? await this.#deps.thumbnail(candidate.file.path) : null;
+    if (
+      decision.via === "T1" &&
+      (this.#clock.monotonicNowMs?.() ?? this.#clock.now()) - settledAtMonoMs >
+        T1_BUDGET_MS
+    ) {
+      this.#telemetry.outcome("abstained", { reason: "t1_late" });
+      return;
+    }
     const dismissKey = {
       authEpoch: guard.authEpoch,
       appBundleId: app.bundleId,
       peerHash: peer,
       canonicalPath: candidate.file.path,
+      windowId,
     };
     // The one gate right before the card goes up, after every await: the same decision, the same policy, an
     // eligible focus, no card, not dismissed, and the day's budget and the app's mute still allow it.
@@ -809,6 +1243,10 @@ export class ProactivityService implements ProactivityProvider {
     const mode = adapter ? "attach" : "copy_or_drag";
     const cardId = `pf-${guard.authEpoch}-${++this.#cardSeq}`;
     const ageMs = this.#clock.now() - candidate.file.lastSeenMs;
+    const anchor = this.#latestAnchor ?? element.frame;
+    const placement = cardPlacementFor(app.bundleId, element);
+    const deadlineMonoMs =
+      decision.via === "T1" ? settledAtMonoMs + T1_BUDGET_MS : undefined;
     const card: VisibleCard = {
       binding: {
         cardId,
@@ -831,48 +1269,82 @@ export class ProactivityService implements ProactivityProvider {
       thumbnail,
       shown: false,
       settledAtMs,
+      deadlineMonoMs,
       lastKeyAtMs,
-      anchorRect: this.#latestAnchor ?? element.frame,
+      anchorRect: placement ? withinWindow(anchor, focus.window?.frame) : anchor,
+      placement,
     };
     this.#card = card;
-    this.#host().show({
-      cardId,
-      fileName: candidate.file.fileName,
-      fileExtension: candidate.file.ext.toUpperCase(),
-      fileKind: isImage ? "image" : "file",
-      filePath: candidate.file.path,
-      reason: labels.reason(
-        decision.via,
-        candidate.file.sources[candidate.file.sources.length - 1],
-        ageMs
-      ),
-      sourceLabel: labels.source(
-        candidate.file.sources[candidate.file.sources.length - 1]
-      ),
-      ageLabel: labels.age(ageMs),
-      thumbnailPngBase64: thumbnail,
-      actionMode: mode,
-      primaryActionLabel: mode === "attach" ? labels.attach : labels.copy,
-      anchorRect: card.anchorRect,
-      targetWindowNumber: windowId,
-      appearance: this.#deps.appearance?.() ?? "system",
-      dismissLabel: labels.dismiss,
-      autoDismissMs: CARD_AUTO_DISMISS_MS,
-    });
+    this.#host().show(
+      {
+        cardId,
+        fileName: candidate.file.fileName,
+        fileExtension: candidate.file.ext.toUpperCase(),
+        fileKind: isImage ? "image" : "file",
+        filePath: candidate.file.path,
+        reason: labels.reason(
+          decision.via,
+          candidate.file.sources[candidate.file.sources.length - 1],
+          ageMs
+        ),
+        sourceLabel: labels.source(
+          candidate.file.sources[candidate.file.sources.length - 1]
+        ),
+        ageLabel: labels.age(ageMs),
+        thumbnailPngBase64: thumbnail,
+        actionMode: mode,
+        primaryActionLabel: mode === "attach" ? labels.attach : labels.copy,
+        anchorRect: card.anchorRect,
+        ...(card.placement ? { placement: card.placement } : {}),
+        targetWindowNumber: windowId,
+        appearance: this.#deps.appearance?.() ?? "system",
+        dismissLabel: labels.dismiss,
+        autoDismissMs: CARD_AUTO_DISMISS_MS,
+      },
+      deadlineMonoMs !== undefined ? { deadlineMonoMs } : undefined
+    );
     this.#awaitShown(card);
   }
 
   /** A card that the host never confirms on screen is let go without costing budget. */
   #awaitShown(card: VisibleCard) {
-    card.cancelTimer = this.#clock.setTimer(SHOWN_RECEIPT_TIMEOUT_MS, () => {
-      if (this.#card === card && !card.shown)
-        this.#hideCard("no_receipt", { immediate: true });
+    const nowMono = this.#clock.monotonicNowMs?.() ?? this.#clock.now();
+    const waitMs =
+      card.deadlineMonoMs !== undefined
+        ? Math.max(0, Math.min(SHOWN_RECEIPT_TIMEOUT_MS, card.deadlineMonoMs - nowMono))
+        : SHOWN_RECEIPT_TIMEOUT_MS;
+    card.cancelTimer = this.#clock.setTimer(waitMs, () => {
+      if (this.#card === card && !card.shown) {
+        if (card.deadlineMonoMs !== undefined) {
+          this.#hideCard("t1_late", { immediate: true });
+          this.#telemetry.outcome("abstained", { reason: "t1_late" });
+        } else {
+          this.#hideCard("no_receipt", { immediate: true });
+        }
+      }
     });
   }
 
   #onHostEvent(event: FileCardHostEvent) {
     const card = this.#card;
+    if (event.type === "proposalAction") {
+      this.#proposalListener?.action(event);
+      return;
+    }
+    if (event.type === "proposalClosed") {
+      this.#proposalListener?.closed?.(event);
+      return;
+    }
+    if (event.type === "proposalsHeld") {
+      this.#proposalListener?.held?.(event);
+      return;
+    }
     if (event.type === "exited") {
+      if (this.#proposalsUp) {
+        this.#proposalsUp = false;
+        this.#trackWindow(undefined);
+        this.#proposalListener?.lost();
+      }
       if (card) this.#forgetCard(card, "host_exited");
       return;
     }
@@ -880,6 +1352,17 @@ export class ProactivityService implements ProactivityProvider {
     switch (event.type) {
       case "shown": {
         if (card.shown) return;
+        if (
+          !card.preview &&
+          card.deadlineMonoMs !== undefined &&
+          (this.#clock.monotonicNowMs?.() ?? this.#clock.now()) > card.deadlineMonoMs
+        ) {
+          card.cancelTimer?.();
+          card.cancelTimer = undefined;
+          this.#hideCard("t1_late", { immediate: true });
+          this.#telemetry.outcome("abstained", { reason: "t1_late" });
+          return;
+        }
         card.shown = true;
         card.cancelTimer?.();
         card.cancelTimer = undefined;
@@ -889,7 +1372,20 @@ export class ProactivityService implements ProactivityProvider {
         // Because AppKit/display-link cannot prove hardware pixel presentation, `f_t0_stable_to_frame` stays empty
         // in production Main and this receipt is recorded honestly as `f_t0_stable_to_unoccluded_receipt`.
         const now = this.#clock.now();
-        this.#governance.recordShown();
+        const key = JSON.stringify([
+          card.dismissKey.authEpoch,
+          card.binding.appBundleId,
+          card.binding.windowId,
+          card.binding.path,
+        ]);
+        for (const [charged, atMs] of this.#charged)
+          if (now - atMs > REPEAT_SHOW_FREE_MS) this.#charged.delete(charged);
+        if (!this.#charged.has(key)) {
+          this.#governance.recordShown();
+          this.#charged.set(key, now);
+          if (this.#charged.size > MAX_CHARGED_REMEMBERED)
+            this.#charged.delete(this.#charged.keys().next().value!);
+        }
         this.#telemetry.latency("f_total_with_debounce", now - card.lastKeyAtMs);
         if (card.via !== "T1")
           this.#telemetry.latency(
@@ -1018,7 +1514,7 @@ export class ProactivityService implements ProactivityProvider {
 
   #accept(card: VisibleCard) {
     this.#cancelInFlightDecision();
-    this.#governance.recordAccepted(card.binding.appBundleId);
+    this.#governance.recordAccepted(card.dismissKey);
     this.#pool.markRecommended(card.binding.path);
     this.#telemetry.outcome("accepted", { via: card.via });
     this.#hideCard("accepted", { immediate: false });
@@ -1104,7 +1600,25 @@ export class ProactivityService implements ProactivityProvider {
   }
 
   #publish() {
-    this.#deps.publish(this.#snapshot());
+    // While the flag is off the app learns only that Proactivity is off, as `gatedProactivityProvider` answers.
+    this.#deps.publish(this.#featureEnabled ? this.#snapshot() : offProactivityState);
+  }
+
+  /**
+   * The pool the local (T0) answer reads, as `path source…` lines (diagnostics): what it holds must not depend on
+   * the sources only the ranker reads.
+   */
+  get localPoolSnapshot(): readonly string[] {
+    return this.#pool
+      .entries()
+      .map((file) => `${file.path} ${file.sources.join(",")} ${file.tier}`);
+  }
+
+  /** The pool only the ranker reads, as `path source…` lines (diagnostics). */
+  get recallPoolSnapshot(): readonly string[] {
+    return this.#recallPool
+      .entries()
+      .map((file) => `${file.path} ${file.sources.join(",")}`);
   }
 
   /** How many characters of the current focus's text Main holds (diagnostics): none after a vetoed frame. */
@@ -1251,38 +1765,96 @@ function withoutContent(focus: SensorFocus): SensorFocus {
   return {
     ...focus,
     window: focus.window
-      ? { ...focus.window, documentPath: null, pageOrigin: null }
+      ? { ...focus.window, documentPath: null, pageOrigin: null, anchorUrl: null }
       : null,
     element: focus.element ? { ...focus.element, value: null } : null,
   };
 }
 
-/** A card on screen still fits the text: it names no other file, asks for no other kind, and still wants a file. */
+/** The text without spacing and punctuation: what a ranked card's text must keep to stay on screen. */
+function substance(text: string) {
+  return text.replace(/[\p{P}\p{Z}\s]/gu, "");
+}
+
+/**
+ * Whether a local (T0-A) exact-filename card on screen stays as the text changes: no refusal takes
+ * the wish back (`hasHardRefusal`) and the card still fits the text (`cardFitsText`).
+ */
+export function localCardStays(fileName: string, text: string) {
+  return !hasHardRefusal(text) && cardFitsText(fileName, text);
+}
+
+/**
+ * A local (T0-A) card on screen still fits the text when the text stays within bounds and still
+ * names that exact file (and no other file).
+ */
 export function cardFitsText(fileName: string, text: string) {
-  if (!isTextEligibleForFileSuggestion(text)) return false;
+  const length = [...text.trim()].length;
+  if (length < MIN_TEXT_CHARS || length > MAX_TEXT_CHARS) return false;
+  if (hasHardRefusal(text)) return false;
   const mention = parseFileMention(text);
-  if (
+  return (
     mention.hasExplicitMention &&
-    !fileMatchesTargets(fileName, text, mention.targets)
-  )
-    return false;
-  return !kindContradicts(text, extname(fileName).slice(1).toLowerCase());
+    mention.mentionCount <= 1 &&
+    mention.targets.length <= 1 &&
+    fileMatchesTargets(fileName, text, mention.targets)
+  );
+}
+
+/**
+ * A mail body's card sits inside the body, clear of the text in it: outside the body are the format bar and the To,
+ * Cc and Subject fields, which the card must never cover. Anywhere else it sits on the box's outer corner.
+ */
+function cardPlacementFor(
+  bundleId: string | undefined,
+  element: SensorFocus["element"]
+): FileCardPlacement | undefined {
+  if (!bundleId || !MAIL_BUNDLE_IDS.has(bundleId) || element?.role !== "AXWebArea")
+    return undefined;
+  return { kind: "inside", avoidRect: element.textBounds ?? null };
+}
+
+/**
+ * The part of a mail body inside its window: Apple Mail's web area runs past the window's right and bottom edges
+ * (measured: 29pt), so the card's inset is taken from what is on screen.
+ */
+function withinWindow(
+  frame: FileCardShow["anchorRect"],
+  window: FileCardShow["anchorRect"] | null | undefined
+): FileCardShow["anchorRect"] {
+  if (!window) return frame;
+  const x = Math.max(frame.x, window.x);
+  const y = Math.max(frame.y, window.y);
+  const width = Math.min(frame.x + frame.width, window.x + window.width) - x;
+  const height = Math.min(frame.y + frame.height, window.y + window.height) - y;
+  return width > 0 && height > 0 ? { x, y, width, height } : frame;
+}
+
+function sameRect(
+  a: FileCardShow["anchorRect"] | null,
+  b: FileCardShow["anchorRect"] | null
+) {
+  if (!a || !b) return a === b;
+  return a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height;
 }
 
 /** The sensor's configure for `settings`: the person's lists as they are (never trimmed or cut). */
-function configureMessage(
+/** What Main configures the sensor with (exported for the cross-process contract test with the Swift sensor). */
+export function configureMessage(
   settings: ProactivitySettings
 ): Extract<MainToSensor, { type: "configure" }> {
   return {
     type: "configure",
     blockedBundleIds: [...settings.blockedAppBundleIds],
     allowedBundleIds: [...ALLOWED_COMPOSER_BUNDLE_IDS],
-    // PR 1 reads no browser at all.
-    browserBundleIds: [],
+    // Browsers: their page's address only (site exclusions, lanes T and R's anchors), never a value: no browser
+    // composer origin is allowed, so the sensor vetoes every field in them before reading it.
+    browserBundleIds: [...BROWSER_BUNDLE_IDS],
     allowedBrowserOriginHosts: [],
     blockedWindowPatterns: settings.blockedWindowPatterns.map((pattern) =>
       pattern.toLowerCase()
     ),
+    webAreaComposerBundleIds: [...MAIL_BUNDLE_IDS],
   };
 }
 

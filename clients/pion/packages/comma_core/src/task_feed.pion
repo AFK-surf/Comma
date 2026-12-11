@@ -35,7 +35,8 @@ enum FeedReq {
   // (workspace, the read's number, the cursor it asked: "" the first page)
   Page(String, Int, String)
   // (conversation)
-  Accept(String)
+  // (the Task, the instance of its conversation the accept was asked under)
+  Accept(String, Int)
   // (conversation)
   Reply(String)
 }
@@ -306,7 +307,7 @@ fn Core::on_task_feed_cmd(self : Core, cmd : TaskFeedCmd) -> Unit {
         self.bump_feed()
         return
       }
-      if self.feed_request("POST", comma_protocol::task_accept_path(group, conv), Some(comma_protocol::task_accept_body(version)), FeedReq::Accept(conv)) {
+      if self.feed_request("POST", comma_protocol::task_accept_path(group, conv), Some(comma_protocol::task_accept_body(version)), FeedReq::Accept(conv, self.chat_instance(conv))) {
         self.feed.accepts.set(conv, "sending")
       } else {
         self.feed.accepts.set(conv, "signed_out")
@@ -318,7 +319,7 @@ fn Core::on_task_feed_cmd(self : Core, cmd : TaskFeedCmd) -> Unit {
       if group == "" || conv == "" || words == "" || self.feed.replies.get(conv) == Some("sending") {
         return
       }
-      let crid = self.random_id("cr")
+      let crid = self.send_id()
       if self.feed_request("POST", comma_protocol::send_message_path(group, conv), Some(comma_protocol::send_text_body(words, crid, None, self.info.timezone, client_location=self.location_for_group(group))), FeedReq::Reply(conv)) {
         self.feed.replies.set(conv, "sending")
       } else {
@@ -382,8 +383,8 @@ fn Core::on_feed_http(self : Core, gen : Int, req : FeedReq, r : HttpResult, tim
         self.feed_read()
       }
     }
-    FeedReq::Accept(conv) => {
-      self.on_product(gen, r, timed_out, fn(_v : json::Json) {
+    FeedReq::Accept(conv, inst) => {
+      self.on_product(gen, r, timed_out, fn(v : json::Json) {
         self.feed.accepts.set(conv, "sent")
         // (the Task is done once the server took it: its entry moves to Done at once, then the feed is read again)
         let pages : Array[comma_protocol::TaskFeedPage] = []
@@ -395,7 +396,11 @@ fn Core::on_feed_http(self : Core, gen : Int, req : FeedReq, r : HttpResult, tim
           pages.push(comma_protocol::TaskFeedPage::{ ..p, entries: es })
         }
         self.feed.pages = pages
-      }, fn(e : comma_protocol::ApiError) { self.feed.accepts.set(conv, if e.code == "" { "unknown" } else { e.code }) })
+        self.task_command_answered(conv, inst, Some(v), true)
+      }, fn(e : comma_protocol::ApiError) {
+        self.feed.accepts.set(conv, if e.code == "" { "unknown" } else { e.code })
+        self.task_command_answered(conv, inst, None, false)
+      })
       self.bump_feed()
       self.feed_read()
     }

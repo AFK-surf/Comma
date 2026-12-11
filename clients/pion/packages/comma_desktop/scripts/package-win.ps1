@@ -29,7 +29,10 @@
 # beside the program, where it looks first (src/main.pion `use_fonts`). makensis comes from PATH or NSIS's default
 # install folder. -MeshLib (COMMA_MESH_LIB): the clients' iroh the app reaches stations with (comma_mesh.dll, into
 # `resources\native\win32\x64`); without it R2's prebuilt one (systems/station/scripts/native.ts fetch client-mesh)
-# when there is one, else none, said so: that build reaches no station.
+# when there is one, else none, said so: that build reaches no station. -VelopackLibc (COMMA_VELOPACK_LIBC, inherit only):
+# Velopack 1.2.0's velopack_libc_1.2.0.zip, else downloaded from that release; checked against the pinned digests.
+# -DrillOnly (inherit only): a build for a local drill, packed with no feed base; otherwise an inheriting build needs
+# COMMA_FEED_BASE as an https:// base.
 param(
   [Parameter(Mandatory = $true)][string]$OutDir,
   [string]$Exe = "",
@@ -42,6 +45,8 @@ param(
   [string]$MeshLib = "",
   [string]$StationBundle = "",
   [string]$CuaDriverDir = "",
+  [string]$VelopackLibc = "",
+  [switch]$DrillOnly,
   [switch]$StagingFull,
   [switch]$RawSetup
 )
@@ -81,8 +86,29 @@ switch -CaseSensitive ($Identity) {
   }
   default { throw "package-win: -Identity must be own or inherit (got '$Identity')" }
 }
+# An inheriting build's host keeps its data (logs, shaders, updater state and downloads, notification icon, browser
+# partitions, the pages' WebView2 data) in MBUI_DATA_DIR: a `host` folder in the app's own data folder (src/release.pion
+# `data_dir_for`). Its host's default, %LOCALAPPDATA%\<app id>, is the Electron app's Velopack install folder, which
+# its uninstaller removes whole. Whether the host can use the folder is the host's to say, as the app starts
+# (src/host_data.pion); here only that it is the agreed one and under no install folder. An own build names none: its
+# host keeps its data where it always has, %LOCALAPPDATA%\<app id>, its shaders where MBUI_SHADERS says.
+$DataDir = if ($Identity -ceq "inherit") { "%LOCALAPPDATA%\Comma\$AppId\$Channel\host" } else { "" }
+function Test-DataDir([string]$Raw, [string]$What) {
+  # (either separator: the host takes / as \)
+  $low = ($Raw -replace '/', '\').ToLowerInvariant().TrimEnd('\') + "\"
+  foreach ($installed in @("%LOCALAPPDATA%\$ElectronId\", "%LOCALAPPDATA%\Programs\$InstallName\")) {
+    if ($low.StartsWith($installed.ToLowerInvariant())) { throw "package-win: $What MBUI_DATA_DIR '$Raw' is under the install folder $installed" }
+  }
+}
+if ($DataDir) { Test-DataDir $DataDir "this build's" }
+
 # NSIS's VIProductVersion takes four numbers: the version's leading numbers, the build number last.
 $NumericVersion = (($Version -split '[^0-9]+' | Where-Object { $_ -ne "" } | Select-Object -First 3) + @("0", "0", "0") | Select-Object -First 3) -join "."
+# The program's version resource (assets/comma.rc VERSIONINFO) takes four numbers as the Electron program's does
+# (@electron/packager's resedit, parseVersionString): the version's first four dot-separated parts, each its leading
+# digits (2.0.0-pion.7 is 2,0,0,7), 0 where there are none.
+$RcNumbers = @(($Version -split '\.' | Select-Object -First 4 | ForEach-Object { if ($_ -match '^[0-9]+') { [long]$Matches[0] } else { 0 } }) + @(0, 0, 0, 0) | Select-Object -First 4)
+if (@($RcNumbers | Where-Object { $_ -gt 65535 }).Count -ne 0) { throw "package-win: -Version '$Version' has a part over 65535, which a version resource cannot hold" }
 $Utf8 = New-Object System.Text.UTF8Encoding($false)
 # The Electron installer this replaces (Comma-1.0.23-staging.5517-Setup.exe), in MiB.
 $ElectronSetupMiB = 271.0
@@ -111,10 +137,27 @@ if ($Exe) {
   $RcWas = [System.IO.File]::ReadAllText($RcFile)
   $EnvWas = [System.IO.File]::ReadAllText($EnvFile)
   try {
-    [System.IO.File]::WriteAllText($RcFile, ($RcWas -replace 'icons/prod/icon\.ico', "icons/$Channel/icon.ico"), $Utf8)
-    $Settings = @($EnvWas -split "`r?`n" | Where-Object { $_ -ne "" -and $_ -notmatch '^(MBUI_APP_ID|MBUI_APP_NAME|MBUI_SCHEMES|MBUI_BUILD|MBUI_SHADERS)=' }) +
-      @("MBUI_APP_ID=$AppId", "MBUI_APP_NAME=$AppName", "MBUI_SCHEMES=$Scheme", "MBUI_BUILD=$VersionCode",
-        "MBUI_SHADERS=%LOCALAPPDATA%\$InstallName\shaders")
+    # (the icon, and the version resource's names and version: each line there once, or the build stops)
+    $Rc = $RcWas
+    $RcValues = [ordered]@{ 'icons/prod/icon\.ico' = "icons/$Channel/icon.ico"
+      '(?m)^FILEVERSION .*$' = "FILEVERSION $($RcNumbers -join ',')"; '(?m)^PRODUCTVERSION .*$' = "PRODUCTVERSION $($RcNumbers -join ',')" }
+    foreach ($k in @("FileDescription", "ProductName", "InternalName")) { $RcValues["VALUE `"$k`", `"[^`"]*`""] = "VALUE `"$k`", `"$AppName`"" }
+    foreach ($k in @("FileVersion", "ProductVersion")) { $RcValues["VALUE `"$k`", `"[^`"]*`""] = "VALUE `"$k`", `"$Version`"" }
+    $RcValues['VALUE "OriginalFilename", "[^"]*"'] = "VALUE `"OriginalFilename`", `"$ExeName`""
+    foreach ($pattern in $RcValues.Keys) {
+      $n = ([regex]::Matches($Rc, $pattern)).Count
+      if ($n -ne 1) { throw "package-win: assets/comma.rc has $n lines matching '$pattern', not one" }
+      $Rc = [regex]::Replace($Rc, $pattern, $RcValues[$pattern].Replace('$', '$$'))
+    }
+    [System.IO.File]::WriteAllText($RcFile, $Rc, $Utf8)
+    # (an inheriting build: MBUI_DATA_DIR and no MBUI_SHADERS, which would win over it and keep the shaders apart; an own
+    # build: its shaders' folder, as before)
+    # (Invar's strict mode, once its host takes it (MBUI_DATA_DIR_ONLY=1: where the folder cannot be used, nothing written
+    # to the default one, the install folder): added beside MBUI_DATA_DIR here for an inheriting build. Until then the
+    # host's own log may land in the install folder when the folder cannot be used: src/host_data.pion)
+    $Where = if ($DataDir) { "MBUI_DATA_DIR=$DataDir" } else { "MBUI_SHADERS=%LOCALAPPDATA%\$InstallName\shaders" }
+    $Settings = @($EnvWas -split "`r?`n" | Where-Object { $_ -ne "" -and $_ -notmatch '^(MBUI_APP_ID|MBUI_APP_NAME|MBUI_SCHEMES|MBUI_BUILD|MBUI_SHADERS|MBUI_DATA_DIR)=' }) +
+      @("MBUI_APP_ID=$AppId", "MBUI_APP_NAME=$AppName", "MBUI_SCHEMES=$Scheme", "MBUI_BUILD=$VersionCode", $Where)
     [System.IO.File]::WriteAllText($EnvFile, (($Settings -join "`n") + "`n"), $Utf8)
     Invoke-Checked $env:PIONC @("build", "--release", "-o", ($Unstripped -replace '\\', '/'), ($Here -replace '\\', '/'))
   } finally {
@@ -142,7 +185,7 @@ function Invoke-Program([string[]]$Arguments) {
   $psi.RedirectStandardOutput = $true
   foreach ($a in $Arguments) { $null = $psi.ArgumentList.Add($a) }
   foreach ($k in @("LOCALAPPDATA", "APPDATA", "USERPROFILE")) { $psi.Environment[$k] = $HookHome }
-  foreach ($k in @("MBUI_APP_ID", "MBUI_APP_NAME", "MBUI_SCHEMES", "MBUI_SHADERS")) { $null = $psi.Environment.Remove($k) }
+  foreach ($k in @("MBUI_APP_ID", "MBUI_APP_NAME", "MBUI_SCHEMES", "MBUI_SHADERS", "MBUI_DATA_DIR")) { $null = $psi.Environment.Remove($k) }
   $p = [System.Diagnostics.Process]::Start($psi)
   $said = $p.StandardOutput.ReadToEndAsync()
   if (-not $p.WaitForExit(5000)) {
@@ -159,10 +202,11 @@ if (@(Get-ChildItem -LiteralPath $HookHome -Force).Count -ne 0) { throw "package
 # second launch finds the running one, and where it keeps its shaders. It must be this channel's, of -Identity.
 $said = Invoke-Program @("--build-identity")
 if ($said.Code -ne 0) { throw "package-win: comma_desktop --build-identity exited with $($said.Code)" }
-$SaidId = ""; $SaidShaders = ""
+$SaidId = ""; $SaidShaders = ""; $SaidDataDir = ""
 foreach ($line in ($said.Said -split "`r?`n")) {
   if ($line.StartsWith("app_id=")) { $SaidId = $line.Substring(7) }
   if ($line.StartsWith("shaders=")) { $SaidShaders = $line.Substring(8) }
+  if ($line.StartsWith("data_dir=")) { $SaidDataDir = $line.Substring(9) }
 }
 # (an own program given with -Exe keeps the committed assets' identity, the production one, whatever -Channel: as
 # before; an inheriting one must be this channel's)
@@ -171,10 +215,28 @@ $Packed = if ($SaidId -cin @("surf.comma.desktop.pion", "surf.comma.desktop.pion
   else { throw "package-win: the program was built as '$SaidId', neither Comma's own identity nor the Electron app's" }
 if ($Packed -cne $Identity) { throw "package-win: -Identity $Identity, but the program says it is '$SaidId' ($Packed)" }
 if ($Packed -ceq "inherit" -and $SaidId -cne $ElectronId) { throw "package-win: -Channel $Channel, but the program was built as '$SaidId'" }
-if ($Packed -ceq "inherit" -and $SaidShaders -cne "%LOCALAPPDATA%\Comma\$ElectronId\shaders") {
-  throw "package-win: the program keeps its shaders in '$SaidShaders', not under %LOCALAPPDATA%\Comma\$ElectronId"
+# (where the program itself says its host keeps its data, as packed: an inheriting program, made here or given with -Exe,
+# in the agreed folder for its channel and no MBUI_SHADERS keeping the shaders apart; an own program in its host's
+# default folder, no MBUI_DATA_DIR)
+if ($Packed -ceq "inherit") {
+  if ($SaidShaders -ne "") { throw "package-win: the program keeps its shaders apart ('$SaidShaders'): no MBUI_SHADERS beside MBUI_DATA_DIR" }
+  if ($SaidDataDir -cne $DataDir) { throw "package-win: the program keeps its data in '$SaidDataDir', not '$DataDir'" }
+  Test-DataDir $SaidDataDir "the program's"
+} elseif ($SaidDataDir -ne "") {
+  throw "package-win: an own program names MBUI_DATA_DIR ('$SaidDataDir'): its host keeps its data in %LOCALAPPDATA%\$SaidId"
 }
 Remove-Item -Recurse -Force -LiteralPath $HookHome
+# The name Windows shows for the program (the taskbar, Task Manager, the firewall prompt, "Open with"): its version
+# resource's FileDescription, else its file's name. It must be the channel's name of the identity the program says it
+# has, and a program built here must carry this build's version. A program given with -Exe keeps the version it was
+# built with: the committed assets' (0.1.1, production's names) unless package-win.ps1 built it.
+$Info = (Get-Item -LiteralPath $Program).VersionInfo
+$SaidName = if ($SaidId -cin @("surf.comma.desktop.pion.staging", "surf.comma.desktop.staging")) { "Comma Staging" } else { "Comma" }
+Write-Host "version_info FileDescription='$($Info.FileDescription)' ProductName='$($Info.ProductName)' ProductVersion='$($Info.ProductVersion)' FileVersion='$($Info.FileVersion)' OriginalFilename='$($Info.OriginalFilename)' CompanyName='$($Info.CompanyName)'"
+if ($Info.FileDescription -cne $SaidName -or $Info.ProductName -cne $SaidName) {
+  throw "package-win: the program is named '$($Info.FileDescription)' / '$($Info.ProductName)' (FileDescription / ProductName), not '$SaidName'"
+}
+if (-not $Exe -and $Info.ProductVersion -cne $Version) { throw "package-win: the program's ProductVersion is '$($Info.ProductVersion)', not '$Version'" }
 
 # Comma's fonts as TrueType, and their licence.
 $Fonts = Join-Path $OutDir "fonts"
@@ -196,7 +258,25 @@ $Icon = Join-Path $Clients "apps/electron/build/icons/$(if ($Exe) { "prod" } els
 
 # The build's identity (src/release.pion), beside the fonts.
 $BuildJson = Join-Path $OutDir "build.json"
-$Build = [ordered]@{ version = $Version; versionCode = [int]$VersionCode; channel = $Channel; feedBase = $(if ($env:COMMA_FEED_BASE) { $env:COMMA_FEED_BASE } else { "" }); identity = $Packed }
+# (an inheriting build updates only from its official HTTPS feed base: one without it never updates, so it is not packed,
+# unless -DrillOnly says it is for a local drill, whose feed comes from the drill's own file and never from build.json)
+$FeedBase = $(if ($env:COMMA_FEED_BASE) { $env:COMMA_FEED_BASE } else { "" })
+if ($Identity -ceq "inherit") {
+  if ($DrillOnly) {
+    if ($FeedBase) { throw "package-win: -DrillOnly packs no feed base (COMMA_FEED_BASE is '$FeedBase')" }
+  } elseif ($FeedBase -notmatch '^https://[^/]+') {
+    throw "package-win: an inheriting build needs COMMA_FEED_BASE as an https:// base (got '$FeedBase'); -DrillOnly for a local drill"
+  }
+} elseif ($DrillOnly) {
+  throw "package-win: -DrillOnly is for -Identity inherit"
+}
+# (the release's PostHog project key and host, COMMA_POSTHOG_KEY and COMMA_POSTHOG_HOST: "" when not given, and the app
+# then sends no analytics; never printed. The commit: COMMA_BUILD_SHA, else GITHUB_SHA, else this checkout's HEAD;
+# "unknown" unless 40 hex.)
+$BuildSha = $(if ($env:COMMA_BUILD_SHA) { $env:COMMA_BUILD_SHA } elseif ($env:GITHUB_SHA) { $env:GITHUB_SHA } else { "$(git -C $Clients rev-parse HEAD 2> $null)" })
+if ($BuildSha -cnotmatch '^[0-9a-f]{40}$') { $BuildSha = "unknown" }
+$Build = [ordered]@{ version = $Version; versionCode = [int]$VersionCode; channel = $Channel; feedBase = $FeedBase; identity = $Packed
+  posthogKey = "$env:COMMA_POSTHOG_KEY"; posthogHost = "$env:COMMA_POSTHOG_HOST"; buildSha = $BuildSha }
 [System.IO.File]::WriteAllText($BuildJson, (($Build | ConvertTo-Json) + "`n"), $Utf8)
 
 # The portable folder and its zip.
@@ -246,7 +326,16 @@ $IsStagingFull = $StagingFull.IsPresent -or ($env:COMMA_STAGING_FULL -eq "1")
 $StationReq = $IsStagingFull -or ($env:COMMA_STATION_REQUIRED -eq "1")
 $SynchReq = $IsStagingFull -or ($env:COMMA_SYNCH_REQUIRED -eq "1")
 $CuaReq = $IsStagingFull -or ($env:COMMA_CUA_DRIVER_REQUIRED -eq "1")
+# (a Staging build people are moved to reaches their stations: its mesh library is required, never a note)
+$MeshReq = $IsStagingFull -or ($env:COMMA_MESH_REQUIRED -eq "1")
 
+# Where the station release and Cua Driver go. An inheriting build takes the Electron app's place (its `current\`), so it
+# lays them out as the Electron app did: Windows Firewall keeps a program's allow rule by its path, and a program moved
+# elsewhere asks again. The Electron app: forge.config.ts:199-200 (`dist/native` -> `resources\native`),
+# connector.ts:591 (`resources\native\station`), connector.ts:599-606 and build-native.ts:707
+# (`native\win32\x64\native\windows\cua-driver.exe`). An own build keeps its layout.
+$StationRoot = if ($Identity -ceq "inherit") { "resources/native/station" } else { "resources" }
+$CuaRoot = if ($Identity -ceq "inherit") { "resources/native/win32/x64/native/windows" } else { "resources/native/win32/x64" }
 if (-not $StationBundle -and $env:COMMA_STATION_BUNDLE) { $StationBundle = $env:COMMA_STATION_BUNDLE }
 $StationBytes = [long]0
 if ($StationBundle) {
@@ -256,26 +345,27 @@ if ($StationBundle) {
   if (-not (Test-Path -LiteralPath $stLauncher) -or -not (Test-Path -LiteralPath $stNode) -or -not (Test-Path -LiteralPath $stMain)) {
     throw "package-win: incomplete comma-station bundle at $StationBundle (required: mesh/target/release/comma-station.exe, node/node.exe, station/main.js)"
   }
-  $dstMesh = Join-Path $Pkg "resources/mesh/target/release"
+  $stRoot = Join-Path $Pkg $StationRoot
+  $dstMesh = Join-Path $stRoot "mesh/target/release"
   New-Item -ItemType Directory -Force -Path $dstMesh | Out-Null
   Copy-Item -LiteralPath $stLauncher -Destination (Join-Path $dstMesh "comma-station.exe") -Force
   $stHidden = Join-Path $StationBundle "mesh/target/release/comma-station-w.exe"
   if (Test-Path -LiteralPath $stHidden) {
     Copy-Item -LiteralPath $stHidden -Destination (Join-Path $dstMesh "comma-station-w.exe") -Force
   }
-  Copy-Item -Recurse -Force -LiteralPath (Join-Path $StationBundle "node") -Destination (Join-Path $Pkg "resources/node")
-  Copy-Item -Recurse -Force -LiteralPath (Join-Path $StationBundle "station") -Destination (Join-Path $Pkg "resources/station")
+  Copy-Item -Recurse -Force -LiteralPath (Join-Path $StationBundle "node") -Destination (Join-Path $stRoot "node")
+  Copy-Item -Recurse -Force -LiteralPath (Join-Path $StationBundle "station") -Destination (Join-Path $stRoot "station")
   $stBin = Join-Path $StationBundle "bin"
   if (Test-Path -LiteralPath $stBin) {
-    Copy-Item -Recurse -Force -LiteralPath $stBin -Destination (Join-Path $Pkg "resources/bin")
+    Copy-Item -Recurse -Force -LiteralPath $stBin -Destination (Join-Path $stRoot "bin")
   }
   $stVer = Join-Path $StationBundle "VERSION"
   if (Test-Path -LiteralPath $stVer) {
-    Copy-Item -LiteralPath $stVer -Destination (Join-Path $Pkg "resources/VERSION") -Force
+    Copy-Item -LiteralPath $stVer -Destination (Join-Path $stRoot "VERSION") -Force
   }
-  $stDirs = @("resources/mesh", "resources/node", "resources/station", "resources/bin") | ForEach-Object { Join-Path $Pkg $_ } | Where-Object { Test-Path -LiteralPath $_ }
+  $stDirs = @("mesh", "node", "station", "bin") | ForEach-Object { Join-Path $stRoot $_ } | Where-Object { Test-Path -LiteralPath $_ }
   $StationBytes = ((Get-ChildItem -LiteralPath $stDirs -Recurse -File | Measure-Object -Sum Length).Sum)
-  if (Test-Path -LiteralPath (Join-Path $Pkg "resources/VERSION")) { $StationBytes += (SizeOf (Join-Path $Pkg "resources/VERSION")) }
+  if (Test-Path -LiteralPath (Join-Path $stRoot "VERSION")) { $StationBytes += (SizeOf (Join-Path $stRoot "VERSION")) }
 } elseif ($StationReq) {
   throw "package-win: COMMA_STATION_REQUIRED / -StagingFull set but comma-station bundle not provided (-StationBundle / COMMA_STATION_BUNDLE)"
 }
@@ -307,6 +397,8 @@ if ($MeshLib) {
   $meshDst = Join-Path $nativeWin "comma_mesh.dll"
   Copy-Item -LiteralPath $MeshLib -Destination $meshDst -Force
   $MeshBytes = SizeOf $meshDst
+} elseif ($MeshReq) {
+  throw "package-win: COMMA_MESH_REQUIRED / -StagingFull set but no mesh library (-MeshLib / COMMA_MESH_LIB, or R2's prebuilt client-mesh through node): this build would reach no station"
 } else {
   Write-Host "package-win: note: no mesh library (-MeshLib / COMMA_MESH_LIB): this build reaches no station"
 }
@@ -316,12 +408,12 @@ $CuaBytes = [long]0
 if ($CuaDriverDir) {
   $cuaExe = Join-Path $CuaDriverDir "cua-driver.exe"
   if (-not (Test-Path -LiteralPath $cuaExe)) { throw "package-win: cua-driver.exe not found in $CuaDriverDir" }
-  $nativeWin = Join-Path $Pkg "resources/native/win32/x64"
-  New-Item -ItemType Directory -Force -Path $nativeWin | Out-Null
+  $cuaDst = Join-Path $Pkg $CuaRoot
+  New-Item -ItemType Directory -Force -Path $cuaDst | Out-Null
   foreach ($f in @("cua-driver.exe", "cua-driver-uia.exe", "cua-cursor-theme.exe")) {
     $src = Join-Path $CuaDriverDir $f
     if (Test-Path -LiteralPath $src) {
-      $dst = Join-Path $nativeWin $f
+      $dst = Join-Path $cuaDst $f
       Copy-Item -LiteralPath $src -Destination $dst -Force
       $CuaBytes += SizeOf $dst
     } elseif ($CuaReq) {
@@ -334,13 +426,45 @@ if ($CuaDriverDir) {
     if ($CuaReq -and -not (Test-Path -LiteralPath $brandTheme)) {
       throw "package-win: COMMA_CUA_DRIVER_REQUIRED / -StagingFull set but cursor-themes/comma.brand.cua-theme missing in $CuaDriverDir"
     }
-    Copy-Item -Recurse -Force -LiteralPath $themesSrc -Destination (Join-Path $nativeWin "cursor-themes")
-    $CuaBytes += ((Get-ChildItem -LiteralPath (Join-Path $nativeWin "cursor-themes") -Recurse -File | Measure-Object -Sum Length).Sum)
+    Copy-Item -Recurse -Force -LiteralPath $themesSrc -Destination (Join-Path $cuaDst "cursor-themes")
+    $CuaBytes += ((Get-ChildItem -LiteralPath (Join-Path $cuaDst "cursor-themes") -Recurse -File | Measure-Object -Sum Length).Sum)
   } elseif ($CuaReq) {
     throw "package-win: COMMA_CUA_DRIVER_REQUIRED / -StagingFull set but cursor-themes/comma.brand.cua-theme missing in $CuaDriverDir"
   }
 } elseif ($CuaReq) {
   throw "package-win: COMMA_CUA_DRIVER_REQUIRED / -StagingFull set but cua-driver directory not provided (-CuaDriverDir / COMMA_CUA_DRIVER_DIR)"
+}
+
+# An inheriting build updates through the Velopack install it lives in (src/velopack.pion), with Velopack's own C
+# library loaded at run time from the program's folder: velopack_libc 1.2.0 (the release the bridge's vpk is), taken
+# from -VelopackLibc (COMMA_VELOPACK_LIBC: the release's velopack_libc_1.2.0.zip) or downloaded from that release, and
+# packed only when the zip and the DLL in it are the ones pinned here; with Velopack's licence beside it. An inheriting
+# build without it would never update, so it is not packed. An own build has no use for it.
+$VelopackZipSha = "547262ed7a1ab1ff62f580aa53851ede2f1a451ac61b8974eb7bc01117488835"
+$VelopackDllSha = "c36d8b984639a8af9d3397088d3ffb8213fe1bd0917f555cf0c6e33f014403ec"
+$VelopackDllName = "velopack_libc_win_x64_msvc.dll"
+$VelopackBytes = [long]0
+if ($Identity -ceq "inherit") {
+  if (-not $VelopackLibc -and $env:COMMA_VELOPACK_LIBC) { $VelopackLibc = $env:COMMA_VELOPACK_LIBC }
+  $vpZip = $VelopackLibc
+  if (-not $vpZip) {
+    $vpZip = Join-Path $OutDir "velopack_libc_1.2.0.zip"
+    Invoke-WebRequest -UseBasicParsing -Uri "https://github.com/velopack/velopack/releases/download/1.2.0/velopack_libc_1.2.0.zip" -OutFile $vpZip
+  }
+  if (-not (Test-Path -LiteralPath $vpZip)) { throw "package-win: velopack_libc zip not found at $vpZip" }
+  $got = (Get-FileHash -Algorithm SHA256 -LiteralPath $vpZip).Hash.ToLowerInvariant()
+  if ($got -cne $VelopackZipSha) { throw "package-win: $vpZip is not velopack_libc 1.2.0 (sha256 $got)" }
+  $vpDir = Join-Path $OutDir "velopack_libc_1.2.0"
+  if (Test-Path -LiteralPath $vpDir) { Remove-Item -Recurse -Force -LiteralPath $vpDir }
+  Expand-Archive -LiteralPath $vpZip -DestinationPath $vpDir
+  $vpDll = Join-Path $vpDir "lib/$VelopackDllName"
+  $got = (Get-FileHash -Algorithm SHA256 -LiteralPath $vpDll).Hash.ToLowerInvariant()
+  if ($got -cne $VelopackDllSha) { throw "package-win: $vpDll is not the pinned build (sha256 $got)" }
+  Copy-Item -LiteralPath $vpDll -Destination (Join-Path $Pkg $VelopackDllName) -Force
+  New-Item -ItemType Directory -Force -Path (Join-Path $Pkg "licenses") | Out-Null
+  Copy-Item -LiteralPath (Join-Path $Here "assets/third_party/velopack/LICENSE") -Destination (Join-Path $Pkg "licenses/velopack.txt") -Force
+  $VelopackBytes = SizeOf (Join-Path $Pkg $VelopackDllName)
+  Remove-Item -Recurse -Force -LiteralPath $vpDir
 }
 
 $Zip = Join-Path $OutDir "$Name.zip"
@@ -354,11 +478,33 @@ $SysTar = Join-Path $env:SystemRoot "System32\tar.exe"
 $TarExe = if (Test-Path -LiteralPath $SysTar) { $SysTar } else { "" }
 
 # The installer: per user (%LOCALAPPDATA%\Programs\<install name>), Start menu shortcut, uninstaller, solid LZMA. It is
-# also what the app's updater runs (Invar's win_update.h): `--updated /S` puts the new build in place as the app quits,
-# waiting while the old program is still open; `--force-run` then opens it.
+# also what the app's updater runs (Invar's win_update.h): `--updated /S` puts the new build in place as the app quits;
+# `--force-run` then opens it (update-wait-check.ps1 runs it so on Windows). It writes over the folder in use, so it
+# writes nothing until every program and library of the package already there can be written. `--wait-pid <n>` (the
+# quitting app, as Restart now runs it) is waited for first, 30 s, through one handle and only when its image is this
+# folder's Comma.exe; still there, it is ended. By hand, the folder is then waited for 30 s and nothing else is ended.
+# As an update (`--updated`), the folder is waited for 5 s; then, only when one look at the processes running says for
+# certain that no Comma.exe of the folder runs (one that runs is an app opened again, not the one that asked: it and its
+# helpers are left; one that cannot be told counts as running; an app opened after that look is not seen), each other
+# program of the package still held is ended where a process runs that very file (its image path read, and the process
+# ended, through one handle; none ended once 5 s have gone): a helper the quit left running (the Drive node, the
+# station's Node). The folder is then waited for until
+# 40 s have gone since the 5 s began. One still not free by then: nothing is written, and with `--force-run` the app
+# there is opened again (its next start offers the update again). A file that cannot be written after that (taken
+# again, or one that is not a program or library) stops the install with a non-zero exit: no version, no uninstall
+# entry, nothing opened (the folder may hold part of each build; putting it back would need the new build in a folder
+# of its own first).
 $MakeNsis = if ($Installer) { Find-Tool "makensis" @("${env:ProgramFiles(x86)}\NSIS\makensis.exe", "$env:ProgramFiles\NSIS\makensis.exe") } else { "" }
 if ($Installer -and -not $MakeNsis) { throw "package-win: makensis not found (install NSIS)" }
 $Nsi = Join-Path $OutDir "comma.nsi"
+# (each program and library of the package, as the installer looks for it in the folder)
+$Probes = (Get-ChildItem -LiteralPath $Pkg -Recurse -File | Where-Object { $_.Extension -in @(".exe", ".dll") } | Sort-Object FullName | ForEach-Object {
+  "    StrCpy `$0 `"`$INSTDIR\$($_.FullName.Substring($Pkg.Length + 1))`"`n    Call Probe"
+}) -join "`n"
+# (each program of the package but Comma.exe: held as an update begins, the processes running it are ended)
+$Ends = (Get-ChildItem -LiteralPath $Pkg -Recurse -File -Filter *.exe | Where-Object { $_.FullName -ne (Join-Path $Pkg "Comma.exe") } | Sort-Object FullName | ForEach-Object {
+  "          StrCpy `$0 `"`$INSTDIR\$($_.FullName.Substring($Pkg.Length + 1))`"`n          StrCpy `$Leaf `"$($_.Name)`"`n          Call EndHeld"
+}) -join "`n"
 @"
 Unicode true
 !ifdef RAW_SETUP
@@ -376,6 +522,8 @@ UninstallIcon "$Icon"
 RequestExecutionLevel user
 InstallDir "`$LOCALAPPDATA\Programs\$InstallName"
 ShowInstDetails nevershow
+; (a file that cannot be written stops the install, never skipped: silent, a skip says nothing)
+AllowSkipFiles off
 VIProductVersion "$NumericVersion.$VersionCode"
 VIAddVersionKey "ProductName" "$AppName"
 VIAddVersionKey "FileDescription" "$AppName Setup"
@@ -392,23 +540,217 @@ Function .onInstSuccess
     Exec '"`$INSTDIR\Comma.exe"'
   `${EndIf}
 FunctionEnd
-Section
-  ; (the program still open, as an update runs while the app quits: wait for it, 30 seconds at most, then stop
-  ; before any file is replaced)
-  StrCpy `$R2 0
-  `${DoWhile} `${FileExists} "`$INSTDIR\Comma.exe"
+Var Held
+; (`$0, a file of the package: held when it is in the folder and cannot be opened for writing; one missing is not
+; opened, as opening it to append would make it)
+Function Probe
+  `${If} `$Held == 0
+  `${AndIf} `${FileExists} "`$0"
     ClearErrors
-    FileOpen `$R3 "`$INSTDIR\Comma.exe" a
-    `${IfNot} `${Errors}
-      FileClose `$R3
+    FileOpen `$1 "`$0" a
+    `${If} `${Errors}
+      StrCpy `$Held 1
+    `${Else}
+      FileClose `$1
+    `${EndIf}
+  `${EndIf}
+FunctionEnd
+; (until every one is free or `$R5 ms have gone: `$Held 1 if one is still held)
+Function AllFree
+  System::Call 'kernel32::GetTickCount() i .R6'
+  `${Do}
+    StrCpy `$Held 0
+$Probes
+    `${If} `$Held == 0
       `${Break}
     `${EndIf}
-    IntOp `$R2 `$R2 + 1
-    `${If} `$R2 > 150
-      Abort "$AppName is still open: close it and run the installer again"
+    System::Call 'kernel32::GetTickCount() i .R7'
+    IntOp `$R7 `$R7 - `$R6
+    `${If} `$R7 >= `$R5
+      `${Break}
     `${EndIf}
     Sleep 200
   `${Loop}
+FunctionEnd
+; (`$Snap, a snapshot of the processes, looked through for those named `$Leaf whose image is `$0. `$End 0 asks only
+; whether one runs, opening each with the right to read its image alone: `$Ran 1 yes, 0 a certain no, 2 cannot tell (one
+; that cannot be opened or read, or a list that broke off). `$End 1 ends each, through the handle its image was read on,
+; and waits for it until `$EndBy; at `$EndBy no further one is ended. One whose image cannot be read, or is another, is
+; left.)
+Var Snap
+Var Leaf
+Var EndBy
+Var End
+Var Ran
+Function Runs
+  StrCpy `$Ran 2
+  System::Call '*(&l4, i, i, p, i, i, i, i, i, &w260) p .r1'
+  `${If} `$1 = 0
+    Return
+  `${EndIf}
+  System::Call 'kernel32::Process32FirstW(p `$Snap, p r1) i .r2'
+  `${If} `$2 <> 0
+    StrCpy `$Ran 0
+  `${EndIf}
+  `${DoWhile} `$2 <> 0
+    System::Call '*`$1(i, i, i .r4, p, i, i, i, i, i, &w260 .r3)'
+    `${If} `$3 == `$Leaf
+      `${If} `$End == 1
+        ; (the time left, as a difference: it holds where the tick count wraps)
+        System::Call 'kernel32::GetTickCount() i .r7'
+        IntOp `$7 `$EndBy - `$7
+        `${If} `$7 <= 0
+          `${Break}
+        `${EndIf}
+        ; (SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE)
+        System::Call 'kernel32::OpenProcess(i 0x101001, i 0, i r4) p .r5'
+      `${Else}
+        ; (PROCESS_QUERY_LIMITED_INFORMATION)
+        System::Call 'kernel32::OpenProcess(i 0x1000, i 0, i r4) p .r5'
+      `${EndIf}
+      `${If} `$5 = 0
+        `${If} `$End == 0
+          StrCpy `$Ran 2
+          `${Break}
+        `${EndIf}
+      `${Else}
+        System::Call 'kernel32::QueryFullProcessImageNameW(p r5, i 0, w .r6, *i `${NSIS_MAX_STRLEN}) i .r7'
+        `${If} `$7 = 0
+          `${If} `$End == 0
+            StrCpy `$Ran 2
+          `${EndIf}
+        `${ElseIf} `$6 == `$0
+          `${If} `$End == 0
+            StrCpy `$Ran 1
+          `${Else}
+            ; (its image read, the time left again: none, it is not ended, nor is any after it)
+            System::Call 'kernel32::GetTickCount() i .r7'
+            IntOp `$7 `$EndBy - `$7
+            `${If} `$7 <= 0
+              System::Call 'kernel32::CloseHandle(p r5)'
+              `${Break}
+            `${EndIf}
+            System::Call 'kernel32::TerminateProcess(p r5, i 1) i .r7'
+            `${If} `$7 <> 0
+              System::Call 'kernel32::GetTickCount() i .r7'
+              IntOp `$7 `$EndBy - `$7
+              `${If} `$7 < 0
+                StrCpy `$7 0
+              `${EndIf}
+              System::Call 'kernel32::WaitForSingleObject(p r5, i r7) i .r7'
+            `${EndIf}
+          `${EndIf}
+        `${EndIf}
+        System::Call 'kernel32::CloseHandle(p r5)'
+        `${If} `$End == 0
+        `${AndIf} `$Ran <> 0
+          `${Break}
+        `${EndIf}
+      `${EndIf}
+    `${EndIf}
+    ; (the list's end is ERROR_NO_MORE_FILES; another error leaves it broken off)
+    System::Call 'kernel32::Process32NextW(p `$Snap, p r1) i .r2 ?e'
+    Pop `$8
+    `${If} `$2 = 0
+    `${AndIf} `$8 <> 18
+    `${AndIf} `$End == 0
+      StrCpy `$Ran 2
+    `${EndIf}
+  `${Loop}
+  System::Free `$1
+FunctionEnd
+; (`$0, a program of the package, `$Leaf its name: held (looked at itself, not stopping at another's), the processes
+; running it ended)
+Function EndHeld
+  `${IfNot} `${FileExists} "`$0"
+    Return
+  `${EndIf}
+  ClearErrors
+  FileOpen `$1 "`$0" a
+  `${IfNot} `${Errors}
+    FileClose `$1
+    Return
+  `${EndIf}
+  StrCpy `$End 1
+  Call Runs
+  StrCpy `$End 0
+FunctionEnd
+Section
+  `${GetParameters} `$R0
+  StrCpy `$R5 30000
+  StrCpy `$End 0
+  StrCpy `$R8 0
+  ClearErrors
+  `${GetOptions} `$R0 "--updated" `$R1
+  `${IfNot} `${Errors}
+    StrCpy `$R8 1
+  `${EndIf}
+  StrCpy `$R1 0
+  ClearErrors
+  `${GetOptions} `$R0 "--wait-pid" `$R1
+  IntOp `$R1 `$R1 + 0
+  `${If} `$R1 > 0
+    StrCpy `$R5 40000
+    ; (SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE; gone, refused or another program: not
+    ; waited for, not ended, and the files say whether it is gone)
+    System::Call 'kernel32::OpenProcess(i 0x101001, i 0, i R1) p .R3'
+    `${If} `$R3 <> 0
+      System::Call 'kernel32::QueryFullProcessImageNameW(p R3, i 0, w .R4, *i `${NSIS_MAX_STRLEN}) i .R2'
+      `${If} `$R2 <> 0
+      `${AndIf} `$R4 == "`$INSTDIR\Comma.exe"
+        System::Call 'kernel32::WaitForSingleObject(p R3, i 30000) i .R2'
+        ; (WAIT_TIMEOUT)
+        `${If} `$R2 = 258
+          System::Call 'kernel32::TerminateProcess(p R3, i 1) i .R2'
+          `${If} `$R2 <> 0
+            System::Call 'kernel32::WaitForSingleObject(p R3, i 5000) i .R2'
+          `${EndIf}
+        `${EndIf}
+      `${EndIf}
+      System::Call 'kernel32::CloseHandle(p R3)'
+    `${EndIf}
+  `${EndIf}
+  `${If} `$R8 == 1
+    ; (an update: 5 s for the folder's programs to end by themselves, the held helpers ended, then the rest of 40 s)
+    System::Call 'kernel32::GetTickCount() i .R9'
+    StrCpy `$R5 5000
+    Call AllFree
+    `${If} `$Held == 1
+      System::Call 'kernel32::GetTickCount() i .r0'
+      IntOp `$EndBy `$0 + 5000
+      ; (the processes running now, one snapshot: an app opened after it is not seen)
+      System::Call 'kernel32::CreateToolhelp32Snapshot(i 2, i 0) p .r0'
+      StrCpy `$Snap `$0
+      `${If} `$Snap <> 0
+      `${AndIf} `$Snap <> -1
+        ; (a Comma.exe of the folder running, or one that cannot be told: an app opened again, not the one that asked;
+        ; nothing is ended)
+        StrCpy `$0 "`$INSTDIR\Comma.exe"
+        StrCpy `$Leaf "Comma.exe"
+        Call Runs
+        `${If} `$Ran == 0
+$Ends
+        `${EndIf}
+        System::Call 'kernel32::CloseHandle(p `$Snap)'
+      `${EndIf}
+    `${EndIf}
+    System::Call 'kernel32::GetTickCount() i .R7'
+    IntOp `$R7 `$R7 - `$R9
+    IntOp `$R5 40000 - `$R7
+    `${If} `$R5 < 0
+      StrCpy `$R5 0
+    `${EndIf}
+  `${EndIf}
+  Call AllFree
+  `${If} `$Held == 1
+    ClearErrors
+    `${GetOptions} `$R0 "--force-run" `$R1
+    `${IfNot} `${Errors}
+      Exec '"`$INSTDIR\Comma.exe"'
+    `${EndIf}
+    SetErrorLevel 2
+    Quit
+  `${EndIf}
   SetOutPath "`$INSTDIR"
   File /r "$Pkg\*"
   WriteUninstaller "`$INSTDIR\Uninstall.exe"
@@ -487,6 +829,7 @@ Row "icon.ico (in the program)" (SizeOf $Icon)
 if ($StationBytes -gt 0) { Row "comma-station bundle" $StationBytes }
 if ($SynchBytes -gt 0) { Row "synch.exe" $SynchBytes }
 if ($MeshBytes -gt 0) { Row "comma_mesh.dll" $MeshBytes }
+if ($VelopackBytes -gt 0) { Row $VelopackDllName $VelopackBytes }
 if ($CuaBytes -gt 0) { Row "cua-driver" $CuaBytes }
 Row "portable folder (all files)" ((Get-ChildItem -LiteralPath $Pkg -Recurse -File | Measure-Object -Sum Length).Sum)
 if ($Installer) {

@@ -83,7 +83,7 @@ test "people add: Add's menu copies the server's invite link, says so; the paste
   t.type_text(url)
   t.run_for(100.0)
   debug_assert(pp_settings(fx).contains(comma_app_state::SettingsCmd::EnterInvite(url)), "read as typed")
-  let entered = comma_app_state::EnteredLink::{ kind: "invite", ready: true, accepted: false, inviter: "Ray", workspace: "Ray's", own: false, provider: "", account: "" }
+  let entered = comma_app_state::EnteredLink::{ kind: "invite", ready: true, accepted: false, inviter: "Ray", workspace: "Ray's", own: false, provider: "", account: "", back: None, reciprocal: None, read: 0 }
   pp_load(m, comma_app_state::SettingsFeed::{ ..pp_feed([pp_person("u_kai", "Kai Chen")]), entered: Some(entered) })
   t.run_for(200.0)
   debug_assert(shows(t, msg("people_accept_from", args=[("name", "Ray")])), "whose it is")

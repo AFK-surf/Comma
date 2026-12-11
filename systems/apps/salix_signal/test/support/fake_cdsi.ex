@@ -25,7 +25,10 @@ defmodule SalixSignal.Test.FakeCdsi do
       scheme: :https,
       ip: :loopback,
       port: 0,
-      thousand_island_options: [transport_options: chain.server ++ [versions: [:"tlsv1.3"]]]
+      thousand_island_options: [
+        num_acceptors: 2,
+        transport_options: chain.server ++ [versions: [:"tlsv1.3"]]
+      ]
     ]
   end
 

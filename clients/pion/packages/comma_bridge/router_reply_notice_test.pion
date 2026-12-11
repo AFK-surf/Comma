@@ -1,0 +1,65 @@
+// A Router reply's system notification, end to end over the demo core: Electron's core words a notice for each
+// message the Router sends as it arrives on the chat's stream (`packages/core/src/chat/index.ts` `chatAppended`), and
+// Main shows each read's together while the person is away (`apps/electron/src/main/modules/message-notifications.ts`
+// `show`).
+
+import "comma_app_state"
+
+let REPLY_EVENTS : String = "/v1/comma/groups/g_demo/conversations/r-demo/events"
+
+// (each notification batch the host was asked to show, as its messages' tags and words)
+fn router_batches(effects : Array[comma_app_state::Effect]) -> Array[Array[String]] {
+  let out : Array[Array[String]] = []
+  for e in effects {
+    match e {
+      comma_app_state::Effect::NotifyRouter(ns) => {
+        let b : Array[String] = []
+        for n in ns {
+          b.push(n.tag + " " + n.title + ": " + n.body)
+        }
+        out.push(b)
+      }
+      _ => ()
+    }
+  }
+  out
+}
+
+fn reply_snapshot(r : Run, rows : Array[String]) -> Unit {
+  debug_assert(r.app.host.stream_push(REPLY_EVENTS, "data: {\"type\":\"snapshot\",\"messages\":[" + rows.join(",") + "]}\n\n"), "streamed")
+  r.app.settle()
+}
+
+test "Router reply: a reply streaming into Home's open, read chat is notified" {
+  let r = signed_in()
+  let shell : Array[comma_app_state::Effect] = []
+  r.b.on_shell(fn(e : comma_app_state::Effect) { shell.push(e) })
+  // (Home's chat live with the person's question: open and read)
+  let asked = demo_msg("u-1", 1, "user", "Please reply in 20 seconds", "")
+  reply_snapshot(r, [asked])
+  debug_assert(router_batches(shell).length() == 0, "nothing to notify before the reply")
+  // (the Router's reply arrives on the stream)
+  reply_snapshot(r, [asked, demo_msg("a-1", 2, "agent", "Test reply", "")])
+  debug_assert(router_batches(shell) == [["reply:a-1 Comma: Test reply"]], "the reply notified once, titled Comma, with its words")
+}
+
+test "Router reply: two replies one read brings are one batch, a later one its own" {
+  let r = signed_in()
+  let shell : Array[comma_app_state::Effect] = []
+  r.b.on_shell(fn(e : comma_app_state::Effect) { shell.push(e) })
+  let asked = demo_msg("u-1", 1, "user", "Two things", "")
+  reply_snapshot(r, [asked])
+  let one = demo_msg("a-1", 2, "agent", "First", "")
+  let two = demo_msg("a-2", 3, "agent", "Second", "")
+  reply_snapshot(r, [asked, one, two])
+  reply_snapshot(r, [asked, one, two, demo_msg("a-3", 4, "agent", "Third", "")])
+  debug_assert(
+    router_batches(shell) == [["reply:a-1 Comma: First", "reply:a-2 Comma: Second"], ["reply:a-3 Comma: Third"]],
+    "the first two together (only the first of them sounds), the third alone",
+  )
+  let opens = match shell[0] {
+    comma_app_state::Effect::NotifyRouter(ns) => ns[0].opens
+    _ => ""
+  }
+  debug_assert(comma_app_state::router_notice_workspace(opens) is Some(_), "it opens the Router's chat")
+}

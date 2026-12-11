@@ -12,7 +12,7 @@ import "ui"
 fn aux_rig(aw : ui::Worker[StationAuxCmd, StationEv]) -> (comma_bridge::Bridge, LocalStationHost, ui::Worker[StationCmd, StationEv], Array[String]) {
   let tmp = "/tmp/comma-aux-" + comma_net::os_random_i64().abs().to_string()
   let _ = fs_mkdir_private(tmp)
-  let st = StationWorkerState::new(tmp, tmp, desktop_os())
+  let st = StationWorkerState::new(tmp, tmp, tmp, desktop_os())
   let station_cmds : Array[String] = []
   let b = signed_in_bridge()
   let sw : ui::Worker[StationCmd, StationEv] = ui::Worker::inline(fn(cmd : StationCmd, emit : (StationEv) -> Unit) {

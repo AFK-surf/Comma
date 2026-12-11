@@ -1,0 +1,113 @@
+// This device's Drive node enrolled in the Workspace's network (`clients/packages/core/src/drive.ts` `enrollNode`,
+// `drive/index.ts` `#enroll`): the Workspace's network read (`/me/synchronicity/status`); once it is ready, this node's
+// key and label put as the device (`/me/synchronicity/devices/current`), which answers the zone that names it. The
+// zone is then the host's to set on the node (`take_drive_node_zone`).
+//
+// Bounds: the node looked at once for each sign-in (`forget_live` starts the next one afresh), the first time it is
+// ready (`#enrolled` set before anything else): a node named by a zone then, a network not ready, a refusal or a
+// failure is not tried again until the next sign-in.
+
+import "comma_protocol"
+import "json"
+
+let DRIVE_NODE_STATUS_PATH : String = "/v1/comma/me/synchronicity/status"
+
+let DRIVE_NODE_DEVICE_PATH : String = "/v1/comma/me/synchronicity/devices/current"
+
+///|
+/// The device's label in the zone (`enrollmentLabel`): a DNS label of at most 63 characters, the device name's ASCII
+/// letters and digits in lower case, each other run a `-`, and the node key's first 12 letters and digits after it.
+/// Unlike the Electron app's, letters with marks are not decomposed first (`José` is `jos-…`, not `jose-…`).
+pub fn drive_node_label(device_name : String, nk : String) -> String {
+  let suffix = {
+    let s = ascii_words(nk, false)
+    if s.length() > 12 { s.slice(0, 12).to_string() } else if s == "" { "node" } else { s }
+  }
+  let stem = ascii_words(if device_name == "" { "comma-desktop" } else { device_name }, true)
+  let max_stem = 63 - suffix.length() - 1
+  let mut bounded = if stem == "" { "comma-desktop" } else { stem }
+  if bounded.length() > max_stem {
+    bounded = bounded.slice(0, max_stem).to_string()
+  }
+  while bounded.length() > 0 && bounded.code_unit_at(bounded.length() - 1) == 45 {
+    bounded = bounded.slice(0, bounded.length() - 1).to_string()
+  }
+  (if bounded == "" { "comma" } else { bounded }) + "-" + suffix
+}
+
+// (`s` in lower case, its ASCII letters and digits kept; `dashes`: each run of anything else one `-`, none at either
+// end; else dropped)
+fn ascii_words(s : String, dashes : Bool) -> String {
+  let lower = comma_protocol::ascii_lower(s)
+  let sb = StringBuilder::new()
+  let mut gap = false
+  let mut any = false
+  for i in 0..<lower.length() {
+    let c = lower.code_unit_at(i)
+    if (c >= 97 && c <= 122) || (c >= 48 && c <= 57) {
+      if gap && any {
+        sb.write_string("-")
+      }
+      sb.write_byte(c.to_byte())
+      gap = false
+      any = true
+    } else if dashes {
+      gap = true
+    }
+  }
+  sb.to_string()
+}
+
+///|
+/// This device's node, ready, as it is the first time this sign-in (`origin`, the zone `domain` that names it, on
+/// device `device_name`): enrolled in the Workspace's network when it is named by its key and by no zone; looked at
+/// once for each sign-in either way (`drive/index.ts` `#loadNode`: `#enrolled` set, then `#enroll`).
+pub fn Core::drive_node_ready(self : Core, origin : String, domain : String, device_name : String) -> Unit {
+  let d = self.live.drive
+  if d.node_enrolled {
+    return
+  }
+  d.node_enrolled = true
+  if domain != "" || !origin.starts_with("key:") {
+    return
+  }
+  let nk = origin.slice(4, origin.length()).to_string()
+  let _ = self.live_request("GET", DRIVE_NODE_STATUS_PATH, None, LiveReq::DriveNodeStatus(nk, device_name))
+}
+
+///|
+/// Whether this sign-in has looked at this device's node yet (`drive_node_ready`).
+pub fn Core::drive_node_looked_at(self : Core) -> Bool {
+  self.live.drive.node_enrolled
+}
+
+///|
+/// The zone the Workspace's network named this node by, taken once (the host sets it on the node).
+pub fn Core::take_drive_node_zone(self : Core) -> Option[String] {
+  let d = self.live.drive
+  let z = d.node_zone
+  d.node_zone = None
+  z
+}
+
+fn Core::on_drive_node_status(self : Core, nk : String, device_name : String, v : json::Json) -> Unit {
+  // (a network not ready yet: the node works on its own until the next run)
+  if v.get_str("status") != Some("ready") {
+    return
+  }
+  let body = comma_protocol::jobj([
+    ("label", comma_protocol::jstr(drive_node_label(device_name, nk))),
+    ("nk", comma_protocol::jstr(nk)),
+  ])
+  let _ = self.live_request("PUT", DRIVE_NODE_DEVICE_PATH, Some(body), LiveReq::DriveNodeEnroll)
+}
+
+fn Core::on_drive_node_enroll(self : Core, v : json::Json) -> Unit {
+  match v.get_str("domain") {
+    Some(zone) if zone != "" => {
+      self.live.drive.node_zone = Some(zone)
+      self.bump_drive()
+    }
+    _ => ()
+  }
+}

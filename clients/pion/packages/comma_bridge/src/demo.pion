@@ -75,6 +75,24 @@ fn demo_request(status : String, outcome : String) -> String {
 }
 
 // (fixture_task_chat: the person's ask, the Worker's report and its command)
+// (a history page's rows)
+fn demo_rows(page : String) -> Array[String] {
+  let out : Array[String] = []
+  match json::parse(page) {
+    Ok(v) =>
+      match v.get("data") {
+        Some(json::Json::Array(rows)) => {
+          for r in rows {
+            out.push(comma_protocol::encode(r))
+          }
+        }
+        _ => ()
+      }
+    Err(_) => ()
+  }
+  out
+}
+
 fn demo_history(conv : String) -> String {
   if conv == "t-smoke" {
     "{\"data\":[" + demo_msg("m-t1", 1, "user", "帮我把冒烟任务的结果整理成一份简报。", "") + "," +
@@ -207,10 +225,15 @@ pub struct DemoApp {
   on_settings : (comma_core::Settings) -> Unit
   mut seen_settings : Int
   mut sent : Int
+  // What was said in each Task since the start (its sends and their replies), its detail's beside its history.
+  said : Map[String, Array[String]]
+  mut version : Int
   // The plugins added or taken out since the start.
   installed : Map[String, Bool]
   // The provider's page an install waits on ("" none: installs finish at once).
   pub mut auth_page : String
+  // Whether the Router leaves a send unanswered (a reply awaited past its 150 s).
+  pub mut router_quiet : Bool
   // After each settle (the bridge to comma_app's model).
   mut after_step : () -> Unit
   // The Tasks the API lists (`demo_tasks`), and the Router chat's history (`DemoApp::new(router_history=…)`).
@@ -235,8 +258,11 @@ pub fn DemoApp::new(info : comma_core::HostInfo, on_settings : (comma_core::Sett
     on_settings,
     seen_settings: -1,
     sent: 0,
+    said: Map::new(),
+    version: 0,
     installed: Map::new(),
     auth_page: "",
+    router_quiet: false,
     after_step: fn() { () },
     tasks_json: demo_tasks(more_tasks),
     router_json: router_json(router_history),
@@ -273,6 +299,22 @@ pub fn DemoApp::ports(self : DemoApp, open_url : (String) -> Unit, platform : co
 }
 
 // The scripted API answers everything it can, then the signals catch up.
+///|
+/// Task `conv` gained `rows` (messages as the server sends them): its detail has them from now on, and its Tasks' list
+/// stream said for it says it changed (comma/conversations.ex: `conversation_list_invalidated`); then settled.
+pub fn DemoApp::task_said(self : DemoApp, conv : String, rows : Array[String]) -> Bool {
+  let held = match self.said.get(conv) { Some(x) => x; None => [] }
+  for r in rows {
+    held.push(r)
+  }
+  self.said.set(conv, held)
+  self.version = self.version + 1
+  let path = comma_protocol::task_events_path(DEMO_GROUP, conv)
+  let n = self.host.stream_push_all(path, "data: {\"type\":\"conversation_list_invalidated\",\"group_id\":\"" + DEMO_GROUP + "\",\"kind\":\"agent_task\",\"version\":\"said-" + self.version.to_string() + "\"}\n\n")
+  self.settle()
+  n > 0
+}
+
 pub fn DemoApp::settle(self : DemoApp) -> Unit {
   let h = self.host
   let g = "/v1/comma/groups/" + DEMO_GROUP
@@ -455,8 +497,34 @@ pub fn DemoApp::settle(self : DemoApp) -> Unit {
       if h.respond("GET", base + "/messages?", 200, if conv == DEMO_ROUTER && self.router_json != "" { self.router_json } else { demo_history(conv) }) {
         moved = true
       }
+      // (a Task's detail, as the server answers it: the conversation with its messages, those said since the start
+      // among them; `/events` is Home's chat's alone, comma/conversations.ex `ensure_events_kind`)
+      let mut detail : Option[comma_core::SentRequest] = None
+      for x in h.waiting() {
+        if detail.is_none() && x.req.method == "GET" && (x.req.path == base || x.req.path.starts_with(base + "?after_seq=")) {
+          detail = Some(x)
+        }
+      }
+      match detail {
+        Some(r) if conv != DEMO_ROUTER => {
+          let rows = demo_rows(demo_history(conv))
+          match self.said.get(conv) {
+            Some(more) => {
+              for m in more {
+                rows.push(m)
+              }
+            }
+            None => ()
+          }
+          h.answer_id(r.id, 200, [], ("{\"group_id\":\"g_demo\",\"id\":\"" + conv + "\",\"title\":\"\",\"status\":\"active\",\"kind\":\"agent_task\",\"messages\":[" + rows.join(",") + "]}").to_bytes())
+          moved = true
+        }
+        _ => ()
+      }
       if h.find("GET", base + "/events").is_some() && h.stream_accept(base + "/events", 200, "") {
-        let _ = h.stream_push(base + "/events", "data: {\"type\":\"snapshot\",\"messages\":[]}\n\n")
+        // (Home's chat is read on its stream: its first snapshot is its history)
+        let rows = if conv == DEMO_ROUTER { demo_rows(if self.router_json != "" { self.router_json } else { demo_history(conv) }) } else { [] }
+        let _ = h.stream_push(base + "/events", "data: {\"type\":\"snapshot\",\"messages\":[" + rows.join(",") + "]}\n\n")
         moved = true
       }
       // (a settled turn's follow-ups)
@@ -492,8 +560,21 @@ pub fn DemoApp::settle(self : DemoApp) -> Unit {
           }
           self.sent = self.sent + 1
           let seq = 10 + self.sent * 2
-          let _ = h.respond("POST", r.req.path, 200, "{\"group_id\":\"g_demo\",\"id\":\"" + conv + "\",\"title\":\"\",\"status\":\"active\",\"kind\":\"agent_task\",\"accepted_message_id\":\"u" + seq.to_string() + "\",\"messages\":[" + demo_msg("u" + seq.to_string(), seq - 1, "user", text, crid, more~) + "]}")
-          let _ = h.stream_push(base + "/events", "data: {\"type\":\"snapshot\",\"messages\":[" + demo_msg("a" + seq.to_string(), seq, "agent", "Done. I updated the plan and flagged two open questions for review.", "") + "]}\n\n")
+          let asked = demo_msg("u" + seq.to_string(), seq - 1, "user", text, crid, more~)
+          let reply = demo_msg("a" + seq.to_string(), seq, "agent", "Done. I updated the plan and flagged two open questions for review.", "")
+          let kind = if conv == DEMO_ROUTER { "user_chat" } else { "agent_task" }
+          let _ = h.respond("POST", r.req.path, 200, "{\"group_id\":\"g_demo\",\"id\":\"" + conv + "\",\"title\":\"\",\"status\":\"active\",\"kind\":\"" + kind + "\",\"accepted_message_id\":\"u" + seq.to_string() + "\",\"messages\":[" + asked + "]}")
+          if conv == DEMO_ROUTER {
+            if !self.router_quiet {
+              let _ = h.stream_push(base + "/events", "data: {\"type\":\"snapshot\",\"messages\":[" + reply + "]}\n\n")
+            }
+          } else {
+            // (a Task's reply is in its detail, read again once the send is taken)
+            let rows = match self.said.get(conv) { Some(x) => x; None => [] }
+            rows.push(asked)
+            rows.push(reply)
+            self.said.set(conv, rows)
+          }
           moved = true
         }
         None => ()

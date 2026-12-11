@@ -68,23 +68,60 @@ defmodule SalixIM.TestSupport.Fleet do
   end
 
   defp quiesce(attempts_left, stable_empty_observations, supervisor, registry) do
-    terminate_children(current_children(supervisor), supervisor)
+    children = current_children(supervisor)
+
+    had_restarting? =
+      Enum.any?(children, fn {_id, pid, _type, _modules} ->
+        not SystemsRuntime.Proc.is_process(pid)
+      end)
+
+    terminate_children(children, supervisor)
+    yield_until_registry_empty(supervisor, registry, 32)
 
     case diagnostics(supervisor, registry) do
+      %{active: 0, specs: 0, registry_count: 0} when not had_restarting? ->
+        :erlang.yield()
+
+        case diagnostics(supervisor, registry) do
+          %{active: 0, specs: 0, registry_count: 0} ->
+            :ok
+
+          _still_active ->
+            retry_quiesce(attempts_left, 0, supervisor, registry)
+        end
+
       %{active: 0, specs: 0, registry_count: 0} ->
         stable_empty_observations = stable_empty_observations + 1
 
         if stable_empty_observations >= @stable_empty_observations do
           :ok
         else
-          SystemsRuntime.Proc.sleep(@poll_ms)
-          quiesce(attempts_left - 1, stable_empty_observations, supervisor, registry)
+          retry_quiesce(attempts_left, stable_empty_observations, supervisor, registry)
         end
 
       _still_active ->
-        SystemsRuntime.Proc.sleep(@poll_ms)
-        quiesce(attempts_left - 1, 0, supervisor, registry)
+        retry_quiesce(attempts_left, 0, supervisor, registry)
     end
+  end
+
+  defp retry_quiesce(attempts_left, stable_empty_observations, supervisor, registry) do
+    SystemsRuntime.Proc.sleep(@poll_ms)
+    quiesce(attempts_left - 1, stable_empty_observations, supervisor, registry)
+  end
+
+  defp yield_until_registry_empty(_supervisor, _registry, 0), do: :ok
+
+  defp yield_until_registry_empty(supervisor, registry, yields_left) do
+    case {child_counts(supervisor), registry_count(registry)} do
+      {%{active: 0, specs: 0}, count} when count > 0 ->
+        :erlang.yield()
+        yield_until_registry_empty(supervisor, registry, yields_left - 1)
+
+      _ ->
+        :ok
+    end
+  rescue
+    ArgumentError -> :ok
   end
 
   defp terminate_children(children, supervisor) do

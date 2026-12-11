@@ -180,17 +180,6 @@ describe("selected file preview ownership", () => {
     expect(line).toHaveTextContent(/^export \{\};$/);
   });
 
-  it("shows a text file with no ending as plain text, not numbered source", async () => {
-    const core = coreWith(() => text("Read me first."));
-    const view = render(
-      panel(core, { ...file, fileName: "README", mimeType: "text/plain" })
-    );
-    expect(await screen.findByText("Read me first.")).toBeVisible();
-    expect(
-      view.container.querySelector('[data-slot="skill-file-source"]')
-    ).not.toBeInTheDocument();
-  });
-
   it("does not take a binary file with no ending for source named like a language", async () => {
     const read = vi.fn(() => text("never read"));
     const core = coreWith(read);
@@ -217,27 +206,6 @@ describe("selected file preview ownership", () => {
       await screen.findByText("A preview is not available for this file type.")
     ).toBeVisible();
     expect(read).not.toHaveBeenCalled();
-  });
-
-  it("renders CSV attachments as a structured table with headers and clickable links", async () => {
-    const core = coreWith(() =>
-      text(
-        'identifier,title,url\nBRI-1523,"首句延迟, 排查",https://linear.app/surf-cue/issue/BRI-1523\n',
-        "text/csv"
-      )
-    );
-    render(
-      panel(core, {
-        ...file,
-        fileName: "issues.csv",
-        mimeType: "text/csv",
-      })
-    );
-    const preview = await screen.findByTestId("file-preview-csv");
-    expect(preview.querySelector("thead")?.textContent).toContain("identifier");
-    expect(preview.querySelector("tbody")?.textContent).toContain("首句延迟, 排查");
-    const link = preview.querySelector("a");
-    expect(link).toHaveAttribute("href", "https://linear.app/surf-cue/issue/BRI-1523");
   });
 
   it("renders .csv attachments tagged as application/vnd.ms-excel (Windows Excel) as CSV", async () => {

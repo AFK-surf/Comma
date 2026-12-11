@@ -185,13 +185,18 @@ pub fn is_internal_app_event(event_type : String) -> Bool {
 }
 
 ///|
-/// Whether a SalixMessage should be hidden from the chat transcript (matches React `conversationChannel.ts:3752-3768`).
-pub fn SalixMessage::is_hidden_in_chat(self : SalixMessage) -> Bool {
-  let has_platform = match self.raw.get("platform_message") {
+/// Whether a SalixMessage was relayed from a platform (`platform_message`; conversationChannel.ts `platformSource`).
+pub fn SalixMessage::from_platform(self : SalixMessage) -> Bool {
+  match self.raw.get("platform_message") {
     Some(json::Json::Null) | None => false
     Some(_) => true
   }
-  if has_platform {
+}
+
+///|
+/// Whether a SalixMessage should be hidden from the chat transcript (matches React `conversationChannel.ts:3752-3768`).
+pub fn SalixMessage::is_hidden_in_chat(self : SalixMessage) -> Bool {
+  if self.from_platform() {
     return false
   }
   if self.actor_type == "system" {
@@ -218,6 +223,14 @@ pub fn SalixMessage::is_hidden_in_chat(self : SalixMessage) -> Bool {
   // (a message that only records milestones is shown nowhere but the Task's Activity: taskActivity.ts
   // `shownInTranscript`, `transcriptMessages`)
   agent_milestones(self).1
+}
+
+///|
+/// Whether the chat transcript shows a SalixMessage (taskActivity.ts `shownInTranscript` over
+/// conversationChannel.ts `normalizeServerMessages`): not one of the runtime's notes (`hidden_runtime_message`) nor one
+/// the transcript hides (`is_hidden_in_chat`). The transcript's rows and the end of a reply wait both ask this.
+pub fn SalixMessage::shown_in_transcript(self : SalixMessage) -> Bool {
+  !hidden_runtime_message(self) && !self.is_hidden_in_chat()
 }
 
 ///|

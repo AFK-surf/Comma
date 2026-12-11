@@ -77,6 +77,7 @@ defmodule SalixIM.Triage.DelegationEffect do
         with {:ok, %{status: :fresh} = first} <- freshness_port.check(claim, port_opts),
              :ok <- verify_live_anchor(anchor_status, claim, delegation, first),
              {:ok, prepared} <- delegation_port.prepare(claim, delegation, request_id),
+             :ok <- committable(prepared),
              {:ok, %{status: :fresh} = second} <- freshness_port.check(claim, port_opts),
              :commit <-
                SalixVerifiedKernel.Proactive.decide_delegation_effect(
@@ -308,4 +309,9 @@ defmodule SalixIM.Triage.DelegationEffect do
   defp safe_reason(reason) when is_atom(reason), do: Atom.to_string(reason)
   defp safe_reason({reason, _detail}) when is_atom(reason), do: Atom.to_string(reason)
   defp safe_reason(_reason), do: "delegation_unavailable"
+
+  # A delegation found stale while it was prepared (a paused AI colleague)
+  # is suppressed, not committed.
+  defp committable(%{status: :stale} = stale), do: {:ok, stale}
+  defp committable(_prepared), do: :ok
 end

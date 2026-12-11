@@ -126,6 +126,22 @@ defmodule SalixWeb.CxoTaskSearchTest do
     indexed_ask_task = task!(eng, "Needle older ask", %{})
     message!(eng, indexed_ask_task, "needle older draft the lead never approved", "ask-2")
 
+    # A group triage investigation's draft, which no check let reach the chat.
+    triage_task = task!(eng, "Needle triage check", %{})
+
+    {:ok, _} =
+      ConversationServer.update_group_conversation_metadata_key(
+        eng,
+        triage_task,
+        "group_triage",
+        %{
+          "provider" => "feishu",
+          "batch_id" => "ltb_needle"
+        }
+      )
+
+    message!(eng, triage_task, "needle draft the chat never approved", "triage-1")
+
     drain_search_projection!()
 
     ask!(eng, indexed_ask_task, "ask_old")
@@ -170,9 +186,10 @@ defmodule SalixWeb.CxoTaskSearchTest do
         privacy_task,
         collab_task,
         ask_task,
-        indexed_ask_task
+        indexed_ask_task,
+        triage_task
       ],
-      ask_tasks: [ask_task, indexed_ask_task],
+      ask_tasks: [ask_task, indexed_ask_task, triage_task],
       swarm_dm_task: swarm_dm_task,
       targets: targets,
       visible_from: visible_from
@@ -251,13 +268,19 @@ defmodule SalixWeb.CxoTaskSearchTest do
     refute Enum.any?(ordinary["hits"], &(&1["source"] == "task_conversation"))
   end
 
-  test "a cross-Swarm ask's Task is neither indexed nor found by any search",
-       %{tenant_id: tenant_id, cxo: cxo, eng: eng, ask_tasks: [ask_task, _] = ask_tasks} = c do
+  test "a cross-Swarm ask's or group triage investigation's Task is neither indexed nor found by any search",
+       %{
+         tenant_id: tenant_id,
+         cxo: cxo,
+         eng: eng,
+         ask_tasks: [ask_task, _, triage_task] = ask_tasks
+       } =
+         c do
     ctx = tool_ctx(c.router, tenant_id, cxo)
 
     # The projection keeps nothing of the Task marked before its Message.
     assert {:ok, rows} = ConversationSearch.search_groups([eng], "approved", limit: 20)
-    refute Enum.any?(rows, &(&1["conversation_id"] == ask_task))
+    refute Enum.any?(rows, &(&1["conversation_id"] in [ask_task, triage_task]))
 
     # The CXO global read neither finds nor reads either Task.
     refute ctx |> search("approved") |> Map.fetch!("hits") |> Enum.any?()

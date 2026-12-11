@@ -13,9 +13,9 @@ defmodule SalixIM.Triage.SourceSpeakerLabels do
   profile never changes the product decision or effect settlement.
   """
 
+  alias SalixIM.CredentialRedaction
   alias SalixIM.Provider.Slack.API
   alias SalixIM.ProviderConnects
-  alias SalixIM.Triage.IdentityContract
 
   @cache_table :salix_im_triage_source_speaker_labels
   @cache_ttl_ms 6 * 60 * 60 * 1_000
@@ -174,7 +174,7 @@ defmodule SalixIM.Triage.SourceSpeakerLabels do
     else
       label =
         label
-        |> IdentityContract.redact_untrusted_text()
+        |> CredentialRedaction.redact_untrusted_text()
         |> String.split()
         |> Enum.join(" ")
         |> String.slice(0, @label_graphemes)

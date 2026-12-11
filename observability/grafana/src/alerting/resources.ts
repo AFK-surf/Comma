@@ -170,6 +170,25 @@ const definitions: readonly AlertRuleDefinition[] = [
       "读该会议 delivery 记录的 status、attempt_count 与 error，判断它会收敛还是需要介入。",
     criteria: "30 分钟内投递 error 结局非零，条件连续成立 15 分钟。",
   },
+  {
+    uid: "comma-stg-proactive-tr-accept-rate",
+    title: "[P2][STG][可用性] Proactive T/R 7 日接受率低于 20%",
+    domain: "可用性",
+    policyId: "comma_grafana:stg_proactive_tr_accept_rate",
+    expression:
+      businessAlertShadowContracts.proactiveTrAcceptance.breachExpression,
+    dashboardUid: "comma-staging-comma-product",
+    panelId: 426,
+    summary: "Staging 的 Proactive T/R 提案 7 日滚动接受率持续低于 20%。",
+    impact: "桌面主动提案可能存在过多低价值打扰，需要评估是否收紧阈值或触发 Lane T/R 熔断。",
+    evidence:
+      "7 日窗口内已决策样本（accepted + dismissed + discarded）达到最低样本量 200，且 accepted 占比低于 20%。",
+    unknown: "尚未确认低接受率集中在哪个泳道（t / r_prd / r_image / r_demo）或特定来源。",
+    action:
+      "先看 Comma Product Operations 面板 426，再按 lane 维度拆解 accepted/dismissed/discarded 分布，必要时配置 comma.proactivity_lane_tr_enabled=false 止血。",
+    criteria:
+      "7 日窗口内 accepted + dismissed + discarded >= 200 且 accepted / (accepted + dismissed + discarded) < 20%，条件连续成立 15 分钟。",
+  },
 ];
 
 export const businessAlertRules: readonly TerraformAlertRule[] =
@@ -210,8 +229,8 @@ export function validateTerraformAlertingProjection(): readonly string[] {
     }
   }
 
-  if (businessAlertRules.length !== 5) {
-    errors.push("exactly five staging business alert rules are required");
+  if (businessAlertRules.length !== 6) {
+    errors.push("exactly six staging business alert rules are required");
   }
 
   for (const rule of businessAlertRules) {

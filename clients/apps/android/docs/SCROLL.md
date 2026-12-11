@@ -2,7 +2,7 @@
 
 Gradle 模块为 `:scroll`，namespace 为 `surf.comma.android.scroll`。
 
-- `widget`：RecyclerView、LinearLayoutManager、LinearSmoothScroller、ListAdapter、DiffUtil、ConcatAdapter 和 ItemTouchHelper，以及它们依赖的实现。
+- `widget`：RecyclerView、LinearLayoutManager、LinearSmoothScroller、ListAdapter、DiffUtil 和 ItemTouchHelper，以及它们依赖的实现。
 - `physics`：惯性滚动、橡皮筋、回弹、速度采样和 Android 适配器。
 - `ScrollPhysicsConfig`：集中管理物理参数。列表边缘与任务下拉刷新共用这些参数。
 

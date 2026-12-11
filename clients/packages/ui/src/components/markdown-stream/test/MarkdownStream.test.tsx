@@ -253,7 +253,6 @@ describe("MarkdownStream", () => {
     expect(docs).toHaveAttribute("href", "https://comma.ai/docs");
     expect(docs).toHaveAttribute("target", "_blank");
     expect(docs).toHaveAttribute("rel", "noopener noreferrer");
-    expect(docs).toHaveClass("markdown-stream-link");
 
     // Internal and same-document anchors stay bare.
     const inbox = screen.getByRole("link", { name: "Inbox" });
@@ -571,26 +570,16 @@ describe("MarkdownStream", () => {
       );
 
       const codeBody = container.querySelector(".markdown-stream-code-body");
-      expect(codeBody).toHaveClass("markdown-stream-code-body-collapsed");
       expect(container.querySelector(".markdown-stream-code-fade")).toBeTruthy();
       expect(codeBody).not.toHaveTextContent("const line36 = 36");
 
       const expandButton = screen.getByRole("button", { name: "Expand (37 lines)" });
       expect(expandButton).toHaveAttribute("aria-expanded", "false");
-      expect(expandButton).toHaveClass(
-        "bg-button-secondary-bg",
-        "h-auto",
-        "pl-xs",
-        "pr-md",
-        "py-xs",
-        "text-xs"
-      );
       expect(expandButton.querySelector("svg")?.innerHTML).toBe(
         iconSvgMarkup(<ChevronDownSmallIcon />)
       );
       fireEvent.click(expandButton);
 
-      expect(codeBody).not.toHaveClass("markdown-stream-code-body-collapsed");
       expect(codeBody).toHaveTextContent("const line36 = 36");
       expect(container.querySelector(".markdown-stream-code-fade")).toBeNull();
       const collapseButton = screen.getByRole("button", { name: "Collapse" });
@@ -601,7 +590,11 @@ describe("MarkdownStream", () => {
       );
 
       fireEvent.click(collapseButton);
-      expect(codeBody).toHaveClass("markdown-stream-code-body-collapsed");
+      expect(screen.getByRole("button", { name: "Expand (37 lines)" })).toHaveAttribute(
+        "aria-expanded",
+        "false"
+      );
+      expect(codeBody).not.toHaveTextContent("const line36 = 36");
     } finally {
       scrollHeight.mockRestore();
     }
@@ -1346,5 +1339,48 @@ describe("Chinese bold labels", () => {
     const { container } = render(<MarkdownStream nodes={nodes} final />);
     expect(container.querySelectorAll("strong")).toHaveLength(4);
     expect(container.textContent).not.toContain("**");
+  });
+});
+
+describe("KaTeX chemistry and inline display math", () => {
+  it("renders mhchem chemical formulas without KaTeX errors", () => {
+    const { container } = render(
+      <MarkdownStream content={"Water is $\\ce{H2O}$."} final />
+    );
+    expect(container.querySelector(".katex")).not.toBeNull();
+    expect(container.querySelector(".katex-error")).toBeNull();
+    expect(container.textContent).toContain("H");
+    expect(container.textContent).toContain("O");
+  });
+
+  it("renders inline math nodes with $$ markup in KaTeX displayMode", () => {
+    const nodes = [
+      {
+        type: "paragraph",
+        raw: "$$E = mc^2$$ and $a + b$",
+        children: [
+          {
+            type: "math_inline",
+            raw: "$$E = mc^2$$",
+            content: "E = mc^2",
+            markup: "$$",
+            loading: false,
+          },
+          { type: "text", raw: " and ", content: " and " },
+          {
+            type: "math_inline",
+            raw: "$a + b$",
+            content: "a + b",
+            markup: "$",
+            loading: false,
+          },
+        ],
+      },
+    ] as Parameters<typeof MarkdownStream>[0]["nodes"];
+    const { container } = render(<MarkdownStream nodes={nodes} final />);
+    const wrappers = container.querySelectorAll(".math-inline");
+    expect(wrappers).toHaveLength(2);
+    expect(wrappers[0]!.querySelector(".katex-display")).not.toBeNull();
+    expect(wrappers[1]!.querySelector(".katex-display")).toBeNull();
   });
 });

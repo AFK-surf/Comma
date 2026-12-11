@@ -220,7 +220,7 @@ test "more wire: Home's chat reads its image attachments into the model, its aud
     "{\"type\":\"text\",\"text\":\"The chart and the call.\"}," +
     "{\"type\":\"image\",\"file_name\":\"chart.png\",\"mime_type\":\"image/png\",\"size\":4}," +
     "{\"type\":\"file\",\"file_name\":\"call.mp3\",\"mime_type\":\"audio/mpeg\",\"size\":3}]}]}"
-  debug_assert(host.respond("GET", "/v1/comma/groups/g_1/conversations/r_1/messages", 200, history), "its history")
+  debug_assert(home_history(host, "g_1", "r_1", history), "its history")
   settle()
   settle()
   let image = "/v1/comma/groups/g_1/conversations/r_1/messages/m1/attachments/1"
@@ -244,7 +244,7 @@ test "more wire: a large video attachment streams by parts as its player asks, n
   let history = "{\"data\":[{\"message_id\":\"m1\",\"seq\":1,\"kind\":\"message\",\"actor_type\":\"agent\",\"content\":[" +
     "{\"type\":\"text\",\"text\":\"The video.\"}," +
     "{\"type\":\"file\",\"file_name\":\"talk.mp4\",\"mime_type\":\"video/mp4\",\"size\":451694249}]}]}"
-  debug_assert(host.respond("GET", "/v1/comma/groups/g_1/conversations/r_1/messages", 200, history), "its history:" + waiting_paths(host))
+  debug_assert(home_history(host, "g_1", "r_1", history), "its history:" + waiting_paths(host))
   settle()
   settle()
   let video = "/v1/comma/groups/g_1/conversations/r_1/messages/m1/attachments/1"
@@ -347,7 +347,7 @@ test "more wire: the floating Router chat keeps its reply links, senders and fil
     "{\"message_id\":\"h2\",\"seq\":2,\"kind\":\"message\",\"actor_type\":\"user\",\"user_id\":\"u_1\",\"reply_to_message_id\":\"h1\",\"thread_root_message_id\":\"h1\",\"content\":[{\"type\":\"text\",\"text\":\"Already handed over.\"},{\"type\":\"image\",\"file_name\":\"proof.png\",\"mime_type\":\"image/png\",\"size\":4}]}," +
     "{\"message_id\":\"h3\",\"seq\":3,\"kind\":\"message\",\"actor_type\":\"agent\",\"agent_id\":\"ag_r\",\"reply_to_message_id\":\"h2\",\"thread_root_message_id\":\"h1\",\"content\":[{\"type\":\"text\",\"text\":\"Understood.\"}]}" +
     "]}"
-  debug_assert(host.respond("GET", "/v1/comma/groups/g_1/conversations/r_1/messages", 200, home), "Home's history:" + waiting())
+  debug_assert(home_history(host, "g_1", "r_1", home), "Home's history:" + waiting())
   settle()
   debug_assert(host.respond("GET", "/v1/comma/groups/g_1/conversations?archive=include", 200, "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"t_1\",\"kind\":\"agent_task\",\"status\":\"active\",\"title\":\"Ship\",\"updated_at\":1720000000}]}"), "the Tasks:" + waiting())
   settle()
@@ -359,7 +359,7 @@ test "more wire: the floating Router chat keeps its reply links, senders and fil
     "{\"message_id\":\"t1\",\"seq\":1,\"kind\":\"message\",\"actor_type\":\"user\",\"user_id\":\"u_1\",\"content\":[{\"type\":\"text\",\"text\":\"Check the build.\"}]}," +
     "{\"message_id\":\"t2\",\"seq\":2,\"kind\":\"message\",\"actor_type\":\"agent\",\"agent_id\":\"ag_w\",\"reply_to_message_id\":\"t1\",\"thread_root_message_id\":\"t1\",\"content\":[{\"type\":\"text\",\"text\":\"Green.\"}]}" +
     "]}"
-  debug_assert(host.respond("GET", "/v1/comma/groups/g_1/conversations/t_1/messages", 200, task), "the Task's history:" + waiting())
+  debug_assert(host.answer_detail("g_1", "t_1", task), "the Task's history:" + waiting())
   settle()
   settle()
   let links = b.model.more.chat_replies.get()

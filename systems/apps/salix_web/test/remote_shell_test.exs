@@ -112,7 +112,12 @@ defmodule Salix.RemoteShellTest do
     opts = %{port: info[:port], controller: @key, owner: owner, token: token}
 
     {:ok, server} =
-      Bandit.start_link(plug: {Salix.RemoteShellTest.Edge, opts}, port: 0, ip: {127, 0, 0, 1})
+      Bandit.start_link(
+        plug: {Salix.RemoteShellTest.Edge, opts},
+        port: 0,
+        ip: {127, 0, 0, 1},
+        thousand_island_options: [num_acceptors: 2]
+      )
 
     {:ok, {_, port}} = ThousandIsland.listener_info(server)
 
@@ -164,7 +169,16 @@ defmodule Salix.RemoteShellTest do
       })
 
     on_exit(fn -> Salix.Control.DriveBindings.delete(handle.group_id) end)
-    listener = start_supervised!({Bandit, plug: SalixWeb.Router, port: 0, ip: {127, 0, 0, 1}})
+
+    listener =
+      start_supervised!(
+        {Bandit,
+         plug: SalixWeb.Router,
+         port: 0,
+         ip: {127, 0, 0, 1},
+         thousand_island_options: [num_acceptors: 2]}
+      )
+
     {:ok, {_, port}} = ThousandIsland.listener_info(listener)
     base = "http://127.0.0.1:#{port}"
     scope = {"router", "session"}

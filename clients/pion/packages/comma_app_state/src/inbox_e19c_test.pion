@@ -54,35 +54,14 @@ test "P1-229: arrival toasts + sound diffing (first read silent, incoming, sent 
     sent_requests: Some([]),
     joined_grants: Some([]),
   }
-  let d0 = diff_request_arrivals(settings_feed_empty, first, true)
-  debug_assert(d0.toasts.length() == 0 && !d0.play_sound, "first read raises nothing")
+  let d0 = diff_request_arrivals(settings_feed_empty, first)
+  debug_assert(d0.toasts.length() == 0, "first read raises nothing")
 
-  // 2) New incoming pending request raises task_requests_arrived toast + sound when enabled.
+  // 2) Requests that arrived: no longer this diff's (before: section (a) here toasted them and set the sound; now
+  // `request_arrivals`, one judgment with the system banners: request_arrivals_test.pion).
   let req2 = IncomingRequestRow::{ ..req, id: "rq-2", sender: "Bo Chen", content: "Check staging logs" }
   let second = SettingsFeed::{ ..first, incoming_requests: Some([req, req2]) }
-  let d1 = diff_request_arrivals(first, second, true)
-  debug_assert(d1.play_sound, "sound plays when requestSound is on")
-  debug_assert(d1.toasts.length() == 1, "one incoming toast")
-  let t1 = d1.toasts[0]
-  debug_assert(t1.said == "task_requests_arrived", "arrived key")
-  debug_assert(t1.said_args == [("name", "Bo Chen")], "sender arg")
-  debug_assert(t1.detail == "Check staging logs", "trimmed content")
-  debug_assert(t1.key == "task-request:rq-2", "dedupe key")
-  debug_assert(t1.actions == [("task_requests_view", AppAction::Navigate(Route::InboxOpen(inbox_request_id("rq-2"))))], "View opens request")
-  let d1_muted = diff_request_arrivals(first, second, false)
-  debug_assert(d1_muted.toasts.length() == 1 && !d1_muted.play_sound, "toast still shown when sound off")
-
-  // 2b) Multiple arrivals in a single snapshot (P1-3): 2 incoming + 1 joined grant all emit toasts, sound plays once.
-  let req3 = IncomingRequestRow::{ ..req, id: "rq-3", sender: "Sam", content: "Deploy notes" }
-  let batch_after = SettingsFeed::{ ..first, incoming_requests: Some([req, req2, req3]), joined_grants: Some([("gr-b", "u-sam", "Sam")]) }
-  let d_batch = diff_request_arrivals(first, batch_after, true)
-  debug_assert(d_batch.toasts.length() == 3 && d_batch.play_sound, "all 3 arrivals emitted, single sound flag")
-  debug_assert(d_batch.toasts[0].key == "task-request:rq-2" && d_batch.toasts[1].key == "task-request:rq-3" && d_batch.toasts[2].key == "people-joined:gr-b", "every arrival kept in order")
-
-  // 2c) Pagination load_more append (P1-4): incoming_page_gen bump suppresses incoming toast and sound.
-  let paged_after = SettingsFeed::{ ..first, incoming_requests: Some([req, req2]), incoming_page_gen: 1 }
-  let d_paged = diff_request_arrivals(first, paged_after, true)
-  debug_assert(d_paged.toasts.length() == 0 && !d_paged.play_sound, "pagination backfill raises no toast or sound")
+  debug_assert(diff_request_arrivals(first, second).toasts.length() == 0, "none here")
 
   // 3) Sent request declined -> task_requests_declined_by (no sound); accepted+done -> task_requests_result (no sound).
   let sent_pending = SentRequestRow::{
@@ -103,13 +82,13 @@ test "P1-229: arrival toasts + sound diffing (first read silent, incoming, sent 
   let sent_declined = SentRequestRow::{ ..sent_pending, status: "declined", reply: "Not this sprint", updated_ms: 1720000010000L }
   let s_before = SettingsFeed::{ ..settings_feed_empty, sent_requests: Some([sent_pending]) }
   let s_after = SettingsFeed::{ ..settings_feed_empty, sent_requests: Some([sent_declined]) }
-  let d_dec = diff_request_arrivals(s_before, s_after, true)
-  debug_assert(!d_dec.play_sound && d_dec.toasts.length() == 1, "no sound for sent result")
+  let d_dec = diff_request_arrivals(s_before, s_after)
+  debug_assert(d_dec.toasts.length() == 1, "one for the sent result")
   debug_assert(d_dec.toasts[0].said == "task_requests_declined_by" && d_dec.toasts[0].said_args == [("name", "Kai")], "declined toast")
   debug_assert(d_dec.toasts[0].detail == "Not this sprint", "reply preview")
   debug_assert(d_dec.toasts[0].key == "task-request-result:sr-1", "result key")
   let sent_done = SentRequestRow::{ ..sent_pending, id: "sr-2", status: "accepted", sender_status: "replied", task_status: "completed", reply: "All green", updated_ms: 1720000020000L }
-  let d_done = diff_request_arrivals(s_before, SettingsFeed::{ ..settings_feed_empty, sent_requests: Some([sent_pending, sent_done]) }, true)
+  let d_done = diff_request_arrivals(s_before, SettingsFeed::{ ..settings_feed_empty, sent_requests: Some([sent_pending, sent_done]) })
   debug_assert(d_done.toasts.length() == 1 && d_done.toasts[0].said == "task_requests_result" && d_done.toasts[0].said_args == [("name", "Kai"), ("status", "msg:task_requests_status_replied")], "result toast")
 
   // 3b) Under sender-owned lifecycle, a status change without a reply never raises a result toast;
@@ -120,20 +99,17 @@ test "P1-229: arrival toasts + sound diffing (first read silent, incoming, sent 
   let d_bf = diff_request_arrivals(
     SettingsFeed::{ ..settings_feed_empty, sent_requests: Some([sent_acc_empty]) },
     SettingsFeed::{ ..settings_feed_empty, sent_requests: Some([sent_acc_completed]) },
-    true,
   )
   debug_assert(d_bf.toasts.length() == 0, "completion without reply raises no toast")
   let d_late = diff_request_arrivals(
     SettingsFeed::{ ..settings_feed_empty, sent_requests: Some([sent_acc_completed]) },
     SettingsFeed::{ ..settings_feed_empty, sent_requests: Some([sent_acc_reply]) },
-    true,
     suppressed=d_bf.suppressed,
   )
   debug_assert(d_late.toasts.length() == 1 && d_late.toasts[0].said == "task_requests_result" && d_late.toasts[0].detail == "Finished the report", "reply raises once")
   let d_dup = diff_request_arrivals(
     SettingsFeed::{ ..settings_feed_empty, sent_requests: Some([sent_acc_reply]) },
     SettingsFeed::{ ..settings_feed_empty, sent_requests: Some([sent_acc_reply]) },
-    true,
     suppressed=d_late.suppressed,
   )
   debug_assert(d_dup.toasts.length() == 0, "already-toasted reply does not double-toast")
@@ -141,11 +117,11 @@ test "P1-229: arrival toasts + sound diffing (first read silent, incoming, sent 
   // 4) New from_invite grant -> people_joined (no sound).
   let g_before = SettingsFeed::{ ..settings_feed_empty, joined_grants: Some([]) }
   let g_after = SettingsFeed::{ ..settings_feed_empty, joined_grants: Some([("gr-9", "u-lin", "Lin")]) }
-  let d_join = diff_request_arrivals(g_before, g_after, true)
-  debug_assert(!d_join.play_sound && d_join.toasts.length() == 1, "no sound for people joined")
+  let d_join = diff_request_arrivals(g_before, g_after)
+  debug_assert(d_join.toasts.length() == 1, "one for people joined")
   debug_assert(d_join.toasts[0].said == "people_joined" && d_join.toasts[0].said_args == [("name", "Lin")] && d_join.toasts[0].key == "people-joined:gr-9", "people joined toast")
 
-  // 5) Model integration: dispatches single PlaySound("request") and sets Notice without double-playing,
+  // 5) Model integration: one RequestsArrived (the host sounds once, with the banners or by itself) and the Notice,
   // and inbox_badge_count includes pending requests + invited collaborations even when inbox_unread is empty (P1-5).
   let m = AppModel::new(tasks=[])
   m.inbox_unread.set([])
@@ -153,7 +129,9 @@ test "P1-229: arrival toasts + sound diffing (first read silent, incoming, sent 
   debug_assert(m.ui.notice.get() == None, "first load sets no notice")
   debug_assert(m.inbox_badge_count() == 1, "pending incoming request counted in inbox_badge_count")
   let fx = m.dispatch(AppAction::Settings(SettingsAction::Loaded(second)))
-  debug_assert(fx == [Effect::Settings(SettingsCmd::PlaySound("request"))], "plays request sound exactly once")
+  // (before: `PlaySound("request")` from the model, the host never knowing to give way to a banner; now the arrival with
+  // whether Request sound is on, the host sounding once, W9)
+  debug_assert(fx.length() == 1 && (match fx[0] { Effect::RequestsArrived(a) => a.length() == 1 && a[0].id == "rq-2"; _ => false }), "one arrival")
   debug_assert(m.inbox_badge_count() == 2, "two pending incoming requests counted")
   match m.ui.notice.get() {
     Some(n) => debug_assert(n.said == "task_requests_arrived" && n.key == "task-request:rq-2", "sets arrival notice")

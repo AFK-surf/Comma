@@ -79,15 +79,25 @@ defmodule CommaWeb.RecommendationLarkMemberSource do
         {direct_ids, group_ids} = Enum.split_with(ids, &MapSet.member?(direct_ids, &1))
         {group_messages, group_failure} = messages(request, group_ids)
         {direct_messages, direct_failure} = messages(request, direct_ids)
-        messages = group_messages ++ direct_messages
         relation = Map.new(ids(direct), &{&1, "direct_message_to_you"})
 
-        matches =
-          messages
+        direct_matches =
+          direct_messages
           |> Enum.reject(&(&1["deleted"] == true))
           |> Enum.sort_by(&timestamp(&1["create_time"]), :desc)
           |> Enum.uniq_by(& &1["chat_id"])
           |> Enum.reject(&(get_in(&1, ["sender", "id"]) == me))
+
+        group_matches =
+          group_messages
+          |> Enum.reject(&(&1["deleted"] == true or get_in(&1, ["sender", "id"]) == me))
+          |> Enum.sort_by(&timestamp(&1["create_time"]), :desc)
+          |> Enum.uniq_by(& &1["chat_id"])
+
+        matches =
+          (direct_matches ++ group_matches)
+          |> Enum.sort_by(&timestamp(&1["create_time"]), :desc)
+          |> Enum.uniq_by(& &1["chat_id"])
           |> Enum.take(@chats)
 
         {message_records, chat_name_failure} =

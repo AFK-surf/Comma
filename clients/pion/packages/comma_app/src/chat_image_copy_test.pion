@@ -1,0 +1,190 @@
+// A message's attached pictures copied as the React thread copies them (ChatPanelImageGroup.tsx `copyImage`,
+// useImagePreviews.ts `onCopy`, copyWithFeedback.ts): a lone one from its toolbar, any from the preview; the whole
+// picture's bytes on the clipboard, "Copied" said, or "Couldn’t copy" when the clipboard refuses them.
+
+import "comma_app_state"
+import "comma_ui"
+import "hostapi"
+import "ui"
+import "view"
+
+fn cic_model(n : Int) -> comma_app_state::AppModel {
+  let m = comma_app_state::AppModel::new(chat=[ctc_said("u-1", 0L, "Look"), ctc_reply("a-1", 5L, "Nice.")], tasks=[])
+  let files : Array[comma_app_state::ChatFile] = []
+  for i in 0..<n {
+    files.push(comma_app_state::ChatFile::{ message: "u-1", index: i, name: "shot-\{i}.png", mime: "image/png", kind: "image", path: "", size: 2048L, local: false, hosted: false })
+  }
+  ctc_fed(m, comma_app_state::MoreFeed::ChatFiles(files))
+  for i in 0..<n {
+    ctc_fed(m, comma_app_state::MoreFeed::Media("att:u-1:\{i}", comma_app_state::MediaState::MediaHere(png_of(4 + i, 3, fn(_x : Int, _y : Int) { 0x3366CC }), "image/png")))
+  }
+  m
+}
+
+fn cic_said(m : comma_app_state::AppModel) -> (comma_app_state::NoticeTone, String) {
+  match m.ui.notice.get() {
+    Some(n) => (n.tone, n.title)
+    None => (comma_app_state::NoticeTone::NoticeDone, "")
+  }
+}
+
+test "Chat: a lone attached picture's Copy puts its bytes on the clipboard and says Copied; refused, Couldn’t copy" {
+  let m = cic_model(1)
+  let put : Array[Bytes] = []
+  let refuses = ui::ref_new(false)
+  let t = page(m)
+  // (the system's clipboard as the host has it, once the Tester's host is in)
+  let was = hostapi::host().clipboard_set_image_then
+  hostapi::host().clipboard_set_image_then = Some(fn(b : Bytes, done : (Bool) -> Unit) {
+    if refuses.v { done(false) } else { put.push(b); done(true) }
+  })
+  t.run_shown(600.0)
+  let (x, y, w, h) = rect_of_button(t, "shot-0.png")
+  t.move_to(x + w / 2.0, y + h / 2.0)
+  t.run_shown(300.0)
+  t.click(view::Role::Button, label="Copy image")
+  t.run_shown(100.0)
+  let want = match m.media_of("att:u-1:0") { Some(comma_app_state::MediaState::MediaHere(b, _)) => b; _ => Bytes::new(0) }
+  debug_assert(put.length() == 1 && put[0] == want, "the picture's own bytes: \{put.length()}")
+  debug_assert(cic_said(m) == (comma_app_state::NoticeTone::NoticeDone, msg("common_copied")), "Copied said")
+  debug_assert(t.query(view::Role::Button, label="Image copied") is Some(_), "its check")
+  t.run_shown(1500.0)
+  refuses.v = true
+  t.click(view::Role::Button, label="Copy image")
+  t.run_shown(100.0)
+  debug_assert(cic_said(m) == (comma_app_state::NoticeTone::NoticeFailed, msg("copy_failed_title")), "Couldn’t copy said")
+  debug_assert(t.query(view::Role::Button, label="Copy image failed. Try again") is Some(_), "said failed")
+  hostapi::host().clipboard_set_image_then = was
+  t.dispose()
+}
+
+test "Chat: two attached pictures have no toolbar; the preview's Copy takes the one in front" {
+  let m = cic_model(2)
+  let put : Array[Bytes] = []
+  let t = page(m)
+  let was = hostapi::host().clipboard_set_image_then
+  hostapi::host().clipboard_set_image_then = Some(fn(b : Bytes, done : (Bool) -> Unit) { put.push(b); done(true) })
+  t.run_shown(600.0)
+  debug_assert(t.query(view::Role::Button, label="Copy image") is None, "no toolbar for two")
+  t.click(view::Role::Button, label="shot-1.png")
+  t.run_shown(600.0)
+  t.click(view::Role::Button, label="Copy image")
+  t.run_shown(100.0)
+  let want = match m.media_of("att:u-1:1") { Some(comma_app_state::MediaState::MediaHere(b, _)) => b; _ => Bytes::new(0) }
+  debug_assert(put.length() == 1 && put[0] == want, "the one in front: \{put.length()}")
+  debug_assert(cic_said(m) == (comma_app_state::NoticeTone::NoticeDone, msg("common_copied")), "Copied said")
+  hostapi::host().clipboard_set_image_then = was
+  t.dispose()
+}
+
+test "Chat: two Copy presses answered out of order: the button and the toast both tell only the latest" {
+  let m = cic_model(1)
+  let pending : Array[(Bool) -> Unit] = []
+  let t = page(m)
+  let was = hostapi::host().clipboard_set_image_then
+  hostapi::host().clipboard_set_image_then = Some(fn(_b : Bytes, done : (Bool) -> Unit) { pending.push(done) })
+  t.run_shown(600.0)
+  let (x, y, w, h) = rect_of_button(t, "shot-0.png")
+  t.move_to(x + w / 2.0, y + h / 2.0)
+  t.run_shown(300.0)
+  t.click(view::Role::Button, label="Copy image")
+  t.run_shown(100.0)
+  t.click(view::Role::Button, label="Copy image")
+  debug_assert(pending.length() == 2, "two writes: \{pending.length()}")
+  pending[1](true)
+  pending[0](false)
+  t.run_shown(100.0)
+  let label_ok = t.query(view::Role::Button, label="Image copied") is Some(_)
+  let said_ok = cic_said(m) == (comma_app_state::NoticeTone::NoticeDone, msg("common_copied"))
+  hostapi::host().clipboard_set_image_then = was
+  t.dispose()
+  debug_assert(label_ok && said_ok, "latest success: glyph=\{label_ok}, toast=\{said_ok}")
+}
+
+test "Chat: with an earlier picture still loading, the preview opens on the pressed one and keeps it when that one arrives" {
+  let m = cic_model(3)
+  let a = match m.media_of("att:u-1:0") { Some(st) => st; None => comma_app_state::MediaState::MediaAsked }
+  ctc_fed(m, comma_app_state::MoreFeed::Media("att:u-1:0", comma_app_state::MediaState::MediaAsked))
+  let put : Array[Bytes] = []
+  let t = page(m)
+  let was = hostapi::host().clipboard_set_image_then
+  hostapi::host().clipboard_set_image_then = Some(fn(b : Bytes, done : (Bool) -> Unit) { put.push(b); done(true) })
+  t.run_shown(600.0)
+  t.click(view::Role::Button, label="shot-1.png")
+  t.run_shown(600.0)
+  t.click(view::Role::Button, label="Copy image")
+  t.run_shown(100.0)
+  let b = match m.media_of("att:u-1:1") { Some(comma_app_state::MediaState::MediaHere(x, _)) => x; _ => Bytes::new(0) }
+  debug_assert(put.length() == 1 && put[0] == b, "the pressed one: \{put.length()}")
+  // (the first picture arrives while the preview is open: the pressed one stays in front)
+  ctc_fed(m, comma_app_state::MoreFeed::Media("att:u-1:0", a))
+  t.run_shown(1600.0)
+  t.click(view::Role::Button, label="Copy image")
+  t.run_shown(100.0)
+  debug_assert(put.length() == 2 && put[1] == b, "still the pressed one: \{put.length()}")
+  hostapi::host().clipboard_set_image_then = was
+  t.dispose()
+}
+
+// (B's Copy pressed in the preview, its answer held while the pictures around it change: `arrive` A before it, or
+// `drop` B itself so that C takes its place; then B's answer comes, taken)
+fn cic_held(arrive : Bool) -> (Bool, Bool) {
+  let m = cic_model(3)
+  let a = match m.media_of("att:u-1:0") { Some(st) => st; None => comma_app_state::MediaState::MediaAsked }
+  if arrive {
+    ctc_fed(m, comma_app_state::MoreFeed::Media("att:u-1:0", comma_app_state::MediaState::MediaAsked))
+  }
+  let pending : Array[(Bool) -> Unit] = []
+  let t = page(m)
+  let was = hostapi::host().clipboard_set_image_then
+  hostapi::host().clipboard_set_image_then = Some(fn(_b : Bytes, done : (Bool) -> Unit) { pending.push(done) })
+  t.run_shown(600.0)
+  t.click(view::Role::Button, label="shot-1.png")
+  t.run_shown(600.0)
+  t.click(view::Role::Button, label="Copy image")
+  debug_assert(pending.length() == 1, "B's write started")
+  if arrive {
+    ctc_fed(m, comma_app_state::MoreFeed::Media("att:u-1:0", a))
+  } else {
+    ctc_fed(m, comma_app_state::MoreFeed::Media("att:u-1:1", comma_app_state::MediaState::MediaAsked))
+  }
+  t.run_shown(600.0)
+  (pending[0])(true)
+  t.run_shown(100.0)
+  let glyph = t.query(view::Role::Button, label="Image copied") is Some(_)
+  let toast = cic_said(m).1 == msg("common_copied")
+  hostapi::host().clipboard_set_image_then = was
+  t.dispose()
+  (glyph, toast)
+}
+
+test "Chat: a picture's Copy answer held while an earlier one arrives is told on it where it moved" {
+  let (glyph, toast) = cic_held(true)
+  debug_assert(glyph && toast, "moved B told: glyph=\{glyph}, toast=\{toast}")
+}
+
+test "Chat: a picture's Copy answer held while it leaves the preview is not told on the one taking its place" {
+  let (glyph, toast) = cic_held(false)
+  debug_assert(!glyph && !toast, "C told B's answer: glyph=\{glyph}, toast=\{toast}")
+}
+
+test "Chat: a picture's Copy said in the preview ends on time though the preview closes and opens again" {
+  let m = cic_model(2)
+  let t = page(m)
+  let was = hostapi::host().clipboard_set_image_then
+  hostapi::host().clipboard_set_image_then = Some(fn(_b : Bytes, done : (Bool) -> Unit) { done(true) })
+  t.run_shown(600.0)
+  t.click(view::Role::Button, label="shot-1.png")
+  t.run_shown(600.0)
+  t.click(view::Role::Button, label="Copy image")
+  t.run_shown(50.0)
+  debug_assert(t.query(view::Role::Button, label="Image copied") is Some(_), "copied, said")
+  t.click(view::Role::Button, label="Close preview")
+  t.run_shown(2400.0)
+  t.click(view::Role::Button, label="shot-1.png")
+  t.run_shown(600.0)
+  let fresh = t.query(view::Role::Button, label="Copy image") is Some(_)
+  hostapi::host().clipboard_set_image_then = was
+  t.dispose()
+  debug_assert(fresh, "the preview opened again still says an ended copy")
+}

@@ -21,6 +21,9 @@ defmodule Comma.Data.RecommendationProfile do
     field(:source_revision, :integer, default: 0)
     field(:requested_generation, :integer, default: 0)
     field(:published_generation, :integer, default: 0)
+    # Grows with each `Comma.MemberSourceItems.reset/1`: fences out a desktop
+    # T/R draft judged before the reset (`Comma.ProactiveDrafts.put/3`).
+    field(:proactive_reset_generation, :integer, default: 0)
     field(:snapshot, :map)
     field(:snapshot_source_revision, :integer)
     field(:relevance_mode, :string)

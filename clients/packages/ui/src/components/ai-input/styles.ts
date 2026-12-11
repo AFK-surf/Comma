@@ -41,9 +41,6 @@ export const aiInputContent = "flex w-full flex-col gap-md";
     below is built on, which text-sm's own line height already matches. */
 export const aiInputPromptTypography = "text-sm leading-5 tracking-[-0.14px]";
 
-export const aiInputPlaceholder =
-  "min-h-5 w-full text-sm leading-5 tracking-[-0.14px] text-ai-input-panel-text-placeholder";
-
 /** Default composer starts at two 20px text lines, then grows with content. */
 export const AI_INPUT_TEXTAREA_MIN_HEIGHT_PX = 40;
 export const AI_INPUT_TEXTAREA_MAX_HEIGHT_PX = 320;

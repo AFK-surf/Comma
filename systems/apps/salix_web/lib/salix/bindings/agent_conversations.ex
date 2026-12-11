@@ -1119,7 +1119,8 @@ defmodule Salix.Bindings.AgentConversations do
          not SalixAgent.CollaborationPolicy.collaboration_purpose?(agent["purpose"]) and
          not SalixAgent.PrivacyCftPolicy.privacy_purpose?(agent["purpose"]) and
          not SalixAgent.CrossSwarmAskPolicy.ask_worker_purpose?(agent["purpose"]) and
-         not SalixAgent.CxoDreamingPolicy.dreaming_worker_purpose?(agent["purpose"]) do
+         not SalixAgent.CxoDreamingPolicy.dreaming_worker_purpose?(agent["purpose"]) and
+         not SalixAgent.GroupTriagePolicy.triage_worker_purpose?(agent["purpose"]) do
       :ok
     else
       {:error, :target_unavailable}

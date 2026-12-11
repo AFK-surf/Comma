@@ -9,10 +9,11 @@
 //   on the Mac also the menu bar's App, Edit and Window menus. Its items come back on the system channel
 //   (`{"menu": action}`). Settings' toggle keeps it or takes it off.
 // - The global shortcut (`hostapi::hotkey_set`): brings the window to the front from any app.
-// - Notifications (`hostapi::notice_show`): a task that newly needs review (the model's `NotifyReview`; opened, it
-//   opens that task in the Inbox: `hostapi::notice_opened`) and a Router reply while the window is not in front
-//   (`NotifyRouter`; opened, Home's chat), each only as this device's Notifications settings allow (System
-//   notifications, Router messages: `AppModel::notices_allowed`). The Dock's (taskbar's) badge counts the unread.
+// - Notifications (`hostapi::notice_show`): each message the Router sends as it arrives while Comma is not in front
+//   (`NotifyRouter`; opened, the Router's chat in its workspace), and each task request that arrives (`RequestsArrived`;
+//   opened, its row in the Inbox; the request sound once, with them or by itself), only as this device's Notifications
+//   settings allow (System notifications, Router messages: `AppModel::notices_allowed`); those delivered while Comma was away are taken
+//   back once it is in front again. The Dock's badge counts the unread, on macOS and Linux only.
 // - Launch at login (`hostapi::auto_launch` / `set_auto_launch`).
 // - Updates (Invar's `updater`): the release feed fetched on a worker thread (comma_net's HTTPS), checked
 //   (`updater::check_for_update`: a newer version code, a delta where one fits), then downloaded, checked against its
@@ -122,9 +123,99 @@ let hotkey_channel : String = "mbui.hotkey"
 let hotkey_open : String = "open-comma"
 
 ///|
+/// The update checks' clock, on a thread of its own (`update_clock_run`): it wakes the window's frame, seen or not
+/// (the window minimized, or closed with the app in the tray), as a check falls due, every half second while Invar's
+/// updater downloads, and as the computer comes back from sleep. A frame's own timers (`ui::wake_after`) wait for the
+/// window to be shown; this wake does not, so the schedule (`UpdateSchedule`, the shell's, on the render thread) goes
+/// on whether the window is shown or not. It only wakes: what is checked, and whether, stays the shell's.
+pub struct UpdateClock {
+  // (the monotonic second the next check falls due; -1: none asked)
+  due_s : AtomicInt
+  // (1 while Invar's updater downloads: its progress is read each half second)
+  fetching : AtomicInt
+  // (1 once the app quits)
+  stopped : AtomicInt
+}
+
+pub fn UpdateClock::new() -> UpdateClock {
+  UpdateClock::{ due_s: AtomicInt::new(-1), fetching: AtomicInt::new(0), stopped: AtomicInt::new(0) }
+}
+
+///|
+/// The next check falls due `in_ms` from `now_mono_ms` (counted on the monotonic clock), an hour at most: the clock never
+/// waits longer than that before it wakes the frame to look at the schedule again. Whether a check is due then is the
+/// schedule's, on the wall clock (`UpdateSchedule`, as app-updates.ts compares its due time at each wake): a wall clock
+/// set back an hour puts the check an hour later, as it does the Electron app's; the hour bounds only one wait.
+pub fn UpdateClock::arm(self : UpdateClock, now_mono_ms : Int64, in_ms : Int64) -> Unit {
+  let wait = if in_ms < 0L { 0L } else if in_ms > update_every_ms { update_every_ms } else { in_ms }
+  // (rounded up to the second: never before it falls due)
+  self.due_s.store(((now_mono_ms + wait + 999L) / 1000L).to_int())
+}
+
+pub fn UpdateClock::set_fetching(self : UpdateClock, on : Bool) -> Unit {
+  self.fetching.store(if on { 1 } else { 0 })
+}
+
+pub fn UpdateClock::stop(self : UpdateClock) -> Unit {
+  self.stopped.store(1)
+}
+
+///|
+/// How long the clock's thread sleeps before it looks again: never more than `update_clock_step_ms` (it notices the
+/// app quitting, a new due time and the computer's sleep within that).
+pub let update_clock_step_ms : Int64 = 500L
+
+///|
+/// A wall clock gone this much further than the monotonic one between two looks: the computer slept in between.
+pub let update_clock_slept_ms : Int64 = 30_000L
+
+///|
+/// Whether the clock wakes the frame now, at `now_mono_ms` (pure): a check due (`due_s`, once per due time, and again
+/// every 30 s while it stays due unseen), Invar's updater downloading, or the computer back from sleep (`wall_step`
+/// past `mono_step` by `update_clock_slept_ms`: a check the wall clock says is overdue then runs at once, as
+/// app-updates.ts's `appUpdate.wake` does). `fired`: (the due second last woken for, when).
+pub fn update_clock_wakes(now_mono_ms : Int64, due_s : Int, fetching : Bool, wall_step : Int64, mono_step : Int64, fired : (Int, Int64)) -> Bool {
+  if fetching || wall_step - mono_step > update_clock_slept_ms {
+    return true
+  }
+  if due_s < 0 || now_mono_ms < due_s.to_int64() * 1000L {
+    return false
+  }
+  fired.0 != due_s || now_mono_ms - fired.1 >= 30_000L
+}
+
+///|
+/// The clock's thread, until the app quits (`UpdateClock::stop`): `mono_ms` and `wall_ms` the clocks, `sleep` the
+/// thread's, `wake` the window's frame (`ui::wake_now`).
+pub fn update_clock_run(clock : UpdateClock, mono_ms : () -> Int64, wall_ms : () -> Int64, sleep : (Int) -> Unit, wake : () -> Unit) -> Unit {
+  let mut last_mono = mono_ms()
+  let mut last_wall = wall_ms()
+  let mut fired : (Int, Int64) = (-1, 0L)
+  while clock.stopped.load() == 0 {
+    sleep(update_clock_step_ms.to_int())
+    let now = mono_ms()
+    let wall = wall_ms()
+    let due_s = clock.due_s.load()
+    let fetching = clock.fetching.load() == 1
+    if update_clock_wakes(now, due_s, fetching, wall - last_wall, now - last_mono, fired) {
+      if due_s >= 0 && now >= due_s.to_int64() * 1000L {
+        fired = (due_s, now)
+      }
+      wake()
+    }
+    last_mono = now
+    last_wall = wall
+  }
+}
+
+///|
 /// A release feed asked on the update worker: its URL and this build's version code.
 pub enum UpdateCmd {
   CheckFeed(String, Int)
+  // (an inheriting Windows build's check through its Velopack install: velopack_host.pion)
+  VeloCheck(VeloCtx)
+  // (its candidate handed to Update.exe, asked by the button)
+  VeloHandOver(VeloCtx)
 }
 
 ///|
@@ -134,6 +225,10 @@ pub enum UpdateEv {
   Newer(String, String, String, Double, String, String)
   NotNewer
   FeedFailed(String)
+  // (the Velopack path: a download's version and percent; what a check came to; a hand-over started, or why not)
+  VeloProgress(String, Int)
+  VeloDone(VeloOutcome)
+  VeloHandedOver(Result[Unit, String])
 }
 
 // (an absolute URL's directory: the feed's artifacts are named relative to it)
@@ -171,6 +266,8 @@ fn fetch_text(w : World, url : String) -> Result[String, String] {
 /// The update worker's step (its own thread: never the render thread's): the feed read and checked.
 pub fn update_step(w : World, cmd : UpdateCmd, emit : (UpdateEv) -> Unit) -> Unit {
   match cmd {
+    UpdateCmd::VeloCheck(c) => emit(UpdateEv::VeloDone(velo_check(w, c, fn(v : String, pct : Int) { emit(UpdateEv::VeloProgress(v, pct)) })))
+    UpdateCmd::VeloHandOver(c) => emit(UpdateEv::VeloHandedOver(velo_hand_over(w, c, "button")))
     UpdateCmd::CheckFeed(url, code) =>
     match fetch_text(w, url) {
       Err(e) => emit(UpdateEv::FeedFailed(e))
@@ -218,6 +315,8 @@ fn quoted(s : String) -> String {
 pub struct Shell {
   bridge : comma_bridge::Bridge
   scheme : String
+  // (the channel's product name: the tray's tip, `product_name`)
+  product : String
   feed : String
   updates : ui::Worker[UpdateCmd, UpdateEv]
   mut fetching : String
@@ -249,8 +348,14 @@ pub struct Shell {
   mut quick_chat_enabled : Bool
   // Last observed window focus state (P1-8: re-poll notification permission when returning from OS settings).
   mut focused_seen : Bool
+  // Whether Comma was in front at the last frame, and the notifications delivered while it was not: taken back once it
+  // is (message-notifications.ts `onAppFocused`, `dismissAll`).
+  mut front_seen : Bool
+  delivered : comma_app_state::DeliveredNotices
   // Automatic update check schedule (`app-updates.ts`).
   update_sched : UpdateSchedule
+  // (what wakes a frame for the schedule, seen or not: main.pion runs its thread)
+  update_clock : UpdateClock
   // Custom-drawn pure Invar tray menu floating panel host (`tray_menu.pion`).
   tray : TrayMenuHost
   // Real monotonic clock (ms) for tray debounce / open-refresh / timeout elapsed windows (never freezes when Core.step is idle).
@@ -259,6 +364,15 @@ pub struct Shell {
   wall_now_ms : Option[() -> Int64]
   // Clean shutdown hook registered by `main.pion` so Quit from the custom tray menu finalizes audio & wake locks.
   mut on_quit : Option[() -> Unit]
+  // Windows' built-in update by "Restart now": the quit entered with the update applied as it ends (`main.pion`), so
+  // the station and the Drive node stop before the installer runs; None: the host applies it at once.
+  mut on_update_quit : Option[(String) -> Unit]
+  /// The quit entered (`enter_quitting`): nothing brings the app back, the tray says it is quitting
+  mut quitting : Bool
+  // An inheriting Windows build's Velopack updater (velopack.pion): its install and feed, or None (Invar's updater, or
+  // none); `velo_missing` when it should have one but the Velopack library is missing (said, never "no updates").
+  mut velo : Option[VeloCtx]
+  mut velo_missing : Bool
 }
 
 ///|
@@ -266,7 +380,7 @@ pub struct Shell {
 /// `icon`, the menu bar's (tray's) icon and its menu. Its words in the app's language. `open_keys`: Open Comma's global
 /// shortcut, shown on its row while the system holds it for Comma (status-tray.ts `shortcut(openCommaAccelerator)`;
 /// "" none).
-pub fn menus_json(mac : Bool, icon : Bool, tasks~ : Array[TrayTask] = [], extras~ : Array[(String, String)] = [], quick_chat~ : Bool = false, open_keys~ : String = "", router_keys~ : String = "") -> String {
+pub fn menus_json(mac : Bool, icon : Bool, tasks~ : Array[TrayTask] = [], quick_chat~ : Bool = false, open_keys~ : String = "", router_keys~ : String = "", windows~ : Bool = false, product~ : String = "Comma") -> String {
   let item = fn(title : String, what : String) { "{\"title\":" + quoted(title) + ",\"action\":" + quoted(what) + "}" }
   let item_keys = fn(title : String, what : String, keys : String) {
     if keys == "" {
@@ -286,7 +400,9 @@ pub fn menus_json(mac : Bool, icon : Bool, tasks~ : Array[TrayTask] = [], extras
     menus.push("{\"title\":\"Window\",\"role\":\"window\",\"items\":[" + role("Minimize", "minimize") + "," + role("Zoom", "zoom") + "," + sep + "," + item(comma_app::en_zh("Open Preview in Window", "在窗口中打开预览"), "document_window") + "," + sep + "," + role("Bring All to Front", "front") + "]}")
   }
   if icon {
-    // (Open and Quick Chat; the In progress Tasks, newest first; Settings and updates; the desk's items; Quit)
+    // (status-tray.ts :360-450, as far as the host's menu says it: Open and Quick Chat; the In progress Tasks, newest
+    // first, and More tasks; Settings; Check for Updates; Quit. Not yet: the In progress title, the usage and the
+    // version, rows that cannot be chosen, which the host's menu does not draw)
     let open = "{\"title\":" + quoted(comma_app::msg("electron_tray_open", args=name)) + ",\"role\":\"show\"" + (if open_keys == "" { "" } else { ",\"keys\":" + quoted(open_keys) }) + "}"
     let rows : Array[String] = [open]
     if quick_chat {
@@ -295,21 +411,18 @@ pub fn menus_json(mac : Bool, icon : Bool, tasks~ : Array[TrayTask] = [], extras
     if tasks.length() > 0 {
       rows.push(sep)
       for t in tasks {
-        rows.push(item(t.label, tray_task_action(t.id)))
+        // (a Windows menu reads a single `&` as the next letter's mnemonic: doubled, it shows)
+        rows.push(item(if windows { t.label.replace("&", "&&") } else { t.label }, tray_task_action(t.id)))
       }
+      rows.push(item(comma_app::msg("electron_tray_more_tasks"), "more_tasks"))
     }
     rows.push(sep)
     rows.push(item(comma_app::msg("electron_tray_settings"), "settings"))
+    rows.push(sep)
     rows.push(item(comma_app::msg("electron_tray_check_updates"), "check_updates"))
-    if extras.length() > 0 {
-      rows.push(sep)
-      for e in extras {
-        rows.push(item(e.0, e.1))
-      }
-    }
     rows.push(sep)
     rows.push(role(comma_app::msg("electron_tray_quit", args=name), "quit"))
-    menus.push("{\"title\":\"Comma\",\"role\":\"tray\",\"left\":\"event\",\"macos\":true,\"tooltip\":\"Comma\",\"items\":[" + rows.join(",") + "]}")
+    menus.push("{\"title\":\"Comma\",\"role\":\"tray\",\"left\":\"event\",\"macos\":true,\"tooltip\":" + quoted(product) + ",\"items\":[" + rows.join(",") + "]}")
   }
   "[" + menus.join(",") + "]"
 }
@@ -322,8 +435,8 @@ pub fn tray_open_keys(status : String, keys : String) -> String {
   if status == "unavailable" { "" } else { keys }
 }
 
-// (the window out and in front: from the tray, a notification, the global shortcut; if the onboarding sheet is open,
-// bring it forward instead of unhiding the main window behind it)
+// (the window out and in front: from the tray, a notification, the global shortcut, a link; if the onboarding sheet is
+// open, bring it forward instead of unhiding the main window behind it)
 fn window_to_front() -> Unit {
   if front_active_onboarding_sheet() {
     return
@@ -335,16 +448,20 @@ fn window_to_front() -> Unit {
 ///|
 /// The shell installed for `bridge` before `ui::run`: what the system says, the shortcut, the menus, the preferences,
 /// and the model's shell effects. `prefs` this device's as read before the window (an icon turned off never shows).
-pub fn install_shell(bridge : comma_bridge::Bridge, channel : comma_protocol::CommaChannel, feed : String, updates : ui::Worker[UpdateCmd, UpdateEv], mini : comma_host::MiniAppHost, prefs~ : DeskPrefs = default_desk_prefs(), mono_ms~ : () -> Int64 = fn() { clock_monotonic_us() / 1000L }, wall_ms~ : Option[() -> Int64] = None) -> Shell {
+pub fn install_shell(bridge : comma_bridge::Bridge, channel : comma_protocol::CommaChannel, feed : String, updates : ui::Worker[UpdateCmd, UpdateEv], mini : comma_host::MiniAppHost, prefs~ : DeskPrefs = default_desk_prefs(), mono_ms~ : () -> Int64 = fn() { clock_monotonic_us() / 1000L }, wall_ms~ : Option[() -> Int64] = None, update_clock~ : UpdateClock = UpdateClock::new()) -> Shell {
   let voice_call = VoiceCallHost::new(bridge)
   let tray = TrayMenuHost::new()
-  let sh = Shell::{ bridge, scheme: comma_protocol::config_for(channel).url_scheme, feed, updates, fetching: "", menus_said: "", docs_waiting: [], picks: [], mini, docs_native: [], desk: None, quick: None, audio: None, voice_call, mac: None, nearby: None, downloads: "", sounds: "", hotkeys: ("", ""), quick_chat_enabled: true, focused_seen: ui::this_window_focused(), update_sched: UpdateSchedule::new(), tray, tray_mono_ms: mono_ms, wall_now_ms: wall_ms, on_quit: None }
+  let sh = Shell::{ bridge, scheme: comma_protocol::config_for(channel).url_scheme, product: product_name(channel), feed, updates, fetching: "", menus_said: "", docs_waiting: [], picks: [], mini, docs_native: [], desk: None, quick: None, audio: None, voice_call, mac: None, nearby: None, downloads: "", sounds: "", hotkeys: ("", ""), quick_chat_enabled: true, focused_seen: ui::window_focused_of(0), front_seen: ui::app_focused(), delivered: comma_app_state::DeliveredNotices::new(), update_sched: UpdateSchedule::new(), update_clock, tray, tray_mono_ms: mono_ms, wall_now_ms: wall_ms, on_quit: None, on_update_quit: None, quitting: false, velo: None, velo_missing: false }
   let m = bridge.model
   let _ = m.dispatch(comma_app_state::AppAction::DesktopLoaded(comma_app_state::DesktopPrefs::{ launch_at_login: hostapi::auto_launch(), in_menu_bar: prefs.in_menu_bar, launch_at_login_requires_approval: false }))
   let _ = m.dispatch(comma_app_state::AppAction::UpdateState(if feed == "" { comma_app_state::UpdateView::NoFeed } else { comma_app_state::UpdateView::UpdateIdle }))
   bridge.on_shell(fn(e : comma_app_state::Effect) { sh.effect(e) })
   // (links, the menus' items, left-click tray activation, and tray panel blur dismissal)
   ui::on_message(hostapi::system_channel, fn(json : String, _b : Option[Bytes]) {
+    // (quitting: nothing the system says brings the app back: a link, the tray, a menu)
+    if sh.quitting {
+      return
+    }
     match hostapi::system_tray_activate(json) {
       Some(ev) => sh.tray_activate(ev)
       None => ()
@@ -357,7 +474,12 @@ pub fn install_shell(bridge : comma_bridge::Bridge, channel : comma_protocol::Co
       match said {
         hostapi::SystemSaid::Link(url) =>
         match comma_app_state::parse_app_link(url, sh.scheme) {
-          Some(l) => bridge.act(comma_app_state::AppAction::OpenLink(l))
+          // (the window out and in front first, as the Electron app's `openMainApp` brings it for every link it takes:
+          // from minimized, from the tray, from behind another app; then where the link goes)
+          Some(l) => {
+            window_to_front()
+            bridge.act(comma_app_state::AppAction::OpenLink(l))
+          }
           None => hostapi::log("shell: a link not Comma's, left: " + url.slice(0, if url.length() < 24 { url.length() } else { 24 }))
         }
         hostapi::SystemSaid::Menu(action) => sh.menu(action)
@@ -367,6 +489,9 @@ pub fn install_shell(bridge : comma_bridge::Bridge, channel : comma_protocol::Co
   })
   // (the global shortcut: Shell::follow_hotkeys registers the one this device keeps)
   ui::on_message(hotkey_channel, fn(json : String, _b : Option[Bytes]) {
+    if sh.quitting {
+      return
+    }
     if json.contains("\"" + hotkey_open + "\"") {
       window_to_front()
       // P1-9: when the system hotkey fires during desktop onboarding Shortcut practice, complete the step.
@@ -390,8 +515,12 @@ pub fn install_shell(bridge : comma_bridge::Bridge, channel : comma_protocol::Co
   sh.notice_permission_said()
   sh.follow_hotkeys()
   let _ = ui::on_before_frame(fn() {
+    if sh.quitting {
+      return
+    }
     sh.follow_hotkeys()
-    let now_focused = ui::this_window_focused()
+    // (the main window's, by its id: the hook runs before any window's frame, the panel's and the tray's too)
+    let now_focused = ui::window_focused_of(0)
     let woke_fg = now_focused && !sh.focused_seen
     if woke_fg {
       sh.notice_permission_said()
@@ -401,8 +530,16 @@ pub fn install_shell(bridge : comma_bridge::Bridge, channel : comma_protocol::Co
         None => ()
       }
     }
-    let _ = sh.auto_check_updates(bridge.ports.core.now_ms(), woke_fg)
+    let _ = sh.auto_check_updates(sh.wall_now(), woke_fg)
     sh.focused_seen = now_focused
+    // (the person is back: the banners Comma delivered while they were away are stale, taken back)
+    let front = ui::app_focused()
+    if front && !sh.front_seen {
+      for tag in sh.delivered.take() {
+        hostapi::notice_cancel(tag)
+      }
+    }
+    sh.front_seen = front
     let opened = hostapi::notice_opened()
     if opened != "" {
       window_to_front()
@@ -410,6 +547,12 @@ pub fn install_shell(bridge : comma_bridge::Bridge, channel : comma_protocol::Co
     }
     if sh.fetching != "" {
       sh.download_state()
+    }
+    // (the Drive files kept where downloads go that the system has not answered yet: browser_host.pion. Hooked here,
+    // on the window this shell runs, never once for the process: a hook made for another window or run would leave
+    // this one's keeps unanswered)
+    if keeps_wait() {
+      tick_keeps()
     }
     if sh.docs_waiting.length() > 0 || sh.docs_native.length() > 0 {
       sh.answer_documents()
@@ -435,6 +578,25 @@ pub fn Shell::set_on_quit(self : Shell, f : () -> Unit) -> Unit {
   self.on_quit = Some(f)
 }
 
+///|
+/// Registers the quit that applies a built-in update (its version) as it ends.
+pub fn Shell::set_on_update_quit(self : Shell, f : (String) -> Unit) -> Unit {
+  self.on_update_quit = Some(f)
+}
+
+///|
+/// The quit entered: the tray's panel closed, its menu one row saying the app is quitting (the tooltip too),
+/// and nothing after this brings a window back (the tray, its menu, the global shortcuts, a link).
+pub fn Shell::enter_quitting(self : Shell) -> Unit {
+  self.quitting = true
+  self.tray.close_panel((self.tray_mono_ms)())
+  let words = comma_app::en_zh("Comma is quitting…", "Comma 正在退出…")
+  // (one row, its action answered by nothing while quitting: `Shell::menu`)
+  let json = "[{\"title\":\"Comma\",\"role\":\"tray\",\"left\":\"event\",\"macos\":true,\"tooltip\":" + quoted(words) + ",\"items\":[{\"title\":" + quoted(words) + ",\"action\":\"quitting\"}]}]"
+  self.menus_said = json
+  hostapi::menu_setup(json)
+}
+
 fn Shell::wall_now(self : Shell) -> Int64 {
   match self.wall_now_ms {
     Some(f) => f()
@@ -449,20 +611,12 @@ fn Shell::tray_extras_now(self : Shell) -> comma_app::TrayMenuExtras {
   let quick_raw = signals::untracked(fn() { m.quick_chat_shortcut() })
   let quick_refused = signals::untracked(fn() { m.pref("quickChatShortcutStatus", "") }) == "unavailable"
   let quick_hint = if !quick_on || quick_refused { "" } else { comma_app::tray_shortcut_display(quick_raw, m.platform) }
-  let (has_desk, awake, has_dl) = match self.desk {
-    Some(d) => (true, signals::untracked(fn() { d.prefs.get().awake_while_working }), signals::untracked(fn() { d.last_download.get() }) != "" && hostapi::reveals_files())
-    None => (false, false, false)
-  }
   comma_app::TrayMenuExtras::{
     open_keys,
     quick_chat_enabled: quick_on,
     quick_chat_hint: quick_hint,
-    can_meeting: self.audio is Some(_),
     usage_refreshing: self.tray.usage.refreshing,
     usage_refresh_failed: self.tray.usage.failed,
-    awake_while_working: awake,
-    has_last_download: has_dl,
-    has_desk,
     now_ms: self.wall_now(),
   }
 }
@@ -482,6 +636,9 @@ fn Shell::tray_window_tree(self : Shell, root : view::View) -> Unit {
 }
 
 fn Shell::tray_activate(self : Shell, ev : hostapi::TrayActivate) -> Unit {
+  if self.quitting {
+    return
+  }
   if !signals::untracked(fn() { self.bridge.model.desktop.get().in_menu_bar }) {
     return
   }
@@ -503,6 +660,9 @@ fn Shell::tray_tick(self : Shell) -> Unit {
 }
 
 fn Shell::tray_action(self : Shell, act : comma_app::TrayMenuAction) -> Unit {
+  if self.quitting {
+    return
+  }
   let mono_ms = (self.tray_mono_ms)()
   let wall_ms = self.wall_now()
   match act {
@@ -511,21 +671,9 @@ fn Shell::tray_action(self : Shell, act : comma_app::TrayMenuAction) -> Unit {
       let _ = self.tray.usage.trigger(mono_ms, self.bridge.model, self.bridge.ports.dispatch)
       self.tray_tick()
     }
-    comma_app::TrayMenuAction::ToggleKeepAwake => {
-      match self.desk {
-        Some(d) => d.set_awake_while_working(!signals::untracked(fn() { d.prefs.get().awake_while_working }))
-        None => ()
-      }
-      self.tray_tick()
-    }
     comma_app::TrayMenuAction::OpenComma => {
       self.tray.hide(mono_ms)
       window_to_front()
-    }
-    comma_app::TrayMenuAction::NewTask => {
-      self.tray.hide(mono_ms)
-      window_to_front()
-      self.bridge.act(comma_app_state::AppAction::OpenNewTask)
     }
     comma_app::TrayMenuAction::QuickChat => {
       self.tray.hide(mono_ms)
@@ -548,16 +696,7 @@ fn Shell::tray_action(self : Shell, act : comma_app::TrayMenuAction) -> Unit {
     comma_app::TrayMenuAction::OpenUsageSettings => {
       self.tray.hide(mono_ms)
       window_to_front()
-      self.bridge.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::UsageBilling))
-    }
-    comma_app::TrayMenuAction::ToggleMeeting => {
-      self.tray.hide(mono_ms)
-      match signals::untracked(fn() { self.bridge.model.more.meeting.get() }) {
-        comma_app_state::MeetingRecorder::Recording(_, _) => {
-          self.bridge.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::StopRecording(wall_ms))))
-        }
-        _ => self.start_manual_meeting()
-      }
+      self.bridge.act(comma_app_state::AppAction::OpenBilling("menu_bar"))
     }
     comma_app::TrayMenuAction::OpenSettings => {
       self.tray.hide(mono_ms)
@@ -570,42 +709,13 @@ fn Shell::tray_action(self : Shell, act : comma_app::TrayMenuAction) -> Unit {
       self.bridge.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::About))
       comma_app::check_updates(self.bridge.model)
     }
-    comma_app::TrayMenuAction::RevealDownload => {
-      self.tray.hide(mono_ms)
-      match self.desk {
-        Some(d) =>
-        if !d.reveal_download() {
-          window_to_front()
-          self.bridge.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(comma_app::en_zh("The file is no longer in Downloads", "该文件已不在“下载”中"), "", comma_app_state::NoticeTone::NoticeFailed)))
-        }
-        None => ()
-      }
-    }
-    comma_app::TrayMenuAction::ResetComma => {
-      self.tray.hide(mono_ms)
-      window_to_front()
-      match self.desk {
-        Some(d) => {
-          let _ = d.reset(done=fn() {
-            self.bridge.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(comma_app::en_zh("Comma was reset", "Comma 已重置"), "", comma_app_state::NoticeTone::NoticeDone)))
-          })
-        }
-        None => ()
-      }
-    }
-    comma_app::TrayMenuAction::SignOut => {
-      self.tray.hide(mono_ms)
-      self.tray.usage.reset()
-      window_to_front()
-      self.bridge.act(comma_app_state::AppAction::SignOut)
-    }
     comma_app::TrayMenuAction::Quit => {
       self.tray.close_panel(mono_ms)
+      // (the quit state ends the process once what runs beside the app has stopped)
       match self.on_quit {
         Some(f) => f()
-        None => ()
+        None => hostapi::exit(0)
       }
-      hostapi::exit(0)
     }
   }
 }
@@ -677,13 +787,81 @@ fn Shell::document_window_tree(self : Shell, root : view::View, what : String) -
 }
 
 ///|
+/// TEMPORARY, to come off with the Invar upgrade that takes the notification's words out of its log: whether the
+/// Router's messages are shown as system notifications on `os`. Not on Linux yet: Invar at the pinned rev (03889414)
+/// writes each notification's title and body to standard output (`linux_life.h`: `NOTICE <tag>\t<title>\t<body>`),
+/// which a desktop session launching the app from its `.desktop` entry keeps in the user's journal, so every reply's
+/// words would be kept on disk. Invar takes the words out of that line (its contents only in a scripted run); the PR
+/// that pins the Invar rev with that change removes this, and the Linux case of its test with it. Windows (a GUI
+/// program has no standard output unless started from a console or redirected) and macOS (launchd points it at
+/// /dev/null for an app started from Finder or the Dock) show them now.
+pub fn router_notices_on(os : DesktopOs) -> Bool {
+  match os {
+    DesktopOs::Linux => false
+    DesktopOs::MacOS | DesktopOs::Windows => true
+  }
+}
+
+///|
+/// A task request's notification (message-notifications.ts `showTaskRequests`, `formatTaskRequestNotice`): tagged by
+/// the request (`comma:task-request:<id>`), titled "<name> sent you a request" (an unknown person where no name or
+/// email came), its words, opening the request in the Inbox.
+pub fn request_notice_of(a : comma_app_state::RequestArrival) -> comma_app_state::RouterNotice {
+  let name = if a.name != "" { a.name } else { comma_app::msg("task_requests_unknown_person") }
+  comma_app_state::RouterNotice::{
+    tag: "comma:task-request:" + a.id,
+    title: comma_app::msg("task_requests_arrived", args=[("name", name)]),
+    body: a.body,
+    opens: comma_app_state::REQUEST_NOTICE + a.id,
+  }
+}
+
+///|
+/// What the host does with requests that arrived: a banner each, in order, unless Comma is in front, the System
+/// notifications switch (asked now: it may have changed since they arrived) or the system holds them back (refused,
+/// `router_notices_on`); and whether Comma sounds `request` once, which it does where Request sound is on, with the
+/// banners or by itself (TaskRequestInbox.tsx `handledByDesktopNotification`: the in-app sound gives way to the
+/// banner's). Each banner still sounds as the system has it: Invar gives no per-banner sound or silence yet.
+pub fn request_banner_plan(arrivals : Array[comma_app_state::RequestArrival], allowed~ : Bool, front~ : Bool, refused~ : Bool, sound~ : Bool, os~ : DesktopOs) -> (Array[comma_app_state::RouterNotice], Bool) {
+  let out : Array[comma_app_state::RouterNotice] = []
+  if allowed && !front && !refused && router_notices_on(os) {
+    for a in arrivals {
+      out.push(request_notice_of(a))
+    }
+  }
+  (out, sound && arrivals.length() > 0)
+}
+
+///|
+/// `request_banner_plan` with the System notifications switch and Request sound as `m` has them when the host carries
+/// the arrivals out, not as they were when they arrived.
+pub fn request_delivery(arrivals : Array[comma_app_state::RequestArrival], m : comma_app_state::AppModel, front~ : Bool, refused~ : Bool, os~ : DesktopOs) -> (Array[comma_app_state::RouterNotice], Bool) {
+  let sound = signals::untracked(fn() { m.pref_on("requestSound", true) })
+  request_banner_plan(arrivals, allowed=m.notices_allowed(false), front~, refused~, sound~, os~)
+}
+
+///|
+/// The banners the host shows for one read's Router messages (message-notifications.ts `show`): none while Comma is
+/// in front or the Notifications settings or the system hold them back (`router_notices_on`); else each in order,
+/// the first sounding where Notification sound is on.
+pub fn router_banner_plan(ns : Array[comma_app_state::RouterNotice], allowed~ : Bool, front~ : Bool, sound~ : Bool, os~ : DesktopOs) -> Array[(comma_app_state::RouterNotice, Bool)] {
+  if !allowed || front || !router_notices_on(os) {
+    return []
+  }
+  comma_app_state::router_banners(ns, sound)
+}
+
+///|
 /// What the shell keeps in step with the model, on the window's root: the menus (the icon's toggle, the language) and
-/// the Dock's (taskbar's) badge.
+/// the Dock's badge (none on Windows).
 pub fn Shell::follow(self : Shell, root : view::View) -> Unit {
   let m = self.bridge.model
   root.reacts(fn() { (m.desktop.get().in_menu_bar, comma_app::locale(), m.pref_on("quickChatEnabled", true)) }, fn(_x : (Bool, comma_i18n::Locale, Bool)) { self.say_menus() }, at_start=false)
   root.reacts(fn() { (m.route.get() == comma_app_state::Route::Login, m.ui.workspace_id.get()) }, fn(_x : (Bool, String)) { self.tray.usage.reset() }, at_start=false)
-  root.reacts(fn() { m.inbox_badge_count() }, fn(n : Int) { hostapi::set_badge(n) })
+  // (none on Windows: Electron's `app.setBadgeCount` there does nothing, index.ts:1723-1729, so the old app showed none)
+  if hostapi::platform() != 3 {
+    root.reacts(fn() { m.inbox_badge_count() }, fn(n : Int) { hostapi::set_badge(n) })
+  }
   // (the menu's Tasks and the desk's items as they change; what keeps the computer awake)
   root.reacts(fn() { tray_tasks(m.tasks.get()) }, fn(_t : Array[TrayTask]) { self.say_menus() }, at_start=false)
   match self.desk {
@@ -700,10 +878,7 @@ pub fn Shell::follow(self : Shell, root : view::View) -> Unit {
         Some(a) => fn() { a.phase.get() != RecPhase::RecIdle }
         None => fn() { false }
       }
-      root.reacts(fn() {
-        let running = tray_tasks(m.tasks.get()).length() > 0 && m.route.get() != comma_app_state::Route::Login
-        (running, recording(), d.prefs.get().awake_while_working)
-      }, fn(x : (Bool, Bool, Bool)) { d.follow_work(x.0, x.1) })
+      root.reacts(fn() { recording() }, fn(on : Bool) { d.follow_work(on) })
       // macOS General settings (P1-148): drive real persistence, SleepGuard daemon, AirDrop name, Computer Use notch prefs & helpers.
       root.reacts(fn() {
         (
@@ -751,21 +926,12 @@ pub fn Shell::follow(self : Shell, root : view::View) -> Unit {
 }
 
 fn Shell::say_menus(self : Shell) -> Unit {
+  if self.quitting {
+    return
+  }
   let m = self.bridge.model
   let signed_in = signals::untracked(fn() { m.route.get() }) != comma_app_state::Route::Login
   let tasks = if signed_in { tray_tasks(signals::untracked(fn() { m.tasks.get() })) } else { [] }
-  let extras : Array[(String, String)] = []
-  match self.desk {
-    Some(d) => {
-      extras.push((awake_item_words(signals::untracked(fn() { d.prefs.get() }).awake_while_working), "keep_awake"))
-      let last = signals::untracked(fn() { d.last_download.get() })
-      if last != "" && hostapi::reveals_files() {
-        extras.push((comma_app::en_zh("Show Last Download in Folder", "在文件夹中显示最近下载"), "reveal_download"))
-      }
-      extras.push((comma_app::en_zh("Reset Comma…", "重置 Comma…"), "reset_app"))
-    }
-    None => ()
-  }
   let open_keys = signals::untracked(fn() { tray_open_keys(m.pref("openCommaShortcutStatus", ""), m.pref(comma_app_state::open_comma_pref, comma_app_state::open_comma_default)) })
   let router_keys = match comma_app_state::binding_in(signals::untracked(fn() { m.shortcut_table() }), comma_app_state::Shortcut::ToggleCommaChat) {
     comma_app_state::Binding::Chord(k) => {
@@ -780,7 +946,7 @@ fn Shell::say_menus(self : Shell) -> Unit {
     _ => ""
   }
   let qc_on = signals::untracked(fn() { m.pref_on("quickChatEnabled", true) })
-  let json = menus_json(desktop_os() == DesktopOs::MacOS, signals::untracked(fn() { m.desktop.get().in_menu_bar }), tasks~, extras~, quick_chat=self.quick is Some(_) && signed_in && qc_on, open_keys~, router_keys~)
+  let json = menus_json(desktop_os() == DesktopOs::MacOS, signals::untracked(fn() { m.desktop.get().in_menu_bar }), tasks~, quick_chat=self.quick is Some(_) && signed_in && qc_on, open_keys~, router_keys~, windows=desktop_os() == DesktopOs::Windows, product=self.product)
   if json != self.menus_said {
     self.menus_said = json
     hostapi::menu_setup(json)
@@ -788,6 +954,9 @@ fn Shell::say_menus(self : Shell) -> Unit {
 }
 
 fn Shell::menu(self : Shell, action : String) -> Unit {
+  if self.quitting {
+    return
+  }
   let task = task_of_action(action)
   if action == "quick_chat" {
     match self.quick {
@@ -805,15 +974,7 @@ fn Shell::menu(self : Shell, action : String) -> Unit {
   }
   match self.desk {
     Some(d) =>
-    if action == "keep_awake" {
-      d.set_awake_while_working(!signals::untracked(fn() { d.prefs.get() }).awake_while_working)
-      return
-    } else if action == "reveal_download" {
-      if !d.reveal_download() {
-        self.bridge.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(comma_app::en_zh("The file is no longer in Downloads", "该文件已不在“下载”中"), "", comma_app_state::NoticeTone::NoticeFailed)))
-      }
-      return
-    } else if action == "reset_app" {
+    if action == "reset_app" {
       let _ = d.reset(done=fn() {
         self.bridge.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(comma_app::en_zh("Comma was reset", "Comma 已重置"), "", comma_app_state::NoticeTone::NoticeDone)))
       })
@@ -829,6 +990,9 @@ fn Shell::menu(self : Shell, action : String) -> Unit {
   }
   if action == "settings" {
     self.bridge.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::General))
+  } else if action == "more_tasks" {
+    // (More tasks: the Tasks page, status-tray.ts `onOpenTasks`)
+    self.bridge.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None)))
   } else if action == "notifications" {
     self.bridge.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Inbox)))
   } else if action == "check_updates" {
@@ -944,12 +1108,14 @@ pub fn Shell::effect(self : Shell, e : comma_app_state::Effect) -> Unit {
       self.say_menus()
     }
     comma_app_state::Effect::CheckUpdates => {
-      let now_ms = self.bridge.ports.core.now_ms()
-      if self.feed == "" {
+      let now_ms = self.wall_now()
+      if self.velo_missing {
+        let _ = m.dispatch(comma_app_state::AppAction::UpdateState(comma_app_state::UpdateView::UpdateFailed("the updater library is missing")))
+      } else if self.feed == "" {
         let _ = m.dispatch(comma_app_state::AppAction::UpdateState(comma_app_state::UpdateView::NoFeed))
       } else {
         self.update_sched.on_started(now_ms)
-        if !self.updates.send(UpdateCmd::CheckFeed(self.feed, hostapi::app_version())) {
+        if !self.updates.send(self.check_cmd()) {
           self.update_sched.on_settled(now_ms, false)
           let _ = m.dispatch(comma_app_state::AppAction::UpdateState(comma_app_state::UpdateView::UpdateFailed("the update worker has ended")))
         }
@@ -957,21 +1123,44 @@ pub fn Shell::effect(self : Shell, e : comma_app_state::Effect) -> Unit {
     }
     comma_app_state::Effect::ApplyUpdate =>
     match signals::untracked(fn() { m.update.get() }) {
-      comma_app_state::UpdateView::ReadyOnRestart(v) => hostapi::update_apply("Comma " + v)
+      comma_app_state::UpdateView::ReadyOnRestart(v) =>
+      match self.velo {
+        // (the Velopack path: the worker hands the candidate to Update.exe; the app ends once it has)
+        Some(c) => if !self.updates.send(UpdateCmd::VeloHandOver(c)) {
+          let _ = m.dispatch(comma_app_state::AppAction::UpdateState(comma_app_state::UpdateView::UpdateFailed("the update worker has ended")))
+        }
+        // (the built-in updater: the quit first, as the tray's Quit, then the installer as it ends)
+        None =>
+        match self.on_update_quit {
+          Some(f) => f(v)
+          None => hostapi::update_apply("Comma " + v)
+        }
+      }
       _ => ()
     }
-    // (this device's Notifications settings gate every system notification: System notifications over all, Router
-    // messages over the Router's replies)
-    comma_app_state::Effect::NotifyReview(id, title) =>
-    if m.notices_allowed(false) {
-      hostapi::notice_show(channel=comma_app::msg("tasks_needs_review"), tag=id, title=comma_app::msg("tasks_needs_review"), body=title, opens=id)
+    // (the Router's messages one read brought, each its own banner while the person is away; Comma's own sound with the
+    // first while Notification sound is on: message-notifications.ts `show`, `playSound`)
+    comma_app_state::Effect::NotifyRouter(ns) => {
+      let sound = signals::untracked(fn() { m.pref_on("notificationSound", true) })
+      for b in router_banner_plan(ns, allowed=m.notices_allowed(true), front=ui::app_focused(), sound~, os=desktop_os()) {
+        let n = b.0
+        hostapi::notice_show(channel="Comma", tag=n.tag, title=n.title, body=n.body, opens=n.opens)
+        self.delivered.delivered(n.tag, true)
+        if b.1 {
+          self.play("notification")
+        }
+      }
     }
-    comma_app_state::Effect::NotifyRouter(words) =>
-    if m.notices_allowed(true) && !ui::app_focused() {
-      hostapi::notice_show(channel="Comma", tag=comma_app_state::ROUTER_NOTICE, title="Comma", body=words, opens=comma_app_state::ROUTER_NOTICE)
-      // (Comma's own sound with it while Notification sound is on: message-notifications.ts `playSound`)
-      if signals::untracked(fn() { m.pref_on("notificationSound", true) }) {
-        self.play("notification")
+    // (task requests that arrived: a banner each while Comma is away and the settings and the system let it, the request
+    // sound once; message-notifications.ts `showTaskRequests`)
+    comma_app_state::Effect::RequestsArrived(arrivals) => {
+      let (banners, sounds) = request_delivery(arrivals, m, front=ui::app_focused(), refused=hostapi::notice_permission() == "denied", os=desktop_os())
+      for n in banners {
+        hostapi::notice_show(channel="Comma", tag=n.tag, title=n.title, body=n.body, opens=n.opens)
+        self.delivered.delivered(n.tag, false)
+      }
+      if sounds {
+        self.play("request")
       }
     }
     comma_app_state::Effect::Surface(fx) =>
@@ -1024,10 +1213,29 @@ pub fn Shell::effect(self : Shell, e : comma_app_state::Effect) -> Unit {
   }
 }
 
+// (the check this build makes: through its Velopack install, else Invar's feed)
+fn Shell::check_cmd(self : Shell) -> UpdateCmd {
+  match self.velo {
+    Some(c) => UpdateCmd::VeloCheck(c)
+    None => UpdateCmd::CheckFeed(self.feed, hostapi::app_version())
+  }
+}
+
+///|
+/// Give the shell an inheriting Windows build's Velopack updater (`velo`), or say its library is missing.
+pub fn Shell::use_velopack(self : Shell, velo : Option[VeloCtx], missing : Bool) -> Unit {
+  self.velo = velo
+  self.velo_missing = missing
+  if missing {
+    let _ = self.bridge.model.dispatch(comma_app_state::AppAction::UpdateState(comma_app_state::UpdateView::UpdateFailed("the updater library is missing")))
+  }
+}
+
 ///|
 /// Automatic update check scheduler (`app-updates.ts`): checks immediately at startup, then every 1 hour (including
-/// while `ReadyOnRestart` so a newer release can replace it), retrying failures after 5s and 30s. Arms `wake_after`
-/// only when `due` changes. Returns true if a check fired.
+/// while `ReadyOnRestart` so a newer release can replace it), retrying failures after 5s and 30s. The update clock
+/// (`UpdateClock`) is told when the next falls due: it wakes that frame, the window shown or not. Returns true if a check
+/// fired.
 pub fn Shell::auto_check_updates(self : Shell, now_ms : Int64, _woke_foreground : Bool) -> Bool {
   if self.feed == "" {
     return false
@@ -1035,9 +1243,9 @@ pub fn Shell::auto_check_updates(self : Shell, now_ms : Int64, _woke_foreground 
   let m = self.bridge.model
   let cur = signals::untracked(fn() { m.update.get() })
   if !self.update_sched.is_due(now_ms, cur) {
-    match self.update_sched.next_wake_ms(now_ms) {
-      Some(left) => ui::wake_after(left.to_double())
-      None => ()
+    // (the clock's thread wakes the frame it falls due in, the window shown or not)
+    if self.update_sched.due > now_ms {
+      self.update_clock.arm((self.tray_mono_ms)(), self.update_sched.due - now_ms)
     }
     return false
   }
@@ -1046,7 +1254,7 @@ pub fn Shell::auto_check_updates(self : Shell, now_ms : Int64, _woke_foreground 
     comma_app_state::UpdateView::ReadyOnRestart(_) => ()
     _ => { let _ = m.dispatch(comma_app_state::AppAction::UpdateState(comma_app_state::UpdateView::Checking)) }
   }
-  if !self.updates.send(UpdateCmd::CheckFeed(self.feed, hostapi::app_version())) {
+  if !self.updates.send(self.check_cmd()) {
     self.update_sched.on_settled(now_ms, false)
     match cur {
       comma_app_state::UpdateView::ReadyOnRestart(_) => ()
@@ -1059,9 +1267,45 @@ pub fn Shell::auto_check_updates(self : Shell, now_ms : Int64, _woke_foreground 
 
 fn Shell::feed_said(self : Shell, ev : UpdateEv) -> Unit {
   let m = self.bridge.model
-  let now_ms = self.bridge.ports.core.now_ms()
+  let now_ms = self.wall_now()
   let cur = signals::untracked(fn() { m.update.get() })
   match ev {
+    UpdateEv::VeloProgress(v, pct) => {
+      let _ = m.dispatch(comma_app_state::AppAction::UpdateState(comma_app_state::UpdateView::Downloading(v, pct)))
+    }
+    UpdateEv::VeloDone(out) => {
+      let (ok, next) = match out {
+        VeloOutcome::VeloNothing => (true, match cur { comma_app_state::UpdateView::ReadyOnRestart(_) => cur; _ => comma_app_state::UpdateView::UpToDate })
+        VeloOutcome::VeloReadyAt(v) => (true, comma_app_state::UpdateView::ReadyOnRestart(v))
+        // (a candidate that failed to install: offered once more by hand while that retry is left, never by a start)
+        VeloOutcome::VeloFailedBefore(v, retry) => (true, if retry { comma_app_state::UpdateView::ReadyOnRestart(v) } else { comma_app_state::UpdateView::UpdateFailed("version " + v + " could not be installed") })
+        VeloOutcome::VeloUndecided => (true, comma_app_state::UpdateView::UpdateFailed("the last update is not finished yet; it is settled the next time Comma starts"))
+        VeloOutcome::VeloBusy => (false, match cur { comma_app_state::UpdateView::ReadyOnRestart(_) => cur; _ => comma_app_state::UpdateView::UpdateFailed("another update is under way") })
+        VeloOutcome::VeloError(e) => (false, comma_app_state::UpdateView::UpdateFailed(e))
+      }
+      self.update_sched.on_settled(now_ms, ok)
+      let _ = m.dispatch(comma_app_state::AppAction::UpdateState(next))
+      // (a drill: the ready update handed over at once, as the button would)
+      match (self.velo, out) {
+        (Some(c), VeloOutcome::VeloReadyAt(_)) | (Some(c), VeloOutcome::VeloFailedBefore(_, true)) if c.restart_when_ready => {
+          let _ = self.updates.send(UpdateCmd::VeloHandOver(c))
+        }
+        _ => ()
+      }
+    }
+    UpdateEv::VeloHandedOver(r) =>
+    match r {
+      // (Update.exe waits for this process: end it as Quit does)
+      Ok(_) => {
+        match self.on_quit {
+          Some(f) => f()
+          None => hostapi::exit(0)
+        }
+      }
+      Err(e) => {
+        let _ = m.dispatch(comma_app_state::AppAction::UpdateState(comma_app_state::UpdateView::UpdateFailed(e)))
+      }
+    }
     UpdateEv::NotNewer => {
       self.update_sched.on_settled(now_ms, true)
       match cur {
@@ -1092,10 +1336,10 @@ fn Shell::feed_said(self : Shell, ev : UpdateEv) -> Unit {
   }
 }
 
-// (the download as the host says it, each frame while it goes; a frame asked for every half second meanwhile)
+// (the download as the host says it, each frame while it goes; the update clock wakes one every half second meanwhile)
 fn Shell::download_state(self : Shell) -> Unit {
   let m = self.bridge.model
-  let now_ms = self.bridge.ports.core.now_ms()
+  let now_ms = self.wall_now()
   let raw = hostapi::update_state()
   let v = self.fetching
   let next = if raw == "" {
@@ -1121,9 +1365,8 @@ fn Shell::download_state(self : Shell) -> Unit {
   if signals::untracked(fn() { m.update.get() }) != next {
     let _ = m.dispatch(comma_app_state::AppAction::UpdateState(next))
   }
-  if self.fetching != "" {
-    ui::wake_after(500.0)
-  }
+  // (read again each half second while it goes, the window shown or not: the clock's thread wakes the frame)
+  self.update_clock.set_fetching(self.fetching != "")
 }
 
 ///|

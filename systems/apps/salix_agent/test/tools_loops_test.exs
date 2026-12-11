@@ -37,7 +37,7 @@ defmodule SalixAgent.Tools.LoopsTest do
     SystemsRuntime.put_env(:salix_store, :s3_backend, Fake)
     SalixAgent.TestSupport.configure_control_fixtures!()
     if SystemsRuntime.Proc.whereis(Fake), do: Fake.reset(), else: start_supervised!(Fake)
-    SalixStore.Repo.query!("TRUNCATE agent_loops, agent_loop_acks")
+    SalixStore.Repo.query!("WITH _a AS (DELETE FROM agent_loop_acks) DELETE FROM agent_loops")
 
     on_exit(fn ->
       if prev_store,

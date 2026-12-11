@@ -430,6 +430,11 @@ defmodule SalixIM.TaskConversationInput do
                  Conversations.cxo_dreaming_task?(conversation) ->
                    %{"messages" => "none", "statuses" => "none"}
 
+                 # A group triage investigation's Task speaks only through its
+                 # batch (`SalixIM.GroupTriageTask`): the Router receives none of it.
+                 Conversations.group_triage_task?(conversation) ->
+                   %{"messages" => "none", "statuses" => "none"}
+
                  true ->
                    %{"messages" => "all", "statuses" => "none"}
                end
@@ -871,6 +876,29 @@ defmodule SalixIM.TaskConversationInput do
 
   @doc "Builds per-slot station start descriptors (primary first) for a Task's active worker participants."
   def station_starts(worker, participants, conversation_id, attrs) do
+    worker
+    |> worker_station_starts(participants, conversation_id, attrs)
+    |> put_local_cli_gate(attrs["proactive_local_cli"])
+  end
+
+  # A proactive Task confirmed for a local CLI runtime (`REQ-GOV-05`) carries
+  # `proactive: true` and the member's confirmed binding on the primary start.
+  # Station checks it against its own switch and one-time `action_generation`
+  # before it starts any process. A sandbox Task never carries either.
+  defp put_local_cli_gate(starts, %{} = gate) when map_size(gate) == 6 do
+    Enum.map(starts, fn start ->
+      if start["is_primary"],
+        do:
+          update_in(start, ["start"], fn s ->
+            s |> Map.put("proactive", true) |> Map.put("proactive_local_cli", gate)
+          end),
+        else: start
+    end)
+  end
+
+  defp put_local_cli_gate(starts, _gate), do: starts
+
+  defp worker_station_starts(worker, participants, conversation_id, attrs) do
     worker_agent_id = worker["agent_id"]
     person = canonical_person(attrs)
     station = get_in(attrs, ["runs_on", "station"])

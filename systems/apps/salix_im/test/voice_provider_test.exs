@@ -10,6 +10,7 @@ defmodule SalixIM.VoiceProviderTest do
 
   use SalixAgent.TestSupport.Settle
   alias SalixIM.{AgentDeliveryPayload, Provider, ProviderConnects}
+  alias SalixIM.TestSupport.RouterFixture
   alias SalixStore.{CasRecord, Ids, Keys, S3}
 
   @line "+15550001111"
@@ -32,28 +33,8 @@ defmodule SalixIM.VoiceProviderTest do
     end)
 
     tenant = SalixAgent.TestSupport.new_tenant_id()
-    {group_id, router_id} = group_with_router(tenant)
+    {group_id, router_id} = RouterFixture.group_with_router(tenant)
     %{tenant: tenant, group_id: group_id, router_id: router_id}
-  end
-
-  defp group_with_router(tenant) do
-    group_id = Ids.new_group_id(tenant)
-
-    router =
-      SalixAgent.TestSupport.create_control_agent!(Ids.new_agent_id(group_id), %{
-        "tenant_id" => tenant,
-        "group_id" => group_id,
-        "name" => "Router",
-        "role" => "router"
-      })
-
-    {:ok, _} =
-      CasRecord.update(
-        Keys.ctl_group(group_id),
-        &Map.put(&1, "router_agent_id", router["agent_id"])
-      )
-
-    {group_id, router["agent_id"]}
   end
 
   # A stand-in CallActor: joins the call's group and answers provider calls.
@@ -256,7 +237,7 @@ defmodule SalixIM.VoiceProviderTest do
       assert {:error, :not_found} =
                ProviderConnects.find_voice_connect("twilio", "+15550002222", @caller)
 
-      {other_group, _router} = group_with_router(ctx.tenant)
+      {other_group, _router} = RouterFixture.group_with_router(ctx.tenant)
 
       assert {:error, :voice_number_in_use} =
                ProviderConnects.check_voice_number_available(
@@ -317,7 +298,7 @@ defmodule SalixIM.VoiceProviderTest do
       assert {:error, :not_found} =
                ProviderConnects.remove_voice_number(ctx.tenant, ctx.group_id, @caller)
 
-      {other_group, _router} = group_with_router(ctx.tenant)
+      {other_group, _router} = RouterFixture.group_with_router(ctx.tenant)
 
       assert {:ok, %{"group_id" => ^other_group}} =
                ProviderConnects.confirm_voice_number(

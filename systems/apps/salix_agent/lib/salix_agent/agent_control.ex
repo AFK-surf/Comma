@@ -81,6 +81,7 @@ defmodule SalixAgent.AgentControl do
             not SalixAgent.PrivacyCftPolicy.privacy_purpose?(record["purpose"]) and
             not SalixAgent.CrossSwarmAskPolicy.ask_worker_purpose?(record["purpose"]) and
             not SalixAgent.CxoDreamingPolicy.dreaming_worker_purpose?(record["purpose"]) and
+            not SalixAgent.GroupTriagePolicy.triage_worker_purpose?(record["purpose"]) and
             (lifecycle == "all" or archived?(record) == (lifecycle == "archived")) and
             (is_nil(source) or source == actual_source) and
             (is_nil(provider) or provider == actual_provider) and
@@ -467,7 +468,8 @@ defmodule SalixAgent.AgentControl do
           SalixAgent.CollaborationPolicy.collaboration_purpose?(purpose) or
           SalixAgent.PrivacyCftPolicy.privacy_purpose?(purpose) or
           SalixAgent.CrossSwarmAskPolicy.ask_worker_purpose?(purpose) or
-          SalixAgent.CxoDreamingPolicy.dreaming_worker_purpose?(purpose)) and
+          SalixAgent.CxoDreamingPolicy.dreaming_worker_purpose?(purpose) or
+          SalixAgent.GroupTriagePolicy.triage_worker_purpose?(purpose)) and
          (Map.has_key?(attrs, "purpose") or Map.has_key?(attrs, "disabled_tools") or
             Map.has_key?(attrs, "runtime_config") or
             Map.has_key?(attrs, "inspector_policy")),

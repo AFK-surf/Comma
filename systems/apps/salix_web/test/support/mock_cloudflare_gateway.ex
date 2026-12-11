@@ -129,19 +129,31 @@ defmodule SalixWeb.MockCloudflareGateway do
   def init(opts) do
     SystemsRuntime.Proc.trap_exit(true)
 
-    {:ok, bandit} =
-      Bandit.start_link(
-        plug: {__MODULE__.Plug, SystemsRuntime.Proc.self()},
-        port: 0,
-        ip: {127, 0, 0, 1},
-        startup_log: false
-      )
+    base_url =
+      if Keyword.get(opts, :listen, true) do
+        {:ok, bandit} =
+          Bandit.start_link(
+            plug: {__MODULE__.Plug, SystemsRuntime.Proc.self()},
+            port: 0,
+            ip: {127, 0, 0, 1},
+            startup_log: false,
+            thousand_island_options: [num_acceptors: 2]
+          )
 
-    {:ok, {_ip, port}} = ThousandIsland.listener_info(bandit)
+        {:ok, {_ip, port}} = ThousandIsland.listener_info(bandit)
+        "http://127.0.0.1:#{port}"
+      else
+        # In-process callers route Gateway requests through `Req.Steps.run_plug/1`
+        # by matching `base_url/1`. Each instance gets a unique `.invalid` origin
+        # so stale URLs from earlier instances fail closed instead of hitting a
+        # later Gateway.
+        id = SystemsRuntime.Proc.unique_integer([:positive])
+        "http://mock-gateway-#{id}.invalid"
+      end
 
     {:ok,
      %{
-       port: port,
+       base_url: base_url,
        calls: [],
        imports: %{},
        tasks: %{},
@@ -163,7 +175,7 @@ defmodule SalixWeb.MockCloudflareGateway do
   end
 
   @impl true
-  def handle_call(:base_url, _from, state), do: {:reply, "http://127.0.0.1:#{state.port}", state}
+  def handle_call(:base_url, _from, state), do: {:reply, state.base_url, state}
   def handle_call(:profiles?, _from, state), do: {:reply, state.profiles, state}
 
   def handle_call({:set_profiles, enabled?}, _from, state),

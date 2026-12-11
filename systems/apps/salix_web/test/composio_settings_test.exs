@@ -13,10 +13,10 @@ defmodule Salix.Control.ComposioSettingsTest do
   @tenant "tenant-composio-test"
 
   setup do
-    SalixStore.Repo.query!("TRUNCATE composio_settings")
+    SalixStore.Repo.query!("DELETE FROM composio_settings")
     # A deployment default left behind would configure Composio for every
     # later suite in this VM.
-    on_exit(fn -> SalixStore.Repo.query!("TRUNCATE composio_settings") end)
+    on_exit(fn -> SalixStore.Repo.query!("DELETE FROM composio_settings") end)
     :ok
   end
 

@@ -1,0 +1,81 @@
+// A Router message's notification words, as Electron's core reads them (`conversationChannel.test.ts`, "marks the
+// Router speaking in its own words as worth a notification, with its words as plain text"): the same inputs, the same
+// strings.
+
+fn same_words(got : String, want : String) -> Unit {
+  debug_assert(got == want, "got: " + got)
+}
+
+fn rep(s : String, n : Int) -> String {
+  let sb = StringBuilder::new()
+  for _ in 0..<n {
+    sb.write_string(s)
+  }
+  sb.to_string()
+}
+
+test "notice preview: a heading, bold, a link and a code block are their words, a line each" {
+  same_words(
+    notice_preview("## Done\n\n**Shipped** it, see [the PR](https://x.test/1).\n\n```sh\nls\n```"),
+    "Done\nShipped it, see the PR.\nls",
+  )
+}
+
+test "notice preview: a table's rows, an image's alt, a task item without its box, no rule" {
+  same_words(
+    notice_preview(
+      "唐家湾镇卫生院\n\n| 项 | 内容 |\n| --- | --- |\n| 地址 | **唐家湾镇** 1 号 |\n| 电话 | `0756-1234` |\n\n---\n\n- 周一 ![门诊](https://x.test/a.png)\n- [ ] 预约",
+    ),
+    "唐家湾镇卫生院\n项 · 内容\n地址 · 唐家湾镇 1 号\n电话 · 0756-1234\n周一 门诊\n预约",
+  )
+}
+
+test "notice preview: a table alone" {
+  same_words(notice_preview("| 收入 | 支出 |\n| --- | --- |\n| 100 | 80 |"), "收入 · 支出\n100 · 80")
+}
+
+test "notice preview: an empty cell is a dash, an admonition its title before its words" {
+  same_words(
+    notice_preview("| 日期 | 上午 | 下午 |\n| --- | --- | --- |\n| 周一 |  | 休诊 |\n\n:::warning{禁止上线}\n构建完成\n:::"),
+    "日期 · 上午 · 下午\n周一 · — · 休诊\nWarning\n构建完成",
+  )
+}
+
+test "notice preview: only blanks show nothing" {
+  same_words(notice_preview("   "), "")
+}
+
+test "notice preview: at most 500 code units, no ellipsis" {
+  same_words(notice_preview(rep("a", 900)), rep("a", 500))
+}
+
+test "notice preview: a long link reads as its words" {
+  same_words(notice_preview("开头\n\n[查看报告](https://x.test/" + rep("a", 2100) + ")"), "开头\n查看报告")
+}
+
+test "notice preview: a link defined at the end reads as its words, the cut counted in UTF-16 units" {
+  // ("报告" is 2 units and 6 bytes: the cut leaves 497 of the b's, as Electron's does)
+  same_words(notice_preview("[报告][r]\n\n" + rep("b", 2100) + "\n\n[r]: https://x.test/r"), "报告\n" + rep("b", 497))
+}
+
+test "notice preview: an emoji is two units, a Chinese character one" {
+  // (node: `("中".repeat(498) + "😀尾").slice(0, 500)` ends with the whole 😀)
+  same_words(notice_preview(rep("中", 498) + "😀尾"), rep("中", 498) + "😀")
+}
+
+test "notice preview: a cut through an emoji keeps none of it" {
+  // (node: `("中".repeat(499) + "😀").slice(0, 500)` ends with half of 😀, a lone surrogate no system shows)
+  same_words(notice_preview(rep("中", 499) + "😀"), rep("中", 499))
+}
+
+test "notice preview: a container other than an admonition shows its words alone" {
+  same_words(notice_preview(":::details\n展开\n:::"), "展开")
+}
+
+test "notice preview: a directive's colons inside a code fence are code" {
+  same_words(notice_preview("```\n:::warning\n```"), ":::warning")
+}
+
+test "notice preview: an admonition's attribute names are its title" {
+  same_words(notice_preview(":::tip{deploy now}\nok\n:::"), "deploy now\nok")
+}

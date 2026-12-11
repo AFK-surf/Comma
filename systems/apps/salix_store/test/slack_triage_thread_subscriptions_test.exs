@@ -4,7 +4,7 @@ defmodule SalixStore.SlackTriageThreadSubscriptionsTest do
   alias SalixStore.{Ids, Repo, SlackTriageThreadSubscriptions, ULID}
 
   setup do
-    Repo.query!("TRUNCATE slack_triage_thread_subscriptions")
+    Repo.query!("DELETE FROM slack_triage_thread_subscriptions")
     :ok
   end
 

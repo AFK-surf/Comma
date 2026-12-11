@@ -213,6 +213,11 @@ defmodule CommaProduct.Telemetry do
             %{provider: "imessage", kind: "redeem", outcome: "error"}
           ]
         ]
+      ),
+      counter("comma.product.proactive_tr.outcomes.total",
+        event_name: [:comma_product, :proactive_tr, :outcome],
+        tags: [:lane, :outcome],
+        tag_values: &proactive_tr_outcome_tags/1
       )
     ]
   end
@@ -229,6 +234,22 @@ defmodule CommaProduct.Telemetry do
   @im_guest_inbound_outcomes ~w(delivered rate_limited too_long credits_exhausted paused entry_required already_converted busy error)
   @im_guest_claim_kinds ~w(preview redeem displaced)
   @im_guest_claim_outcomes ~w(ok converted already_redeemed conflict provisioning busy invalid forbidden error)
+  @proactive_tr_lanes ~w(t r_prd r_image r_demo other)
+  @proactive_tr_outcomes ~w(delivered accepted dismissed discarded other)
+
+  def emit_proactive_tr_outcome(lane, outcome) do
+    SystemsRuntime.Telemetry.execute([:comma_product, :proactive_tr, :outcome], %{count: 1}, %{
+      lane: lane,
+      outcome: outcome
+    })
+  end
+
+  defp proactive_tr_outcome_tags(metadata) do
+    %{
+      lane: finite(metadata[:lane], @proactive_tr_lanes),
+      outcome: finite(metadata[:outcome], @proactive_tr_outcomes)
+    }
+  end
 
   def emit_im_guest_entry(outcome) do
     SystemsRuntime.Telemetry.execute([:comma_product, :im_guest, :entry], %{count: 1}, %{

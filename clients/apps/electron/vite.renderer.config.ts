@@ -7,8 +7,8 @@ import localGroupSelectors from "../../vite/comma-tailwind";
 import { commaBrandHtmlPlugin } from "../../vite/comma-brand-html";
 import { commaLogoAnimationMarkupPlugin } from "../../vite/comma-logo-animation-markup";
 import { commaI18nVitePlugin } from "@comma/i18n/vite";
+import { nativeCapabilityArtifacts } from "../../vite/native-capability-artifacts";
 import { getCommaReleaseConfig } from "./src/release-config";
-import { layoutInspectorSourcePlugin } from "../../packages/layout-inspector/src/vite";
 
 const releaseConfig = getCommaReleaseConfig();
 
@@ -29,9 +29,6 @@ export default defineConfig({
     alias: {
       "@comma/app/styles.css": resolve("../../packages/app/src/styles.css"),
       "@comma/app": resolve("../../packages/app/src/index.tsx"),
-      "@comma/layout-inspector": resolve(
-        "../../packages/layout-inspector/src/index.ts"
-      ),
       "@comma/chat-contract/dynamic-ui-cards": resolve(
         "../../packages/chat-contract/src/dynamic-ui/cardsEntry.ts"
       ),
@@ -65,9 +62,7 @@ export default defineConfig({
     },
   },
   plugins: [
-    layoutInspectorSourcePlugin({
-      root: resolve(import.meta.dirname, "../../.."),
-    }),
+    nativeCapabilityArtifacts(),
     commaI18nVitePlugin(),
     commaBrandHtmlPlugin({
       channel: releaseConfig.flavor,

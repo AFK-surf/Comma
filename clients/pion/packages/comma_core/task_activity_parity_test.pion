@@ -21,7 +21,7 @@ fn ma_hidden(row : String) -> Bool {
 fn ma_check(name : String, rows : Array[String], want : Array[(String, Array[(String, String)])], shown : Array[String]) -> Unit {
   let h = td_host()
   h.cmd(CoreCmd::OpenChat("g_1", "t1"))
-  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations/t1/messages", 200, td_page(rows)), name + ": transcript")
+  debug_assert(h.answer_detail("g_1", "t1", td_page(rows)), name + ": transcript")
   let got = h.core.task_activity("t1")
   debug_assert(got.length() == want.length(), name + ": groups \{got.length()}")
   for gi, g in want {

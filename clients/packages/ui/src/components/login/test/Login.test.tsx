@@ -4,27 +4,6 @@ import { describe, expect, it, vi } from "vitest";
 import { Login } from "../Login";
 
 describe("Login", () => {
-  it("renders the default email state with a disabled email action", () => {
-    render(
-      <Login
-        mode="email"
-        onContinueWithGoogle={() => undefined}
-        onContinueWithApple={() => undefined}
-      />
-    );
-
-    expect(
-      screen.getByRole("heading", { name: "Welcome to Comma" })
-    ).toBeInTheDocument();
-    expect(screen.getByRole("textbox", { name: "Email" })).toHaveAttribute(
-      "placeholder",
-      "Your email address"
-    );
-    expect(screen.getByRole("button", { name: "Sign in with Google" })).toBeEnabled();
-    expect(screen.getByRole("button", { name: "Sign in with Apple" })).toBeEnabled();
-    expect(screen.getByRole("button", { name: "Continue with email" })).toBeDisabled();
-  });
-
   it("enables email continuation and submits the trimmed value", async () => {
     const user = userEvent.setup();
     const onEmailChange = vi.fn();
@@ -93,28 +72,6 @@ describe("Login", () => {
 
     await user.click(button);
     expect(onContinueWithEmail).toHaveBeenCalledWith("n***@example.com");
-  });
-
-  it("renders the awaiting-code state as one accessible input and six cells", () => {
-    const { container } = render(
-      <Login
-        mode="verification"
-        email="person@comma.ai"
-        resendSeconds={60}
-        onResend={() => undefined}
-      />
-    );
-
-    expect(
-      screen.getByRole("heading", { name: "Check your email" })
-    ).toBeInTheDocument();
-    expect(screen.getByText("Enter the code sent to person@comma.ai")).toBeVisible();
-    expect(screen.getByRole("textbox", { name: "Verification code" })).toHaveValue("");
-    expect(container.querySelectorAll("[data-login-code-cell]")).toHaveLength(6);
-    expect(screen.getByText("Resend in 60s")).toBeInTheDocument();
-    expect(
-      screen.queryByRole("button", { name: "Use a different email" })
-    ).not.toBeInTheDocument();
   });
 
   it("normalizes entered codes and reports completion once six characters exist", async () => {

@@ -40,7 +40,12 @@ defmodule SalixAnalytics.AgentTelemetryQueriesTest do
 
     bandit =
       start_supervised!(
-        {Bandit, plug: Mock, ip: {127, 0, 0, 1}, port: 0, startup_log: false},
+        {Bandit,
+         plug: Mock,
+         ip: {127, 0, 0, 1},
+         port: 0,
+         startup_log: false,
+         thousand_island_options: [num_acceptors: 2]},
         id: {__MODULE__, :bandit}
       )
 

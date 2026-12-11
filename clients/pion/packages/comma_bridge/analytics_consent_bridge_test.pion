@@ -1,0 +1,174 @@
+// Usage analytics' consent through the bridge, signed in or not: what the core read at start reaches the model's one
+// consent; Settings' toggle is kept on the device.
+
+import "comma_app_state"
+import "comma_core"
+import "json"
+
+fn consent_after_start(kept : Option[String], unread~ : Bool = false) -> (DemoApp, Bridge) {
+  let app = DemoApp::new(test_info(), fn(_s : comma_core::Settings) { () })
+  match kept {
+    Some(k) => app.host.store.set(comma_core::PREFS_KEY, k)
+    None => ()
+  }
+  if unread {
+    app.host.store.set(comma_core::STORE_UNREAD_ENTRY, "1")
+  }
+  let b = Bridge::new(app.ports(fn(_u : String) { () }, comma_app_state::Platform::MacOS, false))
+  app.on_step(fn() { b.sync() })
+  b.act(comma_app_state::AppAction::AnalyticsLegacyProfile(false))
+  app.start()
+  b.sync()
+  (app, b)
+}
+
+test "analytics consent: a new install's read reaches the model, the toggle is kept on the device" {
+  let (app, b) = consent_after_start(None)
+  debug_assert(b.model.analytics_consent() == comma_app_state::AnalyticsConsent::ConsentOn, "a new install: on")
+  b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetUsageAnalytics(false))))
+  b.sync()
+  debug_assert(app.host.core.device_pref(comma_app_state::usage_analytics_pref) == Some("false") && b.model.analytics_consent() == comma_app_state::AnalyticsConsent::ConsentOff, "kept on the device: off")
+}
+
+// (the reviewer's 1) Old: the consent's row with a JSON boolean was skipped, read as none kept: a new install's default,
+// on. New: there but unreadable: silent.
+test "analytics consent: the consent's row kept as other than a string is silent, never none kept" {
+  let (_, b) = consent_after_start(Some("[[\"usageAnalyticsEnabled\",false]]"))
+  debug_assert(b.model.analytics_consent() == comma_app_state::AnalyticsConsent::ConsentSilent, "silent")
+}
+
+test "analytics consent: a value kept is the consent; a store not read whole is silent" {
+  let (_, b) = consent_after_start(Some("[[\"usageAnalyticsEnabled\",\"false\"]]"))
+  debug_assert(b.model.analytics_consent() == comma_app_state::AnalyticsConsent::ConsentOff, "kept off")
+  let (_, c) = consent_after_start(None, unread=true)
+  debug_assert(c.model.analytics_consent() == comma_app_state::AnalyticsConsent::ConsentSilent, "not read whole: silent")
+}
+
+// Two starts on the same device: the first's consent, a write of another setting (font size) through the core, and
+// the second start on what the first wrote.
+fn consent_across_restart(kept : Option[String], unread~ : Bool = false, legacy~ : Bool = false, done~ : Bool = false) -> (comma_app_state::AnalyticsConsent, comma_app_state::AnalyticsConsent) {
+  let app = DemoApp::new(test_info(), fn(_s : comma_core::Settings) { () })
+  match kept {
+    Some(k) => app.host.store.set(comma_core::PREFS_KEY, k)
+    None => ()
+  }
+  if unread {
+    app.host.store.set(comma_core::STORE_UNREAD_ENTRY, "1")
+  }
+  if done {
+    app.host.store.set(comma_core::LEGACY_SETTINGS_DONE_KEY, "1")
+  }
+  let b = Bridge::new(app.ports(fn(_u : String) { () }, comma_app_state::Platform::MacOS, false))
+  app.on_step(fn() { b.sync() })
+  b.act(comma_app_state::AppAction::AnalyticsLegacyProfile(legacy))
+  app.start()
+  b.sync()
+  let first = b.model.analytics_consent()
+  b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("fontSize", "large"))))
+  b.sync()
+  let app2 = DemoApp::new(test_info(), fn(_s : comma_core::Settings) { () })
+  // (what the first start's device holds, the import's record under its own key too; not its cold read's word)
+  for k in app.host.store.keys() {
+    if k != comma_core::STORE_UNREAD_ENTRY {
+      app2.host.store.set(k, app.host.store.get(k).unwrap_or(""))
+    }
+  }
+  let b2 = Bridge::new(app2.ports(fn(_u : String) { () }, comma_app_state::Platform::MacOS, false))
+  app2.on_step(fn() { b2.sync() })
+  b2.act(comma_app_state::AppAction::AnalyticsLegacyProfile(false))
+  app2.start()
+  b2.sync()
+  (first, b2.model.analytics_consent())
+}
+
+fn no_more_open(before : comma_app_state::AnalyticsConsent, after : comma_app_state::AnalyticsConsent) -> Bool {
+  match before {
+    comma_app_state::AnalyticsConsent::ConsentOn => true
+    comma_app_state::AnalyticsConsent::ConsentOff => after == comma_app_state::AnalyticsConsent::ConsentOff
+    _ => after != comma_app_state::AnalyticsConsent::ConsentOn
+  }
+}
+
+// (the reviewer's two starts, and the lead's property) Old: a row the core did not understand was dropped by the next
+// write of any setting, so the next start read none kept, a new install's default, on. New: every way to silent, through
+// a write of another setting and a restart (the old profile gone by then), reads back no more open.
+test "analytics consent: no way to silent is opened by another setting's write and a restart" {
+  let cases : Array[(String, Option[String], Bool, Bool, Bool)] = [
+    ("a value of the wrong type", Some("[[\"usageAnalyticsEnabled\",false]]"), false, false, false),
+    ("a value neither on nor off", Some("[[\"usageAnalyticsEnabled\",\"yes\"]]"), false, false, false),
+    ("a row naming no key", Some("[[1,\"true\"],[\"theme\",\"dark\"]]"), false, false, false),
+    ("the whole unreadable", Some("{\"usageAnalyticsEnabled\":\"true\"}"), false, false, false),
+    ("the old app's settings imported, none kept (its record under its own key)", None, false, true, true),
+    ("the store not read whole", Some("[[\"usageAnalyticsEnabled\",\"false\"]]"), true, false, false),
+  ]
+  for c in cases {
+    let (name, kept, unread, legacy, done) = c
+    let (before, after) = consent_across_restart(kept, unread~, legacy~, done~)
+    debug_assert(before == comma_app_state::AnalyticsConsent::ConsentSilent, name + ": silent at first")
+    debug_assert(no_more_open(before, after), name + ": no more open after a restart")
+  }
+}
+
+// The person's own choice, on or off, outlives a write of another setting and a restart.
+test "analytics consent: the person's choice outlives another setting's write and a restart" {
+  for on in [true, false] {
+    let app = DemoApp::new(test_info(), fn(_s : comma_core::Settings) { () })
+    app.host.store.set(comma_core::PREFS_KEY, "[[\"usageAnalyticsEnabled\",false]]")
+    let b = Bridge::new(app.ports(fn(_u : String) { () }, comma_app_state::Platform::MacOS, false))
+    app.on_step(fn() { b.sync() })
+    b.act(comma_app_state::AppAction::AnalyticsLegacyProfile(false))
+    app.start()
+    b.sync()
+    b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetUsageAnalytics(on))))
+    b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("fontSize", "large"))))
+    b.sync()
+    let kept = app.host.store.get(comma_core::PREFS_KEY).unwrap_or("")
+    let mut rows = 0
+    match json::parse(kept) {
+      Ok(json::Json::Array(all)) => {
+        for r in all {
+          match r {
+            json::Json::Array(kv) => if kv.length() > 0 && (match kv[0] { json::Json::Str(x) => x == comma_app_state::usage_analytics_pref; _ => false }) { rows = rows + 1 }
+            _ => ()
+          }
+        }
+      }
+      _ => rows = -1
+    }
+    debug_assert(rows == 1, "one row of the choice, the unreadable one replaced: " + kept)
+    let (first, after) = consent_across_restart(Some(kept))
+    let want = if on { comma_app_state::AnalyticsConsent::ConsentOn } else { comma_app_state::AnalyticsConsent::ConsentOff }
+    debug_assert(first == want && after == want, "the choice kept")
+  }
+}
+
+// (the reviewer's joint run) The old app's settings imported with nothing to take (its file read invalid, as defaults):
+// its record is published once its batch was kept, after the start's read. The consent waits till then, and is silent
+// once it comes; the next start reads the record under its own key, silent at once.
+test "analytics consent: an import with nothing to take, its record after the read: waiting, then silent; the next start silent" {
+  let app = DemoApp::new(test_info(), fn(_s : comma_core::Settings) { () })
+  app.host.store.set(comma_core::LEGACY_SETTINGS_ENTRY, "{\"valid\":false,\"prefs\":[],\"locale\":null}")
+  app.host.store_keep_held = true
+  let b = Bridge::new(app.ports(fn(_u : String) { () }, comma_app_state::Platform::MacOS, false))
+  app.on_step(fn() { b.sync() })
+  b.act(comma_app_state::AppAction::AnalyticsLegacyProfile(true))
+  app.start()
+  b.sync()
+  debug_assert(b.model.analytics_consent() == comma_app_state::AnalyticsConsent::ConsentWaiting, "the import's answer not come: waiting")
+  app.host.answer_kept()
+  b.sync()
+  debug_assert(b.model.analytics_consent() == comma_app_state::AnalyticsConsent::ConsentSilent, "recorded: silent")
+  debug_assert(app.host.store.get(comma_core::LEGACY_SETTINGS_DONE_KEY) is Some(_), "the record under its own key")
+  let app2 = DemoApp::new(test_info(), fn(_s : comma_core::Settings) { () })
+  for k in app.host.store.keys() {
+    if k != comma_core::LEGACY_SETTINGS_ENTRY {
+      app2.host.store.set(k, app.host.store.get(k).unwrap_or(""))
+    }
+  }
+  let b2 = Bridge::new(app2.ports(fn(_u : String) { () }, comma_app_state::Platform::MacOS, false))
+  app2.on_step(fn() { b2.sync() })
+  b2.act(comma_app_state::AppAction::AnalyticsLegacyProfile(true))
+  app2.start()
+  b2.sync()
+  debug_assert(b2.model.analytics_consent() == comma_app_state::AnalyticsConsent::ConsentSilent, "the next start: silent at once")
+}

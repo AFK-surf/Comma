@@ -4,6 +4,7 @@ import "comma_bridge"
 import "comma_host"
 import "comma_protocol"
 import "hostapi"
+import "json"
 import "signals"
 import "ui"
 import "view"
@@ -108,4 +109,233 @@ test "desktop shell: system events route and Drive saves go through the native h
   debug_assert(transfers[1].stage is comma_app_state::TransferStage::Refused(_), "a refused native write is shown as a failed transfer")
   debug_assert(launch_requests == [true], "request login launch through the system")
   debug_assert(!launch_at_login, "refused changes read the real system setting back")
+}
+
+// Old: a link of the app's opened its place but left the window where it was: minimized, put away to the tray or
+// behind another app, nothing came up. New: every link the app takes brings the main window out and to the front
+// first (the Electron app's `openMainApp`); one not the app's moves nothing.
+test "desktop shell: a link of the app's brings the main window out and to the front, another moves nothing" {
+  let channel = comma_protocol::CommaChannel::Staging
+  let app = comma_bridge::DemoApp::new(host_info(channel, 7L), fn(_settings) { () })
+  let bridge = comma_bridge::Bridge::new(app.ports(fn(_url : String) { () }, platform_now(), false))
+  app.on_step(fn() { bridge.sync() })
+  app.start()
+  bridge.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  bridge.act(comma_app_state::AppAction::SubmitEmail)
+  bridge.act(comma_app_state::AppAction::TypeCode("424242"))
+  let (updates, _update_ctx) : (ui::Worker[UpdateCmd, UpdateEv], ui::WorkerCtx[UpdateCmd, UpdateEv]) = ui::Worker::pair()
+  let tester = ui::Tester::tree(fn(root : view::View) {
+    let mini = comma_host::install_mini_app_host(bridge, windows=false)
+    let shell = install_shell(bridge, channel, "", updates, mini)
+    shell.follow(root)
+  })
+  tester.frame(ms=16.0)
+  let native = hostapi::host()
+  let prior_front = native.window_front_id
+  let native_ext = hostapi::host_ext()
+  let prior_visible = native_ext.window_set_visible
+  let raised : Array[String] = []
+  native_ext.window_set_visible = fn(id : Int, visible : Bool) {
+    raised.push("visible " + id.to_string() + " " + visible.to_string())
+  }
+  native.window_front_id = fn(id : Int) {
+    raised.push("front " + id.to_string())
+    true
+  }
+  bridge.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+  tester.post(hostapi::system_channel, "{\"link\":\"comma://home\"}")
+  tester.frame(ms=16.0)
+  let after_other = raised.length()
+  tester.post(hostapi::system_channel, "{\"link\":\"comma-staging://home/compose?text=hi\"}")
+  tester.frame(ms=16.0)
+  let route = signals::untracked(fn() { bridge.model.route.get() })
+  native.window_front_id = prior_front
+  native_ext.window_set_visible = prior_visible
+  comma_app::set_web_views(None)
+  comma_app::set_browser_view(None)
+  updates.close()
+  tester.dispose()
+
+  debug_assert(after_other == 0, "another channel's link raises nothing")
+  debug_assert(raised == ["visible 0 true", "front 0"], "the app's link shows the main window and brings it to the front: " + raised.join(", "))
+  debug_assert(route == comma_app_state::Route::Home, "then opens where it goes")
+}
+
+// (a shell following a signed-in model on `platform` (Tester::tree's numbers: 0 macOS, 3 Windows, 5 Linux), with
+// `unread` tasks unread: the number on the app's icon)
+fn badge_on(platform : Int, unread : Array[String]) -> Int {
+  let channel = comma_protocol::CommaChannel::Staging
+  let app = comma_bridge::DemoApp::new(host_info(channel, 7L), fn(_settings) { () })
+  let bridge = comma_bridge::Bridge::new(app.ports(fn(_url : String) { () }, platform_now(), false))
+  app.on_step(fn() { bridge.sync() })
+  app.start()
+  let (updates, _update_ctx) : (ui::Worker[UpdateCmd, UpdateEv], ui::WorkerCtx[UpdateCmd, UpdateEv]) = ui::Worker::pair()
+  let tester = ui::Tester::tree(fn(root : view::View) {
+    let mini = comma_host::install_mini_app_host(bridge, windows=false)
+    let shell = install_shell(bridge, channel, "", updates, mini)
+    shell.follow(root)
+  }, platform~)
+  bridge.model.inbox_unread.set(unread)
+  tester.frame(ms=16.0)
+  let n = tester.badge()
+  tester.dispose()
+  n
+}
+
+test "desktop shell: the app's icon counts the unread on macOS and Linux, and shows no number on Windows (index.ts:1723-1729)" {
+  debug_assert(badge_on(0, ["t-1", "t-2"]) == 2, "macOS: two unread")
+  debug_assert(badge_on(5, ["t-1", "t-2"]) == 2, "Linux: two unread")
+  debug_assert(badge_on(3, ["t-1", "t-2"]) == 0, "Windows: none, as Electron's setBadgeCount there")
+}
+
+test "desktop shell: the tray's menu is the old app's rows in its order, with no Reset, Keep Awake or Show Last Download; a Task's & shows on Windows (status-tray.ts :360-450)" {
+  let channel = comma_protocol::CommaChannel::Staging
+  let app = comma_bridge::DemoApp::new(host_info(channel, 7L), fn(_settings) { () })
+  let bridge = comma_bridge::Bridge::new(app.ports(fn(_url : String) { () }, platform_now(), false))
+  app.on_step(fn() { bridge.sync() })
+  app.start()
+  bridge.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  bridge.act(comma_app_state::AppAction::SubmitEmail)
+  bridge.act(comma_app_state::AppAction::TypeCode("424242"))
+  let (updates, _update_ctx) : (ui::Worker[UpdateCmd, UpdateEv], ui::WorkerCtx[UpdateCmd, UpdateEv]) = ui::Worker::pair()
+  let (desk_w, _desk_ctx) : (ui::Worker[DeskCmd, DeskEv], ui::WorkerCtx[DeskCmd, DeskEv]) = ui::Worker::pair()
+  let said : Array[String] = []
+  let tester = ui::Tester::tree(fn(_root : view::View) {
+    let mini = comma_host::install_mini_app_host(bridge, windows=false)
+    let sh = install_shell(bridge, channel, "", updates, mini)
+    let desk = DeskHost::new(bridge, desk_w, "", comma_host::WindowBook::new(comma_host::WindowPorts::{
+      open: fn(_what : String, _t : String, _w : Double, _h : Double, _mw : Double, _mh : Double) -> Int { 1 },
+      front: fn(_wid : Int) -> Bool { false },
+      close: fn(_wid : Int) { () },
+      title: fn(_wid : Int, _t : String) { () },
+    }))
+    desk.saved_download("/home/lin/Downloads", "plan.pdf")
+    sh.attach(desk~)
+    bridge.act(comma_app_state::AppAction::TasksLoaded([comma_app_state::TaskItem::{ id: "t-1", title: "R&D notes", state: comma_app_state::TaskState::InProgress, assignee: "", priority: 0, updated_ms: 1L, report: "" }]))
+    sh.say_menus()
+    said.push(sh.menus_said)
+  })
+  tester.frame(ms=16.0)
+  let tray = match json::parse(said[0]) {
+    Ok(v) => {
+      let mut found = json::Json::Null
+      match v {
+        json::Json::Array(menus) => {
+          for m in menus {
+            if m.get_str("role").unwrap_or("") == "tray" {
+              found = m
+            }
+          }
+        }
+        _ => ()
+      }
+      found
+    }
+    Err(_) => abort("the menus are not JSON")
+  }
+  let actions : Array[String] = []
+  for it in tray.get_array("items").unwrap_or([]) {
+    actions.push(it.get_str("action").unwrap_or(it.get_str("role").unwrap_or("-")))
+  }
+  debug_assert(!actions.contains("reset_app") && !actions.contains("keep_awake") && !actions.contains("reveal_download"), "none the old tray had not: " + actions.join(","))
+  debug_assert(actions == ["show", "-", "task:t-1", "more_tasks", "-", "settings", "-", "check_updates", "-", "quit"], "the old tray's rows in its order: " + actions.join(","))
+  // (Windows: a single & would be the next letter's mnemonic)
+  let win = menus_json(false, true, tasks=tray_tasks([comma_app_state::TaskItem::{ id: "t-1", title: "R&D notes", state: comma_app_state::TaskState::InProgress, assignee: "", priority: 0, updated_ms: 1L, report: "" }]), windows=true)
+  // (each way, given explicitly: Windows doubles it, the others keep it)
+  let task_rows = tray_tasks([comma_app_state::TaskItem::{ id: "t-1", title: "R&D notes", state: comma_app_state::TaskState::InProgress, assignee: "", priority: 0, updated_ms: 1L, report: "" }])
+  let other = menus_json(false, true, tasks=task_rows, windows=false)
+  debug_assert(win.contains("R&&D notes"), "the & doubled on Windows: " + win)
+  debug_assert(other.contains("R&D notes") && !other.contains("R&&D"), "kept elsewhere: " + other)
+  tester.dispose()
+}
+
+test "desktop shell: a Task in progress keeps the computer awake no more, whatever an earlier build kept (awakeWhileWorking); a recording still does" {
+  let channel = comma_protocol::CommaChannel::Staging
+  let app = comma_bridge::DemoApp::new(host_info(channel, 7L), fn(_settings) { () })
+  let bridge = comma_bridge::Bridge::new(app.ports(fn(_url : String) { () }, platform_now(), false))
+  app.on_step(fn() { bridge.sync() })
+  app.start()
+  bridge.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  bridge.act(comma_app_state::AppAction::SubmitEmail)
+  bridge.act(comma_app_state::AppAction::TypeCode("424242"))
+  let (updates, _update_ctx) : (ui::Worker[UpdateCmd, UpdateEv], ui::WorkerCtx[UpdateCmd, UpdateEv]) = ui::Worker::pair()
+  let (desk_w, _desk_ctx) : (ui::Worker[DeskCmd, DeskEv], ui::WorkerCtx[DeskCmd, DeskEv]) = ui::Worker::pair()
+  let held : Array[Bool] = []
+  let awake_guard = AwakeGuard::new(set=fn(on : Bool) { held.push(on) })
+  let tester = ui::Tester::tree(fn(root : view::View) {
+    let mini = comma_host::install_mini_app_host(bridge, windows=false)
+    let sh = install_shell(bridge, channel, "", updates, mini)
+    let desk = DeskHost::new(bridge, desk_w, "", comma_host::WindowBook::new(comma_host::WindowPorts::{
+      open: fn(_what : String, _t : String, _w : Double, _h : Double, _mw : Double, _mh : Double) -> Int { 1 },
+      front: fn(_wid : Int) -> Bool { false },
+      close: fn(_wid : Int) { () },
+      title: fn(_wid : Int, _t : String) { () },
+    // (started with the preferences an earlier build kept: a Task in progress was to keep the computer awake)
+    }), awake=awake_guard, prefs=desk_prefs_of("{\"awakeWhileWorking\":true}"))
+    sh.attach(desk~)
+    bridge.act(comma_app_state::AppAction::TasksLoaded([comma_app_state::TaskItem::{ id: "t-1", title: "Running", state: comma_app_state::TaskState::InProgress, assignee: "", priority: 0, updated_ms: 1L, report: "" }]))
+    sh.follow(root)
+  })
+  tester.frame(ms=16.0)
+  tester.frame(ms=16.0)
+  debug_assert(!awake_guard.on && !held.contains(true), "a Task in progress, no recording: not held")
+  tester.dispose()
+}
+
+// (a Drive file saved through a shell of its own on a window of its own: the first row's stage two frames on)
+fn saved_on_a_new_window() -> String {
+  let channel = comma_protocol::CommaChannel::Staging
+  let app = comma_bridge::DemoApp::new(host_info(channel, 7L), fn(_settings) { () })
+  let bridge = comma_bridge::Bridge::new(app.ports(fn(_url : String) { () }, platform_now(), false))
+  app.on_step(fn() { bridge.sync() })
+  app.start()
+  bridge.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  bridge.act(comma_app_state::AppAction::SubmitEmail)
+  bridge.act(comma_app_state::AppAction::TypeCode("424242"))
+  let (updates, _update_ctx) : (ui::Worker[UpdateCmd, UpdateEv], ui::WorkerCtx[UpdateCmd, UpdateEv]) = ui::Worker::pair()
+  let tester = ui::Tester::tree(fn(root : view::View) {
+    let mini = comma_host::install_mini_app_host(bridge, windows=false)
+    let shell = install_shell(bridge, channel, "", updates, mini)
+    shell.follow(root)
+  })
+  tester.frame(ms=16.0)
+  bridge.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+  tester.set_env("MBUI_DOWNLOADS_DIR", "/home/lin/Downloads")
+  bridge.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DownloadFile("synch:comma-drive:greet.ts")))
+  tester.frame(ms=16.0)
+  tester.frame(ms=16.0)
+  let rows = signals::untracked(fn() { bridge.model.ui.transfers.get() })
+  let stage = if rows.length() == 0 {
+    "none"
+  } else {
+    match rows[0].stage {
+      comma_app_state::TransferStage::Moved(at) => "moved " + at
+      comma_app_state::TransferStage::Refused(why) => "refused " + why
+      comma_app_state::TransferStage::Moving => "moving"
+    }
+  }
+  comma_app::set_web_views(None)
+  comma_app::set_browser_view(None)
+  updates.close()
+  tester.dispose()
+  stage
+}
+
+test "desktop shell: a Drive save is told where it landed on each window's shell, not only on the first one made in the process" {
+  // Old: the keeps' frame hook was made once for the process, on the first window that saved a file; a later window
+  // (a later test's) had none, and its row stayed Moving. New: each shell's own frame hook looks at the keeps.
+  let first = saved_on_a_new_window()
+  let second = saved_on_a_new_window()
+  debug_assert(first == "moved /home/lin/Downloads/greet.ts", "the first window's save: " + first)
+  debug_assert(second == "moved /home/lin/Downloads/greet.ts", "the second window's save: " + second)
+}
+
+test "the tray's tip is the channel's product name, as the Electron app's setToolTip(productName)" {
+  debug_assert(product_name(comma_protocol::CommaChannel::Prod) == "Comma", "prod")
+  debug_assert(product_name(comma_protocol::CommaChannel::Staging) == "Comma Staging", "staging")
+  debug_assert(product_name(comma_protocol::CommaChannel::Dev) == "Comma Dev", "dev")
+  for c in [comma_protocol::CommaChannel::Prod, comma_protocol::CommaChannel::Staging] {
+    let json = menus_json(false, true, windows=true, product=product_name(c))
+    debug_assert(json.contains("\"tooltip\":\"" + product_name(c) + "\""), "the tray's tip: " + json)
+  }
 }

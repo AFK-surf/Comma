@@ -85,8 +85,7 @@ defmodule Salix.Bindings.MeetingEnrollmentPaginationTest do
     SalixStore.S3.Fake.reset()
 
     start_supervised!(MockExternalHTTP)
-    port = start_bandit_retry!()
-    base_url = "http://127.0.0.1:#{port}"
+    base_url = SalixIM.TestSupport.BanditServer.serve_shared_plug!(MockExternalHTTP)
     SystemsRuntime.put_env(:salix_store, :composio_base_url_override, base_url)
     SystemsRuntime.put_env(:salix_im, :slack_api_base_url, base_url <> "/api")
 
@@ -280,20 +279,6 @@ defmodule Salix.Bindings.MeetingEnrollmentPaginationTest do
       "status" => "ACTIVE",
       "toolkit" => %{"slug" => "googlecalendar"}
     }
-  end
-
-  defp start_bandit_retry! do
-    Enum.find_value(1..10, fn _ ->
-      port = 40_000 + :erlang.phash2(SystemsRuntime.Proc.make_ref(), 20_000)
-
-      case ExUnit.Callbacks.start_supervised(
-             {Bandit, plug: MockExternalHTTP, port: port, ip: {127, 0, 0, 1}},
-             id: {:meeting_enrollment_pagination_bandit, port}
-           ) do
-        {:ok, _pid} -> port
-        {:error, _reason} -> nil
-      end
-    end) || raise "could not bind meeting enrollment pagination server"
   end
 
   defp ensure_started!(module) do

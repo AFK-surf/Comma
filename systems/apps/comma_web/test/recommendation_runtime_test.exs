@@ -13,7 +13,7 @@ defmodule CommaWeb.RecommendationRuntimeTest do
 
     on_exit(fn ->
       Ecto.Adapters.SQL.Sandbox.stop_owner(owner)
-      SalixStore.Repo.query!("TRUNCATE schedules, schedule_runs")
+      SalixStore.Repo.query!("WITH _r AS (DELETE FROM schedule_runs) DELETE FROM schedules")
     end)
 
     :ok

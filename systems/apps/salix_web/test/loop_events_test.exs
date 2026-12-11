@@ -37,7 +37,7 @@ defmodule SalixWeb.LoopEventsTest do
     Mock.script([])
     SystemsRuntime.put_env(:salix_agent, :llm, Mock)
     SalixStore.Repo.query!("DELETE FROM agent_group_api_keys")
-    SalixStore.Repo.query!("TRUNCATE agent_loops, agent_loop_acks")
+    SalixStore.Repo.query!("WITH _a AS (DELETE FROM agent_loop_acks) DELETE FROM agent_loops")
 
     on_exit(fn ->
       SalixAgent.TestSupport.stop_all_agents()
@@ -291,7 +291,7 @@ defmodule SalixWeb.LoopEventsTest do
     assert webhook(url, [1, 2]).status == 400
     assert webhook(url, %{}, [{"idempotency-key", String.duplicate("x", 129)}]).status == 422
 
-    assert Req.post!(request_url(url),
+    assert SalixWeb.TestSupport.EndpointClient.request!(:post, request_path(url),
              body: "a=b",
              headers: [{"content-type", "application/x-www-form-urlencoded"}]
            ).status == 415
@@ -480,7 +480,7 @@ defmodule SalixWeb.LoopEventsTest do
     assert byte_size(exact_body) == 2 * 1024 * 1024
 
     exact_res =
-      Req.post!(request_url(url),
+      Req.post!(SalixWeb.Application.base_url() <> request_path(url),
         body: exact_body,
         headers: [{"content-type", "application/json"}, {"idempotency-key", "exact-2mib"}],
         retry: false
@@ -492,7 +492,7 @@ defmodule SalixWeb.LoopEventsTest do
     assert byte_size(over_body) == 2 * 1024 * 1024 + 1
 
     over_res =
-      Req.post!(request_url(url),
+      Req.post!(SalixWeb.Application.base_url() <> request_path(url),
         body: over_body,
         headers: [{"content-type", "application/json"}, {"idempotency-key", "over-2mib"}],
         retry: false
@@ -960,7 +960,13 @@ defmodule SalixWeb.LoopEventsTest do
       )
 
     {:ok, server} =
-      start_supervised({Bandit, plug: {ComposioAPI, state}, port: 0, startup_log: false})
+      start_supervised(
+        {Bandit,
+         plug: {ComposioAPI, state},
+         port: 0,
+         startup_log: false,
+         thousand_island_options: [num_acceptors: 2]}
+      )
 
     {:ok, {_ip, port}} = ThousandIsland.listener_info(server)
 
@@ -978,10 +984,10 @@ defmodule SalixWeb.LoopEventsTest do
       on_exit(fn -> restore_env(app, key, old) end)
     end
 
-    SalixStore.Repo.query!("TRUNCATE composio_settings")
+    SalixStore.Repo.query!("DELETE FROM composio_settings")
     # Settings are not sandboxed. A default record left behind would send later
     # suites to the real provider with this fake key.
-    on_exit(fn -> SalixStore.Repo.query!("TRUNCATE composio_settings") end)
+    on_exit(fn -> SalixStore.Repo.query!("DELETE FROM composio_settings") end)
 
     response =
       req_as(ctx.tenant_key, :put, "/v1/runtime/composio/settings", json: %{api_key: "ck_test"})
@@ -1407,10 +1413,17 @@ defmodule SalixWeb.LoopEventsTest do
     """
   end
 
-  defp request_url(url), do: base() <> URI.parse(url).path
+  defp request_path(url) do
+    uri = URI.parse(url)
+    if uri.query, do: uri.path <> "?" <> uri.query, else: uri.path
+  end
 
   defp webhook(url, body, headers \\ []),
-    do: Req.post!(request_url(url), json: body, headers: headers, retry: false)
+    do:
+      SalixWeb.TestSupport.EndpointClient.request!(:post, request_path(url),
+        json: body,
+        headers: headers
+      )
 
   defp plug_webhook(url, body, headers) do
     conn =
@@ -1425,27 +1438,25 @@ defmodule SalixWeb.LoopEventsTest do
     SalixWeb.Router.call(conn, SalixWeb.Router.init([]))
   end
 
-  defp await(check, attempts \\ 600)
-  defp await(_check, 0), do: flunk("Loop did not converge within five seconds")
+  defp await(check, attempts \\ 600), do: do_await(check, attempts, 5)
 
-  defp await(check, attempts) do
-    if check.(),
-      do: :ok,
-      else:
-        (
-          SystemsRuntime.Proc.sleep(50)
-          await(check, attempts - 1)
-        )
+  defp do_await(_check, 0, _sleep_ms), do: flunk("Loop did not converge within five seconds")
+
+  defp do_await(check, attempts, sleep_ms) do
+    if check.() do
+      :ok
+    else
+      SystemsRuntime.Proc.sleep(sleep_ms)
+      do_await(check, attempts - 1, min(sleep_ms * 2, 50))
+    end
   end
 
   defp req(method, path, opts), do: req_as("test-token", method, path, opts)
 
   defp req_as(token, method, path, opts \\ []) do
     headers = [{"authorization", "Bearer " <> token}]
-    Req.request!([method: method, url: base() <> path, headers: headers] ++ opts)
+    SalixWeb.TestSupport.EndpointClient.request!(method, path, [headers: headers] ++ opts)
   end
-
-  defp base, do: SalixWeb.Application.base_url()
 
   defp restore_env(app, key, nil), do: SystemsRuntime.delete_env(app, key)
   defp restore_env(app, key, value), do: SystemsRuntime.put_env(app, key, value)

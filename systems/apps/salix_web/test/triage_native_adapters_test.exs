@@ -52,7 +52,11 @@ defmodule Salix.Bindings.TriageNativeEvaluatorTest do
 
     bandit =
       start_supervised!(
-        {Bandit, plug: {LoopbackServer, server}, port: 0, startup_log: false},
+        {Bandit,
+         plug: {LoopbackServer, server},
+         port: 0,
+         startup_log: false,
+         thousand_island_options: [num_acceptors: 2]},
         id: SystemsRuntime.Proc.make_ref()
       )
 
@@ -86,7 +90,7 @@ defmodule Salix.Bindings.TriageNativeEvaluatorTest do
       "answered_recheck" => %{"answered" => false}
     }
 
-    {:ok, snapshot_bytes} = SalixIM.Triage.CanonicalJSON.encode(snapshot)
+    {:ok, snapshot_bytes} = SalixIM.CanonicalJSON.encode(snapshot)
 
     {:ok,
      server: server,

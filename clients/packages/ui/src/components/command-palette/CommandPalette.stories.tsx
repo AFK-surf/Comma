@@ -1,6 +1,7 @@
 import type { Meta, StoryObj } from "@storybook/react-vite";
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { fn } from "storybook/test";
+import { uiClock, type CancelUiTimer } from "../../clock";
 import { spacing } from "../../tokens";
 import {
   ChatPanelMessageItem,
@@ -251,6 +252,8 @@ const CommandPaletteStory = ({
   const [activeValue, setActiveValue] = useState(firstValue);
   const [previewValue, setPreviewValue] = useState(firstValue);
   const triggerRef = useRef<HTMLButtonElement>(null);
+  const focusTimerRef = useRef<CancelUiTimer | null>(null);
+  useEffect(() => () => focusTimerRef.current?.(), []);
   const previewItem = useMemo(
     () =>
       groups
@@ -261,9 +264,13 @@ const CommandPaletteStory = ({
 
   const handleOpenChange = (nextOpen: boolean) => {
     setOpen(nextOpen);
-    if (!nextOpen) {
-      window.setTimeout(() => triggerRef.current?.focus({ preventScroll: true }));
-    }
+    focusTimerRef.current?.();
+    focusTimerRef.current = nextOpen
+      ? null
+      : uiClock.after(0, () => {
+          focusTimerRef.current = null;
+          triggerRef.current?.focus({ preventScroll: true });
+        });
   };
 
   const previewContent =

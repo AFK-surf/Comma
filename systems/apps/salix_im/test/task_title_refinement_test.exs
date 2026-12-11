@@ -212,8 +212,15 @@ defmodule SalixIM.TaskTitleRefinementTest do
         })
 
       assert :skip = TaskTitleRefinement.threshold_decision(locked, msgs)
-      assert :skip = TaskTitleRefinement.threshold_decision(sample_conv(%{"kind" => "user_chat"}), msgs)
-      assert :skip = TaskTitleRefinement.threshold_decision(sample_conv(%{"status" => "completed"}), msgs)
+
+      assert :skip =
+               TaskTitleRefinement.threshold_decision(sample_conv(%{"kind" => "user_chat"}), msgs)
+
+      assert :skip =
+               TaskTitleRefinement.threshold_decision(
+                 sample_conv(%{"status" => "completed"}),
+                 msgs
+               )
     end
   end
 
@@ -221,13 +228,20 @@ defmodule SalixIM.TaskTitleRefinementTest do
     setup do
       SalixIM.TestSupport.Fleet.stop_all!()
       previous_s3 = SystemsRuntime.get_env(:salix_store, :s3_backend)
+      previous_llm = SystemsRuntime.get_env(:salix_agent, :llm)
       SystemsRuntime.put_env(:salix_store, :s3_backend, S3.Fake)
+      SystemsRuntime.put_env(:salix_agent, :llm, SalixAgent.LLM.Mock)
+      SalixAgent.LLM.Mock.script([])
       start_supervised!(S3.Fake)
 
       on_exit(fn ->
         FakeRefiner.clear()
         SalixIM.TestSupport.Fleet.stop_all!()
         SystemsRuntime.put_env(:salix_store, :s3_backend, previous_s3)
+
+        if is_nil(previous_llm),
+          do: SystemsRuntime.delete_env(:salix_agent, :llm),
+          else: SystemsRuntime.put_env(:salix_agent, :llm, previous_llm)
       end)
 
       suffix = SystemsRuntime.Proc.unique_integer([:positive])

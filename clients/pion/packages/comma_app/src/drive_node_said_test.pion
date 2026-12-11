@@ -1,0 +1,54 @@
+// A file of this device's node previews with the device its copy came from and its contents' hash, the first 19
+// characters of its content root, as the node listed them (DrivePreviewPanel.tsx:379-390, node-files.ts:90-91).
+
+import "comma_app_state"
+import "ui"
+
+fn dns_drawn_has(t : ui::Tester, needle : String) -> Bool {
+  for d in t.drawn() {
+    if d.alpha > 0.5 && d.words.contains(needle) {
+      return true
+    }
+  }
+  false
+}
+
+test "drive preview: a node file shows the device its copy came from and its content root" {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Drive), w=1440.0, h=900.0, clock=comma_app_state::fixture_now_ms)
+  let loc = comma_app_state::DriveLocalState::{ ..comma_app_state::fixture_drive_local(), local_sync_enabled: true, node: comma_app_state::DriveNodeStatus::NodeReady }
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DriveLocalUpdated(loc)))
+  let sp = comma_app_state::DriveSpace::{ id: "s-mine", name: "Lin's Comma Drive", remote: false, synced: true, writable: true }
+  let f = comma_app_state::DriveFile::{ id: "synch:s-mine:b.md", space: "s-mine", path: [], name: "b.md", folder: false, size: 2L, modified_ms: comma_app_state::fixture_now_ms, versions: 1, kind: comma_app_state::FileKind::KindOther, body: "" }
+  let root = "c166f8750a82a1937f6353258d7342201454464a741288018629c3ccacbcad5b"
+  m.act(comma_app_state::AppAction::DriveLocalSpacesLoaded([sp], [f], [("synch:s-mine:b.md", "key:lin-studio", root)]))
+  let t = page(m, w=1440.0, h=900.0)
+  t.run_for(400.0)
+  debug_assert(!dns_drawn_has(t, "c166f8750a82a1937f6") && !dns_drawn_has(t, "Lin's Mac Studio"), "neither before the preview")
+  m.act(comma_app_state::AppAction::PreviewFile(Some("synch:s-mine:b.md")))
+  t.run_for(600.0)
+  debug_assert(dns_drawn_has(t, "c166f8750a82a1937f6"), "Contents: the root's first 19 characters")
+  debug_assert(!dns_drawn_has(t, "c166f8750a82a1937f63"), "only 19 of them")
+  debug_assert(dns_drawn_has(t, "Lin's Mac Studio"), "Device: the label of the origin whose copy is shown")
+}
+
+test "drive preview: an open node file's Device and Contents follow the node's next listing" {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Drive), w=1440.0, h=900.0, clock=comma_app_state::fixture_now_ms)
+  let loc = comma_app_state::DriveLocalState::{ ..comma_app_state::fixture_drive_local(), local_sync_enabled: true, node: comma_app_state::DriveNodeStatus::NodeReady }
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DriveLocalUpdated(loc)))
+  let sp = comma_app_state::DriveSpace::{ id: "s-mine", name: "Lin's Comma Drive", remote: false, synced: true, writable: true }
+  let f = comma_app_state::DriveFile::{ id: "synch:s-mine:b.md", space: "s-mine", path: [], name: "b.md", folder: false, size: 2L, modified_ms: comma_app_state::fixture_now_ms, versions: 1, kind: comma_app_state::FileKind::KindOther, body: "" }
+  let old_root = "c166f8750a82a1937f6353258d7342201454464a741288018629c3ccacbcad5b"
+  let new_root = "9d0e4c7b21aa5f3e8b6c0d1f2a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d"
+  m.act(comma_app_state::AppAction::DriveLocalSpacesLoaded([sp], [f], [("synch:s-mine:b.md", "key:lin-studio", old_root)]))
+  let t = page(m, w=1440.0, h=900.0)
+  t.run_for(400.0)
+  m.act(comma_app_state::AppAction::PreviewFile(Some("synch:s-mine:b.md")))
+  t.run_for(600.0)
+  debug_assert(dns_drawn_has(t, "c166f8750a82a1937f6") && dns_drawn_has(t, "Lin's Mac Studio"), "the first listing's copy")
+  // (the same file, same row, listed again with another device's copy; the preview stays open)
+  m.act(comma_app_state::AppAction::DriveLocalSpacesLoaded([sp], [f], [("synch:s-mine:b.md", "key:lin-macbook", new_root)]))
+  t.run_for(600.0)
+  debug_assert(dns_drawn_has(t, "9d0e4c7b21aa5f3e8b6"), "Contents: the new root")
+  debug_assert(!dns_drawn_has(t, "c166f8750a82a1937f6"), "not the old root")
+  debug_assert(dns_drawn_has(t, "Lin's MacBook Pro") && !dns_drawn_has(t, "Lin's Mac Studio"), "Device: the new origin")
+}

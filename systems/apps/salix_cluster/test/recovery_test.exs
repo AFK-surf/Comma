@@ -29,9 +29,23 @@ defmodule SalixCluster.RecoveryTest do
   setup do
     SalixAgent.TestSupport.stop_all_agents()
 
-    SalixStore.Repo.query!(
-      "TRUNCATE local_file_refs, salix_agents, salix_capability_requests CASCADE"
-    )
+    SalixStore.Repo.query!("""
+    DO $$
+    BEGIN
+      UPDATE salix_sessions SET context_revision = NULL WHERE context_revision IS NOT NULL;
+      DELETE FROM local_file_refs;
+      DELETE FROM salix_capability_requests;
+      DELETE FROM salix_session_archives;
+      DELETE FROM salix_session_contexts;
+      DELETE FROM salix_session_handoffs;
+      DELETE FROM salix_session_input_dedupe;
+      DELETE FROM salix_session_inputs;
+      DELETE FROM salix_session_records;
+      DELETE FROM salix_session_sources;
+      DELETE FROM salix_sessions;
+      DELETE FROM salix_agents;
+    END $$;
+    """)
 
     prev = SystemsRuntime.get_env(:salix_store, :s3_backend)
     prev_llm = SystemsRuntime.get_env(:salix_agent, :llm)

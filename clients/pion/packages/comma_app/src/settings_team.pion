@@ -1065,7 +1065,7 @@ fn team_plugin_detail_page(page : view::View, f : Frame, plugin_id : String) -> 
               let _ = comma_ui::dialog_action_node(a, fn() { msg("settings_profile_cancel") }, fn() { comma_ui::cause(fn() { confirm_uninstall.set(false) }) })
               let _ = comma_ui::dialog_action_node(a, fn() { msg("plugins_uninstall") }, fn() {
                 comma_ui::cause(fn() { confirm_uninstall.set(false) })
-                m.act(comma_app_state::AppAction::SetPlugin(p.id, false))
+                m.act(comma_app_state::AppAction::UninstallPlugin(p.id, team_admin_now(m).workspace))
                 back()
               }, hierarchy=comma_ui::Hierarchy::Destructive)
             },
@@ -1104,7 +1104,7 @@ fn team_plugin_detail_page(page : view::View, f : Frame, plugin_id : String) -> 
       if p.credential != "" {
         section(page, "", fn(card : view::View) {
           row(card, p.credential, "", fn(x : view::View) {
-            row_button(x, fn() { msg("plugins_credentials_update") }, fn() { m.act(comma_app_state::AppAction::SetPlugin(p.id, true)) })
+            row_button(x, fn() { msg("plugins_credentials_update") }, fn() { m.act(comma_app_state::AppAction::InstallPlugin(p.id, "plugins", team_admin_now(m).workspace)) })
           }, last=true)
         })
       }
@@ -1201,7 +1201,7 @@ fn org_plugins_category(c : view::View, f : Frame) -> Unit {
                 let _ = words_node(w, fn() { p.summary }, comma_tokens::type_small, fn() { comma_ui::colors().text_quaternary }, wrap=true, max_lines=2)
               })
               if install {
-                let _ = comma_ui::button_node(r, fn() { msg("team_settings_plugins_install") }, fn() { m.act(comma_app_state::AppAction::SetPlugin(id, true)) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Xs)
+                let _ = comma_ui::button_node(r, fn() { msg("team_settings_plugins_install") }, fn() { m.act(comma_app_state::AppAction::InstallPlugin(id, "plugins", team_admin_now(m).workspace)) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Xs)
               } else {
                 let _ = comma_ui::button_node(r, fn() { msg("plugins_manage") }, fn() { open_detail(id) }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Xs)
               }

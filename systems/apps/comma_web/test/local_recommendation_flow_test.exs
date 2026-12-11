@@ -627,7 +627,7 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
             %{"threads" => arrived ++ [%{"id" => "readable"}, %{"id" => stalled}]}
 
           "/threads/stalled" ->
-            SystemsClock.sleep(2_000)
+            SystemsClock.sleep(500)
             %{"id" => "stalled", "messages" => [message.("stalled", "Late", "Late mail")]}
 
           "/threads/readable" ->
@@ -1043,7 +1043,7 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
     assert {:ok, %{facts: [fact], failures: [failure]}} =
              RecommendationSourceCollector.collect(workspace, [source],
                member_user_id: user["id"],
-               source_timeout_ms: 1_000
+               source_timeout_ms: 100
              )
 
     assert [%{"messageId" => "readable"}] = fact["data"]["messages"]
@@ -1843,18 +1843,7 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
   test "a handled Slack message stays hidden even when later neighbor messages change its context" do
     {user, workspace, profile, _token} = generation_fixture!()
 
-    previous =
-      for key <- [:composio_client_mod, :composio_settings_mod],
-          do: {key, SystemsRuntime.get_env(:salix_web, key)}
-
-    for {key, _} <- previous, do: SystemsRuntime.put_env(:salix_web, key, MemberSlack)
-
-    on_exit(fn ->
-      for {key, value} <- previous, do: restore_env(:salix_web, key, value)
-      SystemsRuntime.delete_env(:comma_web, :member_slack_test)
-    end)
-
-    member_slack_http!()
+    use_member_slack!()
     source = Enum.find(profile.sources, &(&1["toolkit"] == "slack"))
     account = source["connectionId"]
     handled_url = "https://team.slack.com/archives/C123/p100"
@@ -2430,18 +2419,7 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
   test "the daily portrait lands in the Router's user memory and the check reads it" do
     {user, workspace, profile, _token} = generation_fixture!()
 
-    previous =
-      for key <- [:composio_client_mod, :composio_settings_mod],
-          do: {key, SystemsRuntime.get_env(:salix_web, key)}
-
-    for {key, _} <- previous, do: SystemsRuntime.put_env(:salix_web, key, MemberSlack)
-
-    on_exit(fn ->
-      for {key, value} <- previous, do: restore_env(:salix_web, key, value)
-      SystemsRuntime.delete_env(:comma_web, :member_slack_test)
-    end)
-
-    member_slack_http!()
+    use_member_slack!()
     source = Enum.find(profile.sources, &(&1["toolkit"] == "slack"))
 
     own =
@@ -2985,18 +2963,7 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
   test "the daily open threads list what the owner promised in their own Slack messages" do
     {user, workspace, profile, _token} = generation_fixture!()
 
-    previous =
-      for key <- [:composio_client_mod, :composio_settings_mod],
-          do: {key, SystemsRuntime.get_env(:salix_web, key)}
-
-    for {key, _} <- previous, do: SystemsRuntime.put_env(:salix_web, key, MemberSlack)
-
-    on_exit(fn ->
-      for {key, value} <- previous, do: restore_env(:salix_web, key, value)
-      SystemsRuntime.delete_env(:comma_web, :member_slack_test)
-    end)
-
-    member_slack_http!()
+    use_member_slack!()
     source = Enum.find(profile.sources, &(&1["toolkit"] == "slack"))
     # Written an hour ago: evidence older than the retention would expire.
     sent = Integer.to_string(DateTime.to_unix(SystemsClock.utc_now()) - 3600)
@@ -3113,18 +3080,7 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
   test "collection feeds the item pool and hands arrivals the owner must act on to the Router" do
     {user, workspace, profile, _token} = generation_fixture!()
 
-    previous =
-      for key <- [:composio_client_mod, :composio_settings_mod],
-          do: {key, SystemsRuntime.get_env(:salix_web, key)}
-
-    for {key, _} <- previous, do: SystemsRuntime.put_env(:salix_web, key, MemberSlack)
-
-    on_exit(fn ->
-      for {key, value} <- previous, do: restore_env(:salix_web, key, value)
-      SystemsRuntime.delete_env(:comma_web, :member_slack_test)
-    end)
-
-    member_slack_http!()
+    use_member_slack!()
 
     source = Enum.find(profile.sources, &(&1["toolkit"] == "slack"))
     account = source["connectionId"]
@@ -4534,18 +4490,7 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
   test "Routine settings turn automatic messages off, and back on from that moment" do
     {user, workspace, profile, token} = generation_fixture!()
 
-    previous =
-      for key <- [:composio_client_mod, :composio_settings_mod],
-          do: {key, SystemsRuntime.get_env(:salix_web, key)}
-
-    for {key, _} <- previous, do: SystemsRuntime.put_env(:salix_web, key, MemberSlack)
-
-    on_exit(fn ->
-      for {key, value} <- previous, do: restore_env(:salix_web, key, value)
-      SystemsRuntime.delete_env(:comma_web, :member_slack_test)
-    end)
-
-    member_slack_http!()
+    use_member_slack!()
 
     source = Enum.find(profile.sources, &(&1["toolkit"] == "slack"))
     account = source["connectionId"]
@@ -4973,18 +4918,7 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
   test "Slack member runs require the member stamp, exclude chatter, and hide results after disconnect" do
     {user, workspace, profile, _token} = generation_fixture!()
 
-    previous =
-      for key <- [:composio_client_mod, :composio_settings_mod],
-          do: {key, SystemsRuntime.get_env(:salix_web, key)}
-
-    for {key, _} <- previous, do: SystemsRuntime.put_env(:salix_web, key, MemberSlack)
-
-    on_exit(fn ->
-      for {key, value} <- previous, do: restore_env(:salix_web, key, value)
-      SystemsRuntime.delete_env(:comma_web, :member_slack_test)
-    end)
-
-    member_slack_http!()
+    use_member_slack!()
 
     source = Enum.find(profile.sources, &(&1["toolkit"] == "slack"))
     assert source["kind"] == "managed_oauth"
@@ -5074,18 +5008,7 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
   test "Slack member reads add direct messages and threads that wait for the member" do
     {user, workspace, profile, _token} = generation_fixture!()
 
-    previous =
-      for key <- [:composio_client_mod, :composio_settings_mod],
-          do: {key, SystemsRuntime.get_env(:salix_web, key)}
-
-    for {key, _} <- previous, do: SystemsRuntime.put_env(:salix_web, key, MemberSlack)
-
-    on_exit(fn ->
-      for {key, value} <- previous, do: restore_env(:salix_web, key, value)
-      SystemsRuntime.delete_env(:comma_web, :member_slack_test)
-    end)
-
-    member_slack_http!()
+    use_member_slack!()
 
     source = Enum.find(profile.sources, &(&1["toolkit"] == "slack"))
     account = source["connectionId"]
@@ -5825,18 +5748,7 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
   defp withdrawal_fixture! do
     {user, workspace, profile, _token} = generation_fixture!()
 
-    previous =
-      for key <- [:composio_client_mod, :composio_settings_mod],
-          do: {key, SystemsRuntime.get_env(:salix_web, key)}
-
-    for {key, _} <- previous, do: SystemsRuntime.put_env(:salix_web, key, MemberSlack)
-
-    on_exit(fn ->
-      for {key, value} <- previous, do: restore_env(:salix_web, key, value)
-      SystemsRuntime.delete_env(:comma_web, :member_slack_test)
-    end)
-
-    member_slack_http!()
+    use_member_slack!()
 
     source = Enum.find(profile.sources, &(&1["toolkit"] == "slack"))
     account = source["connectionId"]
@@ -5985,6 +5897,89 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
   end
 
   # Managed Slack reads go to the MemberSlack stub instead of the Web API.
+  defp connect_live_sources!(user, workspace, profile, slack_conn_id, github_conn_id) do
+    :ok =
+      SalixStore.OAuth.put(slack_conn_id, %{
+        "connection_id" => slack_conn_id,
+        "provider" => "slack",
+        "tenant" => workspace["salix_tenant_id"],
+        "status" => "active",
+        "access_token" => "slack-token",
+        "scopes" => ["search:read", "channels:history", "chat:write"],
+        "comma_member" => %{"user_id" => user["id"], "workspace_id" => workspace["id"]},
+        "metadata" => %{
+          "metadata" => %{"authed_user_id" => "UMEMBER", "team_id" => "TWORKSPACE"}
+        }
+      })
+
+    :ok =
+      SalixStore.OAuth.put(github_conn_id, %{
+        "connection_id" => github_conn_id,
+        "provider" => "github",
+        "tenant" => workspace["salix_tenant_id"],
+        "status" => "active",
+        "access_token" => "github-token",
+        "scopes" => ["repo"],
+        "comma_member" => %{"user_id" => user["id"], "workspace_id" => workspace["id"]},
+        "metadata" => %{"metadata" => %{"user_id" => 42, "login" => "member"}}
+      })
+
+    {:ok, slack_binding, _} =
+      Salix.Control.OAuthBindings.put(
+        workspace["salix_tenant_id"],
+        workspace["default_group_id"],
+        "slack",
+        "slack",
+        slack_conn_id
+      )
+
+    {:ok, github_binding, _} =
+      Salix.Control.OAuthBindings.put(
+        workspace["salix_tenant_id"],
+        workspace["default_group_id"],
+        "github",
+        "github",
+        github_conn_id
+      )
+
+    sources = [
+      %{
+        "appId" => "slack",
+        "appName" => "Slack",
+        "label" => "Slack",
+        "kind" => "managed_oauth",
+        "enabled" => true,
+        "connectionId" => slack_binding["binding_id"]
+      },
+      %{
+        "appId" => "github",
+        "appName" => "GitHub",
+        "label" => "GitHub",
+        "kind" => "managed_oauth",
+        "enabled" => true,
+        "connectionId" => github_binding["binding_id"]
+      }
+    ]
+
+    {:ok, _} = Recommendations.reconcile_discovered_sources(profile.id, sources)
+    {:ok, _} = Recommendations.set_relevance_mode(user, %{}, workspace["id"], "member")
+  end
+
+  defp use_member_slack! do
+    previous =
+      for key <- [:composio_client_mod, :composio_settings_mod],
+          do: {key, SystemsRuntime.get_env(:salix_web, key)}
+
+    for {key, _} <- previous, do: SystemsRuntime.put_env(:salix_web, key, MemberSlack)
+
+    on_exit(fn ->
+      for {key, value} <- previous, do: restore_env(:salix_web, key, value)
+      SystemsRuntime.delete_env(:comma_web, :member_slack_test)
+    end)
+
+    member_slack_http!()
+  end
+
   defp member_slack_http! do
     previous = SystemsRuntime.get_env(:comma_web, :recommendation_oauth_http_options)
     Req.Test.set_req_test_to_shared()
@@ -6893,7 +6888,8 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
          plug: {PregateDecidePlug, {SystemsRuntime.Proc.self(), "quiet", 0.96}},
          ip: {127, 0, 0, 1},
          port: 0,
-         startup_log: false}
+         startup_log: false,
+         thousand_island_options: [num_acceptors: 2]}
       )
 
     {:ok, {_, port}} = ThousandIsland.listener_info(server)
@@ -7039,7 +7035,8 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
          plug: {OtpFastPathDecidePlug, {SystemsRuntime.Proc.self(), scores}},
          ip: {127, 0, 0, 1},
          port: 0,
-         startup_log: false}
+         startup_log: false,
+         thousand_island_options: [num_acceptors: 2]}
       )
 
     {:ok, {_, port}} = ThousandIsland.listener_info(server)
@@ -7654,71 +7651,7 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
     slack_conn_id = "slack-live-#{SystemsRuntime.Proc.unique_integer([:positive])}"
     github_conn_id = "github-live-#{SystemsRuntime.Proc.unique_integer([:positive])}"
 
-    :ok =
-      SalixStore.OAuth.put(slack_conn_id, %{
-        "connection_id" => slack_conn_id,
-        "provider" => "slack",
-        "tenant" => workspace["salix_tenant_id"],
-        "status" => "active",
-        "access_token" => "slack-token",
-        "scopes" => ["search:read", "channels:history", "chat:write"],
-        "comma_member" => %{"user_id" => user["id"], "workspace_id" => workspace["id"]},
-        "metadata" => %{
-          "metadata" => %{"authed_user_id" => "UMEMBER", "team_id" => "TWORKSPACE"}
-        }
-      })
-
-    :ok =
-      SalixStore.OAuth.put(github_conn_id, %{
-        "connection_id" => github_conn_id,
-        "provider" => "github",
-        "tenant" => workspace["salix_tenant_id"],
-        "status" => "active",
-        "access_token" => "github-token",
-        "scopes" => ["repo"],
-        "comma_member" => %{"user_id" => user["id"], "workspace_id" => workspace["id"]},
-        "metadata" => %{"metadata" => %{"user_id" => 42, "login" => "member"}}
-      })
-
-    {:ok, slack_binding, _} =
-      Salix.Control.OAuthBindings.put(
-        workspace["salix_tenant_id"],
-        workspace["default_group_id"],
-        "slack",
-        "slack",
-        slack_conn_id
-      )
-
-    {:ok, github_binding, _} =
-      Salix.Control.OAuthBindings.put(
-        workspace["salix_tenant_id"],
-        workspace["default_group_id"],
-        "github",
-        "github",
-        github_conn_id
-      )
-
-    sources = [
-      %{
-        "appId" => "slack",
-        "appName" => "Slack",
-        "label" => "Slack",
-        "kind" => "managed_oauth",
-        "enabled" => true,
-        "connectionId" => slack_binding["binding_id"]
-      },
-      %{
-        "appId" => "github",
-        "appName" => "GitHub",
-        "label" => "GitHub",
-        "kind" => "managed_oauth",
-        "enabled" => true,
-        "connectionId" => github_binding["binding_id"]
-      }
-    ]
-
-    {:ok, _} = Recommendations.reconcile_discovered_sources(profile.id, sources)
-    {:ok, _} = Recommendations.set_relevance_mode(user, %{}, workspace["id"], "member")
+    connect_live_sources!(user, workspace, profile, slack_conn_id, github_conn_id)
 
     pre_merge_review_url =
       "https://acme.slack.com/archives/C1/p1796407680000100?thread_ts=1796407000.000000"
@@ -7926,71 +7859,7 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
     slack_conn_id = "slack-fence-#{SystemsRuntime.Proc.unique_integer([:positive])}"
     github_conn_id = "github-fence-#{SystemsRuntime.Proc.unique_integer([:positive])}"
 
-    :ok =
-      SalixStore.OAuth.put(slack_conn_id, %{
-        "connection_id" => slack_conn_id,
-        "provider" => "slack",
-        "tenant" => workspace["salix_tenant_id"],
-        "status" => "active",
-        "access_token" => "slack-token",
-        "scopes" => ["search:read", "channels:history", "chat:write"],
-        "comma_member" => %{"user_id" => user["id"], "workspace_id" => workspace["id"]},
-        "metadata" => %{
-          "metadata" => %{"authed_user_id" => "UMEMBER", "team_id" => "TWORKSPACE"}
-        }
-      })
-
-    :ok =
-      SalixStore.OAuth.put(github_conn_id, %{
-        "connection_id" => github_conn_id,
-        "provider" => "github",
-        "tenant" => workspace["salix_tenant_id"],
-        "status" => "active",
-        "access_token" => "github-token",
-        "scopes" => ["repo"],
-        "comma_member" => %{"user_id" => user["id"], "workspace_id" => workspace["id"]},
-        "metadata" => %{"metadata" => %{"user_id" => 42, "login" => "member"}}
-      })
-
-    {:ok, slack_binding, _} =
-      Salix.Control.OAuthBindings.put(
-        workspace["salix_tenant_id"],
-        workspace["default_group_id"],
-        "slack",
-        "slack",
-        slack_conn_id
-      )
-
-    {:ok, github_binding, _} =
-      Salix.Control.OAuthBindings.put(
-        workspace["salix_tenant_id"],
-        workspace["default_group_id"],
-        "github",
-        "github",
-        github_conn_id
-      )
-
-    sources = [
-      %{
-        "appId" => "slack",
-        "appName" => "Slack",
-        "label" => "Slack",
-        "kind" => "managed_oauth",
-        "enabled" => true,
-        "connectionId" => slack_binding["binding_id"]
-      },
-      %{
-        "appId" => "github",
-        "appName" => "GitHub",
-        "label" => "GitHub",
-        "kind" => "managed_oauth",
-        "enabled" => true,
-        "connectionId" => github_binding["binding_id"]
-      }
-    ]
-
-    {:ok, _} = Recommendations.reconcile_discovered_sources(profile.id, sources)
-    {:ok, _} = Recommendations.set_relevance_mode(user, %{}, workspace["id"], "member")
+    connect_live_sources!(user, workspace, profile, slack_conn_id, github_conn_id)
 
     slack_url =
       "https://acme.slack.com/archives/C1/p1796407680000100?thread_ts=1796407000.000000"

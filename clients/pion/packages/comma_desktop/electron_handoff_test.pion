@@ -1,0 +1,996 @@
+import "base64"
+import "comma_core"
+import "comma_protocol"
+import "comma_net"
+import "crypto"
+import "json"
+
+// (made-up accounts and tokens: lin@example.com, never a real one)
+let ENVELOPE : String = "{\"version\":3,\"vaultRevision\":7,\"active\":{\"audience\":\"https://salix-staging.comma.surf\",\"email\":\"lin@example.com\",\"expiresAtEpochSeconds\":1800000000,\"sessionId\":\"ses_b\",\"token\":\"tok-b\",\"userId\":\"usr_b\"},\"kept\":[{\"audience\":\"https://salix-staging.comma.surf\",\"email\":\"mo@example.com\",\"expiresAtEpochSeconds\":1800000100,\"sessionId\":\"ses_a\",\"token\":\"tok-a\",\"userId\":\"usr_a\"}],\"pendingRevocations\":[{\"audience\":\"https://salix-staging.comma.surf\",\"token\":\"tok-old\"}]}"
+
+test "electron handoff: the Electron app's sign-ins become this app's vault, every account kept" {
+  let doc = match vault_document_of_electron(ENVELOPE) {
+    Some(d) => d
+    None => {
+      debug_assert(false, "mapped")
+      ""
+    }
+  }
+  debug_assert(comma_core::VaultBook::from_document(doc) is Some(_), "the vault reads it")
+  let v = match json::parse(doc) {
+    Ok(v) => v
+    Err(_) => json::Json::Null
+  }
+  let active = v.get("active").unwrap_or(json::Json::Null)
+  debug_assert(active.get_str("bearer") == Some("tok-b") && active.get_str("email") == Some("lin@example.com"), "the active account")
+  debug_assert(active.get_str("session_id") == Some("ses_b") && active.get_i64("expires_at") == Some(1800000000L), "its session")
+  match v.get("kept") {
+    Some(json::Json::Array(ks)) => debug_assert(ks.length() == 1 && ks[0].get_str("email") == Some("mo@example.com"), "the kept account")
+    _ => debug_assert(false, "kept")
+  }
+  match v.get("pending") {
+    Some(json::Json::Array(ps)) => debug_assert(ps.length() == 1 && ps[0].get_str("bearer") == Some("tok-old"), "the token still to revoke")
+    _ => debug_assert(false, "pending")
+  }
+  debug_assert(v.get_i64("next_ref") == Some(4L), "three references given")
+  // nothing signed in: an empty vault, still written
+  debug_assert(vault_document_of_electron("{\"version\":3,\"vaultRevision\":1,\"pendingRevocations\":[]}") is Some(_), "signed out")
+  // anything else is not imported
+  debug_assert(vault_document_of_electron("{\"version\":2,\"active\":null}") is None, "another envelope version")
+  debug_assert(vault_document_of_electron("{\"version\":3,\"active\":{\"audience\":\"https://a.example.com\"}}") is None, "no token")
+  debug_assert(vault_document_of_electron("not json") is None, "not JSON")
+}
+
+test "electron handoff: secure-session.bin opens as safeStorage seals it, on macOS and on Windows" {
+  // macOS: v10 + AES-128-CBC under PBKDF2-HMAC-SHA1(password, saltysalt, 1003, 16), IV 16 spaces
+  let key = chromium_cookie_key("made-up-password")
+  let iv = Bytes::new(16)
+  for i in 0..<16 {
+    iv[i] = 0x20.to_byte()
+  }
+  let ct = match crypto::aes128_cbc_encrypt(key, iv, ENVELOPE.to_bytes()) {
+    Ok(b) => b
+    Err(_) => Bytes::new(0)
+  }
+  let sealed = Bytes::new(3 + ct.length())
+  sealed[0] = 0x76.to_byte()
+  sealed[1] = 0x31.to_byte()
+  sealed[2] = 0x30.to_byte()
+  for i in 0..<ct.length() {
+    sealed[3 + i] = ct[i]
+  }
+  debug_assert(open_electron_session_mac(sealed, "made-up-password") == Some(ENVELOPE), "macOS")
+  debug_assert(open_electron_session_mac(sealed, "another password") is None, "the wrong key opens nothing")
+  // Windows: v10 + AES-256-GCM under the Local State key (DPAPI here a stand-in that returns what it is given)
+  let master = Bytes::new(32)
+  for i in 0..<32 {
+    master[i] = (i * 7 + 3).to_byte()
+  }
+  let blob = Bytes::new(5 + 32)
+  let dp = "DPAPI".to_bytes()
+  for i in 0..<5 {
+    blob[i] = dp[i]
+  }
+  for i in 0..<32 {
+    blob[5 + i] = master[i]
+  }
+  let local_state = "{\"os_crypt\":{\"encrypted_key\":\"" + base64::encode(blob) + "\"}}"
+  let nonce = Bytes::new(12)
+  let win_sealed = encrypt_chromium_gcm_cookie(ENVELOPE, master, nonce, "", 0)
+  debug_assert(open_electron_session_windows(win_sealed, local_state, fn(b : Bytes) { Some(b) }) == Some(ENVELOPE), "Windows")
+  debug_assert(open_electron_session_windows(win_sealed, local_state, fn(_b : Bytes) { None }) is None, "DPAPI refuses: nothing")
+}
+
+test "electron handoff: the group is decided whole from a first look, and this app's data is never taken for a whole set" {
+  let decide = fn(st : String, sy : String, co : String) -> (String, Array[String], Array[String]) {
+    let m : Map[String, String] = Map::new()
+    m.set("station", st)
+    m.set("synchronicity", sy)
+    m.set("connectors", co)
+    handoff_decide(m)
+  }
+  debug_assert(handoff_side(true, false, false) == "old" && handoff_side(false, true, false) == "new", "one side")
+  debug_assert(handoff_side(true, true, true) == "placeholder" && handoff_side(true, true, false) == "both", "both sides")
+  debug_assert(handoff_side(false, true, true) == "none" && handoff_side(false, false, false) == "none", "nothing to take")
+  debug_assert(decide("old", "old", "old") == ("renaming", ["station", "synchronicity", "connectors"], []), "all the Electron app's")
+  debug_assert(decide("old", "none", "placeholder") == ("renaming", ["station", "connectors"], ["connectors"]), "an empty one of this app's in the way")
+  debug_assert(decide("none", "new", "none").0 == "absent" && decide("none", "none", "none").0 == "absent", "nothing of the Electron app's")
+  // (the Electron app has its station, this app has connectors of its own: neither side is used)
+  debug_assert(decide("old", "none", "new") == ("conflict", [], []), "old station, this app's connectors")
+  debug_assert(decide("placeholder", "both", "old").0 == "conflict", "an empty one and a conflict: nothing removed")
+  // (every directory the Electron app has is full on this app's side too, none only the Electron app's: a conflict)
+  debug_assert(decide("both", "none", "none") == ("conflict", [], []) && decide("both", "both", "both").0 == "conflict", "both sides only")
+  // (what became of a listed connection file)
+  debug_assert(handoff_instance_outcome("file:1:2", "file:1:2") == "moved" && handoff_instance_outcome("file:1:2", "file:1:3") == "replaced", "that file, another")
+  debug_assert(handoff_instance_outcome("file:1:2", "none") == "gone" && handoff_instance_outcome("file:1:2", "unknown") == "unknown" && handoff_instance_outcome("file:1:2", "dir") == "replaced", "gone, untold, something else")
+  // (the end state read again before the commit)
+  let kinds = fn(st : String, sy : String, co : String) -> Map[String, String] {
+    let m : Map[String, String] = Map::new()
+    m.set("station", st)
+    m.set("synchronicity", sy)
+    m.set("connectors", co)
+    m
+  }
+  debug_assert(handoff_end_state(["station", "synchronicity"], kinds("none", "none", "none"), kinds("dir", "dir", "none")) == "ok", "as planned")
+  debug_assert(handoff_end_state(["station", "synchronicity"], kinds("none", "none", "dir"), kinds("dir", "dir", "none")) == "mismatch", "connectors appeared there since the plan")
+  debug_assert(handoff_end_state(["station", "synchronicity"], kinds("none", "none", "none"), kinds("dir", "none", "none")) == "mismatch", "one of the group gone from here")
+  debug_assert(handoff_end_state(["station"], kinds("unknown", "none", "none"), kinds("dir", "none", "none")) == "unreadable", "one that cannot be read: not decided on")
+  debug_assert(handoff_where(true, false, false, false) == "old" && handoff_where(false, true, false, false) == "new", "one side")
+  debug_assert(handoff_where(true, true, true, true) == "placeholder" && handoff_where(true, true, true, false) == "both", "an empty one only where planned")
+  debug_assert(handoff_where(true, true, false, true) == "both" && handoff_where(false, false, false, false) == "lost", "both, neither")
+}
+
+test "electron handoff: the journal reads back in its closed form" {
+  let h = Handoff::new()
+  debug_assert(handoff_login_runs(h), "first launch")
+  h.login_attempts = 2
+  debug_assert(!handoff_login_runs(h), "twice: not again")
+  h.dirs_state = "renaming"
+  h.reason = "synch-held"
+  h.group.push("station")
+  h.group.push("connectors")
+  h.placeholders.push("connectors")
+  h.instances.push(("ws_1-0123456789ab.json", "file:12:1700000000000000000"))
+  match handoff_parse(h.to_json()) {
+    Some(j) =>
+      debug_assert(
+        j.login_attempts == 2 && j.dirs_state == "renaming" && j.reason == "synch-held" && j.group == ["station", "connectors"] &&
+        j.placeholders == ["connectors"] && j.instances.length() == 1 && j.instances[0].1 == "file:12:1700000000000000000",
+        "every field",
+      )
+    None => debug_assert(false, "the journal reads back")
+  }
+  debug_assert(handoff_parse("not json") is None && handoff_parse("{}") is None, "broken journals")
+}
+
+test "electron handoff: where the Electron app keeps its data and its key, and the connection files it named" {
+  let env = fn(k : String) -> Option[String] {
+    match k {
+      "HOME" => Some("/Users/lin")
+      "APPDATA" => Some("C:\\Users\\lin\\AppData\\Roaming")
+      _ => None
+    }
+  }
+  debug_assert(electron_user_data_dir(DesktopOs::MacOS, env, comma_protocol::CommaChannel::Staging) == "/Users/lin/Library/Application Support/@comma-staging", "macOS staging")
+  debug_assert(electron_user_data_dir(DesktopOs::Windows, env, comma_protocol::CommaChannel::Prod) == "C:\\Users\\lin\\AppData\\Roaming\\@comma", "Windows prod")
+  debug_assert(electron_safe_storage(comma_protocol::CommaChannel::Staging) == ("Comma Staging Safe Storage", "Comma Staging"), "staging key")
+  debug_assert(electron_safe_storage(comma_protocol::CommaChannel::Prod) == ("Comma Safe Storage", "Comma"), "prod key")
+  debug_assert(electron_instance_file("ws_1-0123456789ab.json") && electron_instance_file("ws_1-0123456789ab.json.status.json"), "the Electron app's")
+  // (the Electron app's own names may start with `ws-` too: only files listed in its directory before it moved go)
+  debug_assert(electron_instance_file("ws-team.json"), "an Electron name with ws-")
+  debug_assert(!electron_instance_file("static.json") && !electron_instance_file("static.json.status.json") && !electron_instance_file(".tmp.json"), "the static connector's, and temporary files")
+}
+
+test "electron handoff: the window and --electron-handoff run it only for the build's own identity, channel and data" {
+  let staging = comma_protocol::CommaChannel::Staging
+  let prod = comma_protocol::CommaChannel::Prod
+  debug_assert(handoff_refusal(AppIdentity::Inherit, staging, staging, "") == "", "an inheriting build on its own channel and data")
+  debug_assert(handoff_refusal(AppIdentity::Own, staging, staging, "") == "own-identity", "own identity: never")
+  // (`--env prod` on a staging build: the prod Electron app's data is not this build's to take)
+  debug_assert(handoff_refusal(AppIdentity::Inherit, staging, prod, "") == "channel", "another channel: never")
+  debug_assert(handoff_refusal(AppIdentity::Inherit, staging, staging, "/tmp/elsewhere") == "data-dir", "--data-dir: never")
+  debug_assert(handoff_refusal(AppIdentity::Own, staging, prod, "/tmp/elsewhere") == "own-identity", "own, first")
+}
+
+test "electron handoff: a vault this app had is never overwritten, and one it wrote is called imported only when it reads back" {
+  let account = fn(email : String, token : String) -> String {
+    "{\"version\":3,\"active\":{\"audience\":\"https://salix-staging.comma.surf\",\"email\":\"" + email + "\",\"expiresAtEpochSeconds\":1800000000,\"sessionId\":\"ses_" + token + "\",\"token\":\"tok-" + token + "\",\"userId\":\"usr_" + token + "\"},\"kept\":[],\"pendingRevocations\":[]}"
+  }
+  let lin = vault_document_of_electron(account("lin@example.com", "lin")).unwrap_or("lin-none")
+  let mei_envelope = account("mei@example.com", "mei")
+  let mei = vault_document_of_electron(mei_envelope).unwrap_or("mei-none")
+  debug_assert(lin != "lin-none" && mei != "mei-none" && lin != mei, "two different made-up accounts")
+  // (vault, whether an earlier launch wrote it) -> (word, writes, whether this launch marked a write first)
+  let run = fn(vault : Option[String], wrote : Bool, lands : Bool) -> (String, Array[String], Bool) {
+    let stored : Array[String] = []
+    match vault {
+      Some(v) => stored.push(v)
+      None => ()
+    }
+    let writes : Array[String] = []
+    let marked : Array[Bool] = []
+    let said = import_sign_ins(
+      SignInSources::{
+        read_vault: fn() { if stored.length() > 0 { Ok(Some(stored[stored.length() - 1])) } else { Ok(None) } },
+        write_vault: fn(d : String) {
+          writes.push(d)
+          if lands {
+            stored.push(d)
+          }
+          lands
+        },
+        read_sealed: fn() { Ok(Some("sealed".to_bytes())) },
+        open_sealed: fn(_b : Bytes) { Ok(Some(mei_envelope)) },
+      },
+      wrote~,
+      mark=fn() {
+        marked.push(true)
+        true
+      },
+    )
+    (said, writes, marked.length() > 0)
+  }
+  // (this app's own vault (lin) and the Electron app's (mei): kept, nothing written)
+  let (w1, wr1, m1) = run(Some(lin), false, true)
+  debug_assert(w1 == "kept" && wr1.length() == 0 && !m1, "an existing vault is kept as it was")
+  // (an earlier launch wrote mei and it reads back the same: imported now)
+  debug_assert(run(Some(mei), true, true).0 == "imported", "written before and the same: imported")
+  // (an earlier launch wrote, and what is there now is another: left alone, never called imported)
+  let (w3, wr3, _) = run(Some(lin), true, true)
+  debug_assert(w3 == "unverified" && wr3.length() == 0, "written before, now different: unverified, not overwritten")
+  // (nothing there: marked first, then written, then read back)
+  let (w4, wr4, m4) = run(None, false, true)
+  debug_assert(w4 == "imported" && wr4 == [mei] && m4, "a first import marks the write before it")
+  debug_assert(run(None, false, false).0 == "retry", "a write that does not land: retry")
+}
+
+test "electron handoff: a journal is read only in its closed form, and one that is not is never echoed" {
+  let h = Handoff::new()
+  h.programs.set("synch_stop", "exit 1")
+  h.programs.set("synch_lock", "held")
+  h.instances.push(("ws_1-0123456789ab.json", "file:3:4"))
+  debug_assert(handoff_parse(h.to_json()) is Some(_), "this app's own")
+  // (a journal from its parts: v, login state, attempts, dirs state, reason, group, placeholders, what follows)
+  let mk = fn(v : String, ls : String, at : String, ds : String, rs : String, gr : String, ph : String, extra : String) -> String {
+    "{\"v\":" + v + ",\"login\":{\"state\":\"" + ls + "\",\"attempts\":" + at + ",\"wrote\":false},\"dirs\":{\"state\":\"" + ds + "\",\"reason\":\"" + rs + "\",\"group\":[" + gr + "],\"placeholders\":[" + ph + "]}" + extra + "}"
+  }
+  debug_assert(handoff_parse(mk("2", "pending", "0", "decide", "", "", "", "")) is Some(_), "the smallest")
+  let bad = [
+    mk("1", "pending", "0", "decide", "", "", "", ""),
+    mk("2", "done", "0", "decide", "", "", "", ""),
+    mk("2", "pending", "0", "gone", "", "", "", ""),
+    mk("2", "pending", "0", "decide", "<script>", "", "", ""),
+    mk("2", "pending", "0", "renaming", "", "\"../x\"", "", ""),
+    mk("2", "pending", "0", "renaming", "", "", "\"station\"", ""),
+    mk("2", "pending", "0", "decide", "", "", "", ",\"instances\":[{\"name\":\"a/b.json\",\"id\":\"file:1:2\"}]"),
+    mk("2", "pending", "0", "decide", "", "", "", ",\"instances\":[{\"name\":\"ws.json\",\"id\":\"<script>\"}]"),
+    mk("2", "pending", "0", "decide", "", "", "", ",\"programs\":{\"synch_stop\":\"<script>\"}"),
+    mk("2", "pending", "9", "decide", "", "", "", ""),
+  ]
+  for b in bad {
+    debug_assert(handoff_parse(b) is None, "refused: " + b)
+    let report = handoff_report(b, Ok(None))
+    debug_assert(report.contains("\"unreadable\"") && !report.contains("script") && !report.contains("a/b"), "a fixed word, not the text: " + report)
+  }
+  debug_assert(!electron_instance_file("a/b.json") && !electron_instance_file("a\\b.json") && !electron_instance_file(""), "no separators, never empty")
+}
+
+test "electron handoff: no token, password or envelope reaches what the sign-in step says or the journal, on any path" {
+  // (made-up secrets carrying a marker that must never be seen outside the vault write)
+  let marker = "LEAKCANARY"
+  let envelope = "{\"version\":3,\"active\":{\"audience\":\"https://salix-staging.comma.surf\",\"email\":\"lin@example.com\",\"expiresAtEpochSeconds\":1800000000,\"sessionId\":\"ses_" + marker + "\",\"token\":\"tok-" + marker + "\",\"userId\":\"usr_b\"},\"kept\":[],\"pendingRevocations\":[{\"audience\":\"https://salix-staging.comma.surf\",\"token\":\"old-" + marker + "\"}]}"
+  let sealed = ("sealed-" + marker).to_bytes()
+  let written : Array[String] = []
+  let says : Array[String] = []
+  // every path: vault unreadable, vault already there, nothing sealed, sealed file unreadable, seal does not open,
+  // envelope refused, vault write refused, imported, written but not read back the same
+  // (vault first read, sealed file, what it opens to, whether a write lands, what a read after a write gives)
+  let cases : Array[(Result[Option[String], String], Result[Option[Bytes], String], Option[String], Bool, Bool)] = [
+    (Err("vault-" + marker), Ok(Some(sealed)), Some(envelope), true, true),
+    (Ok(Some("{\"bearer\":\"" + marker + "\"}")), Ok(Some(sealed)), Some(envelope), true, true),
+    (Ok(None), Ok(None), Some(envelope), true, true),
+    (Ok(None), Err("read-" + marker), Some(envelope), true, true),
+    (Ok(None), Ok(Some(sealed)), None, true, true),
+    (Ok(None), Ok(Some(sealed)), Some("{\"version\":2,\"token\":\"" + marker + "\"}"), true, true),
+    (Ok(None), Ok(Some(sealed)), Some(envelope), false, true),
+    (Ok(None), Ok(Some(sealed)), Some(envelope), true, true),
+    (Ok(None), Ok(Some(sealed)), Some(envelope), true, false),
+  ]
+  for c in cases {
+    let (vault, seal, opened, writes, reads_back) = c
+    let stored : Array[String] = []
+    let said = import_sign_ins(SignInSources::{
+      read_vault: fn() {
+        if stored.length() > 0 {
+          if reads_back { Ok(Some(stored[0])) } else { Ok(Some("{}")) }
+        } else {
+          vault
+        }
+      },
+      write_vault: fn(d : String) {
+        written.push(d)
+        if writes {
+          stored.push(d)
+        }
+        writes
+      },
+      read_sealed: fn() { seal },
+      open_sealed: fn(_b : Bytes) { Ok(opened) },
+    })
+    says.push(said)
+    let h = Handoff::new()
+    h.login_state = said
+    h.login_attempts = 1
+    h.programs.set("synch_stop", "exit 0")
+    debug_assert(!said.contains(marker) && handoff_login_states().contains(if said == "retry" { "pending" } else { said }), "what the step says: " + said)
+    debug_assert(!h.to_json().contains(marker), "the journal")
+    // (what --electron-handoff prints: the journal and the vault's counts, never what the vault holds)
+    let report = handoff_report(h.to_json(), if stored.length() > 0 { Ok(Some(stored[0])) } else { Ok(None) })
+    debug_assert(!report.contains(marker) && !report.contains("example.com"), "the report")
+  }
+  debug_assert(says == ["retry", "kept", "none", "retry", "skipped", "skipped", "retry", "imported", "retry"], "each path's word")
+  // (the tokens go to the vault and nowhere else: the three writes asked for are the only place the marker is)
+  debug_assert(written.length() == 3 && written[1].contains("tok-" + marker), "the vault gets the sign-ins")
+}
+
+test "electron handoff: a program that hangs is stopped at its limit, and one that is not there is said so" {
+  let start = ls_clock_now_ms()
+  debug_assert(run_bounded("/bin/sleep", ["5"], 300L) == "timeout", "killed at its limit")
+  debug_assert(ls_clock_now_ms() - start < 2000L, "well before the program would have ended")
+  debug_assert(run_bounded("/bin/sh", ["-c", "exit 3"], 5000L) == "exit 3", "its exit code")
+  debug_assert(run_bounded("/nonexistent/synch", ["daemon", "stop"], 1000L) != "exit 0", "not there: never a success")
+}
+
+test "electron handoff: the device identity the Electron app kept is read, and this app's own still comes first" {
+  let tmp = "/tmp/comma-handoff-device-" + comma_net::os_random_i64().abs().to_string()
+  let dir = connector_workspace_state_dir(tmp, "ws_1")
+  let _ = fs_mkdir_private(tmp)
+  let _ = fs_mkdir_private(tmp + "/connectors")
+  let _ = write_stable_device_id(tmp, "ws_1", "made-here")  // (makes the folder)
+  // (the Electron app's file: connector-runtime/index.ts writes `{"deviceId"}`)
+  let _ = fs_write_atomic(dir + "/device.json", "{\"deviceId\":\"dev-electron\"}", mode_0600=true)
+  debug_assert(read_stable_device_id(tmp, "ws_1") == Some("dev-electron"), "kept across the replacement")
+  // (what this app writes, as every build of it has, wins over anything else in the file)
+  let _ = fs_write_atomic(dir + "/device.json", "{\"stable_device_id\":\"dev-pion\",\"deviceId\":\"dev-electron\"}", mode_0600=true)
+  debug_assert(read_stable_device_id(tmp, "ws_1") == Some("dev-pion"), "this app's own first")
+  debug_assert(write_stable_device_id(tmp, "ws_1", "dev-new") && read_stable_device_id(tmp, "ws_1") == Some("dev-new"), "written as before")
+}
+
+test "electron handoff: the moved connectors folders keep the names the Electron app gave them, for any id" {
+  // (connector-runtime/index.ts workspaceStateDirName run under Node on these ids: JavaScript's replace and slice go by
+  // UTF-16 code unit, the hash over UTF-8)
+  debug_assert(connector_workspace_dir_name("01M3HNG540559HJG7H4RCWW0TE") == "01M3HNG540559HJG7H4RCWW0TE-f9a861240b73", "an ASCII id, as the server makes them: unchanged")
+  let x70 = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+  debug_assert(connector_workspace_dir_name("ws/a b:" + x70) == "ws_a_b_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx-164170c1d247", "ASCII, replaced and cut at 64")
+  debug_assert(connector_workspace_dir_name("ws/ä b:" + x70) == "ws___b_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx-7485021800e6", "a letter outside ASCII: one _")
+  let y58 = "yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy" + "yyyyyyyy"
+  debug_assert(connector_workspace_dir_name("ws_😀" + y58 + "😀z") == "ws___yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy_-1ed322d1dff8", "a surrogate pair: two _, and cut between its halves at 64")
+}
+
+test "electron handoff: the Electron app's writers must be known gone before its directories move" {
+  // (the Drive node's `lifecycle.lock`, the station's `run/station.lock`: held for the writer's life)
+  let tmp = "/tmp/comma-handoff-writer-" + comma_net::os_random_i64().abs().to_string()
+  let _ = fs_mkdir_private(tmp)
+  let lockf = tmp + "/lifecycle.lock"
+  debug_assert(writer_lock_state(lockf) == "free", "no lock file: no writer ever ran here")
+  let held = ls_fs_try_lock(lockf)
+  debug_assert(writer_lock_state(lockf) == "held", "a live writer holds it: its directory stays")
+  match held {
+    Ok(Some(h)) => ls_fs_unlock(h)
+    _ => ()
+  }
+  debug_assert(writer_lock_state(lockf) == "free", "let go (a writer that ended or died): free")
+  // (a writer that does not let go within the wait: held, after about that long)
+  let held2 = ls_fs_try_lock(lockf)
+  let t0 = ls_clock_now_ms()
+  debug_assert(writer_lock_take(lockf, wait_ms=300L).0 == "held" && ls_clock_now_ms() - t0 >= 250L, "waited for, then held")
+  match held2 {
+    Ok(Some(h)) => ls_fs_unlock(h)
+    _ => ()
+  }
+  // (kept through the renames: a writer started meanwhile finds it taken and does not run)
+  let (st, kept) = writer_lock_take(lockf, keep=true)
+  debug_assert(st == "free" && kept is Some(_), "taken and kept")
+  debug_assert(ls_fs_try_lock(lockf) is Ok(None), "a writer starting now is refused")
+  match kept {
+    Some(h) => ls_fs_unlock(h)
+    None => ()
+  }
+  debug_assert(connector_job_gone("exit 0") && connector_job_gone("exit 3") && connector_job_gone("exit 113"), "booted out, or no such job")
+  debug_assert(!connector_job_gone("exit 5") && !connector_job_gone("timeout") && !connector_job_gone("unstarted"), "anything else: not known")
+}
+
+test "electron handoff: the main instance's lock is held by one process at a time" {
+  let tmp = "/tmp/comma-handoff-lock-" + comma_net::os_random_i64().abs().to_string()
+  let _ = fs_mkdir_private(tmp)
+  let path = tmp + "/primary.lock"
+  let first = ls_fs_try_lock(path)
+  debug_assert(first is Ok(Some(_)), "the first launch takes it")
+  // (flock is per open file: a second open here stands for a second launch)
+  debug_assert(ls_fs_try_lock(path) is Ok(None), "a second launch while it is held does nothing")
+  match first {
+    Ok(Some(h)) => ls_fs_unlock(h)
+    _ => ()
+  }
+  debug_assert(
+    match ls_fs_try_lock(path) {
+      Ok(Some(h)) => {
+        ls_fs_unlock(h)
+        true
+      }
+      _ => false
+    },
+    "free again once the first is done",
+  )
+}
+
+// --- The directories, on disk (Linux and macOS: the locks are kept through the renames) -------------------------------
+
+// (a made-up Electron app and this app's data directory under a fresh folder: every directory holds a file saying whose
+// it is, the station's instances directory one connection of the Electron app's and the static connector's)
+fn ho_setup(tag : String) -> HandoffPlace {
+  let root = "/tmp/comma-handoff-" + tag + "-" + comma_net::os_random_i64().abs().to_string()
+  let e = root + "/electron"
+  let _ = fs_mkdir_private(root)
+  let _ = fs_mkdir_private(e)
+  let _ = fs_mkdir_private(root + "/pion")
+  for d in ["/station", "/station/run", "/station/connector", "/station/connector/instances", "/synchronicity", "/connectors"] {
+    let _ = fs_mkdir_private(e + d)
+  }
+  let _ = fs_write_atomic(e + "/station/owner", "electron station", mode_0600=true)
+  let _ = fs_write_atomic(e + "/synchronicity/owner", "electron drive", mode_0600=true)
+  let _ = fs_write_atomic(e + "/connectors/owner", "electron connectors", mode_0600=true)
+  let _ = fs_write_atomic(e + "/station/connector/instances/ws_1-0123456789ab.json", "{\"old\":1}", mode_0600=true)
+  let _ = fs_write_atomic(e + "/station/connector/instances/static.json", "{}", mode_0600=true)
+  HandoffPlace::{ os: DesktopOs::Linux, app_id: "surf.comma.desktop.staging", electron: e, pion: root + "/pion", sep: "/", synch_bin: "", log: fn(_ : String) { () }, until_ms: -1L, halt: fn() { false } }
+}
+
+// (one launch's directory step against the journal on disk, as the run does it)
+fn ho_run(p : HandoffPlace, stop_after~ : Int = -1) -> (Bool, Handoff) {
+  let journal = p.pion + "/electron-handoff.json"
+  let h = match ls_fs_read_text(journal) {
+    Some(t) => handoff_parse(t).unwrap_or(Handoff::new())
+    None => Handoff::new()
+  }
+  let ok = handoff_dirs(p, h, fn() { fs_write_atomic(journal, h.to_json(), mode_0600=true) }, HandoffHooks::{ pause_dir: "", stop_after, rename: ls_fs_rename_dir })
+  // (what the next launch reads)
+  let back = match ls_fs_read_text(journal) {
+    Some(t) => handoff_parse(t).unwrap_or(Handoff::new())
+    None => Handoff::new()
+  }
+  (ok, back)
+}
+
+fn ho_owner(dir : String) -> String {
+  ls_fs_read_text(dir + "/owner").unwrap_or("")
+}
+
+test "electron handoff: the group moves at one commit, the Electron app's connections moved out before a station runs" {
+  let p = ho_setup("plain")
+  let (ok, h) = ho_run(p)
+  debug_assert(ok && h.dirs_state == "committed" && h.instances.length() == 0, "committed, connections out: " + h.to_json())
+  debug_assert(ho_owner(p.pion + "/station") == "electron station" && ho_owner(p.pion + "/synchronicity") == "electron drive" && ho_owner(p.pion + "/connectors") == "electron connectors", "all three here, as they were")
+  debug_assert(!ls_fs_exists(p.electron + "/station") && !ls_fs_exists(p.electron + "/synchronicity") && !ls_fs_exists(p.electron + "/connectors"), "none left there")
+  debug_assert(ls_fs_read_text(p.pion + "/electron-handoff-quarantine/ws_1-0123456789ab.json") == Some("{\"old\":1}"), "the Electron app's connection, kept aside")
+  debug_assert(!ls_fs_exists(p.pion + "/station/connector/instances/ws_1-0123456789ab.json") && ls_fs_exists(p.pion + "/station/connector/instances/static.json"), "the static connector's stays")
+  debug_assert(handoff_views(h) == ("", ""), "the station and the Drive node run")
+}
+
+test "electron handoff: a power cut at every change leaves a state the next launch carries on from, nothing running before" {
+  // (changes: the three renames, then the one connection file moved out)
+  for n in [1, 2, 3, 4] {
+    let p = ho_setup("cut" + n.to_string())
+    let (ok, h) = ho_run(p, stop_after=n)
+    debug_assert(!ok, "ended at change " + n.to_string())
+    let mut moved = 0
+    for d in ["station", "synchronicity", "connectors"] {
+      if ls_fs_exists(p.pion + "/" + d) {
+        moved = moved + 1
+      }
+    }
+    if n <= 3 {
+      debug_assert(h.dirs_state == "renaming" && moved == n, "renaming, " + n.to_string() + " here: " + h.to_json())
+      debug_assert(handoff_views(h) == ("deferred:plan", "deferred:plan"), "neither runs while renaming")
+    } else {
+      debug_assert(h.dirs_state == "committed" && h.instances.length() == 1, "committed, the connection still listed")
+      debug_assert(handoff_views(h) == ("deferred:quarantine", ""), "the Drive node runs, the station not yet")
+    }
+    let (ok2, h2) = ho_run(p)
+    debug_assert(ok2 && h2.dirs_state == "committed" && h2.instances.length() == 0, "carried on to the end after " + n.to_string())
+    debug_assert(ho_owner(p.pion + "/station") == "electron station" && ho_owner(p.pion + "/synchronicity") == "electron drive" && ho_owner(p.pion + "/connectors") == "electron connectors", "each as it was")
+  }
+}
+
+test "electron handoff: a writer that holds its lock defers the group, checked where its directory is now" {
+  let p = ho_setup("held")
+  let l = ls_fs_try_lock(p.electron + "/synchronicity/lifecycle.lock")
+  let (ok, h) = ho_run(p)
+  debug_assert(ok && h.dirs_state == "decide" && h.reason == "synch-held", "waits: " + h.to_json())
+  debug_assert(ho_owner(p.electron + "/station") == "electron station" && !ls_fs_exists(p.pion + "/station"), "nothing moved, not even the station")
+  debug_assert(handoff_views(h) == ("deferred:synch-held", "deferred:synch-held"), "said so, to both pages")
+  match l {
+    Ok(Some(x)) => ls_fs_unlock(x)
+    _ => ()
+  }
+  debug_assert(ho_run(p).1.dirs_state == "committed", "let go: moved")
+  // (cut after the first two renames, the Drive node's lock then held on this app's side, where its directory now is)
+  let q = ho_setup("held-new")
+  let _ = ho_run(q, stop_after=2)
+  let l2 = ls_fs_try_lock(q.pion + "/synchronicity/lifecycle.lock")
+  let (_, h2) = ho_run(q)
+  debug_assert(h2.dirs_state == "renaming" && h2.reason == "synch-held" && ls_fs_exists(q.electron + "/connectors"), "the plan waits as it is, never rolled back")
+  match l2 {
+    Ok(Some(x)) => ls_fs_unlock(x)
+    _ => ()
+  }
+  debug_assert(ho_run(q).1.dirs_state == "committed", "then carried on")
+}
+
+test "electron handoff: this app's data beside the Electron app's is a conflict: neither side touched, nothing runs" {
+  let p = ho_setup("conflict")
+  // (the Electron app has its station; this app has connectors of its own, and an empty station folder)
+  let _ = fs_mkdir_private(p.pion + "/connectors")
+  let _ = fs_write_atomic(p.pion + "/connectors/owner", "pion connectors", mode_0600=true)
+  let _ = fs_mkdir_private(p.pion + "/station")
+  let (ok, h) = ho_run(p)
+  debug_assert(ok && h.dirs_state == "conflict" && handoff_views(h) == ("conflict", "conflict"), "conflict: " + h.to_json())
+  debug_assert(ho_owner(p.pion + "/connectors") == "pion connectors" && ho_owner(p.electron + "/connectors") == "electron connectors", "both kept")
+  debug_assert(ls_fs_exists(p.pion + "/station") && ho_owner(p.electron + "/station") == "electron station", "the empty one not removed either")
+  debug_assert(ho_run(p).1.dirs_state == "conflict", "and stays so")
+}
+
+test "electron handoff: an empty folder of this app's in the way is removed as planned, and only while empty" {
+  let p = ho_setup("empty")
+  let _ = fs_mkdir_private(p.pion + "/station")
+  let (ok, h) = ho_run(p)
+  debug_assert(ok && h.dirs_state == "committed" && ho_owner(p.pion + "/station") == "electron station", "removed, then moved in: " + h.to_json())
+  // (cut right after the plan's first change, the empty folder's removal: the next launch finds the station still there)
+  let q = ho_setup("empty-cut")
+  let _ = fs_mkdir_private(q.pion + "/station")
+  let (_, h2) = ho_run(q, stop_after=1)
+  debug_assert(h2.dirs_state == "renaming" && h2.placeholders == ["station"] && !ls_fs_exists(q.pion + "/station"), "removed, written in the plan")
+  debug_assert(ho_run(q).1.dirs_state == "committed", "then carried on")
+}
+
+test "electron handoff: a directory on both sides or on neither while renaming halts it, both sides kept" {
+  let p = ho_setup("both")
+  let _ = ho_run(p, stop_after=1)
+  // (the station moved; something makes the Electron app's again)
+  let _ = fs_mkdir_private(p.electron + "/station")
+  let (_, h) = ho_run(p)
+  debug_assert(h.dirs_state == "halted" && h.reason == "both" && handoff_views(h) == ("halted:both", "halted:both"), "halted: " + h.to_json())
+  debug_assert(ho_owner(p.pion + "/station") == "electron station" && ls_fs_exists(p.electron + "/station") && ls_fs_exists(p.electron + "/synchronicity"), "nothing more moved")
+  debug_assert(ho_run(p).1.dirs_state == "halted", "and it does not get better by itself")
+}
+
+test "electron handoff: a connection file moved out only if it is the one listed; a new one by its name is left" {
+  let p = ho_setup("quarantine")
+  // (the quarantine already holds that name: the move is refused, the station waits)
+  let _ = fs_mkdir_private(p.pion + "/electron-handoff-quarantine")
+  let _ = fs_write_atomic(p.pion + "/electron-handoff-quarantine/ws_1-0123456789ab.json", "{}", mode_0600=true)
+  let (_, h) = ho_run(p)
+  debug_assert(h.dirs_state == "committed" && h.instances.length() == 1 && handoff_views(h) == ("deferred:quarantine", ""), "committed, the station waits: " + h.to_json())
+  // (then a file by the same name that is not that one, of the same length and time, and the way out free again)
+  let listed = p.pion + "/station/connector/instances/ws_1-0123456789ab.json"
+  let _ = ls_fs_rename(listed, p.pion + "/old-one.json")
+  let _ = fs_write_atomic(listed, "{\"new\":2}", mode_0600=true)
+  debug_assert(ls_fs_size(listed) == ls_fs_size(p.pion + "/old-one.json") && ls_fs_copy_mtime(p.pion + "/old-one.json", listed), "the same length and time")
+  let _ = ls_fs_rename(p.pion + "/electron-handoff-quarantine/ws_1-0123456789ab.json", p.pion + "/kept-aside.json")
+  let (_, h2) = ho_run(p)
+  debug_assert(h2.instances.length() == 0 && handoff_views(h2) == ("", ""), "dropped from the list, the station runs")
+  debug_assert(ls_fs_read_text(listed) == Some("{\"new\":2}") && h2.instances_replaced == 1 && h2.instances_moved == 0, "the new file left, said replaced")
+}
+
+test "electron handoff: nothing of the Electron app's: absent, and this app runs as it is" {
+  let root = "/tmp/comma-handoff-absent-" + comma_net::os_random_i64().abs().to_string()
+  let _ = fs_mkdir_private(root)
+  let _ = fs_mkdir_private(root + "/pion")
+  let p = HandoffPlace::{ os: DesktopOs::Linux, app_id: "surf.comma.desktop.staging", electron: root + "/electron", pion: root + "/pion", sep: "/", synch_bin: "", log: fn(_ : String) { () }, until_ms: -1L, halt: fn() { false } }
+  let (ok, h) = ho_run(p)
+  debug_assert(ok && h.dirs_state == "absent" && handoff_views(h) == ("", ""), "absent")
+}
+
+// (the reviewer's two probes on `dad18616f8`, as they were given: both red there)
+test "reviewOwnership both sides have live data for all directories" {
+ let p = ho_setup("allboth")
+ for n in ["station","synchronicity","connectors"] {
+  let _ = fs_mkdir_private(p.pion + "/" + n)
+  let _ = fs_write_atomic(p.pion + "/" + n + "/owner", "new", mode_0600=true)
+ }
+ let (_,h) = ho_run(p)
+ debug_assert(h.dirs_state == "conflict", "both => " + h.dirs_state)
+}
+test "reviewOwnership old directory absent at plan reappears before commit" {
+ let p = ho_setup("new-old")
+ let _ = ls_fs_rename(p.electron + "/connectors", p.electron + "/hold")
+ let h = Handoff::new()
+ let seen = [false]
+ let _ = handoff_dirs(p,h,fn() {
+  let ok = fs_write_atomic(p.pion + "/electron-handoff.json",h.to_json(),mode_0600=true)
+  if ok && h.dirs_state == "renaming" && !seen[0] {
+   seen[0] = true
+   let _ = ls_fs_rename(p.electron + "/hold",p.electron + "/connectors")
+  }
+  ok
+ },HandoffHooks::{ pause_dir: "", stop_after: -1, rename: ls_fs_rename_dir })
+ debug_assert(h.dirs_state != "committed","old connectors still present, state=" + h.dirs_state)
+}
+
+// (the reviewer's probe on `799032fff4`: the Electron app's instances directory cannot be listed when deciding)
+extern "C" fn chmod(path : Ptr, mode : Int) -> Int
+test "reviewOwnership cannot list the old station's instances when deciding" {
+ let p = ho_setup("unreadable-instances")
+ let path = p.electron + "/station/connector/instances"
+ debug_assert(chmod(path.as_cstr(),0) == 0,"fixture")
+ let (_,h) = ho_run(p)
+ let after = p.pion + "/station/connector/instances"
+ let _ = chmod(after.as_cstr(),448)
+ let _ = chmod(path.as_cstr(),448)
+ debug_assert(handoff_views(h).0 != "", "station enabled; state=" + h.dirs_state + " old file in active directory=" + ls_fs_exists(after + "/ws_1-0123456789ab.json").to_string())
+}
+
+test "electron handoff: what cannot be read is never taken for nothing: it waits, nothing moved, and goes on once readable" {
+  // (the instances directory unreadable: no plan, nothing moved, neither runs; readable again: moved out, then the station)
+  let p = ho_setup("unreadable-then")
+  let inst = p.electron + "/station/connector/instances"
+  let _ = chmod(inst.as_cstr(), 0)
+  let (_, h) = ho_run(p)
+  debug_assert(h.dirs_state == "decide" && h.reason == "unreadable" && h.group.length() == 0, "waits, no plan: " + h.to_json())
+  debug_assert(ho_owner(p.electron + "/station") == "electron station" && !ls_fs_exists(p.pion + "/station"), "nothing moved")
+  debug_assert(handoff_views(h) == ("deferred:unreadable", "deferred:unreadable"), "both told why")
+  let _ = chmod(inst.as_cstr(), 448)
+  let (_, h2) = ho_run(p)
+  debug_assert(h2.dirs_state == "committed" && h2.instances.length() == 0 && h2.instances_moved == 1, "then planned whole and done")
+  debug_assert(ls_fs_exists(p.pion + "/electron-handoff-quarantine/ws_1-0123456789ab.json") && handoff_views(h2) == ("", ""), "moved out before the station runs")
+  // (the Electron app's whole folder unreadable: not taken for absent)
+  let q = ho_setup("unreadable-root")
+  let _ = chmod(q.electron.as_cstr(), 0)
+  let (_, h3) = ho_run(q)
+  let _ = chmod(q.electron.as_cstr(), 448)
+  debug_assert(h3.dirs_state == "decide" && h3.reason == "unreadable", "not absent: " + h3.to_json())
+  // (this app's side of one unreadable while renaming: the plan waits as it is)
+  let r = ho_setup("unreadable-renaming")
+  let _ = ho_run(r, stop_after=1)
+  let _ = chmod(r.pion.as_cstr(), 0)
+  let (_, h4) = ho_run_noread(r)
+  let _ = chmod(r.pion.as_cstr(), 448)
+  debug_assert(h4.dirs_state == "renaming" && h4.reason == "unreadable", "waits as it is: " + h4.to_json())
+  debug_assert(ho_run(r).1.dirs_state == "committed", "then carried on")
+}
+
+// (one launch's directory step with the journal given, for a data directory that cannot be read)
+fn ho_run_noread(p : HandoffPlace) -> (Bool, Handoff) {
+  let h = Handoff::new()
+  h.dirs_state = "renaming"
+  h.group.push("station")
+  h.group.push("synchronicity")
+  h.group.push("connectors")
+  let ok = handoff_dirs(p, h, fn() { true }, HandoffHooks::none())
+  (ok, h)
+}
+
+test "electron handoff: a key that cannot be read now is tried again, never taken for one that does not open" {
+  let said = import_sign_ins(SignInSources::{
+    read_vault: fn() { Ok(None) },
+    write_vault: fn(_d : String) { true },
+    read_sealed: fn() { Ok(Some("sealed".to_bytes())) },
+    open_sealed: fn(_b : Bytes) { Err("the keychain did not answer") },
+  })
+  debug_assert(said == "retry", "retry: " + said)
+}
+
+test "electron handoff: on macOS the static connector's job is booted out by its label even with its plist gone" {
+  if desktop_os() != DesktopOs::MacOS {
+    return
+  }
+  // (a made-up job of this label, loaded, its plist then removed: launchd still has it)
+  let id = "surf.comma.desktop.handofftest" + comma_net::os_random_i64().abs().to_string()
+  let dir = "/tmp/comma-handoff-launchd-" + comma_net::os_random_i64().abs().to_string()
+  let _ = fs_mkdir_private(dir)
+  let plist = dir + "/" + id + ".salix-connect.plist"
+  let _ = fs_write_atomic(plist, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict><key>Label</key><string>" + id + ".salix-connect</string><key>ProgramArguments</key><array><string>/bin/sleep</string><string>600</string></array><key>RunAtLoad</key><true/></dict></plist>\n", mode_0600=false)
+  let domain = "gui/" + comma_proc_uid().to_string()
+  debug_assert(run_bounded("/bin/launchctl", ["bootstrap", domain, plist], 5000L) == "exit 0", "the job loaded")
+  let _ = ls_fs_remove(plist)
+  debug_assert(!ls_fs_exists(plist), "its plist gone")
+  let said = boot_out_static_connector(id)
+  debug_assert(said == "exit 0" && connector_job_gone(said), "booted out by its label: " + said)
+  let again = boot_out_static_connector(id)
+  debug_assert(connector_job_gone(again), "then no such job: " + again)
+}
+
+// --- One launch: the directories and the sign-ins keep their own state ------------------------------------------------
+
+test "electron handoff: a refused rename is told by its cause, never replaces a target, and the next look carries on" {
+  for case in [(16, "rename-busy"), (13, "rename-denied"), (17, "rename"), (5, "rename")] {
+    let (code, why) = case
+    let p = ho_setup("refused" + code.to_string())
+    let journal = p.pion + "/electron-handoff.json"
+    let h = Handoff::new()
+    // (the Drive node's folder refused once, the others moved as they are)
+    let refuse = fn(src : String, dst : String) -> Int {
+      if src.ends_with("/synchronicity") { code } else { ls_fs_rename_dir(src, dst) }
+    }
+    let ok = handoff_dirs(p, h, fn() { fs_write_atomic(journal, h.to_json(), mode_0600=true) }, HandoffHooks::{ pause_dir: "", stop_after: -1, rename: refuse })
+    debug_assert(ok && h.dirs_state == "renaming" && h.reason == why, "waits as " + why + ": " + h.to_json())
+    debug_assert(ho_owner(p.electron + "/synchronicity") == "electron drive" && !ls_fs_exists(p.pion + "/synchronicity"), "not moved, nothing in its place")
+    debug_assert(handoff_views(h) == ("deferred:" + why, "deferred:" + why), "both wait")
+    let (ok2, h2) = ho_run(p)
+    debug_assert(ok2 && h2.dirs_state == "committed", "let go: carried on to the end")
+  }
+  // (Windows' codes: a file held open, access denied, something at the target)
+  debug_assert(rename_refusal(DesktopOs::Windows, 32) == "busy" && rename_refusal(DesktopOs::Windows, 33) == "busy", "sharing and lock violations")
+  debug_assert(rename_refusal(DesktopOs::Windows, 5) == "denied" && rename_refusal(DesktopOs::Windows, 183) == "exists" && rename_refusal(DesktopOs::Windows, 2) == "other", "denied, there, anything else")
+  // (a folder at the target is never replaced, even an empty one)
+  let root = "/tmp/comma-handoff-noreplace-" + comma_net::os_random_i64().abs().to_string()
+  let _ = fs_mkdir_private(root)
+  let _ = fs_mkdir_private(root + "/a")
+  let _ = fs_write_atomic(root + "/a/owner", "a", mode_0600=true)
+  let _ = fs_mkdir_private(root + "/b")
+  debug_assert(ls_fs_rename_dir(root + "/a", root + "/b") != 0 && ho_owner(root + "/a") == "a" && ls_fs_exists(root + "/b"), "both kept")
+}
+
+// (a launch's whole handoff against a journal whose writes fail at the given numbers (1 the first), the vault in
+// `vault`: what it says, and the vault's writes)
+fn ho_launch(p : HandoffPlace, fail : Array[Int], vault : Array[String], envelope : String) -> ((String, String), Int) {
+  let journal = p.pion + "/electron-handoff.json"
+  let n = [0]
+  let vault_writes = [0]
+  let views = handoff_launch(p, HandoffHooks::none(), journal, fn(text : String) {
+    n[0] = n[0] + 1
+    if fail.contains(n[0]) { false } else { fs_write_atomic(journal, text, mode_0600=true) }
+  }, fn(wrote : Bool, mark : () -> Bool) {
+    import_sign_ins(
+      SignInSources::{
+        read_vault: fn() { if vault.length() > 0 { Ok(Some(vault[vault.length() - 1])) } else { Ok(None) } },
+        write_vault: fn(d : String) {
+          vault_writes[0] = vault_writes[0] + 1
+          vault.push(d)
+          true
+        },
+        read_sealed: fn() { Ok(Some("sealed".to_bytes())) },
+        open_sealed: fn(_b : Bytes) { Ok(Some(envelope)) },
+      },
+      wrote~,
+      mark~,
+    )
+  })
+  (views, vault_writes[0])
+}
+
+fn ho_journal(p : HandoffPlace) -> Handoff {
+  match ls_fs_read_text(p.pion + "/electron-handoff.json") {
+    Some(t) => handoff_parse(t).unwrap_or(Handoff::new())
+    None => Handoff::new()
+  }
+}
+
+let ho_envelope : String = "{\"version\":3,\"active\":{\"audience\":\"https://salix-staging.comma.surf\",\"email\":\"lin@example.com\",\"expiresAtEpochSeconds\":1800000000,\"sessionId\":\"ses_lin\",\"token\":\"tok-lin\",\"userId\":\"usr_lin\"},\"kept\":[],\"pendingRevocations\":[]}"
+
+test "electron handoff: a journal write that fails in the directories' step never keeps the sign-ins from being taken over" {
+  // (writes: 1 the plan, 2 the commit, 3 the connection moved out; then the sign-ins' own)
+  // (D5: the plan not written: nothing moved, the sign-ins taken over from the journal as it was, both services wait)
+  let p = ho_setup("d5")
+  let vault : Array[String] = []
+  let (v, writes) = ho_launch(p, [1], vault, ho_envelope)
+  debug_assert(v == ("deferred:save", "deferred:save") && writes == 1 && vault.length() == 1, "signed in, both wait")
+  let j = ho_journal(p)
+  debug_assert(j.login_state == "imported" && j.dirs_state == "decide" && ho_owner(p.electron + "/station") == "electron station", "the sign-ins recorded, nothing moved: " + j.to_json())
+  let (v2, w2) = ho_launch(p, [], vault, ho_envelope)
+  debug_assert(v2 == ("", "") && w2 == 0 && ho_journal(p).dirs_state == "committed", "the next launch moves them, the vault left as it is")
+  // (D9: all three moved, the commit not written: the next launch carries on from the plan and the disk as they are)
+  let q = ho_setup("d9")
+  let vq : Array[String] = []
+  let (vv, _) = ho_launch(q, [2], vq, ho_envelope)
+  let jq = ho_journal(q)
+  debug_assert(vv == ("deferred:save", "deferred:save") && jq.dirs_state == "renaming" && jq.login_state == "imported", "the plan as written, signed in: " + jq.to_json())
+  debug_assert(ho_owner(q.pion + "/synchronicity") == "electron drive", "moved on disk")
+  let (vv2, _) = ho_launch(q, [], vq, ho_envelope)
+  debug_assert(vv2 == ("", "") && ho_journal(q).dirs_state == "committed", "committed on the next launch")
+}
+
+test "electron handoff: the vault is written only after the mark is, and a vault emptied since is never filled again" {
+  // (writes: 1-3 the directories', 4 the attempt counted, 5 the mark, 6 the result)
+  // (the mark not written: the vault never written; the next launch takes it over)
+  let p = ho_setup("mark")
+  let vault : Array[String] = []
+  let (_, w1) = ho_launch(p, [5], vault, ho_envelope)
+  let j1 = ho_journal(p)
+  debug_assert(w1 == 0 && vault.length() == 0 && j1.login_state == "pending" && !j1.login_wrote, "nothing written: " + j1.to_json())
+  let (_, w2) = ho_launch(p, [], vault, ho_envelope)
+  debug_assert(w2 == 1 && ho_journal(p).login_state == "imported", "taken over next launch")
+  // (written, the result not recorded: the next launch finds it the same and calls it imported, writing nothing)
+  let q = ho_setup("result")
+  let vq : Array[String] = []
+  let (_, w3) = ho_launch(q, [6], vq, ho_envelope)
+  let j3 = ho_journal(q)
+  debug_assert(w3 == 1 && j3.login_state == "pending" && j3.login_wrote, "written, the result not recorded: " + j3.to_json())
+  let (_, w4) = ho_launch(q, [], vq, ho_envelope)
+  debug_assert(w4 == 0 && ho_journal(q).login_state == "imported", "the same next launch: imported")
+  // (written, the result not recorded, then signed out here: never brought back, on any launch)
+  let r = ho_setup("signout")
+  let vr : Array[String] = []
+  let _ = ho_launch(r, [6], vr, ho_envelope)
+  vr.clear()
+  let (_, w5) = ho_launch(r, [], vr, ho_envelope)
+  debug_assert(w5 == 0 && vr.length() == 0 && ho_journal(r).login_state == "unverified", "signed out stays signed out: " + ho_journal(r).to_json())
+  let (_, w6) = ho_launch(r, [], vr, ho_envelope)
+  debug_assert(w6 == 0 && vr.length() == 0, "and on the next launch too")
+}
+
+// --- Tried again within the launch ------------------------------------------------------------------------------------
+
+// (a launch's first try, then the tries within it on a made-up clock: what the services were told, in order, at what time)
+fn ho_follow(p : HandoffPlace, hooks : HandoffHooks, at_sleep : (Int64) -> Unit, stop_at~ : Int64 = -1L) -> ((String, String), Array[((String, String), Int64)]) {
+  let journal = p.pion + "/electron-handoff.json"
+  let clock = [0L]
+  let h = match handoff_journal_read(journal) {
+    Ok(j) => j
+    Err(_) => Handoff::new()
+  }
+  let first = if handoff_dirs(p, h, fn() { fs_write_atomic(journal, h.to_json(), mode_0600=true) }, hooks) { handoff_views(h) } else { ("deferred:save", "deferred:save") }
+  let told : Array[((String, String), Int64)] = []
+  let end = handoff_follow(p, hooks, journal, fn(text : String) { fs_write_atomic(journal, text, mode_0600=true) }, first, 0L, fn() { clock[0] }, fn(ms : Int) {
+    clock[0] = clock[0] + ms.to_int64()
+    at_sleep(clock[0])
+  }, fn() { stop_at >= 0L && clock[0] >= stop_at }, fn(v : (String, String), _last : Bool) { told.push((v, clock[0])) })
+  (end, told)
+}
+
+test "electron handoff: a file held open for 5 s, then let go: moved within the launch, without a restart" {
+  let p = ho_setup("busy5")
+  let open_until = 5000L
+  let now = [0L]
+  let refuse = fn(src : String, dst : String) -> Int {
+    if src.ends_with("/synchronicity") && now[0] < open_until { 16 } else { ls_fs_rename_dir(src, dst) }
+  }
+  let (end, told) = ho_follow(p, HandoffHooks::{ pause_dir: "", stop_after: -1, rename: refuse }, fn(t : Int64) { now[0] = t })
+  debug_assert(end == ("", "") && told.length() == 1 && told[0].0 == ("", "") && told[0].1 == 6000L, "settled at the try after it was let go: " + told.length().to_string())
+  debug_assert(ho_owner(p.pion + "/synchronicity") == "electron drive" && ho_journal(p).dirs_state == "committed", "moved, committed")
+}
+
+test "electron handoff: the old station's lock let go after 32 s: moved within the launch; never let go: the wait stays" {
+  let p = ho_setup("lock32")
+  let l = ls_fs_try_lock(p.electron + "/station/run/station.lock")
+  let held = [true]
+  let let_go = fn() {
+    if held[0] {
+      held[0] = false
+      match l {
+        Ok(Some(x)) => ls_fs_unlock(x)
+        _ => ()
+      }
+    }
+  }
+  let (end, told) = ho_follow(p, HandoffHooks::none(), fn(t : Int64) { if t >= 32000L { let_go() } })
+  debug_assert(end == ("", "") && told.length() == 1 && told[0].1 == 32000L, "committed at 32 s")
+  let q = ho_setup("lockever")
+  let l2 = ls_fs_try_lock(q.electron + "/station/run/station.lock")
+  let (end2, told2) = ho_follow(q, HandoffHooks::none(), fn(_ : Int64) { () })
+  debug_assert(end2 == ("deferred:station-held", "deferred:station-held") && told2.length() == 0, "still waiting at the end, said so")
+  debug_assert(ho_owner(q.electron + "/station") == "electron station" && !ls_fs_exists(q.pion + "/station"), "nothing moved")
+  match l2 {
+    Ok(Some(x)) => ls_fs_unlock(x)
+    _ => ()
+  }
+  debug_assert(ho_run(q).1.dirs_state == "committed", "the next launch carries on")
+}
+
+test "electron handoff: tries within the launch stop at the quit, and a halted handoff is never tried again" {
+  let p = ho_setup("quit")
+  let l = ls_fs_try_lock(p.electron + "/station/run/station.lock")
+  let tries = [0]
+  let (end, told) = ho_follow(p, HandoffHooks::none(), fn(_ : Int64) { tries[0] = tries[0] + 1 }, stop_at=4000L)
+  debug_assert(end.0 == "deferred:station-held" && told.length() == 0 && tries[0] == 2, "stopped at the quit: " + tries[0].to_string())
+  match l {
+    Ok(Some(x)) => ls_fs_unlock(x)
+    _ => ()
+  }
+  let q = ho_setup("halted")
+  let _ = fs_mkdir_private(q.pion + "/connectors")
+  let _ = fs_write_atomic(q.pion + "/connectors/owner", "pion connectors", mode_0600=true)
+  let n = [0]
+  let (end2, _) = ho_follow(q, HandoffHooks::none(), fn(_ : Int64) { n[0] = n[0] + 1 })
+  debug_assert(end2 == ("conflict", "conflict") && n[0] == 0, "a conflict is not tried again")
+}
+
+test "electron handoff: each service started once in the launch, as it is settled, and none once the quit has begun" {
+  let plan = ("deferred:plan", "deferred:plan")
+  let r = HandoffRelease::new(plan)
+  let st = [0, 0]
+  let go_station = fn() { st[0] = st[0] + 1 }
+  let go_drive = fn() { st[1] = st[1] + 1 }
+  // (the connection files not out yet: the Drive node alone)
+  debug_assert(r.hear(("deferred:quarantine-busy", ""), false, false, go_station, go_drive) == Some(("deferred:quarantine-busy", "")), "the station waits")
+  // (the next try's journal not written: both told to wait; the Drive node stays started, never stopped or started again)
+  debug_assert(r.hear(("deferred:save-busy", "deferred:save-busy"), false, false, go_station, go_drive) == Some(("deferred:save-busy", "")), "the Drive node as it is")
+  debug_assert(r.hear(("", ""), true, false, go_station, go_drive) == Some(("", "")), "then the station")
+  debug_assert(st == [1, 1], "each started once: " + st[0].to_string() + ", " + st[1].to_string())
+  // (the quit begun before the news: nothing started)
+  let q = HandoffRelease::new(plan)
+  let n = [0]
+  debug_assert(q.hear(("", ""), true, true, fn() { n[0] = n[0] + 1 }, fn() { n[0] = n[0] + 1 }) == None && n[0] == 0, "none after the quit")
+  // (no try left: a refusal of access told as what it is)
+  let d = HandoffRelease::new(plan)
+  debug_assert(d.hear(("deferred:rename-denied", "deferred:rename-denied"), false, false, fn() { () }, fn() { () }) == Some(("deferred:rename-busy", "deferred:rename-busy")), "a wait while tried")
+  debug_assert(d.hear(("deferred:rename-denied", "deferred:rename-denied"), true, false, fn() { () }, fn() { () }) == Some(("deferred:rename-denied", "deferred:rename-denied")), "needs a person after")
+}
+
+test "electron handoff: an old connection file held open past the move's grace is moved out on a later try within the launch" {
+  let p = ho_setup("quarantine-busy")
+  let now = [0L]
+  let refuse = fn(src : String, dst : String) -> Int {
+    if src.ends_with("ws_1-0123456789ab.json") && now[0] < 8000L { 16 } else { ls_fs_rename_dir(src, dst) }
+  }
+  let r = HandoffRelease::new(("deferred:plan", "deferred:plan"))
+  let st = [0, 0]
+  let journal = p.pion + "/electron-handoff.json"
+  let h = Handoff::new()
+  let hooks = HandoffHooks::{ pause_dir: "", stop_after: -1, rename: refuse }
+  let first = if handoff_dirs(p, h, fn() { fs_write_atomic(journal, h.to_json(), mode_0600=true) }, hooks) { handoff_views(h) } else { ("deferred:save", "deferred:save") }
+  debug_assert(first == ("deferred:quarantine-busy", ""), "the Drive node runs, the station waits on the held file: " + first.0)
+  let _ = r.hear(first, false, false, fn() { st[0] = st[0] + 1 }, fn() { st[1] = st[1] + 1 })
+  let end = handoff_follow(p, hooks, journal, fn(text : String) { fs_write_atomic(journal, text, mode_0600=true) }, first, 0L, fn() { now[0] }, fn(ms : Int) { now[0] = now[0] + ms.to_int64() }, fn() { false }, fn(v : (String, String), settled : Bool) {
+    let _ = r.hear(v, settled, false, fn() { st[0] = st[0] + 1 }, fn() { st[1] = st[1] + 1 })
+  })
+  debug_assert(end == ("", "") && st == [1, 1], "the station started in the launch, the Drive node once: " + st[0].to_string() + ", " + st[1].to_string())
+  debug_assert(ls_fs_read_text(p.pion + "/electron-handoff-quarantine/ws_1-0123456789ab.json") == Some("{\"old\":1}"), "moved out")
+}
+
+test "electron handoff: old connection files held open past the time left: the moves stop at it, the rest kept to try again" {
+  let p0 = ho_setup("quarantine-deadline")
+  let inst = p0.electron + "/station/connector/instances"
+  for n in ["ws_2-0123456789ab.json", "ws_3-0123456789ab.json", "ws_4-0123456789ab.json"] {
+    let _ = fs_write_atomic(inst + "/" + n, "{\"old\":1}", mode_0600=true)
+  }
+  // (every connection file held open; 4 s left from the start)
+  let refuse = fn(src : String, dst : String) -> Int { if src.ends_with("-0123456789ab.json") { 16 } else { ls_fs_rename_dir(src, dst) } }
+  let t0 = handoff_now_ms()
+  let p = HandoffPlace::{ ..p0, until_ms: t0 + 4000L }
+  let journal = p.pion + "/electron-handoff.json"
+  let h = Handoff::new()
+  let ok = handoff_dirs(p, h, fn() { fs_write_atomic(journal, h.to_json(), mode_0600=true) }, HandoffHooks::{ pause_dir: "", stop_after: -1, rename: refuse })
+  let took = handoff_now_ms() - t0
+  debug_assert(ok && h.dirs_state == "committed" && h.instances.length() == 4 && h.reason == "quarantine-busy", "committed, all four kept to try again: " + h.to_json())
+  debug_assert(took < 5000L, "stopped at the time left, not 3 s for each: " + took.to_string() + " ms")
+  // (no time left: no move begun at all)
+  let q0 = ho_setup("deadline-passed")
+  let q = HandoffPlace::{ ..q0, until_ms: handoff_now_ms() - 1L }
+  let hq = Handoff::new()
+  let qj = q.pion + "/electron-handoff.json"
+  let _ = handoff_dirs(q, hq, fn() { fs_write_atomic(qj, hq.to_json(), mode_0600=true) }, HandoffHooks::none())
+  debug_assert(hq.dirs_state == "renaming" && ho_owner(q.electron + "/station") == "electron station" && !ls_fs_exists(q.pion + "/station"), "nothing moved after the time: " + hq.to_json())
+}
+
+test "electron handoff: what is said before the app's log begins is written once it does, in order, with when it was said" {
+  let e = EarlyLog::new(1000L)
+  e.say("handoff: from the journal: directories decide", 1004L)
+  e.say("handoff: synchronicity not moved (error 32)", 1250L)
+  let out : Array[String] = []
+  debug_assert(out.length() == 0, "nothing written before the log begins")
+  e.begin(fn(l : String) { out.push(l) })
+  e.say("handoff: tried again: directories committed", 3300L)
+  e.begin(fn(l : String) { out.push("again " + l) })
+  debug_assert(out == [
+    "[+4 ms, before the log began] handoff: from the journal: directories decide",
+    "[+250 ms, before the log began] handoff: synchronicity not moved (error 32)",
+    "handoff: tried again: directories committed",
+  ], "kept, then as said: " + out.join(" | "))
+}
+
+test "electron handoff: the tries wait for the app's log to begin, so the first try's lines come first; never past the quit or the time" {
+  // (A said before the log began, the log begun, then the tries' B: A once, B once, A first)
+  let out : Array[String] = []
+  let e = EarlyLog::new(0L)
+  e.say("A", 10L)
+  let begun = [false]
+  let clock = [0L]
+  let steps = [0]
+  handoff_wait_for(fn() { begun[0] }, fn() { false }, 120000L, fn() { clock[0] }, fn(ms : Int) {
+    clock[0] = clock[0] + ms.to_int64()
+    steps[0] = steps[0] + 1
+    // (the window up 200 ms on: the log begins)
+    if clock[0] >= 200L && !begun[0] {
+      e.begin(fn(l : String) { out.push(l) })
+      begun[0] = true
+    }
+  })
+  out.push("B")
+  debug_assert(out == ["[+10 ms, before the log began] A", "B"], "A then B, each once: " + out.join(" | "))
+  // (the quit, or the time up, ends the wait without the log)
+  let c2 = [0L]
+  handoff_wait_for(fn() { false }, fn() { c2[0] >= 100L }, 120000L, fn() { c2[0] }, fn(ms : Int) { c2[0] = c2[0] + ms.to_int64() })
+  debug_assert(c2[0] == 100L, "ends at the quit")
+  let c3 = [0L]
+  handoff_wait_for(fn() { false }, fn() { false }, 300L, fn() { c3[0] }, fn(ms : Int) { c3[0] = c3[0] + ms.to_int64() })
+  debug_assert(c3[0] == 300L, "ends at the time")
+}
+
+test "electron handoff: a window that draws no frame holds the tries at most HANDOFF_LOG_WAIT_MS" {
+  debug_assert(handoff_log_wait_until(1000L, 1200L) == 1200L + HANDOFF_LOG_WAIT_MS, "a few seconds from now")
+  debug_assert(handoff_log_wait_until(0L, HANDOFF_RETRY_WINDOW_MS - 10L) == HANDOFF_RETRY_WINDOW_MS, "never past the window")
+  let c = [0L]
+  handoff_wait_for(fn() { false }, fn() { false }, handoff_log_wait_until(0L, 0L), fn() { c[0] }, fn(ms : Int) { c[0] = c[0] + ms.to_int64() })
+  debug_assert(c[0] == HANDOFF_LOG_WAIT_MS, "no frame: the tries go on after " + c[0].to_string() + " ms")
+}
+

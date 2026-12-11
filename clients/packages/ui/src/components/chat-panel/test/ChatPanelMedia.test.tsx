@@ -478,7 +478,6 @@ describe("ChatPanel generated media", () => {
       name: "Downloading audio",
     });
     const pendingIcon = pendingButton.querySelector("svg");
-    expect(pendingIcon).toHaveClass("motion-safe:animate-spin");
     expect(pendingIcon?.outerHTML).not.toBe(downloadIconMarkup);
     expect(pendingButton).toHaveFocus();
     expect(pendingButton).not.toBeDisabled();

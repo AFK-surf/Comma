@@ -23,7 +23,8 @@ defmodule SalixIM.Triage.SlackEffectAdapter do
   @behaviour SalixIM.Triage.ProductEffectAdapter
 
   alias SalixIM.Triage.SourceSpeakerLabels
-  alias SalixIM.Triage.{ExpressionContext, ProductDecision}
+  alias SalixIM.Triage.ProductDecision
+  alias SalixIM.ExpressionContext
 
   alias SalixIM.Triage.SlackEffectAdapter.{
     EffectGuard,
@@ -122,6 +123,13 @@ defmodule SalixIM.Triage.SlackEffectAdapter do
     fn ->
       case port.triage_voice(group_id) do
         {:ok, voice} when voice in [:router, :triage] -> {:ok, voice, opts}
+        # The older Slack triage does not serve an AI colleague's Group
+        # (`SalixIM.ProviderConnects.get_slack_triage_authority/4`), so only an
+        # effect already in flight before the Group was marked `operator`
+        # comes here. The Router is its only voice, under its probation rules.
+        {:ok, voice} when voice in [:lead, :operator] -> {:ok, :router, opts}
+        # A paused AI colleague says nothing; the effect ends quietly.
+        {:ok, :paused} -> {:ok, :paused, opts}
         _unavailable -> {:error, :cmft_voice_unavailable, true}
       end
     end
@@ -154,6 +162,9 @@ defmodule SalixIM.Triage.SlackEffectAdapter do
 
           {:ok, :router, opts} ->
             RouterProposal.hand_off(claim, communication, nil, freshness_port, port_opts, opts)
+
+          {:ok, :paused, _opts} ->
+            stale_effect(claim, communication, :swarm_paused)
 
           {:error, _reason, _retryable?} = error ->
             error
@@ -300,6 +311,9 @@ defmodule SalixIM.Triage.SlackEffectAdapter do
                 port_opts,
                 opts
               )
+
+            {:ok, :paused, _opts} ->
+              stale_effect(claim, communication, :swarm_paused)
 
             {:error, _reason, _retryable?} = error ->
               error
@@ -648,7 +662,7 @@ defmodule SalixIM.Triage.SlackEffectAdapter.Freshness do
 
   alias SalixIM.Provider.Slack.ThreadRouteOwner
   alias SalixIM.{GroupDirectory, ProviderConnects}
-  alias SalixIM.Triage.ClickHouseReader
+  alias SalixIM.SlackMessageMirror.Reader
 
   @slack_ts ~r/\A[0-9]{1,12}\.[0-9]{1,6}\z/
 
@@ -656,7 +670,7 @@ defmodule SalixIM.Triage.SlackEffectAdapter.Freshness do
     group_directory = Keyword.get(opts, :group_directory, GroupDirectory)
     provider_connects = Keyword.get(opts, :provider_connects, ProviderConnects)
     route_owner = Keyword.get(opts, :route_owner, ThreadRouteOwner)
-    clickhouse_reader = Keyword.get(opts, :clickhouse_reader, ClickHouseReader.impl())
+    clickhouse_reader = Keyword.get(opts, :clickhouse_reader, Reader.impl())
     target = payload["target"] || %{}
     identity = payload["product_identity"] || %{}
     group_id = identity["project_salix_group_id"]

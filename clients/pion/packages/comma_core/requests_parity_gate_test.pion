@@ -18,7 +18,7 @@ fn rp_answer(id : String, seq : Int, question : String) -> String {
 fn rp_chat(history : String) -> FakeHost {
   let h = lv_host()
   h.cmd(CoreCmd::OpenChat("g_1", "t_run"))
-  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations/t_run/messages?limit=50", 200, "{\"data\":[" + history + "]}"), "history")
+  debug_assert(h.answer_detail("g_1", "t_run", "{\"data\":[" + history + "]}", kind="agent_task"), "history")
   h
 }
 
@@ -198,11 +198,13 @@ fn rp_cft(reply_status : String) -> String {
   ",\"cft\":{\"kind\":\"swarm\",\"org_name\":\"Acme\",\"swarm_name\":\"Support\",\"destination\":{\"provider\":\"slack\",\"chat_id\":\"C1\",\"thread_id\":\"T1\"},\"reply\":{\"status\":\"" + reply_status + "\",\"draft\":\"Draft reply\",\"published_content\":null,\"published_at\":null}}"
 }
 
+let RP_SENT : String = "{\"data\":[{\"id\":\"sr_1\",\"workspace\":{\"id\":\"ws_9\",\"name\":\"Mia's workspace\",\"owner\":{\"id\":\"u9\",\"name\":\"Mia\",\"email\":\"mia@example.com\"}},\"title\":\"Book a room\",\"content\":\"Please book a room\",\"status\":\"accepted\",\"decline_reason\":null,\"task_status\":\"done\",\"reply\":\"**Booked** room 4.\",\"created_at\":1719900000,\"decided_at\":1719900100,\"task_updated_at\":1719900200},{\"id\":\"sr_2\",\"workspace\":null,\"title\":\"Waiting\",\"content\":\"Still waiting\",\"status\":\"pending\",\"decline_reason\":null,\"task_status\":null,\"reply\":null,\"created_at\":1719900300}]}"
+
+// (the Inbox's requests are the current workspace's Requests page, watched by the sidebar, read whole)
 fn rp_inbox(first_page : String) -> FakeHost {
   let h = wx_host()
-  h.cmd(wx(ExtraCmd::Open("incoming_requests")))
-  debug_assert(h.respond("GET", RP_REQUESTS + "?status=all", 200, first_page), "the first page")
-  debug_assert(h.respond("GET", "/v1/comma/sent-task-requests?workspace_id=ws_1", 200, "{\"data\":[{\"id\":\"sr_1\",\"workspace\":{\"id\":\"ws_9\",\"name\":\"Mia's workspace\",\"owner\":{\"id\":\"u9\",\"name\":\"Mia\",\"email\":\"mia@example.com\"}},\"title\":\"Book a room\",\"content\":\"Please book a room\",\"status\":\"accepted\",\"decline_reason\":null,\"task_status\":\"done\",\"reply\":\"**Booked** room 4.\",\"created_at\":1719900000,\"decided_at\":1719900100,\"task_updated_at\":1719900200},{\"id\":\"sr_2\",\"workspace\":null,\"title\":\"Waiting\",\"content\":\"Still waiting\",\"status\":\"pending\",\"decline_reason\":null,\"task_status\":null,\"reply\":null,\"created_at\":1719900300}]}"), "the requests sent")
+  h.cmd(wx(ExtraCmd::RequestsWatch("")))
+  debug_assert(rq_page(h, incoming=first_page, sent=RP_SENT), "the page")
   h
 }
 
@@ -222,13 +224,13 @@ test "Inbox requests: a second page is read by its cursor and kept across a re-r
   debug_assert(rows.length() == 2 && rows[1].id == "rq_new" && rows[1].status == "pending" && !h.core.extra().incoming_requests_more, "the pending request shows; no more pages")
   // The first page read again does not drop what the second brought.
   h.cmd(wx(ExtraCmd::Open("incoming_requests")))
-  debug_assert(h.respond("GET", RP_REQUESTS + "?status=all", 200, "{\"data\":[" + rp_incoming("rq_old", "declined", "") + "],\"next_cursor\":\"cur_2\"}"), "the first page again")
+  debug_assert(rq_page(h, incoming="{\"data\":[" + rp_incoming("rq_old", "declined", "") + "],\"next_cursor\":\"cur_2\"}", sent=RP_SENT), "the first page again")
   let again = h.core.extra().incoming_requests.unwrap_or([])
   debug_assert(again.length() == 2 && again[1].id == "rq_new", "kept across the re-read")
   // A page asked with a cursor, answered after the list moved on to another cursor: dropped.
   h.cmd(wx(ExtraCmd::Open("incoming_requests")))
   h.cmd(wx(ExtraCmd::MoreTaskRequests))
-  debug_assert(h.respond("GET", RP_REQUESTS + "?status=all", 200, "{\"data\":[" + rp_incoming("rq_old", "declined", "") + "],\"next_cursor\":\"cur_9\"}"), "the list moved on")
+  debug_assert(rq_page(h, incoming="{\"data\":[" + rp_incoming("rq_old", "declined", "") + "],\"next_cursor\":\"cur_9\"}", sent=RP_SENT), "the list moved on")
   debug_assert(h.respond("GET", RP_REQUESTS + "?status=all&cursor=cur_2", 200, "{\"data\":[" + rp_incoming("rq_stale", "pending", "") + "],\"next_cursor\":null}"), "the stale page answered")
   let mut stale = false
   for r in h.core.extra().incoming_requests.unwrap_or([]) {
@@ -246,9 +248,11 @@ test "Inbox requests: accepted where chosen, the Task it became is told once; on
   h.cmd(wx(ExtraCmd::AcceptTaskRequestOn("rq_1", comma_protocol::AcceptPlace::PlaceCloud("claude-opus", ""))))
   debug_assert(wx_body(h, "POST", accept) == "{\"to\":\"task\",\"model\":{\"kind\":\"catalog\",\"model\":\"claude-opus\",\"allow_paid\":true}}", "the placement: " + wx_body(h, "POST", accept))
   debug_assert(h.respond("POST", accept, 200, rp_incoming("rq_1", "accepted", "", task="{\"id\":\"t1\",\"group_id\":\"g_1\"}")), "accepted")
+  // (`change`: the accept is done once the page it reads again is; before: at its answer)
+  debug_assert(h.has_request("GET", RP_REQUESTS + "?status=all") && h.core.extra().busy.contains("task_request:rq_1") && h.core.extra().request_accepted("task_request:rq_1") is None, "the requests read again first")
+  debug_assert(rq_page(h, incoming="{\"data\":[" + rp_incoming("rq_1", "accepted", "", task="{\"id\":\"t1\",\"group_id\":\"g_1\"}") + "," + rp_incoming("rq_2", "pending", "") + "]}", sent=RP_SENT), "read again")
   let x = h.core.extra()
-  debug_assert(x.accepted_task == Some(("rq_1", "g_1", "t1")) && x.accepted_count == 1 && !x.busy.contains("task_request:rq_1"), "the Task it became, told once")
-  debug_assert(h.has_request("GET", RP_REQUESTS + "?status=all"), "the requests read again")
+  debug_assert(x.request_accepted("task_request:rq_1") == Some(("rq_1", "g_1", "t1")) && !x.busy.contains("task_request:rq_1"), "the Task it became, told once")
   // The bodies of the other placements.
   debug_assert(comma_protocol::encode(comma_protocol::accept_task_request_body_on(comma_protocol::AcceptPlace::PlaceDefault, true)) == "{\"to\":\"task\"}", "the workspace's default names no place")
   debug_assert(comma_protocol::encode(comma_protocol::accept_task_request_body_on(comma_protocol::AcceptPlace::PlaceCloudImplicit, true)) == "{\"to\":\"task\",\"runs_on\":{\"kind\":\"salix\"}}", "personal implicit built-in sends runs_on salix without model")
@@ -258,22 +262,23 @@ test "Inbox requests: accepted where chosen, the Task it became is told once; on
   // 409: the sender withdrew it first. 500: it failed. Each is its request's refusal; no Task is told.
   h.cmd(wx(ExtraCmd::AcceptTaskRequestOn("rq_2", comma_protocol::AcceptPlace::PlaceDefault)))
   debug_assert(h.respond("POST", RP_REQUESTS + "/rq_2/accept", 409, "{\"error\":{\"code\":\"task_request_closed\"}}"), "closed first")
-  debug_assert(h.core.extra().failed == Some(("task_request:rq_2", "task_request_closed")) && h.core.extra().accepted_count == 1, "no longer waiting; nothing opened")
+  debug_assert(h.core.extra().request_failed("task_request:rq_2") == Some("task_request_closed") && h.core.extra().request_accepted("task_request:rq_2") is None, "no longer waiting; nothing opened")
   h.cmd(wx(ExtraCmd::DeclineTaskRequest("rq_2", "")))
   debug_assert(wx_body(h, "POST", RP_REQUESTS + "/rq_2/decline") == "{}" && h.respond("POST", RP_REQUESTS + "/rq_2/decline", 500, "{\"error\":{\"code\":\"server_error\"}}"), "declined with no reason; failed")
-  debug_assert(h.core.extra().failed == Some(("task_request:rq_2", "server_error")), "the failure is its request's")
+  debug_assert(h.core.extra().request_failed("task_request:rq_2") == Some("server_error"), "the failure is its request's")
   // A request the person sent: withdrawn while it waits, hidden once decided; the list is read again after each.
   h.cmd(wx(ExtraCmd::WithdrawSentRequest("sr_2")))
   debug_assert(h.respond("POST", "/v1/comma/sent-task-requests/sr_2/withdraw?workspace_id=ws_1", 200, "{\"id\":\"sr_2\",\"workspace\":null,\"title\":\"Waiting\",\"content\":\"Still waiting\",\"status\":\"withdrawn\",\"decline_reason\":null,\"task_status\":null,\"reply\":null,\"created_at\":1719900300}"), "withdrawn")
-  debug_assert(h.respond("GET", "/v1/comma/sent-task-requests?workspace_id=ws_1", 200, "{\"data\":[]}"), "the sent requests read again")
+  debug_assert(rq_page(h), "the page read again")
   h.cmd(wx(ExtraCmd::HideSentRequest("sr_1")))
   debug_assert(h.respond("DELETE", "/v1/comma/sent-task-requests/sr_1?workspace_id=ws_1", 200, "{\"hidden\":true}"), "hidden")
-  debug_assert(h.has_request("GET", "/v1/comma/sent-task-requests?workspace_id=ws_1") && !h.core.extra().busy.contains("sent_request:sr_1"), "read again after the change")
+  debug_assert(h.has_request("GET", "/v1/comma/sent-task-requests?workspace_id=ws_1") && h.core.extra().busy.contains("sent_request:sr_1"), "read again after the change, done once read")
+  debug_assert(rq_page(h) && !h.core.extra().busy.contains("sent_request:sr_1"), "done")
   // Sender lifecycle PATCH (complete/cancel/archive) and recipient incoming archive POST.
   h.cmd(wx(ExtraCmd::UpdateSentRequest("sr_1", "cancel")))
   debug_assert(wx_body(h, "PATCH", "/v1/comma/sent-task-requests/sr_1?workspace_id=ws_1") == "{\"action\":\"cancel\"}", "updateSent body")
   debug_assert(h.respond("PATCH", "/v1/comma/sent-task-requests/sr_1?workspace_id=ws_1", 200, "{\"id\":\"sr_1\",\"workspace\":null,\"title\":\"Book a room\",\"content\":\"Please book a room\",\"status\":\"accepted\",\"sender_status\":\"cancelled\",\"decline_reason\":null,\"task_status\":\"cancelled\",\"reply\":null,\"created_at\":1719900000}"), "cancelled")
-  debug_assert(h.respond("GET", "/v1/comma/sent-task-requests?workspace_id=ws_1", 200, "{\"data\":[]}"), "sent re-read after updateSent")
+  debug_assert(rq_page(h), "the page re-read after updateSent")
   h.cmd(wx(ExtraCmd::ArchiveIncomingRequest("rq_2")))
   debug_assert(h.respond("POST", RP_REQUESTS + "/rq_2/archive", 200, rp_incoming("rq_2", "declined", "")), "archived incoming")
   debug_assert(h.has_request("GET", RP_REQUESTS + "?status=all"), "incoming re-read after archive")
@@ -286,7 +291,7 @@ test "Inbox requests: archiving a paginated incoming request drops it from incom
   debug_assert(h.core.extra().incoming_requests.unwrap_or([]).length() == 2, "page 1 and page 2 shown")
   h.cmd(wx(ExtraCmd::ArchiveIncomingRequest("rq_p2")))
   debug_assert(h.respond("POST", RP_REQUESTS + "/rq_p2/archive", 200, rp_incoming("rq_p2", "declined", "")), "archived page 2 request")
-  debug_assert(h.respond("GET", RP_REQUESTS + "?status=all", 200, "{\"data\":[" + rp_incoming("rq_p1", "pending", "") + "],\"next_cursor\":null}"), "page 1 re-read")
+  debug_assert(rq_page(h, incoming="{\"data\":[" + rp_incoming("rq_p1", "pending", "") + "],\"next_cursor\":null}"), "page 1 re-read")
   let rows = h.core.extra().incoming_requests.unwrap_or([])
   debug_assert(rows.length() == 1 && rows[0].id == "rq_p1", "archived paginated incoming request stays gone after re-read")
 }
@@ -307,16 +312,19 @@ test "Inbox requests: a Comma for Teams request's source and held reply are read
   debug_assert(wx_body(h, "POST", publish) == "{\"content\":\"Edited reply\"}" && h.core.extra().busy.contains("cft_reply:rq_cft"), "the edited draft, once")
   h.cmd(wx(ExtraCmd::ReplyCftRequest("rq_cft", comma_protocol::CftReplyAction::Publish(Some("twice")))))
   debug_assert(lv_count(h, "POST", publish) == 1, "not published twice while one is under way")
-  // 409: a publish is already under way elsewhere: refused, and the request read again as the server has it.
+  // 409: a publish is already under way elsewhere: refused; the request (on the first page, no extra) is read again
+  // with its page, then the refusal is said (`cftReply`'s `tapError` :779-792).
   debug_assert(h.respond("POST", publish, 409, "{\"error\":{\"code\":\"cft_reply_in_flight\"}}"), "in flight")
-  debug_assert(h.core.extra().failed == Some(("cft_reply:rq_cft", "cft_reply_in_flight")), "its refusal")
-  debug_assert(h.respond("GET", RP_REQUESTS + "?status=all", 200, "{\"data\":[" + rp_incoming("rq_cft", "accepted", rp_cft("publish_uncertain")) + "]}"), "read again")
+  debug_assert(h.core.extra().failed == None && h.core.extra().busy.contains("cft_reply:rq_cft"), "the page read first")
+  debug_assert(rq_page(h, incoming="{\"data\":[" + rp_incoming("rq_cft", "accepted", rp_cft("publish_uncertain")) + "]}"), "read again")
+  debug_assert(h.core.extra().request_failed("cft_reply:rq_cft") == Some("cft_reply_in_flight"), "its refusal")
   // Its arrival not known: confirmed.
   h.cmd(wx(ExtraCmd::ReplyCftRequest("rq_cft", comma_protocol::CftReplyAction::Confirm)))
   debug_assert(lv_count(h, "POST", publish) == 2 && comma_protocol::encode(comma_protocol::cft_reply_body(comma_protocol::CftReplyAction::Confirm)) == "{\"confirm_posted\":true}", "confirmed on the publish path")
   debug_assert(h.respond("POST", publish, 200, rp_incoming("rq_cft", "accepted", rp_cft("published_confirmed"))), "confirmed")
+  debug_assert(rq_page(h, incoming="{\"data\":[" + rp_incoming("rq_cft", "accepted", rp_cft("published_confirmed")) + "]}"), "read again")
   let after = h.core.extra().incoming_requests.unwrap_or([])[0]
-  debug_assert(match after.cft { Some(c) => match c.reply { Some(p) => p.status == "published_confirmed"; None => false }; None => false }, "the answer is the request as it now stands")
+  debug_assert(match after.cft { Some(c) => match c.reply { Some(p) => p.status == "published_confirmed"; None => false }; None => false }, "the request as the page now reads it")
   // Kept back: the suppress path, an empty body. A draft published as it stands sends no content.
   debug_assert(comma_protocol::cft_reply_path("ws_1", "rq_cft", comma_protocol::cft_reply_endpoint(comma_protocol::CftReplyAction::Suppress)) == RP_REQUESTS + "/rq_cft/cft-reply/suppress", "the suppress path")
   debug_assert(comma_protocol::encode(comma_protocol::cft_reply_body(comma_protocol::CftReplyAction::Suppress)) == "{}" && comma_protocol::encode(comma_protocol::cft_reply_body(comma_protocol::CftReplyAction::Publish(None))) == "{}", "no content unless edited")

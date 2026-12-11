@@ -1,0 +1,22 @@
+test "local hold: every code the host says is told as one of three kinds, and one not known as needing help" {
+  let k = fn(c : String) { local_hold_kind_of(c) }
+  debug_assert(k("") == (LocalHoldKind::HoldNone, true), "none")
+  for c in ["deferred:synch-held", "deferred:station-held", "deferred:rename-busy", "deferred:save-busy", "deferred:quarantine-busy"] {
+    debug_assert(k(c) == (LocalHoldKind::HoldWaitOld, true), "a restart ends the old program: " + c)
+  }
+  for c in ["deferred:rename", "deferred:unreadable", "deferred:save", "deferred:plan", "deferred:lock-unknown", "deferred:connector-job"] {
+    debug_assert(k(c) == (LocalHoldKind::HoldWaitRead, true), "tried again each launch: " + c)
+  }
+  for c in ["deferred:quarantine", "deferred:rename-denied", "conflict", "halted:both", "halted:lost", "halted:recreated", "halted:placeholder", "halted:recheck", "halted:journal"] {
+    debug_assert(k(c) == (LocalHoldKind::HoldNeedsHelp, true), "a person: " + c)
+  }
+  // (a code added to the host and not written here: needing help, never one said to recover by itself; and said unknown)
+  for c in ["deferred:new-reason", "halted:new", "loser", "anything"] {
+    debug_assert(k(c) == (LocalHoldKind::HoldNeedsHelp, false), "not known: " + c)
+  }
+  debug_assert(local_hold_copies(LocalHoldKind::HoldWaitRead) && local_hold_copies(LocalHoldKind::HoldNeedsHelp) && !local_hold_copies(LocalHoldKind::HoldWaitOld), "who offers the details")
+  let d = local_hold_diagnostics("deferred:quarantine", "", "2.0.0-pion.1", "1796900000000")
+  debug_assert(d.contains("station: needs-help (deferred:quarantine)") && d.contains("drive: none ()") && d.contains("2.0.0-pion.1") && d.contains("1796900000000"), "the details: " + d)
+  // (the station alone held: words of the Agents alone; both held: Drive's local sync too)
+  debug_assert(local_hold_keys("halted:both", drive=false).1 == "local_hold_needs_help_station_body" && local_hold_keys("halted:both").1 == "local_hold_needs_help_body", "the two words")
+}

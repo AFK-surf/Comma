@@ -46,6 +46,8 @@ defmodule SalixAgent.ModelsTest do
 
     listed_ids = MapSet.new(Models.listed(as_of), & &1["id"])
     assert MapSet.member?(listed_ids, "gpt-6.1-sol")
+    assert MapSet.member?(listed_ids, "gpt-6.2-astra")
+    assert MapSet.member?(listed_ids, "gpt-6.2-sol")
     assert MapSet.member?(listed_ids, "claude-opus-5-5")
     assert MapSet.member?(listed_ids, "gemini-4-neon")
     refute MapSet.member?(listed_ids, "gpt-5.6-sol")
@@ -58,14 +60,26 @@ defmodule SalixAgent.ModelsTest do
     annotated = Map.new(Models.with_listed(Models.list(), as_of), &{&1["id"], &1["listed"]})
     assert map_size(annotated) == length(Models.list())
     assert annotated["gpt-6.1-sol"] == true
+    assert annotated["gpt-6.2-astra"] == true
+    assert annotated["gpt-6.2-sol"] == true
     assert annotated["gpt-terra-latest"] == true
     assert annotated["gpt-4o"] == false
     assert annotated["o1-pro"] == false
 
     # Crossing past the latest snapshot release_date + 3 months keeps the true cutoff
     # rather than rolling back and resurfacing older models overnight.
-    assert Enum.map(Models.listed(~D[2027-02-18]), & &1["id"]) == ["gemini-4-neon"]
-    assert Models.listed(~D[2027-02-19]) == []
-    assert Enum.all?(Models.with_listed(Models.list(), ~D[2027-02-19]), &(&1["listed"] == false))
+    latest =
+      Models.list()
+      |> Enum.map(& &1["release_date"])
+      |> Enum.filter(&is_binary/1)
+      |> Enum.max()
+      |> Date.from_iso8601!()
+
+    boundary = Date.shift(latest, month: 3)
+    past = Date.add(boundary, 1)
+    assert Models.listed(boundary) != []
+    assert Enum.all?(Models.listed(boundary), &(&1["release_date"] == Date.to_iso8601(latest)))
+    assert Models.listed(past) == []
+    assert Enum.all?(Models.with_listed(Models.list(), past), &(&1["listed"] == false))
   end
 end

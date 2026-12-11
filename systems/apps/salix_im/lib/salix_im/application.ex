@@ -119,7 +119,7 @@ defmodule SalixIM.Application do
 
   defp slack_triage_clickhouse_patrol_children do
     case {
-      SystemsRuntime.get_env(:salix_im, :slack_triage_clickhouse_reader_mod),
+      SystemsRuntime.get_env(:salix_im, :slack_message_mirror_reader_mod),
       SystemsRuntime.get_env(:salix_im, :slack_triage_clickhouse_patrol, false)
     } do
       {reader, opts} when is_atom(reader) and is_list(opts) ->

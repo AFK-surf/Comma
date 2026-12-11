@@ -89,7 +89,7 @@ test "live e2e: Home resolves the Router chat after the workspace is made, then 
   let v = h.core.home_chat()
   debug_assert(v.status == "ready" && v.conversation_id == Some("r_1") && v.queued == 0 && !v.kept, "ready")
   // The chat opened (history + events) and the held words went as a message.
-  debug_assert(h.has_request("GET", "/v1/comma/groups/g_1/conversations/r_1/messages?limit=50"), "history")
+  // (a user chat's history comes on its stream)
   debug_assert(h.stream_open("/v1/comma/groups/g_1/conversations/r_1/events"), "events stream")
   let body = lv_body(h, "POST", "/v1/comma/groups/g_1/conversations/r_1/messages?message_limit=24")
   debug_assert(body.contains("\"text\":\"plan my week\""), body)
@@ -167,7 +167,7 @@ test "live e2e: the Inbox's rows, read and unread marks, deletion until the next
   debug_assert(lv_unread(h, "g_1:t_run") == Some(true), "marked unread")
   h.cmd(CoreCmd::OpenInboxItem("g_1:t_run"))
   debug_assert(lv_unread(h, "g_1:t_run") == Some(false), "opening clears the dot")
-  debug_assert(h.has_request("GET", "/v1/comma/groups/g_1/conversations/t_run/messages"), "and opens the Task")
+  debug_assert(h.has_request("GET", "/v1/comma/groups/g_1/conversations/t_run"), "and opens the Task")
   h.cmd(CoreCmd::DeleteInboxItems(["g_1:c_chat"].to_imm()))
   debug_assert(lv_item(h, "g_1:c_chat").is_none(), "deleted")
   // The server says the list changed: the deleted row comes back once it updated, the seen Task is unread again.
@@ -198,6 +198,77 @@ test "live e2e: the Inbox reads its next page once, and its rows join" {
   debug_assert(v.items.length() == 4 && !v.has_more && !v.loading_more, "joined; no more")
 }
 
+// (Tasks `ids` as a page of the list, newest change first, with its next page's cursor if any)
+fn lv_page(ids : Array[String], cursor : Option[String]) -> String {
+  let rows : Array[String] = []
+  for i, id in ids {
+    rows.push(lv_task(id, "agent_task", "active", 1000 - i))
+  }
+  "{\"data\":[" + rows.join(",") + "]" + (match cursor {
+    Some(c) => ",\"has_more\":true,\"next_cursor\":\"" + c + "\""
+    None => ""
+  }) + "}"
+}
+
+test "live e2e: the Inbox's next page stays when the list's first page is read again, as Electron keeps it" {
+  let first : Array[String] = []
+  for i in 0..<50 {
+    first.push("t_" + i.to_string())
+  }
+  let h = lv_host_with(lv_page(first, Some("cur_2")))
+  h.cmd(CoreCmd::LoadMoreInbox)
+  // (a page 2 that has two Tasks of page 1 again: they leave page 1 and go where page 2 has them)
+  let more = lv_page(["t_50", "t_51", "t_49", "t_52", "t_10"], Some("cur_3"))
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations?archive=include&limit=50&cursor=cur_2", 200, more), "page 2")
+  // An Agent works: the stream says the list changed, and its first page is read again.
+  let again : Array[String] = ["t_new"]
+  for i in 0..<49 {
+    again.push("t_" + i.to_string())
+  }
+  debug_assert(h.stream_push("/v1/comma/groups/g_1/conversations/events", "data: {\"type\":\"conversation_list_invalidated\",\"group_id\":\"g_1\",\"kind\":\"agent_task\",\"version\":\"v2\"}\n\n"), "list event")
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations?archive=include&limit=50", 200, lv_page(again, Some("cur_2b"))), "first page read again")
+  // `refreshed(appended([page 1], page 2), page 1')` (tasks.ts): page 1' whole, then page 2 without page 1's Tasks.
+  let want = again.copy()
+  for id in ["t_50", "t_51", "t_49", "t_52"] {
+    want.push(id)
+  }
+  let got : Array[String] = []
+  for t in h.core.tasks.items {
+    got.push(t.id)
+  }
+  debug_assert(got == want, "page 2 kept in Electron's order: \{got.join(",")}")
+  debug_assert(h.core.tasks.next_cursor == Some("cur_3") && h.core.inbox().has_more, "the cursor is page 2's")
+}
+
+test "live e2e: an Inbox page asked before the list was read again is dropped when it comes late" {
+  let h = lv_host_with(lv_page(["a"], Some("old")))
+  h.cmd(CoreCmd::LoadMoreInbox)
+  debug_assert(h.stream_push("/v1/comma/groups/g_1/conversations/events", "data: {\"type\":\"conversation_list_invalidated\",\"group_id\":\"g_1\",\"kind\":\"agent_task\",\"version\":\"v2\"}\n\n"), "list event")
+  let path = "/v1/comma/groups/g_1/conversations?archive=include&limit=50"
+  let mut answered = false
+  for req in h.waiting() {
+    if req.req.path == path {
+      h.answer_id(req.id, 200, [], lv_page(["b"], Some("new")).to_bytes())
+      answered = true
+      break
+    }
+  }
+  debug_assert(answered, "first page read again")
+  debug_assert(h.respond("GET", path + "&cursor=old", 200, lv_page(["stale"], None)), "the old page 2 answers late")
+  debug_assert(h.core.tasks.items.length() == 1 && h.core.tasks.next_cursor == Some("new") && !h.core.inbox().loading_more, "rows=\{h.core.tasks.items.length()} cursor=\{h.core.tasks.next_cursor.unwrap_or("none")}")
+}
+
+test "live e2e: an Inbox page saying there is more without its cursor changes nothing and is said" {
+  let h = lv_host_with(lv_page(["a"], Some("old")))
+  h.cmd(CoreCmd::LoadMoreInbox)
+  let path = "/v1/comma/groups/g_1/conversations?archive=include&limit=50"
+  debug_assert(h.respond("GET", path + "&cursor=old", 200, "{\"data\":[],\"has_more\":true}"), "a page without its cursor")
+  debug_assert(h.core.inbox().more_error is Some(_) && !h.core.inbox().loading_more && h.core.tasks.next_cursor == Some("old"), "said, cursor kept")
+  debug_assert(h.stream_push("/v1/comma/groups/g_1/conversations/events", "data: {\"type\":\"conversation_list_invalidated\",\"group_id\":\"g_1\",\"kind\":\"agent_task\",\"version\":\"v2\"}\n\n"), "list event")
+  debug_assert(h.respond("GET", path, 200, lv_page(["b"], Some("new"))), "first page read again")
+  debug_assert(h.core.inbox().has_more && h.core.tasks.next_cursor == Some("new"), "pages again after the refresh")
+}
+
 // --- Cards -----------------------------------------------------------------------------------------------------------
 
 let LV_QUESTION : String = "{\"message_id\":\"m_q\",\"seq\":2,\"kind\":\"message\",\"actor_type\":\"agent\",\"agent_id\":\"ag_1\",\"content\":[{\"type\":\"text\",\"text\":\"One thing\"},{\"type\":\"question\",\"prompt\":\"Ship it?\",\"choices\":[{\"id\":\"now\",\"label\":\"Now\",\"reply\":\"Ship it now.\"},{\"id\":\"later\",\"label\":\"Later\"}]},{\"type\":\"dynamic_ui\",\"summary\":\"3 trains\",\"ui_ref\":\"ui_1\",\"blob_ref\":{\"kind\":\"blob\",\"uuid\":\"0123456789abcdef0123456789abcdef\",\"hash\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"size\":10}}]}"
@@ -205,7 +276,7 @@ let LV_QUESTION : String = "{\"message_id\":\"m_q\",\"seq\":2,\"kind\":\"message
 fn lv_chat_with_card() -> FakeHost {
   let h = lv_host()
   h.cmd(CoreCmd::OpenChat("g_1", "t_run"))
-  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations/t_run/messages?limit=50", 200, "{\"data\":[" + lv_text_msg("m_1", 1, "user", "hi") + "," + LV_QUESTION + "]}"), "history")
+  debug_assert(h.answer_detail("g_1", "t_run", "{\"data\":[" + lv_text_msg("m_1", 1, "user", "hi") + "," + LV_QUESTION + "]}", kind="agent_task"), "history")
   h
 }
 
@@ -335,7 +406,7 @@ test "live e2e: a new Task is made once under its key, listed again and opened b
   }
   debug_assert(h.has_request("GET", "/v1/comma/groups/g_1/conversations?archive=include"), "the list is read again")
   h.cmd(CoreCmd::OpenTask("t_new"))
-  debug_assert(h.has_request("GET", "/v1/comma/groups/g_1/conversations/t_new/messages"), "opened before the list has it")
+  debug_assert(h.has_request("GET", "/v1/comma/groups/g_1/conversations/t_new"), "opened before the list has it")
   // A refusal says why in the server's words; a billing refusal, its reason.
   h.cmd(CoreCmd::StartTask("new-task-2", "deploy"))
   debug_assert(h.respond("POST", "/v1/comma/workspaces/ws_1/tasks", 422, "{\"error\":\"refused\",\"message\":\"That model is not allowed here.\"}"), "refused")
@@ -407,15 +478,15 @@ test "live e2e: Plugins read the catalog, install with a sign-in page, uninstall
   let v = h.core.plugins()
   debug_assert(v.plugins.length() == 2 && v.error.is_none() && v.mcp_servers.length() == 1, "shown")
   debug_assert(h.store.get("acct:u_1:plugins:ws_1").is_some(), "the catalog is kept")
-  h.cmd(CoreCmd::SetPluginEnabled("github", true))
-  h.cmd(CoreCmd::SetPluginEnabled("github", true))
+  h.cmd(CoreCmd::InstallPlugin(plugin_ask("ws_1", "github")))
+  h.cmd(CoreCmd::InstallPlugin(plugin_ask("ws_1", "github")))
   debug_assert(lv_count(h, "POST", "/v1/comma/workspaces/ws_1/plugins/github/install") == 1, "one install in flight")
   debug_assert(lv_body(h, "POST", "/v1/comma/workspaces/ws_1/plugins/github/install") == "{\"contract\":\"unified_v1\"}", "install body")
   debug_assert(h.core.plugins().plugins[0].activity == "installing", "installing")
   debug_assert(h.respond("POST", "/v1/comma/workspaces/ws_1/plugins/github/install", 200, "{\"plugin\":" + lv_plugin("github", true) + ",\"authorization\":{\"authorizationUrl\":\"https://github.example/auth\",\"state\":\"st\"}}"), "installed")
   let after = h.core.plugins()
   debug_assert(after.plugins[0].plugin.installed && after.authorization == Some(("github", "https://github.example/auth")), "the page to sign in")
-  h.cmd(CoreCmd::SetPluginEnabled("linear", false))
+  h.cmd(CoreCmd::UninstallPlugin("ws_1", "linear"))
   debug_assert(h.respond("DELETE", "/v1/comma/workspaces/ws_1/plugins/linear", 200, lv_plugin("linear", false)), "uninstalled")
   debug_assert(!h.core.plugins().plugins[1].plugin.installed, "off")
 }

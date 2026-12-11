@@ -53,7 +53,7 @@ defmodule SalixAgent.LoopsAgentOutageTest do
     SystemsRuntime.PersistentTerm.put({OwnerProbe, :test}, self())
     SalixAgent.TestSupport.configure_control_fixtures!()
     if SystemsRuntime.Proc.whereis(Fake), do: Fake.reset(), else: start_supervised!(Fake)
-    Repo.query!("TRUNCATE agent_loops, agent_loop_acks")
+    Repo.query!("WITH _a AS (DELETE FROM agent_loop_acks) DELETE FROM agent_loops")
 
     on_exit(fn ->
       SystemsClock.take_over(keep_journal: true)

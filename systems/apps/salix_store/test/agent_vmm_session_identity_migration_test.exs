@@ -8,9 +8,29 @@ defmodule SalixStore.AgentVMMSessionIdentityMigrationTest do
   setup do
     ensure_current_schema!()
 
-    Repo.query!(
-      "TRUNCATE agent_vmm_sessions, compute_runtime_instances, compute_workloads, compute_allocations, compute_provider_bindings, compute_environments, compute_pools, agent_vmm_registrations CASCADE"
-    )
+    Repo.query!("""
+    DO $$
+    BEGIN
+      DELETE FROM agent_vmm_registration_observations;
+      DELETE FROM agent_vmm_sessions;
+      DELETE FROM agent_vmm_registrations;
+      DELETE FROM coding_sandbox_attachments;
+      DELETE FROM compute_commands;
+      DELETE FROM compute_grants;
+      DELETE FROM compute_runtime_inputs;
+      DELETE FROM compute_runtime_instances;
+      DELETE FROM external_worker_bindings;
+      DELETE FROM external_worker_operations;
+      DELETE FROM service_routes;
+      DELETE FROM service_exports;
+      DELETE FROM service_imports;
+      DELETE FROM compute_workloads;
+      DELETE FROM compute_allocations;
+      DELETE FROM compute_provider_bindings;
+      DELETE FROM compute_environments;
+      DELETE FROM compute_pools;
+    END $$;
+    """)
 
     on_exit(fn -> ensure_current_schema!() end)
     :ok

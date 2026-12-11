@@ -1,11 +1,6 @@
 # CommaCore
 
-Swift 6 transport, authentication, and conversation state for the native Apple apps.
-Foundation URLSession and Security Keychain provide HTTP and credential custody.
-The package has no third-party runtime dependencies.
-
-`Transport.swift` holds the incremental SSE codec. It bounds frames and queues before
-event publication and keeps exact-connection cancellation.
+The native Apple core keeps credentials in Keychain and bounds SSE frames and queues before publication.
 
 Run tests from the repository root:
 

@@ -301,7 +301,8 @@ export function servableRoute(
   sources: ModelCatalog["sources"] | undefined
 ): { model: string; protocol: ModelProtocol } | undefined {
   if (account.source !== "custom") {
-    const route = model.routes[account.source];
+    const listedOnly = !model.routes[account.source];
+    const route = model.routes[account.source] ?? model.listed_routes?.[account.source];
     if (!route) return undefined;
     // A plan's requests keep one wire protocol; one that does not speak
     // Responses cannot run a Responses-only model, as on GitHub Copilot.
@@ -315,12 +316,54 @@ export function servableRoute(
     const own = wireProtocols[account.connection?.protocol ?? ""];
     if (sources?.[account.source]?.endpoint_required && own && own !== route.protocol)
       return undefined;
-    return route;
+    // Additive-only: baseline `routes` stay servable; a `listed_routes` entry
+    // requires a subscription account whose discovered `models` includes it.
+    if (!listedOnly) return route;
+    if (!isSubscription(account)) return undefined;
+    const listed = account.models ?? [];
+    if (listed.length === 0) return undefined;
+    const key = modelKey(route.model);
+    return listed.some((id) => id === route.model || modelKey(id) === key)
+      ? route
+      : undefined;
   }
   const protocol = wireProtocols[account.connection?.protocol ?? ""];
   return protocol && account.models?.includes(model.id)
     ? { model: model.id, protocol }
     : undefined;
+}
+
+/**
+ * What a model is, however a source spells it: the server's shared logic (systems/profiles `model_key`). A router's
+ * `vendor/` prefix, a Vertex `@date`, a Bedrock region and `-v1:0` and a release date do not make another model.
+ */
+export function modelKey(spelled: string): string {
+  const id = spelled.trim().toLowerCase();
+  const at = id.indexOf("[");
+  const context = at >= 0 ? id.slice(at) : "";
+  let m = (at >= 0 ? id.slice(0, at) : id).split("/").pop() ?? "";
+  m = m.split("@")[0] ?? "";
+  for (;;) {
+    const dot = m.indexOf(".");
+    if (dot < 0) break;
+    const head = m.slice(0, dot);
+    const rest = m.slice(dot + 1);
+    if (!/^[a-z]+$/.test(head) || rest === "") break;
+    m = rest;
+  }
+  const v = m.lastIndexOf("-v");
+  if (v >= 0 && /^\d+:\d+$/.test(m.slice(v + 2))) m = m.slice(0, v);
+  const parts = m.split("-");
+  const n = parts.length;
+  if (n > 1 && /^\d{8}$/.test(parts[n - 1] ?? "")) m = parts.slice(0, n - 1).join("-");
+  else if (
+    n > 3 &&
+    /^\d{4}$/.test(parts[n - 3] ?? "") &&
+    /^\d{2}$/.test(parts[n - 2] ?? "") &&
+    /^\d{2}$/.test(parts[n - 1] ?? "")
+  )
+    m = parts.slice(0, n - 3).join("-");
+  return m + context;
 }
 
 /** Whether an Agent's requests can run on this profile: it is on and, for a subscription, signed in. */

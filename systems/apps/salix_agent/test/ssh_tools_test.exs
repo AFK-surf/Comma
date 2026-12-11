@@ -19,8 +19,7 @@ defmodule SalixAgent.SSHToolsTest do
     # behavior here so a real SSH connection exercises the callback boundary.
     def get(key, opts) do
       task = SystemsRuntime.Task.async(fn -> S3.Fake.get(key, opts) end)
-      {:ok, result} = SystemsRuntime.Task.yield(task, 5_000)
-      result
+      SystemsRuntime.Task.await(task, :infinity)
     end
 
     defdelegate put(key, body, opts), to: S3.Fake
@@ -590,7 +589,11 @@ defmodule SalixAgent.SSHToolsTest do
        %{ctx: ctx, root: root} do
     server = daemon(ctx, root)
     first = open!(ctx, server)
-    assert_receive {:auth_attempt, _}
+
+    SystemsRuntime.Proc.receive do
+      {:auth_attempt, _} -> :ok
+    end
+
     assert {:ok, _} = decode(SSH.close(%{"ssh_session_id" => first["ssh_session_id"]}, ctx))
     original = first["host_key"]["fingerprint"]
 
@@ -827,7 +830,11 @@ defmodule SalixAgent.SSHToolsTest do
     session = session_pid(ctx, id)
     ref = SystemsRuntime.Proc.monitor(session)
     :ok = Fleet.stop_session_actors(ctx.agent_id)
-    assert_receive {:DOWN, ^ref, :process, ^session, _}
+
+    SystemsRuntime.Proc.receive do
+      {:DOWN, ^ref, :process, ^session, _} -> :ok
+    end
+
     refute SystemsRuntime.Proc.alive?(actor)
 
     assert {:error, %{"code" => "ssh_session_not_found"}} =
@@ -1086,17 +1093,25 @@ defmodule SalixAgent.SSHToolsTest do
   defp start_peer!(args) do
     exe = Path.join(:code.priv_dir(:salix_agent), "tailcat_testpeer")
     source = Path.expand("../../../tailcat-gateway", __DIR__)
-    {_, 0} = System.cmd("make", ["-s", "-C", source, "testpeer", "TESTPEER=" <> exe])
+    key = {:salix_agent_tailcat_testpeer_built, exe}
 
-    port = Port.open({:spawn_executable, exe}, [:binary, {:line, 65_536}, args: args])
+    unless SystemsRuntime.PersistentTerm.get(key, false) and File.exists?(exe) do
+      {_, 0} = System.cmd("make", ["-s", "-C", source, "testpeer", "TESTPEER=" <> exe])
+      SystemsRuntime.PersistentTerm.put(key, true)
+    end
+
+    port =
+      Port.open({:spawn_executable, exe}, [:binary, :exit_status, {:line, 65_536}, args: args])
+
     on_exit(fn -> if Port.info(port), do: Port.close(port) end)
 
     SystemsRuntime.Proc.receive do
       {^port, {:data, {:eol, line}}} ->
         %{"address" => address, "derp_map_url" => url, "node_key" => key} = Jason.decode!(line)
         %{address: address, derp_map_url: url, node_key: key}
-    after
-      15_000 -> flunk("the Tailcat test peer did not start")
+
+      {^port, {:exit_status, status}} ->
+        flunk("the Tailcat test peer exited before starting (status #{status})")
     end
   end
 

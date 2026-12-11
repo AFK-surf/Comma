@@ -126,7 +126,7 @@ export interface CoreOptions {
   clock?: Clock.Clock;
   /** How long topic changes are gathered before they go out (50 ms; a UI test on a TestClock gathers none). */
   coalesceMs?: number;
-  /** Notes every input and output (record.ts), for a run to be read back and played again. */
+  /** Notes every input and output (record.ts), for test diagnostics. */
   recorder?: Recorder;
   /** How many times the core reads before it gives up (`CORE_LIMITS` unless given). */
   limits?: Partial<CoreLimits>;

@@ -794,7 +794,8 @@ defmodule SalixStore.TriageProductRuntimeTest do
              TriageProductRuntime.settle_claim(claim, audit_effect(:applied))
 
     # 2. A conflicting Telegram candidate for the same topic hashes to the exact
-    # same project subject_key and lands as proposed, leaving only 1 active project row.
+    # same project subject_key; it would never take effect, so nothing is written
+    # and the 1 active project row stays.
     tg_conflict = %{
       "kind" => "decision",
       "subject" => "发布日期",
@@ -813,8 +814,7 @@ defmodule SalixStore.TriageProductRuntimeTest do
     assert {:ok,
             %{
               "active_count" => 0,
-              "proposed_count" => 1,
-              "entries" => [%{"state" => "proposed", "disposition" => "created"}]
+              "entries" => [%{"state" => "ignored", "disposition" => "not_retained"}]
             }} =
              TriageProductRuntime.record_group_triage_context(
                "project-1",
@@ -831,16 +831,13 @@ defmodule SalixStore.TriageProductRuntimeTest do
         AND state = 'active' AND payload->>'knowledge_scope' = 'project'
       """)
 
-    assert [[slack_subject_key, "每周一上午发布"]] = active_project_rows
+    assert [[_slack_subject_key, "每周一上午发布"]] = active_project_rows
 
-    %{rows: [[proposed_subject_key, "每周五下午发布"]]} =
-      Repo.query!("""
-      SELECT subject_key, payload->>'value'
-      FROM triage_context_entries
-      WHERE project_id = 'project-1' AND kind = 'decision' AND state = 'proposed'
-      """)
-
-    assert proposed_subject_key == slack_subject_key
+    assert %{rows: []} =
+             Repo.query!("""
+             SELECT 1 FROM triage_context_entries
+             WHERE project_id = 'project-1' AND state = 'proposed'
+             """)
 
     # 3. Twenty matching Feishu reinforcements keep the entry active and NEVER
     # evict the original establishing Slack source_ref or its author attribution,
@@ -872,7 +869,7 @@ defmodule SalixStore.TriageProductRuntimeTest do
     end
 
     # 4. A brand-new explicit group-triage fact activates automatically (same as Slack),
-    # while an inferred new fact stays proposed.
+    # while an inferred new fact is not written.
     brand_new = %{
       "kind" => "project_fact",
       "subject" => "中转站充值渠道",
@@ -892,10 +889,9 @@ defmodule SalixStore.TriageProductRuntimeTest do
     assert {:ok,
             %{
               "active_count" => 1,
-              "proposed_count" => 1,
               "entries" => [
                 %{"state" => "active", "disposition" => "created"},
-                %{"state" => "proposed", "disposition" => "created"}
+                %{"state" => "ignored", "disposition" => "not_retained"}
               ]
             }} =
              TriageProductRuntime.record_group_triage_context(

@@ -284,9 +284,23 @@ defmodule SalixAgent.TestSupport do
   """
   def reset_session_work! do
     SalixStore.RepoTestSetup.exclusively(fn ->
-      SalixStore.Repo.query!(
-        "TRUNCATE salix_agents, session_work_candidates, salix_capability_requests CASCADE"
-      )
+      SalixStore.Repo.query!("""
+      DO $$
+      BEGIN
+        UPDATE salix_sessions SET context_revision = NULL WHERE context_revision IS NOT NULL;
+        DELETE FROM salix_session_archives;
+        DELETE FROM salix_session_contexts;
+        DELETE FROM salix_session_handoffs;
+        DELETE FROM salix_session_input_dedupe;
+        DELETE FROM salix_session_inputs;
+        DELETE FROM salix_session_records;
+        DELETE FROM salix_session_sources;
+        DELETE FROM salix_sessions;
+        DELETE FROM salix_agents;
+        DELETE FROM session_work_candidates;
+        DELETE FROM salix_capability_requests;
+      END $$;
+      """)
     end)
 
     :ok
@@ -302,8 +316,11 @@ defmodule SalixAgent.TestSupport do
           |> SystemsRuntime.Registry.select([{{:"$1", :"$2", :"$3"}, [], [:"$1"]}])
           |> Enum.uniq()
 
-        Enum.each(agents, &SalixAgent.Fleet.stop/1)
-        wait_stopped()
+        if agents != [] do
+          Enum.each(agents, &SalixAgent.Fleet.stop/1)
+          wait_stopped()
+        end
+
         agents
       else
         []
@@ -349,7 +366,9 @@ defmodule SalixAgent.TestSupport do
     end
   end
 
-  defp await_until_empty(check, retries) do
+  defp await_until_empty(check, retries), do: await_until_empty(check, retries, 32)
+
+  defp await_until_empty(check, retries, yields_left) do
     case check.() do
       [] ->
         :ok
@@ -357,9 +376,13 @@ defmodule SalixAgent.TestSupport do
       items when retries == 0 ->
         {:remaining, items}
 
+      _items when yields_left > 0 ->
+        :erlang.yield()
+        await_until_empty(check, retries, yields_left - 1)
+
       _items ->
         SystemsRuntime.Proc.sleep(10)
-        await_until_empty(check, retries - 1)
+        await_until_empty(check, retries - 1, 0)
     end
   end
 
@@ -583,14 +606,21 @@ defmodule SalixAgent.TestSupport do
     }
   end
 
-  defp wait_stopped(0), do: :ok
+  defp wait_stopped(retries), do: wait_stopped(retries, 32)
 
-  defp wait_stopped(retries) do
+  defp wait_stopped(0, _yields_left), do: :ok
+
+  defp wait_stopped(retries, yields_left) do
     if SystemsRuntime.Registry.count(SalixAgent.Registry) == 0 do
       :ok
     else
-      SystemsRuntime.Proc.sleep(10)
-      wait_stopped(retries - 1)
+      if yields_left > 0 do
+        :erlang.yield()
+        wait_stopped(retries, yields_left - 1)
+      else
+        SystemsRuntime.Proc.sleep(10)
+        wait_stopped(retries - 1, 0)
+      end
     end
   end
 

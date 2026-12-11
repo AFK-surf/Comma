@@ -178,48 +178,22 @@ defmodule SalixAgent.LLM do
   """
   @type identity :: keyword() | map()
 
-  @doc "Dispatch a Codex image request through the owning tenant's subscription pool."
   def generate_image(prompt, opts, identity) do
-    cfg = Keyword.fetch!(opts, :config)
-
-    with %{
-           "provider" => "openai",
-           "model" => "gpt-image-2",
-           "provider_config" => %{"account_pool" => "codex"},
-           "account_pool_tenant" => tenant
-         } <- cfg,
-         true <- SalixStore.Ids.valid_tenant_id?(tenant),
-         {:ok, route} <-
-           SalixAgent.AccountPool.resolve_config(
-             %{"account_pool" => "codex", "model" => cfg["model"]},
-             tenant
-           ) do
+    with {:ok, route, call} <- resolve_image_dispatch(prompt, Keyword.fetch!(opts, :config), opts) do
       route =
         route
         |> Map.put("billing_context", opt(identity, :billing_context) || %{})
         |> Map.put("image_options", Map.new(Keyword.take(opts, [:size, :quality, :format])))
-
-      config = %{
-        "provider" => "openai",
-        "model" => cfg["model"],
-        "provider_config" => %{"base_url" => route["base_url"]}
-      }
-
-      call = fn resolved ->
-        media_opts =
-          opts |> Keyword.put(:config, config) |> Keyword.put(:transport, resolved["transport"])
-
-        case SalixMedia.ImageGen.generate(prompt, media_opts) do
-          {:error, {:http, status, body}} -> SalixAgent.LLM.Error.http("openai", status, body)
-          result -> result
-        end
-      end
+        |> maybe_put("settlement", Keyword.get(opts, :settlement))
+        |> maybe_put("entrypoint", Keyword.get(opts, :entrypoint))
+        |> maybe_put("actor_type", Keyword.get(opts, :actor_type))
+        |> maybe_put("max_account_attempts", Keyword.get(opts, :max_account_attempts))
 
       images =
-        Enum.map(Keyword.get(opts, :input_images, []), fn image ->
+        Enum.map(Keyword.get(opts, :input_images, []), fn img ->
           %{
             "type" => "input_image",
-            "image_url" => "data:" <> image.mime_type <> ";base64," <> Base.encode64(image.data)
+            "image_url" => "data:" <> img.mime_type <> ";base64," <> Base.encode64(img.data)
           }
         end)
 
@@ -233,11 +207,60 @@ defmodule SalixAgent.LLM do
         tools: [],
         identity: identity
       })
+    end
+  end
+
+  defp resolve_image_dispatch(
+         prompt,
+         %{
+           "provider" => "openai",
+           "model" => "gpt-image-2",
+           "provider_config" => %{"account_pool" => "codex"},
+           "account_pool_tenant" => tenant
+         } = cfg,
+         opts
+       ) do
+    with true <- SalixStore.Ids.valid_tenant_id?(tenant),
+         {:ok, route} <-
+           SalixAgent.AccountPool.resolve_config(
+             %{"account_pool" => "codex", "model" => cfg["model"]},
+             tenant
+           ) do
+      config = %{
+        "provider" => "openai",
+        "model" => cfg["model"],
+        "provider_config" => %{"base_url" => route["base_url"]}
+      }
+
+      {:ok, route,
+       fn resolved ->
+         case SalixMedia.ImageGen.generate(
+                prompt,
+                opts
+                |> Keyword.put(:config, config)
+                |> Keyword.put(:transport, resolved["transport"])
+              ) do
+           {:error, {:http, status, body}} -> SalixAgent.LLM.Error.http("openai", status, body)
+           result -> result
+         end
+       end}
     else
       {:error, _} = error -> error
       _ -> {:error, :invalid_image_account_pool}
     end
   end
+
+  defp resolve_image_dispatch(prompt, %{"provider" => p, "model" => m} = cfg, opts)
+       when is_binary(p) and is_binary(m) do
+    if Keyword.get(opts, :allow_api_key, false) == true and
+         SalixAgent.MediaResolver.generation_configured?(cfg),
+       do:
+         {:ok, %{"provider" => p, "model" => m, "credential_scope" => cfg["credential_scope"]},
+          fn _ -> SalixMedia.ImageGen.generate(prompt, opts) end},
+       else: {:error, :invalid_image_account_pool}
+  end
+
+  defp resolve_image_dispatch(_, _, _), do: {:error, :invalid_image_account_pool}
 
   @doc "Evaluate typed questions through the shared metering and archive seam."
   def decide(args, config, identity, metering \\ [entrypoint: "decide", actor_type: "tool"]) do

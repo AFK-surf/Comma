@@ -9,8 +9,18 @@ defmodule CommaWeb.ProactiveFileDecideEndpoints do
 
   The body is a closed schema. Any other field (`questions`, `excerpt`,
   `peer_hint`, `content`, ...) is refused with 400 before any model call.
+  Optional fields: `local_date` (the Mac's own calendar date, `YYYY-MM-DD`)
+  and, per candidate, `modified_date` and `opened_date` (local calendar
+  dates), `front_ago_sec` (seconds since its window was last in front) and
+  `age_sec` (left out when the client does not know it). Without
+  `local_date` the questions name no date: the server's UTC date can be a
+  different day or quarter than the member's.
   Billing and the event archive use the Workspace and its Router session
   (`SalixAgent.Decide.proactive_file_decide_call/3`, `settlement: "record"`).
+
+  A User without Proactivity (`Comma.Proactivity.Availability`) gets 403
+  `proactivity_unavailable` before the request is validated or used: no
+  model request and no metering.
 
   A skipped ranking (budget left under 150 ms, `:llm` capacity yielded to
   foreground rounds, rate limited, timed out or unavailable) answers 200 with
@@ -25,10 +35,11 @@ defmodule CommaWeb.ProactiveFileDecideEndpoints do
   alias SalixAgent.{Control, Decide}
   alias SalixStore.RuntimeIds
 
-  @fields ~w(workspace_id input_text app_category remaining_budget_ms candidates)
-  @candidate_fields ~w(id name ext age_sec intent edge_match)
+  @fields ~w(workspace_id input_text app_category remaining_budget_ms candidates local_date)
+  @candidate_fields ~w(id name ext intent edge_match)
+  @candidate_optional ~w(age_sec modified_date opened_date front_ago_sec)
   @app_categories ~w(chat mail issue doc browser other)
-  @intents ~w(screenshot clipboard download comma_attachment document saved)
+  @intents ~w(screenshot clipboard download comma_attachment document saved recent_doc)
   @ids for i <- 0..7, do: "c#{i}"
   @max_args 12 * 1024
   @skipped ~w(budget_exhausted yielded rate_limited timeout)
@@ -37,7 +48,8 @@ defmodule CommaWeb.ProactiveFileDecideEndpoints do
     started = SystemsClock.monotonic_time(:millisecond)
     body = conn.body_params || %{}
 
-    with {:ok, workspace_id} <- workspace_id(body, session),
+    with :ok <- Comma.Proactivity.Availability.check_lane_f(user),
+         {:ok, workspace_id} <- workspace_id(body, session),
          {:ok, workspace} <- member_workspace(user, session, workspace_id),
          {:ok, request} <- request(body),
          {:ok, args} <- args(request) do
@@ -50,6 +62,7 @@ defmodule CommaWeb.ProactiveFileDecideEndpoints do
 
       json(conn, 200, reply(result, request.candidates, started))
     else
+      {:error, :proactivity_unavailable} -> json(conn, 403, %{error: "proactivity_unavailable"})
       {:error, :invalid} -> json(conn, 400, %{error: "invalid"})
       {:error, :forbidden} -> json(conn, 403, %{error: "forbidden"})
     end
@@ -95,6 +108,7 @@ defmodule CommaWeb.ProactiveFileDecideEndpoints do
            "candidates" => candidates
          } <- body,
          true <- text?(text, 2, 500),
+         true <- optional_date?(body["local_date"]),
          true <- category in @app_categories,
          true <- is_integer(budget) and budget in 1..500,
          true <- is_list(candidates) and length(candidates) in 1..8,
@@ -105,6 +119,7 @@ defmodule CommaWeb.ProactiveFileDecideEndpoints do
       {:ok,
        %{
          input_text: text,
+         local_date: body["local_date"],
          app_category: category,
          remaining_budget_ms: budget,
          candidates: candidates
@@ -115,12 +130,31 @@ defmodule CommaWeb.ProactiveFileDecideEndpoints do
   end
 
   defp candidate?(%{} = c) do
-    Enum.sort(Map.keys(c)) == Enum.sort(@candidate_fields) and c["id"] in @ids and
-      text?(c["name"], 1, 120) and text?(c["ext"], 0, 16) and is_integer(c["age_sec"]) and
-      c["age_sec"] >= 0 and c["intent"] in @intents and is_boolean(c["edge_match"])
+    Enum.all?(@candidate_fields, &Map.has_key?(c, &1)) and
+      Enum.all?(Map.keys(c), &(&1 in @candidate_fields or &1 in @candidate_optional)) and
+      c["id"] in @ids and text?(c["name"], 1, 120) and text?(c["ext"], 0, 16) and
+      optional_count?(c["age_sec"]) and optional_count?(c["front_ago_sec"]) and
+      optional_date?(c["modified_date"]) and optional_date?(c["opened_date"]) and
+      c["intent"] in @intents and is_boolean(c["edge_match"])
   end
 
   defp candidate?(_), do: false
+
+  defp optional_count?(nil), do: true
+  defp optional_count?(value), do: is_integer(value) and value >= 0
+
+  defp optional_date?(nil), do: true
+  defp optional_date?(value), do: date(value) != nil
+
+  # A real calendar date written `YYYY-MM-DD`.
+  defp date(value) when is_binary(value) and byte_size(value) == 10 do
+    case Date.from_iso8601(value) do
+      {:ok, date} -> if Date.to_iso8601(date) == value, do: date
+      _ -> nil
+    end
+  end
+
+  defp date(_value), do: nil
 
   defp text?(value, min, max) do
     is_binary(value) and String.valid?(value) and String.length(value) in min..max//1
@@ -132,24 +166,34 @@ defmodule CommaWeb.ProactiveFileDecideEndpoints do
       Map.new(request.candidates, fn c -> {c["id"], describe(c)} end)
       |> Map.put("none", "None of the candidate files fits the input.")
 
-    args = %{
-      "state" => %{
+    state =
+      %{
         "task" =>
           "A member is typing in a #{request.app_category} app. " <>
             "Decide whether they mean to attach a local file now, and which recently used file.",
         "input" => request.input_text
-      },
+      }
+      |> put_today(request.local_date)
+
+    args = %{
+      "state" => state,
       "questions" => %{
         "need" => %{
           "type" => "noul",
           "instructions" =>
-            "Does the input ask to attach, send or share a local file right now? " <>
-              "Mentioning a file without wanting to send it, or declining to send one, is false."
+            "Is the member offering or announcing that they send or share a local file " <>
+              "right now? False when they put the sending off until later or until a " <>
+              "condition is met, decline or cancel it, or only talk about a file."
         },
         "pick" => %{
           "type" => "choice",
           "instructions" =>
-            "Choose the candidate file the input refers to, or none when no candidate fits.",
+            "Choose the candidate file the input refers to, or none. The input may " <>
+              "describe a file in another language, by a short or informal name, by its " <>
+              "kind, or by a time relative to today. A time in the input can be when the " <>
+              "discussed work happened, not when the file changed: a matching modified " <>
+              "date alone is no evidence. Choose none when no candidate fits or more " <>
+              "than one fits equally.",
           "criteria" => criteria
         }
       }
@@ -158,12 +202,34 @@ defmodule CommaWeb.ProactiveFileDecideEndpoints do
     if byte_size(Jason.encode!(args)) <= @max_args, do: {:ok, args}, else: {:error, :invalid}
   end
 
+  # The member's own date, its quarter and weekday; never the server's.
+  defp put_today(state, nil), do: state
+
+  defp put_today(state, value) do
+    date = date(value)
+    quarter = div(date.month - 1, 3) + 1
+    weekday = Calendar.strftime(date, "%A")
+    Map.put(state, "today", "#{value} (#{date.year} Q#{quarter}, #{weekday})")
+  end
+
   defp describe(c) do
     ext = if c["ext"] == "", do: "no extension", else: "." <> c["ext"]
     context = if c["edge_match"], do: "linked to the current context", else: "no context link"
 
-    "#{c["name"]} (#{ext}; #{String.replace(c["intent"], "_", " ")}; " <>
-      "#{age(c["age_sec"])} old; #{context})"
+    details =
+      [
+        ext,
+        String.replace(c["intent"], "_", " "),
+        c["age_sec"] && "#{age(c["age_sec"])} old",
+        c["modified_date"] && "modified #{c["modified_date"]}",
+        c["opened_date"] && "opened #{c["opened_date"]}",
+        c["front_ago_sec"] && "in front #{age(c["front_ago_sec"])} ago",
+        context
+      ]
+      |> Enum.reject(&is_nil/1)
+      |> Enum.join("; ")
+
+    "#{c["name"]} (#{details})"
   end
 
   defp age(s) when s < 60, do: "#{s} s"

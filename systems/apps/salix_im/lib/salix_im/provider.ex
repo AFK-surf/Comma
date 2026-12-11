@@ -593,7 +593,8 @@ defmodule SalixIM.Provider do
            SalixIM.QQTiming.measure("connect_authorize", fn ->
              external_connect(scope, connect_id, provider, api, params)
            end),
-         :ok <- triage_slack_read_source_fence(provider, api, connect) do
+         :ok <- triage_slack_read_source_fence(provider, api, connect),
+         :ok <- SalixIM.OperatorAudience.authorize_outbound(scope, connect, provider, api, params) do
       case fun.(connect) do
         {:ok, sent} = result ->
           SalixIM.LarkSuiteProgressCard.record_outbound(scope, connect, api, params, sent)

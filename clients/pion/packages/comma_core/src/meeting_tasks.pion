@@ -198,6 +198,14 @@ pub struct MeetingLane {
   mut cloud_bot_sub_reminder : Bool
   mut cloud_bot_poll_timer : Int
   mut cloud_bot_poll_ms : Int64
+  // The meetings as last read (every status), whether that read failed (`meetingsError`), and for the account
+  // (`cloud_bot_account`, its `account_open`): the meetings seen in progress and the failed ones put away
+  // (personal-meetings.ts `#seenActive`, `#dismissedFailed`).
+  mut cloud_bot_meetings : Array[PersonalMeetingSession]
+  mut cloud_bot_list_failed : Bool
+  mut cloud_bot_account : Int
+  mut cloud_bot_seen_active : Array[String]
+  mut cloud_bot_dismissed : Array[String]
   mut rev : Int
 }
 
@@ -235,6 +243,11 @@ pub fn new_meeting_lane() -> MeetingLane {
     cloud_bot_sub_reminder: false,
     cloud_bot_poll_timer: 0,
     cloud_bot_poll_ms: 0L,
+    cloud_bot_meetings: [],
+    cloud_bot_list_failed: false,
+    cloud_bot_account: -1,
+    cloud_bot_seen_active: [],
+    cloud_bot_dismissed: [],
     rev: 0,
   }
 }
@@ -557,6 +570,103 @@ fn Core::meeting_stop_cloud_bot_poll(self : Core) -> Unit {
   }
 }
 
+// (personal-meetings.ts `RECENT_FAILED_WINDOW_MS`)
+let RECENT_FAILED_WINDOW_MS : Int64 = 600000L
+
+// The seen and put away of another account are not this one's (personal-meetings.ts: cleared when the account changes).
+fn Core::cloud_bot_for_account(self : Core) -> Unit {
+  if self.meeting.cloud_bot_account != self.account_open {
+    self.meeting.cloud_bot_account = self.account_open
+    self.meeting.cloud_bot_seen_active = []
+    self.meeting.cloud_bot_dismissed = []
+  }
+}
+
+// The meetings as read now, and the failed one the recorder shows from them (personal-meetings.ts `#publish`,
+// `#selectFailedMeeting`): none while one is in progress; else the first failed not put away that was seen in progress
+// this account's run, or that ended (else started) within 10 minutes of now. One failed long ago, first seen failed,
+// is not shown.
+fn Core::cloud_bot_publish_failed(self : Core, all : Array[PersonalMeetingSession]) -> Unit {
+  self.cloud_bot_for_account()
+  self.meeting.cloud_bot_meetings = all
+  let mut active = false
+  for it in all {
+    if cloud_bot_active_status(it.status) {
+      active = true
+      if !self.meeting.cloud_bot_seen_active.contains(it.meeting_id) {
+        self.meeting.cloud_bot_seen_active.push(it.meeting_id)
+      }
+    }
+  }
+  let mut failed : Option[PersonalMeetingSession] = None
+  if !active {
+    for it in all {
+      if it.status != "failed" || self.meeting.cloud_bot_dismissed.contains(it.meeting_id) {
+        continue
+      }
+      if self.meeting.cloud_bot_seen_active.contains(it.meeting_id) {
+        failed = Some(it)
+        break
+      }
+      let ts = if it.ended_ms > 0L { it.ended_ms } else { it.started_ms }
+      if ts > 0L {
+        let gap = if self.now > ts { self.now - ts } else { ts - self.now }
+        if gap <= RECENT_FAILED_WINDOW_MS {
+          failed = Some(it)
+          break
+        }
+      }
+    }
+  }
+  if failed != self.extra.personal_meeting_failed {
+    self.extra.personal_meeting_failed = failed
+    self.bump_extra()
+  }
+}
+
+// A meeting the server said of itself (a join's answer): into the meetings as read, and the failed one judged again
+// (personal-meetings.ts `#upsertMeeting` publishes).
+fn Core::cloud_bot_upsert(self : Core, one : PersonalMeetingSession) -> Unit {
+  let next : Array[PersonalMeetingSession] = []
+  let mut replaced = false
+  for cur in self.meeting.cloud_bot_meetings {
+    if cur.meeting_id == one.meeting_id {
+      next.push(one)
+      replaced = true
+    } else {
+      next.push(cur)
+    }
+  }
+  if !replaced {
+    next.insert(0, one)
+  }
+  self.cloud_bot_publish_failed(next)
+}
+
+// The failed meeting put away (personal-meetings.ts `personalMeetings.dismissFailed`): kept for the account, the
+// failed one judged again.
+fn Core::dismiss_failed_meeting(self : Core, meeting_id : String) -> Unit {
+  let id = meeting_id.trim(" ").to_string()
+  if id == "" {
+    return
+  }
+  self.cloud_bot_for_account()
+  if !self.meeting.cloud_bot_dismissed.contains(id) {
+    self.meeting.cloud_bot_dismissed.push(id)
+  }
+  self.cloud_bot_publish_failed(self.meeting.cloud_bot_meetings)
+}
+
+// (no personal workspace, or signed out: no meetings, none failed shown)
+fn Core::cloud_bot_forget_meetings(self : Core) -> Unit {
+  self.meeting.cloud_bot_meetings = []
+  self.meeting.cloud_bot_list_failed = false
+  if self.extra.personal_meeting_failed is Some(_) {
+    self.extra.personal_meeting_failed = None
+    self.bump_extra()
+  }
+}
+
 fn Core::meeting_cloud_bot_has_subscribers(self : Core) -> Bool {
   self.meeting.cloud_bot_sub_recorder || self.meeting.cloud_bot_sub_reminder
 }
@@ -575,6 +685,7 @@ fn Core::meeting_sync_cloud_bot(self : Core, include_settings : Bool, force_list
   let gen = self.lease_gen()
   if gen < 0 {
     self.meeting_stop_cloud_bot_poll()
+    self.cloud_bot_forget_meetings()
     self.meeting.cloud_bot_group = ""
     self.meeting.cloud_bot_gen = -1
     self.meeting.cloud_bot_sub_recorder = false
@@ -596,6 +707,7 @@ fn Core::meeting_sync_cloud_bot(self : Core, include_settings : Bool, force_list
   let group = self.meeting_personal_group()
   if group == "" {
     self.meeting_stop_cloud_bot_poll()
+    self.cloud_bot_forget_meetings()
     self.meeting.cloud_bot_group = ""
     let has_ws = self.workspaces.length() > 0
     self.meeting.cloud_bot_gen = if has_ws { gen } else { -1 }
@@ -1534,6 +1646,7 @@ fn Core::on_meeting_http(self : Core, gen : Int, req : MeetingReq, r : HttpResul
         let mut sup = false
         let mut any = false
         let active_sessions : Array[PersonalMeetingSession] = []
+        let all : Array[PersonalMeetingSession] = []
         match v.get("meetings") {
           Some(mv) => {
             for it in mv.as_array().unwrap_or([]) {
@@ -1541,23 +1654,22 @@ fn Core::on_meeting_http(self : Core, gen : Int, req : MeetingReq, r : HttpResul
               if cloud_bot_suppressing_status(st) {
                 sup = true
               }
+              let one = personal_meeting_of(it)
+              if one.meeting_id != "" {
+                all.push(one)
+              }
               if cloud_bot_active_status(st) {
                 any = true
-                let mid = it.get_str("meeting_id").unwrap_or("")
-                if mid != "" {
-                  active_sessions.push(PersonalMeetingSession::{
-                    meeting_id: mid,
-                    status: st,
-                    meet_url: it.get_str("meet_url").unwrap_or(""),
-                    meet_code: it.get_str("meet_code").unwrap_or(""),
-                    conversation_id: session_conversation_id(it),
-                  })
+                if one.meeting_id != "" {
+                  active_sessions.push(one)
                 }
               }
             }
           }
           None => ()
         }
+        self.meeting.cloud_bot_list_failed = false
+        self.cloud_bot_publish_failed(all)
         if active_sessions != self.extra.personal_meeting_sessions {
           self.extra.personal_meeting_group = group
           self.extra.personal_meeting_sessions = active_sessions
@@ -1580,6 +1692,10 @@ fn Core::on_meeting_http(self : Core, gen : Int, req : MeetingReq, r : HttpResul
         // Never mark an unverified sessions list as loaded/Allowed on HTTP error (e.g. 503): keep `Unknown`
         // when cloud bot priority is enabled and retry with bounded backoff.
         self.meeting.cloud_bot_list_ok = false
+        if !self.meeting.cloud_bot_list_failed {
+          self.meeting.cloud_bot_list_failed = true
+          self.bump_extra()
+        }
         self.meeting.cloud_bot_retry_ms = next_cloud_bot_retry_ms(self.meeting.cloud_bot_retry_ms)
         self.ensure_cloud_bot_poll_timer()
         self.meeting_bump()

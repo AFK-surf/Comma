@@ -17,9 +17,10 @@ const now = Date.UTC(2026, 9, 6);
 // Chromium time: microseconds since 1601-01-01 UTC.
 const chromiumTime = (unixMs: number) => (BigInt(unixMs) + 11_644_473_600_000n) * 1000n;
 
+const fixtureKey = pbkdf2Sync(password, "saltysalt", 1003, 16, "sha1");
+
 function encrypt(value: string, hostKey: string, version: number) {
-  const key = pbkdf2Sync(password, "saltysalt", 1003, 16, "sha1");
-  const cipher = createCipheriv("aes-128-cbc", key, Buffer.alloc(16, 0x20));
+  const cipher = createCipheriv("aes-128-cbc", fixtureKey, Buffer.alloc(16, 0x20));
   const plain = Buffer.concat([
     version >= 24 ? createHash("sha256").update(hostKey).digest() : Buffer.alloc(0),
     Buffer.from(value),
@@ -44,37 +45,43 @@ interface Row {
 async function writeCookieDatabase(profileFolder: string, rows: Row[], version = 24) {
   await mkdir(profileFolder, { recursive: true });
   const database = new DatabaseSync(join(profileFolder, "Cookies"));
-  database.exec(`
-    CREATE TABLE meta(key LONGVARCHAR NOT NULL UNIQUE PRIMARY KEY, value LONGVARCHAR);
-    CREATE TABLE cookies(host_key TEXT NOT NULL, top_frame_site_key TEXT NOT NULL,
-      name TEXT NOT NULL, value TEXT NOT NULL, encrypted_value BLOB NOT NULL,
-      path TEXT NOT NULL, expires_utc INTEGER NOT NULL, last_access_utc INTEGER NOT NULL,
-      is_secure INTEGER NOT NULL,
-      is_httponly INTEGER NOT NULL, has_expires INTEGER NOT NULL,
-      is_persistent INTEGER NOT NULL, samesite INTEGER NOT NULL);
-  `);
-  database.prepare("INSERT INTO meta VALUES ('version', ?)").run(String(version));
-  const insert = database.prepare(
-    "INSERT INTO cookies VALUES (?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?)"
-  );
-  for (const row of rows) {
-    const persistent = row.expires !== undefined;
-    insert.run(
-      row.host,
-      row.partition ?? "",
-      row.name,
-      row.encrypted ?? encrypt(row.value, row.host, version),
-      row.path ?? "/",
-      persistent ? chromiumTime(row.expires!) : 0n,
-      chromiumTime(row.lastAccess ?? now - 60_000),
-      row.secure ? 1 : 0,
-      row.httpOnly ? 1 : 0,
-      persistent ? 1 : 0,
-      persistent ? 1 : 0,
-      row.sameSite ?? -1
+  try {
+    database.exec(`
+      PRAGMA synchronous = OFF;
+      BEGIN;
+      CREATE TABLE meta(key LONGVARCHAR NOT NULL UNIQUE PRIMARY KEY, value LONGVARCHAR);
+      CREATE TABLE cookies(host_key TEXT NOT NULL, top_frame_site_key TEXT NOT NULL,
+        name TEXT NOT NULL, value TEXT NOT NULL, encrypted_value BLOB NOT NULL,
+        path TEXT NOT NULL, expires_utc INTEGER NOT NULL, last_access_utc INTEGER NOT NULL,
+        is_secure INTEGER NOT NULL,
+        is_httponly INTEGER NOT NULL, has_expires INTEGER NOT NULL,
+        is_persistent INTEGER NOT NULL, samesite INTEGER NOT NULL);
+    `);
+    database.prepare("INSERT INTO meta VALUES ('version', ?)").run(String(version));
+    const insert = database.prepare(
+      "INSERT INTO cookies VALUES (?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?)"
     );
+    for (const row of rows) {
+      const persistent = row.expires !== undefined;
+      insert.run(
+        row.host,
+        row.partition ?? "",
+        row.name,
+        row.encrypted ?? encrypt(row.value, row.host, version),
+        row.path ?? "/",
+        persistent ? chromiumTime(row.expires!) : 0n,
+        chromiumTime(row.lastAccess ?? now - 60_000),
+        row.secure ? 1 : 0,
+        row.httpOnly ? 1 : 0,
+        persistent ? 1 : 0,
+        persistent ? 1 : 0,
+        row.sameSite ?? -1
+      );
+    }
+    database.exec("COMMIT;");
+  } finally {
+    database.close();
   }
-  database.close();
 }
 
 async function writeChromeProfile(

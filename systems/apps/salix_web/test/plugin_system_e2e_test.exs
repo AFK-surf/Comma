@@ -898,10 +898,7 @@ defmodule SalixWeb.PluginSystemE2ETest do
 
   defp req_as(token, method, path, opts) do
     headers = [{"authorization", "Bearer " <> token}]
-
-    Req.request!(
-      [method: method, url: SalixWeb.Application.base_url() <> path, headers: headers] ++ opts
-    )
+    SalixWeb.TestSupport.EndpointClient.request!(method, path, [headers: headers] ++ opts)
   end
 
   defp projection_ref(projection, plugin_id, ref_key) do

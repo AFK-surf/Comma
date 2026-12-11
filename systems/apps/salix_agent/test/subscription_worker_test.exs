@@ -1,6 +1,4 @@
 defmodule SalixAgent.SubscriptionWorkerTest do
-  require SystemsRuntime.Proc
-
   use SystemsClock.Case, async: false
   alias SalixAgent.{SubscriptionWorker, AccountPool, SubscriptionStore}
 
@@ -251,31 +249,40 @@ defmodule SalixAgent.SubscriptionWorkerTest do
             }
           end
 
-        if data["model"] == "hang" do
-          conn =
-            conn
-            |> Plug.Conn.put_resp_content_type("text/event-stream")
-            |> Plug.Conn.send_chunked(200)
+        if String.contains?(conn.request_path, "responses") do
+          # Native Codex uses an upstream SSE response even for blocking calls.
+          events = [
+            %{"type" => "response.output_text.delta", "delta" => "Hello"},
+            %{"type" => "response.completed", "response" => response}
+          ]
 
-          {:ok, conn} =
-            Plug.Conn.chunk(
-              conn,
-              "data: {\"type\":\"response.output_text.delta\",\"delta\":\"First\"}\n\n"
-            )
-
-          SystemsRuntime.Proc.send(owner, {:hanging, SystemsRuntime.Proc.self()})
-
-          SystemsRuntime.Proc.receive do
-            :finish -> conn
-          after
-            10_000 -> conn
-          end
+          conn
+          |> Plug.Conn.put_resp_content_type("text/event-stream")
+          |> Plug.Conn.send_resp(
+            200,
+            Enum.map_join(events, "", &("data: " <> Jason.encode!(&1) <> "\n\n"))
+          )
         else
-          if String.contains?(conn.request_path, "responses") do
-            # Native Codex uses an upstream SSE response even for blocking calls.
+          if data["stream"] do
             events = [
-              %{"type" => "response.output_text.delta", "delta" => "Hello"},
-              %{"type" => "response.completed", "response" => response}
+              %{"type" => "message_start", "message" => Map.put(response, "content", [])},
+              %{
+                "type" => "content_block_start",
+                "index" => 0,
+                "content_block" => %{"type" => "text", "text" => ""}
+              },
+              %{
+                "type" => "content_block_delta",
+                "index" => 0,
+                "delta" => %{"type" => "text_delta", "text" => "Hello"}
+              },
+              %{"type" => "content_block_stop", "index" => 0},
+              %{
+                "type" => "message_delta",
+                "delta" => %{"stop_reason" => "end_turn"},
+                "usage" => %{"output_tokens" => 1}
+              },
+              %{"type" => "message_stop"}
             ]
 
             conn
@@ -285,39 +292,9 @@ defmodule SalixAgent.SubscriptionWorkerTest do
               Enum.map_join(events, "", &("data: " <> Jason.encode!(&1) <> "\n\n"))
             )
           else
-            if data["stream"] do
-              events = [
-                %{"type" => "message_start", "message" => Map.put(response, "content", [])},
-                %{
-                  "type" => "content_block_start",
-                  "index" => 0,
-                  "content_block" => %{"type" => "text", "text" => ""}
-                },
-                %{
-                  "type" => "content_block_delta",
-                  "index" => 0,
-                  "delta" => %{"type" => "text_delta", "text" => "Hello"}
-                },
-                %{"type" => "content_block_stop", "index" => 0},
-                %{
-                  "type" => "message_delta",
-                  "delta" => %{"stop_reason" => "end_turn"},
-                  "usage" => %{"output_tokens" => 1}
-                },
-                %{"type" => "message_stop"}
-              ]
-
-              conn
-              |> Plug.Conn.put_resp_content_type("text/event-stream")
-              |> Plug.Conn.send_resp(
-                200,
-                Enum.map_join(events, "", &("data: " <> Jason.encode!(&1) <> "\n\n"))
-              )
-            else
-              conn
-              |> Plug.Conn.put_resp_content_type("application/json")
-              |> Plug.Conn.send_resp(200, Jason.encode!(response))
-            end
+            conn
+            |> Plug.Conn.put_resp_content_type("application/json")
+            |> Plug.Conn.send_resp(200, Jason.encode!(response))
           end
         end
       end
@@ -348,7 +325,8 @@ defmodule SalixAgent.SubscriptionWorkerTest do
          plug: {Upstream, SystemsRuntime.Proc.self()},
          ip: {127, 0, 0, 1},
          port: 0,
-         startup_log: false}
+         startup_log: false,
+         thousand_island_options: [num_acceptors: 2]}
       )
 
     {:ok, {_, port}} = ThousandIsland.listener_info(upstream)

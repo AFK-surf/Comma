@@ -8,7 +8,7 @@ export interface FeatureSurfaceManifestEntry {
     | "createMeetingRecorderWindowOptions"
     | "createMainWindowOptions"
     | "createOnboardingWindowOptions"
-    | "createRuntimeWorkbenchWindowOptions";
+    | "createProactivePreviewWindowOptions";
 }
 
 export const FEATURE_SURFACES = [
@@ -33,8 +33,8 @@ export const FEATURE_SURFACES = [
     optionFactory: "createOnboardingWindowOptions",
   },
   {
-    id: "runtime-workbench",
+    id: "proactive-preview-window",
     kind: "window",
-    optionFactory: "createRuntimeWorkbenchWindowOptions",
+    optionFactory: "createProactivePreviewWindowOptions",
   },
 ] as const satisfies readonly FeatureSurfaceManifestEntry[];

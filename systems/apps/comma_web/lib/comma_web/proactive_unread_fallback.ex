@@ -18,7 +18,7 @@ defmodule CommaWeb.ProactiveUnreadFallback do
   require Logger
 
   alias Comma.{RouterNotifications, Workspaces}
-  alias CommaWeb.{Proactive, ProactiveDelivery}
+  alias CommaWeb.{Proactive, ProactiveCheck, ProactiveDelivery}
   alias SalixIM.{Conversations, MailInteraction}
   alias SalixIM.Provider.OperationRegistry
 
@@ -35,7 +35,7 @@ defmodule CommaWeb.ProactiveUnreadFallback do
   @doc "Whether a committed `MailInteraction` entry qualifies for unread personal IM fallback."
   def eligible?(%{} = entry) do
     entry["automatic"] == true and
-      entry["account_id"] != "station_task" and
+      entry["account_id"] not in ~w(station_task task) and
       entry["pool"] not in ~w(code agent_code prep signal) and
       get_in(entry, ["assessment", "code"]) != true and
       get_in(entry, ["assessment", "prep"]) != true and
@@ -188,22 +188,36 @@ defmodule CommaWeb.ProactiveUnreadFallback do
            |> Enum.reject(
              &already_sent_to_connect?(messages, &1["connect_id"], key, reminder_seq)
            ) do
-      dispatch = Keyword.get(opts, :dispatch, &default_dispatch/4)
-      bounded_text = bound_text(text)
+      now_ms = SystemsClock.system_time(:millisecond)
 
-      Enum.each(targets, fn target ->
-        send_target(
-          workspace_id,
-          home_id,
-          reminder_seq,
-          workspace["router_agent_id"],
-          target,
-          bounded_text,
-          dispatch
-        )
-      end)
+      case ProactiveCheck.owner_quiet_hours_until_ms(
+             workspace_id,
+             owner_id,
+             entry,
+             entry["pool"] || "ordinary",
+             now_ms
+           ) do
+        quiet_until_ms when is_integer(quiet_until_ms) ->
+          {:snooze, max(div(quiet_until_ms - now_ms, 1000) + 2, 60)}
 
-      :ok
+        nil ->
+          dispatch = Keyword.get(opts, :dispatch, &default_dispatch/4)
+          bounded_text = bound_text(text)
+
+          Enum.each(targets, fn target ->
+            send_target(
+              workspace_id,
+              home_id,
+              reminder_seq,
+              workspace["router_agent_id"],
+              target,
+              bounded_text,
+              dispatch
+            )
+          end)
+
+          :ok
+      end
     else
       _ -> :ok
     end

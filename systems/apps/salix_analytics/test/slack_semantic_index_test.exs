@@ -45,15 +45,17 @@ defmodule SalixAnalytics.SlackSemanticIndexTest do
               json(conn, vector())
 
             :media_heartbeat ->
-              SystemsRuntime.Proc.send(
-                Agent.get(state, & &1.owner),
-                {:held_live_encode, SystemsRuntime.Proc.self()}
-              )
+              owner = Agent.get(state, & &1.owner)
+              owner_ref = SystemsRuntime.Proc.monitor(owner)
+              SystemsRuntime.Proc.send(owner, {:held_live_encode, SystemsRuntime.Proc.self()})
 
               SystemsRuntime.Proc.receive do
-                :release -> :ok
-              after
-                5000 -> raise "test did not release live encode"
+                :release ->
+                  SystemsRuntime.Proc.demonitor(owner_ref, [:flush])
+                  :ok
+
+                {:DOWN, ^owner_ref, :process, _, _} ->
+                  exit(:shutdown)
               end
 
               json(conn, vector())
@@ -63,15 +65,17 @@ defmodule SalixAnalytics.SlackSemanticIndexTest do
                 Agent.get(state, fn s -> Enum.count(s.calls, &(elem(&1, 0) == "/embed")) end)
 
               if number == 1 do
-                SystemsRuntime.Proc.send(
-                  Agent.get(state, & &1.owner),
-                  {:held_encode, SystemsRuntime.Proc.self()}
-                )
+                owner = Agent.get(state, & &1.owner)
+                owner_ref = SystemsRuntime.Proc.monitor(owner)
+                SystemsRuntime.Proc.send(owner, {:held_encode, SystemsRuntime.Proc.self()})
 
                 SystemsRuntime.Proc.receive do
-                  :release -> :ok
-                after
-                  5000 -> raise "test did not release first encode"
+                  :release ->
+                    SystemsRuntime.Proc.demonitor(owner_ref, [:flush])
+                    :ok
+
+                  {:DOWN, ^owner_ref, :process, _, _} ->
+                    exit(:shutdown)
                 end
               end
 
@@ -91,15 +95,17 @@ defmodule SalixAnalytics.SlackSemanticIndexTest do
           channel = URI.decode_query(body)["channel"]
 
           if mode == :hold_other_channel and channel == "C999" do
-            SystemsRuntime.Proc.send(
-              Agent.get(state, & &1.owner),
-              {:held_channel_check, SystemsRuntime.Proc.self()}
-            )
+            owner = Agent.get(state, & &1.owner)
+            owner_ref = SystemsRuntime.Proc.monitor(owner)
+            SystemsRuntime.Proc.send(owner, {:held_channel_check, SystemsRuntime.Proc.self()})
 
             SystemsRuntime.Proc.receive do
-              :release -> :ok
-            after
-              5000 -> raise "test did not release channel check"
+              :release ->
+                SystemsRuntime.Proc.demonitor(owner_ref, [:flush])
+                :ok
+
+              {:DOWN, ^owner_ref, :process, _, _} ->
+                exit(:shutdown)
             end
           end
 
@@ -257,15 +263,17 @@ defmodule SalixAnalytics.SlackSemanticIndexTest do
 
   defmodule BlockingFileSource do
     def extract(_scope, _file_id, _consumer, _opts \\ []) do
-      SystemsRuntime.Proc.send(
-        SystemsRuntime.Proc.whereis(__MODULE__),
-        {:attachment_waiting, SystemsRuntime.Proc.self()}
-      )
+      owner = SystemsRuntime.Proc.whereis(__MODULE__)
+      owner_ref = SystemsRuntime.Proc.monitor(owner)
+      SystemsRuntime.Proc.send(owner, {:attachment_waiting, SystemsRuntime.Proc.self()})
 
       SystemsRuntime.Proc.receive do
-        :release -> {:error, :semantic_unavailable}
-      after
-        10_000 -> {:error, :semantic_unavailable}
+        :release ->
+          SystemsRuntime.Proc.demonitor(owner_ref, [:flush])
+          {:error, :semantic_unavailable}
+
+        {:DOWN, ^owner_ref, :process, _, _} ->
+          {:error, :semantic_unavailable}
       end
     end
   end
@@ -295,11 +303,20 @@ defmodule SalixAnalytics.SlackSemanticIndexTest do
   end
 
   setup do
-    SalixStore.Repo.query!("TRUNCATE slack_semantic.oban_jobs")
-
-    SalixStore.Repo.query!(
-      "TRUNCATE slack_semantic.cursors, slack_semantic.search_cursors, slack_semantic.search_sources, slack_semantic.search_components, slack_semantic.search_files, slack_semantic.search_channels, slack_semantic.search_connects, slack_semantic.search_windows"
-    )
+    SalixStore.Repo.query!("""
+    DO $$
+    BEGIN
+      DELETE FROM slack_semantic.oban_jobs;
+      DELETE FROM slack_semantic.cursors;
+      DELETE FROM slack_semantic.search_cursors;
+      DELETE FROM slack_semantic.search_sources;
+      DELETE FROM slack_semantic.search_components;
+      DELETE FROM slack_semantic.search_files;
+      DELETE FROM slack_semantic.search_channels;
+      DELETE FROM slack_semantic.search_connects;
+      DELETE FROM slack_semantic.search_windows;
+    END $$;
+    """)
 
     database = "slack_semantic_test_#{SystemsRuntime.Proc.unique_integer([:positive])}"
     sql!("CREATE DATABASE #{database}")
@@ -332,7 +349,15 @@ defmodule SalixAnalytics.SlackSemanticIndexTest do
     state =
       start_supervised!({Agent, fn -> %{mode: :ok, member: true, calls: [], owner: owner} end})
 
-    server = start_supervised!({Bandit, plug: {HTTP, state}, ip: {127, 0, 0, 1}, port: 0})
+    server =
+      start_supervised!(
+        {Bandit,
+         plug: {HTTP, state},
+         ip: {127, 0, 0, 1},
+         port: 0,
+         thousand_island_options: [num_acceptors: 2]}
+      )
+
     {:ok, {_, port}} = ThousandIsland.listener_info(server)
     root = "http://127.0.0.1:#{port}"
 
@@ -355,7 +380,7 @@ defmodule SalixAnalytics.SlackSemanticIndexTest do
       {:salix_im, :slack_semantic_reader, SlackSemanticIndex},
       {:salix_analytics, :slack_semantic_file_source, nil},
       {:salix_im, :slack_message_mirror_mod, SalixAnalytics.SlackMirror},
-      {:salix_im, :slack_triage_clickhouse_reader_mod, SalixAnalytics.SlackMirror.Reader},
+      {:salix_im, :slack_message_mirror_reader_mod, SalixAnalytics.SlackMirror.Reader},
       {:salix_im, :slack_api_base_url, root <> "/api"}
     ]
 
@@ -928,7 +953,7 @@ defmodule SalixAnalytics.SlackSemanticIndexTest do
           SlackSemanticQueue.enqueue_history_page(@queue_scope, 0, page)
         end)
       end
-      |> Enum.map(&Task.await/1)
+      |> Enum.map(&SystemsRuntime.Task.await(&1, :infinity))
 
     assert Enum.sort(results) == [{:ok, :advanced}, {:ok, :stale}]
     assert [[2]] = SalixStore.Repo.query!("SELECT count(*) FROM slack_semantic.oban_jobs").rows
@@ -1647,7 +1672,7 @@ defmodule SalixAnalytics.SlackSemanticIndexTest do
 
     worker = SystemsRuntime.Proc.spawn(fn -> pass() end)
 
-    assert_receive {:held_encode, request}
+    settle_receive({:held_encode, request})
 
     try do
       started = SystemsClock.monotonic_time(:millisecond)
@@ -2038,7 +2063,7 @@ defmodule SalixAnalytics.SlackSemanticIndexTest do
     on_exit(&SystemsClock.reset/0)
     Agent.update(ctx.state, &%{&1 | mode: :media_slow})
     task = SystemsRuntime.Task.async(fn -> file_pass() end)
-    assert_receive {:held_media, request}
+    settle_receive({:held_media, request})
 
     try do
       started = SystemsClock.monotonic_time(:millisecond)

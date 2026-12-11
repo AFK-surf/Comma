@@ -1,0 +1,425 @@
+// A long Task opens at its newest content, as the Electron app's does (useStickToBottom.ts: its first layout is
+// `forceFollow()` → `syncBottom()` to the end; the newest-turn rule holds only for a turn come after it opened), with the
+// data the Electron app was measured on (the person's one ask, then the Worker's replies; 1440×900): the ask and 40
+// replies, the ask and one long result, and the same Task done.
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_ui"
+import "ui"
+import "view"
+
+fn ton_step(i : Int) -> String {
+  "Step \{i}: the download goes on.\n\nThe checks ran on every platform and the notes are drafted for review."
+}
+
+fn ton_ask() -> comma_app_state::Message {
+  comma_app_state::Message::{ id: "u-0", from: "", at_ms: comma_app_state::fixture_now_ms, parts: [comma_app_state::Part::Said("Please download the video and check it.")] }
+}
+
+fn ton_reply(id : String, i : Int, text : String) -> comma_app_state::Message {
+  comma_app_state::Message::{ id, from: "Worker", at_ms: comma_app_state::fixture_now_ms + (10 + i * 60).to_int64() * 1000L, parts: [comma_app_state::Part::Markdown(text)] }
+}
+
+// (the person's ask, then 40 of the Worker's replies)
+fn ton_ask_then_replies() -> Array[comma_app_state::Message] {
+  let out = [ton_ask()]
+  for i in 1..=40 {
+    out.push(ton_reply("a-\{i}", i, ton_step(i)))
+  }
+  out
+}
+
+// (the person's ask, a short reply, then one long result)
+fn ton_ask_then_long_result() -> Array[comma_app_state::Message] {
+  let parts : Array[String] = []
+  for i in 1..=60 {
+    parts.push("Result part \{i}: the findings of this part, with what was checked and what it means for the plan.")
+  }
+  [ton_ask(), ton_reply("a-1", 1, "Starting on it."), ton_reply("a-2", 2, parts.join("\n\n"))]
+}
+
+fn ton_open(id : String, msgs : Array[comma_app_state::Message], done~ : Bool = false) -> (comma_app_state::AppModel, ui::Tester, view::Scroll) {
+  let task = comma_app_state::TaskItem::{ id, title: "Download the video", state: if done { comma_app_state::TaskState::Done } else { comma_app_state::TaskState::NeedsReview }, assignee: "", priority: 0, updated_ms: comma_app_state::fixture_now_ms, report: "" }
+  // (its history read before its thread is made, as the Task's page waits for it: `chat_loading`)
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some(id)), tasks=[task])
+  m.act(comma_app_state::AppAction::ChatLoaded(id, msgs))
+  let (t, made) = cof_tester(m)
+  t.run_shown(800.0)
+  debug_assert(made.length() >= 1, "the Task's scroll made")
+  (m, t, made[made.length() - 1])
+}
+
+fn ton_at_foot(label : String, sc : view::Scroll) -> Unit {
+  let most = sc.most()
+  let at = sc.drawn_now()
+  debug_assert(most > 900.0, "\{label}: overflows the window: most=\{most}")
+  debug_assert((at - most).abs() <= 1.0, "\{label}: opens at its newest content: at=\{at} most=\{most}")
+}
+
+test "Task open: the person's one ask, then 40 replies, opens at the newest reply" {
+  let (_m, t, sc) = ton_open("t-ask-40", ton_ask_then_replies())
+  ton_at_foot("ask then 40 replies", sc)
+  debug_assert(ux_word_rect(t, "Step 40: the download goes on.") is Some(_), "the newest reply in sight")
+  thread_scroll_probe[0] = None
+  t.dispose()
+}
+
+test "Task open: the person's ask, then one long result, opens at the result's end" {
+  let (_m, t, sc) = ton_open("t-ask-long", ton_ask_then_long_result())
+  ton_at_foot("ask then one long result", sc)
+  debug_assert(ux_word_rect(t, "Result part 60: the findings of this part, with what was checked and what it means for the plan.") is Some(_), "the result's end in sight")
+  thread_scroll_probe[0] = None
+  t.dispose()
+}
+
+test "Task open: a done Task with a long result opens at the result's end" {
+  let (_m, t, sc) = ton_open("t-done-long", ton_ask_then_long_result(), done=true)
+  ton_at_foot("done with a long result", sc)
+  thread_scroll_probe[0] = None
+  t.dispose()
+}
+
+// (`turns` turns, each the person's ask then the Worker's replies, `per` of them, the newest turn's `last`: 12 make
+// it taller than the window)
+fn ton_turns(turns : Int, per : Int, last : Int) -> Array[comma_app_state::Message] {
+  let out : Array[comma_app_state::Message] = []
+  let mut n = 0
+  for t in 0..<turns {
+    out.push(comma_app_state::Message::{ id: "u-\{t}", from: "", at_ms: comma_app_state::fixture_now_ms + n.to_int64() * 60000L, parts: [comma_app_state::Part::Said("Turn \{t}: please go on with the next part.")] })
+    n = n + 1
+    for r in 0..<(if t == turns - 1 { last } else { per }) {
+      out.push(ton_reply("a-\{t}-\{r}", n, "Turn \{t} step \{r}: the work goes on.\n\nThe checks ran on every platform and the notes are drafted for review."))
+      n = n + 1
+    }
+  }
+  out
+}
+
+// (a Task opened from the board as the app does: loading (the bridge's ChatLoading till its history is known: no thread
+// made), then its history, then loaded)
+fn ton_open_read(id : String, msgs : Array[comma_app_state::Message], prefs~ : Array[(String, String)] = [], sends~ : Int = 0) -> (comma_app_state::AppModel, ui::Tester, Array[view::Scroll]) {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some(id)))
+  // (this device's sends made before the thread opens, as the bridge tells them)
+  m.act(comma_app_state::AppAction::SendsMade(sends))
+  for p in prefs {
+    m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(p.0, p.1))))
+  }
+  m.act(comma_app_state::AppAction::ChatLoading(true))
+  let (t, made) = cof_tester(m)
+  t.run_shown(300.0)
+  m.act(comma_app_state::AppAction::ChatLoaded(id, msgs))
+  m.act(comma_app_state::AppAction::ChatLoading(false))
+  (m, t, made)
+}
+
+///|
+/// How much of Back to bottom shows (its alpha; 0 where it is not drawn).
+fn ton_back_alpha(t : ui::Tester) -> Double {
+  let mut a = 0.0
+  for d in t.drawn() {
+    if d.words == msg("chat_back_to_bottom") && d.alpha > a {
+      a = d.alpha
+    }
+  }
+  a
+}
+
+///|
+/// Whether Back to bottom is in the frame at all, however faint (a node there takes a press).
+fn ton_back_there(t : ui::Tester) -> Bool {
+  for d in t.drawn() {
+    if d.words == msg("chat_back_to_bottom") {
+      return true
+    }
+  }
+  false
+}
+
+fn ton_foot_no_back(label : String, t : ui::Tester, made : Array[view::Scroll]) -> Unit {
+  let flashed = cof_frames_show_back(t, 1200.0)
+  debug_assert(made.length() >= 1, "\{label}: the conversation's scroll made")
+  let sc = made[made.length() - 1]
+  debug_assert(sc.most() > 900.0, "\{label}: overflows the window: most=\{sc.most()}")
+  debug_assert((sc.drawn_now() - sc.most()).abs() <= 1.0, "\{label}: at its foot: at=\{sc.drawn_now()} most=\{sc.most()}")
+  debug_assert(!flashed, "\{label}: no Back to bottom in any frame")
+}
+
+// (the newest reply's actions (Copy reply), the lowest of them, whole in sight: nothing of it cut by the thread's edge)
+fn ton_actions_whole(label : String, t : ui::Tester) -> Unit {
+  let copies = t.all(view::Role::Button, label=msg("chat_copy_reply"))
+  debug_assert(copies.length() > 0, "\{label}: a reply's actions")
+  let mut low = copies[0]
+  for c in copies {
+    if c.rect.1 > low.rect.1 {
+      low = c
+    }
+  }
+  let (_, y, _, h) = low.rect
+  let (_, sy0, _, sy1) = t.seen_bounds_of(low)
+  debug_assert(sy0 <= y + 0.5 && sy1 >= y + h - 0.5, "\{label}: the newest reply's actions whole in sight: rect y=\{y} h=\{h}, seen \{sy0}..\{sy1}")
+}
+
+test "Task open: what grows after it opened (the newest replies' cards, the participants' bar over it) keeps it at its foot" {
+  let base = ton_turns(6, 4, 9)
+  let (m, t, made) = ton_open_read("t-grows", base, prefs=[("sessionHistoryEnabled", "true")])
+  t.run_shown(100.0)
+  // (the last three replies grow, one after another, as their cards and a file's cover come in)
+  let grown = base.copy()
+  for back in [3, 2, 1] {
+    let i = grown.length() - back
+    let was = grown[i]
+    let mut words = "Turn 5: what came in after it opened."
+    for j in 0..<6 {
+      words = words + "\n\nPart \{j}: a card, its preview and a file's cover, laid out late."
+    }
+    grown[i] = comma_app_state::Message::{ ..was, parts: [comma_app_state::Part::Markdown(words)] }
+    m.act(comma_app_state::AppAction::ChatLoaded("t-grows", grown.copy()))
+    t.run_shown(60.0)
+  }
+  // (the participants' bar over the thread, come once its run is read: what shows of the thread made shorter)
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskParticipants([
+    comma_app_state::TaskParticipantRow::{ conversation: "t-grows", participant_id: "w-1", name: "Kai", actor_role: "worker", state: "active" },
+  ]))))
+  ton_foot_no_back("grown after it opened", t, made)
+  debug_assert(t.query(view::Role::Button, label=msg("session_history_open", args=[("name", "Kai")])) is Some(_), "the participants' bar shown")
+  ton_actions_whole("grown after it opened", t)
+  thread_scroll_probe[0] = None
+  t.dispose()
+}
+
+test "Task open: scrolled up by the person, what grows after is not followed to the foot" {
+  let base = ton_turns(6, 4, 9)
+  let (m, t, made) = ton_open_read("t-read", base)
+  t.run_shown(800.0)
+  let sc = made[made.length() - 1]
+  debug_assert((sc.drawn_now() - sc.most()).abs() <= 1.0, "opened at its foot: at=\{sc.drawn_now()} most=\{sc.most()}")
+  // (the person's wheel up over the thread)
+  match ux_word_rect(t, "Turn 5 step 8: the work goes on.") {
+    Some((x, y, w, _)) => t.wheel(x + w / 2.0, y, -400.0)
+    None => debug_assert(false, "the newest reply in sight")
+  }
+  t.run_shown(600.0)
+  let read = sc.drawn_now()
+  debug_assert(sc.most() - read > 300.0, "scrolled up: at=\{read} most=\{sc.most()}")
+  let grown = base.copy()
+  let last = grown[grown.length() - 1]
+  grown[grown.length() - 1] = comma_app_state::Message::{ ..last, parts: [comma_app_state::Part::Markdown("Turn 5: grown.\n\nA card laid out late.\n\nAnd its cover.")] }
+  m.act(comma_app_state::AppAction::ChatLoaded("t-read", grown))
+  t.run_shown(800.0)
+  debug_assert((sc.drawn_now() - read).abs() <= 1.0, "where it was read stays: at=\{sc.drawn_now()} was \{read}")
+  debug_assert(cof_back_shown(t), "Back to bottom offered")
+  thread_scroll_probe[0] = None
+  t.dispose()
+}
+
+test "Home: back from another workspace, Router Chat's long history lands at its foot" {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home)
+  let (t, made) = cof_tester(m)
+  t.run_shown(300.0)
+  m.act(comma_app_state::AppAction::ChatLoaded("home", ton_turns(6, 4, 12)))
+  t.run_shown(800.0)
+  // (to another workspace and back: Home's chat let go, then its history read again)
+  m.act(comma_app_state::AppAction::WorkspaceSwitched)
+  t.run_shown(300.0)
+  m.act(comma_app_state::AppAction::ChatLoaded("home", ton_turns(3, 2, 2)))
+  t.run_shown(500.0)
+  m.act(comma_app_state::AppAction::WorkspaceSwitched)
+  t.run_shown(300.0)
+  m.act(comma_app_state::AppAction::ChatLoaded("home", ton_turns(6, 4, 12)))
+  ton_foot_no_back("back to its workspace", t, made)
+  thread_scroll_probe[0] = None
+  t.dispose()
+}
+
+test "Task open: read as the app reads it, its newest turn a little to a lot taller than the window, opens with the newest reply's actions whole" {
+  for last in 7..=12 {
+    let (_m, t, made) = ton_open_read("t-last-\{last}", ton_turns(6, 4, last))
+    ton_foot_no_back("newest turn of \{last} replies", t, made)
+    ton_actions_whole("newest turn of \{last} replies", t)
+    thread_scroll_probe[0] = None
+    t.dispose()
+  }
+}
+
+test "Task open: reopened on the history kept from before, its read bringing a turn sent elsewhere, it stays at its foot" {
+  let first = ton_turns(5, 4, 4)
+  let (m, t, made) = ton_open_read("t-again", first)
+  t.run_shown(800.0)
+  // (away to the board, then the same Task again: its kept history shows at once, read anew as it opens)
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None)))
+  t.run_shown(400.0)
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-again"))))
+  m.act(comma_app_state::AppAction::ChatLoading(true))
+  t.run_shown(200.0)
+  // (the read: a turn the person sent from another device, its replies taller than the window)
+  m.act(comma_app_state::AppAction::ChatLoaded("t-again", ton_turns(6, 4, 9)))
+  m.act(comma_app_state::AppAction::ChatLoading(false))
+  ton_foot_no_back("reopened, a turn sent elsewhere read in", t, made)
+  ton_actions_whole("reopened, a turn sent elsewhere read in", t)
+  thread_scroll_probe[0] = None
+  t.dispose()
+}
+
+// (the person's ask `id` and the Worker's long reply to it, a turn after `base`)
+fn ton_ask_row(id : String, words : String) -> comma_app_state::Message {
+  comma_app_state::Message::{ id, from: "", at_ms: comma_app_state::fixture_now_ms + 90L * 60000L, parts: [comma_app_state::Part::Said(words)] }
+}
+
+fn ton_long_reply(id : String) -> comma_app_state::Message {
+  let mut words = "Release notes:"
+  for i in 0..<30 {
+    words = words + "\n\nLine \{i}: a paragraph of the notes, long enough to wrap onto a second line in the column."
+  }
+  comma_app_state::Message::{ id, from: "Worker", at_ms: comma_app_state::fixture_now_ms + 91L * 60000L, parts: [comma_app_state::Part::Markdown(words)] }
+}
+
+fn ton_join(a : Array[comma_app_state::Message], b : Array[comma_app_state::Message]) -> Array[comma_app_state::Message] {
+  let out = a.copy()
+  for x in b {
+    out.push(x)
+  }
+  out
+}
+
+// (where the ask's words are drawn, -1 not)
+fn ton_said_y(t : ui::Tester, words : String) -> Double {
+  match ux_word_rect(t, words) {
+    Some((_, y, _, _)) => y
+    None => -1.0
+  }
+}
+
+test "Task: a turn sent here is held at its ask as the long reply comes; the same turn only read in is not" {
+  let base = ton_turns(5, 4, 4)
+  for sent_here in [true, false] {
+    let (m, t, made) = ton_open_read("t-turn", base)
+    t.run_shown(800.0)
+    let sc = made[made.length() - 1]
+    let ask = ton_ask_row(if sent_here { "cr-1" } else { "m-ask" }, "Write the release notes")
+    if sent_here {
+      // (as the bridge tells it: the pending row of a send made here, under its client_request_id)
+      m.act(comma_app_state::AppAction::SentRows("t-turn", [("cr-1", "cr-1", 1)]))
+    }
+    m.act(comma_app_state::AppAction::ChatLoaded("t-turn", ton_join(base, [ask])))
+    t.run_shown(300.0)
+    m.act(comma_app_state::AppAction::ChatLoaded("t-turn", ton_join(base, [ask, ton_long_reply("a-notes")])))
+    t.run_shown(900.0)
+    let short = sc.most() - sc.drawn_now()
+    if sent_here {
+      debug_assert(short > 100.0 && ton_said_y(t, "Write the release notes") > 0.0, "sent here: held at its ask, \{short} short of the foot, the ask at \{ton_said_y(t, "Write the release notes")}")
+    } else {
+      debug_assert(short.abs() <= 1.0 && !cof_back_shown(t), "only read in: at its foot, \{short} short")
+    }
+    thread_scroll_probe[0] = None
+    t.dispose()
+  }
+}
+
+test "Task: a turn sent here keeps its hold as its pending row gives way to the server's, another device's ask coming after it" {
+  let base = ton_turns(5, 4, 4)
+  let (m, t, made) = ton_open_read("t-swap", base)
+  t.run_shown(800.0)
+  let sc = made[made.length() - 1]
+  m.act(comma_app_state::AppAction::SentRows("t-swap", [("cr-a", "cr-a", 1)]))
+  m.act(comma_app_state::AppAction::ChatLoaded("t-swap", ton_join(base, [ton_ask_row("cr-a", "Write the release notes")])))
+  t.run_shown(300.0)
+  // (another device's ask synced in after it, then the reply, then the pending row taken as the server's message)
+  let other = comma_app_state::Message::{ ..ton_ask_row("m-b", "And the changelog"), at_ms: comma_app_state::fixture_now_ms + 95L * 60000L }
+  m.act(comma_app_state::AppAction::ChatLoaded("t-swap", ton_join(base, [ton_ask_row("cr-a", "Write the release notes"), ton_long_reply("a-notes"), other])))
+  t.run_shown(300.0)
+  let y_pending = ton_said_y(t, "Write the release notes")
+  m.act(comma_app_state::AppAction::SentRows("t-swap", [("m-a", "cr-a", 1)]))
+  m.act(comma_app_state::AppAction::ChatLoaded("t-swap", ton_join(base, [ton_ask_row("m-a", "Write the release notes"), ton_long_reply("a-notes"), other])))
+  t.run_shown(900.0)
+  let y_taken = ton_said_y(t, "Write the release notes")
+  debug_assert(y_pending > 0.0 && (y_taken - y_pending).abs() <= 1.0, "held at its own ask through the swap: \{y_pending} -> \{y_taken}")
+  debug_assert(sc.most() - sc.drawn_now() > 100.0, "not taken to the other device's ask nor the foot: \{sc.most() - sc.drawn_now()} short")
+  thread_scroll_probe[0] = None
+  t.dispose()
+}
+
+test "Task: the turn held, its thread read anew without it, the view follows its foot, held at no other ask" {
+  let base = ton_turns(5, 4, 4)
+  let (m, t, made) = ton_open_read("t-gone", base)
+  t.run_shown(800.0)
+  let sc = made[made.length() - 1]
+  m.act(comma_app_state::AppAction::SentRows("t-gone", [("cr-a", "cr-a", 1)]))
+  m.act(comma_app_state::AppAction::ChatLoaded("t-gone", ton_join(base, [ton_ask_row("cr-a", "Write the release notes"), ton_long_reply("a-notes")])))
+  t.run_shown(600.0)
+  debug_assert(sc.most() - sc.drawn_now() > 100.0, "held at its ask first")
+  // (the send taken back: its rows gone, the history read again, longer)
+  m.act(comma_app_state::AppAction::SentRows("t-gone", []))
+  m.act(comma_app_state::AppAction::ChatLoaded("t-gone", ton_turns(6, 4, 9)))
+  ton_foot_no_back("its turn gone", t, made)
+  thread_scroll_probe[0] = None
+  t.dispose()
+}
+
+test "Task: a turn sent here before the thread was opened is not held when its send is taken after it opens" {
+  let base = ton_turns(5, 4, 4)
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-before")))
+  // (sent from this device, the view then closed: its pending row and the long reply kept, the thread opened again)
+  m.act(comma_app_state::AppAction::SendsMade(1))
+  m.act(comma_app_state::AppAction::SentRows("t-before", [("cr-a", "cr-a", 1)]))
+  m.act(comma_app_state::AppAction::ChatLoading(true))
+  let (t, made) = cof_tester(m)
+  t.run_shown(300.0)
+  m.act(comma_app_state::AppAction::ChatLoaded("t-before", ton_join(base, [ton_ask_row("cr-a", "Write the release notes"), ton_long_reply("a-notes")])))
+  m.act(comma_app_state::AppAction::ChatLoading(false))
+  t.run_shown(600.0)
+  // (its send taken after the thread opened: the pending row given way to the server's message)
+  m.act(comma_app_state::AppAction::SentRows("t-before", [("m-a", "cr-a", 1)]))
+  m.act(comma_app_state::AppAction::ChatLoaded("t-before", ton_join(base, [ton_ask_row("m-a", "Write the release notes"), ton_long_reply("a-notes")])))
+  ton_foot_no_back("a send made before it opened, taken after", t, made)
+  thread_scroll_probe[0] = None
+  t.dispose()
+}
+
+test "Task: a send made here before the thread opened, first shown by a reread, moves nothing" {
+  let base = ton_turns(5, 4, 4)
+  // (one send made on this device before the thread opened; the cache it opens on is older than it)
+  let (m, t, made) = ton_open_read("t-old", base, sends=1)
+  t.run_shown(800.0)
+  m.act(comma_app_state::AppAction::SentRows("t-old", [("old-confirmed", "old-cr", 1)]))
+  m.act(comma_app_state::AppAction::ChatLoaded("t-old", ton_join(base, [ton_ask_row("old-confirmed", "Previously sent on this device"), ton_long_reply("old-result")])))
+  ton_foot_no_back("a send made before it opened, first shown by a reread", t, made)
+  thread_scroll_probe[0] = None
+  t.dispose()
+}
+
+test "Task: of two turns sent here, the second taken back with the first kept, the view follows its foot" {
+  let base = ton_turns(5, 4, 4)
+  let (m, t, made) = ton_open_read("t-two", base)
+  t.run_shown(800.0)
+  let a = ton_join(base, [ton_ask_row("a", "First"), ton_long_reply("ar")])
+  m.act(comma_app_state::AppAction::SendsMade(1))
+  m.act(comma_app_state::AppAction::SentRows("t-two", [("a", "cr-a", 1)]))
+  m.act(comma_app_state::AppAction::ChatLoaded("t-two", a))
+  t.run_shown(800.0)
+  let ab = ton_join(a, [ton_ask_row("b", "Second"), ton_long_reply("br")])
+  m.act(comma_app_state::AppAction::SendsMade(2))
+  m.act(comma_app_state::AppAction::SentRows("t-two", [("a", "cr-a", 1), ("b", "cr-b", 2)]))
+  m.act(comma_app_state::AppAction::ChatLoaded("t-two", ab))
+  t.run_shown(800.0)
+  let sc = made[made.length() - 1]
+  debug_assert(sc.most() - sc.drawn_now() > 100.0 && ton_said_y(t, "Second") > 0.0, "held at the second ask first: \{sc.most() - sc.drawn_now()} short, the ask at \{ton_said_y(t, "Second")}")
+  m.act(comma_app_state::AppAction::SentRows("t-two", [("a", "cr-a", 1)]))
+  m.act(comma_app_state::AppAction::ChatLoaded("t-two", a))
+  // (at its foot from the first frame, Back to bottom (shown while it was held) gone from that frame: no frame shows it)
+  let mut f = 0
+  while f < 75 {
+    t.run_shown(16.0)
+    debug_assert((sc.drawn_now() - sc.most()).abs() <= 1.0, "the second taken back, frame \{f}: at its foot: at=\{sc.drawn_now()} most=\{sc.most()}")
+    debug_assert(!ton_back_there(t), "the second taken back, frame \{f}: Back to bottom gone (not drawn, nothing to press), at \{ton_back_alpha(t)}")
+    f = f + 1
+  }
+  // (a turn sent after that is held again)
+  m.act(comma_app_state::AppAction::SendsMade(3))
+  m.act(comma_app_state::AppAction::SentRows("t-two", [("a", "cr-a", 1), ("c", "cr-c", 3)]))
+  m.act(comma_app_state::AppAction::ChatLoaded("t-two", ton_join(a, [ton_ask_row("c", "Third"), ton_long_reply("cr")])))
+  t.run_shown(900.0)
+  debug_assert(sc.most() - sc.drawn_now() > 100.0 && ton_said_y(t, "Third") > 0.0, "a send after it held again: \{sc.most() - sc.drawn_now()} short")
+  thread_scroll_probe[0] = None
+  t.dispose()
+}

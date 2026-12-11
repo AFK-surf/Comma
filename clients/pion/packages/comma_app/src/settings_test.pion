@@ -684,13 +684,15 @@ test "Wave 8A: chat_issue_label parity, Session History sidebar entry, Public Ta
   m1.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{
     ..comma_app_state::settings_feed_empty,
     incoming_requests: Some([]),
-    people: Some([
-      comma_app_state::PersonRow::{ id: "p1", name: "Dana", email: "dana@example.com", sends: Some(("g1", true)), receives: "", blocked: false, avatar: "" },
-      comma_app_state::PersonRow::{ id: "p2", name: "Evan", email: "evan@example.com", sends: Some(("g2", false)), receives: "", blocked: true, avatar: "" },
+    grants: Some([
+      comma_app_state::GrantRow::{ id: "g1", person: "p1", name: "Dana", invited: false, invite_url: "", invite_expires_ms: 0L, auto: true, daily_limit: 20 },
+      comma_app_state::GrantRow::{ id: "g2", person: "p2", name: "Evan", invited: false, invite_url: "", invite_expires_ms: 0L, auto: false, daily_limit: 5 },
     ]),
   })))
   t1.run_for(300.0)
-  debug_assert(shows(t1, msg("task_requests_mode_auto")) && shows(t1, msg("people_blocked", args=[("name", "Evan")])), "Task Requests senders show auto-accept and interpolated blocked label")
+  // (before: the senders were People's people with a blocked note; now the grants as `grantRows` say them: the name, the
+  // mode and the daily limit)
+  debug_assert(shows(t1, "Dana") && shows(t1, msg("task_requests_limits", args=[("mode", msg("task_requests_mode_auto")), ("daily", "20")])) && shows(t1, msg("task_requests_limits", args=[("mode", msg("task_requests_mode_review")), ("daily", "5")])), "Task Requests senders: each grant's mode and limit")
   t1.dispose()
 }
 

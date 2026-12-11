@@ -25,13 +25,17 @@ defmodule CommaWeb.CollaborationForwardTest do
       for {app, key} <- [
             {:salix_store, :s3_backend},
             {:comma_core, :salix_client},
-            {:salix_agent, :agent_management_ports}
+            {:salix_agent, :agent_management_ports},
+            {:salix_agent, :llm}
           ],
           do: {app, key, SystemsRuntime.get_env(app, key)}
 
     SystemsRuntime.put_env(:salix_store, :s3_backend, SalixStore.S3.Fake)
     SystemsRuntime.put_env(:comma_core, :salix_client, CommaWeb.SalixClient)
     SystemsRuntime.put_env(:salix_agent, :agent_management_ports, CommaWeb.AgentManagement)
+    start_supervised!(SalixAgent.LLM.Mock)
+    SalixAgent.LLM.Mock.script([])
+    SystemsRuntime.put_env(:salix_agent, :llm, SalixAgent.LLM.Mock)
     SalixAgent.TestSupport.configure_platform_models!()
 
     on_exit(fn ->

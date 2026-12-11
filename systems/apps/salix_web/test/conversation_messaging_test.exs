@@ -12,6 +12,8 @@ defmodule SalixWeb.ConversationMessagingTest do
   """
   use SystemsClock.Case, async: false
 
+  alias SalixWeb.TestSupport.SSEChunks
+
   use SalixAgent.TestSupport.Settle, scope: ["Elixir.SalixWeb", "Elixir.SalixEnv"]
   alias SalixAgent.LLM.Mock
 
@@ -262,12 +264,10 @@ defmodule SalixWeb.ConversationMessagingTest do
 
   defp req_as(token, method, path, opts) do
     headers = [{"authorization", "Bearer " <> token}]
-    Req.request!([method: method, url: base() <> path, headers: headers] ++ opts)
+    SalixWeb.TestSupport.EndpointClient.request!(method, path, [headers: headers] ++ opts)
   end
 
   defp tenant_key, do: Process.get(:test_tenant_key)
-
-  defp base, do: SalixWeb.Application.base_url()
 
   defp router_session_id(agent_id, group_id),
     do:
@@ -2604,7 +2604,12 @@ defmodule SalixWeb.ConversationMessagingTest do
              )
 
     start_supervised!(RecordingSlackAPI)
-    port = start_bandit_retry!(fn port -> {Bandit, plug: RecordingSlackAPI, port: port} end)
+
+    port =
+      start_bandit_retry!(fn port ->
+        {Bandit, plug: RecordingSlackAPI, port: port, thousand_island_options: [num_acceptors: 2]}
+      end)
+
     previous_slack_api_base = SystemsRuntime.get_env(:salix_im, :slack_api_base_url)
     SystemsRuntime.put_env(:salix_im, :slack_api_base_url, "http://127.0.0.1:#{port}")
 
@@ -3121,6 +3126,8 @@ defmodule SalixWeb.ConversationMessagingTest do
         {prefix, suffix} = split_after(encoded_args, @draft_prefix)
         on_tool_delta = option(opts, :on_tool_delta)
 
+        owner_ref = SystemsRuntime.Proc.monitor(owner)
+
         SystemsRuntime.Proc.send(
           owner,
           {:streaming_internal_send_started, SystemsRuntime.Proc.self()}
@@ -3130,20 +3137,24 @@ defmodule SalixWeb.ConversationMessagingTest do
           :emit_send_message_prefix ->
             emit_fragments(on_tool_delta, prefix, true)
             SystemsRuntime.Proc.send(owner, :send_message_prefix_emitted)
-        after
-          10_000 -> raise "timed out waiting to emit send_message prefix"
+
+          {:DOWN, ^owner_ref, :process, _, _} ->
+            exit(:shutdown)
         end
 
         SystemsRuntime.Proc.receive do
           :emit_send_message_suffix ->
             emit_fragments(on_tool_delta, suffix, false)
             SystemsRuntime.Proc.send(owner, :send_message_suffix_emitted)
-        after
-          10_000 -> raise "timed out waiting to emit send_message suffix"
+
+          {:DOWN, ^owner_ref, :process, _, _} ->
+            exit(:shutdown)
         end
 
         SystemsRuntime.Proc.receive do
           :finish_send_message_stream ->
+            SystemsRuntime.Proc.demonitor(owner_ref, [:flush])
+
             {:assistant, "",
              [
                %{
@@ -3152,8 +3163,9 @@ defmodule SalixWeb.ConversationMessagingTest do
                  args: Jason.decode!(encoded_args)
                }
              ]}
-        after
-          10_000 -> raise "timed out waiting to finish send_message stream"
+
+          {:DOWN, ^owner_ref, :process, _, _} ->
+            exit(:shutdown)
         end
       end
     end
@@ -4197,35 +4209,13 @@ defmodule SalixWeb.ConversationMessagingTest do
   end
 
   defp ingest(parent, %{phase: :body, buf: buf, sse: sse} = st) do
-    case dechunk(buf, "") do
+    case SSEChunks.dechunk(buf, "") do
       {:more, data, rest} ->
         {:cont, emit_frames(parent, %{st | buf: rest, sse: sse <> data})}
 
       {:done, data, _} ->
         _ = emit_frames(parent, %{st | sse: sse <> data})
         :done
-    end
-  end
-
-  defp dechunk(buf, acc) do
-    case :binary.split(buf, "\r\n") do
-      [size_line, rest] ->
-        size = size_line |> String.split(";") |> hd() |> String.trim() |> String.to_integer(16)
-
-        cond do
-          size == 0 ->
-            {:done, acc, rest}
-
-          byte_size(rest) >= size + 2 ->
-            <<data::binary-size(^size), "\r\n", rest2::binary>> = rest
-            dechunk(rest2, acc <> data)
-
-          true ->
-            {:more, acc, buf}
-        end
-
-      [_incomplete] ->
-        {:more, acc, buf}
     end
   end
 
@@ -4324,7 +4314,7 @@ defmodule SalixWeb.ConversationMessagingTest do
   defp post_slack_event!(secret, envelope) do
     raw = Jason.encode!(envelope)
 
-    Req.post!(base() <> "/v1/im/slack/events",
+    SalixWeb.TestSupport.EndpointClient.request!(:post, "/v1/im/slack/events",
       body: raw,
       headers: [{"content-type", "application/json"} | sign_slack_body(raw, secret)]
     )

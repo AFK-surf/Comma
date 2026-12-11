@@ -1,155 +1,54 @@
 # Mac mini runner and Agent VMM scripts
 
-This directory holds the BridgeForTeams Mac mini runner (`mac-mini-provisioner`, installed as `bft-runner`), its
-installer, and the Agent VMM CI scripts. Devices, Cloud VMs and Workloads connect to Salix through the station
-(`systems/station`, its connector in `src/connector`). The wire protocol below is the one the station speaks.
+The BridgeForTeams Mac mini runner (`mac-mini-provisioner`, installed as `bft-runner`), its installer, and Agent VMM CI scripts. Devices, Cloud VMs, and Workloads connect through the station (`systems/station/src/connector`), which speaks the wire protocol below. Ownership and recovery: [Compute and devices](../../docs/compute-devices.md#host-reconnect-and-runtime-recovery).
 
-The October 2026 Agent VMM storage cutover permits a clean installation for older versions.
-Resolve the exact Host installation before deletion. Preserve unrelated installations and Salix-owned data.
-Agent VMM owns forward Host SQLite migrations from schema 39. Native maintenance checks compatibility before replacing the Host.
-Migration preserves Host facts and accepted receipts in one transaction. Guest disks, credentials, and lifecycle journals retain their separate owners.
-Migration failure may use the existing reset recovery policy. Report lost local work and required sign-in or enrollment.
-A reset must fence old execution. It must not replay accepted input whose outcome remains unknown.
-The Salix observation cutover `salix-20261027000101` uses rolling deployment. Old instances may fail queries until replacement.
-It deletes only `protocol_version`, `host_api_version`, `connector_release`, and `supported_features` from registration observations.
-These retired health projections need no backup. Registrations, fencing epochs, workloads, volumes, and accepted receipts remain intact.
-After cutover, use forward repair. Host reconnect rebuilds health observations within the [release convergence budget](../../docs/release-operations.md).
-See [Compute and devices](../../docs/compute-devices.md#host-reconnect-and-runtime-recovery) for ownership and recovery.
+Cutovers: Agent VMM owns forward Host SQLite migrations from schema 39 (resolve the exact Host installation before deleting; never replay accepted input with unknown outcome after a reset). `salix-20261027000101` drops retired registration health columns (no backup needed); repair forward within the [release budget](../../docs/release-operations.md).
 
 ## Runner provisioning installer
 
-One installer prepares the local runner bundle: the Agent VMM Host and
-`bft-runner`, which registers the Mac, heartbeats, and applies the Agent VMM
-installs, controls and updates the heartbeat hands it. The runner starts no
-agents: Agents on a Mac run in the station of the Comma desktop app.
-The installer installs and verifies the artifacts, writes a protected runner
-config, generates a launchd plist for the loop worker, and writes a non-secret
-local status document. It does not load a launchd service.
-
-BridgeForTeams org settings generate the short-lived wrapper command. The
-[ops runbook](../../docs/bridge-for-teams/design.md) owns the operator procedure.
-Operators do not copy raw `BFT_*` exports.
-
-Server and Runner releases advance together. An old Runner is stale until you update it.
+BFT org settings generate a short-lived wrapper command ([runbook](../../docs/bridge-for-teams/design.md)); never copy raw `BFT_*` exports. The installer installs the Agent VMM Host and `bft-runner` (which registers, heartbeats, and applies installs, controls, and updates; it starts no agents) and loads no launchd service. Server and Runner releases advance together.
 
 ### Install trust
 
-The wrapper endpoint validates the install code and mints the durable runner
-token when first needed. It reads the immutable descriptor bundled in the running
-Server image, exports its exact per-platform URL, size, and SHA facts, and runs the
-installer bundled in that same image. It does not download and execute a second shell.
-The installer requires the Server-bound Agent VMM Host and runner targets. Missing targets fail closed. There is no catalog, `latest`,
-sidecar, local-binary, or environment-derived artifact fallback.
-An install code authorizes one runner identity. The Server records only the
-issuing Server build as diagnostics. The script accepts `darwin-arm64`. Other
-platforms fail closed until the Server image has a complete supported target set.
-
-The script installs the Agent VMM Host and `bft-runner`, and writes:
-
-- `$BFT_INSTALL_PREFIX/runner.json` with mode `0600`. It can contain the
-  runner token from onboarding.
-- `$BFT_INSTALL_PREFIX/runner-install-status.json` without reusable secrets.
-- `$BFT_INSTALL_PREFIX/com.bridgeforteams.runner.plist` without
-  reusable secrets.
+The wrapper endpoint runs the installer bundled in the running Server image with that image's immutable per-platform URL, size, and SHA; no catalog, `latest`, sidecar, local binary, or environment fallback. One install code authorizes one runner identity. Only `darwin-arm64` is accepted. It writes `$BFT_INSTALL_PREFIX/runner.json` (0600, may hold the runner token), `runner-install-status.json`, and `com.bridgeforteams.runner.plist` (no secrets).
 
 ### Operator commands
 
-The installed operator entrypoint is `$BFT_INSTALL_PREFIX/bin/bft-runner`. It is a
-non-secret wrapper that reads the protected runner config. Do not pass worker
-flags or config paths.
-
 ```sh
-"$HOME/.bridge-for-teams/bin/bft-runner" dry-run
+"$HOME/.bridge-for-teams/bin/bft-runner" dry-run   # register and heartbeat once, apply nothing
 "$HOME/.bridge-for-teams/bin/bft-runner" doctor
-"$HOME/.bridge-for-teams/bin/bft-runner"
+"$HOME/.bridge-for-teams/bin/bft-runner"           # heartbeat and apply
 "$HOME/.bridge-for-teams/bin/bft-runner" status
 "$HOME/.bridge-for-teams/bin/bft-runner" logs
 ```
 
-- `dry-run` registers and heartbeats once and applies nothing.
-- No subcommand: heartbeat and apply Agent VMM installs, controls and updates.
-- `doctor` and `status` call the packaged `agent-vmm inspect` contract through
-  the path that the installer recorded. They report local VMM state separately
-  from the runner heartbeat and Salix admission.
-
-`bft-runner run ...` is a lower-level debug entrypoint, not the product operation path.
+Never pass worker flags or config paths. `doctor`/`status` report local VMM state separately from heartbeat and Salix admission.
 
 ### Service and updates
 
-The [Runner and Agent VMM Host ops runbook](../../docs/bridge-for-teams/design.md)
-owns launchd setup, headless service accounts, updates, cleanup, and recovery.
-
-For a user launch agent, the service helper keeps the explicit start, stop,
-status, and remove actions. For a system service, `bft-runner` keeps status
-read-only and returns the exact protected-executor action for a mutation.
-
-1. Run the BFT installer as the selected non-root service user. The installer
-   rejects root execution and system launchd inputs before it downloads artifacts.
-2. Do not run the service-user-owned runner as root.
-3. An administrator installs the selected Agent VMM Host release separately.
-4. For a system runner, install the separately released executor at its protected path.
+1. Run the installer as the non-root service user (it rejects root and system launchd inputs); never run the runner as root.
+2. An administrator installs the Agent VMM Host release separately.
+3. For a system runner, install the executor at its protected path, configure it, then install after a foreground smoke test:
 
    ```sh
    sudo /usr/bin/install -d -o root -g wheel -m 0755 /Library/PrivilegedHelperTools
    sudo /usr/bin/install -o root -g wheel -m 0755 \
      "$HOME/.bridge-for-teams/bin/bft-runner-service-executor" \
      /Library/PrivilegedHelperTools/bft-runner-service-executor
-   sudo /Library/PrivilegedHelperTools/bft-runner-service-executor \
-     configure --service-user <service-user>
+   sudo /Library/PrivilegedHelperTools/bft-runner-service-executor configure --service-user <service-user>
+   sudo /Library/PrivilegedHelperTools/bft-runner-service-executor install   # later: start | stop | remove
    ```
 
-5. After the foreground smoke test, run the fixed executor action as administrator.
-
-   ```sh
-   sudo /Library/PrivilegedHelperTools/bft-runner-service-executor install
-   ```
-
-6. For later service actions, use `start`, `stop`, or `remove` at the same protected path.
-
-The release descriptor can include `runner-service-executor` for each Darwin platform.
-The service-user installer downloads it through the existing artifact verification path.
-This component is optional because a user launch agent does not need a root executor.
-Older descriptors remain usable. System runner setup requires the separately delivered executor.
-
-The executor does not accept the plist, program, environment, or identity values
-from the config. Service removal does not remove the runner config or worker binary.
-
-When the Server selects a new Agent VMM Host release, a login-agent runner
-calls the packaged managed updater with the exact release ID, HTTPS URL,
-SHA-256, size, and a stable request ID. The updater keeps the current bundle
-when preparation fails. Its typed result tells the runner to continue, pause for
-an exclusive transition, retry the same request at a given time, request an
-administrator action, or require a terminal operator decision. Retry,
-administrator, and terminal results are update advisories. They do not stop
-heartbeats.
-A system-daemon runner reports `agent_vmm_administrator_update_required` and
-continues its normal work. It does not call `sudo`. The administrator installer
-uses the fixed executor for the daemon job. A post-cutover failure keeps the
-previous bundle for forward repair with the same request. It does not restore
-the old binary.
+The executor accepts no plist, program, environment, or identity from config. Login-agent runners call the packaged updater with the exact release ID, HTTPS URL, SHA-256, size, and a stable request ID; failures keep the current bundle and never stop heartbeats. A system-daemon runner reports `agent_vmm_administrator_update_required` and never calls `sudo`. After cutover, repair forward with the same request; the old binary is not restored.
 
 ## Agent VMM release acceptance
 
-The Agent VMM workflow tests the signed Keychain provider in its macOS signing job.
-The job requires the release signing identity and `AGENT_VMM_PROVISIONING_PROFILE_AFK` secret.
-The profile must authorize `D9AAN3VJK8.com.afk-surf.agent-vmm-host`.
-The job runs `build/host/test-keychain.sh` with the Host profile.
-The test uses random item namespaces and removes only its own items.
-An unsigned local test does not prove release Keychain access.
-
-Use a release test Mac with two real login accounts for cross-UID MCP acceptance.
-Install and activate the selected Host bundle as its service owner.
-Issue a separate MCP token for each account, then transfer each token privately.
-In each account, use Codex with the saved loopback endpoint and its own token.
-Create an environment resource in each account and verify that the other token cannot access it.
-Rotate the token key and verify that both old tokens fail.
-Issue replacement tokens and verify that both environments remain available to their respective users.
-The existing same-UID MCP E2E does not prove this cross-UID result.
+The macOS signing job tests the signed Keychain provider with `AGENT_VMM_PROVISIONING_PROFILE_AFK` (authorizing `D9AAN3VJK8.com.afk-surf.agent-vmm-host`) via `build/host/test-keychain.sh`; unsigned local tests prove nothing about release Keychain access.
+Cross-UID MCP acceptance on a release test Mac with two real login accounts: install and activate the Host as its service owner; issue and privately transfer one MCP token per account; in each account use Codex with its own token and create an environment resource; verify the other token cannot reach it; rotate the token key and verify both old tokens fail; issue replacements and verify both environments remain. The same-UID E2E does not prove this.
 
 ## Wire protocol
 
-One JSON object per WebSocket text frame (see
-`apps/salix_env/lib/salix_env/protocol.ex`):
+One JSON object per WebSocket text frame (`apps/salix_env/lib/salix_env/protocol.ex`):
 
 | Direction                               | Frame                                                                                                               |
 | --------------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
@@ -160,123 +59,36 @@ One JSON object per WebSocket text frame (see
 | either way (liveness)                   | `{"type":"heartbeat"}`                                                                                              |
 | connector → server (on connect/refresh) | `{"type":"metadata","capabilities":{"agent_runtimes":[…],…},"skills":[…],"system_info":{…},"connector_health":{…}}` |
 
-`system_info` carries host facts: `hostname`, `os_type`, `os_version`, `arch`,
-`cpu_model`, `cpu_count`, `memory_total` (bytes), and `collected_at`.
-The connector sends it on connect and then on a timer
-(`--system-info-interval`, default 300s, `0` disables, env
-`SALIX_CONNECTOR_SYSTEM_INFO_INTERVAL`). Salix stores it on the connector record
-and shows it in the Salix and BridgeForTeams dashboards.
+`system_info`: `hostname`, `os_type`, `os_version`, `arch`, `cpu_model`, `cpu_count`, `memory_total`, `collected_at`; sent on connect and every `--system-info-interval` (default 300 s, `0` off, `SALIX_CONNECTOR_SYSTEM_INFO_INTERVAL`).
 
 ### Runtime status
 
-The connector reports discovered external runtimes with version, auth readiness,
-app-server readiness, and workspace readiness. A workspace failure marks every
-probed runtime `workspace_unavailable`. A failed observation carries a stable
-`readiness_issue` and a bounded `readiness_message`. The message never contains raw
-provider output, credentials, commands, or the absolute workspace path.
-`last_error` is private diagnostic evidence. It is not a fallback for public status.
-Older connectors that omit `readiness_message` stay compatible.
-
-The Server `runtime_probe` request can only select a provider and identity that
-are already in the current inventory. It cannot execute a caller-supplied command.
-Ordinary list renders do not probe. The metadata frame is the only durable
-projection writer.
+Runtimes report version and auth, app-server, and workspace readiness; failures carry a stable `readiness_issue` and bounded `readiness_message` that never contains raw provider output, credentials, commands, or absolute paths. `runtime_probe` can select only an inventoried provider and identity, never a caller-supplied command.
 
 ### Codex auth
 
-The connector reads Codex account state from its app-server with the
-`account/read` RPC. The runtime observation can include a bounded `auth` V1
-snapshot (`status`, optional `mode`, `requires_openai_auth`, `observed_at`, and
-optional stable `issue`). It never includes account identifiers, provider errors,
-credentials, commands, or paths.
-
-Full Connectors with an exact Codex inventory target advertise `runtime_auth_v1` and accept
-`runtime_auth_read`, `runtime_auth_login_start`, and `runtime_auth_login_cancel`.
-Login start supports the `device_code` flow. It returns only an opaque Connector
-attempt id, an HTTPS verification URL, a one-time user code, and an expiry.
-
-- The URL must be exactly `https://auth.openai.com/codex/device`.
-- The Connector ceremony lasts 15 minutes. Salix and BFT reject expiries beyond
-  that bound plus 60 seconds of clock skew.
-- Native login ids and Codex credentials stay process-local to Codex and the Connector.
-- The cancel attempt id goes in the JSON body of the fixed `.../auth/login`
-  DELETE route, never in the URL or telemetry path.
-- Connector read can include `attempt_id + flow + expires_at`, and cancel echoes
-  `attempt_id`. Neither returns the verification URL or code. Salix and BFT
-  narrow read to `auth` and cancel to `auth + canceled`, so these ids are not
-  public response fields.
+`auth` V1 (`status`, `mode`, `requires_openai_auth`, `observed_at`, `issue`) never carries account identifiers, errors, credentials, commands, or paths. `runtime_auth_v1` connectors accept `runtime_auth_read`, `runtime_auth_login_start` (device code only; URL must be exactly `https://auth.openai.com/codex/device`; 15-minute ceremony, expiries beyond it plus 60 s are rejected), and `runtime_auth_login_cancel` (attempt id only in the JSON body of the `.../auth/login` DELETE route).
 
 ### Administrator auth
 
-The provider-neutral administrator surface uses `runtime_auth_status`,
-`runtime_auth_verify`, `runtime_auth_login_start`, and
-`runtime_auth_input_cancel`. Each request binds an authorized actor and an
-exact connected-runtime carrier. Status is a cache read and does not call a
-provider. The carrier imports no credential and writes no native file.
-The Connector refuses `runtime_auth_input_begin` and `runtime_auth_input_submit`.
-Codex keeps its device-code read, start, and cancel contract. Claude offers one
-fixed verification call for its active Anthropic or OpenRouter settings profile.
-It reads only the Salix settings carrier and works with any installed Claude.
-A configured API key stays unverified until that call succeeds.
-
-| Runtime | Advertised administrator methods                    |
-| ------- | --------------------------------------------------- |
-| Codex   | ChatGPT device login.                               |
-| Claude  | Explicit verification for the active fixed profile. |
-
-Platform, storage-policy, native-profile, and current-target checks can narrow
-this list. The Connector advertises only methods that pass those checks. Callers
-cannot select another provider, executable, path, endpoint, model, or settings
-shape.
-
-Auth attempts are fenced by the exact runtime generation, native login id, and
-Connector attempt id. A stale observation cannot overwrite a newer auth result.
-A new runtime generation does not inherit the readiness of an older generation.
+`runtime_auth_status` (cache read), `runtime_auth_verify`, `runtime_auth_login_start`, `runtime_auth_input_cancel`, each bound to an authorized actor and exact runtime carrier; `runtime_auth_input_begin`/`_submit` are refused. Codex: ChatGPT device login; Claude: explicit verification of its active Anthropic or OpenRouter profile (an API key stays unverified until it succeeds). Callers cannot choose provider, executable, path, endpoint, model, or settings shape. Attempts are fenced by runtime generation and ids.
 
 ### Connector health
 
-`connector_health` is a numeric, schema-versioned snapshot of request capacity,
-in-flight work, and managed processes. Timestamps are Unix epoch milliseconds.
-It contains no paths, commands, identities, native ids, errors, prompts,
-payloads, or credentials. Salix owns online and offline state through the
-current connector run and heartbeat. Health is only a last-observed local
-snapshot and stays visibly stale after disconnect.
+`connector_health` is a numeric, schema-versioned capacity snapshot (epoch ms) with no paths, commands, identities, errors, payloads, or credentials; Salix alone owns online state.
 
 ### Methods
 
-Main methods: `exec`, `read`, `write`, `delete`, `stat`, `list`, `glob`, `grep`,
-`computer_use`, `runtime_probe`, and the `runtime_auth_*` methods above.
-`methods` in `systems/station/src/connector/connector.ts` has the full list.
-`exec` returns `{exit_code, stdout, stderr, truncated, status}` with 64 KiB
-per-channel caps. File reads and writes are inline (UTF-8) up to 10 MiB.
+`exec`, `read`, `write`, `delete`, `stat`, `list`, `glob`, `grep`, `computer_use`, `runtime_probe`, `runtime_auth_*` (full list: `methods` in `systems/station/src/connector/connector.ts`). `exec` caps 64 KiB per channel; inline file I/O up to 10 MiB.
 
 ## Legacy External Session state
 
-Earlier releases kept External Session state under
-`<state root>/external-runtime/` (`state.db` and `active/`). The current
-Connector does not open or write that directory. It stays in place, never
-goes into a VM workspace or durable archive, and restore skips it. Its presence
-still shows that a managed Cloud VM disk admitted work before, so a
-fresh-image marker cannot reset that fact.
+`<state root>/external-runtime/` is never opened, written, archived, or restored, but its presence still proves a managed Cloud VM disk admitted work.
 
 ## Reconnection
 
-With `--reconnect` (default), the connector retries with exponential backoff and
-opens a fresh connector run for the same connector identity. Runtime bindings
-stay on the stable device runtime. Salix resolves them to the current online
-connector run only when it dispatches work.
-
-Salix sends a heartbeat every 15 seconds. It closes a connection when the
-connector sends no heartbeat for 45 seconds. The connector closes a connection
-that gets no frame for 45 seconds, then reconnects. This includes a connection
-that ended without a close frame, for example after a sleep or a network change.
-A dial that does not complete its handshake within 30 seconds is abandoned, and
-the connector dials again. This includes a handshake interrupted by a sleep.
+`--reconnect` (default) backs off exponentially with a fresh connector run. Salix heartbeats every 15 s and closes after 45 s without one; the connector closes after 45 s without any frame and abandons a handshake after 30 s.
 
 ## Path Semantics
 
-`--root` is the base directory for relative paths. Absolute paths resolve
-as absolute OS paths. The production connector does not impose a filesystem
-jail. Deploy it as a correctly scoped OS user on a machine or VM where the agent
-may access the filesystem. Commands run through `/bin/sh -c` in the resolved
-working directory.
+`--root` is the base for relative paths; absolute paths are absolute. There is **no filesystem jail**: deploy as a correctly scoped OS user. Commands run via `/bin/sh -c`.

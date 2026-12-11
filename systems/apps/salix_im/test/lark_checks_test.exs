@@ -253,7 +253,7 @@ defmodule SalixIM.LarkChecksTest do
 
   defp request_url(_context) do
     start_supervised!(RequestURL)
-    port = BanditServer.start!(fn port -> {Bandit, plug: RequestURL, port: port} end)
+    port = BanditServer.start_plug!(RequestURL)
     {:ok, url: "http://127.0.0.1:#{port}/v1/im/lark/events"}
   end
 

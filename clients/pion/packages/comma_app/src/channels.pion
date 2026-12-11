@@ -75,14 +75,13 @@ pub fn remaining_words(seconds : Int) -> String {
 }
 
 ///|
-/// The Messages compose link to `line` with `code` in its body (IMessageSettings.tsx messagesLink).
-pub fn messages_link(line : String, code : String) -> String {
+/// `encodeURIComponent` of `s`: its UTF-8 bytes, letters, digits and -_.!~*'() kept, every other one `%XX`.
+pub fn uri_component(s : String) -> String {
   let out : Array[Byte] = []
   let hex = "0123456789ABCDEF".to_bytes()
-  let bytes = code.to_bytes()
+  let bytes = s.to_bytes()
   for i in 0..<bytes.length() {
     let c = bytes[i].to_int()
-    // (`encodeURIComponent` keeps letters, digits and -_.!~*'())
     if (c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A) || [0x2D, 0x5F, 0x2E, 0x21, 0x7E, 0x2A, 0x27, 0x28, 0x29].contains(c) {
       out.push(bytes[i])
     } else {
@@ -95,7 +94,13 @@ pub fn messages_link(line : String, code : String) -> String {
   for i in 0..<out.length() {
     body[i] = out[i]
   }
-  "sms:" + line + "&body=" + body.to_string()
+  body.to_string()
+}
+
+///|
+/// The Messages compose link to `line` with `code` in its body (IMessageSettings.tsx messagesLink).
+pub fn messages_link(line : String, code : String) -> String {
+  "sms:" + line + "&body=" + uri_component(code)
 }
 
 ///|

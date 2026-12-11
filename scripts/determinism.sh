@@ -53,6 +53,26 @@ findings() {
   fi
   sed -n 's/^::error file=\([^,]*\),line=\([0-9]*\),.*title=\([^:]*\)::.*$/\3	\1	\2/p' "$out.raw" |
     sed 's/^tsx-/ts-/' > "$out"
+
+  # ast-grep has no Pion parser. Match calls to the real clock, sleep and
+  # OS random primitives in Pion test files, after removing strings and comments.
+  (cd "$dir" && find "$@" \
+    \( -name .git -o -name node_modules -o -name vendor \) -type d -prune -o \
+    -type f -name '*_test.pion' -exec awk '
+    {
+      code = $0
+      gsub(/"([^"\\]|\\.)*"/, " ", code)
+      sub(/\/\/.*/, "", code)
+      file = FILENAME
+      sub(/^\.\//, "", file)
+      if (code ~ /(^|[^[:alnum:]_.])(clock_monotonic_us|clock_now_ms)[[:space:]]*\(/)
+        printf "pion-test-clock\t%s\t%d\n", file, FNR
+      if (code ~ /(^|[^[:alnum:]_.])sleep[[:space:]]*\(/)
+        printf "pion-test-sleep\t%s\t%d\n", file, FNR
+      if (code ~ /(^|[^[:alnum:]_.])os_random[[:space:]]*\(/)
+        printf "pion-test-random\t%s\t%d\n", file, FNR
+    }
+  ' {} +) >> "$out"
 }
 
 # Copies the rules into a scratch root, so files from another revision are
@@ -77,7 +97,7 @@ materialize() {
       *) continue ;;
     esac
     case $new in
-      *.ts | *.tsx | *.mts | *.cts | *.js | *.mjs | *.cjs | *.go | *.ex | *.exs | *.py | *.swift | *.kt | *.rs) ;;
+      *.ts | *.tsx | *.mts | *.cts | *.js | *.mjs | *.cjs | *.go | *.ex | *.exs | *.py | *.swift | *.kt | *.rs | *.pion) ;;
       *) continue ;;
     esac
     printf '%s\n' "$new" >> "$tmp/paths"

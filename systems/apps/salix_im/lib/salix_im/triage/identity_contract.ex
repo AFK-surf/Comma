@@ -1,18 +1,18 @@
 defmodule SalixIM.Triage.IdentityContract do
   @moduledoc "Pure canonical identity contract shared by native Triage boundaries."
 
+  import SalixIM.Triage.LinkProjection,
+    only: [project_links: 3, project_link_refs: 2, raw_message_links: 1, link_display_alias: 1]
+
   require Logger
 
   alias SalixIM.Provider.Slack.{API, Addressee}
 
-  alias SalixIM.Triage.{
-    AddressingEvidence,
-    CanonicalJSON,
-    ExpressionContext,
-    FileAttachments,
-    ProductDecision,
-    SourceMode
-  }
+  alias SalixIM.Triage.{FileAttachments, ProductDecision, SourceMode}
+  alias SalixIM.AddressingEvidence
+  alias SalixIM.CanonicalJSON
+  alias SalixIM.CredentialRedaction
+  alias SalixIM.ExpressionContext
 
   alias SalixStore.ULID
 
@@ -298,18 +298,7 @@ defmodule SalixIM.Triage.IdentityContract do
   )
   @identity_profile_v2_fields (@identity_profile_fields -- ["slack_api_origin_sha256"]) ++
                                 ["source_origin_sha256"]
-  # Closed source shapes reject credential fields. Free text may discuss their
-  # names; reject assignments with values and known credential literals instead.
-  @credential_assignment ~r/(?:authorization|client[_-]?secret|signing[_-]?secret|api[_-]?key|access[_-]?token)["'`]?\s*[:=]\s*["'`]?[^\s"'`,;}\]]/i
-  @credential_url_keys ~w(
-    authorization auth token access_token refresh_token id_token oauth_token jwt
-    api_key apikey key secret client_secret password passwd signature sig pub_secret
-    x-amz-signature x-amz-credential x-amz-security-token
-    x-goog-signature x-goog-credential googleaccessid awsaccesskeyid
-  )
   @raw_uuid ~r/\b[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\b/i
-  @raw_uri ~r/\b[a-z][a-z0-9+.-]*:\/\/[^\s<>"']+/i
-  @slack_mrkdwn_link ~r/<(https?:\/\/[^>|]+)(?:\|[^>]*)?>/i
   @raw_email ~r/\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/i
   @raw_path ~r/(?<![\p{L}\p{N}_])\/(?:[^\s\/<>"']+\/)*[^\s<>"']+/u
   @raw_sha256 ~r/\b[0-9a-f]{64}\b/i
@@ -320,20 +309,6 @@ defmodule SalixIM.Triage.IdentityContract do
     {@raw_path, "@path"}
   ]
   @projected_alias ~r/(?<![\p{L}\p{N}_])@(?:self|(?:agent|human|unknown|project|member):[A-Za-z0-9_-]+)\b/u
-  # Owner decision: Slack Triage receipts and the source reader withhold Bearer
-  # spans before hashing, so message text never rejects a run for Bearer.
-  # Bearer elsewhere in a bundle and every other literal keep rejecting.
-  @bearer_credential ~r/\bBearer\s+\S+/i
-  @bearer_withheld "[Bearer-credential withheld]"
-  @credential_literal_patterns [
-    @bearer_credential,
-    ~r/\bxox[baprs]-[A-Za-z0-9-]+\b/i,
-    ~r/\bsk-(?:live|test)-[A-Za-z0-9_-]+\b/i,
-    ~r/\bsk-[A-Za-z0-9_-]{12,}\b/,
-    ~r/\bgh[pousr]_[A-Za-z0-9]{20,}\b/,
-    ~r/\bAKIA[0-9A-Z]{16}\b/,
-    ~r/-----BEGIN [A-Z ]*PRIVATE KEY-----/
-  ]
   # Historical callback v1/v2 proofs remain readable after their production
   # reader and producer are removed. This closed allowlist is decoder evidence,
   # not a callable Slack read path.
@@ -1373,7 +1348,7 @@ defmodule SalixIM.Triage.IdentityContract do
   defp validate_private_bundle(bundle) do
     case do_validate_private_bundle(bundle) do
       :ok ->
-        if contains_credential?(bundle),
+        if CredentialRedaction.contains_credential?(bundle),
           do: {:error, :identity_projection_privacy_rejected},
           else: :ok
 
@@ -2744,30 +2719,6 @@ defmodule SalixIM.Triage.IdentityContract do
     end)
   end
 
-  @doc "Preserve authorized source text; withhold credential-bearing tool text."
-  @spec redact_untrusted_text(binary()) :: binary()
-  def redact_untrusted_text(text) when is_binary(text) do
-    if contains_credential?(text), do: "[Credential-bearing source text withheld]", else: text
-  end
-
-  def redact_untrusted_text(_text), do: ""
-
-  @doc "Withhold Bearer credential spans from Slack Triage source text."
-  # Text carrying any other credential stays raw, so that credential still
-  # rejects; rewriting must never split another pattern's match.
-  @spec withhold_bearer_credentials(binary()) :: binary()
-  def withhold_bearer_credentials(text) when is_binary(text) do
-    if non_bearer_credential?(text),
-      do: text,
-      else: Regex.replace(@bearer_credential, text, @bearer_withheld)
-  end
-
-  defp non_bearer_credential?(text) do
-    Regex.match?(@credential_assignment, text) or
-      Enum.any?(tl(@credential_literal_patterns), &Regex.match?(&1, text)) or
-      credential_url?(text)
-  end
-
   defp source_display_alias(text, fallback, %{source_visible?: true}) do
     case trim(text) do
       "" -> fallback
@@ -2793,63 +2744,6 @@ defmodule SalixIM.Triage.IdentityContract do
     end)
     |> SalixStore.SlackPrivateToken.redact()
   end
-
-  defp project_links(messages, projected, registry) do
-    registry.links
-    |> Enum.sort_by(fn {_raw, ref} -> ref end)
-    |> Enum.map(fn {raw, ref} ->
-      occurrences =
-        messages
-        |> Enum.with_index()
-        |> Enum.filter(fn {message, _index} -> raw in extract_raw_links(message["text"]) end)
-        |> Enum.map(fn {_message, index} -> Enum.at(projected, index) end)
-
-      %{
-        "link_ref" => ref,
-        "display_alias" => link_display_alias(ref),
-        "message_refs" => occurrences |> Enum.map(& &1["message_ref"]) |> Enum.uniq(),
-        "source_refs" => occurrences |> Enum.map(& &1["source_ref"]) |> Enum.uniq()
-      }
-    end)
-  end
-
-  defp project_link_refs(text, registry) do
-    text
-    |> extract_raw_links()
-    |> Enum.map(&registry.links[&1])
-    |> Enum.filter(&present?/1)
-    |> Enum.uniq()
-    |> Enum.sort()
-  end
-
-  defp raw_message_links(messages) do
-    messages
-    |> Enum.flat_map(&extract_raw_links(&1["text"]))
-    |> Enum.uniq()
-    |> Enum.sort()
-  end
-
-  defp extract_raw_links(text) when is_binary(text) do
-    slack_links =
-      @slack_mrkdwn_link
-      |> Regex.scan(text, capture: :all_but_first)
-      |> Enum.map(&hd/1)
-
-    generic_links =
-      Regex.replace(@slack_mrkdwn_link, text, " ")
-      |> then(&Regex.scan(@raw_uri, &1, capture: :first))
-      |> Enum.map(&hd/1)
-
-    (slack_links ++ generic_links)
-    |> Enum.map(&String.replace(&1, ~r/[.,;:!?\)\]\}]+$/, ""))
-    |> Enum.reject(&(&1 == ""))
-    |> Enum.uniq()
-  end
-
-  defp extract_raw_links(_text), do: []
-
-  defp link_display_alias("link://run/" <> suffix), do: "@link:#{suffix}"
-  defp link_display_alias(_ref), do: "@link:l000"
 
   defp projected_principal_alias(%{"relation_to_self" => "self"}, _ref), do: "@self"
 
@@ -2895,45 +2789,9 @@ defmodule SalixIM.Triage.IdentityContract do
   defp collect_raw_source_refs(_value), do: []
 
   defp reject_projected_credentials(projected) do
-    if contains_credential?(projected),
+    if CredentialRedaction.contains_credential?(projected),
       do: {:error, :identity_projection_privacy_rejected},
       else: :ok
-  end
-
-  defp collect_strings(value) when is_map(value),
-    do: value |> Map.values() |> Enum.flat_map(&collect_strings/1)
-
-  defp collect_strings(value) when is_list(value), do: Enum.flat_map(value, &collect_strings/1)
-  defp collect_strings(value) when is_binary(value), do: [value]
-  defp collect_strings(_value), do: []
-
-  defp contains_credential?(value) do
-    Enum.any?(collect_strings(value), fn text ->
-      Regex.match?(@credential_assignment, text) or
-        Enum.any?(@credential_literal_patterns, &Regex.match?(&1, text)) or
-        credential_url?(text)
-    end)
-  end
-
-  # Keep the existing no-credentials boundary when ordinary URLs remain visible.
-  # URL userinfo and signed query values grant access, unlike a normal source link.
-  defp credential_url?(text) do
-    Enum.any?(Regex.scan(@raw_uri, text, capture: :first), fn [url] ->
-      uri = URI.parse(url)
-
-      not is_nil(uri.userinfo) or
-        Enum.any?([uri.query, uri.fragment], &credential_url_query?/1)
-    end)
-  rescue
-    ArgumentError -> true
-  end
-
-  defp credential_url_query?(nil), do: false
-
-  defp credential_url_query?(query) do
-    Enum.any?(URI.query_decoder(query), fn {key, value} ->
-      String.downcase(key) in @credential_url_keys and value not in [nil, ""]
-    end)
   end
 
   defp valid_sha256?(value), do: is_binary(value) and Regex.match?(@sha256, value)
@@ -3300,7 +3158,7 @@ defmodule SalixIM.Triage.IdentityContract do
 
     cond do
       not aliases_closed? -> {:error, :projected_aliases}
-      contains_credential?(free_form_values) -> {:error, :credential_literal}
+      CredentialRedaction.contains_credential?(free_form_values) -> {:error, :credential_literal}
       true -> :ok
     end
   end

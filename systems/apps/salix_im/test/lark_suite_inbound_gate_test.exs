@@ -84,12 +84,14 @@ defmodule SalixIM.LarkSuiteInboundGateTest do
 
     prev_api = {
       SystemsRuntime.get_env(:salix_im, :feishu_api_base_url),
-      SystemsRuntime.get_env(:salix_im, :lark_api_base_url)
+      SystemsRuntime.get_env(:salix_im, :lark_api_base_url),
+      SystemsRuntime.get_env(:salix_im, :agent_delivery_mod)
     }
 
-    api_base = BanditServer.serve!(API, SystemsRuntime.Proc.self()) <> "/open-apis"
+    api_base = BanditServer.serve_plug!(API, SystemsRuntime.Proc.self()) <> "/open-apis"
     SystemsRuntime.put_env(:salix_im, :feishu_api_base_url, api_base)
     SystemsRuntime.put_env(:salix_im, :lark_api_base_url, api_base)
+    SystemsRuntime.put_env(:salix_im, :agent_delivery_mod, SalixIM.TestSupport.NoopAgentDelivery)
     SalixIM.Provider.Feishu.API.reset_token_cache()
     SalixIM.Provider.Lark.API.reset_token_cache()
     start_supervised!(SalixStore.S3.Fake)
@@ -107,7 +109,7 @@ defmodule SalixIM.LarkSuiteInboundGateTest do
         do: SystemsRuntime.Test.put_env(:salix_im, key, value)
 
     Repo.query!(
-      "TRUNCATE lark_suite_triage_sources, lark_suite_triage_chats, lark_suite_triage_batches"
+      "WITH _b AS (DELETE FROM lark_suite_triage_batches), _c AS (DELETE FROM lark_suite_triage_chats) DELETE FROM lark_suite_triage_sources"
     )
 
     on_exit(fn ->
@@ -115,7 +117,10 @@ defmodule SalixIM.LarkSuiteInboundGateTest do
       SystemsRuntime.put_env(:salix_store, :s3_backend, prev_backend)
 
       for {key, value} <-
-            Enum.zip([:feishu_api_base_url, :lark_api_base_url], Tuple.to_list(prev_api)) do
+            Enum.zip(
+              [:feishu_api_base_url, :lark_api_base_url, :agent_delivery_mod],
+              Tuple.to_list(prev_api)
+            ) do
         if value,
           do: SystemsRuntime.put_env(:salix_im, key, value),
           else: SystemsRuntime.delete_env(:salix_im, key)

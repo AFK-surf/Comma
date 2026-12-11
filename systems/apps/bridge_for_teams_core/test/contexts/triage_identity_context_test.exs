@@ -3,7 +3,7 @@ defmodule BridgeForTeams.TriageIdentityContextTest do
 
   alias BridgeForTeams.Schema.{Agent, Project}
   alias BridgeForTeams.SourcedContext.Grounding
-  alias SalixIM.Triage.CanonicalJSON
+  alias SalixIM.CanonicalJSON
 
   defmodule ProductSource do
     def resolve_connect(_authority, opts), do: {:ok, Keyword.fetch!(opts, :connect)}

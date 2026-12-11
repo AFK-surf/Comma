@@ -1,7 +1,7 @@
 defmodule SalixIM.Provider.Slack.EndpointRevision do
   @moduledoc "Canonical credential-free Slack endpoint identity revision."
 
-  alias SalixIM.Triage.CanonicalJSON
+  alias SalixIM.CanonicalJSON
 
   @fields ~w(
     app_id

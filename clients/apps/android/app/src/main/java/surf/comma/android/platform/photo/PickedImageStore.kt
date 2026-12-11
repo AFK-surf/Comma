@@ -56,16 +56,4 @@ object PickedImageStore {
         Uri.fromFile(destination)
     }
 
-    suspend fun deleteIfOwned(context: Context, uri: Uri): Unit = withContext(Background.files) {
-        if (uri.scheme != "file") return@withContext
-        val directory = runCatching {
-            File(context.applicationContext.filesDir, "conversation_images").canonicalFile
-        }.getOrNull() ?: return@withContext
-        val file = runCatching { uri.path?.let(::File)?.canonicalFile }
-            .getOrNull() ?: return@withContext
-        if (file.parentFile == directory && file.name.endsWith(".image")) {
-            runCatching { file.delete() }
-        }
-        Unit
-    }
 }

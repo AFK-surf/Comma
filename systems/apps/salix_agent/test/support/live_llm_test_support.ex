@@ -256,11 +256,26 @@ defmodule SalixAgent.LiveLlmTestSupport do
   end
 
   def eventually(fun, timeout_ms \\ 180_000) do
-    deadline = SystemsClock.monotonic_time(:millisecond) + timeout_ms
-    await_eventually(fun, deadline)
+    if SystemsClock.drives?() do
+      {:value, value} =
+        SystemsClock.settle(
+          until: fn ->
+            case fun.() do
+              {:ok, value} -> {:value, value}
+              :retry -> nil
+            end
+          end,
+          within: timeout_ms
+        )
+
+      value
+    else
+      deadline = SystemsClock.monotonic_time(:millisecond) + timeout_ms
+      await_eventually(fun, deadline, 10)
+    end
   end
 
-  defp await_eventually(fun, deadline) do
+  defp await_eventually(fun, deadline, sleep_ms) do
     case fun.() do
       {:ok, value} ->
         value
@@ -269,8 +284,8 @@ defmodule SalixAgent.LiveLlmTestSupport do
         if SystemsClock.monotonic_time(:millisecond) > deadline,
           do: raise("eventually: timed out")
 
-        SystemsRuntime.Proc.sleep(1_000)
-        await_eventually(fun, deadline)
+        SystemsRuntime.Proc.sleep(sleep_ms)
+        await_eventually(fun, deadline, min(sleep_ms * 2, 250))
     end
   end
 

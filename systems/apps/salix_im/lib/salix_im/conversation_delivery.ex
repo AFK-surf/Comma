@@ -231,6 +231,13 @@ defmodule SalixIM.ConversationDelivery do
              payload["connect_id"],
              "telegram"
            ),
+         :ok <-
+           SalixIM.OperatorAudience.authorize_delivery(
+             rec["agent_group_id"],
+             connect,
+             "telegram",
+             payload
+           ),
          {:ok, delivery} <- provider_message_delivery(rec) do
       params = Map.take(payload, ~w(chat_id message_thread_id)) |> Map.put("text", delivery.text)
 
@@ -254,7 +261,9 @@ defmodule SalixIM.ConversationDelivery do
          {:ok, group} <- required_string(rec, "agent_group_id"),
          {:ok, connect_id} <- required_string(payload, "connect_id"),
          {:ok, connect} <-
-           ProviderConnects.get_active_connect_by_id(group, connect_id, "telegram") do
+           ProviderConnects.get_active_connect_by_id(group, connect_id, "telegram"),
+         :ok <-
+           SalixIM.OperatorAudience.authorize_delivery(group, connect, "telegram", payload) do
       case module.deliver(rec, connect) do
         {:ok, receipt} -> {:ok, receipt}
         # A Telegram send has no receipt lookup. Never resend an uncertain card.
@@ -291,11 +300,20 @@ defmodule SalixIM.ConversationDelivery do
   defp deliver_personal(_rec, _provider), do: {:error, :router_reply_required, false}
 
   defp deliver_qq(rec) do
+    payload = participant_payload(rec)
+
     with {:ok, connect} <-
            ProviderConnects.get_active_connect_by_id(
              rec["agent_group_id"],
-             participant_payload(rec)["connect_id"],
+             payload["connect_id"],
              "qq"
+           ),
+         :ok <-
+           SalixIM.OperatorAudience.authorize_delivery(
+             rec["agent_group_id"],
+             connect,
+             "qq",
+             payload
            ) do
       SalixIM.QQTaskCard.deliver(connect, rec)
     else
@@ -309,7 +327,9 @@ defmodule SalixIM.ConversationDelivery do
     with {:ok, group_id} <- required_string(rec, "agent_group_id"),
          {:ok, connect_id} <- required_string(payload, "connect_id"),
          {:ok, connect} <-
-           ProviderConnects.get_active_connect_by_id(group_id, connect_id, "slack") do
+           ProviderConnects.get_active_connect_by_id(group_id, connect_id, "slack"),
+         :ok <-
+           SalixIM.OperatorAudience.authorize_delivery(group_id, connect, "slack", payload) do
       result =
         if SlackTaskCard.delivery?(rec),
           do: Slack.task_card(connect["tenant_id"], connect, rec, :deliver),
@@ -353,7 +373,9 @@ defmodule SalixIM.ConversationDelivery do
     with {:ok, group_id} <- required_string(rec, "agent_group_id"),
          {:ok, connect_id} <- required_string(payload, "connect_id"),
          {:ok, connect} <-
-           ProviderConnects.get_active_connect_by_id(group_id, connect_id, "feishu") do
+           ProviderConnects.get_active_connect_by_id(group_id, connect_id, "feishu"),
+         :ok <-
+           SalixIM.OperatorAudience.authorize_delivery(group_id, connect, "feishu", payload) do
       case FeishuTaskCard.deliver(connect, rec) do
         {:ok, status} ->
           {:ok, status}
@@ -379,7 +401,9 @@ defmodule SalixIM.ConversationDelivery do
          {:ok, chat_id} <- feishu_receive_target(payload),
          {:ok, delivery} <- provider_message_delivery(rec),
          {:ok, connect} <-
-           ProviderConnects.get_active_connect_by_id(group_id, connect_id, "feishu") do
+           ProviderConnects.get_active_connect_by_id(group_id, connect_id, "feishu"),
+         :ok <-
+           SalixIM.OperatorAudience.authorize_delivery(group_id, connect, "feishu", payload) do
       case deliver_feishu_conversation_message(connect, rec, chat_id, payload, delivery) do
         {:ok, status} ->
           {:ok, status}
@@ -440,7 +464,9 @@ defmodule SalixIM.ConversationDelivery do
     with {:ok, group_id} <- required_string(rec, "agent_group_id"),
          {:ok, connect_id} <- required_string(payload, "connect_id"),
          {:ok, connect} <-
-           ProviderConnects.get_active_connect_by_id(group_id, connect_id, "lark") do
+           ProviderConnects.get_active_connect_by_id(group_id, connect_id, "lark"),
+         :ok <-
+           SalixIM.OperatorAudience.authorize_delivery(group_id, connect, "lark", payload) do
       case LarkTaskCard.deliver(connect, rec) do
         {:ok, status} ->
           {:ok, status}
@@ -470,7 +496,9 @@ defmodule SalixIM.ConversationDelivery do
          {:ok, chat_id} <- lark_receive_target(payload),
          {:ok, delivery} <- provider_message_delivery(rec),
          {:ok, connect} <-
-           ProviderConnects.get_active_connect_by_id(group_id, connect_id, "lark") do
+           ProviderConnects.get_active_connect_by_id(group_id, connect_id, "lark"),
+         :ok <-
+           SalixIM.OperatorAudience.authorize_delivery(group_id, connect, "lark", payload) do
       case deliver_lark_conversation_message(connect, rec, chat_id, payload, delivery) do
         {:ok, status} ->
           {:ok, status}
@@ -1077,6 +1105,8 @@ defmodule SalixIM.ConversationDelivery do
   defp retryable_failure?(_mode, :agent_delivery_not_configured), do: false
   defp retryable_failure?(_mode, :connect_not_found), do: false
   defp retryable_failure?(_mode, :unsupported_provider), do: false
+  defp retryable_failure?(_mode, :external_chat), do: false
+  defp retryable_failure?(_mode, :audience_unknown), do: false
   defp retryable_failure?(_mode, {:missing, _field}), do: false
 
   defp retryable_failure?(_mode, reason) when is_map(reason) do
@@ -1497,6 +1527,9 @@ defmodule SalixIM.ConversationDelivery do
       "principal_ref" => principal_ref,
       "source_provider" => if(principal_ref && principal_ref["connect_id"], do: source_provider),
       "task_schedule" => scheduled_task_invocation(rec),
+      # The chat scope of a group triage investigation's Task, set only when
+      # the Task was made (`SalixAgent.GroupTriagePolicy`).
+      "group_triage" => rec["conversation_group_triage"],
       # Who commanded this message, sealed beside the identity it entered with.
       "authority" => conversation_authority(principal_ref, source_provider)
     }

@@ -1699,6 +1699,20 @@ fn tasks_board(board : view::View, f : Frame, stores : TasksStores, picked : sig
             let card_views : Map[String, view::View] = Map::new()
             let scroll = view::Scroll::list()
             ports.push((holder, scroll))
+            // (the column's end while there is a next page: ScrollAreaLoadMore after the cards, in what scrolls, a row of
+            // its own (TaskWorkspace.tsx:723, `pageEnd(true)`); its key no Task's. The next page is asked for as that row
+            // comes in sight (board_page_end))
+            let end_keys = signals::computed(fn(_last : Option[Array[String]]) {
+              let ks = col_keys.get()
+              if !m.task_paging.get().has_more {
+                return ks
+              }
+              let out = ks.copy()
+              out.push(board_end_key)
+              out
+            })
+            let place : view::ListPlace[String] = view::ListPlace::new()
+            board_page_end(holder, scroll, place, m)
             let board_title_look = comma_ui::words_in(row_role(), weight=comma_tokens::weight_medium, wrap=true)
             let board_date_look = comma_ui::words_in(row_role())
             let reused_board_kind = fn(id : String) -> Option[Int] {
@@ -1807,8 +1821,12 @@ fn tasks_board(board : view::View, f : Frame, stores : TasksStores, picked : sig
               sv.reacts(read_id, sync_card)
               let _ = sv.owns(detach_card)
             }
-            let _ = holder.scrolls_window(scroll, fn() { col_keys.get() }, fn(sv : view::View, id : String) -> Unit {
+            let _ = holder.scrolls_window(scroll, fn() { end_keys.get() }, fn(sv : view::View, id : String) -> Unit {
               let _ = sv.padding(view::Live::Is((comma_tokens::space_lg, 0.0, comma_tokens::space_lg, 0.0)))
+              if id == board_end_key {
+                end_row(sv, m)
+                return
+              }
               let seed = match signals::untracked(fn() { item_by.get(id) }) {
                 Some(x) => x
                 None => return
@@ -1868,9 +1886,8 @@ fn tasks_board(board : view::View, f : Frame, stores : TasksStores, picked : sig
               sv.reacts(fn() { is_dragged(id) }, apply_dragged, at_start=false)
               card_views.set(id, card)
               let _ = sv.owns(fn() { card_views.remove(id) })
-            }, est=112.0, gap=comma_tokens::space_lg, slop=ui::touch_slop(), bar=comma_ui::scroll_bar(), bar_by_hand=true, comes=fn(_) { true }, goes=fn(_) { true }, leaves_room=fn(_) { true }, reorders=fn(_) { true }, reused=reused_board_kind, make_reused=make_reused_board_card, foot=fn(fv : view::View) -> Unit {
+            }, est=112.0, gap=comma_tokens::space_lg, slop=ui::touch_slop(), bar=comma_ui::scroll_bar(), bar_by_hand=true, comes=fn(_) { true }, goes=fn(_) { true }, leaves_room=fn(_) { true }, reorders=fn(_) { true }, reused=reused_board_kind, make_reused=make_reused_board_card, place=place, foot=fn(fv : view::View) -> Unit {
               let _ = fv.padding(view::Live::Is((comma_tokens::space_lg, 0.0, comma_tokens::space_lg, comma_tokens::space_lg)))
-              page_end_window(fv, holder, scroll, m, true)
             })
             board_drag_lifted(holder, f, card_views, drag_card, drag_delta, fn(id : String) -> Option[comma_app_state::TaskItem] {
               match signals::untracked(fn() { item_by.get(id) }) { Some(x) => Some(x.1); None => None }
@@ -4794,6 +4811,55 @@ fn page_end_window(foot : view::View, port : view::View, scroll : view::Scroll, 
           m.act(comma_app_state::AppAction::LoadMoreTasks)
         }
       None => ()
+    }
+  })
+}
+
+// (a board column's end row's key in its list: no Task's id)
+let board_end_key : String = "\u{0}end"
+
+// (a board column's next page, as ScrollAreaLoadMore's `onlyWhenScrollable` asks it in the Electron app
+// (ScrollAreaLoadMore.tsx:64-93, TaskWorkspace.tsx:723): once the row at its end is in sight and the column scrolls,
+// once per arrival: the row has to leave sight, or a page has to settle, before it asks again; after a failure (one
+// it is made with too) only once it left and came back, or by Retry. The Electron app's observer is given one
+// viewport past the end (`rootMargin: 0px 0px 100% 0px`), yet the column's own scroll area clips the row first, so it
+// is seen as near only in sight: measured on the web app over 147 Tasks paged by 50, a running column's end row 326
+// under its viewport is said not intersecting and the board stays on its first page; so here the row itself in sight,
+// never a viewport early, or the board reads on where the Electron app does not. What is in sight is the column's
+// as it is told after a layout (`place`'s sight): none told yet, nothing asked nor armed; a page settling makes what
+// was told before it stale and has it told again after the next layout (`wake`: the Electron app observing anew once
+// its request ends), so the page's own cards decide, not where the end was before them)
+fn board_page_end(host : view::View, scroll : view::Scroll, place : view::ListPlace[String], m : comma_app_state::AppModel) -> Unit {
+  let armed = signals::ref_new(!signals::untracked(fn() { m.more.tasks_load.get() }).more_failed)
+  let was_loading = signals::ref_new(false)
+  let settles = signals::ref_new(0)
+  // (the end row in sight or not, as told at which settling: one told before the last is stale)
+  let told : signals::Signal[Option[(Int, Bool)]] = signals::signal(None)
+  place.on_sight(fn(sight : view::Sight[String]) { told.set(Some((settles.v, sight.last == board_end_key))) })
+  host.reacts(fn() {
+    let p = m.task_paging.get()
+    // (its room told again as it is laid out: how far the column can go read then)
+    let _ = host.laid_size_told()
+    (p.has_more, p.loading_more, m.more.tasks_load.get().more_failed, told.get(), scroll.reach() > 0.5)
+  }, fn(k : (Bool, Bool, Bool, Option[(Int, Bool)], Bool)) -> Unit {
+    let (more, loading, failed, seen, scrolls) = k
+    if was_loading.v && !loading {
+      armed.v = !failed
+      settles.v = settles.v + 1
+      place.wake()
+    }
+    was_loading.v = loading
+    if !more || loading {
+      return
+    }
+    match seen {
+      Some((at, near)) if at == settles.v => if !near {
+        armed.v = true
+      } else if armed.v && scrolls {
+        armed.v = false
+        m.act(comma_app_state::AppAction::LoadMoreTasks)
+      }
+      _ => ()
     }
   })
 }

@@ -1,0 +1,535 @@
+/* The memory-only preview of a drafted PRD, the whole of its own window: a plain
+   document. One reading column carries everything, the hint and the actions too, so their
+   edges line up with the draft's at every width. Every rule keys on a class of its own:
+   the sheet is global, and the app's documents must not pay for it. */
+.comma-draft-preview {
+  --comma-draft-preview-gutter: var(--spacing-3xl);
+  /* A borderless button's words sit this far in from its edge: its padding, its clear
+     border and its label's own padding. Pulled back by it, they start at the draft's edge. */
+  --comma-draft-preview-quiet-inset: calc(
+    var(--spacing-lg) + var(--border-width-default) + var(--spacing-xxs)
+  );
+  container: comma-draft-preview / inline-size;
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  background: var(--color-bg-primary);
+  color: var(--color-text-primary);
+}
+
+.comma-draft-preview__column {
+  box-sizing: border-box;
+  width: 100%;
+  max-width: calc(
+    var(--container-layout-paragraph-max-width) + 2 * var(--comma-draft-preview-gutter)
+  );
+  margin-inline: auto;
+  padding-inline: var(--comma-draft-preview-gutter);
+}
+
+@container comma-draft-preview (max-width: 520px) {
+  .comma-draft-preview__column {
+    --comma-draft-preview-gutter: var(--spacing-xl);
+  }
+}
+
+/* A mark before words (an action's failure): a 16px glyph in a slot as tall as the line,
+   the words a gap-sm after it. */
+.comma-draft-preview__mark {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: var(--spacing-xl);
+  height: var(--text-xs--line-height);
+}
+
+/* At most one light line above the draft, only when it may be behind the discussion:
+   it says so and offers nothing to press. */
+.comma-draft-preview__hint {
+  display: block;
+  flex: none;
+  background: var(--color-bg-secondary);
+  animation: comma-draft-preview-swap-in var(--motion-duration-state-swap-enter)
+    var(--motion-easing-surface-smooth-out) both;
+}
+
+.comma-draft-preview__hint-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  column-gap: var(--spacing-md);
+  row-gap: var(--spacing-xxs);
+  padding-block: var(--spacing-sm);
+}
+
+.comma-draft-preview__hint-text {
+  display: flex;
+  flex-wrap: wrap;
+  column-gap: var(--spacing-sm);
+  min-width: 0;
+  font-size: var(--text-xs);
+  line-height: var(--text-xs--line-height);
+}
+
+.comma-draft-preview__hint-title {
+  color: var(--color-text-secondary);
+  font-weight: var(--font-weight-medium);
+}
+
+.comma-draft-preview__hint-detail {
+  color: var(--color-text-quaternary);
+}
+
+/* The draft. */
+.comma-draft-preview__scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+.comma-draft-preview__document {
+  padding-block: var(--spacing-3xl) var(--spacing-4xl);
+}
+
+.comma-draft-preview__title {
+  margin: 0;
+  font-size: var(--text-xl);
+  line-height: var(--text-xl--line-height);
+  font-weight: var(--font-weight-semibold);
+  letter-spacing: var(--text-xl--letter-spacing);
+  text-wrap: balance;
+}
+
+/* Where it came from: one quiet line of links under the title. */
+.comma-draft-preview__sources {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  column-gap: var(--spacing-sm);
+  row-gap: var(--spacing-xxs);
+  margin: var(--spacing-sm) 0 0;
+  color: var(--color-text-tertiary);
+  font-size: var(--text-xs);
+  line-height: var(--text-xs--line-height);
+}
+
+.comma-draft-preview__source-gap {
+  color: var(--color-text-quaternary);
+}
+
+.comma-draft-preview__source {
+  display: inline-flex;
+  align-items: baseline;
+  gap: var(--spacing-xxs);
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  transition: color var(--motion-duration-feedback-in)
+    var(--motion-easing-surface-smooth-out);
+}
+
+button.comma-draft-preview__source {
+  cursor: pointer;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  button.comma-draft-preview__source:hover {
+    color: var(--color-text-primary);
+  }
+}
+
+button.comma-draft-preview__source:focus-visible {
+  outline: 2px solid var(--color-border-brand);
+  outline-offset: 2px;
+  border-radius: var(--radius-xxs);
+}
+
+.comma-draft-preview__source-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.comma-draft-preview__source-note {
+  flex: none;
+  color: var(--color-text-quaternary);
+}
+
+.comma-draft-preview__source-arrow {
+  flex: none;
+  align-self: center;
+  width: var(--spacing-md);
+  height: var(--spacing-md);
+  color: var(--color-fg-quaternary);
+}
+
+/* Memory-only image draft: framed with concentric corners (16px outer - 8px padding = 8px inner). */
+.comma-draft-preview__image-stage {
+  margin: var(--spacing-2xl) 0 0;
+}
+
+.comma-draft-preview__image-frame {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  padding: var(--spacing-md);
+  border: var(--border-width-0-5) solid var(--color-border-secondary);
+  border-radius: var(--radius-2xl);
+  background: var(--color-bg-secondary);
+}
+
+.comma-draft-preview__image {
+  display: block;
+  width: auto;
+  max-width: 100%;
+  height: auto;
+  max-height: min(56vh, var(--container-sm));
+  border-radius: var(--radius-md);
+  object-fit: contain;
+}
+
+.comma-draft-preview__demo-viewport {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: min(56vh, var(--container-sm));
+  overflow: hidden;
+  border-radius: var(--radius-md);
+  background: var(--color-bg-primary);
+}
+
+.comma-draft-preview__demo-viewport iframe {
+  background: transparent;
+}
+
+.comma-draft-preview__caption {
+  margin-top: var(--spacing-lg);
+}
+
+.comma-draft-preview__caption .comma-draft-markdown {
+  margin-top: 0;
+  color: var(--color-text-secondary);
+  font-size: var(--text-sm);
+  line-height: var(--text-sm--line-height);
+}
+
+/* The actions: Discard (closing does the same) on its own, then where a Task runs, Save
+   and Convert together. On a narrow window, where it runs takes a line of its own above. */
+.comma-draft-preview__actions {
+  flex: none;
+  border-top: var(--border-width-0-5) solid var(--color-border-secondary);
+}
+
+/* Why the last action did not go through: one line above the actions, never a dialog. */
+.comma-draft-preview__action-error {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--spacing-sm);
+  margin: 0;
+  padding-top: var(--spacing-lg);
+  color: var(--color-text-error-primary);
+  font-size: var(--text-xs);
+  line-height: var(--text-xs--line-height);
+  animation: comma-draft-preview-swap-in var(--motion-duration-state-swap-enter)
+    var(--motion-easing-surface-smooth-out) both;
+}
+
+.comma-draft-preview__action-grid {
+  display: grid;
+  grid-template-columns: auto 1fr auto auto auto;
+  grid-template-areas: "discard . target save convert";
+  align-items: center;
+  column-gap: var(--spacing-sm);
+  row-gap: var(--spacing-sm);
+  padding-block: var(--spacing-lg);
+}
+
+.comma-draft-preview__discard-group {
+  grid-area: discard;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--spacing-xs);
+  min-width: 0;
+}
+
+/* Borderless: its words, not its padding, start at the draft's edge. */
+.comma-draft-preview__discard {
+  margin-inline-start: calc(-1 * var(--comma-draft-preview-quiet-inset));
+}
+
+.comma-draft-preview__closing {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--color-text-quaternary);
+  font-size: var(--text-xs);
+  line-height: var(--text-xs--line-height);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.comma-draft-preview__target {
+  grid-area: target;
+}
+
+.comma-draft-preview__save {
+  grid-area: save;
+}
+
+.comma-draft-preview__convert {
+  grid-area: convert;
+}
+
+@container comma-draft-preview (max-width: 560px) {
+  .comma-draft-preview__action-grid {
+    grid-template-columns: auto 1fr auto auto;
+    grid-template-areas:
+      "target target target target"
+      "discard . save convert";
+  }
+
+  /* On its own line it starts at the draft's edge too, its words over Discard's. */
+  .comma-draft-preview__target {
+    justify-self: start;
+    margin-inline-start: calc(-1 * var(--comma-draft-preview-quiet-inset));
+  }
+}
+
+/* Loading, no access, gone: one calm line in the middle. */
+.comma-draft-preview__notice {
+  display: flex;
+  box-sizing: border-box;
+  width: 100%;
+  flex: 1 1 auto;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: var(--spacing-sm);
+  padding: var(--spacing-3xl) var(--spacing-xl);
+  text-align: center;
+  animation: comma-draft-preview-swap-in var(--motion-duration-state-swap-enter)
+    var(--motion-easing-surface-smooth-out) both;
+}
+
+.comma-draft-preview__notice-icon {
+  display: inline-flex;
+  width: var(--spacing-xl);
+  height: var(--spacing-xl);
+  color: var(--color-fg-quaternary);
+}
+
+.comma-draft-preview__notice-title {
+  color: var(--color-text-primary);
+  font-size: var(--text-sm);
+  line-height: var(--text-sm--line-height);
+  font-weight: var(--font-weight-semibold);
+}
+
+.comma-draft-preview__notice-detail {
+  max-width: var(--container-xs);
+  color: var(--color-text-tertiary);
+  font-size: var(--text-sm);
+  line-height: var(--text-sm--line-height);
+}
+
+/* The way out stands apart from the words above it. */
+.comma-draft-preview__notice-action {
+  display: flex;
+  margin-top: var(--spacing-md);
+}
+
+@keyframes comma-draft-preview-swap-in {
+  from {
+    opacity: 0;
+    filter: blur(var(--motion-blur-menu-enter));
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .comma-draft-preview__hint,
+  .comma-draft-preview__notice,
+  .comma-draft-preview__action-error {
+    animation-name: comma-draft-preview-fade-in;
+  }
+}
+
+:root[data-comma-reduced-motion="true"] .comma-draft-preview__hint,
+:root[data-comma-reduced-motion="true"] .comma-draft-preview__notice,
+:root[data-comma-reduced-motion="true"] .comma-draft-preview__action-error {
+  animation-name: comma-draft-preview-fade-in;
+}
+
+@keyframes comma-draft-preview-fade-in {
+  from {
+    opacity: 0;
+  }
+}
+
+/* The draft's Markdown (ProactiveDraftMarkdown): a document to read, in the app's type. */
+.comma-draft-markdown {
+  margin-top: var(--spacing-2xl);
+  color: var(--color-text-primary);
+  font-size: var(--text-md);
+  line-height: var(--text-md--line-height);
+  overflow-wrap: anywhere;
+}
+
+.comma-draft-markdown__block {
+  margin: 0;
+}
+
+.comma-draft-markdown__block + .comma-draft-markdown__block {
+  margin-top: var(--spacing-lg);
+}
+
+.comma-draft-markdown__heading {
+  color: var(--color-text-primary);
+  font-weight: var(--font-weight-semibold);
+  text-wrap: balance;
+}
+
+.comma-draft-markdown__block + .comma-draft-markdown__heading {
+  margin-top: var(--spacing-3xl);
+}
+
+.comma-draft-markdown__heading + .comma-draft-markdown__block {
+  margin-top: var(--spacing-sm);
+}
+
+.comma-draft-markdown__heading[data-level="1"] {
+  font-size: var(--text-lg);
+  line-height: var(--text-lg--line-height);
+  letter-spacing: var(--text-lg--letter-spacing);
+}
+
+.comma-draft-markdown__heading[data-level="2"] {
+  font-size: var(--text-md);
+  line-height: var(--text-md--line-height);
+}
+
+.comma-draft-markdown__heading[data-level="3"],
+.comma-draft-markdown__heading[data-level="4"] {
+  color: var(--color-text-secondary);
+  font-size: var(--text-sm);
+  line-height: var(--text-sm--line-height);
+}
+
+.comma-draft-markdown__list {
+  padding-inline-start: var(--spacing-3xl);
+  list-style-type: disc;
+}
+
+.comma-draft-markdown__list[data-ordered] {
+  list-style-type: decimal;
+}
+
+.comma-draft-markdown__item::marker {
+  color: var(--color-text-quaternary);
+}
+
+.comma-draft-markdown__item + .comma-draft-markdown__item {
+  margin-top: var(--spacing-xs);
+}
+
+.comma-draft-markdown__item
+  > .comma-draft-markdown__block
+  + .comma-draft-markdown__block {
+  margin-top: var(--spacing-xs);
+}
+
+.comma-draft-markdown__quote {
+  padding-inline-start: var(--spacing-lg);
+  border-inline-start: 2px solid var(--color-border-primary);
+  color: var(--color-text-secondary);
+}
+
+.comma-draft-markdown__rule {
+  height: 0;
+  border: 0;
+  border-top: var(--border-width-0-5) solid var(--color-border-primary);
+}
+
+.comma-draft-markdown__code {
+  padding: 0 var(--spacing-xs);
+  border-radius: var(--radius-xs);
+  background: var(--color-bg-tertiary);
+  font-family: var(--font-mono);
+  font-size: 0.875em;
+}
+
+.comma-draft-markdown__pre {
+  overflow-x: auto;
+  padding: var(--spacing-lg);
+  border: var(--border-width-0-5) solid var(--color-border-secondary);
+  border-radius: var(--radius-md);
+  background: var(--color-bg-secondary);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  line-height: var(--text-xs--line-height);
+  white-space: pre;
+}
+
+.comma-draft-markdown__link {
+  display: inline;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: inherit;
+  text-decoration: underline;
+  text-decoration-color: var(--color-border-menu-primary);
+  text-decoration-thickness: 1px;
+  text-underline-offset: 0.2em;
+  cursor: pointer;
+  transition: text-decoration-color var(--motion-duration-feedback-in)
+    var(--motion-easing-surface-smooth-out);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .comma-draft-markdown__link:hover {
+    text-decoration-color: currentColor;
+  }
+}
+
+.comma-draft-markdown__link:focus-visible {
+  outline: 2px solid var(--color-border-brand);
+  outline-offset: 2px;
+  border-radius: var(--radius-xxs);
+}
+
+/* An image that would have loaded from the web: what was blocked, in a quiet line. */
+.comma-draft-markdown__image {
+  display: block;
+  color: var(--color-text-quaternary);
+  font-size: var(--text-xs);
+  line-height: var(--text-xs--line-height);
+}
+
+.comma-draft-markdown__table {
+  overflow-x: auto;
+  font-size: var(--text-sm);
+  line-height: var(--text-sm--line-height);
+}
+
+.comma-draft-markdown__grid {
+  border-collapse: collapse;
+}
+
+.comma-draft-markdown__cell {
+  padding: var(--spacing-xs) var(--spacing-md);
+  border-bottom: var(--border-width-0-5) solid var(--color-border-secondary);
+  text-align: start;
+  vertical-align: top;
+}
+
+.comma-draft-markdown__cell[data-header] {
+  color: var(--color-text-secondary);
+  font-weight: var(--font-weight-medium);
+}

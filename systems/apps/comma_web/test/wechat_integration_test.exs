@@ -2,6 +2,7 @@ defmodule CommaWeb.WeChatIntegrationTest do
   require SystemsRuntime.Proc
 
   use SystemsClock.Case, async: false
+  use SalixAgent.TestSupport.Settle, scope: ["Elixir.Comma"]
   import Comma.WorkspaceTestSupport
   import Plug.Conn
   import Plug.Test
@@ -25,8 +26,6 @@ defmodule CommaWeb.WeChatIntegrationTest do
 
         SystemsRuntime.Proc.receive do
           :release_media -> :ok
-        after
-          5_000 -> raise "media barrier was not released"
         end
       end
 
@@ -151,10 +150,7 @@ defmodule CommaWeb.WeChatIntegrationTest do
       do: SalixStore.S3.Fake.reset(),
       else: start_supervised!(SalixStore.S3.Fake)
 
-    port =
-      SalixIM.TestSupport.BanditServer.start!(fn port -> {Bandit, plug: Provider, port: port} end)
-
-    base = "http://127.0.0.1:#{port}"
+    base = SalixIM.TestSupport.BanditServer.serve_shared_plug!(Provider)
     SystemsRuntime.put_env(:salix_im, :wechat_command_handler, CommaWeb.WeChatCommands)
     SystemsRuntime.put_env(:salix_im, :wechat_api_base_url, base)
     SystemsRuntime.put_env(:salix_im, :wechat_cdn_base_url, base)
@@ -239,7 +235,7 @@ defmodule CommaWeb.WeChatIntegrationTest do
 
     assert_received {:wechat_reply, _, detail}
     assert Jason.encode!(detail) =~ "设备操作权限"
-    refute_receive {:router_input, _, _, _}
+    settle_refute_receive({:router_input, _, _, _})
 
     assert {:ok, :duplicate} =
              ProviderHTTP.handle_wechat_update(connect, message.("device-detail", command))
@@ -328,12 +324,12 @@ defmodule CommaWeb.WeChatIntegrationTest do
            }
 
     refute url =~ "token"
-    refute_receive {:router_input, _, %{trusted_origin: %{"source_text" => "查看任务列表"}}, _}
+    settle_refute_receive({:router_input, _, %{trusted_origin: %{"source_text" => "查看任务列表"}}, _})
 
     assert {:ok, :queued} =
              ProviderHTTP.handle_wechat_update(connect, message.("freeform-task-list", "帮我看看任务"))
 
-    assert_receive {:router_input, _, %{trusted_origin: %{"source_text" => "帮我看看任务"}}, _}
+    settle_receive({:router_input, _, %{trusted_origin: %{"source_text" => "帮我看看任务"}}, _})
 
     assert api(c.session, :delete, path(c)) |> json(200) == %{"disconnected" => true}
 
@@ -389,7 +385,7 @@ defmodule CommaWeb.WeChatIntegrationTest do
     })
 
     assert {:ok, :polled} = SalixIM.ProviderRuntime.poll_connect(connect)
-    assert_receive {:router_input, router, payload, _}
+    settle_receive({:router_input, router, payload, _})
     assert inspect(payload) =~ "hello from WeChat"
     assert {:ok, :duplicate} = ProviderHTTP.handle_wechat_update(connect, message)
 
@@ -476,7 +472,7 @@ defmodule CommaWeb.WeChatIntegrationTest do
     assert_received :media_download
     assert_received {:published, agent, media_path, ref}
     assert {:ok, ^body} = SalixStore.Blob.get(agent, ref)
-    assert_receive {:router_input, ^agent, payload, _}
+    settle_receive({:router_input, ^agent, payload, _})
     assert inspect(payload) =~ media_path
     refute inspect(payload) =~ "private-query"
     refute inspect(payload) =~ Base.encode64(key)
@@ -494,8 +490,8 @@ defmodule CommaWeb.WeChatIntegrationTest do
        c do
     connect = ordered_pair(c)
     first = SystemsRuntime.Task.async(fn -> SalixIM.ProviderRuntime.poll_connect(connect) end)
-    assert_receive {:media_waiting, downloader}
-    assert_receive {:provider, "/ilink/bot/getupdates", _}
+    settle_receive({:media_waiting, downloader})
+    settle_receive({:provider, "/ilink/bot/getupdates", _})
 
     try do
       expire_poll_lease(connect)
@@ -515,7 +511,7 @@ defmodule CommaWeb.WeChatIntegrationTest do
     assert Enum.count(dispatches, fn {_agent, id} -> String.ends_with?(id, ":ordered-image") end) ==
              1
 
-    refute_receive {:router_input, _, _, _}, 20
+    settle_refute_receive({:router_input, _, _, _}, 20)
     assert_finished_pair(connect)
   end
 
@@ -680,9 +676,9 @@ defmodule CommaWeb.WeChatIntegrationTest do
   end
 
   defp assert_ordered_admissions do
-    assert_receive {:router_input, _, image, _}
+    settle_receive({:router_input, _, image, _})
     assert image.trusted_origin["provider_context"]["event_id"] == "ordered-image"
-    assert_receive {:router_input, _, text, _}
+    settle_receive({:router_input, _, text, _})
     assert text.trusted_origin["provider_context"]["event_id"] == "ordered-text"
   end
 

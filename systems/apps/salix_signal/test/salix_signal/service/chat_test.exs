@@ -3,7 +3,8 @@ defmodule SalixSignal.Service.ChatTest do
 
   # Behavior of the chat socket client against a fake chat service written
   # from CRS-01 sections 6 to 11 and CRS-15 section 9.
-  use SystemsClock.Case, async: true
+  use SystemsClock.Case, async: false
+  use SystemsClock.Test, scope: ["Elixir.SalixSignal", "Elixir.ThousandIsland", "Elixir.Bandit"]
 
   alias SalixSignal.Service.{Chat, Credentials, Response}
   alias SalixSignal.Test.FakeChat
@@ -11,12 +12,9 @@ defmodule SalixSignal.Service.ChatTest do
 
   @aci "3f0f4b1c-5d2e-4a6b-8c7d-9e0f1a2b3c4d"
 
-  # A loaded machine can take seconds for a TLS connect and upgrade. The
-  # clients here wait up to @client_connect_ms before they give up and
-  # retry, because some tests queue one server answer per upgrade attempt;
-  # the tests wait longer than that.
+  # Some tests queue one server answer per upgrade attempt, so keep the
+  # client's own connect timeout generous.
   @client_connect_ms 30_000
-  @connect_ms 45_000
 
   setup_all do
     %{chain: FakeChat.chain()}
@@ -57,8 +55,8 @@ defmodule SalixSignal.Service.ChatTest do
   end
 
   defp connected(chat) do
-    assert_receive {:signal_chat, ^chat, {:connected, info}}, @connect_ms
-    assert_receive {:fake_chat, :connected, socket}, @connect_ms
+    settle_receive({:signal_chat, ^chat, {:connected, info}})
+    settle_receive({:fake_chat, :connected, socket})
     {socket, info}
   end
 
@@ -77,7 +75,7 @@ defmodule SalixSignal.Service.ChatTest do
        context do
     chat = start_chat(context)
 
-    assert_receive {:fake_chat, :upgrade, headers}, @connect_ms
+    settle_receive({:fake_chat, :upgrade, headers})
     expected_auth = "Basic " <> Base.encode64("#{@aci}.2:device-password")
     assert {"authorization", expected_auth} in headers
     assert {"user-agent", "Salix-Signal-Test/1"} in headers
@@ -95,16 +93,16 @@ defmodule SalixSignal.Service.ChatTest do
       headers: [{"X-Signal-Timestamp", "1758790000123"}]
     })
 
-    assert_receive {:signal_chat, ^chat, {:message, <<8, 1>>, 1_758_790_000_123, token}}
+    settle_receive({:signal_chat, ^chat, {:message, <<8, 1>>, 1_758_790_000_123, token}})
     # The server keeps the envelope until the owner has committed it.
-    refute_receive {:fake_chat, :frame, _, %Frame.Response{id: 77}}, 100
+    settle_refute_receive({:fake_chat, :frame, _, %Frame.Response{id: 77}}, 100)
 
     assert Chat.ack(chat, token) == :ok
-    assert_receive {:fake_chat, :frame, ^socket, %Frame.Response{id: 77, status: 200} = ack}
+    settle_receive({:fake_chat, :frame, ^socket, %Frame.Response{id: 77, status: 200} = ack})
     assert ack.message == "OK"
 
     push(socket, %Frame.Request{verb: "PUT", path: "/api/v1/queue/empty", id: 78})
-    assert_receive {:signal_chat, ^chat, :queue_empty}
+    settle_receive({:signal_chat, ^chat, :queue_empty})
   end
 
   test "a lost socket fails outstanding requests, fences old acks and reconnects", context do
@@ -112,14 +110,14 @@ defmodule SalixSignal.Service.ChatTest do
     {socket, _info} = connected(chat)
 
     push(socket, %Frame.Request{verb: "PUT", path: "/api/v1/message", id: 5, body: "e"})
-    assert_receive {:signal_chat, ^chat, {:message, "e", 0, old_token}}
+    settle_receive({:signal_chat, ^chat, {:message, "e", 0, old_token}})
 
     pending = SystemsRuntime.Task.async(fn -> Chat.request(chat, "GET", "/v1/slow") end)
-    assert_receive {:fake_chat, :frame, ^socket, %Frame.Request{path: "/v1/slow"}}
+    settle_receive({:fake_chat, :frame, ^socket, %Frame.Request{path: "/v1/slow"}})
 
     SystemsRuntime.Proc.send(socket, {:close, 1011})
-    assert SystemsRuntime.Task.await(pending, :infinity) == {:error, :disconnected}
-    assert_receive {:signal_chat, ^chat, {:disconnected, {:closed, 1011}}}
+    assert settled_await(pending) == {:error, :disconnected}
+    settle_receive({:signal_chat, ^chat, {:disconnected, {:closed, 1011}}})
 
     {new_socket, _info} = connected(chat)
     assert new_socket != socket
@@ -130,12 +128,12 @@ defmodule SalixSignal.Service.ChatTest do
   @tag upgrades: [{:reject, 403, []}]
   test "an upgrade refused for credentials stops the client", context do
     chat = start_chat(context)
-    assert_receive {:fake_chat, :upgrade, _}, @connect_ms
-    assert_receive {:signal_chat, ^chat, {:stopped, :unauthorized}}, @connect_ms
+    settle_receive({:fake_chat, :upgrade, _})
+    settle_receive({:signal_chat, ^chat, {:stopped, :unauthorized}})
     # A slow first attempt can have been retried before the refusal; only
     # an upgrade after the stop would be a reconnect.
     flush_upgrades()
-    refute_receive {:fake_chat, :upgrade, _}, 100
+    settle_refute_receive({:fake_chat, :upgrade, _}, 100)
     assert Chat.phase(chat) == {:stopped, :unauthorized}
   end
 
@@ -143,7 +141,7 @@ defmodule SalixSignal.Service.ChatTest do
     other = FakeChat.chain()
     chat = start_chat(context, roots: [other.root])
 
-    assert_receive {:signal_chat, ^chat, {:disconnected, {:connect_failed, error}}}, @connect_ms
+    settle_receive({:signal_chat, ^chat, {:disconnected, {:connect_failed, error}}})
     assert %Mint.TransportError{reason: {:tls_alert, _}} = error
     refute_received {:fake_chat, :upgrade, _}
   end

@@ -8,7 +8,6 @@ defmodule CommaWeb.StationEndpointsTest do
   alias SalixStore.Ids
 
   @origin "https://api.comma.test"
-  @sse_wait_ms 5_000
 
   defmodule Station do
     use WebSockex
@@ -130,19 +129,16 @@ defmodule CommaWeb.StationEndpointsTest do
 
     workspace = workspace!(user)
 
-    server =
-      start_supervised!(
-        {Bandit, plug: CommaWeb.Router, ip: {127, 0, 0, 1}, port: 0, startup_log: false}
-      )
-
-    {:ok, {_, port}} = ThousandIsland.listener_info(server)
-    %{user: user, session: session, workspace: workspace, base: "http://127.0.0.1:#{port}"}
+    base = SalixIM.TestSupport.BanditServer.serve_shared!(CommaWeb.Router)
+    %{user: user, session: session, workspace: workspace, base: base}
   end
 
   test "a member's device relays its packets to the Group's stations through Comma, once per ticket",
        ctx do
     ticket = fn session ->
-      Req.post!(ctx.base <> "/v1/comma/workspaces/#{ctx.workspace.id}/station-relay",
+      CommaWeb.TestSupport.RouterClient.request!(
+        :post,
+        "/v1/comma/workspaces/#{ctx.workspace.id}/station-relay",
         headers: auth(session),
         json: %{},
         retry: false
@@ -239,9 +235,11 @@ defmodule CommaWeb.StationEndpointsTest do
     assert %{status: 404} = ticket.(stranger_session)
   end
 
-  test "install script and release manifest are public", ctx do
+  test "install script and release manifest are public" do
     assert %{status: 200, body: script} =
-             Req.get!(ctx.base <> "/stations/install.sh", retry: false)
+             CommaWeb.TestSupport.RouterClient.request!(:get, "/stations/install.sh",
+               retry: false
+             )
 
     assert script =~ ~s(origin="#{@origin}")
     assert script =~ ~s(token="${1:-}")
@@ -253,10 +251,16 @@ defmodule CommaWeb.StationEndpointsTest do
              ~s(artifact="https://cue-release.afk.surf/station-release/comma-station-darwin-arm64.tar.gz")
 
     assert %{status: 200, body: %{"version" => "0.1.42", "build" => 42}} =
-             Req.get!(ctx.base <> "/stations/releases/station.json", retry: false)
+             CommaWeb.TestSupport.RouterClient.request!(:get, "/stations/releases/station.json",
+               retry: false
+             )
 
     assert %{status: 404} =
-             Req.get!(ctx.base <> "/stations/releases/station-beta.json", retry: false)
+             CommaWeb.TestSupport.RouterClient.request!(
+               :get,
+               "/stations/releases/station-beta.json",
+               retry: false
+             )
 
     # Without an inline manifest it follows the manifest URL (the latest Comma
     # one by default); an unreachable source answers 503.
@@ -268,7 +272,10 @@ defmodule CommaWeb.StationEndpointsTest do
       |> Keyword.put(:release_manifest_url, "http://127.0.0.1:1/station.json")
     )
 
-    assert %{status: 503} = Req.get!(ctx.base <> "/stations/releases/station.json", retry: false)
+    assert %{status: 503} =
+             CommaWeb.TestSupport.RouterClient.request!(:get, "/stations/releases/station.json",
+               retry: false
+             )
   end
 
   test "device tools ride the presence socket: sent, answered, unreachable and lost", ctx do
@@ -276,7 +283,10 @@ defmodule CommaWeb.StationEndpointsTest do
     station = keypair()
     assert %{status: 200} = enroll(ctx, station, token)
     {:ok, socket} = Station.start(ctx.base, station)
-    assert_receive {:frame, %{"type" => "state"}}, 5_000
+
+    SystemsRuntime.Proc.receive do
+      {:frame, %{"type" => "state"}} -> :ok
+    end
 
     request = fn id ->
       %{"op" => "exec", "id" => id, "args" => %{"command" => "true"}, "context" => %{}}
@@ -285,8 +295,9 @@ defmodule CommaWeb.StationEndpointsTest do
     call =
       SystemsRuntime.Task.async(fn -> CommaWeb.StationTools.call(station.id, request.("r1")) end)
 
-    assert_receive {:frame, %{"type" => "tool", "id" => "r1", "request" => %{"op" => "exec"}}},
-                   5_000
+    SystemsRuntime.Proc.receive do
+      {:frame, %{"type" => "tool", "id" => "r1", "request" => %{"op" => "exec"}}} -> :ok
+    end
 
     # Stations up to still.fail 0.1.8076 take a tool frame only when its text starts with its type (sent before the
     # decoded frame, so already here).
@@ -308,7 +319,9 @@ defmodule CommaWeb.StationEndpointsTest do
     call =
       SystemsRuntime.Task.async(fn -> CommaWeb.StationTools.call(station.id, request.("r2")) end)
 
-    assert_receive {:frame, %{"type" => "tool", "id" => "r2"}}, 5_000
+    SystemsRuntime.Proc.receive do
+      {:frame, %{"type" => "tool", "id" => "r2"}} -> :ok
+    end
 
     WebSockex.cast(
       socket,
@@ -327,7 +340,10 @@ defmodule CommaWeb.StationEndpointsTest do
     call =
       SystemsRuntime.Task.async(fn -> CommaWeb.StationTools.call(station.id, request.("r3")) end)
 
-    assert_receive {:frame, %{"type" => "tool", "id" => "r3"}}, 5_000
+    SystemsRuntime.Proc.receive do
+      {:frame, %{"type" => "tool", "id" => "r3"}} -> :ok
+    end
+
     SystemsRuntime.Proc.exit(socket, :kill)
 
     assert {:error, {:gateway, "station_disconnected", _}} =
@@ -342,9 +358,9 @@ defmodule CommaWeb.StationEndpointsTest do
   end
 
   # Runs only in a temporary HOME/COMMA_STATION_DATA with a fake curl first on PATH: never on the host's station.
-  test "install script leaves a station enrolled elsewhere untouched unless asked to move it",
-       ctx do
-    %{status: 200, body: script} = Req.get!(ctx.base <> "/stations/install.sh", retry: false)
+  test "install script leaves a station enrolled elsewhere untouched unless asked to move it" do
+    %{status: 200, body: script} =
+      CommaWeb.TestSupport.RouterClient.request!(:get, "/stations/install.sh", retry: false)
 
     root =
       Path.join(
@@ -398,8 +414,7 @@ defmodule CommaWeb.StationEndpointsTest do
   end
 
   # Temporary HOME and fake curl, launchctl and systemctl: never the host's station or service manager.
-  test "an update moves a Comma station out of ~/.stillfail, and leaves a still.fail station there",
-       ctx do
+  test "an update moves a Comma station out of ~/.stillfail, and leaves a still.fail station there" do
     root =
       Path.join(
         System.tmp_dir!(),
@@ -475,7 +490,9 @@ defmodule CommaWeb.StationEndpointsTest do
       })
     )
 
-    %{status: 200, body: script} = Req.get!(ctx.base <> "/stations/install.sh", retry: false)
+    %{status: 200, body: script} =
+      CommaWeb.TestSupport.RouterClient.request!(:get, "/stations/install.sh", retry: false)
+
     [_, origin] = Regex.run(~r/^origin="([^"]*)"/m, script)
     File.write!(Path.join(root, "install.sh"), script)
 
@@ -565,8 +582,7 @@ defmodule CommaWeb.StationEndpointsTest do
     refute File.read!(calls) =~ "fail.still.station"
   end
 
-  test "install script verifies the service is running, stops moved legacy services, and explains expired tokens",
-       ctx do
+  test "install script verifies the service is running, stops moved legacy services, and explains expired tokens" do
     root =
       Path.join(
         System.tmp_dir!(),
@@ -658,7 +674,9 @@ defmodule CommaWeb.StationEndpointsTest do
       })
     )
 
-    %{status: 200, body: script} = Req.get!(ctx.base <> "/stations/install.sh", retry: false)
+    %{status: 200, body: script} =
+      CommaWeb.TestSupport.RouterClient.request!(:get, "/stations/install.sh", retry: false)
+
     File.write!(Path.join(root, "install.sh"), script)
 
     run = fn home, args, extra_env ->
@@ -749,7 +767,7 @@ defmodule CommaWeb.StationEndpointsTest do
   end
 
   # Temporary HOME/COMMA_STATION_DATA and a fake curl that serves a prepared bundle: never the host's station.
-  test "install script installs only the release the manifest pins", ctx do
+  test "install script installs only the release the manifest pins" do
     root =
       Path.join(
         System.tmp_dir!(),
@@ -790,7 +808,9 @@ defmodule CommaWeb.StationEndpointsTest do
         Keyword.put(SystemsRuntime.get_env(:comma_core, :stations), :release_manifest, manifest)
       )
 
-      %{status: 200, body: script} = Req.get!(ctx.base <> "/stations/install.sh", retry: false)
+      %{status: 200, body: script} =
+        CommaWeb.TestSupport.RouterClient.request!(:get, "/stations/install.sh", retry: false)
+
       data = Path.join(root, "data-#{SystemsRuntime.Proc.unique_integer([:positive])}")
       File.write!(Path.join(root, "install.sh"), script)
       File.rm(urls)
@@ -836,7 +856,10 @@ defmodule CommaWeb.StationEndpointsTest do
       })
     )
 
-    assert %{status: 503} = Req.get!(ctx.base <> "/stations/install.sh", retry: false)
+    assert %{status: 503} =
+             CommaWeb.TestSupport.RouterClient.request!(:get, "/stations/install.sh",
+               retry: false
+             )
   end
 
   test "station events stop when the session is revoked, whatever the event traffic", ctx do
@@ -908,7 +931,10 @@ defmodule CommaWeb.StationEndpointsTest do
     events = sse(ctx)
     {:ok, socket} = Station.start(ctx.base, station)
 
-    assert_receive {:frame, state}
+    state =
+      SystemsRuntime.Proc.receive do
+        {:frame, state} -> state
+      end
 
     assert %{
              "type" => "state",
@@ -928,7 +954,10 @@ defmodule CommaWeb.StationEndpointsTest do
     assert workspace_id == ctx.workspace.salix_group_id
 
     WebSockex.cast(socket, {:send, "ping"})
-    assert_receive :pong
+
+    SystemsRuntime.Proc.receive do
+      :pong -> :ok
+    end
 
     assert_sse(events, "station", %{"id" => station.id, "online" => true})
 
@@ -946,7 +975,10 @@ defmodule CommaWeb.StationEndpointsTest do
                "name" => "Desk"
              })
 
-    assert_receive {:frame, %{"type" => "state", "name" => "Desk"}}
+    SystemsRuntime.Proc.receive do
+      {:frame, %{"type" => "state", "name" => "Desk"}} -> :ok
+    end
+
     assert_sse(events, "stations", %{})
 
     # Signing out a Comma session revokes its credentials at the station.
@@ -954,12 +986,16 @@ defmodule CommaWeb.StationEndpointsTest do
     :ok = Accounts.revoke_session_token(other["token"])
     other_id = other["id"]
 
-    assert_receive {:frame, %{"type" => "revoke", "kind" => "sid", "id" => ^other_id, "at" => _}}
+    SystemsRuntime.Proc.receive do
+      {:frame, %{"type" => "revoke", "kind" => "sid", "id" => ^other_id, "at" => _}} -> :ok
+    end
 
     assert %{status: 200} =
              delete(ctx, "/v1/comma/workspaces/#{ctx.workspace.id}/stations/#{station.id}")
 
-    assert_receive {:closed, {:remote, 4004, "station_removed"}}
+    SystemsRuntime.Proc.receive do
+      {:closed, {:remote, 4004, "station_removed"}} -> :ok
+    end
 
     assert {:error, %WebSockex.RequestError{code: 404}} = Station.start(ctx.base, station)
 
@@ -1115,9 +1151,16 @@ defmodule CommaWeb.StationEndpointsTest do
     station = keypair()
     %{status: 200} = enroll(ctx, station, enrollment_token(ctx))
     {:ok, _first} = Station.start(ctx.base, station)
-    assert_receive {:frame, %{"type" => "state"}}
+
+    SystemsRuntime.Proc.receive do
+      {:frame, %{"type" => "state"}} -> :ok
+    end
+
     {:ok, _second} = Station.start(ctx.base, station)
-    assert_receive {:closed, {:remote, 4000, "replaced"}}
+
+    SystemsRuntime.Proc.receive do
+      {:closed, {:remote, 4000, "replaced"}} -> :ok
+    end
 
     assert {:error, %WebSockex.RequestError{code: 401}} =
              Station.start(ctx.base, station, origin: "https://elsewhere.test")
@@ -1201,14 +1244,14 @@ defmodule CommaWeb.StationEndpointsTest do
     end
 
     assert %{status: 200, body: %{}} =
-             Req.post!(ctx.base <> "/v1/comma/stations/notify",
+             CommaWeb.TestSupport.RouterClient.request!(:post, "/v1/comma/stations/notify",
                body: body,
                headers: headers.(signature),
                retry: false
              )
 
     assert %{status: 401} =
-             Req.post!(ctx.base <> "/v1/comma/stations/notify",
+             CommaWeb.TestSupport.RouterClient.request!(:post, "/v1/comma/stations/notify",
                body: body,
                headers: headers.(sign(keypair(), "x")),
                retry: false
@@ -1313,8 +1356,9 @@ defmodule CommaWeb.StationEndpointsTest do
                }
              }
            } =
-             Req.post!(
-               ctx.base <> ws <> "/compute-nodes/agent-vmm/registrations",
+             CommaWeb.TestSupport.RouterClient.request!(
+               :post,
+               ws <> "/compute-nodes/agent-vmm/registrations",
                json: %{},
                headers: auth(ctx.session) ++ [{"idempotency-key", "team-vmm-req-1"}],
                retry: false
@@ -1557,12 +1601,7 @@ defmodule CommaWeb.StationEndpointsTest do
     resp
   end
 
-  defp assert_sse(resp, event, expected) do
-    deadline = SystemsClock.monotonic_time(:millisecond) + @sse_wait_ms
-    assert_sse(resp, event, expected, deadline, "")
-  end
-
-  defp assert_sse(resp, event, expected, deadline, buffer) do
+  defp assert_sse(resp, event, expected, buffer \\ "") do
     case String.split(buffer, "\n\n", parts: 2) do
       [frame, rest] ->
         if String.contains?(frame, "event: #{event}\n") do
@@ -1570,45 +1609,35 @@ defmodule CommaWeb.StationEndpointsTest do
           decoded = Jason.decode!(data)
           assert Map.take(decoded, Map.keys(expected)) == expected
         else
-          assert_sse(resp, event, expected, deadline, rest)
+          assert_sse(resp, event, expected, rest)
         end
 
       [_partial] ->
-        case next_sse_message(resp, deadline, "no SSE #{event} event") do
+        case next_sse_message(resp) do
           {:ok, chunks} ->
             data = for {:data, d} <- chunks, into: "", do: d
-            assert_sse(resp, event, expected, deadline, buffer <> data)
+            assert_sse(resp, event, expected, buffer <> data)
 
           :unknown ->
-            assert_sse(resp, event, expected, deadline, buffer)
+            assert_sse(resp, event, expected, buffer)
         end
     end
   end
 
   defp assert_sse_closed(resp) do
-    deadline = SystemsClock.monotonic_time(:millisecond) + @sse_wait_ms
-    assert_sse_closed(resp, deadline)
-  end
-
-  defp assert_sse_closed(resp, deadline) do
-    case next_sse_message(resp, deadline, "SSE stream still open") do
-      {:ok, chunks} -> if :done in chunks, do: :ok, else: assert_sse_closed(resp, deadline)
+    case next_sse_message(resp) do
+      {:ok, chunks} -> if :done in chunks, do: :ok, else: assert_sse_closed(resp)
       {:error, _} -> :ok
-      :unknown -> assert_sse_closed(resp, deadline)
+      :unknown -> assert_sse_closed(resp)
     end
   end
 
-  defp next_sse_message(resp, deadline, error) do
-    remaining = deadline - SystemsClock.monotonic_time(:millisecond)
-    if remaining <= 0, do: flunk(error)
-
+  defp next_sse_message(resp) do
     SystemsRuntime.Proc.receive do
       message
       when message != :pong and
              not (is_tuple(message) and elem(message, 0) in [:frame, :closed]) ->
         Req.parse_message(resp, message)
-    after
-      remaining -> flunk(error)
     end
   end
 
@@ -1788,7 +1817,7 @@ defmodule CommaWeb.StationEndpointsTest do
       )
 
     enroll_s2 =
-      Req.post!(ctx.base <> "/v1/comma/stations/enroll",
+      CommaWeb.TestSupport.RouterClient.request!(:post, "/v1/comma/stations/enroll",
         json: %{"token" => tok_s2, "station" => station_s2.id, "signature" => sig_s2},
         retry: false
       )
@@ -1832,7 +1861,7 @@ defmodule CommaWeb.StationEndpointsTest do
       )
 
     enroll_a =
-      Req.post!(ctx.base <> "/v1/comma/stations/enroll",
+      CommaWeb.TestSupport.RouterClient.request!(:post, "/v1/comma/stations/enroll",
         json: %{"token" => tok_a, "station" => station_s1.id, "signature" => sig_a},
         retry: false
       )
@@ -1860,7 +1889,7 @@ defmodule CommaWeb.StationEndpointsTest do
       )
 
     enroll_b =
-      Req.post!(ctx.base <> "/v1/comma/stations/enroll",
+      CommaWeb.TestSupport.RouterClient.request!(:post, "/v1/comma/stations/enroll",
         json: %{"token" => tok_b, "station" => station_s1.id, "signature" => sig_b},
         retry: false
       )
@@ -2036,7 +2065,7 @@ defmodule CommaWeb.StationEndpointsTest do
     sig1 = sign(s1, Comma.Stations.Signature.enroll_message(@origin, tok1, s1.id))
 
     enroll1 =
-      Req.post!(ctx.base <> "/v1/comma/stations/enroll",
+      CommaWeb.TestSupport.RouterClient.request!(:post, "/v1/comma/stations/enroll",
         json: %{"token" => tok1, "station" => s1.id, "signature" => sig1},
         retry: false
       )
@@ -2081,7 +2110,7 @@ defmodule CommaWeb.StationEndpointsTest do
     sig2 = sign(s1, Comma.Stations.Signature.enroll_message(@origin, tok2, s1.id))
 
     enroll2 =
-      Req.post!(ctx.base <> "/v1/comma/stations/enroll",
+      CommaWeb.TestSupport.RouterClient.request!(:post, "/v1/comma/stations/enroll",
         json: %{"token" => tok2, "station" => s1.id, "signature" => sig2},
         retry: false
       )
@@ -2278,16 +2307,43 @@ defmodule CommaWeb.StationEndpointsTest do
     assert {nil, "stopped"} == read_sb.(sb2_id)
   end
 
-  defp post(ctx, session, path, body),
-    do: Req.post!(ctx.base <> path, json: body, headers: auth(session), retry: false)
+  defp post(_ctx, session, path, body),
+    do:
+      CommaWeb.TestSupport.RouterClient.request!(
+        :post,
+        path,
+        json: body,
+        headers: auth(session),
+        retry: false
+      )
 
-  defp get(ctx, path), do: Req.get!(ctx.base <> path, headers: auth(ctx.session), retry: false)
+  defp get(ctx, path),
+    do:
+      CommaWeb.TestSupport.RouterClient.request!(
+        :get,
+        path,
+        headers: auth(ctx.session),
+        retry: false
+      )
 
   defp patch(ctx, path, body),
-    do: Req.patch!(ctx.base <> path, json: body, headers: auth(ctx.session), retry: false)
+    do:
+      CommaWeb.TestSupport.RouterClient.request!(
+        :patch,
+        path,
+        json: body,
+        headers: auth(ctx.session),
+        retry: false
+      )
 
   defp delete(ctx, path),
-    do: Req.delete!(ctx.base <> path, headers: auth(ctx.session), retry: false)
+    do:
+      CommaWeb.TestSupport.RouterClient.request!(
+        :delete,
+        path,
+        headers: auth(ctx.session),
+        retry: false
+      )
 
   defp keypair do
     {public, seed} = SystemsRuntime.Proc.generate_key(:eddsa, :ed25519)
@@ -2371,7 +2427,7 @@ defmodule CommaWeb.StationEndpointsTest do
       sig = sign(kp, Comma.Stations.Signature.enroll_message(@origin, tok, kp.id))
 
       enroll =
-        Req.post!(ctx.base <> "/v1/comma/stations/enroll",
+        CommaWeb.TestSupport.RouterClient.request!(:post, "/v1/comma/stations/enroll",
           json: %{"token" => tok, "station" => kp.id, "signature" => sig},
           retry: false
         )
@@ -2865,8 +2921,7 @@ defmodule CommaWeb.StationEndpointsTest do
     assert SalixEnv.ConnectorTokens.credential_active?(legacy_desktop_hash)
   end
 
-  test "BFT open-enrollment (group enroller) re-enrollment through real enroll endpoint preserves stable device_id",
-       ctx do
+  test "BFT open-enrollment (group enroller) re-enrollment through real enroll endpoint preserves stable device_id" do
     defmodule R7OpenEnrollmentMembers do
       def open_enrollment?(_tenant_id, _group_id), do: true
       def role(_tenant_id, _group_id, _user_id), do: :none
@@ -2905,7 +2960,7 @@ defmodule CommaWeb.StationEndpointsTest do
     sig1 = sign(s1, Comma.Stations.Signature.enroll_message(@origin, grant1["token"], s1.id))
 
     enroll1 =
-      Req.post!(ctx.base <> "/v1/comma/stations/enroll",
+      CommaWeb.TestSupport.RouterClient.request!(:post, "/v1/comma/stations/enroll",
         json: %{"token" => grant1["token"], "station" => s1.id, "signature" => sig1},
         retry: false
       )
@@ -2928,7 +2983,7 @@ defmodule CommaWeb.StationEndpointsTest do
     sig2 = sign(s1, Comma.Stations.Signature.enroll_message(@origin, grant2["token"], s1.id))
 
     enroll2 =
-      Req.post!(ctx.base <> "/v1/comma/stations/enroll",
+      CommaWeb.TestSupport.RouterClient.request!(:post, "/v1/comma/stations/enroll",
         json: %{"token" => grant2["token"], "station" => s1.id, "signature" => sig2},
         retry: false
       )
@@ -2984,7 +3039,7 @@ defmodule CommaWeb.StationEndpointsTest do
     sig1 = sign(s1, Comma.Stations.Signature.enroll_message(@origin, tok1, s1.id))
 
     enroll1 =
-      Req.post!(ctx.base <> "/v1/comma/stations/enroll",
+      CommaWeb.TestSupport.RouterClient.request!(:post, "/v1/comma/stations/enroll",
         json: %{"token" => tok1, "station" => s1.id, "signature" => sig1},
         retry: false
       )
@@ -3531,7 +3586,7 @@ defmodule CommaWeb.StationEndpointsTest do
       sign(s_gen, Comma.Stations.Signature.enroll_message(@origin, enroll_tok_1, s_gen.id))
 
     resp_cmft =
-      Req.post!(ctx.base <> "/v1/comma/stations/enroll",
+      CommaWeb.TestSupport.RouterClient.request!(:post, "/v1/comma/stations/enroll",
         json: %{"token" => enroll_tok_1, "station" => s_gen.id, "signature" => sig_cmft},
         retry: false
       )
@@ -3566,7 +3621,7 @@ defmodule CommaWeb.StationEndpointsTest do
     sig_std = sign(s_gen, Comma.Stations.Signature.enroll_message(@origin, std_tok, s_gen.id))
 
     resp_std =
-      Req.post!(ctx.base <> "/v1/comma/stations/enroll",
+      CommaWeb.TestSupport.RouterClient.request!(:post, "/v1/comma/stations/enroll",
         json: %{"token" => std_tok, "station" => s_gen.id, "signature" => sig_std},
         retry: false
       )
@@ -3760,7 +3815,7 @@ defmodule CommaWeb.StationEndpointsTest do
       sign(s_direct, Comma.Stations.Signature.enroll_message(@origin, cmft_tok_1, s_direct.id))
 
     resp_1 =
-      Req.post!(ctx.base <> "/v1/comma/stations/enroll",
+      CommaWeb.TestSupport.RouterClient.request!(:post, "/v1/comma/stations/enroll",
         json: %{"token" => cmft_tok_1, "station" => s_direct.id, "signature" => sig_1},
         retry: false
       )
@@ -3782,7 +3837,7 @@ defmodule CommaWeb.StationEndpointsTest do
       sign(s_direct, Comma.Stations.Signature.enroll_message(@origin, std_tok, s_direct.id))
 
     resp_std =
-      Req.post!(ctx.base <> "/v1/comma/stations/enroll",
+      CommaWeb.TestSupport.RouterClient.request!(:post, "/v1/comma/stations/enroll",
         json: %{"token" => std_tok, "station" => s_direct.id, "signature" => sig_std},
         retry: false
       )
@@ -3857,7 +3912,7 @@ defmodule CommaWeb.StationEndpointsTest do
       sign(s_direct, Comma.Stations.Signature.enroll_message(@origin, cmft_tok_3, s_direct.id))
 
     resp_3 =
-      Req.post!(ctx.base <> "/v1/comma/stations/enroll",
+      CommaWeb.TestSupport.RouterClient.request!(:post, "/v1/comma/stations/enroll",
         json: %{"token" => cmft_tok_3, "station" => s_direct.id, "signature" => sig_3},
         retry: false
       )
@@ -4190,7 +4245,7 @@ defmodule CommaWeb.StationEndpointsTest do
         )
 
       resp_p12 =
-        Req.post!(ctx.base <> "/v1/comma/stations/enroll",
+        CommaWeb.TestSupport.RouterClient.request!(:post, "/v1/comma/stations/enroll",
           json: %{
             "token" => tok_resp.body["token"],
             "station" => s_p12.id,
@@ -4265,7 +4320,7 @@ defmodule CommaWeb.StationEndpointsTest do
       sign(s_p23, Comma.Stations.Signature.enroll_message(@origin, cmft_tok_p23, s_p23.id))
 
     resp_p23 =
-      Req.post!(ctx.base <> "/v1/comma/stations/enroll",
+      CommaWeb.TestSupport.RouterClient.request!(:post, "/v1/comma/stations/enroll",
         json: %{"token" => cmft_tok_p23, "station" => s_p23.id, "signature" => sig_p23},
         retry: false
       )
@@ -4295,7 +4350,7 @@ defmodule CommaWeb.StationEndpointsTest do
         Comma.Stations.Signature.enroll_message(@origin, tok_s22.body["token"], s_p22.id)
       )
 
-    assert Req.post!(ctx.base <> "/v1/comma/stations/enroll",
+    assert CommaWeb.TestSupport.RouterClient.request!(:post, "/v1/comma/stations/enroll",
              json: %{
                "token" => tok_s22.body["token"],
                "station" => s_p22.id,
@@ -4442,38 +4497,11 @@ defmodule CommaWeb.StationEndpointsTest do
     group_id = ws.salix_group_id
     now = SystemsClock.timestamp(:utc_datetime_usec)
 
-    org_id =
-      :crypto.hash(:sha256, "r16-org-#{SystemsRuntime.Proc.unique_integer([:positive])}")
-      |> binary_part(0, 16)
-      |> Ecto.UUID.load!()
-
-    proj_id =
-      :crypto.hash(:sha256, "r16-proj-#{SystemsRuntime.Proc.unique_integer([:positive])}")
-      |> binary_part(0, 16)
-      |> Ecto.UUID.load!()
-
-    BridgeForTeams.Repo.insert!(%BridgeForTeams.Schema.Organization{
-      id: org_id,
-      name: "R16 Org",
-      slug: "r16-org-#{SystemsRuntime.Proc.unique_integer([:positive])}",
-      billing_account_id: "ba_r16_#{SystemsRuntime.Proc.unique_integer([:positive])}",
-      salix_tenant_id: tenant_id,
-      status: "active"
-    })
-
-    BridgeForTeams.Repo.insert_all("projects", [
-      %{
-        id: Ecto.UUID.dump!(proj_id),
-        org_id: Ecto.UUID.dump!(org_id),
-        name: "R16 Project",
-        slug: "r16-proj-#{SystemsRuntime.Proc.unique_integer([:positive])}",
-        salix_group_id: group_id,
-        execution_mode: "cmft",
-        status: "active",
-        created_at: now,
-        updated_at: now
-      }
-    ])
+    {org_id, proj_id} =
+      cmft_org_project!(tenant_id, group_id, now,
+        org: {"r16-org", "R16 Org", "ba_r16"},
+        project: {"r16-proj", "R16 Project"}
+      )
 
     # ── P1-1: Pre-upgrade same-group takeover station MUST NOT receive managed
     #    profiles/MCP or be deleted by stale unmarked CmftSandbox ──
@@ -4492,7 +4520,7 @@ defmodule CommaWeb.StationEndpointsTest do
       )
 
     enroll_sg =
-      Req.post!(ctx.base <> "/v1/comma/stations/enroll",
+      CommaWeb.TestSupport.RouterClient.request!(:post, "/v1/comma/stations/enroll",
         json: %{
           "token" => tok_sg.body["token"],
           "station" => s_takeover.id,
@@ -4585,38 +4613,11 @@ defmodule CommaWeb.StationEndpointsTest do
         deact_group_id
       )
 
-    deact_org_id =
-      :crypto.hash(:sha256, "r16-dorg-#{SystemsRuntime.Proc.unique_integer([:positive])}")
-      |> binary_part(0, 16)
-      |> Ecto.UUID.load!()
-
-    deact_proj_id =
-      :crypto.hash(:sha256, "r16-dproj-#{SystemsRuntime.Proc.unique_integer([:positive])}")
-      |> binary_part(0, 16)
-      |> Ecto.UUID.load!()
-
-    BridgeForTeams.Repo.insert!(%BridgeForTeams.Schema.Organization{
-      id: deact_org_id,
-      name: "R16 Deact Org",
-      slug: "r16-dorg-#{SystemsRuntime.Proc.unique_integer([:positive])}",
-      billing_account_id: "ba_r16d_#{SystemsRuntime.Proc.unique_integer([:positive])}",
-      salix_tenant_id: deact_tenant_id,
-      status: "active"
-    })
-
-    BridgeForTeams.Repo.insert_all("projects", [
-      %{
-        id: Ecto.UUID.dump!(deact_proj_id),
-        org_id: Ecto.UUID.dump!(deact_org_id),
-        name: "R16 Deact Project",
-        slug: "r16-dproj-#{SystemsRuntime.Proc.unique_integer([:positive])}",
-        salix_group_id: deact_group_id,
-        execution_mode: "cmft",
-        status: "active",
-        created_at: now,
-        updated_at: now
-      }
-    ])
+    {deact_org_id, deact_proj_id} =
+      cmft_org_project!(deact_tenant_id, deact_group_id, now,
+        org: {"r16-dorg", "R16 Deact Org", "ba_r16d"},
+        project: {"r16-dproj", "R16 Deact Project"}
+      )
 
     s_deact = keypair()
 
@@ -4691,7 +4692,7 @@ defmodule CommaWeb.StationEndpointsTest do
       )
 
     resp_p13_1 =
-      Req.post!(ctx.base <> "/v1/comma/stations/enroll",
+      CommaWeb.TestSupport.RouterClient.request!(:post, "/v1/comma/stations/enroll",
         json: %{
           "token" => tok_p13_1.body["token"],
           "station" => s_p13.id,
@@ -4740,7 +4741,7 @@ defmodule CommaWeb.StationEndpointsTest do
       )
 
     resp_p13_2 =
-      Req.post!(ctx.base <> "/v1/comma/stations/enroll",
+      CommaWeb.TestSupport.RouterClient.request!(:post, "/v1/comma/stations/enroll",
         json: %{
           "token" => tok_p13_2.body["token"],
           "station" => s_p13.id,
@@ -4920,38 +4921,11 @@ defmodule CommaWeb.StationEndpointsTest do
     group_id = ws.salix_group_id
     now = SystemsClock.timestamp(:utc_datetime_usec)
 
-    org_id =
-      :crypto.hash(:sha256, "r17-org-#{SystemsRuntime.Proc.unique_integer([:positive])}")
-      |> binary_part(0, 16)
-      |> Ecto.UUID.load!()
-
-    proj_id =
-      :crypto.hash(:sha256, "r17-proj-#{SystemsRuntime.Proc.unique_integer([:positive])}")
-      |> binary_part(0, 16)
-      |> Ecto.UUID.load!()
-
-    BridgeForTeams.Repo.insert!(%BridgeForTeams.Schema.Organization{
-      id: org_id,
-      name: "R17 Org",
-      slug: "r17-org-#{SystemsRuntime.Proc.unique_integer([:positive])}",
-      billing_account_id: "ba_r17_#{SystemsRuntime.Proc.unique_integer([:positive])}",
-      salix_tenant_id: tenant_id,
-      status: "active"
-    })
-
-    BridgeForTeams.Repo.insert_all("projects", [
-      %{
-        id: Ecto.UUID.dump!(proj_id),
-        org_id: Ecto.UUID.dump!(org_id),
-        name: "R17 Project",
-        slug: "r17-proj-#{SystemsRuntime.Proc.unique_integer([:positive])}",
-        salix_group_id: group_id,
-        execution_mode: "cmft",
-        status: "active",
-        created_at: now,
-        updated_at: now
-      }
-    ])
+    {org_id, proj_id} =
+      cmft_org_project!(tenant_id, group_id, now,
+        org: {"r17-org", "R17 Org", "ba_r17"},
+        project: {"r17-proj", "R17 Project"}
+      )
 
     assert {:ok, pool} =
              BridgeForTeams.Cmft.Subscriptions.create_pool(%{
@@ -5225,7 +5199,7 @@ defmodule CommaWeb.StationEndpointsTest do
       )
 
     resp_p13 =
-      Req.post!(ctx.base <> "/v1/comma/stations/enroll",
+      CommaWeb.TestSupport.RouterClient.request!(:post, "/v1/comma/stations/enroll",
         json: %{"token" => tok_p13.body["token"], "station" => s_p12.id, "signature" => sig_p13},
         retry: false
       )
@@ -5257,7 +5231,7 @@ defmodule CommaWeb.StationEndpointsTest do
     SystemsRuntime.put_env(:comma_core, :cmft_control_bft_repo, :r17_absent_bft_repo)
 
     resp_p21_fail =
-      Req.post!(ctx.base <> "/v1/comma/stations/enroll",
+      CommaWeb.TestSupport.RouterClient.request!(:post, "/v1/comma/stations/enroll",
         json: %{"token" => tok_p21.body["token"], "station" => s_p21.id, "signature" => sig_p21},
         retry: false
       )
@@ -5270,7 +5244,7 @@ defmodule CommaWeb.StationEndpointsTest do
       else: SystemsRuntime.put_env(:comma_core, :cmft_control_bft_repo, orig_bft_repo)
 
     resp_p21_ok =
-      Req.post!(ctx.base <> "/v1/comma/stations/enroll",
+      CommaWeb.TestSupport.RouterClient.request!(:post, "/v1/comma/stations/enroll",
         json: %{"token" => tok_p21.body["token"], "station" => s_p21.id, "signature" => sig_p21},
         retry: false
       )
@@ -5341,38 +5315,11 @@ defmodule CommaWeb.StationEndpointsTest do
     tenant_id = ws.salix_tenant_id
     group_id = ws.salix_group_id
 
-    org_id =
-      :crypto.hash(:sha256, "r18-org-#{SystemsRuntime.Proc.unique_integer([:positive])}")
-      |> binary_part(0, 16)
-      |> Ecto.UUID.load!()
-
-    proj_id =
-      :crypto.hash(:sha256, "r18-proj-#{SystemsRuntime.Proc.unique_integer([:positive])}")
-      |> binary_part(0, 16)
-      |> Ecto.UUID.load!()
-
-    BridgeForTeams.Repo.insert!(%BridgeForTeams.Schema.Organization{
-      id: org_id,
-      name: "R18 Org",
-      slug: "r18-org-#{SystemsRuntime.Proc.unique_integer([:positive])}",
-      billing_account_id: "ba_r18_#{SystemsRuntime.Proc.unique_integer([:positive])}",
-      salix_tenant_id: tenant_id,
-      status: "active"
-    })
-
-    BridgeForTeams.Repo.insert_all("projects", [
-      %{
-        id: Ecto.UUID.dump!(proj_id),
-        org_id: Ecto.UUID.dump!(org_id),
-        name: "R18 Project",
-        slug: "r18-proj-#{SystemsRuntime.Proc.unique_integer([:positive])}",
-        salix_group_id: group_id,
-        execution_mode: "cmft",
-        status: "active",
-        created_at: now,
-        updated_at: now
-      }
-    ])
+    {org_id, proj_id} =
+      cmft_org_project!(tenant_id, group_id, now,
+        org: {"r18-org", "R18 Org", "ba_r18"},
+        project: {"r18-proj", "R18 Project"}
+      )
 
     {:ok, pool} =
       BridgeForTeams.Cmft.Subscriptions.create_pool(%{
@@ -5651,7 +5598,7 @@ defmodule CommaWeb.StationEndpointsTest do
       sign(s_p21, Comma.Stations.Signature.enroll_message(@origin, cmft_tok_p21, s_p21.id))
 
     resp_p21_busy =
-      Req.post!(ctx.base <> "/v1/comma/stations/enroll",
+      CommaWeb.TestSupport.RouterClient.request!(:post, "/v1/comma/stations/enroll",
         json: %{"token" => cmft_tok_p21, "station" => s_p21.id, "signature" => sig_p21},
         retry: false
       )
@@ -5671,7 +5618,7 @@ defmodule CommaWeb.StationEndpointsTest do
     assert {:ok, _} = BridgeForTeams.Cmft.delete_sandbox(sb_p21_old_id)
 
     resp_p21_ok =
-      Req.post!(ctx.base <> "/v1/comma/stations/enroll",
+      CommaWeb.TestSupport.RouterClient.request!(:post, "/v1/comma/stations/enroll",
         json: %{"token" => cmft_tok_p21, "station" => s_p21.id, "signature" => sig_p21},
         retry: false
       )
@@ -5943,38 +5890,11 @@ defmodule CommaWeb.StationEndpointsTest do
     tenant_id = ws.salix_tenant_id
     group_id = ws.salix_group_id
 
-    org_id =
-      :crypto.hash(:sha256, "r19-org-#{SystemsRuntime.Proc.unique_integer([:positive])}")
-      |> binary_part(0, 16)
-      |> Ecto.UUID.load!()
-
-    proj_id =
-      :crypto.hash(:sha256, "r19-proj-#{SystemsRuntime.Proc.unique_integer([:positive])}")
-      |> binary_part(0, 16)
-      |> Ecto.UUID.load!()
-
-    BridgeForTeams.Repo.insert!(%BridgeForTeams.Schema.Organization{
-      id: org_id,
-      name: "R19 Org",
-      slug: "r19-org-#{SystemsRuntime.Proc.unique_integer([:positive])}",
-      billing_account_id: "ba_r19_#{SystemsRuntime.Proc.unique_integer([:positive])}",
-      salix_tenant_id: tenant_id,
-      status: "active"
-    })
-
-    BridgeForTeams.Repo.insert_all("projects", [
-      %{
-        id: Ecto.UUID.dump!(proj_id),
-        org_id: Ecto.UUID.dump!(org_id),
-        name: "R19 Project",
-        slug: "r19-proj-#{SystemsRuntime.Proc.unique_integer([:positive])}",
-        salix_group_id: group_id,
-        execution_mode: "cmft",
-        status: "active",
-        created_at: now,
-        updated_at: now
-      }
-    ])
+    {org_id, proj_id} =
+      cmft_org_project!(tenant_id, group_id, now,
+        org: {"r19-org", "R19 Org", "ba_r19"},
+        project: {"r19-proj", "R19 Project"}
+      )
 
     {:ok, pool} =
       BridgeForTeams.Cmft.Subscriptions.create_pool(%{
@@ -6147,7 +6067,7 @@ defmodule CommaWeb.StationEndpointsTest do
       )
 
     resp_pure =
-      Req.post!(ctx.base <> "/v1/comma/stations/enroll",
+      CommaWeb.TestSupport.RouterClient.request!(:post, "/v1/comma/stations/enroll",
         json: %{
           "token" => tok_pure.body["token"],
           "station" => s_pure.id,
@@ -6180,7 +6100,7 @@ defmodule CommaWeb.StationEndpointsTest do
       )
 
     resp_split_down =
-      Req.post!(ctx.base <> "/v1/comma/stations/enroll",
+      CommaWeb.TestSupport.RouterClient.request!(:post, "/v1/comma/stations/enroll",
         json: %{
           "token" => tok_split.body["token"],
           "station" => s_split.id,
@@ -7084,21 +7004,7 @@ defmodule CommaWeb.StationEndpointsTest do
     proj_id = :crypto.hash(:sha256, "r21-proj-#{uniq}") |> binary_part(0, 16) |> Ecto.UUID.load!()
 
     on_exit(fn ->
-      BridgeForTeams.Repo.query!("DELETE FROM cmft_enroll_tokens WHERE org_id = $1", [
-        Ecto.UUID.dump!(org_id)
-      ])
-
-      BridgeForTeams.Repo.query!("DELETE FROM cmft_sandboxes WHERE org_id = $1", [
-        Ecto.UUID.dump!(org_id)
-      ])
-
-      BridgeForTeams.Repo.query!("DELETE FROM projects WHERE org_id = $1", [
-        Ecto.UUID.dump!(org_id)
-      ])
-
-      BridgeForTeams.Repo.query!("DELETE FROM organizations WHERE id = $1", [
-        Ecto.UUID.dump!(org_id)
-      ])
+      delete_cmft_org!(org_id)
     end)
 
     BridgeForTeams.Repo.insert!(%BridgeForTeams.Schema.Organization{
@@ -7641,21 +7547,7 @@ defmodule CommaWeb.StationEndpointsTest do
     proj_id = :crypto.hash(:sha256, "r22-proj-#{uniq}") |> binary_part(0, 16) |> Ecto.UUID.load!()
 
     on_exit(fn ->
-      BridgeForTeams.Repo.query!("DELETE FROM cmft_enroll_tokens WHERE org_id = $1", [
-        Ecto.UUID.dump!(org_id)
-      ])
-
-      BridgeForTeams.Repo.query!("DELETE FROM cmft_sandboxes WHERE org_id = $1", [
-        Ecto.UUID.dump!(org_id)
-      ])
-
-      BridgeForTeams.Repo.query!("DELETE FROM projects WHERE org_id = $1", [
-        Ecto.UUID.dump!(org_id)
-      ])
-
-      BridgeForTeams.Repo.query!("DELETE FROM organizations WHERE id = $1", [
-        Ecto.UUID.dump!(org_id)
-      ])
+      delete_cmft_org!(org_id)
     end)
 
     BridgeForTeams.Repo.insert!(%BridgeForTeams.Schema.Organization{
@@ -7950,21 +7842,7 @@ defmodule CommaWeb.StationEndpointsTest do
     })
 
     on_exit(fn ->
-      BridgeForTeams.Repo.query!("DELETE FROM cmft_enroll_tokens WHERE org_id = $1", [
-        Ecto.UUID.dump!(org_id)
-      ])
-
-      BridgeForTeams.Repo.query!("DELETE FROM cmft_sandboxes WHERE org_id = $1", [
-        Ecto.UUID.dump!(org_id)
-      ])
-
-      BridgeForTeams.Repo.query!("DELETE FROM projects WHERE org_id = $1", [
-        Ecto.UUID.dump!(org_id)
-      ])
-
-      BridgeForTeams.Repo.query!("DELETE FROM organizations WHERE id = $1", [
-        Ecto.UUID.dump!(org_id)
-      ])
+      delete_cmft_org!(org_id)
 
       SalixStore.Repo.query!("DELETE FROM salix_stations WHERE tenant_id = $1", [tenant_id])
     end)
@@ -8300,21 +8178,7 @@ defmodule CommaWeb.StationEndpointsTest do
     proj_id = det_uuid.("proj")
 
     on_exit(fn ->
-      BridgeForTeams.Repo.query!("DELETE FROM cmft_enroll_tokens WHERE org_id = $1", [
-        Ecto.UUID.dump!(org_id)
-      ])
-
-      BridgeForTeams.Repo.query!("DELETE FROM cmft_sandboxes WHERE org_id = $1", [
-        Ecto.UUID.dump!(org_id)
-      ])
-
-      BridgeForTeams.Repo.query!("DELETE FROM projects WHERE org_id = $1", [
-        Ecto.UUID.dump!(org_id)
-      ])
-
-      BridgeForTeams.Repo.query!("DELETE FROM organizations WHERE id = $1", [
-        Ecto.UUID.dump!(org_id)
-      ])
+      delete_cmft_org!(org_id)
 
       SalixStore.Repo.query!("DELETE FROM salix_stations WHERE tenant_id = $1", [tenant_id])
     end)
@@ -8659,21 +8523,7 @@ defmodule CommaWeb.StationEndpointsTest do
             prev_roster_mod
           )
 
-      BridgeForTeams.Repo.query!("DELETE FROM cmft_enroll_tokens WHERE org_id = $1", [
-        Ecto.UUID.dump!(org_id)
-      ])
-
-      BridgeForTeams.Repo.query!("DELETE FROM cmft_sandboxes WHERE org_id = $1", [
-        Ecto.UUID.dump!(org_id)
-      ])
-
-      BridgeForTeams.Repo.query!("DELETE FROM projects WHERE org_id = $1", [
-        Ecto.UUID.dump!(org_id)
-      ])
-
-      BridgeForTeams.Repo.query!("DELETE FROM organizations WHERE id = $1", [
-        Ecto.UUID.dump!(org_id)
-      ])
+      delete_cmft_org!(org_id)
 
       SalixStore.Repo.query!("DELETE FROM salix_stations WHERE tenant_id = $1", [tenant_id])
     end)
@@ -8925,21 +8775,7 @@ defmodule CommaWeb.StationEndpointsTest do
             prev_roster_mod
           )
 
-      BridgeForTeams.Repo.query!("DELETE FROM cmft_enroll_tokens WHERE org_id = $1", [
-        Ecto.UUID.dump!(org_id)
-      ])
-
-      BridgeForTeams.Repo.query!("DELETE FROM cmft_sandboxes WHERE org_id = $1", [
-        Ecto.UUID.dump!(org_id)
-      ])
-
-      BridgeForTeams.Repo.query!("DELETE FROM projects WHERE org_id = $1", [
-        Ecto.UUID.dump!(org_id)
-      ])
-
-      BridgeForTeams.Repo.query!("DELETE FROM organizations WHERE id = $1", [
-        Ecto.UUID.dump!(org_id)
-      ])
+      delete_cmft_org!(org_id)
 
       SalixStore.Repo.query!("DELETE FROM salix_stations WHERE tenant_id = $1", [tenant_id])
     end)
@@ -9124,5 +8960,53 @@ defmodule CommaWeb.StationEndpointsTest do
                tok_sec,
                st_tok
              )
+  end
+
+  defp cmft_org_project!(tenant_id, group_id, now, opts) do
+    {org_tag, org_name, billing_tag} = Keyword.fetch!(opts, :org)
+    {proj_tag, proj_name} = Keyword.fetch!(opts, :project)
+    org_id = hashed_uuid(org_tag)
+    proj_id = hashed_uuid(proj_tag)
+
+    BridgeForTeams.Repo.insert!(%BridgeForTeams.Schema.Organization{
+      id: org_id,
+      name: org_name,
+      slug: "#{org_tag}-#{SystemsRuntime.Proc.unique_integer([:positive])}",
+      billing_account_id: "#{billing_tag}_#{SystemsRuntime.Proc.unique_integer([:positive])}",
+      salix_tenant_id: tenant_id,
+      status: "active"
+    })
+
+    BridgeForTeams.Repo.insert_all("projects", [
+      %{
+        id: Ecto.UUID.dump!(proj_id),
+        org_id: Ecto.UUID.dump!(org_id),
+        name: proj_name,
+        slug: "#{proj_tag}-#{SystemsRuntime.Proc.unique_integer([:positive])}",
+        salix_group_id: group_id,
+        execution_mode: "cmft",
+        status: "active",
+        created_at: now,
+        updated_at: now
+      }
+    ])
+
+    {org_id, proj_id}
+  end
+
+  defp hashed_uuid(tag) do
+    :crypto.hash(:sha256, "#{tag}-#{SystemsRuntime.Proc.unique_integer([:positive])}")
+    |> binary_part(0, 16)
+    |> Ecto.UUID.load!()
+  end
+
+  defp delete_cmft_org!(org_id) do
+    for sql <- [
+          "DELETE FROM cmft_enroll_tokens WHERE org_id = $1",
+          "DELETE FROM cmft_sandboxes WHERE org_id = $1",
+          "DELETE FROM projects WHERE org_id = $1",
+          "DELETE FROM organizations WHERE id = $1"
+        ],
+        do: BridgeForTeams.Repo.query!(sql, [Ecto.UUID.dump!(org_id)])
   end
 end

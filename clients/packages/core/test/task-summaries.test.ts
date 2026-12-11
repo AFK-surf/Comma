@@ -1,7 +1,6 @@
 import { CoreClient, topicKey, type Topic } from "@comma/core-kernel/client";
 import { describe, expect, it } from "vitest";
 import type { TaskSummariesValue } from "../src/contract.ts";
-import { base64, fromBase64 } from "../src/record.ts";
 import {
   FakeHost,
   inProcessOpener,
@@ -11,7 +10,6 @@ import {
   startTestCore,
   type SeenRequest,
 } from "../src/testing/index.ts";
-import { comparable, replay } from "../src/testing/replay.ts";
 
 const workspace = { group_id: "g", id: "wsp", name: "Work", status: "ready" };
 const list = "/v1/comma/groups/g/conversations";
@@ -396,33 +394,5 @@ describe("a Task's own conversation", () => {
       updated_at: 5,
       archive_availability: { allowed: true, reason: null },
     });
-  });
-});
-
-describe("the Tasks a surface refers to, recorded", () => {
-  it("plays again to the same outputs, at the same times", async () => {
-    const t = setup();
-    t.api.on("GET", summaries, answering());
-    t.watch(shown(["a"]));
-    await t.time.pass(100);
-
-    const recorded = t.core.recorder!;
-    const again = await replay(recorded, { until: t.time.now() });
-    expect(comparable(again.outputs)).toEqual(comparable(recorded.outputs));
-
-    const told = structuredClone(recorded.inputs);
-    const read = told.find(
-      (input) => input.kind === "response" && input.request.path.startsWith(summaries)
-    )!;
-    if (read.kind !== "response") throw new Error("no response");
-    const body = new TextDecoder().decode(fromBase64(read.body));
-    read.body = base64(
-      new TextEncoder().encode(body.replaceAll("completed", "running"))
-    );
-    const changed = await replay(
-      { inputs: told, outputs: recorded.outputs },
-      { until: t.time.now() }
-    );
-    expect(comparable(changed.outputs)).not.toEqual(comparable(recorded.outputs));
   });
 });

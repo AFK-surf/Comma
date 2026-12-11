@@ -2,7 +2,7 @@ import AppKit
 import Darwin
 import ProactiveFileCardCore
 import Testing
-@testable import ProactiveFileCardHost
+@testable import ProactiveFileCardUI
 
 @MainActor
 final class EventSink {
@@ -793,6 +793,84 @@ struct CardControllerTests {
         fire()
         #expect(harness.sink.events == [.skipped(cardId: "c1", reason: .occluded)])
         #expect(!controller.panel.isVisible)
+    }
+
+    /// The Dock and Notification Center keep whole-screen windows above every app window (layers 20 and 21) that
+    /// report alpha 1 but draw almost nothing. They are not another app covering the card: the card is still shown.
+    @Test func aWholeScreenSystemOverlayAboveDoesNotOccludeTheCard() throws {
+        let harness = Harness()
+        let controller = harness.controller
+        let realScreen = try #require(NSScreen.screens.first)
+        controller.screens = { [(realScreen.frame, realScreen.visibleFrame)] }
+        controller.primaryScreenHeight = { realScreen.frame.height }
+        controller.show(harness.card(y: Double(realScreen.frame.height - 260)))
+        defer { controller.finishLeaving() }
+
+        let overlay = NSWindow(contentRect: realScreen.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        overlay.isOpaque = false
+        overlay.backgroundColor = .clear
+        overlay.alphaValue = 1
+        overlay.level = .dock
+        overlay.ignoresMouseEvents = true
+        overlay.orderFrontRegardless()
+        defer { overlay.orderOut(nil) }
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+
+        #expect(!CardController.isCoveredByWindowAbove(
+            panelNumber: controller.panel.windowNumber, rectInCG: controller.contentRectInCG()
+        ))
+    }
+
+    /// AppKit marks a newly ordered panel visible only tens of milliseconds after its first frame. A card that is not
+    /// presented yet on its first frames is checked again, and shown once it is, instead of being skipped at once.
+    @Test func aCardNotYetPresentedOnItsFirstFrameIsShownOnceItIs() throws {
+        let harness = Harness()
+        let controller = harness.controller
+        let realScreen = try #require(NSScreen.screens.first)
+        controller.screens = { [(realScreen.frame, realScreen.visibleFrame)] }
+        controller.primaryScreenHeight = { realScreen.frame.height }
+        controller.afterFirstFrame = nil
+        var checks = 0
+        controller.isPanelPresented = { panel, _ in
+            checks += 1
+            return panel.isVisible && checks >= 3
+        }
+        controller.show(harness.card(y: Double(realScreen.frame.height - 260)))
+        defer { controller.finishLeaving() }
+        RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+
+        #expect(checks >= 3)
+        #expect(harness.sink.events.contains(.shown(cardId: "c1")))
+        #expect(!harness.sink.events.contains(.skipped(cardId: "c1", reason: .occluded)))
+    }
+
+    /// Another app's floating panel above the card's level still covers it: the card is skipped, never reported shown.
+    @Test func anOpaqueFloatingPanelAboveStillOccludesTheCard() throws {
+        let harness = Harness()
+        let controller = harness.controller
+        let realScreen = try #require(NSScreen.screens.first)
+        controller.screens = { [(realScreen.frame, realScreen.visibleFrame)] }
+        controller.primaryScreenHeight = { realScreen.frame.height }
+        controller.show(harness.card(y: Double(realScreen.frame.height - 260)))
+        defer { controller.finishLeaving() }
+
+        let cover = NSWindow(
+            contentRect: controller.panel.frame.insetBy(dx: -20, dy: -20),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        cover.isOpaque = true
+        cover.backgroundColor = .white
+        cover.alphaValue = 1
+        cover.level = .floating
+        cover.orderFrontRegardless()
+        defer { cover.orderOut(nil) }
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+
+        #expect(CardController.isCoveredByWindowAbove(
+            panelNumber: controller.panel.windowNumber, rectInCG: controller.contentRectInCG()
+        ))
     }
 
     @Test func aDragOfTheFileIsReportedAndAHideWaitsForIt() {

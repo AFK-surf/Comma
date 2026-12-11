@@ -82,7 +82,7 @@ final class ProactivitySensorRuntime: @unchecked Sendable {
     private var blockedBundleIds: Set<String> = []
     /// Default-deny until Main's first `configure`.
     private var policy = ProactivityComposerPolicy()
-    private var focusChangeEpoch = 0
+    private var focusEpoch = ProactivityFocusEpoch()
     private var nextSnapshot = 0
     private var sampleScheduled = false
     private var lastSampleAt: DispatchTime = .init(uptimeNanoseconds: 0)
@@ -104,6 +104,9 @@ final class ProactivitySensorRuntime: @unchecked Sendable {
     private var observer: AXObserver?
     private var observedPid: pid_t = 0
     private var timers: [DispatchSourceTimer] = []
+    /// The window lanes R and T's rows sit beside, and its frame read at the display's pace while it is tracked.
+    private var geometry = ProactivityWindowGeometryTracker()
+    private var geometryTimer: DispatchSourceTimer?
     private var exiting = false
 
     struct SensorEnvironment: Equatable {
@@ -139,7 +142,7 @@ final class ProactivitySensorRuntime: @unchecked Sendable {
         workspace.addObserver(
             forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
         ) { [weak self] _ in
-            self?.work.async { self?.focusChangeEpoch += 1 }
+            self?.work.async { self?.focusEpoch.moveNow() }
             MainActor.assumeIsolated { self?.observeFrontmostApp() }
         }
         workspace.addObserver(
@@ -290,11 +293,12 @@ final class ProactivitySensorRuntime: @unchecked Sendable {
             let count = pasteboard.changeCount
             noteOwnWrite(count)
             send(.copyResult(requestId: requestId, ok: ok, changeCount: count))
-        case let .configure(blocked, allowed, browsers, hosts, patterns):
+        case let .configure(blocked, allowed, browsers, hosts, patterns, webAreas):
             blockedBundleIds = Set(blocked)
             policy = ProactivityComposerPolicy(
                 configured: true, allowedBundleIds: Set(allowed), browserBundleIds: Set(browsers),
-                allowedBrowserOriginHosts: hosts, blockedWindowPatterns: patterns
+                allowedBrowserOriginHosts: hosts, blockedWindowPatterns: patterns,
+                webAreaComposerBundleIds: Set(webAreas)
             )
             windowCache = nil
             lastFocus = nil
@@ -304,9 +308,30 @@ final class ProactivitySensorRuntime: @unchecked Sendable {
             policy = ProactivityComposerPolicy()
             lastFocus = nil
             scheduleSampleOnWork()
+        case let .trackWindow(windowId):
+            geometry.track(windowId)
+            if geometryTimer == nil {
+                // About one read per display frame (one window-list call for one window), only while tracked.
+                geometryTimer = repeating(every: .milliseconds(16)) { [weak self] in self?.readGeometry() }
+            }
+            readGeometry()
+        case .untrackWindow:
+            geometry.track(nil)
+            geometryTimer?.cancel()
+            geometryTimer = nil
         case .shutdown:
             exitNow()
         }
+    }
+
+    /// The tracked window's frame now (top-left origin, as the focus's frames), or nil when it is not on screen.
+    private func readGeometry() {
+        guard let windowId = geometry.windowId else { return }
+        let list = CGWindowListCopyWindowInfo([.optionIncludingWindow], CGWindowID(windowId)) as? [[String: Any]] ?? []
+        let info = list.first { ($0[kCGWindowNumber as String] as? Int) == windowId }
+        let onScreen = (info?[kCGWindowIsOnscreen as String] as? Bool) ?? false
+        let frame = onScreen ? info.flatMap(ProactivityCGWindow.init(info:))?.bounds : nil
+        if let message = geometry.read(frame) { send(message) }
     }
 
     private func pasteFile(
@@ -326,8 +351,10 @@ final class ProactivitySensorRuntime: @unchecked Sendable {
         }
         windowCache = nil
         guard readWindow(pid: expectedPid)?.windowId == expectedWindowId else { return reject(.focusMoved) }
-        guard focusedElementHash(pid: expectedPid) == expectedElementHash,
-              focusChangeEpoch == expectedFocusChangeEpoch
+        let focused = focusedElement(pid: expectedPid)
+        focusEpoch.settle(focused: focused.map { AnyHashable($0) })
+        guard focused.map({ ProactivityFocus.elementHash(CFHash($0)) }) == expectedElementHash,
+              focusEpoch.value == expectedFocusChangeEpoch
         else { return reject(.elementMoved) }
         // A clipboard holding a secret is never replaced; its types decide, before any of its bytes are read.
         // One read of the items and the count: the types decide first, then the same items' data is copied, and the
@@ -348,15 +375,40 @@ final class ProactivitySensorRuntime: @unchecked Sendable {
         guard pasteboard.changeCount == expectedChangeCount,
               NSWorkspace.shared.frontmostApplication?.processIdentifier == expectedPid
         else { return reject(.clipboardChanged) }
-        guard focusChangeEpoch == expectedFocusChangeEpoch else { return reject(.elementMoved) }
-        pasteboard.clearContents()
+        guard focusEpoch.value == expectedFocusChangeEpoch, !focusEpoch.pending else { return reject(.elementMoved) }
+        // `clearContents` moves the count by exactly one and the write after it does not (measured on macOS 27): any
+        // other count means another app wrote in between. The paste stops there and touches the clipboard no more.
+        let cleared = pasteboard.clearContents()
+        noteOwnWrite(cleared)
+        guard cleared == expectedChangeCount + 1 else { return reject(.clipboardChanged) }
+        var target = LivePasteTarget(
+            pid: expectedPid,
+            readTarget: { [unowned self] in
+                self.windowCache = nil
+                let window = self.readWindow(pid: expectedPid)?.windowId
+                let element = self.focusedElement(pid: expectedPid).map { ProactivityFocus.elementHash(CFHash($0)) }
+                return (window, element)
+            },
+            restore: { [unowned self] in
+                self.restore(saved, on: pasteboard)
+                self.noteOwnWrite(pasteboard.changeCount)
+            }
+        )
         guard pasteboard.writeObjects([URL(fileURLWithPath: path) as NSURL]) else {
-            restore(saved, on: pasteboard)
-            noteOwnWrite(pasteboard.changeCount)
+            // The saved clipboard goes back only if nothing else was written since the clear.
+            _ = ProactivityPaste.restoreIfStillOurs(&target, writtenChangeCount: cleared)
             return reject(.writeFailed)
         }
         let written = pasteboard.changeCount
-        noteOwnWrite(written)
+        guard written == cleared else { return reject(.clipboardChanged) }
+        // The focus is read again right before ⌘V, and the clipboard must still hold the file after those reads.
+        switch ProactivityPaste.post(
+            to: &target, windowId: expectedWindowId, elementHash: expectedElementHash, writtenChangeCount: written
+        ) {
+        case .posted: break
+        case .focusMoved: return reject(.elementMoved)
+        case .clipboardMoved: return reject(.clipboardChanged)
+        }
         nextSnapshot += 1
         let snapshotId = "s\(nextSnapshot)"
         snapshots[snapshotId] = (saved, written, expectedPid)
@@ -364,18 +416,6 @@ final class ProactivitySensorRuntime: @unchecked Sendable {
         while snapshotOrder.count > 4 { dropSnapshot(snapshotOrder[0]) }
         // A snapshot Main never settles is let go after 10 s: the sensor keeps no clipboard copy for long.
         work.asyncAfter(deadline: .now() + .seconds(10)) { [weak self] in self?.dropSnapshot(snapshotId) }
-
-        // ⌘V once, to the app the card belongs to. Never Return or Enter.
-        let source = CGEventSource(stateID: .hidSystemState)
-        let vKey = CGKeyCode(kVK_ANSI_V)
-        if let down = CGEvent(keyboardEventSource: source, virtualKey: vKey, keyDown: true),
-           let up = CGEvent(keyboardEventSource: source, virtualKey: vKey, keyDown: false)
-        {
-            down.flags = .maskCommand
-            up.flags = .maskCommand
-            down.postToPid(expectedPid)
-            up.postToPid(expectedPid)
-        }
         send(.pasteResult(
             requestId: requestId, posted: true, reason: nil, snapshotId: snapshotId, writtenChangeCount: written
         ))
@@ -387,35 +427,42 @@ final class ProactivitySensorRuntime: @unchecked Sendable {
         }
         dropSnapshot(snapshotId)
         let pasteboard = NSPasteboard.general
-        // The person copied something after the paste, or moved to another app: theirs stays.
-        guard pasteboard.changeCount == snapshot.written,
-              NSWorkspace.shared.frontmostApplication?.processIdentifier == snapshot.pid
-        else {
+        // Moved to another app: the clipboard stays as it is.
+        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == snapshot.pid else {
             return send(.restoreResult(requestId: requestId, restored: false))
         }
-        restore(snapshot.items, on: pasteboard)
-        noteOwnWrite(pasteboard.changeCount)
-        send(.restoreResult(requestId: requestId, restored: true))
+        // The person copied something after the paste: theirs stays.
+        var target = LivePasteTarget(
+            pid: snapshot.pid,
+            readTarget: { (nil, nil) },
+            restore: { [unowned self] in
+                self.restore(snapshot.items, on: pasteboard)
+                self.noteOwnWrite(pasteboard.changeCount)
+            }
+        )
+        let restored = ProactivityPaste.restoreIfStillOurs(&target, writtenChangeCount: snapshot.written)
+        send(.restoreResult(requestId: requestId, restored: restored))
     }
 
     /// The focused element's identity in `pid`, one Accessibility call; nil when there is none.
-    private func focusedElementHash(pid: pid_t) -> Int? {
+    private func focusedElement(pid: pid_t) -> AXUIElement? {
         let app = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(app, ProactivitySensor.axMessagingTimeout)
         var raw: CFTypeRef?
         guard AXUIElementCopyAttributeValue(app, kAXFocusedUIElementAttribute as CFString, &raw) == .success,
               let raw, CFGetTypeID(raw) == AXUIElementGetTypeID()
         else { return nil }
-        return ProactivityFocus.elementHash(CFHash(raw))
+        return (raw as! AXUIElement)
     }
 
+    /// The items are made before the clear, so the clear and the write follow the caller's count check at once.
     private func restore(_ items: [[(type: String, data: Data)]], on pasteboard: NSPasteboard) {
-        pasteboard.clearContents()
         let restored = items.map { entries -> NSPasteboardItem in
             let item = NSPasteboardItem()
             for entry in entries { item.setData(entry.data, forType: NSPasteboard.PasteboardType(entry.type)) }
             return item
         }
+        pasteboard.clearContents()
         if !restored.isEmpty { pasteboard.writeObjects(restored) }
     }
 
@@ -571,12 +618,20 @@ final class ProactivitySensorRuntime: @unchecked Sendable {
 
     // MARK: Sampling (on `work`)
 
-    /// An Accessibility notification came: a focus move starts a new epoch, then a sample is scheduled.
+    /// An Accessibility notification came. A focus notification reads the focused element's identity at once (one
+    /// call, no value): another element, or none, is a new epoch and Main hears of it before the new element is read.
+    /// Then a sample is scheduled as for any notification.
     func notified(_ notification: String) {
         let moved = focusChangeNotifications.contains(notification)
         work.async { [weak self] in
             guard let self else { return }
-            if moved { self.focusChangeEpoch += 1 }
+            if moved {
+                let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
+                let focused = pid > 0 ? self.focusedElement(pid: pid) : nil
+                if self.focusEpoch.observeNotification(focused: focused.map { AnyHashable($0) }) {
+                    self.send(.focusMoved(focusChangeEpoch: self.focusEpoch.value))
+                }
+            }
             self.windowCache = nil
             self.scheduleSampleOnWork()
         }
@@ -634,7 +689,9 @@ final class ProactivitySensorRuntime: @unchecked Sendable {
                 reader: &reader
             )
             elementHash = reader.element.map { ProactivityFocus.elementHash(CFHash($0)) }
+            focusEpoch.settle(focused: reader.element.map { AnyHashable($0) })
         } else {
+            focusEpoch.settle(focused: nil)
             result = ProactivitySampleResult(
                 element: nil, veto: app == nil ? .noFocus : ProactivitySafeReadOrder.contextVeto(context),
                 axCalls: 0
@@ -644,7 +701,7 @@ final class ProactivitySensorRuntime: @unchecked Sendable {
             requestId: requestId, seq: seq, app: app,
             // A blocked app's window title is not sent either.
             window: result.veto == .blockedApp ? nil : window,
-            element: result.element, cjkInputSource: cjkInputSource, focusChangeEpoch: focusChangeEpoch,
+            element: result.element, cjkInputSource: cjkInputSource, focusChangeEpoch: focusEpoch.value,
             elementHash: elementHash, veto: result.veto
         )
         if requestId == nil, let lastFocus, lastFocus.sameContent(as: focus) { return }
@@ -674,16 +731,12 @@ final class ProactivitySensorRuntime: @unchecked Sendable {
         guard case let .values(values) = copyBatch(window, names) else { return untrusted }
         let title = values[0] as? String
         let frame = rect(position: values[1], size: values[2])
-        var documentPath: String?
-        var pageOrigin: String?
-        if let document = values[3] as? String, let url = URL(string: document) {
-            if url.isFileURL {
-                documentPath = url.path
-            } else if policy.isBrowser(NSRunningApplication(processIdentifier: pid)?.bundleIdentifier) {
-                // Only `scheme://host` of the page, for the person's own site exclusions; never logged.
-                pageOrigin = ProactivityPageOrigin.normalize(document)
-            }
-        }
+        // A browser page's origin (site exclusions) and, on the six anchor hosts, its URL (lanes T and R); never
+        // logged, and never anything read of the page itself.
+        let (documentPath, pageOrigin, anchorUrl) = ProactivityWindowDocument.read(
+            values[3] as? String,
+            isBrowser: policy.isBrowser(NSRunningApplication(processIdentifier: pid)?.bundleIdentifier)
+        )
         let fullscreen = (values[4] as? Bool) ?? false
         var windowId: Int?
         if let frame {
@@ -695,7 +748,7 @@ final class ProactivitySensorRuntime: @unchecked Sendable {
         }
         let info = ProactivityWindowInfo(
             windowId: windowId, title: title, frame: frame, documentPath: documentPath, pageOrigin: pageOrigin,
-            fullscreen: fullscreen
+            anchorUrl: anchorUrl, fullscreen: fullscreen
         )
         windowCache = (pid, info)
         return info
@@ -708,6 +761,8 @@ final class ProactivitySensorRuntime: @unchecked Sendable {
 private struct AXElementReader: ProactivityElementReader {
     let app: AXUIElement
     var element: AXUIElement?
+    /// When the Mail path's time ends, from its first step (`readWebAreaEditable`).
+    var mailDeadline: DispatchTime?
 
     init(app: AXUIElement) {
         self.app = app
@@ -756,6 +811,137 @@ private struct AXElementReader: ProactivityElementReader {
             value: values[0] as? String, frame: rect(position: values[1], size: values[2]), markedTextLength: marked
         ))
     }
+
+    /// Whether the web area's `AXValue` can be set: true only in an editable WebKit view (Apple Mail's compose body,
+    /// not a message being read).
+    mutating func readWebAreaEditable() -> ProactivityAXRead<Bool> {
+        mailDeadline = .now() + ProactivityMailText.budgetSeconds
+        guard let element else { return .missing }
+        var settable = DarwinBoolean(false)
+        switch AXUIElementIsAttributeSettable(element, kAXValueAttribute as CFString, &settable) {
+        case .success: return .value(settable.boolValue)
+        case .cannotComplete: return .timedOut
+        case .apiDisabled: return .denied
+        default: return .failed
+        }
+    }
+
+    /// A WebKit composer (Apple Mail's body) has no `AXValue`: its text comes from text markers, only the
+    /// `maxValueChars` before the caret.
+    mutating func readWebAreaValues() -> ProactivityAXRead<ProactivityValueRead> {
+        guard let element else { return .missing }
+        let deadline = mailDeadline ?? .now() + ProactivityMailText.budgetSeconds
+        if DispatchTime.now() >= deadline { return .timedOut }
+        let values: [Any?]
+        switch copyBatch(element, [
+            "AXSelectedTextMarkerRange", kAXPositionAttribute, kAXSizeAttribute, "AXTextInputMarkedTextMarkerRange",
+        ]) {
+        case .timedOut: return .timedOut
+        case .failed: return .failed
+        case let .values(read): values = read
+        }
+        let frame = rect(position: values[1], size: values[2])
+        if DispatchTime.now() >= deadline { return .timedOut }
+        var marked: Int?
+        let range = values[3]
+        switch ProactivityMailText.markedText(
+            rangePresent: range != nil,
+            length: range.flatMap { parameterized(element, "AXLengthForTextMarkerRange", $0 as CFTypeRef) }
+        ) {
+        case .none: marked = nil
+        case let .length(length): marked = length
+        // Composing with an input method, or not: unknown, so nothing is read (REQ-SENS-04).
+        case .unknown: return .failed
+        }
+        guard let selection = values[0],
+              CFGetTypeID(selection as CFTypeRef) == AXTextMarkerRangeGetTypeID()
+        else { return .value(ProactivityValueRead(value: nil, frame: frame, markedTextLength: marked)) }
+        let caret = AXTextMarkerRangeCopyStartMarker(selection as! AXTextMarkerRange)
+        var text = AXWebAreaText(area: element, deadline: deadline)
+        switch ProactivityMailText.read(caret, in: &text) {
+        case let .text(value, bounds):
+            return .value(ProactivityValueRead(value: value, frame: frame, markedTextLength: marked, textBounds: bounds))
+        case let .quoted(bounds):
+            // The caret is in someone else's quoted words: nothing of them is read.
+            return .value(ProactivityValueRead(value: nil, frame: frame, markedTextLength: marked, textBounds: bounds))
+        case .failed:
+            return .failed
+        case .timedOut:
+            return .timedOut
+        }
+    }
+}
+
+/// A mail web area's text through WebKit's text markers (`ProactivityMailText` bounds the calls).
+private struct AXWebAreaText: ProactivityQuotedText {
+    let area: AXUIElement
+    let deadline: DispatchTime
+
+    var spent: Bool { DispatchTime.now() >= deadline }
+
+    /// From the first to the last text marker (`ProactivityMailText.boundsCalls`), the time checked before each call.
+    mutating func textBounds() -> CGRect? {
+        guard !spent, case let .values(read) = copyBatch(area, ["AXStartTextMarker", "AXEndTextMarker"]),
+              let start = read[0], let end = read[1], !spent,
+              let range = parameterized(
+                  area, "AXTextMarkerRangeForUnorderedTextMarkers", [start as CFTypeRef, end as CFTypeRef] as CFArray
+              ),
+              !spent,
+              let raw = parameterized(area, "AXBoundsForTextMarkerRange", range),
+              CFGetTypeID(raw) == AXValueGetTypeID()
+        else { return nil }
+        var bounds = CGRect.zero
+        guard AXValueGetValue(raw as! AXValue, .cgRect, &bounds), bounds.width > 0, bounds.height > 0 else { return nil }
+        return bounds
+    }
+
+    mutating func quoteLevel(at marker: AXTextMarker) -> Int? {
+        guard let raw = parameterized(area, "AXUIElementForTextMarker", marker),
+              CFGetTypeID(raw) == AXUIElementGetTypeID()
+        else { return nil }
+        var level: CFTypeRef?
+        switch AXUIElementCopyAttributeValue(raw as! AXUIElement, "AXBlockQuoteLevel" as CFString, &level) {
+        case .success: return level as? Int
+        // Text outside any blockquote may not carry the attribute at all.
+        case .attributeUnsupported, .noValue: return 0
+        default: return nil
+        }
+    }
+
+    mutating func previousParagraphStart(_ marker: AXTextMarker) -> AXTextMarker? {
+        guard let raw = parameterized(area, "AXPreviousParagraphStartTextMarkerForTextMarker", marker),
+              CFGetTypeID(raw) == AXTextMarkerGetTypeID(),
+              let valid = parameterized(area, "AXTextMarkerIsValid", raw) as? Bool
+        else { return nil }
+        // Before the first paragraph WebKit answers a marker that is no position (measured in Apple Mail): the top.
+        return valid ? (raw as! AXTextMarker) : marker
+    }
+
+    func same(_ a: AXTextMarker, _ b: AXTextMarker) -> Bool { CFEqual(a, b) }
+
+    mutating func offset(of marker: AXTextMarker) -> Int? {
+        parameterized(area, "AXIndexForTextMarker", marker) as? Int
+    }
+
+    mutating func marker(atOffset offset: Int) -> AXTextMarker? {
+        guard let raw = parameterized(area, "AXTextMarkerForIndex", NSNumber(value: max(0, offset))),
+              CFGetTypeID(raw) == AXTextMarkerGetTypeID()
+        else { return nil }
+        return (raw as! AXTextMarker)
+    }
+
+    mutating func text(from start: AXTextMarker, to end: AXTextMarker) -> String? {
+        guard let range = parameterized(area, "AXTextMarkerRangeForUnorderedTextMarkers", [start, end] as CFArray)
+        else { return nil }
+        return parameterized(area, "AXStringForTextMarkerRange", range) as? String
+    }
+}
+
+/// One parameterized read; nil for any error.
+private func parameterized(_ element: AXUIElement, _ name: String, _ parameter: CFTypeRef) -> CFTypeRef? {
+    var value: CFTypeRef?
+    let error = AXUIElementCopyParameterizedAttributeValue(element, name as CFString, parameter, &value)
+    return error == .success ? value : nil
 }
 
 private enum AXBatch {
@@ -802,4 +988,33 @@ private func rect(position: Any?, size: Any?) -> CGRect? {
           AXValueGetValue(size as! AXValue, .cgSize, &extent)
     else { return nil }
     return CGRect(origin: point, size: extent)
+}
+
+/// The paste's last step on this Mac: live focus reads, ⌘V by CGEvent to the card's app, the clipboard put back.
+private struct LivePasteTarget: ProactivityPasteTarget {
+    let pid: Int32
+    let readTarget: () -> (Int?, Int?)
+    let restore: () -> Void
+
+    mutating func liveTarget() -> (windowId: Int?, elementHash: Int?) {
+        let (window, element) = readTarget()
+        return (window, element)
+    }
+
+    mutating func clipboardChangeCount() -> Int { NSPasteboard.general.changeCount }
+
+    /// ⌘V once, to the app the card belongs to. Never Return or Enter.
+    mutating func postCommandV() {
+        let source = CGEventSource(stateID: .hidSystemState)
+        let vKey = CGKeyCode(kVK_ANSI_V)
+        guard let down = CGEvent(keyboardEventSource: source, virtualKey: vKey, keyDown: true),
+              let up = CGEvent(keyboardEventSource: source, virtualKey: vKey, keyDown: false)
+        else { return }
+        down.flags = .maskCommand
+        up.flags = .maskCommand
+        down.postToPid(pid)
+        up.postToPid(pid)
+    }
+
+    mutating func restoreClipboard() { restore() }
 }

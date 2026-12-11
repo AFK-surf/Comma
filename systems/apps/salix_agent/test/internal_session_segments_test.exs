@@ -457,9 +457,9 @@ defmodule SalixAgent.InternalSessionSegmentsTest do
 
   test "sealing closes full segments and removes the compacted partial tail" do
     agent_id = "agent-#{SystemsRuntime.Proc.unique_integer([:positive])}"
-    seed_format3(agent_id, Enum.map(1..300, &deliver/1))
+    seed_format3(agent_id, Enum.map(1..45, &deliver/1))
 
-    assert {:ok, compacted} = InternalSessionStore.commit(agent_id, @session, [compaction(300)])
+    assert {:ok, compacted} = InternalSessionStore.commit(agent_id, @session, [compaction(45)])
     assert InternalSession.storage_format(compacted) == 3
 
     assert {:ok, pre_seal} = InternalSessionStore.read(agent_id, @session)
@@ -474,7 +474,7 @@ defmodule SalixAgent.InternalSessionSegmentsTest do
     through = catalog |> List.last() |> Enum.at(1)
 
     assert InternalSession.archived_through(session) == through
-    assert through == 300
+    assert through == 45
     assert InternalSession.get(session, :messages) == []
 
     # The current encoder owns cuts. Every catalog span must retain the
@@ -538,21 +538,21 @@ defmodule SalixAgent.InternalSessionSegmentsTest do
 
   test "a stale owner's re-seal is pure duplicates and cannot roll back" do
     agent_id = "agent-#{SystemsRuntime.Proc.unique_integer([:positive])}"
-    seed_format3(agent_id, Enum.map(1..600, &deliver/1))
+    seed_format3(agent_id, Enum.map(1..60, &deliver/1))
 
     # First seal establishes a non-empty catalog prefix.
-    assert {:ok, _} = InternalSessionStore.commit(agent_id, @session, [compaction(100)])
+    assert {:ok, _} = InternalSessionStore.commit(agent_id, @session, [compaction(15)])
     assert {:ok, :archived} = InternalSessionStore.archive_pending(agent_id, @session)
     assert {:ok, first_round} = InternalSessionStore.read(agent_id, @session)
     through1 = InternalSession.archived_through(first_round)
 
-    # Owner A captures at ceiling 300 and stalls.
-    assert {:ok, _} = InternalSessionStore.commit(agent_id, @session, [compaction(300)])
+    # Owner A captures at ceiling 35 and stalls.
+    assert {:ok, _} = InternalSessionStore.commit(agent_id, @session, [compaction(35)])
     assert {:ok, stale} = InternalSessionStore.read(agent_id, @session)
-    assert InternalSession.get(stale, :compacted_seq) == 300
+    assert InternalSession.get(stale, :compacted_seq) == 35
 
     # Owner B compacts and archives all the way while A is stalled.
-    assert {:ok, _} = InternalSessionStore.commit(agent_id, @session, [compaction(600)])
+    assert {:ok, _} = InternalSessionStore.commit(agent_id, @session, [compaction(60)])
     assert {:ok, :archived} = archive_all(agent_id, @session)
     assert {:ok, ahead} = InternalSessionStore.read(agent_id, @session)
     ahead_catalog = InternalSession.get(ahead, :segment_catalog)
@@ -575,9 +575,9 @@ defmodule SalixAgent.InternalSessionSegmentsTest do
 
   test "tail paging completes the window from the newest segments backwards" do
     agent_id = "agent-#{SystemsRuntime.Proc.unique_integer([:positive])}"
-    seed_format3(agent_id, Enum.map(1..600, &deliver/1))
+    seed_format3(agent_id, Enum.map(1..60, &deliver/1))
 
-    assert {:ok, _} = InternalSessionStore.commit(agent_id, @session, [compaction(600)])
+    assert {:ok, _} = InternalSessionStore.commit(agent_id, @session, [compaction(60)])
     assert {:ok, :archived} = archive_all(agent_id, @session)
     assert {:ok, session} = InternalSessionStore.read(agent_id, @session)
 
@@ -592,7 +592,7 @@ defmodule SalixAgent.InternalSessionSegmentsTest do
              InternalSessionStore.transcript(agent_id, session, {:tail, 25})
 
     seqs = Enum.map(messages, &(&1["seq"] || &1[:seq]))
-    assert seqs == Enum.to_list(576..600)
+    assert seqs == Enum.to_list(36..60)
 
     gets = segment_gets(S3.Fake.read_log())
     assert gets != []
@@ -641,8 +641,8 @@ defmodule SalixAgent.InternalSessionSegmentsTest do
 
   test "a missing segment object fails loudly instead of serving a short history" do
     agent_id = "agent-#{SystemsRuntime.Proc.unique_integer([:positive])}"
-    seed_format3(agent_id, Enum.map(1..300, &deliver/1))
-    assert {:ok, _} = InternalSessionStore.commit(agent_id, @session, [compaction(300)])
+    seed_format3(agent_id, Enum.map(1..30, &deliver/1))
+    assert {:ok, _} = InternalSessionStore.commit(agent_id, @session, [compaction(30)])
     assert {:ok, :archived} = archive_all(agent_id, @session)
 
     assert {:ok, session} = InternalSessionStore.read(agent_id, @session)

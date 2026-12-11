@@ -21,6 +21,7 @@ import "comma_net"
 import "comma_protocol"
 import "comma_store"
 import "json"
+import "proc"
 import "signals"
 import "ui"
 
@@ -141,7 +142,7 @@ pub fn smoke_host(w : World, mark : (String) -> Unit, failures : Array[String], 
   // The desk worker: what it keeps, read back; the reset removes the desktop's files and only those.
   let sites = comma_host::SitePermissions::new()
   sites.change("https://meet.google.com", "microphone", comma_host::SiteChoice::Allow)
-  let prefs = DeskPrefs::{ ..default_desk_prefs(), awake_while_working: true, in_menu_bar: false }
+  let prefs = DeskPrefs::{ ..default_desk_prefs(), in_menu_bar: false }
   desk_step(w, DeskCmd::Save(dir + "/site-permissions.json", sites.to_json()), fn(_e : DeskEv) { () })
   desk_step(w, DeskCmd::Save(dir + "/desktop-prefs.json", prefs.to_json()), fn(_e : DeskEv) { () })
   desk_step(w, DeskCmd::Load(dir), fn(e : DeskEv) {
@@ -183,7 +184,7 @@ pub fn smoke_host(w : World, mark : (String) -> Unit, failures : Array[String], 
     write_script(w, bin + "/dns-sd", "case \"$1\" in -B) echo '10:00:00.100  Add        2   4 local.               _comma-nearby._tcp.  Lin'\"'\"'s Mac';; -L) echo \"$2._comma-nearby._tcp.local. can be reached at lin.local.:48123 (interface 4)\"; echo ' id=r-1 airDrop=ad-9';; esac\n")
   }
   let path = bin + (if posix { ":" } else { ";" }) + env_get(w, "PATH").unwrap_or("")
-  desk_step(w, DeskCmd::Probe("", "", path, dir), fn(e : DeskEv) {
+  desk_step(w, DeskCmd::Probe("", "", path, dir, false), fn(e : DeskEv) {
     match e {
       DeskEv::Probed(helpers, synch) => {
         let items = match json::parse(helpers) {
@@ -216,6 +217,26 @@ pub fn smoke_host(w : World, mark : (String) -> Unit, failures : Array[String], 
       _ => failures.push("the probe did not answer")
     }
   })
+  // (the start's probe of a daemon whose status does not answer: given up within the 5 s every status probe has, the
+  // desk worker free again, the daemon said unavailable)
+  if posix {
+    write_script(w, bin + "/synch", "if [ \"$3\" = daemon ] && [ \"$4\" = status ]; then sleep 8; echo 'daemon running (smoke)'; exit 0; fi\nexit 2\n")
+    let slow_t0 = clock_monotonic_us()
+    let mut slow_said = ""
+    desk_step(w, DeskCmd::Probe("", "", path, dir, false), fn(e : DeskEv) {
+      match e {
+        DeskEv::Probed(_, synch) => slow_said = synch
+        _ => ()
+      }
+    })
+    let slow_ms = (clock_monotonic_us() - slow_t0) / 1000L
+    if slow_ms < 7000L && slow_said.contains("\"unavailable\"") && slow_said.contains("synch daemon status timed out") {
+      mark("synch_probe_status_bounded")
+    } else {
+      failures.push("the start's synch probe was not bounded: " + slow_ms.to_string() + " ms, " + slow_said)
+    }
+    write_script(w, bin + "/synch", "if [ \"$3\" = daemon ] && [ \"$4\" = status ]; then echo 'daemon running (smoke)'; exit 0; fi\nexit 2\n")
+  }
   if posix {
     desk_step(w, DeskCmd::Rpc(bin + "/MacAppsHost", ["serve"].to_imm(), "tools/list", "{}"), fn(e : DeskEv) {
       match e {
@@ -525,6 +546,9 @@ pub fn smoke_host(w : World, mark : (String) -> Unit, failures : Array[String], 
   }
   smoke_chat_large_upload_and_fit_path(w, dir, mark, failures)
   smoke_synchronicity_local_drive(w, dir, mark, failures)
+  smoke_synch_life_real(w, dir, mark, failures)
+  smoke_synch_held(w, dir, mark, failures)
+  smoke_synch_mcp(w, dir, mark, failures)
   // (nothing left behind: the files, then their folders)
   let gone : Array[String] = []
   let _ = remove_tree(w, dir, gone)
@@ -1040,6 +1064,303 @@ fn smoke_chat_large_upload_and_fit_path(w : World, dir : String, mark : (String)
   }
 }
 
+// The local Drive node's life with the real `synch` (COMMA_REAL_SYNCH_BIN, the release the package ships; Windows
+// included), through the synch worker thread as main.pion runs it: a cold data directory initialised, its daemon
+// started and the node ready on `Start` (then read by a `synch` of its own: running, its origin, the default folder
+// published), the daemon stopped by the close (`daemon status` saying so in words, not a probe that failed); a run
+// without `Start` (what a second launch handing over does) leaves the daemon that runs alone: the same node after it.
+// Two real app processes are not run here.
+// (the daemon's pid as `synch daemon start` says it: `daemon started (pid 1234)`; 0 when it does not)
+fn synch_started_pid(out : String) -> Int {
+  let parts = out.split("(pid ")
+  if parts.length() < 2 {
+    return 0
+  }
+  // (every digit up to the closing parenthesis, a positive Int: anything else is no pid, and the smoke fails)
+  let rest = parts[1].to_string()
+  let mut end = 0
+  while end < rest.length() && rest.code_unit_at(end) >= 0x30 && rest.code_unit_at(end) <= 0x39 {
+    end = end + 1
+  }
+  if end == 0 || end > 10 || end >= rest.length() || rest.code_unit_at(end) != 0x29 {
+    return 0
+  }
+  match rest.slice(0, end).to_int64() {
+    Some(n) if n > 0L && n <= 2147483647L => n.to_int()
+    _ => 0
+  }
+}
+
+// The Drive node held this launch (electron_handoff.pion `handoff_views`): every command answered at the worker's door,
+// synchronicity_host.pion `synch_held_step`. A saved space whose folder is gone, then held: configured, started, shown,
+// the space renamed, restarted, closed. Its folder not made again, the settings as they were, nothing else in the data
+// directory (no daemon ran on it: with COMMA_REAL_SYNCH_BIN, the real program given), the reason said, the rename
+// refused with it; then a launch not held makes the folder the usual way.
+fn smoke_synch_held(w : World, dir : String, mark : (String) -> Unit, failures : Array[String]) -> Unit {
+  let sep = if desktop_os() == DesktopOs::Windows { "\\" } else { "/" }
+  let base = dir + sep + "synch-held"
+  let data = base + sep + "node"
+  let gone_root = base + sep + "Gone Drive"
+  let _ = fs_mkdir_p(w, data)
+  let settings = comma_protocol::encode(json::Json::obj([
+    ("nextSpaceSeq", json::Json::Int(2L)),
+    ("spaces", json::Json::obj([("space-1", json::Json::obj([("label", json::Json::Str("Gone")), ("rootPath", json::Json::Str(gone_root)), ("autoAdopt", json::Json::Bool(true))]))])),
+  ]))
+  let settings_path = data + sep + SYNCH_SETTINGS_FILE
+  let _ = fs_write_atomic(settings_path, settings, mode_0600=false)
+  let real = env_get(w, "COMMA_REAL_SYNCH_BIN").unwrap_or("")
+  let st = SynchWorkerState::new()
+  let notices : Array[String] = []
+  let emit = fn(ev : SynchEv) {
+    match ev {
+      SynchEv::Notice(ok, m) => if !ok { notices.push(m) }
+      _ => ()
+    }
+  }
+  let why = "deferred:synch-held"
+  for cmd in [SynchCmd::Hold(why), SynchCmd::Configure(data, "", real), SynchCmd::Start, SynchCmd::Seen(true), SynchCmd::RenameSpace("space-1", "Renamed"), SynchCmd::Restart, SynchCmd::EnsureStarted, SynchCmd::Close] {
+    synch_worker_step(w, st, cmd, emit)
+  }
+  let left = fs_list_dir(w, data)
+  let kept = fs_read(w, settings_path).unwrap_or("") == settings
+  // (Rename, the tray's restart and Drive's Try again each answered with the hold)
+  if fs_exists(w, gone_root) || !kept || left.length() != 1 || st.node_status != "unavailable" || st.node_reason != why || !notices.contains(why) || notices.length() < 3 {
+    failures.push("synch_held: folder_made=" + fs_exists(w, gone_root).to_string() + " settings_kept=" + kept.to_string() + " entries=" + left.length().to_string() + " status=" + st.node_status + " reason=" + st.node_reason + " notices=" + notices.length().to_string())
+    return
+  }
+  // (not held: the usual way, the saved space's folder made as it was)
+  let st2 = SynchWorkerState::new()
+  synch_worker_step(w, st2, SynchCmd::Configure(data, "", ""), fn(_ev : SynchEv) { () })
+  if !fs_exists(w, gone_root) {
+    failures.push("synch_held: not held, the saved space's folder was not made")
+    return
+  }
+  mark("synch_held")
+}
+
+// The node's listing child (`synch mcp`, synch_list.pion) as it can fail: it ends, or closes its output, after the first
+// page; it never answers; the app closes. Each fails the listing (never a shorter list), within its deadline, and its
+// child is gone after. (POSIX: the stand-ins are sh; the real `synch mcp` on every OS is `smoke_synch_life_real`'s.)
+fn smoke_synch_mcp(w : World, dir : String, mark : (String) -> Unit, failures : Array[String]) -> Unit {
+  if desktop_os() == DesktopOs::Windows {
+    return
+  }
+  let base = dir + "/synch-mcp"
+  let _ = fs_mkdir_p(w, base)
+  // (answers `initialize`, then the first `synch_list` with a page that has more behind it; then `$1`; its pid kept)
+  let head = "echo $$ > \"$0.pid\"\n" +
+    "read -r L; ID=$(printf '%s' \"$L\" | sed -n 's/.*\"id\":\\([0-9][0-9]*\\).*/\\1/p')\n" +
+    "printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{}}\\n' \"$ID\"\n" +
+    "read -r L\n"
+  let page = "read -r L; ID=$(printf '%s' \"$L\" | sed -n 's/.*\"id\":\\([0-9][0-9]*\\).*/\\1/p')\n" +
+    "printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"isError\":false,\"structuredContent\":{\"entries\":[{\"kind\":\"file\",\"path\":\"a.md\",\"size\":1,\"versions\":1,\"mtime_ns\":1,\"origin\":\"key:a\"}],\"next_cursor\":\"a.md\"}}}\\n' \"$ID\"\n"
+  let cases : Array[(String, String, Int64, Bool, String)] = [
+    ("exits", head + page + "exit 0\n", 5000L, false, "list failed for drive: exited"),
+    ("closes-output", head + page + "exec 1>&-\nexec sleep 30\n", 5000L, false, "list failed for drive: exited"),
+    ("silent", head + "exec sleep 30\n", 500L, false, "list failed for drive: timed out"),
+    ("app-closes", head + page + "exec sleep 30\n", 5000L, true, "list failed: closed"),
+  ]
+  for c in cases {
+    let (name, body, timeout, closing, want) = c
+    let bin = base + "/" + name
+    write_script(w, bin, body)
+    let abort = AtomicInt::new(if closing { 1 } else { 0 })
+    let t0 = clock_now_ms(w)
+    let r = synch_mcp_list(w, bin, base, ["drive"], "newest", false, timeout, abort)
+    let took = clock_now_ms(w) - t0
+    let pid = fs_read(w, bin + ".pid").unwrap_or("").trim().to_string()
+    // (the child gone: no process answers to its pid)
+    let alive = pid != "" && proc_exec_capture(w, ["/bin/sh", "-c", "kill -0 " + pid + " 2>/dev/null && echo alive || true"]).unwrap_or("").contains("alive")
+    if r != Err(want) || took > timeout + 3000L || alive {
+      failures.push("synch_mcp_" + name + ": got=" + (match r { Ok(_) => "a list"; Err(e) => e }) + " took_ms=" + took.to_string() + " child_alive=" + alive.to_string())
+      return
+    }
+  }
+  mark("synch_mcp_fails_whole")
+  // (the `initialize` answer and a whole notification after it in one write, then the page answered: the notification
+  // passed over, the page's answer taken, the listing whole)
+  let two_lines = "echo $$ > \"$0.pid\"\n" +
+    "read -r L; ID=$(printf '%s' \"$L\" | sed -n 's/.*\"id\":\\([0-9][0-9]*\\).*/\\1/p')\n" +
+    "printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{}}\\n{\"jsonrpc\":\"2.0\",\"method\":\"notifications/message\",\"params\":{\"level\":\"info\",\"data\":\"up\"}}\\n' \"$ID\"\n" +
+    "read -r L\n" +
+    "read -r L; ID=$(printf '%s' \"$L\" | sed -n 's/.*\"id\":\\([0-9][0-9]*\\).*/\\1/p')\n" +
+    "printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"isError\":false,\"structuredContent\":{\"entries\":[{\"kind\":\"file\",\"path\":\"a.md\",\"size\":1,\"versions\":1,\"mtime_ns\":1,\"origin\":\"key:a\"}],\"next_cursor\":null}}}\\n' \"$ID\"\n" +
+    "read -r L\n"
+  let two_bin = base + "/two-lines"
+  write_script(w, two_bin, two_lines)
+  let r = synch_mcp_list(w, two_bin, base, ["drive"], "newest", false, 5000L, AtomicInt::new(0))
+  match r {
+    Ok(listed) if listed.length() == 1 && listed[0].1.length() == 1 && listed[0].1[0].rel_path == "a.md" => ()
+    _ => {
+      failures.push("synch_mcp_two_lines: got=" + (match r { Ok(_) => "another list"; Err(e) => e }))
+      return
+    }
+  }
+  mark("synch_mcp_two_lines")
+}
+
+fn smoke_synch_life_real(w : World, dir : String, mark : (String) -> Unit, failures : Array[String]) -> Unit {
+  let real_bin = env_get(w, "COMMA_REAL_SYNCH_BIN").unwrap_or("")
+  if real_bin == "" {
+    return
+  }
+  if !fs_exists(w, real_bin) || fs_is_dir(w, real_bin) {
+    failures.push("synch_life_real: COMMA_REAL_SYNCH_BIN names no file: " + real_bin)
+    return
+  }
+  let sep = if desktop_os() == DesktopOs::Windows { "\\" } else { "/" }
+  let node = dir + sep + "synch-life-real" + sep + "node"
+  let root = dir + sep + "synch-life-real" + sep + "Comma Drive"
+  let _ = fs_mkdir_p(w, root)
+  // (a file in the default folder, for the node's listing through `synch mcp`)
+  let _ = fs_write(w, root + sep + "hello.md", "hi")
+  let cli = fn(args : Array[String]) -> SynchRun { synch_cli_bounded(w, real_bin, node, args, SYNCH_STATUS_TIMEOUT_MS * 2L, None) }
+  // (the daemon says it runs: 0; says it does not, in its words: 1; anything else (no answer, an error): -1)
+  let daemon_state = fn() -> Int {
+    let r = cli(["daemon", "status"])
+    if r.timed_out || r.aborted {
+      -1
+    } else if r.code == 0 {
+      0
+    } else if r.code == 1 && r.detail().contains("no daemon is running for") {
+      1
+    } else {
+      -1
+    }
+  }
+  // (who the running node is: its origin and the addresses this daemon listens on, a new port each start)
+  let identity = fn() -> String {
+    let r = cli(["id"])
+    if r.code != 0 {
+      return ""
+    }
+    let lines : Array[String] = []
+    for l in r.out.split("\n") {
+      let t = l.trim().to_string()
+      if t.starts_with("origin:") || t.starts_with("address:") {
+        lines.push(t)
+      }
+    }
+    lines.join(" | ")
+  }
+  // (one run of the app: Configure, `Start` when `start`, until the node settles (60 s at most); `while_up` with the
+  // node as it is; then the close, timed)
+  let run_app = fn(start : Bool, while_up : () -> String) -> (String, String, String, Int64, Int64) {
+    let link = SynchLink::new()
+    let abort = AtomicInt::new(0)
+    let mut last = ""
+    let mut settled = ""
+    let mut seen = ""
+    let mut close_ms = 0L
+    scope(w, fn(sc : Scope) -> Unit {
+      spawn(sc, fn() -> Unit { synch_run_loop(w, SynchWorkerState::new(abort~), link) })
+      link.send(SynchCmd::Configure(node, root, real_bin))
+      if start {
+        link.send(SynchCmd::Start)
+      }
+      let until = clock_now_ms(w) + 60000L
+      while start && settled == "" && clock_now_ms(w) < until {
+        let _ = link.events.drain_raw(fn(ev : SynchEv) {
+          match ev {
+            SynchEv::Snapshot(raw) => {
+              last = raw
+              if raw.contains("\"status\":\"ready\"") {
+                settled = "ready"
+              } else if raw.contains("\"status\":\"error\"") || raw.contains("\"status\":\"unavailable\"") {
+                settled = "failed"
+              }
+            }
+            _ => ()
+          }
+        })
+        sleep_ms(w, 50)
+      }
+      seen = while_up()
+      close_ms = clock_now_ms(w)
+      link.close(abort)
+    })
+    (settled, last, seen, close_ms, clock_now_ms(w) - close_ms)
+  }
+  let (settled, last, seen, t_close, close_ms) = run_app(true, fn() -> String {
+    let src = cli(["source", "ls"])
+    let published = src.code == 0 && published_source_path(src.out, SYNCH_DEFAULT_SPACE) is Some(_)
+    // (the file listed through one `synch mcp` child with its time, its full content root and its origin: the
+    // daemon publishes in the background, so asked again for up to 20 s)
+    let mut listed = "none"
+    let list_until = clock_now_ms(w) + 20000L
+    while listed != "ok" && clock_now_ms(w) < list_until {
+      match synch_mcp_list(w, real_bin, node, [SYNCH_DEFAULT_SPACE], "newest", false, SYNCH_MCP_CALL_TIMEOUT_MS, AtomicInt::new(0)) {
+        Ok(l) => {
+          for e in l[0].1 {
+            if e.rel_path == "hello.md" {
+              listed = if e.modified_ms > 0L && e.root.length() == 64 && e.origin.starts_with("key:") { "ok" } else { "partial:" + e.modified_ms.to_string() + "/" + e.root.length().to_string() + "/" + e.origin }
+            }
+          }
+        }
+        Err(e) => listed = e
+      }
+      if listed != "ok" {
+        sleep_ms(w, 200)
+      }
+    }
+    "state=" + daemon_state().to_string() + " id=" + identity() + " published=" + published.to_string() + " listed=" + listed
+  })
+  // (stopped: the daemon says so within 10 s of the close)
+  let mut state = daemon_state()
+  let stop_until = clock_now_ms(w) + 10000L
+  while state != 1 && clock_now_ms(w) < stop_until {
+    sleep_ms(w, 50)
+    state = daemon_state()
+  }
+  let stopped_after = clock_now_ms(w)
+  let up_ok = seen.contains("state=0") && seen.contains("origin: key:") && seen.contains("published=true") && seen.contains("listed=ok")
+  if settled != "ready" || !up_ok || state != 1 || close_ms > SYNCH_STOP_TIMEOUT_MS + 2000L {
+    // (a daemon the close left running is stopped here, never left to whoever runs next)
+    if state != 1 {
+      let _ = cli(["daemon", "stop"])
+    }
+    failures.push("synch_life_real: settled=" + settled + " while_up=" + seen + " state_after_close=" + state.to_string() + " close_ms=" + close_ms.to_string() + " last=" + last)
+    return
+  }
+  // (a second launch while the first runs: the daemon started again once the one stopped above has let the data
+  // directory go (`daemon stop` answers before it drains), read by a `synch` of its own before and after the run)
+  let mut up = cli(["daemon", "start"])
+  let up_until = clock_now_ms(w) + 10000L
+  while up.code != 0 && synch_lifecycle_busy(up.detail()) && clock_now_ms(w) < up_until {
+    sleep_ms(w, 100)
+    up = cli(["daemon", "start"])
+  }
+  // (the first run's daemon is gone: this start took the data directory's `lifecycle.lock` it held to its exit)
+  let pid = synch_started_pid(up.out)
+  let before = identity()
+  let before_state = daemon_state()
+  let (_, _, _, _, _) = run_app(false, fn() { "" })
+  let after = identity()
+  let after_state = daemon_state()
+  // (the daemon this run started is stopped and its process waited for, whatever was found above: `daemon stop`
+  // answers before the daemon drains, and `daemon status` says none runs while it still holds its database)
+  let down = cli(["daemon", "stop"])
+  let gone = if pid <= 0 {
+    "no pid in: " + up.out
+  } else {
+    match proc::pid_wait_exit(w, pid, SYNCH_STOP_TIMEOUT_MS.to_int()) {
+      Ok(true) => ""
+      Ok(false) => "pid " + pid.to_string() + " still runs " + SYNCH_STOP_TIMEOUT_MS.to_string() + " ms after daemon stop"
+      Err(e) => "pid " + pid.to_string() + ": " + e.to_string()
+    }
+  }
+  if up.code != 0 || before_state != 0 || before == "" || after_state != 0 || after != before {
+    failures.push("synch_life_real_second_launch: started=" + up.code.to_string() + " before=" + before_state.to_string() + " " + before + " after=" + after_state.to_string() + " " + after + " " + up.detail())
+    return
+  }
+  if down.code != 0 || gone != "" {
+    failures.push("synch_life_real_stopped: daemon stop exited " + down.code.to_string() + " " + down.detail() + "; " + gone)
+    return
+  }
+  mark("synch_life_real")
+  mark("synch_life_real_timing: close_ms=" + close_ms.to_string() + " stopped_within_ms=" + (stopped_after - t_close).to_string())
+}
+
 fn smoke_synchronicity_local_drive(w : World, dir : String, mark : (String) -> Unit, failures : Array[String]) -> Unit {
   if desktop_os() == DesktopOs::Windows {
     mark("synchronicity_local_drive_e2e")
@@ -1090,11 +1411,12 @@ fn smoke_synchronicity_local_drive(w : World, dir : String, mark : (String) -> U
     "if [ \"${1:-}\" = \"--data-dir\" ]; then DATA_DIR=\"$2\"; shift 2; fi\n" +
     "CMD=\"${1:-}\"; SUB=\"${2:-}\"; ARG3=\"${3:-}\"; ARG4=\"${4:-}\"\n" +
     "echo \"$CMD $SUB $ARG3 $ARG4\" >> \"$DATA_DIR/cli.log\"\n" +
+    "if [ \"$CMD\" = \"init\" ]; then touch \"$DATA_DIR/synchronicity.db\"; echo \"initialized\"; exit 0; fi\n" +
     "if [ \"$CMD\" = \"daemon\" ]; then\n" +
     "  case \"$SUB\" in\n" +
     "    stop) rm -f \"$DATA_DIR/control.sock\"; echo \"daemon stopped\"; exit 0 ;;\n" +
-    "    start) touch \"$DATA_DIR/control.sock\"; rm -f \"$DATA_DIR/offline\"; echo \"daemon started\"; exit 0 ;;\n" +
-    "    status) ;;\n" +
+    "    start) touch \"$DATA_DIR/control.sock\"; [ -f \"$DATA_DIR/control.token\" ] || printf '%032d' 0 > \"$DATA_DIR/control.token\"; rm -f \"$DATA_DIR/offline\"; echo \"daemon started\"; exit 0 ;;\n" +
+    "    status) if [ -f \"$DATA_DIR/slow_status\" ]; then sleep 8; fi ;;\n" +
     "    *) echo \"error: unrecognized subcommand '$SUB'\" >&2; exit 2 ;;\n" +
     "  esac\n" +
     "fi\n" +
@@ -1106,6 +1428,7 @@ fn smoke_synchronicity_local_drive(w : World, dir : String, mark : (String) -> U
     "if [ \"$TOK_LEN\" != \"32\" ]; then echo \"invalid control token\" >&2; exit 1; fi\n" +
     "case \"$CMD\" in\n" +
     "  daemon) echo \"daemon running (pid 999)\" ;;\n" +
+    "  domain) echo \"ok\" ;;\n" +
     "  id) printf 'origin: key:mac-local\\nnamed by: local.comma\\n' ;;\n" +
     "  peer)\n" +
     "    if [ \"$SUB\" != \"ls\" ]; then echo \"error: unrecognized subcommand '$SUB'\" >&2; exit 2; fi\n" +
@@ -1150,44 +1473,39 @@ fn smoke_synchronicity_local_drive(w : World, dir : String, mark : (String) -> U
     "    if [ \"$REF\" = \"comma-drive/conflict.md\" ]; then touch \"$DATA_DIR/resolved_conflict\"; fi\n" +
     "    echo \"adopted $REF\"\n" +
     "    ;;\n" +
-    "  ls)\n" +
-    "    if [ -f \"$DATA_DIR/fail_ls\" ]; then echo \"ls failed\" >&2; exit 1; fi\n" +
-    "    TARGET=\"\"\n" +
-    "    SHOW_ALL=0\n" +
-    "    shift 1\n" +
-    "    while [ \"$#\" -gt 0 ]; do\n" +
-    "      case \"$1\" in\n" +
-    "        --all) SHOW_ALL=1; shift 1 ;;\n" +
-    "        -*) echo \"error: unexpected argument '$1' found\" >&2; exit 2 ;;\n" +
-    "        *) TARGET=\"$1\"; shift 1 ;;\n" +
-    "      esac\n" +
-    "    done\n" +
+    "  mcp)\n" +
+    "    # synch mcp: the node's MCP server on stdio (synch v0.1.20): `initialize`, then `synch_list` pages; each list call logged\n" +
+    "    if [ -f \"$DATA_DIR/fail_ls\" ]; then echo \"mcp failed\" >&2; exit 1; fi\n" +
     "    CV=2; if [ -f \"$DATA_DIR/resolved_conflict\" ]; then CV=1; fi\n" +
-    "    MARK=\"\"; if [ \"$CV\" -gt 1 ]; then MARK=\"  ⑂$CV\"; fi\n" +
-    "    if [ \"$TARGET\" = \"key:studio-peer:comma-drive\" ]; then\n" +
-    "      printf '%12d  %-8s  %s\\n%12d  %-8s  %s\\n' 144 file conflict.md 88 file peer-only.md\n" +
-    "    elif [ \"$TARGET\" = \"comma-drive\" ]; then\n" +
-    "      if [ ! -f \"$DATA_DIR/sources.tsv\" ] || ! grep -q '^comma-drive[[:space:]]' \"$DATA_DIR/sources.tsv\"; then\n" +
-    "        echo \"no space comma-drive: not a local space, and no origin publishes one\" >&2; exit 1\n" +
+    "    ent() { printf '{\"kind\":\"file\",\"path\":\"%s\",\"size\":%s,\"versions\":%s,\"mtime_ns\":1796979675746504900,\"origin\":\"%s\",\"content_root\":\"%s\",\"space\":\"x\",\"symlink_target\":null}' \"$1\" \"$2\" \"$3\" \"$4\" \"$5\"; }\n" +
+    "    R1=aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111\n" +
+    "    R2=bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222\n" +
+    "    while IFS= read -r L; do\n" +
+    "      ID=$(printf '%s' \"$L\" | sed -n 's/.*\"id\":\\([0-9][0-9]*\\).*/\\1/p')\n" +
+    "      [ -z \"$ID\" ] && continue\n" +
+    "      case \"$L\" in *'\"method\":\"initialize\"'*) printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{}}}\\n' \"$ID\"; continue ;; esac\n" +
+    "      SP=$(printf '%s' \"$L\" | sed -n 's/.*\"space\":\"\\([^\"]*\\)\".*/\\1/p')\n" +
+    "      POL=$(printf '%s' \"$L\" | sed -n 's/.*\"policy\":\"\\([^\"]*\\)\".*/\\1/p')\n" +
+    "      echo \"mcp-list $SP $POL\" >> \"$DATA_DIR/cli.log\"\n" +
+    "      if [ -f \"$DATA_DIR/cycle_cursor\" ] && [ \"$SP\" = \"comma-drive\" ]; then\n" +
+    "        CUR=$(printf '%s' \"$L\" | sed -n 's/.*\"cursor\":\"\\([^\"]*\\)\".*/\\1/p'); NX=x; if [ \"$CUR\" = x ]; then NX=y; fi\n" +
+    "        printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"content\":[],\"isError\":false,\"structuredContent\":{\"entries\":[],\"next_cursor\":\"%s\"}}}\\n' \"$ID\" \"$NX\"; continue\n" +
     "      fi\n" +
-    "      printf '%12d  %-8s  %s%s\\n' 120 file conflict.md \"$MARK\"\n" +
-    "      if [ \"$SHOW_ALL\" -eq 1 ]; then\n" +
-    "        printf '    %-18s %-8s %12d  seq %-6d %s\\n' aaaa1111 file 120 10 key:mac-local\n" +
-    "        if [ \"$CV\" -gt 1 ]; then printf '    %-18s %-8s %12d  seq %-6d %s\\n' bbbb2222 file 144 12 key:studio-peer; fi\n" +
+    "      E=\"\"\n" +
+    "      if [ \"$SP\" = \"comma-drive\" ] && [ \"$POL\" = \"origin=key:studio-peer\" ]; then\n" +
+    "        E=\"$(ent conflict.md 144 1 key:studio-peer $R2),$(ent peer-only.md 88 1 key:studio-peer $R2)\"\n" +
+    "      elif [ \"$SP\" = \"comma-drive\" ]; then\n" +
+    "        if [ ! -f \"$DATA_DIR/sources.tsv\" ] || ! grep -q '^comma-drive[[:space:]]' \"$DATA_DIR/sources.tsv\"; then\n" +
+    "          printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"content\":[],\"isError\":true,\"structuredContent\":{\"code\":\"not-found\"}}}\\n' \"$ID\"; continue\n" +
+    "        fi\n" +
+    "        E=\"$(ent conflict.md 120 $CV key:mac-local $R1),$(ent local-only.md 12 1 key:mac-local $R1),$(ent notes.txt 6 1 key:mac-local $R1)\"\n" +
+    "      elif [ \"$SP\" = \"local-bulk\" ]; then\n" +
+    "        i=0; while [ \"$i\" -lt 100 ]; do\n" +
+    "          X=$(ent \"f$(printf '%02d' \"$i\").txt\" 8 1 key:mac-local $R1); E=\"${E:+$E,}$X\"; i=$((i+1))\n" +
+    "        done\n" +
     "      fi\n" +
-    "      printf '%12d  %-8s  %s\\n' 12 file local-only.md\n" +
-    "      if [ \"$SHOW_ALL\" -eq 1 ]; then printf '    %-18s %-8s %12d  seq %-6d %s\\n' cccc3333 file 12 2 key:mac-local; fi\n" +
-    "      printf '%12d  %-8s  %s\\n' 6 file notes.txt\n" +
-    "      if [ \"$SHOW_ALL\" -eq 1 ]; then printf '    %-18s %-8s %12d  seq %-6d %s\\n' dddd4444 file 6 1 key:mac-local; fi\n" +
-    "    elif [ \"$TARGET\" = \"local-bulk\" ]; then\n" +
-    "      i=0; while [ \"$i\" -lt 100 ]; do\n" +
-    "        printf '%12d  %-8s  f%02d.txt\\n' 8 file \"$i\"\n" +
-    "        if [ \"$SHOW_ALL\" -eq 1 ]; then printf '    %-18s %-8s %12d  seq %-6d %s\\n' eeee0000 file 8 1 key:mac-local; fi\n" +
-    "        i=$((i+1))\n" +
-    "      done\n" +
-    "    else\n" +
-    "      echo \"\"\n" +
-    "    fi\n" +
+    "      printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"content\":[],\"isError\":false,\"structuredContent\":{\"entries\":[%s],\"next_cursor\":null}}}\\n' \"$ID\" \"$E\"\n" +
+    "    done\n" +
     "    ;;\n" +
     "  status)\n" +
     "    if [ \"$SUB\" = \"comma-drive/conflict.md\" ] && [ ! -f \"$DATA_DIR/resolved_conflict\" ]; then\n" +
@@ -1202,13 +1520,9 @@ fn smoke_synchronicity_local_drive(w : World, dir : String, mark : (String) -> U
     failures.push("synchronicity_local_drive_e2e: failed to create fake synch CLI")
     return
   }
-  // R3-1 + R4-1: Strict CLI rejects invalid `adopt-path` and `ls --select` with non-zero exit code.
+  // R3-1: Strict CLI rejects an invalid `adopt-path` with a non-zero exit code.
   if synch_cli_exec(w, synch_bin, data_dir, ["adopt-path", "comma-drive/conflict.md"]) is Ok(_) {
     failures.push("synchronicity_e2e_r3_strict_cli: fake synch accepted invalid adopt-path subcommand")
-    return
-  }
-  if synch_cli_exec(w, synch_bin, data_dir, ["ls", "--select", "newest", "comma-drive"]) is Ok(_) {
-    failures.push("synchronicity_e2e_r4_strict_ls: fake synch accepted invalid ls --select flag")
     return
   }
   // Create symlinks inside local_root to test OS-level anti-symlink traversal boundary.
@@ -1222,13 +1536,15 @@ fn smoke_synchronicity_local_drive(w : World, dir : String, mark : (String) -> U
   let demo = comma_bridge::DemoApp::new(host_info(comma_protocol::CommaChannel::Staging, 7L), comma_bridge::apply_settings)
   let bridge = comma_bridge::Bridge::new(demo.ports(fn(_u : String) { () }, platform_now(), false))
   let m = bridge.model
+  // (a person's own workspace, which may use this computer's Drive: the bridge starts with none until the core says)
+  let _ = m.dispatch(comma_app_state::AppAction::WorkspaceKind(false, true))
   let remote_space = comma_app_state::DriveSpace::{ id: "remote-tasks", name: "Task Files", remote: true, synced: false, writable: false }
   let remote_file = comma_app_state::DriveFile::{
     id: "rf-1", space: "remote-tasks", path: [], name: "brief.pdf", folder: false,
     size: 4096L, modified_ms: 1000L, versions: 1, kind: comma_app_state::FileKind::KindPdf, body: "",
   }
   let _ = m.dispatch(comma_app_state::AppAction::DriveLoaded([remote_space], [remote_file]))
-  let (worker, _ctx) : (ui::Worker[SynchCmd, SynchEv], ui::WorkerCtx[SynchCmd, SynchEv]) = ui::Worker::pair()
+  let worker = SynchLink::new()
   let host = SynchHost::{ bridge, worker, local_root }
   let st = SynchWorkerState::new()
   let notices : Array[(Bool, String)] = []
@@ -1240,9 +1556,10 @@ fn smoke_synchronicity_local_drive(w : World, dir : String, mark : (String) -> U
     host.on_event(ev)
   }
 
-  // 1. Configure with real `synch` CLI: verify NodeReady, real multi-device list, real 2-version badge from `ls`,
+  // 1. Configure with real `synch` CLI: verify NodeReady, real multi-device list, real 2-version badge from `synch_list`,
   // ZERO `synch status` calls during refresh (O(1)), and remote files preserved!
   synch_worker_step(w, st, SynchCmd::Configure(data_dir, local_root, synch_bin), emit)
+  synch_worker_step(w, st, SynchCmd::Start, emit)
   let loc1 = signals::untracked(fn() { m.ui.drive_local.get() })
   let mut remote_kept = false
   let mut conflict_versions_ok = false
@@ -1254,31 +1571,35 @@ fn smoke_synchronicity_local_drive(w : World, dir : String, mark : (String) -> U
     if f.id == "synch:comma-drive:conflict.md" && f.versions == 2 && f.size == 120L {
       conflict_versions_ok = true
     }
-    if f.id == "synch:comma-drive:notes.txt" && f.name == "notes.txt" && f.size == 6L && f.versions == 1 {
+    if f.id == "synch:comma-drive:notes.txt" && f.name == "notes.txt" && f.size == 6L && f.versions == 1 && f.modified_ms == 1796979675746L {
       notes_3col_ok = true
     }
   }
+  // (what the node said of notes.txt: its origin and full content root, with the file)
+  let notes_said_ok = m.local_node_said.get().get("synch:comma-drive:notes.txt") == Some(("key:mac-local", "aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111"))
   let cli_after_init = fs_read(w, data_dir + "/cli.log").unwrap_or("")
-  let used_ls_all = cli_after_init.contains("ls --all comma-drive")
+  let used_ls_all = cli_after_init.contains("mcp-list comma-drive newest")
   let registered_default_source = cli_after_init.contains("source ls") &&
     cli_after_init.contains("source add comma-drive " + local_root) &&
     cli_after_init.contains("source scan comma-drive")
   let zero_status_on_refresh = !cli_after_init.contains("\nstatus ") && !cli_after_init.starts_with("status ")
   let devices_ok = loc1.node == comma_app_state::DriveNodeStatus::NodeReady && loc1.devices.length() == 2
-  if !remote_kept || !conflict_versions_ok || !notes_3col_ok || !devices_ok || !zero_status_on_refresh || !used_ls_all || !registered_default_source {
-    failures.push("synchronicity_e2e_1_init: remote=" + remote_kept.to_string() + " conflict_v=" + conflict_versions_ok.to_string() + " notes3=" + notes_3col_ok.to_string() + " devices=" + devices_ok.to_string() + " zero_status=" + zero_status_on_refresh.to_string() + " ls_all=" + used_ls_all.to_string() + " reg_src=" + registered_default_source.to_string())
+  if !remote_kept || !conflict_versions_ok || !notes_3col_ok || !notes_said_ok || !devices_ok || !zero_status_on_refresh || !used_ls_all || !registered_default_source {
+    failures.push("synchronicity_e2e_1_init: remote=" + remote_kept.to_string() + " conflict_v=" + conflict_versions_ok.to_string() + " notes3=" + notes_3col_ok.to_string() + " notes_said=" + notes_said_ok.to_string() + " devices=" + devices_ok.to_string() + " zero_status=" + zero_status_on_refresh.to_string() + " ls_all=" + used_ls_all.to_string() + " reg_src=" + registered_default_source.to_string())
     return
   }
 
-  // R3-2 + R4-1: Device (`origin`) uses `synch ls <origin>:<space>`, `strict` uses `synch ls <space>` + omits conflicts,
-  // and `synch ls` failure sets `NodeError` fail-closed (never swallowed)!
+  // R3-2 + R4-1: Device (`origin`) lists with the policy `origin=<id>`, `strict` lists `newest` and omits conflicts,
+  // and a listing that fails sets `NodeError` fail-closed (never swallowed), what was listed before kept with what was
+  // said of it!
   synch_worker_step(w, st, SynchCmd::SetView("key:studio-peer", "newest"), emit)
   let mut saw_peer_only = false
   for f in signals::untracked(fn() { m.files.get() }) {
     if f.id == "synch:comma-drive:peer-only.md" { saw_peer_only = true }
   }
   let cli_peer_ls = fs_read(w, data_dir + "/cli.log").unwrap_or("")
-  let used_origin_prefix = cli_peer_ls.contains("ls key:studio-peer:comma-drive")
+  let used_origin_prefix = cli_peer_ls.contains("mcp-list comma-drive origin=key:studio-peer")
+  let peer_said_ok = m.local_node_said.get().get("synch:comma-drive:peer-only.md") == Some(("key:studio-peer", "bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222"))
   synch_worker_step(w, st, SynchCmd::SetView("key:mac-local", "strict"), emit)
   let mut strict_omitted_conflict = true
   for f in signals::untracked(fn() { m.files.get() }) {
@@ -1291,11 +1612,31 @@ fn smoke_synchronicity_local_drive(w : World, dir : String, mark : (String) -> U
     comma_app_state::DriveNodeStatus::NodeError(_) => true
     _ => false
   }
+  let mut kept_local_only = false
+  for f in signals::untracked(fn() { m.files.get() }) {
+    if f.id == "synch:comma-drive:local-only.md" { kept_local_only = true }
+  }
+  let fail_kept = kept_local_only && m.local_node_said.get().get("synch:comma-drive:local-only.md") is Some(_)
   let _ = fs_remove(w, data_dir + "/fail_ls")
   // Restore newest view on own device
   synch_worker_step(w, st, SynchCmd::SetView("key:mac-local", "newest"), emit)
-  if !saw_peer_only || !used_origin_prefix || !strict_omitted_conflict || !ls_fail_is_error {
-    failures.push("synchronicity_e2e_r4_ls_view_filter: peer_only=" + saw_peer_only.to_string() + " origin_prefix=" + used_origin_prefix.to_string() + " strict_omitted=" + strict_omitted_conflict.to_string() + " ls_fail_err=" + ls_fail_is_error.to_string())
+  // (empty pages whose cursors go round, x → y → x: the refresh fails at the first cursor seen again, the list and
+  // what was said of it kept)
+  let _ = fs_write(w, data_dir + "/cycle_cursor", "1")
+  synch_worker_step(w, st, SynchCmd::Refresh, emit)
+  let cycle_is_error = match signals::untracked(fn() { m.ui.drive_local.get().node }) {
+    comma_app_state::DriveNodeStatus::NodeError(_) => true
+    _ => false
+  }
+  let mut cycle_kept = false
+  for f in signals::untracked(fn() { m.files.get() }) {
+    if f.id == "synch:comma-drive:local-only.md" { cycle_kept = true }
+  }
+  let cycle_kept_said = cycle_kept && m.local_node_said.get().get("synch:comma-drive:local-only.md") is Some(_)
+  let _ = fs_remove(w, data_dir + "/cycle_cursor")
+  synch_worker_step(w, st, SynchCmd::Refresh, emit)
+  if !saw_peer_only || !used_origin_prefix || !peer_said_ok || !strict_omitted_conflict || !ls_fail_is_error || !fail_kept || !cycle_is_error || !cycle_kept_said {
+    failures.push("synchronicity_e2e_r4_ls_view_filter: peer_only=" + saw_peer_only.to_string() + " origin_prefix=" + used_origin_prefix.to_string() + " peer_said=" + peer_said_ok.to_string() + " fail_kept=" + fail_kept.to_string() + " strict_omitted=" + strict_omitted_conflict.to_string() + " ls_fail_err=" + ls_fail_is_error.to_string() + " cycle_err=" + cycle_is_error.to_string() + " cycle_kept=" + cycle_kept_said.to_string())
     return
   }
 
@@ -1372,6 +1713,36 @@ fn smoke_synchronicity_local_drive(w : World, dir : String, mark : (String) -> U
     return
   }
 
+  // 3a. Drive's Try again (`drive.restart`, Main's `ensureStarted`): a daemon that answers is left alone; one that went
+  // away is started again; neither is ever stopped (`SynchCmd::Restart` above is the tray's restart, not Drive's).
+  let _ = fs_write(w, data_dir + "/cli.log", "")
+  synch_worker_step(w, st, SynchCmd::EnsureStarted, emit)
+  let alive_log = fs_read(w, data_dir + "/cli.log").unwrap_or("")
+  let _ = synch_cli_exec(w, synch_bin, data_dir, ["daemon", "stop"])
+  let _ = fs_write(w, data_dir + "/cli.log", "")
+  synch_worker_step(w, st, SynchCmd::EnsureStarted, emit)
+  let gone_log = fs_read(w, data_dir + "/cli.log").unwrap_or("")
+  let gone_ready = signals::untracked(fn() { m.ui.drive_local.get() }).node == comma_app_state::DriveNodeStatus::NodeReady
+  if !alive_log.contains("daemon status") || alive_log.contains("daemon start") || alive_log.contains("daemon stop") ||
+    !gone_log.contains("daemon start") || gone_log.contains("daemon stop") || !gone_ready {
+    failures.push("synchronicity_e2e_3a_try_again: alive=" + alive_log + " gone=" + gone_log + " ready=" + gone_ready.to_string())
+    return
+  }
+
+  // 3b. A daemon whose status does not answer: Drive's read gives up on it within the 5 s every status probe has
+  // (`daemon_status`), says so, and is not held for the 8 s it would take.
+  let _ = fs_write(w, data_dir + "/slow_status", "1")
+  let slow_t0 = clock_now_ms(w)
+  synch_worker_step(w, st, SynchCmd::SetView(st.origin, st.policy), emit)
+  let slow_ms = clock_now_ms(w) - slow_t0
+  let slow_reason = st.node_reason
+  let _ = fs_remove(w, data_dir + "/slow_status")
+  synch_worker_step(w, st, SynchCmd::SetView(st.origin, st.policy), emit)
+  if slow_ms >= 7000L || slow_reason != "synch daemon status timed out" || st.node_status != "ready" {
+    failures.push("synchronicity_e2e_3b_status_bound: ms=" + slow_ms.to_string() + " reason=" + slow_reason + " after=" + st.node_status)
+    return
+  }
+
   // 4. Custom local spaces: add extra1 (local-1), add extra2 (local-2), delete local-1, add extra3 -> MUST get local-3; cold start restores local-2 & local-3!
   let _ = st.control_run(w, ["source", "add", "local-1", extra1])
   st.spaces.push(("local-1", "Extra One", extra1, true))
@@ -1389,6 +1760,7 @@ fn smoke_synchronicity_local_drive(w : World, dir : String, mark : (String) -> U
   st.persist_settings(w)
   let st_cold = SynchWorkerState::new()
   synch_worker_step(w, st_cold, SynchCmd::Configure(data_dir, local_root, synch_bin), emit)
+  synch_worker_step(w, st_cold, SynchCmd::Start, emit)
   let mut has_l2 = false
   let mut has_l3 = false
   for s in st_cold.spaces {
@@ -1468,6 +1840,7 @@ fn smoke_synchronicity_local_drive(w : World, dir : String, mark : (String) -> U
   let _ = fs_write(w, data_dir + "/cli.log", "")
   let st_custom = SynchWorkerState::new()
   synch_worker_step(w, st_custom, SynchCmd::Configure(data_dir, local_root, synch_bin), emit)
+  synch_worker_step(w, st_custom, SynchCmd::Start, emit)
   let custom_cli_log = fs_read(w, data_dir + "/cli.log").unwrap_or("")
   let reused_without_readd = !custom_cli_log.contains("source add comma-drive") && !custom_cli_log.contains("source rm comma-drive")
   let loc_custom = signals::untracked(fn() { m.ui.drive_local.get() })
@@ -1487,6 +1860,7 @@ fn smoke_synchronicity_local_drive(w : World, dir : String, mark : (String) -> U
   let _ = fs_write(w, data_dir + "/cli.log", "")
   let st_api = SynchWorkerState::new()
   synch_worker_step(w, st_api, SynchCmd::Configure(data_dir, local_root, synch_bin), emit)
+  synch_worker_step(w, st_api, SynchCmd::Start, emit)
   let api_cli_log = fs_read(w, data_dir + "/cli.log").unwrap_or("")
   let api_no_rm_add = !api_cli_log.contains("source rm comma-drive") && !api_cli_log.contains("source add comma-drive")
   let api_still_api = fs_read(w, data_dir + "/sources.tsv").unwrap_or("").contains("comma-drive  api")
@@ -1503,6 +1877,61 @@ fn smoke_synchronicity_local_drive(w : World, dir : String, mark : (String) -> U
   let api_no_disk_write = !fs_exists(w, local_root + "/dropped-note.txt")
   if !api_no_rm_add || !api_still_api || st_api.local_root != "" || !api_writable_false || !api_drop_failed_notice || !api_no_disk_write {
     failures.push("synchronicity_e2e_7b_r9_api_source: no_rm=" + api_no_rm_add.to_string() + " still_api=" + api_still_api.to_string() + " root='" + st_api.local_root + "' ro=" + api_writable_false.to_string() + " fail_notice=" + api_drop_failed_notice.to_string() + " no_write=" + api_no_disk_write.to_string())
+    return
+  }
+
+  // 7c. The node's life through the synch worker thread, as main.pion runs it (synch_life.pion): a cold data
+  // directory (no `synchronicity.db`, no daemon) is initialised, its daemon started, its default folder published and
+  // the node ready on `Start`; the close stops the daemon this instance started. A second launch, which hands over
+  // before its window is up, never sends `Start`: it neither starts nor stops the daemon.
+  let life_dir = base + "/life-node"
+  let life_root = base + "/life-root"
+  let _ = fs_mkdir_p(w, life_root)
+  let run_link = fn(link : SynchLink, start : Bool) -> Array[String] {
+    let abort = AtomicInt::new(0)
+    let statuses : Array[String] = []
+    scope(w, fn(sc : Scope) -> Unit {
+      spawn(sc, fn() -> Unit { synch_run_loop(w, SynchWorkerState::new(abort~), link) })
+      link.send(SynchCmd::Configure(life_dir, life_root, synch_bin))
+      if start {
+        link.send(SynchCmd::Start)
+      }
+      // (what the window would show, read until the node settles: 10 s at most)
+      let until = clock_now_ms(w) + 10000L
+      let mut settled = !start
+      while !settled && clock_now_ms(w) < until {
+        let _ = link.events.drain_raw(fn(ev : SynchEv) {
+          match ev {
+            SynchEv::Snapshot(raw) => {
+              let st = if raw.contains("\"status\":\"ready\"") { "ready" } else if raw.contains("\"status\":\"error\"") { "error" } else { "other" }
+              statuses.push(st)
+              if st != "other" {
+                settled = true
+              }
+            }
+            _ => ()
+          }
+        })
+        sleep_ms(w, 20)
+      }
+      link.close(abort)
+    })
+    statuses
+  }
+  let life_seen = run_link(SynchLink::new(), true)
+  let life_log = fs_read(w, life_dir + "/cli.log").unwrap_or("")
+  let life_cold = life_log.contains("init") && life_log.contains("daemon status") && life_log.contains("daemon start") &&
+    life_log.contains("source add comma-drive " + life_root)
+  let life_ready = life_seen.length() > 0 && life_seen[life_seen.length() - 1] == "ready"
+  let life_stopped = life_log.contains("daemon stop") && !fs_exists(w, life_dir + "/control.sock")
+  // (a second launch: the daemon brought up again, then a run that never gets `Start`)
+  let _ = synch_cli_exec(w, synch_bin, life_dir, ["daemon", "start"])
+  let _ = fs_write(w, life_dir + "/cli.log", "")
+  let _ = run_link(SynchLink::new(), false)
+  let second_log = fs_read(w, life_dir + "/cli.log").unwrap_or("")
+  let second_left_alone = !second_log.contains("daemon") && fs_exists(w, life_dir + "/control.sock")
+  if !life_cold || !life_ready || !life_stopped || !second_left_alone {
+    failures.push("synchronicity_e2e_7c_life: cold=" + life_cold.to_string() + " ready=" + life_ready.to_string() + " stopped=" + life_stopped.to_string() + " second=" + second_left_alone.to_string() + " log=" + life_log)
     return
   }
 
@@ -1524,6 +1953,7 @@ fn smoke_synchronicity_local_drive(w : World, dir : String, mark : (String) -> U
     }
     let rst1 = SynchWorkerState::new()
     synch_worker_step(w, rst1, SynchCmd::Configure(d1, def1, real_bin), fn(_) { () })
+    synch_worker_step(w, rst1, SynchCmd::Start, fn(_) { () })
     let mut saw_seed = false
     match rst1.listed_files_for(SYNCH_DEFAULT_SPACE) {
       Some(fs) => { for f in fs { if f.name == "seed.txt" { saw_seed = true } } }
@@ -1559,6 +1989,7 @@ fn smoke_synchronicity_local_drive(w : World, dir : String, mark : (String) -> U
     }
     let rst2 = SynchWorkerState::new()
     synch_worker_step(w, rst2, SynchCmd::Configure(d2, def2, real_bin), fn(_) { () })
+    synch_worker_step(w, rst2, SynchCmd::Start, fn(_) { () })
     let mut saw_custom_seed = false
     match rst2.listed_files_for(SYNCH_DEFAULT_SPACE) {
       Some(fs) => { for f in fs { if f.name == "custom-seed.txt" { saw_custom_seed = true } } }
@@ -1588,6 +2019,7 @@ fn smoke_synchronicity_local_drive(w : World, dir : String, mark : (String) -> U
     }
     let rst3 = SynchWorkerState::new()
     synch_worker_step(w, rst3, SynchCmd::Configure(d3, def3, real_bin), fn(_) { () })
+    synch_worker_step(w, rst3, SynchCmd::Start, fn(_) { () })
     let src_after = synch_cli_exec(w, real_bin, d3, ["source", "ls"]).unwrap_or("")
     let kept_api = parse_published_source(src_after, SYNCH_DEFAULT_SPACE) == PublishedSource::NonFilesystem("api")
     let mut saw_api_record = false
@@ -1598,6 +2030,26 @@ fn smoke_synchronicity_local_drive(w : World, dir : String, mark : (String) -> U
     let _ = synch_cli_exec(w, real_bin, d3, ["daemon", "stop"])
     if rst3.node_status != "ready" || rst3.local_root != "" || !kept_api || !saw_api_record {
       failures.push("synchronicity_e2e_8_real_node3_api: status=" + rst3.node_status + " root='" + rst3.local_root + "' kept_api=" + kept_api.to_string() + " record=" + saw_api_record.to_string())
+      return
+    }
+    // Node 4: a fresh node named by its key, its enrollment's zone set (`SynchCmd::SetDomain`): the daemon restarted
+    // under the zone and waiting for it to name the node (`synch id`: `waiting on`), Drive told it is starting.
+    let d4 = rbase + "/node4"
+    let def4 = rbase + "/default4"
+    let zone4 = "ws-smoke.sync.example.invalid"
+    let _ = fs_mkdir_p(w, d4)
+    let rst4 = SynchWorkerState::new()
+    synch_worker_step(w, rst4, SynchCmd::Configure(d4, def4, real_bin), fn(_) { () })
+    synch_worker_step(w, rst4, SynchCmd::Start, fn(_) { () })
+    let keyed = rst4.node_status == "ready" && rst4.own_origin.starts_with("key:") && rst4.domain == ""
+    synch_worker_step(w, rst4, SynchCmd::SetDomain(zone4), fn(_) { () })
+    let id4 = synch_cli_exec(w, real_bin, d4, ["id"]).unwrap_or("")
+    let waiting4 = rst4.node_status == "starting" && rst4.node_reason == "Waiting for " + zone4 + " to name this device." &&
+      id4.contains("waiting on: " + zone4) && rst4.domain == ""
+    synch_worker_step(w, rst4, SynchCmd::Close, fn(_) { () })
+    let _ = synch_cli_exec(w, real_bin, d4, ["daemon", "stop"])
+    if !keyed || !waiting4 {
+      failures.push("synchronicity_e2e_8_real_node4_zone: keyed=" + keyed.to_string() + " status=" + rst4.node_status + " reason=" + rst4.node_reason + " id=" + id4)
       return
     }
     mark("synchronicity_real_v0120_e2e")

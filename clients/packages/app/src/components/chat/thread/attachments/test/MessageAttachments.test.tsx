@@ -102,26 +102,6 @@ describe("MessageAttachments", () => {
     expect(cards[0]?.querySelector("img")).toHaveAttribute("alt", "gen-1.png");
   });
 
-  it("keeps user image groups end-aligned", async () => {
-    const core = createScriptedCore();
-    const preview = vi.fn(async () => ({ url: previewUrl, release: vi.fn() }));
-    const { container } = render(
-      core.wrap(
-        <MessageAttachments
-          attachments={makeImageAttachments(4)}
-          messageId="msg_user_4"
-          onPreviewLocalFile={preview}
-          section="images"
-        />
-      )
-    );
-
-    await screen.findByRole("img", { name: "gen-1.png" });
-    const group = container.querySelector(".chat-panel-image-group");
-    expect(group).toHaveAttribute("data-align", "end");
-    expect(screen.getByRole("button", { name: "4 Images" })).toBeInTheDocument();
-  });
-
   it("shows a before and after pair as one comparison, and the other images as before", async () => {
     const user = userEvent.setup();
     const core = createScriptedCore();

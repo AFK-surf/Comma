@@ -63,6 +63,9 @@ defmodule BridgeForTeamsWeb.DashboardLarkSuiteTriage do
   defp router?(agent, {:ok, %{router_agent_id: router}}), do: router == agent.salix_agent_id
   defp router?(_agent, _unavailable), do: true
 
+  defp slack_group_triage({:ok, %{slack_group_triage: on?}}) when is_boolean(on?), do: on?
+  defp slack_group_triage(_unread), do: nil
+
   defp public_agent(agent, result) do
     {state, sources} =
       case result do
@@ -75,6 +78,9 @@ defmodule BridgeForTeamsWeb.DashboardLarkSuiteTriage do
       "name" => agent_name(agent),
       "project_name" => agent.project_name,
       "state" => state,
+      # Whether the tenant is on Slack group triage (its Slack sources are
+      # here, the older Slack triage is off for it); `nil` when unread.
+      "slack_group_triage" => slack_group_triage(result),
       "sources" =>
         sources
         |> Enum.sort_by(&{&1.provider, &1.app_name || "", &1.connect_id})

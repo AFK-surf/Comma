@@ -4,7 +4,9 @@ version = "0.1.0"
 
 # The desktop's mesh end to end: the clients' iroh loaded from COMMA_MESH_LIB, through its C ABI, to a station on this
 # machine that speaks comma/mesh/1 (clients/packages/mesh/native/examples/mesh_station.rs, its id and address given
-# as COMMA_MESH_STATION_ID and COMMA_MESH_STATION_ADDR). e2e/run.sh builds both and runs it. No outside network.
+# as COMMA_MESH_STATION_ID and COMMA_MESH_STATION_ADDR), and through the test's Comma client relay
+# (examples/salix_relay.rs, COMMA_SALIX_URL) to a second one carried there (COMMA_CARRIED_ID, COMMA_CARRIED_ADDR).
+# e2e/run.sh builds them and runs it. No outside network.
 [dependencies]
 comma_mesh = { path = ".." }
 json = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "json-v0.1.1", subdir = "packages/json" }

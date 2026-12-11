@@ -149,7 +149,7 @@ test "extra & settings: late responses across tab switches, and WeChat disconnec
 
   // WeChat is disconnected from Settings › Channels; it is no plugin, so nothing of Plugins disconnects it.
   let r = signed_in()
-  r.b.act(comma_app_state::AppAction::SetPlugin("wechat", false))
+  r.b.act(comma_app_state::AppAction::SetPlugin("wechat", false, r.b.model.ui.workspace_id.get()))
   debug_assert(!r.cmds.contains("DisconnectWeChat"), "no plugin's uninstall disconnects a channel")
   r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::DisconnectWeChat)))
   debug_assert(r.cmds.contains("DisconnectWeChat"), "wechat disconnect command sent")

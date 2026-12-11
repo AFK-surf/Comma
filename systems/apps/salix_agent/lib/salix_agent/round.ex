@@ -1866,7 +1866,7 @@ defmodule SalixAgent.Round do
       llm_tool_envelope: true,
       terminal_decision_outcome: terminal_decision_outcome,
       proactive_implicit_notify:
-        if(terminal_decision_outcome in ["done", "blocked"] and visible_phase(host) == :clean,
+        if(terminal_decision_outcome in ["done", "blocked"],
           do:
             case SalixAgent.ProactiveHandoffGuard.single_handoff_notify_target(
                    session,

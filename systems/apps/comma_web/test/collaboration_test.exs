@@ -1086,8 +1086,17 @@ defmodule CommaWeb.CollaborationTest do
     download_url =
       "/v1/comma/collaborations/#{group_id}/#{task_id}/files?path=#{URI.encode_www_form(file_path)}"
 
-    # Full download: 200 OK with Accept-Ranges and security headers.
-    full = req(member, :get, download_url)
+    # Full download: 200 OK with Accept-Ranges and security headers (real Bandit transport).
+    bandit_get = fn extra_headers ->
+      Req.request!(
+        method: :get,
+        url: CommaWeb.Application.base_url() <> download_url,
+        headers: [{"authorization", "Bearer " <> member.token} | extra_headers],
+        retry: false
+      )
+    end
+
+    full = bandit_get.([])
     assert full.status == 200
     assert full.body == payload
     assert Req.Response.get_header(full, "accept-ranges") == ["bytes"]
@@ -1098,13 +1107,7 @@ defmodule CommaWeb.CollaborationTest do
            ]
 
     # Partial download: 206 Partial Content.
-    partial =
-      http(
-        [{"authorization", "Bearer " <> member.token}, {"range", "bytes=2-5"}],
-        :get,
-        download_url,
-        []
-      )
+    partial = bandit_get.([{"range", "bytes=2-5"}])
 
     assert partial.status == 206
     assert partial.body == "2345"
@@ -1112,13 +1115,7 @@ defmodule CommaWeb.CollaborationTest do
     assert Req.Response.get_header(partial, "accept-ranges") == ["bytes"]
 
     # Unsatisfiable range: 416.
-    invalid =
-      http(
-        [{"authorization", "Bearer " <> member.token}, {"range", "bytes=999-1000"}],
-        :get,
-        download_url,
-        []
-      )
+    invalid = bandit_get.([{"range", "bytes=999-1000"}])
 
     assert invalid.status == 416
     assert Req.Response.get_header(invalid, "content-range") == ["bytes */16"]
@@ -1150,7 +1147,9 @@ defmodule CommaWeb.CollaborationTest do
     assert retried["task"]["id"] == batch4_task_id
 
     assert Repo.aggregate(
-             from(s in Comma.Data.CollaborationInviteSend, where: s.host_user_id == ^host.user["id"]),
+             from(s in Comma.Data.CollaborationInviteSend,
+               where: s.host_user_id == ^host.user["id"]
+             ),
              :count
            ) == 20
 
@@ -1543,7 +1542,10 @@ defmodule CommaWeb.CollaborationTest do
       |> expect_status(201)
 
     first = hd(members)
-    %{"data" => before_suspend} = req(first, :get, "/v1/comma/collaborations") |> expect_status(200)
+
+    %{"data" => before_suspend} =
+      req(first, :get, "/v1/comma/collaborations") |> expect_status(200)
+
     assert Enum.any?(before_suspend, &(&1["task"]["id"] == task_id))
 
     # Suspending the host workspace hides the task from the invitee's list.
@@ -1551,7 +1553,9 @@ defmodule CommaWeb.CollaborationTest do
       set: [status: "suspended"]
     )
 
-    %{"data" => after_suspend} = req(first, :get, "/v1/comma/collaborations") |> expect_status(200)
+    %{"data" => after_suspend} =
+      req(first, :get, "/v1/comma/collaborations") |> expect_status(200)
+
     refute Enum.any?(after_suspend, &(&1["task"]["id"] == task_id))
   end
 
@@ -1645,14 +1649,7 @@ defmodule CommaWeb.CollaborationTest do
     do: http([{"authorization", "Bearer " <> person.token}], method, path, opts)
 
   defp http(headers, method, path, opts) do
-    Req.request!(
-      [
-        method: method,
-        url: CommaWeb.Application.base_url() <> path,
-        headers: headers,
-        retry: false
-      ] ++ opts
-    )
+    CommaWeb.TestSupport.RouterClient.request!(method, path, [headers: headers] ++ opts)
   end
 
   defp expect_status(resp, status, body \\ nil) do

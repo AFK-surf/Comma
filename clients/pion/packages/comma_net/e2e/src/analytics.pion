@@ -1,0 +1,180 @@
+// Usage analytics' sender (comma_net analytics_send.pion, design v3.1 §3.4) against a local receiver over loopback: one
+// request at a time (the first held unanswered, the second not begun); the consent turned off while one is held: it is
+// shut, and neither what waited nor a try again is ever sent; a 503 is tried again with the same body, its event id and
+// time the same.
+
+import "comma_net"
+import "comma_store"
+
+struct PhReceiver {
+  fd : Int
+  port : Int
+  // The bodies taken, in order.
+  bodies : Mutex[Array[String]]
+  // Hold the next request unanswered while 1.
+  hold : AtomicInt
+  // Answer 503 to this many requests before 200.
+  fail_first : AtomicInt
+  stop : AtomicInt
+}
+
+fn ph_bodies(r : PhReceiver) -> Array[String] {
+  let out : Array[String] = []
+  r.bodies.with_lock(fn(xs : Array[String]) -> Unit {
+    for x in xs {
+      out.push(x)
+    }
+  })
+  out
+}
+
+fn ph_serve(w : World, r : PhReceiver, c : Int) -> Unit {
+  let head = read_head(w, c)
+  if head == "" {
+    tcp_close(w, c)
+    return
+  }
+  let len = header_of(head, "content-length").to_int().unwrap_or(0)
+  let body = StringBuilder::new()
+  while body.to_string().length() < len {
+    let got = tcp_read(w, c, len - body.to_string().length())
+    if got.length() == 0 {
+      break
+    }
+    body.write_string(got)
+  }
+  r.bodies.with_lock(fn(xs : Array[String]) -> Unit { xs.push(body.to_string()) })
+  // (held: unanswered till the sender shuts it or the test lets go)
+  let mut waited = 0
+  while r.hold.load() == 1 && waited < 10000 {
+    sleep_ms(w, 20)
+    waited = waited + 20
+  }
+  let status = if r.fail_first.load() > 0 {
+    let _ = r.fail_first.fetch_add(-1)
+    "503 Service Unavailable"
+  } else {
+    "200 OK"
+  }
+  let _ = tcp_write(w, c, "HTTP/1.1 " + status + "\r\ncontent-type: application/json\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}")
+  tcp_close(w, c)
+}
+
+fn ph_body(n : Int) -> String {
+  "{\"api_key\":\"phc_e2e\",\"event\":\"$pageview\",\"distinct_id\":\"anon\",\"properties\":{},\"timestamp\":\"2026-12-11T00:00:0" + n.to_string() + ".000Z\",\"uuid\":\"0193b2c4-0000-7000-8000-00000000000" + n.to_string() + "\"}"
+}
+
+fn ph_wait(w : World, ok : () -> Bool, ms : Int) -> Bool {
+  let mut left = ms
+  while left > 0 {
+    if ok() {
+      return true
+    }
+    sleep_ms(w, 20)
+    left = left - 20
+  }
+  ok()
+}
+
+pub fn analytics_checks(world : World, failures : Array[String]) -> Unit {
+  io_println("analytics: the sender against a local receiver")
+  let lfd = tcp_listen(world, "127.0.0.1", 0)
+  let none : Array[String] = []
+  let r = PhReceiver::{ fd: lfd, port: tcp_local_port(world, lfd), bodies: Mutex::new(none), hold: AtomicInt::new(1), fail_first: AtomicInt::new(0), stop: AtomicInt::new(0) }
+  let o = comma_net::Origin::{ scheme: "http", host: "127.0.0.1", port: r.port }
+  let a = comma_net::AnalyticsSends::new()
+  let ends : Mutex[Array[(Int, Int)]] = Mutex::new([])
+  let done : Channel[comma_net::NetEvent] = Channel::new(64)
+  // (each end said, taken as it comes)
+  let take_ends = fn() {
+    while true {
+      match done.try_recv() {
+        Ok(Some(comma_net::NetEvent::AnalyticsDone(g, st))) => ends.with_lock(fn(xs : Array[(Int, Int)]) -> Unit { xs.push((g, st)) })
+        Ok(Some(_)) => ()
+        _ => break
+      }
+    }
+  }
+  let req = fn(n : Int) { comma_net::analytics_request(o, "/i/v0/e/", ph_body(n)).unwrap_or("") }
+  let ended = fn() {
+    take_ends()
+    let mut n = 0
+    ends.with_lock(fn(xs : Array[(Int, Int)]) -> Unit { n = xs.length() })
+    n
+  }
+  scope(world, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      while r.stop.load() == 0 {
+        let c = tcp_accept(world, r.fd)
+        if c < 0 || r.stop.load() != 0 {
+          if c >= 0 {
+            tcp_close(world, c)
+          }
+          break
+        }
+        spawn(s, fn() -> Unit { ph_serve(world, r, c) })
+      }
+    })
+    // 1. One at a time: the first held, the second and third wait, not begun.
+    a.enqueue(world, s, 0, o, req(1), done)
+    a.enqueue(world, s, 0, o, req(2), done)
+    a.enqueue(world, s, 0, o, req(3), done)
+    let got_first = ph_wait(world, fn() { ph_bodies(r).length() >= 1 }, 3000)
+    sleep_ms(world, 300)
+    let held = ph_bodies(r)
+    check(world, got_first && held.length() == 1 && held[0] == ph_body(1), "one request at a time: the second not begun while the first is held (" + held.length().to_string() + " taken)", failures)
+    // 2. The consent turned off while it is held: shut; what waited and any try again never sent.
+    a.stop(1)
+    let all_ended = ph_wait(world, fn() { ended() >= 1 }, 3000)
+    r.hold.store(0)
+    a.enqueue(world, s, 0, o, req(4), done)
+    sleep_ms(world, 2500)
+    let after = ph_bodies(r)
+    check(world, all_ended && after.length() == 1, "turned off: the held one shut, the two waiting and an old generation's next never sent (" + after.length().to_string() + " taken)", failures)
+    // 3. A 503 tried again with the same body: its event id and time the same.
+    r.fail_first.store(1)
+    a.enqueue(world, s, 1, o, req(5), done)
+    let twice = ph_wait(world, fn() { ph_bodies(r).length() >= 3 }, 6000)
+    let tries = ph_bodies(r)
+    let same = tries.length() == 3 && tries[1] == tries[2] && tries[1] == ph_body(5)
+    check(world, twice && same && tries[2].contains("\"uuid\":\"0193b2c4-") && tries[2].contains("\"timestamp\":\"2026-12-11T00:00:05"), "a 503 tried again: the same event id and time (the whole body the same)", failures)
+    let mut last = (0, 0)
+    take_ends()
+    let _ = ph_wait(world, fn() { ended() >= 3 }, 3000)
+    ends.with_lock(fn(xs : Array[(Int, Int)]) -> Unit {
+      if xs.length() > 0 {
+        last = xs[xs.length() - 1]
+      }
+    })
+    check(world, last == (1, 200), "its end said: generation 1, 200", failures)
+    // 4. The app quits through the host while the first is held and the second waits: neither the second nor a try
+    // again is sent.
+    r.hold.store(1)
+    let before = ph_bodies(r).length()
+    let calls : Channel[comma_net::NetEvent] = Channel::new(8)
+    let host_done = AtomicInt::new(0)
+    spawn(s, fn() -> Unit {
+      let host = comma_net::NetHost::new(calls, comma_net::MemorySecretStore::new(), comma_store::MemoryStore::new())
+      host.set_analytics_fixture(o)
+      host.run(world, fn(_ev : comma_net::NetEvent) -> Bool { true })
+      host_done.store(1)
+    })
+    calls.send(comma_net::NetEvent::Call(comma_net::HostCall::AnalyticsCapture(0, "https://ph.example.test", ph_body(6))))
+    calls.send(comma_net::NetEvent::Call(comma_net::HostCall::AnalyticsCapture(0, "https://ph.example.test", ph_body(7))))
+    let held_one = ph_wait(world, fn() { ph_bodies(r).length() >= before + 1 }, 3000)
+    sleep_ms(world, 300)
+    let while_held = ph_bodies(r).length() - before
+    calls.send(comma_net::NetEvent::Quit)
+    let ended_host = ph_wait(world, fn() { host_done.load() == 1 }, 5000)
+    r.hold.store(0)
+    sleep_ms(world, 2500)
+    let after_quit = ph_bodies(r).length() - before
+    check(world, held_one && while_held == 1 && ended_host && after_quit == 1, "quit through the host with one held and one waiting: the host ended, nothing more sent (" + while_held.to_string() + " then " + after_quit.to_string() + ")", failures)
+    r.stop.store(1)
+    let wake = tcp_connect(world, "127.0.0.1", r.port)
+    if wake >= 0 {
+      tcp_close(world, wake)
+    }
+    tcp_close(world, r.fd)
+  })
+}

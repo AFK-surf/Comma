@@ -56,7 +56,7 @@ defmodule SalixIM.Provider.Slack.API do
   `tla/salix/SlackToolRetry.tla`.
   """
 
-  alias SalixIM.Triage.CanonicalJSON
+  alias SalixIM.CanonicalJSON
 
   @allow_observed_loopback Mix.env() == :test
 
@@ -498,10 +498,10 @@ defmodule SalixIM.Provider.Slack.API do
   # ---- conversations ----
 
   @doc "`conversations.info`. Returns the `\"channel\"` map."
-  @spec conversation_info(credential(), String.t()) :: map()
-  def conversation_info(token, channel) do
+  @spec conversation_info(credential(), String.t(), keyword()) :: map()
+  def conversation_info(token, channel, opts \\ []) do
     token
-    |> post_form("conversations.info", channel: channel)
+    |> request_form("conversations.info", [channel: channel], opts)
     |> Map.get("channel", %{})
   end
 
@@ -591,48 +591,75 @@ defmodule SalixIM.Provider.Slack.API do
       when is_integer(limit) and limit > 0 and is_list(opts) do
     page_limit = min(limit, 1000)
     max_pages = Keyword.get(opts, :max_pages, @max_member_pages)
+    deadline_ms = Keyword.get(opts, :deadline_ms)
 
     fetch_page =
       Keyword.get(opts, :fetch_page, fn cursor ->
         fields = put_field([channel: channel, limit: page_limit], :cursor, cursor)
-        post_form(token, "conversations.members", fields)
+
+        case slack_deadline_request_opts(deadline_ms) do
+          :expired -> :expired
+          req_opts -> request_form(token, "conversations.members", fields, req_opts)
+        end
       end)
 
-    do_conversation_members_complete(fetch_page, nil, [], limit, max_pages)
+    do_conversation_members_complete(fetch_page, nil, [], limit, max_pages, deadline_ms)
   end
 
-  defp do_conversation_members_complete(_fetch_page, _cursor, _acc, _limit, pages_left)
+  defp do_conversation_members_complete(
+         _fetch_page,
+         _cursor,
+         _acc,
+         _limit,
+         pages_left,
+         _deadline_ms
+       )
        when pages_left <= 0,
        do: :incomplete
 
-  defp do_conversation_members_complete(fetch_page, cursor, acc, limit, pages_left) do
-    case fetch_page.(cursor) do
-      %{"members" => page_members} = response when is_list(page_members) ->
-        merged = acc ++ page_members
+  defp do_conversation_members_complete(fetch_page, cursor, acc, limit, pages_left, deadline_ms) do
+    if is_integer(deadline_ms) and SystemsClock.monotonic_time(:millisecond) >= deadline_ms do
+      :incomplete
+    else
+      case fetch_page.(cursor) do
+        :expired ->
+          :incomplete
 
-        next_cursor =
-          normalize_slack_cursor(get_in(response, ["response_metadata", "next_cursor"]))
+        %{"members" => page_members} = response when is_list(page_members) ->
+          merged = acc ++ page_members
 
-        cond do
-          is_nil(next_cursor) ->
-            if length(merged) > limit, do: :incomplete, else: {:ok, Enum.uniq(merged)}
+          next_cursor =
+            normalize_slack_cursor(get_in(response, ["response_metadata", "next_cursor"]))
 
-          length(merged) >= limit ->
-            :incomplete
+          cond do
+            is_nil(next_cursor) ->
+              if length(merged) > limit, do: :incomplete, else: {:ok, Enum.uniq(merged)}
 
-          true ->
-            do_conversation_members_complete(
-              fetch_page,
-              next_cursor,
-              merged,
-              limit,
-              pages_left - 1
-            )
-        end
+            length(merged) >= limit ->
+              :incomplete
 
-      _ ->
-        :error
+            true ->
+              do_conversation_members_complete(
+                fetch_page,
+                next_cursor,
+                merged,
+                limit,
+                pages_left - 1,
+                deadline_ms
+              )
+          end
+
+        _ ->
+          :error
+      end
     end
+  end
+
+  defp slack_deadline_request_opts(nil), do: []
+
+  defp slack_deadline_request_opts(deadline_ms) when is_integer(deadline_ms) do
+    remaining = deadline_ms - SystemsClock.monotonic_time(:millisecond)
+    if remaining <= 0, do: :expired, else: [timeout_ms: remaining, max_attempts: 1]
   end
 
   defp normalize_slack_cursor(cursor) when is_binary(cursor) do

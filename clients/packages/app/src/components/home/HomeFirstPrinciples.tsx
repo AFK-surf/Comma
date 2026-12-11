@@ -11,16 +11,13 @@ import type {
 } from "@comma/recommendation-contract";
 import { uiClock, type CancelUiTimer } from "@comma/ui/clock";
 import {
+  ArrowUpIcon,
   ArrowUpRightIcon,
-  BellIcon,
   BubbleAlertIcon,
   CalendarRepeatIcon,
   ChatBubbleIcon,
   CheckLargeIcon,
-  ChevronLeftSmallIcon,
-  ChevronRightSmallIcon,
   CircleCheckIcon,
-  ClockIcon,
   LoadingCircleIcon,
   MoreHorizontalIcon,
   ReloadIcon,
@@ -36,7 +33,6 @@ import {
   type LinkContextMenuAction,
   useTextEditContextMenuState,
 } from "@comma/ui/components/menu";
-import { NativeSurfaceSuppressor } from "@comma/ui/components/native-surface/NativeSurfaceSuppressor";
 import { ScrollArea } from "@comma/ui/components/scroll-area";
 import { copyWithFeedback } from "@comma/ui/components/toast";
 import { Tooltip } from "@comma/ui/components/tooltip";
@@ -52,12 +48,7 @@ import {
   type MouseEvent,
   type ReactNode,
 } from "react";
-import {
-  Button as AriaButton,
-  Dialog as RacDialog,
-  Modal,
-  ModalOverlay,
-} from "react-aria-components";
+import { Button as AriaButton } from "react-aria-components";
 import {
   copyTextToClipboard,
   openUrlInExternalBrowser,
@@ -85,9 +76,12 @@ import {
 } from "./homeDeskCollapse";
 import { HomeDailyReminders } from "./HomeDailyReminders";
 import {
+  holdDeckGlance,
   playDeckCardEnter,
   playDeckCardExit,
+  playDeckGlanceArrive,
   useDeckSwipe,
+  useLeavingNote,
   type DeckCardEnter,
 } from "./homeDeckMotion";
 import {
@@ -98,6 +92,7 @@ import {
   type CommaHomeRailState,
 } from "./HomeRailFolds";
 import { HomeRailCollapseHandle } from "./HomeRailHandle";
+import { HomeReel, type HomeReelOrigin, reelOriginOf } from "./HomeReel";
 import {
   HomeEditableDraft,
   HomeFieldDiffTable,
@@ -114,14 +109,6 @@ import {
   type HomeReviewItem,
   type OriginRelationshipTone,
 } from "./homeReviewModels";
-import {
-  getSnoozePresets,
-  snoozeReviewItem,
-  unsnoozeReviewItem,
-  useSnoozedReviewItems,
-  type ReviewSnoozeEntry,
-  type ReviewSnoozePreset,
-} from "./reviewSnooze";
 
 export interface StagedRouterContext {
   id: string;
@@ -176,6 +163,14 @@ export interface HomeFirstPrinciplesProps {
   onOpenUrl?:
     | ((url: string, options?: { sourceId?: string | undefined }) => void)
     | undefined;
+  /**
+   * Sends words to Router Chat. With it, a card in the reel takes the
+   * reader's words for Comma at its foot (they go with what the card is
+   * about) instead of staging its prompt in the composer.
+   */
+  onAskRouter?: ((text: string) => void) | undefined;
+  /** Opens a Task beside Home (a Task card's Reply); the Task page where Home cannot. */
+  onPreviewTask?: ((task: TaskViewModel) => void) | undefined;
   /** Active/invited collaborations hosted by other people for Home's left daily reminders panel. */
   collaborations?: readonly Collaboration[] | undefined;
   /** Signed-in member's user ID, used to omit self from collaboration participant summaries. */
@@ -243,18 +238,12 @@ export interface HomeFirstPrinciplesProps {
 
 /**
  * What the reader just settled, said once above the feed. Only what can still
- * be taken back offers Undo: a dismiss not yet sent, a local snooze. An
+ * be taken back offers Undo: a dismiss not yet sent. An
  * approval or a message sent to Comma cannot be, so it says so and fades.
  */
 type SettledRecord =
   | { id: string; kind: "completed"; summary: string }
-  | { dismissKey: string; id: string; kind: "dismissed"; summary: string }
-  | {
-      id: string;
-      kind: "snoozed";
-      summary: string;
-      snooze: { kind: HomeReviewItem["kind"]; key: string };
-    };
+  | { dismissKey: string; id: string; kind: "dismissed"; summary: string };
 
 /**
  * Stable identity for local dismissal tracking: a routine item's server key
@@ -308,6 +297,83 @@ function DeckItemTime({ at, locale }: { at: number; locale: CommaLocale }) {
     >
       {formatRelativeDate(ms, locale, uiClock.now())}
     </time>
+  );
+}
+
+/** What a side card of the reel says under its title: the reading, or the words it comes from. */
+function peerSummary(item: HomeReviewItem): string | undefined {
+  if (item.brief?.understanding) return item.brief.understanding;
+  if (item.body.kind === "task_action") {
+    return (
+      item.body.summary ||
+      quoteLinesToCleanText(item.body.quote, item.title) ||
+      undefined
+    );
+  }
+  if (item.body.kind === "draft_reply") return item.body.draft.contextExcerpt;
+  return undefined;
+}
+
+/** The reader's words for Router Chat, with what the card is about. */
+function askAboutCard(item: HomeReviewItem, text: string, isZh: boolean): string {
+  const where = item.sourceUrl ? ` ${item.sourceUrl}` : "";
+  return isZh
+    ? `${text}\n\n（关于待拍板「${item.title}」${where}）`
+    : `${text}\n\n(About “${item.title}”${where})`;
+}
+
+/**
+ * A line at a card's foot to tell Comma something about it, as a story's
+ * reply field does: Enter sends it to Router Chat and the card stays.
+ */
+function HomeCardAsk({
+  itemId,
+  onSend,
+  placeholder,
+  sendLabel,
+  sentLabel,
+}: {
+  itemId: string;
+  onSend: (text: string) => void;
+  placeholder: string;
+  sendLabel: string;
+  sentLabel: string;
+}) {
+  const [text, setText] = useState("");
+  const [sent, setSent] = useState(false);
+  const words = text.trim();
+  return (
+    <form
+      className="comma-fp-card-ask"
+      onSubmit={(event) => {
+        event.preventDefault();
+        if (!words) return;
+        onSend(words);
+        setText("");
+        setSent(true);
+      }}
+    >
+      <input
+        aria-label={placeholder}
+        className="comma-fp-card-ask-field"
+        data-testid={`fp-ask-${itemId}`}
+        onChange={(event) => {
+          setText(event.target.value);
+          setSent(false);
+        }}
+        placeholder={sent ? sentLabel : placeholder}
+        value={text}
+      />
+      <button
+        aria-label={sendLabel}
+        className="comma-fp-card-ask-send"
+        data-testid={`fp-ask-send-${itemId}`}
+        disabled={!words}
+        type="submit"
+      >
+        <ArrowUpIcon aria-hidden />
+      </button>
+    </form>
   );
 }
 
@@ -438,12 +504,6 @@ function quoteLinesToCleanText(
   return cleanRecommendationText(joined, title);
 }
 
-/** One line of a prompt for a tooltip: its start, whitespace folded. */
-function previewLine(text: string, max = 120): string {
-  const line = text.replace(/\s+/g, " ").trim();
-  return line.length > max ? `${line.slice(0, max - 1)}…` : line;
-}
-
 function isInteractiveCardTarget(target: EventTarget | null): boolean {
   if (!(target instanceof Element)) return false;
   return Boolean(
@@ -522,6 +582,8 @@ export const HomeFirstPrinciples = memo(function HomeFirstPrinciples({
   onOpenTaskPage,
   onOpenSource,
   onOpenUrl,
+  onPreviewTask,
+  onAskRouter,
   onRefreshBriefing,
   people,
   peopleEnabled = false,
@@ -581,14 +643,10 @@ export const HomeFirstPrinciples = memo(function HomeFirstPrinciples({
   const [selectedOptionByCard, setSelectedOptionByCard] = useState<
     Record<string, number>
   >({});
-  const [expandedOriginalIds, setExpandedOriginalIds] = useState<ReadonlySet<string>>(
-    () => new Set()
-  );
   const [expandedTextIds, setExpandedTextIds] = useState<ReadonlySet<string>>(
     () => new Set()
   );
   const [activeId, setActiveId] = useState<string | undefined>(items[0]?.id);
-  const [snoozedOpen, setSnoozedOpen] = useState(false);
   // What each card's chat button staged, by card: several cards may be
   // staged at once.
   const [stagedByCard, setStagedByCard] = useState<Readonly<Record<string, string>>>(
@@ -601,6 +659,7 @@ export const HomeFirstPrinciples = memo(function HomeFirstPrinciples({
   const [flash, setFlash] = useState<{ id: string; turn: number }>();
   /** How the next top card arrives, set by the action that replaces it. */
   const pendingEnterRef = useRef<DeckCardEnter | undefined>(undefined);
+  const settledNoteRef = useLeavingNote<HTMLDivElement>();
 
   const setDeskNode = useCallback((node: HTMLDivElement | null) => {
     deskRef.current = node;
@@ -615,22 +674,12 @@ export const HomeFirstPrinciples = memo(function HomeFirstPrinciples({
     setDeckOpen((open) => !open);
   }, []);
 
-  const snoozedEntries = useSnoozedReviewItems(workspaceId);
-  const snoozedKeys = useMemo(() => {
-    const map = new Map<string, ReviewSnoozeEntry>();
-    for (const entry of snoozedEntries) map.set(`${entry.kind}:${entry.key}`, entry);
-    return map;
-  }, [snoozedEntries]);
-
   const deckItems = useMemo(
     () =>
       items.filter(
-        (item) =>
-          !completedMap[item.id] &&
-          !dismissedIds.has(dismissKeyFor(item)) &&
-          !snoozedKeys.has(`${item.kind}:${item.snoozeKey}`)
+        (item) => !completedMap[item.id] && !dismissedIds.has(dismissKeyFor(item))
       ),
-    [completedMap, dismissedIds, items, snoozedKeys]
+    [completedMap, dismissedIds, items]
   );
 
   // The reader cleared the last card just now (not a deck that opened
@@ -659,7 +708,6 @@ export const HomeFirstPrinciples = memo(function HomeFirstPrinciples({
   const focusItem = useCallback(
     (id: string) => {
       openDeck();
-      setSnoozedOpen(false);
       setActiveId(id);
       setFlash((current) => ({ id, turn: (current?.turn ?? 0) + 1 }));
     },
@@ -672,7 +720,8 @@ export const HomeFirstPrinciples = memo(function HomeFirstPrinciples({
       const target = deckItems[activeIndex + direction];
       if (!activeItem || !target) return;
       playDeckCardExit(feedRef.current, activeItem.id, direction > 0 ? "next" : "prev");
-      pendingEnterRef.current = "promote";
+      holdDeckGlance(feedRef.current, direction, false);
+      pendingEnterRef.current = direction > 0 ? "next" : "prev";
       setFlash(undefined);
       setActiveId(target.id);
     },
@@ -725,7 +774,10 @@ export const HomeFirstPrinciples = memo(function HomeFirstPrinciples({
           return messages.home_review_done_created({ title: item.title });
         case "approve_task":
           return messages.home_review_done_approved({ title: item.title });
+        // Sent to Router Chat as a request: Comma carries it out (a draft
+        // saved, a Task started), so the note says who has it now.
         case "start_task":
+          return messages.home_review_done_handed({ title: item.title });
         case "open_url":
           return messages.home_review_done_started({ title: item.title });
       }
@@ -737,8 +789,14 @@ export const HomeFirstPrinciples = memo(function HomeFirstPrinciples({
     (removedId: string) => {
       const remaining = deckItems.filter((item) => item.id !== removedId);
       const removedIndex = deckItems.findIndex((item) => item.id === removedId);
-      const next = remaining[removedIndex] ?? remaining[0];
-      if (next) pendingEnterRef.current = "promote";
+      // The row closes the gap: the card after it moves into its place from
+      // the right; past the end, the one before it, from the left.
+      const after = remaining[removedIndex];
+      const next = after ?? remaining[removedIndex - 1];
+      if (next) {
+        holdDeckGlance(feedRef.current, after ? 1 : -1, true);
+        pendingEnterRef.current = after ? "fill-next" : "fill-prev";
+      }
       setActiveId(next?.id);
     },
     [deckItems]
@@ -851,12 +909,10 @@ export const HomeFirstPrinciples = memo(function HomeFirstPrinciples({
     setDismissedIds(new Set());
     setEditedDrafts({});
     setSelectedOptionByCard({});
-    setExpandedOriginalIds(new Set());
     setExpandedTextIds(new Set());
     setStagedContext(undefined);
     setStagedByCard({});
     setJustCleared(false);
-    setSnoozedOpen(false);
     setActiveId(undefined);
   }, [sendDismiss, workspaceId]);
 
@@ -899,51 +955,28 @@ export const HomeFirstPrinciples = memo(function HomeFirstPrinciples({
   const handleUndoSettled = useCallback(
     (record: SettledRecord) => {
       if (record.kind === "completed") return;
-      if (record.kind === "dismissed") {
-        const pending = pendingDismissRef.current.get(record.dismissKey);
-        // Sent already: the briefing no longer has it, so there is no Undo.
-        if (!pending) return;
-        pending.cancel();
-        pendingDismissRef.current.delete(record.dismissKey);
-        setDismissedIds((prev) => {
-          const next = new Set(prev);
-          next.delete(record.dismissKey);
-          return next;
-        });
-      } else {
-        unsnoozeReviewItem(workspaceId, record.snooze.kind, record.snooze.key);
-      }
+      const pending = pendingDismissRef.current.get(record.dismissKey);
+      // Sent already: the briefing no longer has it, so there is no Undo.
+      if (!pending) return;
+      pending.cancel();
+      pendingDismissRef.current.delete(record.dismissKey);
+      setDismissedIds((prev) => {
+        const next = new Set(prev);
+        next.delete(record.dismissKey);
+        return next;
+      });
       showSettled(null);
+      // The card on screen steps aside to its place beside the one coming
+      // back, as on a step, while that one drops back in where it was lifted.
+      if (activeItem && activeItem.id !== record.id) {
+        const back = items.findIndex((item) => item.id === record.id);
+        const here = items.findIndex((item) => item.id === activeItem.id);
+        playDeckCardExit(feedRef.current, activeItem.id, back < here ? "prev" : "next");
+      }
       pendingEnterRef.current = "return";
       setActiveId(record.id);
     },
-    [showSettled, workspaceId]
-  );
-
-  const handleSnooze = useCallback(
-    (item: HomeReviewItem, preset: ReviewSnoozePreset) => {
-      playDeckCardExit(feedRef.current, item.id, "snooze");
-      const time = `${preset.label} ${preset.timeText}`;
-      snoozeReviewItem({
-        key: item.snoozeKey,
-        kind: item.kind,
-        label: time,
-        title: item.title,
-        until: preset.until,
-        workspaceId,
-      });
-      advanceAfterRemoving(item.id);
-      showSettled(
-        {
-          id: item.id,
-          kind: "snoozed",
-          summary: messages.home_review_snoozed_toast({ time }),
-          snooze: { kind: item.kind, key: item.snoozeKey },
-        },
-        DISMISS_UNDO_WINDOW_MS
-      );
-    },
-    [advanceAfterRemoving, messages, showSettled, workspaceId]
+    [activeItem, items, showSettled]
   );
 
   const handleDismiss = useCallback(
@@ -1124,18 +1157,7 @@ export const HomeFirstPrinciples = memo(function HomeFirstPrinciples({
     [messages]
   );
 
-  const snoozePresets = useMemo(
-    () =>
-      getSnoozePresets(uiClock.now(), locale, {
-        laterToday: messages.home_review_snooze_later_today(),
-        tomorrow: messages.home_review_snooze_tomorrow(),
-        nextWeek: messages.home_review_snooze_next_week(),
-      }),
-    [locale, messages]
-  );
-
-  const hasDeckContent =
-    deckItems.length > 0 || snoozedEntries.length > 0 || Boolean(lastCompleted);
+  const hasDeckContent = deckItems.length > 0 || Boolean(lastCompleted);
   const isClearedRail = deckOpen && deckItems.length === 0;
   const deckMode = !deckOpen ? "collapsed" : isClearedRail ? "cleared" : "active";
 
@@ -1161,26 +1183,24 @@ export const HomeFirstPrinciples = memo(function HomeFirstPrinciples({
   // only when an action here replaced it: a first paint, a refetch and
   // another workspace stay still.
   const activeCardId = activeItem?.id;
+  const shownCardIdRef = useRef(activeCardId);
   useLayoutEffect(() => {
+    const left = shownCardIdRef.current;
+    shownCardIdRef.current = activeCardId;
     const enter = pendingEnterRef.current;
     pendingEnterRef.current = undefined;
     if (!enter || !activeCardId || !feedRef.current) return;
     const card = [
       ...feedRef.current.querySelectorAll<HTMLElement>("[data-fp-card-id]"),
     ].find((node) => node.dataset.fpCardId === activeCardId);
-    playDeckCardEnter(card ?? null, enter);
+    if (!card) return;
+    // The middle's box, before the card coming in starts from its side.
+    const slot = card.getBoundingClientRect();
+    playDeckCardEnter(card, enter);
+    // The card it replaced is a side card again (a step, or an Undo): its
+    // glance comes out of the middle with it.
+    if (left && left !== activeCardId) playDeckGlanceArrive(card, left, slot);
   }, [activeCardId]);
-
-  // A click on a plain button does not focus it on macOS, so focus would
-  // fall to the page: keep it in the window, where Escape and the arrow keys
-  // work.
-  const turnFromArrow = (direction: -1 | 1) => {
-    goToCard(direction);
-    const view = deckViewRef.current;
-    if (view && !view.contains(document.activeElement)) {
-      view.focus({ preventScroll: true });
-    }
-  };
 
   const deckSwipe = useDeckSwipe({
     canGo: (direction) => Boolean(deckItems[activeIndex + direction]),
@@ -1211,25 +1231,121 @@ export const HomeFirstPrinciples = memo(function HomeFirstPrinciples({
     </AriaButton>
   );
 
+  // The main action says what it does with the option chosen (reply in the
+  // channel, save a draft, ask Comma): on the card and on the reel's rail.
+  const primaryLabelFor = (item: HomeReviewItem) => {
+    const option = getActiveBriefOption(item)?.option;
+    return item.brief && option
+      ? resolveBriefPrimaryLabel(item.brief, item.origin, item.sourceLabel, option, {
+          askComma: messages.home_review_brief_ask_comma(),
+          prepareReply: messages.home_review_brief_prepare_reply(),
+          replyAsBot: messages.home_review_brief_reply_as_bot(),
+          replyAsBotChannel: (channel) =>
+            messages.home_review_brief_reply_as_bot_channel({ channel }),
+          replyInChannel: (channel) =>
+            messages.home_review_brief_reply_in_channel({ channel }),
+          saveDraft: messages.home_review_brief_save_draft(),
+          saveSourceDraft: (source) =>
+            messages.home_review_brief_save_source_draft({ source }),
+          sendReply: messages.home_review_brief_send_reply(),
+        })
+      : item.primaryAction.label;
+  };
+
+  // A suggestion's source, a drafted reply's original among them, sits in
+  // its header where a Task card keeps its Details: a quiet link where it
+  // opens, its name alone where it does not.
+  const cardSourceOf = (item: HomeReviewItem) => {
+    const canOpenSource = Boolean(
+      (onOpenSource && (item.task || item.sourceUrl)) || (onOpenUrl && item.sourceUrl)
+    );
+    const sourceLink =
+      item.body.kind === "draft_reply" ? item.body.draft.originalUrl : undefined;
+    const canOpenHeaderSource = Boolean(canOpenSource || (sourceLink && onOpenUrl));
+    const sourceName = item.sourceLabel || (isZh ? "来源" : "Source");
+    return {
+      canOpenHeaderSource,
+      headerSourceChannel: item.origin?.channel,
+      headerSourceShortName: shortSourceName(sourceName),
+      showsSourceInHeader:
+        !item.task && Boolean(canOpenHeaderSource || item.sourceLabel),
+      sourceLink,
+      sourceName,
+    };
+  };
+
+  // A card beside the one in the middle of the reel, as the reel shows it:
+  // the card's own top (where it comes from, its title, Comma's reading) in
+  // the card's own markup and styles, so a card turning into its glance or
+  // back only gains or loses what lies below; nothing in it moves. Inert,
+  // and without the card's ids: the reel's side card is the one control.
+  const renderDeckGlance = (item: HomeReviewItem) => {
+    const source = cardSourceOf(item);
+    const reading = peerSummary(item);
+    const sourceText = (
+      <>
+        <span className="comma-fp-card-source-name">
+          {source.headerSourceShortName}
+        </span>
+        {source.headerSourceChannel ? (
+          <span className="comma-fp-card-source-channel">
+            {source.headerSourceChannel}
+          </span>
+        ) : null}
+      </>
+    );
+    return (
+      <div
+        aria-hidden
+        className="comma-fp-feed-card"
+        data-brief={item.brief ? "true" : undefined}
+      >
+        <div className="comma-fp-feed-card-head">
+          <div className="comma-fp-card-provenance">
+            <DeckItemGlyph item={item} />
+            {item.task ? (
+              <span className="comma-fp-card-source-label">
+                <span className="comma-fp-card-source-name">
+                  {messages.home_review_task_source()}
+                </span>
+              </span>
+            ) : source.showsSourceInHeader && source.canOpenHeaderSource ? (
+              <span className="comma-fp-card-source-btn">
+                {sourceText}
+                <ArrowUpRightIcon className="comma-fp-card-ref-arrow" />
+              </span>
+            ) : source.showsSourceInHeader && item.sourceLabel ? (
+              <span className="comma-fp-card-source-label">{sourceText}</span>
+            ) : null}
+            {item.at ? <DeckItemTime at={item.at} locale={locale} /> : null}
+          </div>
+          <div className="comma-fp-feed-card-title">{item.title}</div>
+        </div>
+        {reading ? (
+          <div className="comma-fp-card-scroll">
+            <div className="comma-fp-feed-card-sections">
+              <div className="comma-fp-card-block comma-fp-brief-context">
+                <div className="comma-fp-brief-understanding">{reading}</div>
+              </div>
+            </div>
+          </div>
+        ) : null}
+      </div>
+    );
+  };
+
   const renderFeedCard = (item: HomeReviewItem) => {
     const itemDraftValue = getDraftValue(item);
     const isBusy = busyIds.has(item.id);
     const isFocused = activeId === item.id;
-    const canOpenSource = Boolean(
-      (onOpenSource && (item.task || item.sourceUrl)) || (onOpenUrl && item.sourceUrl)
-    );
-
-    // A suggestion's source, a drafted reply's original among them, sits in
-    // its header where a Task card keeps its Details: a quiet link where it
-    // opens, its name alone where it does not.
-    const sourceLink =
-      item.body.kind === "draft_reply" ? item.body.draft.originalUrl : undefined;
-    const canOpenHeaderSource = Boolean(canOpenSource || (sourceLink && onOpenUrl));
-    const showsSourceInHeader =
-      !item.task && Boolean(canOpenHeaderSource || item.sourceLabel);
-    const sourceName = item.sourceLabel || (isZh ? "来源" : "Source");
-    const headerSourceShortName = shortSourceName(sourceName);
-    const headerSourceChannel = item.origin?.channel;
+    const {
+      canOpenHeaderSource,
+      headerSourceChannel,
+      headerSourceShortName,
+      showsSourceInHeader,
+      sourceLink,
+      sourceName,
+    } = cardSourceOf(item);
     const headerSourceAccessibleName = headerSourceChannel
       ? `${sourceName} (${headerSourceChannel})`
       : sourceName;
@@ -1255,7 +1371,6 @@ export const HomeFirstPrinciples = memo(function HomeFirstPrinciples({
     const activeBriefIndex = activeBriefChoice?.index ?? 0;
     const isBriefCard = Boolean(item.brief && activeBriefOption);
     const itemDraftKey = getDraftKey(item);
-    const isOriginalExpanded = expandedOriginalIds.has(item.id);
     const rawTaskProse =
       item.body.kind === "task_action"
         ? item.body.summary || quoteLinesToCleanText(item.body.quote, item.title)
@@ -1278,28 +1393,7 @@ export const HomeFirstPrinciples = memo(function HomeFirstPrinciples({
       proposedText !== undefined &&
       itemDraftKey in editedDrafts &&
       editedDrafts[itemDraftKey] !== proposedText;
-    const primaryButtonLabel =
-      item.brief && activeBriefOption
-        ? resolveBriefPrimaryLabel(
-            item.brief,
-            item.origin,
-            item.sourceLabel,
-            activeBriefOption,
-            {
-              askComma: messages.home_review_brief_ask_comma(),
-              prepareReply: messages.home_review_brief_prepare_reply(),
-              replyAsBot: messages.home_review_brief_reply_as_bot(),
-              replyAsBotChannel: (channel) =>
-                messages.home_review_brief_reply_as_bot_channel({ channel }),
-              replyInChannel: (channel) =>
-                messages.home_review_brief_reply_in_channel({ channel }),
-              saveDraft: messages.home_review_brief_save_draft(),
-              saveSourceDraft: (source) =>
-                messages.home_review_brief_save_source_draft({ source }),
-              sendReply: messages.home_review_brief_send_reply(),
-            }
-          )
-        : item.primaryAction.label;
+    const primaryButtonLabel = primaryLabelFor(item);
     const primaryButton = (
       <AriaButton
         className="comma-fp-quiet-primary-btn"
@@ -1315,7 +1409,10 @@ export const HomeFirstPrinciples = memo(function HomeFirstPrinciples({
     // Lit while what this card staged is still in the composer; without the
     // composer's texts, while it was the last card staged.
     const stagedText = stagedByCard[item.id];
-    const markDoneLabel = isZh ? "标记已处理" : "Mark as done";
+    const markDoneLabel = messages.home_deck_action_done();
+    const markDoneHint = isZh
+      ? "先这样，从待拍板里拿掉"
+      : "Leave it as it is, off the list";
     const isTaskCard = item.kind === "task";
     const isStaged = stagedPromptTexts
       ? stagedText !== undefined && stagedPromptTexts.has(stagedText)
@@ -1362,13 +1459,6 @@ export const HomeFirstPrinciples = memo(function HomeFirstPrinciples({
       openLinkMenu(event, cardExternalUrl, openCardInComma);
     };
 
-    const toggleOriginal = () =>
-      setExpandedOriginalIds((prev) => {
-        const next = new Set(prev);
-        if (next.has(item.id)) next.delete(item.id);
-        else next.add(item.id);
-        return next;
-      });
     const toggleTaskProse = () =>
       setExpandedTextIds((prev) => {
         const next = new Set(prev);
@@ -1505,22 +1595,9 @@ export const HomeFirstPrinciples = memo(function HomeFirstPrinciples({
                     data-testid={`fp-brief-understanding-${item.id}`}
                   >
                     {item.brief.understanding}
-                    {taskProse ? (
-                      <button
-                        aria-expanded={isOriginalExpanded}
-                        className="comma-fp-brief-original-inline"
-                        data-expanded={isOriginalExpanded ? "true" : undefined}
-                        data-testid={`fp-original-toggle-${item.id}`}
-                        onClick={toggleOriginal}
-                        type="button"
-                      >
-                        {isOriginalExpanded
-                          ? messages.home_review_brief_original_hide()
-                          : messages.home_review_brief_original_toggle()}
-                      </button>
-                    ) : null}
                   </p>
-                  {taskProse && isOriginalExpanded ? (
+                  {/* The words it comes from, whole: the decision is made on them. */}
+                  {taskProse ? (
                     <div className="comma-fp-brief-original-expanded">
                       {item.origin?.author || originTimeLabel ? (
                         <div className="comma-fp-brief-original-meta">
@@ -1854,7 +1931,7 @@ export const HomeFirstPrinciples = memo(function HomeFirstPrinciples({
             {/* A Task is done by its main action; dismissing it would only
                 hide it until the next read. */}
             {isTaskCard ? null : (
-              <Tooltip content={markDoneLabel} placement="top">
+              <Tooltip content={markDoneHint} placement="top">
                 <AriaButton
                   className="comma-fp-deck-action"
                   data-testid={`fp-dismiss-${item.id}`}
@@ -1866,48 +1943,23 @@ export const HomeFirstPrinciples = memo(function HomeFirstPrinciples({
               </Tooltip>
             )}
 
-            <MenuTrigger>
-              <Tooltip content={messages.home_review_snooze()} placement="top">
-                <AriaButton
-                  className="comma-fp-deck-action"
-                  data-testid={`fp-snooze-${item.id}`}
-                >
-                  <BellIcon aria-hidden />
-                  <span>{messages.home_deck_action_later()}</span>
-                </AriaButton>
-              </Tooltip>
-              <MenuPopover placement="top start">
-                <Menu
-                  aria-label={messages.home_review_snooze()}
-                  onAction={(key) => {
-                    const preset = snoozePresets.find(
-                      (candidate) => candidate.id === key
-                    );
-                    if (preset) handleSnooze(item, preset);
-                  }}
-                >
-                  {snoozePresets.map((preset) => (
-                    <MenuItem
-                      id={preset.id}
-                      key={preset.id}
-                      shortcut={
-                        <span className="comma-review-snooze-preset-time">
-                          {preset.timeText}
-                        </span>
-                      }
-                      textValue={`${preset.label} ${preset.timeText}`}
-                    >
-                      {preset.label}
-                    </MenuItem>
-                  ))}
-                </Menu>
-              </MenuPopover>
-            </MenuTrigger>
-
-            {/* Staged into the chat's composer to edit, never sent from here.
-                A Task has no prompt to stage: it is talked to in its own
+            {/* Words for Comma about this card, sent from where it is read;
+                without a Router to send to, the card's prompt is staged in
+                the composer instead. A Task is talked to in its own
                 conversation (Details). */}
-            {isTaskCard ? null : (
+            {isTaskCard ? null : onAskRouter ? (
+              <HomeCardAsk
+                itemId={item.id}
+                onSend={(text) => onAskRouter(askAboutCard(item, text, isZh))}
+                placeholder={isZh ? "对 Comma 说点什么…" : "Tell Comma…"}
+                sentLabel={
+                  isZh
+                    ? "已发给 Comma，回复在首页对话里"
+                    : "Sent to Comma: its reply is in Home's chat"
+                }
+                sendLabel={isZh ? "发送" : "Send"}
+              />
+            ) : (
               <AriaButton
                 className="comma-fp-deck-action"
                 data-active={isStaged ? "true" : undefined}
@@ -1956,10 +2008,6 @@ export const HomeFirstPrinciples = memo(function HomeFirstPrinciples({
                       handleDismiss(item);
                       return;
                     }
-                    const preset = snoozePresets.find(
-                      (candidate) => `snooze:${candidate.id}` === key
-                    );
-                    if (preset) handleSnooze(item, preset);
                   }}
                 >
                   <MenuItem
@@ -1974,22 +2022,6 @@ export const HomeFirstPrinciples = memo(function HomeFirstPrinciples({
                   >
                     {messages.home_review_edit_in_chat()}
                   </MenuItem>
-                  <MenuSeparator />
-                  {snoozePresets.map((preset) => (
-                    <MenuItem
-                      icon={<BellIcon />}
-                      id={`snooze:${preset.id}`}
-                      key={preset.id}
-                      shortcut={
-                        <span className="comma-review-snooze-preset-time">
-                          {preset.timeText}
-                        </span>
-                      }
-                      textValue={`${messages.home_review_snooze()} ${preset.label} ${preset.timeText}`}
-                    >
-                      {`${messages.home_review_snooze()} · ${preset.label}`}
-                    </MenuItem>
-                  ))}
                   <MenuSeparator />
                   <MenuItem
                     icon={<CheckLargeIcon />}
@@ -2021,20 +2053,9 @@ export const HomeFirstPrinciples = memo(function HomeFirstPrinciples({
                 {messages.home_review_edit_reset()}
               </button>
             ) : null}
-            {item.primaryAction.kind === "start_task" ||
-            item.primaryAction.kind === "send_reply" ||
-            item.primaryAction.kind === "apply_changes" ? (
-              // Show the exact message sent into Router Chat so the button is never a black box.
-              <Tooltip
-                content={messages.home_review_send_to_comma()}
-                supportingText={previewLine(executePromptPreview, 160)}
-                placement="top"
-              >
-                {primaryButton}
-              </Tooltip>
-            ) : (
-              primaryButton
-            )}
+            {/* No hover preview of what it sends: the card above it shows the
+                choice and the reply it carries, and the preview covered them. */}
+            {primaryButton}
           </div>
         </footer>
       </article>
@@ -2063,68 +2084,30 @@ export const HomeFirstPrinciples = memo(function HomeFirstPrinciples({
         ? messages.recommendations_status_cleared()
         : messages.home_deck_title();
 
-  const deckTitle = messages.home_deck_title();
   const stackDepth = Math.min(Math.max(deckItems.length - 1, 0), 2);
-  const canGoPrev = activeIndex > 0;
-  const canGoNext = activeIndex >= 0 && activeIndex < deckItems.length - 1;
 
-  // The later list is a card of its own on the stage, in the deck's material.
-  const snoozedTray = (
-    <div className="comma-fp-snoozed-tray" data-testid="fp-snoozed-tray">
-      <div className="comma-fp-snoozed-tray-head">
-        <AriaButton
-          aria-label={messages.shell_back()}
-          className="comma-fp-refresh-btn"
-          onPress={() => setSnoozedOpen(false)}
-        >
-          <ChevronLeftSmallIcon aria-hidden />
-        </AriaButton>
-        <span className="comma-fp-snoozed-tray-title">
-          {isZh ? "稍后处理清单" : "Snoozed for later"}
-        </span>
-        {deckCloseButton}
-      </div>
-      <ScrollArea
-        className="comma-fp-snoozed-scroll"
-        edgeEffect="mask"
-        orientation="vertical"
-        scrollbarVisibility="scroll"
+  // The briefing's refresh, at the reel's corner beside its close.
+  const refreshControl = onRefreshBriefing ? (
+    <Tooltip content={messages.home_review_refresh_briefing()} placement="bottom">
+      <AriaButton
+        aria-label={messages.home_review_refresh_briefing()}
+        className="comma-fp-refresh-btn"
+        data-refreshing={isRefreshingBriefing || flushingRefresh ? "true" : undefined}
+        data-testid="fp-refresh-briefing"
+        isDisabled={isRefreshingBriefing || flushingRefresh || refreshBriefingDisabled}
+        onPress={() => void handleRefreshBriefing()}
       >
-        <ul className="comma-review-snoozed-list">
-          {snoozedEntries.map((entry) => (
-            <li className="comma-review-snoozed-row" key={`${entry.kind}:${entry.key}`}>
-              <div className="comma-review-snoozed-copy">
-                <span className="comma-review-snoozed-title">{entry.title}</span>
-                <span className="comma-review-snoozed-time">{entry.label}</span>
-              </div>
-              <button
-                className="comma-review-restore-button"
-                onClick={() => {
-                  unsnoozeReviewItem(workspaceId, entry.kind, entry.key);
-                  // The restored card comes back on top, where it is seen.
-                  const restored = items.find(
-                    (item) => item.kind === entry.kind && item.snoozeKey === entry.key
-                  );
-                  if (restored) {
-                    pendingEnterRef.current = "return";
-                    setActiveId(restored.id);
-                  }
-                  setSnoozedOpen(false);
-                }}
-                type="button"
-              >
-                {messages.home_review_restore()}
-              </button>
-            </li>
-          ))}
-        </ul>
-      </ScrollArea>
-    </div>
-  );
+        {isRefreshingBriefing || flushingRefresh ? (
+          <LoadingCircleIcon aria-hidden className="motion-safe:animate-spin" />
+        ) : (
+          <ReloadIcon aria-hidden />
+        )}
+      </AriaButton>
+    </Tooltip>
+  ) : null;
 
-  // No frame around the deck: the card (with the sheets fanned out above
-  // it) floats on the scrim by itself, and the window's few controls ride a
-  // light bar under it.
+  // No frame around the deck: the card floats on the scrim by itself; the
+  // reel around it counts and steps it and holds its refresh.
   const decisionDeckView = (
     // oxlint-disable-next-line jsx-a11y/no-static-element-interactions -- Left/Right switch cards anywhere in the deck window; each card and control keeps its own keyboard role.
     <div
@@ -2144,6 +2127,7 @@ export const HomeFirstPrinciples = memo(function HomeFirstPrinciples({
               className="comma-fp-settled-banner"
               data-testid="fp-settled-banner"
               key={lastCompleted.id}
+              ref={settledNoteRef}
             >
               <CircleCheckIcon aria-hidden className="comma-review-settled-icon" />
               <span className="comma-review-settled-text">{lastCompleted.summary}</span>
@@ -2161,9 +2145,7 @@ export const HomeFirstPrinciples = memo(function HomeFirstPrinciples({
           ) : null}
         </div>
         <div className="comma-fp-deck-stage">
-          {snoozedOpen && snoozedEntries.length > 0 ? (
-            snoozedTray
-          ) : activeItem ? (
+          {activeItem ? (
             // One card on top; the sheets under it say how many more wait.
             // oxlint-disable-next-line jsx-a11y/no-static-element-interactions -- dragging the card is a pointer shortcut for the Previous/Next buttons and arrow keys.
             <div
@@ -2213,102 +2195,6 @@ export const HomeFirstPrinciples = memo(function HomeFirstPrinciples({
             </div>
           )}
         </div>
-
-        {/* The window's own controls, on the scrim right under the card. */}
-        <div className="comma-fp-deck-foot">
-          <div className="comma-fp-deck-bar">
-            <h2 className="comma-fp-deck-title">{deckTitle}</h2>
-            {/* Cleared, the card itself says so: the bar stays bare. */}
-            {deckItems.length > 0 ? (
-              // At an end the arrow stays focusable (aria-disabled, not
-              // disabled), so its focus never drops out of the window.
-              <div className="comma-fp-deck-pager">
-                <button
-                  aria-disabled={canGoPrev ? undefined : true}
-                  aria-label={messages.home_deck_previous()}
-                  className="comma-fp-refresh-btn comma-fp-deck-nav-btn"
-                  data-testid="fp-deck-prev"
-                  onClick={() => turnFromArrow(-1)}
-                  type="button"
-                >
-                  <ChevronLeftSmallIcon aria-hidden />
-                </button>
-                <output
-                  aria-label={messages.home_deck_position({
-                    current: activeIndex + 1,
-                    total: deckItems.length,
-                  })}
-                  aria-live="polite"
-                  className="comma-fp-deck-count"
-                  data-testid="fp-deck-counter"
-                >
-                  {activeIndex + 1}
-                  <span aria-hidden className="comma-fp-deck-count-total">
-                    {` / ${deckItems.length}`}
-                  </span>
-                </output>
-                <button
-                  aria-disabled={canGoNext ? undefined : true}
-                  aria-label={messages.home_deck_next()}
-                  className="comma-fp-refresh-btn comma-fp-deck-nav-btn"
-                  data-testid="fp-deck-next"
-                  onClick={() => turnFromArrow(1)}
-                  type="button"
-                >
-                  <ChevronRightSmallIcon aria-hidden />
-                </button>
-              </div>
-            ) : null}
-            {snoozedEntries.length > 0 || onRefreshBriefing ? (
-              <span aria-hidden className="comma-fp-deck-bar-rule" />
-            ) : null}
-            {snoozedEntries.length > 0 ? (
-              <button
-                aria-expanded={snoozedOpen}
-                className="comma-fp-later-link"
-                data-active={snoozedOpen ? "true" : undefined}
-                data-testid="fp-later-toggle"
-                onClick={() => setSnoozedOpen((open) => !open)}
-                type="button"
-              >
-                <ClockIcon aria-hidden className="size-3.5" />
-                <span>
-                  {messages.home_review_snoozed_count({
-                    count: snoozedEntries.length,
-                  })}
-                </span>
-              </button>
-            ) : null}
-            {onRefreshBriefing ? (
-              <Tooltip
-                content={messages.home_review_refresh_briefing()}
-                placement="top"
-              >
-                <AriaButton
-                  aria-label={messages.home_review_refresh_briefing()}
-                  className="comma-fp-refresh-btn"
-                  data-refreshing={
-                    isRefreshingBriefing || flushingRefresh ? "true" : undefined
-                  }
-                  data-testid="fp-refresh-briefing"
-                  isDisabled={
-                    isRefreshingBriefing || flushingRefresh || refreshBriefingDisabled
-                  }
-                  onPress={() => void handleRefreshBriefing()}
-                >
-                  {isRefreshingBriefing || flushingRefresh ? (
-                    <LoadingCircleIcon
-                      aria-hidden
-                      className="motion-safe:animate-spin"
-                    />
-                  ) : (
-                    <ReloadIcon aria-hidden />
-                  )}
-                </AriaButton>
-              </Tooltip>
-            ) : null}
-          </div>
-        </div>
       </div>
     </div>
   );
@@ -2324,6 +2210,72 @@ export const HomeFirstPrinciples = memo(function HomeFirstPrinciples({
       triggerRef={linkMenuAnchorRef}
     />
   );
+
+  // The reel grows out of what opened it.
+  const [reelOrigin, setReelOrigin] = useState<HomeReelOrigin>();
+  const openDeckFrom = (element: Element) => {
+    setReelOrigin(reelOriginOf(element));
+    openDeck();
+  };
+
+  // The decisions deck in the reel: the deck draws its card and keeps its
+  // place; the reel runs the card's actions from their keys.
+  const decisionActions = (item: HomeReviewItem | undefined) => {
+    if (!item) return [];
+    const task = item.task;
+    return [
+      {
+        id: "primary",
+        label: primaryLabelFor(item),
+        icon: task ? <CheckLargeIcon /> : <ArrowUpRightIcon />,
+        shortcut: "Enter",
+        primary: true,
+        disabled: busyIds.has(item.id),
+        onPress: () => void handleExecute(item),
+      },
+      task
+        ? {
+            // The Worker's conversation opens beside Home, to answer it there.
+            id: "reply",
+            label: isZh ? "回复 Worker" : "Reply",
+            icon: <ChatBubbleIcon />,
+            shortcut: "d",
+            onPress: () => {
+              setDeckOpen(false);
+              if (onPreviewTask) onPreviewTask(task);
+              else handleOpenItemTask(item);
+            },
+          }
+        : {
+            id: "discuss",
+            label: isZh ? "讨论" : "Discuss",
+            icon: <ChatBubbleIcon />,
+            shortcut: "d",
+            // D goes to the card's own line for Comma; without one, the
+            // card's prompt is staged in the composer.
+            onPress: () => {
+              const field = onAskRouter
+                ? document.querySelector<HTMLInputElement>(
+                    `[data-testid="fp-ask-${CSS.escape(item.id)}"]`
+                  )
+                : null;
+              if (field) field.focus();
+              else handleDiscussInRouter(item);
+            },
+          },
+      ...(task
+        ? []
+        : [
+            {
+              id: "done",
+              label: isZh ? "已处理" : "Done",
+              icon: <CheckLargeIcon />,
+              shortcut: "e",
+              onPress: () => void handleDismiss(item),
+            },
+          ]),
+    ];
+  };
 
   const greetLabel = messages.home_greet_panel();
   const greetingColumn = (
@@ -2341,7 +2293,7 @@ export const HomeFirstPrinciples = memo(function HomeFirstPrinciples({
         aria-haspopup="dialog"
         className="comma-fp-greeting-subtitle comma-fp-greeting-subtitle-button"
         data-testid="fp-greeting-subtitle"
-        onClick={openDeck}
+        onClick={(event) => openDeckFrom(event.currentTarget)}
         type="button"
       >
         {greetingSubtitle}
@@ -2419,7 +2371,7 @@ export const HomeFirstPrinciples = memo(function HomeFirstPrinciples({
                 aria-haspopup="dialog"
                 className="comma-fp-deck-pill"
                 data-testid="fp-deck-pill"
-                onClick={openDeck}
+                onClick={(event) => openDeckFrom(event.currentTarget)}
                 type="button"
               >
                 <span>{deckLabel}</span>
@@ -2433,26 +2385,39 @@ export const HomeFirstPrinciples = memo(function HomeFirstPrinciples({
             </div>
           </section>
         </HomeLayout>
-        <ModalOverlay
-          className="comma-fp-deck-sheet-overlay comma-dialog-scrim comma-native-surface-overlay"
-          isDismissable
-          isOpen={deckOpen}
-          onOpenChange={(open) => {
-            if (!open) setDeckOpen(false);
+        <HomeReel
+          label={deckLabel}
+          onClose={() => setDeckOpen(false)}
+          open={deckOpen}
+          origin={reelOrigin}
+          stage={{
+            node: decisionDeckView,
+            current: activeIndex,
+            total: deckItems.length,
+            peers: deckItems.map((item) => ({
+              id: item.id,
+              glyph: <DeckItemGlyph item={item} />,
+              source: item.origin?.channel ?? shortSourceName(item.sourceLabel),
+              title: item.title,
+              summary: peerSummary(item),
+              card: renderDeckGlance(item),
+            })),
+            actions: decisionActions(activeItem),
+            onStep: goToCard,
+            navTestId: "fp-deck",
+            positionLabel:
+              activeIndex >= 0
+                ? messages.home_deck_position({
+                    current: activeIndex + 1,
+                    total: deckItems.length,
+                  })
+                : undefined,
           }}
+          testId="fp-deck-sheet"
+          tools={refreshControl}
         >
-          <Modal className="comma-fp-deck-sheet-modal comma-native-surface-modal">
-            <NativeSurfaceSuppressor />
-            <RacDialog
-              aria-label={deckLabel}
-              className="comma-fp-deck-sheet"
-              data-testid="fp-deck-sheet"
-            >
-              {decisionDeckView}
-              {linkContextMenu}
-            </RacDialog>
-          </Modal>
-        </ModalOverlay>
+          {deckOpen ? linkContextMenu : null}
+        </HomeReel>
         {deckOpen ? null : linkContextMenu}
       </div>
       <HomeRailFolds

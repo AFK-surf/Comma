@@ -87,11 +87,11 @@ defmodule CommaWeb.SlackLocalMirrorTest do
 
   setup do
     prev_mirror = SystemsRuntime.get_env(:salix_im, :slack_message_mirror_mod)
-    prev_reader = SystemsRuntime.get_env(:salix_im, :slack_triage_clickhouse_reader_mod)
+    prev_reader = SystemsRuntime.get_env(:salix_im, :slack_message_mirror_reader_mod)
     prev_pid = SystemsRuntime.get_env(:comma_web, :slack_local_mirror_test_pid)
 
     SystemsRuntime.put_env(:salix_im, :slack_message_mirror_mod, FakeReader)
-    SystemsRuntime.put_env(:salix_im, :slack_triage_clickhouse_reader_mod, FakeReader)
+    SystemsRuntime.put_env(:salix_im, :slack_message_mirror_reader_mod, FakeReader)
     SystemsRuntime.put_env(:comma_web, :slack_local_mirror_test_pid, SystemsRuntime.Proc.self())
     SlackLocalMirror.clear_cache()
 
@@ -103,8 +103,8 @@ defmodule CommaWeb.SlackLocalMirrorTest do
         else: SystemsRuntime.put_env(:salix_im, :slack_message_mirror_mod, prev_mirror)
 
       if is_nil(prev_reader),
-        do: SystemsRuntime.delete_env(:salix_im, :slack_triage_clickhouse_reader_mod),
-        else: SystemsRuntime.put_env(:salix_im, :slack_triage_clickhouse_reader_mod, prev_reader)
+        do: SystemsRuntime.delete_env(:salix_im, :slack_message_mirror_reader_mod),
+        else: SystemsRuntime.put_env(:salix_im, :slack_message_mirror_reader_mod, prev_reader)
 
       if is_nil(prev_pid),
         do: SystemsRuntime.delete_env(:comma_web, :slack_local_mirror_test_pid),
@@ -288,7 +288,7 @@ defmodule CommaWeb.SlackLocalMirrorTest do
              )
   end
 
-  test "isolates registered public channels per user and serves thread replies with ClickHouseReader.search/2" do
+  test "isolates registered public channels per user and serves thread replies with SlackMessageMirror.Reader.search/2" do
     scope = %{
       "tenant_id" => "tnt_target",
       "workspace_id" => "T123",
@@ -327,7 +327,7 @@ defmodule CommaWeb.SlackLocalMirrorTest do
                limit: 20
              )
 
-    # User A hits local ClickHouseReader.search/2 with next-day UTC boundary (after:2026-11-18 -> 2026-11-19).
+    # User A hits local SlackMessageMirror.Reader.search/2 with next-day UTC boundary (after:2026-11-18 -> 2026-11-19).
     assert {:ok, [reply_match, top_match]} =
              SlackLocalMirror.fetch_target_search(
                "tnt_target",

@@ -91,6 +91,16 @@ pub fn Bridge::local_connector_scope_done(self : Bridge, ws : String, access_sco
 }
 
 ///|
+/// This computer runs no local station after all (`why`, e.g. `local_station_taken`: another Comma uses its station
+/// directory): Settings › Devices says so on its error line, as a refused access change would, until the app restarts.
+pub fn Bridge::set_local_station_unavailable(self : Bridge, why : String) -> Unit {
+  let x = self.extra.devices
+  x.local_access_err = why
+  x.local_access_ws = self.ports.core.current_workspace().unwrap_or("")
+  self.model_do(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::LocalDeviceAccessResult(x.local, "", why)))
+}
+
+///|
 /// This computer's id as the host's Connector knows it ("" none): Settings › Devices reads it with the list and never
 /// offers to remove it. Clears `local_resolving`.
 pub fn Bridge::set_local_device(self : Bridge, id : String) -> Unit {

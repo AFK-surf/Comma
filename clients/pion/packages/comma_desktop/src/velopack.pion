@@ -1,0 +1,702 @@
+// An inheriting Windows build updates itself through the Velopack install it lives in: the one the Electron app it
+// replaced was installed into (`%LOCALAPPDATA%\<app id>\`: `Update.exe`, `current\` with this program and its
+// `sq.version`, `packages\`). Invar's updater cannot: it puts an NSIS installer in place, and this build ships none.
+// Velopack's own `Update.exe start` (the Start menu's stub) never applies a downloaded package; an app that calls the
+// Velopack SDK does. So this build does what the SDK does (Velopack 1.2.0, lib-rust `manager.rs`, `app.rs`):
+//
+// - the feed: one only the Pion release workflow writes, `<feed base>/comma/pion/<channel>-inherit/win-x64/
+//   releases.<sq channel>.json` (the Electron app's feed lists its own packages under the same package id, and nothing
+//   in a package tells the two apart: reading it, a switched app could be put back on the Electron app); its
+//   `Assets`, keys in any case;
+// - the release: the highest `Full` asset by SemVer, newer than `sq.version`'s, of this install's package id (Velopack
+//   itself reads no id when it applies: a package of another app is refused here);
+// - the download: into `packages\<stem>.partial`, its size and SHA-256 (SHA-1 where the feed has none) checked, then
+//   renamed to the asset's name and the other packages removed; the digests come from the same feed as the package, so
+//   they catch a damaged download, nothing more;
+// - applying it: `Update.exe apply --package … --waitPid <this process> --rootDir … --packageDir …`, which waits for
+//   this process to end, swaps `current\` and starts the new program; on "Restart to update", and at start for a
+//   package already downloaded unless Update.exe has just restarted this program (`VELOPACK_RESTART`).
+//
+// Only this build kind (`update_kind`): every other build keeps Invar's updater.
+
+import "crypto"
+import "json"
+import "ooxml_zip"
+
+///|
+/// Which updater a build has: Invar's (its own feed), the Velopack install's, the Velopack install's without the
+/// Velopack library it needs (said, never taken for "no updates": a switched user would stay on one version unseen),
+/// or none.
+#derive(Eq, Show)
+pub enum UpdateKind {
+  InvarUpdates
+  VelopackUpdates
+  VelopackLibraryMissing
+  NoUpdates
+}
+
+extern "C" fn comma_velo_load(dll_path : Ptr) -> Int
+extern "C" fn comma_velo_entry_count() -> Int
+extern "C" fn comma_velo_bound(i : Int) -> Int
+
+///|
+/// The Velopack C library's file in the program's folder (velopack_libc 1.2.0's Windows x64 build).
+pub let velo_library_name : String = "velopack_libc_win_x64_msvc.dll"
+
+///|
+/// Load the Velopack library at `path` and bind every entry point the updater calls (once per process): false where it
+/// is missing, is not one, lacks an entry point, or this is not Windows.
+pub fn velo_load_library(path : String) -> Bool {
+  let ok = comma_velo_load(path.as_cstr()) == 1
+  let _ = path.length()
+  ok
+}
+
+///|
+/// How many of the library's entry points are bound (all of them, `comma_velo_entry_count`, once loaded).
+pub fn velo_bound_entries() -> Int {
+  let mut n = 0
+  for i in 0..<comma_velo_entry_count() {
+    n = n + comma_velo_bound(i)
+  }
+  n
+}
+
+///|
+/// The Velopack install a program runs in: its root (`Update.exe` there), `current\` (the program and `sq.version`),
+/// and what `sq.version` says (package id, version, channel).
+#derive(Eq, Show)
+pub struct VeloInstall {
+  pub root : String
+  pub current : String
+  pub id : String
+  pub version : String
+  pub channel : String
+}
+
+///|
+/// The updater of a build on `os` with `identity`, found in `install` (a Velopack install, None outside one), whose
+/// package id should be `app_id`, with the Velopack library loaded or not (`library`): an inheriting Windows build
+/// updates through its Velopack install, and has none outside one (no installer of its own to put in place); every
+/// other build keeps Invar's.
+pub fn update_kind(os : DesktopOs, identity : AppIdentity, install : Option[VeloInstall], app_id : String, library : Bool) -> UpdateKind {
+  match (os, identity) {
+    (DesktopOs::Windows, AppIdentity::Inherit) =>
+    match install {
+      Some(i) if i.id == app_id => if library { UpdateKind::VelopackUpdates } else { UpdateKind::VelopackLibraryMissing }
+      _ => UpdateKind::NoUpdates
+    }
+    _ => UpdateKind::InvarUpdates
+  }
+}
+
+///|
+/// `sq.version` (a NuGet nuspec as vpk writes it): its `<id>`, `<version>` and `<channel>`; None without an id or a
+/// version. A missing channel is Velopack's default for Windows, `win`.
+pub fn parse_sq_version(text : String) -> Option[(String, String, String)] {
+  let id = xml_text(text, "id")
+  let version = xml_text(text, "version")
+  if id == "" || version == "" {
+    return None
+  }
+  let channel = xml_text(text, "channel")
+  Some((id, version, if channel == "" { "win" } else { channel }))
+}
+
+// (the text of the first `<tag>…</tag>`, trimmed; "" none)
+fn xml_text(text : String, tag : String) -> String {
+  let open = "<" + tag + ">"
+  let a = text.index_of(open)
+  if a < 0 {
+    return ""
+  }
+  let from = a + open.length()
+  let b = text.slice(from, text.length()).to_string().index_of("</" + tag + ">")
+  if b < 0 {
+    return ""
+  }
+  text.slice(from, from + b).to_string().trim(" \t\r\n").to_string()
+}
+
+///|
+/// The feed an inheriting Windows build reads: the inheriting builds' folder of `channel` (`staging`, `prod`) under
+/// `feed_base`, its file for the install's Velopack channel; "" without a base.
+pub fn velo_feed_url(feed_base : String, channel : String, sq_channel : String) -> String {
+  let mut base = feed_base
+  while base.length() > 0 && base.code_unit_at(base.length() - 1) == 0x2F {
+    base = base.slice(0, base.length() - 1).to_string()
+  }
+  // (only an HTTPS base names the official feed)
+  if base.length() <= 8 || ascii_lower(base.slice(0, 8).to_string()) != "https://" {
+    return ""
+  }
+  base + "/comma/pion/" + channel + "-inherit/" + platform_slug(DesktopOs::Windows) + "/releases." + sq_channel + ".json"
+}
+
+///|
+/// A full package the feed offers.
+#derive(Eq, Show)
+pub struct VeloAsset {
+  pub id : String
+  pub version : String
+  pub file : String
+  pub sha256 : String
+  pub sha1 : String
+  pub size : Int64
+}
+
+///|
+/// The largest package an inheriting build downloads (it is read whole once to be checked).
+pub let velo_max_package_size : Int64 = 1073741824L
+
+///|
+/// The release a feed offers an install of package `id` at `current`. The allowed artefacts first: `Full` assets of that
+/// id, of the `pion.<n>` series (`velo_series`), with a SHA-256 (64 hex digits; SHA-1 alone is not enough), a size in
+/// `(0, 1 GiB]` and a plain `*.nupkg` name; of those, the highest by SemVer, when it is newer than `current` (never an
+/// older or the same one); None when none is. Err when the feed is not a Velopack feed.
+pub fn velo_pick(text : String, id : String, current : String) -> Result[Option[VeloAsset], String] {
+  let root = match json::parse(text) {
+    Ok(v) => v
+    Err(_) => return Err("the update feed is not JSON")
+  }
+  let assets = match ci_get(root, "Assets") {
+    Some(json::Json::Array(xs)) => xs
+    _ => return Err("the update feed has no Assets")
+  }
+  let mut best : Option[VeloAsset] = None
+  for a in assets {
+    if ascii_lower(ci_str(a, "Type")) != "full" {
+      continue
+    }
+    let asset = VeloAsset::{
+      id: ci_str(a, "PackageId"),
+      version: ci_str(a, "Version"),
+      file: ci_str(a, "FileName"),
+      sha256: ascii_lower(ci_str(a, "SHA256")),
+      sha1: ci_str(a, "SHA1"),
+      size: match ci_get(a, "Size") {
+        Some(json::Json::Int(n)) => n
+        _ => -1L
+      },
+    }
+    if asset.id != id || !velo_series(asset.version) || !hex64(asset.sha256) || asset.size <= 0L || asset.size > velo_max_package_size || !plain_package_name(asset.file) {
+      continue
+    }
+    let better = match best {
+      None => true
+      Some(b) => semver_cmp(asset.version, b.version) == Some(1)
+    }
+    if better {
+      best = Some(asset)
+    }
+  }
+  match best {
+    Some(b) if semver_cmp(b.version, current) == Some(1) => Ok(Some(b))
+    _ => Ok(None)
+  }
+}
+
+///|
+/// Whether `version` is of the inheriting builds' series: SemVer with the pre-release exactly `pion.<n>`.
+pub fn velo_series(version : String) -> Bool {
+  match semver_parts(version) {
+    Some((_, pre)) => pre.length() == 2 && pre[0] == "pion" && (digits(pre[1]) is Some(_))
+    None => false
+  }
+}
+
+// (64 hex digits)
+fn hex64(s : String) -> Bool {
+  if s.length() != 64 {
+    return false
+  }
+  for i in 0..<64 {
+    let c = s.code_unit_at(i)
+    if !((c >= 0x30 && c <= 0x39) || (c >= 0x61 && c <= 0x66)) {
+      return false
+    }
+  }
+  true
+}
+
+///|
+/// What a Velopack package says of itself: its nuspec's id, version and channel, and the SHA-256 of the updater it
+/// carries (`Squirrel.exe`, which the SDK puts in the install's root as `Update.exe`).
+#derive(Eq, Show)
+pub struct VeloManifest {
+  pub id : String
+  pub version : String
+  pub channel : String
+  pub helper_sha256 : String
+}
+
+///|
+/// Read a package (`data`, the whole file) as Velopack's bundle reader does: a zip whose root `*.nuspec` is its
+/// manifest, with `lib/app/sq.version` and the updater (`…Squirrel.exe`) in it. Err when it is not one.
+pub fn velo_package_manifest(data : Bytes) -> Result[VeloManifest, String] {
+  let z = match ooxml_zip::ZipReader::open(data) {
+    Ok(z) => z
+    Err(_) => return Err("the package is not a zip")
+  }
+  let mut nuspec = -1
+  let mut sq = false
+  let mut helper = -1
+  for i, e in z.entries() {
+    let n = e.name
+    if n.index_of("/") < 0 && ascii_lower(n).ends_with(".nuspec") {
+      nuspec = i
+    } else if n == "lib/app/sq.version" {
+      sq = true
+    } else if n.ends_with("Squirrel.exe") {
+      helper = i
+    }
+  }
+  if nuspec < 0 || !sq || helper < 0 {
+    return Err("the package has no " + (if nuspec < 0 { "manifest" } else if !sq { "lib/app/sq.version" } else { "updater" }))
+  }
+  let text = match z.read_entry(nuspec) {
+    Ok(b) => b.to_string()
+    Err(_) => return Err("the package's manifest cannot be read")
+  }
+  let helper_sha = match z.read_entry(helper) {
+    Ok(b) => crypto::sha256_hex(b)
+    Err(_) => return Err("the package's updater cannot be read")
+  }
+  match parse_sq_version(text) {
+    Some((id, version, channel)) => Ok(VeloManifest::{ id, version, channel, helper_sha256: helper_sha })
+    None => Err("the package's manifest has no id or version")
+  }
+}
+
+///|
+/// Check a downloaded package (`data`) against the asset it was asked as and the install it is for: its exact size,
+/// its SHA-256, and its own manifest's id, version and channel (`velo_channel_allowed`). Its manifest when all hold.
+pub fn velo_verify(data : Bytes, a : VeloAsset, id : String, channel : String) -> Result[VeloManifest, String] {
+  if data.length().to_int64() != a.size {
+    return Err("the package's size is not the feed's")
+  }
+  if crypto::sha256_hex(data) != ascii_lower(a.sha256) {
+    return Err("the package's SHA-256 is not the feed's")
+  }
+  let m = velo_package_manifest(data)?
+  if m.id != id {
+    return Err("the package is of another app (" + m.id + ")")
+  }
+  if semver_cmp(m.version, a.version) != Some(0) {
+    return Err("the package's own version is not the feed's")
+  }
+  if !velo_channel_allowed(channel, m.channel) {
+    return Err("the package is of another channel (" + m.channel + ")")
+  }
+  Ok(m)
+}
+
+///|
+/// Whether an install on Velopack channel `installed` takes a package of channel `package`: only its own.
+pub fn velo_channel_allowed(installed : String, package : String) -> Bool {
+  package == installed
+}
+
+// (a key of an object in any case, as Velopack's feed types read theirs)
+fn ci_get(v : json::Json, key : String) -> Option[json::Json] {
+  match v {
+    json::Json::Object(m) => {
+      let want = ascii_lower(key)
+      for e in m.entries() {
+        if ascii_lower(e.0) == want {
+          return Some(e.1)
+        }
+      }
+      None
+    }
+    _ => None
+  }
+}
+
+fn ci_str(v : json::Json, key : String) -> String {
+  match ci_get(v, key) {
+    Some(json::Json::Str(s)) => s
+    _ => ""
+  }
+}
+
+///|
+/// Whether `name` may be written under `packages\`: a `.nupkg` file name of its own, no folder, drive or `..` in it.
+pub fn plain_package_name(name : String) -> Bool {
+  if name.length() <= 6 || !ascii_lower(name).ends_with(".nupkg") || name.contains("..") {
+    return false
+  }
+  for i in 0..<name.length() {
+    let c = name.code_unit_at(i)
+    if c < 0x20 || c == 0x5C || c == 0x2F || c == 0x3A || c == 0x2A || c == 0x3F || c == 0x22 || c == 0x3C || c == 0x3E || c == 0x7C {
+      return false
+    }
+  }
+  true
+}
+
+///|
+/// The download's file while it comes: the package's name with its last extension made `.partial`, as Velopack names it
+/// (`final_target_file.with_extension("partial")`), so either side clears the other's leftovers.
+pub fn velo_partial_name(file : String) -> String {
+  let mut i = file.length() - 1
+  while i >= 0 && file.code_unit_at(i) != 0x2E {
+    i = i - 1
+  }
+  (if i > 0 { file.slice(0, i).to_string() } else { file }) + ".partial"
+}
+
+///|
+/// Where a downloaded package stands (`velopack-candidate.json`): verified and ready, handed to Update.exe (`starting`,
+/// written before the hand-over), or failed (sticky for its SHA-256: a check that finds it again keeps it failed).
+#derive(Eq, Show)
+pub enum VeloState {
+  VeloReady
+  VeloStarting
+  VeloFailed
+}
+
+///|
+/// One hand-over: how it was asked (`button`, `start`) and how it ended (`started`, `installed`, `failed`,
+/// `spawn-failed`).
+#derive(Eq, Show)
+pub struct VeloAttempt {
+  pub how : String
+  pub result : String
+}
+
+///|
+/// The candidate: the package under `packages\` (`file`), what it is (id, version, channel, SHA-256, size), the feed it
+/// came from, where it stands and its hand-overs.
+#derive(Eq, Show)
+pub struct VeloLedger {
+  pub file : String
+  pub id : String
+  pub version : String
+  pub channel : String
+  pub sha256 : String
+  pub size : Int64
+  pub feed : String
+  pub state : VeloState
+  pub attempts : Array[VeloAttempt]
+}
+
+fn state_word(s : VeloState) -> String {
+  match s {
+    VeloState::VeloReady => "ready"
+    VeloState::VeloStarting => "starting"
+    VeloState::VeloFailed => "failed"
+  }
+}
+
+///|
+/// The ledger's text.
+pub fn velo_ledger_json(l : VeloLedger) -> String {
+  let attempts : Array[json::Json] = []
+  for t in l.attempts {
+    attempts.push(json::Json::Object(json::JsonObject::from_pairs([("how", json::Json::Str(t.how)), ("result", json::Json::Str(t.result))])))
+  }
+  let o = json::JsonObject::from_pairs([
+    ("file", json::Json::Str(l.file)),
+    ("id", json::Json::Str(l.id)),
+    ("version", json::Json::Str(l.version)),
+    ("channel", json::Json::Str(l.channel)),
+    ("sha256", json::Json::Str(l.sha256)),
+    ("size", json::Json::Int(l.size)),
+    ("feed", json::Json::Str(l.feed)),
+    ("state", json::Json::Str(state_word(l.state))),
+    ("attempts", json::Json::Array(attempts)),
+  ])
+  match json::stringify(json::Json::Object(o)) {
+    Ok(t) => t
+    Err(_) => ""
+  }
+}
+
+///|
+/// The ledger read back; None where it is not one (damaged: ignored and removed by the caller).
+pub fn parse_velo_ledger(text : String) -> Option[VeloLedger] {
+  let v = match json::parse(text) {
+    Ok(v) => v
+    Err(_) => return None
+  }
+  let state = match ci_str(v, "state") {
+    "ready" => VeloState::VeloReady
+    "starting" => VeloState::VeloStarting
+    "failed" => VeloState::VeloFailed
+    _ => return None
+  }
+  let attempts : Array[VeloAttempt] = []
+  match ci_get(v, "attempts") {
+    Some(json::Json::Array(xs)) => {
+      for x in xs {
+        attempts.push(VeloAttempt::{ how: ci_str(x, "how"), result: ci_str(x, "result") })
+      }
+    }
+    _ => ()
+  }
+  let l = VeloLedger::{
+    file: ci_str(v, "file"),
+    id: ci_str(v, "id"),
+    version: ci_str(v, "version"),
+    channel: ci_str(v, "channel"),
+    sha256: ci_str(v, "sha256"),
+    size: match ci_get(v, "size") {
+      Some(json::Json::Int(n)) => n
+      _ => -1L
+    },
+    feed: ci_str(v, "feed"),
+    state,
+    attempts,
+  }
+  if !plain_package_name(l.file) || l.id == "" || !velo_series(l.version) || !hex64(l.sha256) || l.size <= 0L {
+    return None
+  }
+  Some(l)
+}
+
+///|
+/// The ledger after a package was downloaded, verified and its updater found in the root (`fresh`, ready): the same
+/// artefact (same SHA-256) keeps where it stood and its hand-overs (failed stays failed); another one replaces it.
+pub fn velo_ledger_after_download(old : Option[VeloLedger], fresh : VeloLedger) -> VeloLedger {
+  match old {
+    Some(o) if o.sha256 == fresh.sha256 && o.file == fresh.file => o
+    _ => fresh
+  }
+}
+
+///|
+/// Whether a hand-over asked `how` (`button`, `start`) may hand this candidate to Update.exe: a ready one, either way;
+/// a failed one only by the button, once.
+pub fn velo_may_apply(l : VeloLedger, how : String) -> Bool {
+  match l.state {
+    VeloState::VeloReady => true
+    VeloState::VeloStarting => false
+    VeloState::VeloFailed => {
+      if how != "button" {
+        return false
+      }
+      // (the one retry by hand is used once a retry was handed over and judged failed; one whose Update.exe never
+      // started (`spawn-failed`) is not)
+      for t in l.attempts {
+        if t.how == "retry" && t.result == "failed" {
+          return false
+        }
+      }
+      true
+    }
+  }
+}
+
+///|
+/// The gate's checks on the ledger itself (the file's are `velo_verify`'s): its package name, its id and channel for
+/// this install, a version above the installed one, the feed this run uses, and whether `how` may hand it over.
+pub fn velo_gate(l : VeloLedger, how : String, install : VeloInstall, feed : String) -> Result[Unit, String] {
+  if !plain_package_name(l.file) {
+    return Err("the candidate's file name is not a package's")
+  }
+  if l.id != install.id || !velo_channel_allowed(install.channel, l.channel) {
+    return Err("the candidate is not this install's")
+  }
+  if semver_cmp(l.version, install.version) != Some(1) {
+    return Err("the candidate is not newer than this version")
+  }
+  if l.feed != feed {
+    return Err("the candidate came from another feed")
+  }
+  if !velo_may_apply(l, how) {
+    return Err("the candidate failed to install before")
+  }
+  Ok(())
+}
+
+///|
+/// The ledger written before a hand-over asked `how`.
+pub fn velo_starting(l : VeloLedger, how : String) -> VeloLedger {
+  let attempts = l.attempts.copy()
+  attempts.push(VeloAttempt::{ how, result: "started" })
+  VeloLedger::{ ..l, state: VeloState::VeloStarting, attempts }
+}
+
+///|
+/// The ledger after Update.exe could not be started: back to where it stood before (`was`), that attempt said.
+pub fn velo_spawn_failed(l : VeloLedger, was : VeloState) -> VeloLedger {
+  let attempts = l.attempts.copy()
+  if attempts.length() > 0 {
+    let last = attempts[attempts.length() - 1]
+    attempts[attempts.length() - 1] = VeloAttempt::{ ..last, result: "spawn-failed" }
+  }
+  VeloLedger::{ ..l, state: was, attempts }
+}
+
+///|
+/// What a normal start makes of a hand-over that was under way (`starting`).
+#derive(Eq, Show)
+pub enum VeloReconcile {
+  // (nothing was under way, or it is judged: the ledger as it now stands)
+  VeloKeep(VeloLedger)
+  // (installed: the ledger is removed)
+  VeloInstalled
+  // (an Update.exe of this root still runs and Update.exe did not start this process: wait for it, then ask again)
+  VeloWaitHelper
+}
+
+///|
+/// A start's view of the ledger `l`, the installed version, whether Update.exe started this process
+/// (`VELOPACK_RESTART`) and whether an Update.exe of this root still runs (`helpers`, after any wait): only `starting`
+/// is judged; installed when the installed version is the ledger's, else failed. Never "it will start me".
+pub fn velo_reconcile(l : VeloLedger, installed : String, restarted : Bool, helpers : Bool) -> VeloReconcile {
+  if l.state != VeloState::VeloStarting {
+    return VeloReconcile::VeloKeep(l)
+  }
+  if !restarted && helpers {
+    return VeloReconcile::VeloWaitHelper
+  }
+  if semver_cmp(installed, l.version) == Some(0) {
+    return VeloReconcile::VeloInstalled
+  }
+  let attempts = l.attempts.copy()
+  if attempts.length() > 0 {
+    let last = attempts[attempts.length() - 1]
+    attempts[attempts.length() - 1] = VeloAttempt::{ ..last, result: "failed" }
+  }
+  VeloReconcile::VeloKeep(VeloLedger::{ ..l, state: VeloState::VeloFailed, attempts })
+}
+
+///|
+/// Whether `url` may be read for updates: HTTPS, or a drill's loopback `http` with a port.
+pub fn velo_source_ok(url : String) -> Bool {
+  (url.length() > 8 && ascii_lower(url.slice(0, 8).to_string()) == "https://") || velo_loopback_url(url)
+}
+
+///|
+/// The app id a program says it was packed as (`--build-identity`'s `app_id=` line); "" none.
+pub fn packed_app_id(report : String) -> String {
+  for line in report.split("\n") {
+    let l = line.trim("\r").to_string()
+    if l.length() > 7 && l.slice(0, 7).to_string() == "app_id=" {
+      return l.slice(7, l.length()).to_string()
+    }
+  }
+  ""
+}
+
+///|
+/// Whether a start may go on as the build it read (`identity`, `info_app_id` from build.json; `packed` the id the program
+/// itself was packed with, "" when it cannot be read): `inherit` only with a known embedded inheriting id that is the
+/// same one; `own` only for a program not packed as the Electron app.
+pub fn start_identity_ok(packed : String, identity : AppIdentity, info_app_id : String) -> Bool {
+  let inheriting = packed == "surf.comma.desktop" || packed == "surf.comma.desktop.staging"
+  match identity {
+    // (build.json says inherit: only with the program's own, known inheriting id of that very channel)
+    AppIdentity::Inherit => inheriting && info_app_id == packed
+    // (build.json says own, or none was read: not for a program packed as the Electron app; an unreadable embedded id
+    // goes on as the own build it says it is)
+    AppIdentity::Own => !inheriting
+  }
+}
+
+///|
+/// SemVer 2.0 precedence of `a` against `b`: 1, 0 or -1; None where either is not `MAJOR.MINOR.PATCH[-pre][+build]`
+/// (build metadata ignored; numeric pre-release identifiers by value, below alphanumeric ones; a release above its
+/// pre-releases).
+pub fn semver_cmp(a : String, b : String) -> Option[Int] {
+  match (semver_parts(a), semver_parts(b)) {
+    (Some((ca, pa)), Some((cb, pb))) => {
+      for i in 0..<3 {
+        if ca[i] != cb[i] {
+          return Some(if ca[i] > cb[i] { 1 } else { -1 })
+        }
+      }
+      if pa.length() == 0 || pb.length() == 0 {
+        return Some(if pa.length() == pb.length() { 0 } else if pa.length() == 0 { 1 } else { -1 })
+      }
+      let n = if pa.length() < pb.length() { pa.length() } else { pb.length() }
+      for i in 0..<n {
+        let c = pre_cmp(pa[i], pb[i])
+        if c != 0 {
+          return Some(c)
+        }
+      }
+      Some(if pa.length() == pb.length() { 0 } else if pa.length() > pb.length() { 1 } else { -1 })
+    }
+    _ => None
+  }
+}
+
+// (the three numbers and the pre-release identifiers)
+fn semver_parts(v : String) -> Option[(Array[Int64], Array[String])] {
+  let mut s = v.trim(" ").to_string()
+  let plus = s.index_of("+")
+  if plus >= 0 {
+    s = s.slice(0, plus).to_string()
+  }
+  let mut pre = ""
+  let dash = s.index_of("-")
+  if dash >= 0 {
+    pre = s.slice(dash + 1, s.length()).to_string()
+    s = s.slice(0, dash).to_string()
+    if pre == "" {
+      return None
+    }
+  }
+  let core = s.split(".")
+  if core.length() != 3 {
+    return None
+  }
+  let nums : Array[Int64] = []
+  for c in core {
+    match digits(c) {
+      Some(n) => nums.push(n)
+      None => return None
+    }
+  }
+  let ids : Array[String] = []
+  if pre != "" {
+    for x in pre.split(".") {
+      if x == "" {
+        return None
+      }
+      ids.push(x.to_string())
+    }
+  }
+  Some((nums, ids))
+}
+
+fn digits(s : String) -> Option[Int64] {
+  if s.length() == 0 || s.length() > 18 {
+    return None
+  }
+  let mut n = 0L
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if c < 0x30 || c > 0x39 {
+      return None
+    }
+    n = n * 10L + (c - 0x30).to_int64()
+  }
+  Some(n)
+}
+
+fn pre_cmp(a : String, b : String) -> Int {
+  match (digits(a), digits(b)) {
+    (Some(x), Some(y)) => if x == y { 0 } else if x > y { 1 } else { -1 }
+    (Some(_), None) => -1
+    (None, Some(_)) => 1
+    _ => if a == b { 0 } else if a > b { 1 } else { -1 }
+  }
+}
+
+// (ASCII letters in lower case)
+fn ascii_lower(s : String) -> String {
+  let b = StringBuilder::new()
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if c >= 0x41 && c <= 0x5A {
+      b.write_byte((c + 32).to_byte())
+    } else {
+      b.write_byte(c.to_byte())
+    }
+  }
+  b.to_string()
+}

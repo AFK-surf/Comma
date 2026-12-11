@@ -166,7 +166,7 @@ defmodule SalixIM.FeishuDailyBriefSourceTest do
     previous = for key <- Enum.uniq(keys), do: {key, SystemsRuntime.get_env(:salix_im, key)}
 
     start_supervised!(Platform)
-    port = BanditServer.start!(fn p -> {Bandit, plug: Platform, port: p} end)
+    port = BanditServer.start_plug!(Platform)
     SystemsRuntime.put_env(:salix_im, @base_key, "http://127.0.0.1:#{port}/open-apis")
     Enum.each(@reader_keys, &SystemsRuntime.put_env(:salix_im, &1, Mirror))
     SystemsRuntime.put_env(:salix_im, :daily_brief_test_owner, SystemsRuntime.Proc.self())

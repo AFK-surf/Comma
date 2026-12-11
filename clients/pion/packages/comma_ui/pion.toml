@@ -21,6 +21,7 @@ ui = { workspace = true }
 motion = { workspace = true }
 text = { workspace = true }
 markdown = { workspace = true }
+url = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "url-v0.1.3", subdir = "packages/url" }
 ui_svg = { workspace = true }
 svg = { workspace = true }
 player = { workspace = true }

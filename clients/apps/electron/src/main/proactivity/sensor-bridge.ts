@@ -38,6 +38,10 @@ export interface SensorEvents {
   focus(focus: SensorFocus): void;
   clipboard(message: Extract<SensorToMain, { type: "clipboard" }>): void;
   environment(message: Extract<SensorToMain, { type: "environment" }>): void;
+  /** The focus moved to another element, before its value is read (optional for a sensor that never says it). */
+  focusMoved?(message: Extract<SensorToMain, { type: "focus_moved" }>): void;
+  /** The tracked window's frame changed (optional: only lanes R and T track a window). */
+  windowGeometry?(message: Extract<SensorToMain, { type: "window_geometry" }>): void;
   closed(): void;
 }
 
@@ -151,6 +155,12 @@ export class SensorSession {
         return;
       case "environment":
         this.#events.environment(message);
+        return;
+      case "focus_moved":
+        this.#events.focusMoved?.(message);
+        return;
+      case "window_geometry":
+        this.#events.windowGeometry?.(message);
         return;
       default:
         return;

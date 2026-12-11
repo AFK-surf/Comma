@@ -358,7 +358,7 @@ test "P1-301 review: later message in same conversation waits for earlier attach
 test "P1-301 R3: reply target survives delayed attachment send and retry" {
   let h = fu_host()
   h.cmd(CoreCmd::OpenChat("g_1", "c_1"))
-  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations/c_1/messages", 200, fu_page([fu_msg("m1", 1, "agent", "")])), "history")
+  debug_assert(h.answer_detail("g_1", "c_1", fu_page([fu_msg("m1", 1, "agent", "")]), kind="user_chat"), "history")
   h.cmd(CoreCmd::SetReplyTo("c_1", Some("m1")))
   h.cmd(CoreCmd::UploadGroupFile("k1", "report.txt", imm_str("OK")))
   h.cmd(CoreCmd::SendAfterUploads("c_1", "reply", [("report.txt", "k1")].to_imm()))
@@ -561,7 +561,7 @@ test "P1-301 R4: question answer respects earlier uploading attachment message a
   h.cmd(CoreCmd::OpenChat("g_1", "t_run"))
   let q = "{\"message_id\":\"m_single\",\"seq\":2,\"kind\":\"message\",\"actor_type\":\"agent\",\"agent_id\":\"ag_1\",\"content\":[{\"type\":\"question\",\"prompt\":\"One\",\"multi_select\":false,\"allow_other\":true,\"skip_behavior\":\"dismiss\",\"choices\":[{\"id\":\"x\",\"label\":\"X\"}]}]}"
   let path = "/v1/comma/groups/g_1/conversations/t_run/messages"
-  debug_assert(h.respond("GET", path, 200, "{\"data\":[" + q + "]}"), "question loaded")
+  debug_assert(h.answer_detail("g_1", "t_run", "{\"data\":[" + q + "]}", kind="agent_task"), "question loaded")
   h.cmd(CoreCmd::UploadGroupFile("k", "report.txt", imm_str("ok")))
   h.cmd(CoreCmd::SendAfterUploads("t_run", "wait for file", [("report.txt", "k")].to_imm()))
   h.cmd(CoreCmd::AnswerCard("t_run", "m_single", ["x"].to_imm(), None, false))
@@ -585,7 +585,7 @@ test "P1-301 R4: question answer respects earlier uploading attachment message a
 test "P1-301 R4: explicit attachment rebind repairs restored reply while unlinked same-name pick never hijacks it" {
   let h = two_workspace_review_host()
   h.cmd(CoreCmd::OpenChat(GROUP, CONV))
-  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations/cnv_1/messages", 200, "{\"data\":[{\"message_id\":\"m_orig\",\"seq\":1,\"kind\":\"message\",\"actor_type\":\"agent\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"}]}]}"), "history")
+  debug_assert(h.answer_detail("g_1", "cnv_1", "{\"data\":[{\"message_id\":\"m_orig\",\"seq\":1,\"kind\":\"message\",\"actor_type\":\"agent\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"}]}]}", kind="user_chat"), "history")
   h.cmd(CoreCmd::SetReplyTo(CONV, Some("m_orig")))
   h.files.set("/fixture/review.zip", 12000000L)
   h.cmd(CoreCmd::UploadGroupFilePath("review-file", "ws_1", "review.zip", "/fixture/review.zip", 12000000L))
@@ -857,7 +857,7 @@ test "P1-301 R7: ordinary conversation replays two restored plain sends in stric
   let _ = next.respond("GET", "/v1/comma/workspaces", 200, WORKSPACES)
   let _ = next.respond("POST", "/v1/comma/me/bootstrap", 200, BOOTSTRAP)
   next.cmd(CoreCmd::OpenChat("g_1", "t_run"))
-  debug_assert(next.respond("GET", endpoint, 200, "{\"data\":[],\"has_more\":false}"), "history loaded")
+  debug_assert(next.answer_detail("g_1", "t_run", "{\"data\":[],\"has_more\":false}", kind="agent_task"), "history loaded")
   next.advance(10000L)
   debug_assert(lv_count(next, "POST", endpoint) == 1, "ordinary chat did not replay first message")
   let body1 = lv_body(next, "POST", endpoint)
@@ -908,7 +908,7 @@ test "P1-301 R8: cold followup proceeds immediately after history confirms head 
   next.cmd(CoreCmd::OpenChat("g_1", "t_run"))
   debug_assert(lv_body(next, "POST", endpoint).contains(original), "first retry uses original id")
   let history = "{\"data\":[{\"message_id\":\"m1\",\"kind\":\"text\",\"actor_type\":\"user\",\"client_request_id\":\"" + original + "\",\"content\":[{\"type\":\"text\",\"text\":\"canonical first\"}],\"created_at\":1}],\"has_more\":false}"
-  debug_assert(next.respond("GET", endpoint, 200, history), "first confirmed")
+  debug_assert(next.answer_detail("g_1", "t_run", history), "first confirmed")
   let c = match next.core.chats.get("t_run") { Some(c) => c; None => panic("cold chat") }
   debug_assert(c.messages.length() == 1 && c.sends.length() == 1 && c.sends[0].text == "still pending second", "only second remains")
   // While duplicate POST for first is still in flight, second must wait

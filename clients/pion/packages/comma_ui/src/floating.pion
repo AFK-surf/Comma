@@ -622,7 +622,7 @@ fn menu_scroll(m : view::View, rows : (view::View) -> Unit) -> Unit {
 /// `ground_first`: its ground whole before its rows' words show (`ground_share`, `words_share`), for a menu that opens
 /// over a page's words (one wider than its trigger reaches back over a row's description). `foot`: what is made at the
 /// menu's foot under its rows, not an action (MiniAppChrome's "Made by" over a `0.5px border-primary` rule).
-pub fn menu_node(layer : Layer, anchor : view::View, open : signals::Signal[Bool], items : () -> Array[MenuRow], label~ : String = "Menu", width~ : Double = tw(60.0), side~ : view::Side = view::Side::Bottom, along~ : view::Along = view::Along::Start, ground_first~ : Bool = false, live~ : Bool = false, foot? : (view::View) -> Unit) -> Unit {
+pub fn menu_node(layer : Layer, anchor : view::View, open : signals::Signal[Bool], items : () -> Array[MenuRow], label~ : String = "Menu", width~ : Double = tw(60.0), side~ : view::Side = view::Side::Bottom, along~ : view::Along = view::Along::Start, ground_first~ : Bool = false, live~ : Bool = false, foot? : (view::View) -> Unit, laid? : (Double, Double) -> Unit, rows_most~ : Double = 0.0) -> Unit {
   // (closing via keyboard — Escape or keyboard row pick, even in a pointer-opened menu — restores the trigger's
   // visible focus ring; pointer picks or outside clicks never leave a lingering focus ring on the trigger: #6754)
   let keyed : signals::Ref[Bool] = signals::ref_new(false)
@@ -649,12 +649,22 @@ pub fn menu_node(layer : Layer, anchor : view::View, open : signals::Signal[Bool
     let e = opening(m, fn() { open.get() }, comma_tokens::ms_menu_enter, comma_tokens::ms_menu_exit)
     let _ = m.beside(anchor.id(), side=side, along=along, offset=comma_tokens::space_xs)
     let _ = m.width(view::Live::Is(Some(width))).padding(view::Live::Is((0.0, comma_tokens::space_sm, 0.0, comma_tokens::space_sm)))
+    // (its laid size told to `laid` as it changes while open: a window fitted to it)
+    match laid {
+      Some(tell) => m.reacts(fn() { m.laid_size_told() }, fn(sz : Option[(Double, Double)]) { match sz { Some((w, hh)) => tell(w, hh); None => () } })
+      None => ()
+    }
     panel_look(m, e, comma_tokens::radius_xl, fn() { colors().bg_popup_secondary }, fn() { elevation(comma_tokens::shadow_lg, comma_tokens::shadow_dark_lg) }, from=comma_tokens::motion_scale_menu_enter, exit_from=comma_tokens::motion_scale_menu_exit, open=fn() { open.get() }, rise=comma_tokens::motion_distance_menu_enter)
     keyed.v = signals::untracked(fn() { anchor.focus_shown() })
     // (Menu.tsx MenuPopover: held to the room the window has beside its anchor on the roomier side (React Aria's
     // `maxHeight` there, `containerPadding` 12 from the window's edge), its rows scrolled in it under a `space-3xl`
     // edge fade and no bar; so it never covers its anchor)
+    // (`rows_most` over 0: its rows held to that height whatever room the window has, for a window fitted to the menu,
+    // which would else shrink with it (native-recorder.css: the recorder window's menu 224))
     let _ = m.max_height(view::Live::By(fn() {
+      if rows_most > 0.0 {
+        return Some(rows_most + comma_tokens::space_sm * 2.0)
+      }
       let wh = ui::window_size_now().1
       let (_, ay, _, ah) = anchor.laid_window_now()
       let below = wh - (ay + ah) - comma_tokens::space_xs - comma_tokens::space_lg

@@ -1,6 +1,7 @@
 import { DashboardBuilder } from "@grafana/grafana-foundation-sdk/dashboard";
 
 import type { DashboardEnvironment } from "../environments.js";
+import { businessAlertShadowContracts } from "../shadow-contracts.js";
 import { markdownPanel, statPanel, timeSeriesPanel } from "../shared/panels.js";
 import { datasourceVariable, projectVariable } from "../shared/datasource.js";
 
@@ -222,11 +223,52 @@ export function buildCommaProduct(environment: DashboardEnvironment) {
       ),
     )
     .withPanel(
+      timeSeriesPanel(
+        environment,
+        426,
+        "Proactive T/R 7d acceptance rate",
+        "Managed alert rule comma-stg-proactive-tr-accept-rate: 7d accepted / (accepted + dismissed + discarded) < 20% with decided >= 200. Lazy series: empty before Proactivity traffic arrives.",
+        { x: 0, y: 45, w: 24, h: 8 },
+        [
+          {
+            refId: "A",
+            expression:
+              businessAlertShadowContracts.proactiveTrAcceptance
+                .breachExpression,
+            legend: "{{workload}} breach (<20%, n>=200)",
+          },
+          {
+            refId: "B",
+            expression:
+              businessAlertShadowContracts.proactiveTrAcceptance
+                .ratioExpression,
+            legend: "{{workload}} 7d acceptance rate",
+          },
+          {
+            refId: "C",
+            expression:
+              businessAlertShadowContracts.proactiveTrAcceptance
+                .volumeExpression,
+            legend: "{{workload}} 7d decided",
+          },
+          {
+            refId: "D",
+            expression: workloadUp,
+            legend: "{{workload}} scrape up",
+          },
+        ],
+        "percentunit",
+      )
+        .overrideByQuery("A", [{ id: "unit", value: "short" }])
+        .overrideByQuery("C", [{ id: "unit", value: "short" }])
+        .overrideByQuery("D", [{ id: "unit", value: "short" }]),
+    )
+    .withPanel(
       markdownPanel(
         430,
         "Context",
         `[Platform Overview](/d/${environment.uidPrefix}-platform-overview) owns workload readiness, CPU, memory, and database root cause. Lazy product series appear only after the corresponding event.`,
-        { x: 0, y: 45, w: 24, h: 4 },
+        { x: 0, y: 53, w: 24, h: 4 },
       ),
     )
     .build();

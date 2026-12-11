@@ -37,6 +37,18 @@ defmodule SalixAgent.LLMMeteringTest do
       })
     end
 
+    def complete(_messages, _tools, %{"model_gone" => true}) do
+      SalixAgent.LLM.Error.http("gemini", 404, %{
+        "error" => %{"code" => 404, "status" => "NOT_FOUND", "message" => "model not found"}
+      })
+    end
+
+    def complete(_messages, _tools, %{"bad_request" => true}) do
+      SalixAgent.LLM.Error.http("openai", 400, %{
+        "error" => %{"type" => "invalid_request_error", "message" => "bad input"}
+      })
+    end
+
     def complete(_messages, _tools, _opts) do
       {:final, "ok", %{"usage" => %{"prompt_tokens" => 3}, "model" => "m"}}
     end
@@ -67,6 +79,14 @@ defmodule SalixAgent.LLMMeteringTest do
 
       :ok
     end
+  end
+
+  defmodule ModelLog do
+    @moduledoc false
+    def log(%{meta: %{event: "llm_model_not_found"} = meta}, %{config: %{owner: owner}}),
+      do: SystemsRuntime.Proc.send(owner, {:model_not_found, Map.take(meta, [:model, :funding])})
+
+    def log(_event, _config), do: :ok
   end
 
   defmodule RaisingMetering do
@@ -199,6 +219,41 @@ defmodule SalixAgent.LLMMeteringTest do
     assert {:error, _} = SalixAgent.LLM.complete([], [], Map.put(base, :return_error, true))
 
     refute_received {:platform_account_failure, _}
+  end
+
+  # Production 2026-12-01..07: the Gemini subscription route answered 404 for
+  # 5,873 calls of six tenants and no alert fired. A "model not found" answer
+  # on a route whose model list the product owns is now logged for the
+  # `llm_model_not_found` alert; a model or endpoint a member set up is not.
+  test "a model the provider no longer serves is logged for the operator alert" do
+    :ok =
+      :logger.add_handler(:model_not_found_test, ModelLog, %{
+        config: %{owner: SystemsRuntime.Proc.self()}
+      })
+
+    on_exit(fn -> :logger.remove_handler(:model_not_found_test) end)
+
+    gone = %{"model_gone" => true, "metering_disabled" => true}
+
+    assert {:error, %{"status" => 404}} =
+             SalixAgent.LLM.complete([], [], Map.put(gone, "model", "gemini-2.5-flash"))
+
+    assert_received {:model_not_found, %{model: "gemini-2.5-flash", funding: "platform"}}
+
+    # A member's key with its own endpoint is theirs to fix, and a request
+    # error says nothing about the model. Catalog routes:
+    # `SalixAgent.CatalogRoundE2ETest`.
+    own_key = Map.merge(gone, %{"model" => "gpt-5.5", "credential_scope" => "tenant"})
+    assert {:error, %{"status" => 404}} = SalixAgent.LLM.complete([], [], own_key)
+
+    assert {:error, %{"status" => 400}} =
+             SalixAgent.LLM.complete([], [], %{
+               "model" => "gpt-5.5",
+               "bad_request" => true,
+               "metering_disabled" => true
+             })
+
+    refute_received {:model_not_found, _}
   end
 
   test "generic LLM dispatch meters non-Round call sites" do

@@ -68,7 +68,8 @@ defmodule CommaWeb.EmailDeliveryPostmarkTest do
         candidate = 40_000 + :erlang.phash2(SystemsRuntime.Proc.make_ref(), 20_000)
 
         case start_supervised(
-               {Bandit, plug: MockPostmark, port: candidate},
+               {Bandit,
+                plug: MockPostmark, port: candidate, thousand_island_options: [num_acceptors: 2]},
                id: {:comma_postmark_bandit, candidate}
              ) do
           {:ok, _pid} -> candidate

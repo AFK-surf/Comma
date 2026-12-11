@@ -10,6 +10,7 @@ import {
   appRendererUrl,
   proxyCommaApiRequest,
   registerAppProtocol,
+  registerPreviewRendererProtocol,
   registerPrivilegedSchemes,
   resolveRendererPath,
   type CommaApiCredentialAuthority,
@@ -97,6 +98,43 @@ describe("Electron app protocol", () => {
     expect(handler(new Request("comma-preview://runtime/other")).status).toBe(404);
     expect(
       handler(new Request("comma-preview://runtime/", { method: "POST" })).status
+    ).toBe(404);
+  });
+
+  it("registers comma-preview on the isolated preview partition with exact GET, CSP, no-store, and 404 elsewhere", async () => {
+    const handlers = new Map<
+      string,
+      (request: Request) => Response | Promise<Response>
+    >();
+    const target = {
+      isProtocolHandled: (scheme: string) => handlers.has(scheme),
+      handle: (
+        scheme: string,
+        fn: (request: Request) => Response | Promise<Response>
+      ) => {
+        handlers.set(scheme, fn);
+      },
+    };
+    registerPreviewRendererProtocol(target as never);
+    const handler = handlers.get("comma-preview");
+    expect(handler).toBeTypeOf("function");
+
+    const ok = await handler!(new Request("comma-preview://runtime/"));
+    expect(ok.status).toBe(200);
+    expect(ok.headers.get("content-type")).toBe("text/html; charset=utf-8");
+    expect(ok.headers.get("cache-control")).toBe("no-store");
+    expect(ok.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(ok.headers.get("content-security-policy")).toContain(
+      "sandbox allow-scripts"
+    );
+    expect(await ok.text()).toMatch(/^<!doctype html>/);
+
+    expect((await handler!(new Request("comma-preview://runtime/other"))).status).toBe(
+      404
+    );
+    expect(
+      (await handler!(new Request("comma-preview://runtime/", { method: "POST" })))
+        .status
     ).toBe(404);
   });
 

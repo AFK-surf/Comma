@@ -160,7 +160,7 @@ function isRecord(value) {
   return typeof value === "object" && value !== null;
 }
 
-function parseReleaseFeed(path) {
+export function parseReleaseFeed(path) {
   const feed = readJson(path);
   if (!isRecord(feed) || !Array.isArray(feed.Assets)) {
     throw new Error(`Release feed must contain an Assets array: ${path}`);
@@ -203,7 +203,7 @@ function parseReleaseFeed(path) {
   return assets;
 }
 
-function parseAssetManifest(path) {
+export function parseAssetManifest(path) {
   if (!existsSync(path)) {
     return [];
   }
@@ -236,7 +236,7 @@ const pointerKinds = {
   setup: { label: "Windows installer", suffix: "-Setup.exe" },
 };
 
-function parsePointer(path, { required, kind = "dmg" }) {
+export function parsePointer(path, { required, kind = "dmg" }) {
   const { label, suffix } = pointerKinds[kind];
   if (!existsSync(path)) {
     if (required) {

@@ -141,12 +141,22 @@ defmodule CommaWeb.IMGuestFlowTest do
     tg_port = free_port()
 
     start_supervised!(
-      {Bandit, plug: PhotonStub, ip: {127, 0, 0, 1}, port: photon_port, startup_log: false},
+      {Bandit,
+       plug: PhotonStub,
+       ip: {127, 0, 0, 1},
+       port: photon_port,
+       startup_log: false,
+       thousand_island_options: [num_acceptors: 2]},
       id: :im_guest_photon_stub
     )
 
     start_supervised!(
-      {Bandit, plug: TelegramStub, ip: {127, 0, 0, 1}, port: tg_port, startup_log: false},
+      {Bandit,
+       plug: TelegramStub,
+       ip: {127, 0, 0, 1},
+       port: tg_port,
+       startup_log: false,
+       thousand_island_options: [num_acceptors: 2]},
       id: :im_guest_telegram_stub
     )
 

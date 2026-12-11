@@ -842,7 +842,7 @@ pub fn notices_node(f : Frame, owner~ : Option[view::View] = None) -> Unit {
           actions.push((msg(words), fn() { m.act(act) }))
         }
         let stays = if x.stays { Some(comma_ui::toast_stays_on) } else { None }
-        toaster.show(title, description=x.detail, intent=match x.tone { comma_app_state::NoticeTone::NoticeDone => comma_ui::Intent::Success; comma_app_state::NoticeTone::NoticeFailed => comma_ui::Intent::Error; _ => comma_ui::Intent::Info }, stays?=stays, actions~, key=x.key)
+        toaster.show(title, description=x.detail, intent=match x.tone { comma_app_state::NoticeTone::NoticeDone => comma_ui::Intent::Success; comma_app_state::NoticeTone::NoticeFailed => comma_ui::Intent::Error; comma_app_state::NoticeTone::NoticeWarning => comma_ui::Intent::Warning; _ => comma_ui::Intent::Info }, stays?=stays, actions~, tertiary=x.tertiary, key=x.key)
       }
     }
     if last != signals::untracked(fn() { seen.get() }) {
@@ -1015,6 +1015,13 @@ pub fn route_page(inner : view::View, f : Frame) -> Unit {
 /// `app_frame` takes it).
 pub fn app_root(root : view::View, m : comma_app_state::AppModel, traffic_lights~ : Bool = false) -> Unit {
   follow_device_prefs(root, m)
+  // (the window come to the front: the sign-in an install waits on in the browser is checked at once, PluginNotices'
+  // `focus`, pluginInstall.tsx:345-350, mounted by AppLayout.tsx:220 and OnboardingWindowApp.tsx:68)
+  root.reacts(fn() { ui::this_window_focused() }, fn(front : Bool) {
+    if front {
+      m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::CheckPluginAuthorization)))
+    }
+  }, at_start=false)
   // (the window's keys: Tab in a composer takes the turn's follow-up in)
   let _ = root.keymap(view::Live::Is(accept_suggestion_keys()))
   // (the layer in the window's root itself: `over_all` puts it over the rest only there)

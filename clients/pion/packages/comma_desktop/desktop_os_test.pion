@@ -1088,6 +1088,8 @@ test "P1-301 R16 P1-2: Quick Chat keeps uploads alive during dictation finalizat
     let closed : Array[Int] = []
     let q = install_quick_chat(b, script_book([], closed), Some(QuickChatShortcut::TapOf(ui::mod_cmd)))
     q.attach_dictation(dict)
+    // (a panel shown that holds the keyboard by its own id, so it listens: the Tester's window is the main one)
+    q.set_ports(qc_seen_ports())
     q.open()
     let t = ui::Tester::tree(fn(root : view::View) { q.panel_window_tree(root) }, w=640.0, h=380.0)
     t.frame(ms=16.0)
@@ -1166,6 +1168,8 @@ test "P1-301 R16 P1-2: Quick Chat keeps uploads alive during dictation finalizat
     let closed : Array[Int] = []
     let q = install_quick_chat(b, script_book([], closed), Some(QuickChatShortcut::TapOf(ui::mod_cmd)))
     q.attach_dictation(dict)
+    // (a panel shown that holds the keyboard by its own id, so it listens: the Tester's window is the main one)
+    q.set_ports(qc_seen_ports())
     q.open()
     let t = ui::Tester::tree(fn(root : view::View) { q.panel_window_tree(root) }, w=640.0, h=380.0)
     t.frame(ms=16.0)

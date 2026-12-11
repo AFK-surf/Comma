@@ -1,0 +1,205 @@
+// Usage analytics' consent as the desktop app keeps it (app-preferences `clientSettings.usageAnalyticsEnabled`,
+// clients/packages/app/src/analytics/client.ts `consent`), and the reporter's turns it makes. Nothing is reported till
+// the consent is known: a value this device keeps, the old app's choice taken over with its settings, or a new install's
+// default; where none of these can be relied on it is silent, and stays so till the person chooses in Settings.
+
+///|
+/// The preference usage analytics' consent is kept in (`comma.client-prefs`); written only from Settings' own toggle
+/// (`SettingsCmd::SetUsageAnalytics`) and by the import of the old app's settings, never by a generic preference write.
+pub let usage_analytics_pref : String = "usageAnalyticsEnabled"
+
+///|
+/// The preference the person this device last identified to usage analytics is kept in (`comma.client-prefs`): written
+/// by the host as the reporter identifies or lets go, never by Settings or the import. "" none.
+pub let analytics_identified_pref : String = "analyticsIdentifiedUser"
+
+///|
+/// The record the import of the old app's settings leaves once it has run (comma_core `LEGACY_SETTINGS_DONE`).
+pub let legacy_settings_done_pref : String = "legacySettingsImported"
+
+///|
+/// Where usage analytics' consent is: not known yet (`ConsentWaiting`), known on or off, or `ConsentSilent`: nothing
+/// that may be relied on says it, so nothing is reported and no reporter is made till the person chooses in Settings.
+/// Waiting and silent both send nothing; silent is an end, never turned on by time.
+#[derive(Eq, Debug)]
+pub enum AnalyticsConsent {
+  ConsentWaiting
+  ConsentOn
+  ConsentOff
+  ConsentSilent
+}
+
+///|
+/// What the start's read of this device's preferences said of the consent (design §4.1): nothing readable
+/// (`ReadUnreadable`: the preferences kept but not readable, the store not read whole, or the consent's own row there but
+/// not a string), its value as kept (`ReadValue`: "true" or "false"; any other value is `ReadUnreadable`), or no value
+/// kept (`ReadAbsent`), with whether the old app's settings were imported (their record kept, made in the same start).
+#[derive(Eq, Debug)]
+pub enum AnalyticsRead {
+  ReadUnreadable
+  ReadValue(Bool)
+  ReadAbsent(Bool)
+}
+
+///|
+/// The consent a start decides from what it read and the host's word on the old app's profile (`legacy_profile`: None
+/// not said yet), or None while it cannot be decided yet. A value kept is the consent; unreadable is silent; none kept:
+/// a new install (no old profile, no import's record) is on, the product's default; the old app's settings imported and
+/// no value kept could not be relied on (its file invalid): silent, the old profile there now or not; an old profile not
+/// imported in this start (the import could not tell, and is tried again at the next launch): undecided all this run, so
+/// nothing is reported.
+pub fn analytics_consent_decided(read : AnalyticsRead, legacy_profile : Option[Bool]) -> Option[AnalyticsConsent] {
+  match read {
+    AnalyticsRead::ReadUnreadable => Some(AnalyticsConsent::ConsentSilent)
+    AnalyticsRead::ReadValue(on) => Some(if on { AnalyticsConsent::ConsentOn } else { AnalyticsConsent::ConsentOff })
+    // (the import's record alone says an old profile was there: silent, whatever the host says of the profile now,
+    // which may be gone since)
+    AnalyticsRead::ReadAbsent(true) => Some(AnalyticsConsent::ConsentSilent)
+    AnalyticsRead::ReadAbsent(false) =>
+      match legacy_profile {
+        None => None
+        Some(false) => Some(AnalyticsConsent::ConsentOn)
+        Some(true) => None
+      }
+  }
+}
+
+///|
+/// Usage analytics' consent, its one owner: waiting for the start's read and the host's word on the old app's profile,
+/// then decided once from them (`analytics_consent_decided`); after that only the person's choice in Settings
+/// (`choose`) changes it, at once, silent included. No preferences' snapshot, the sign-in's whole one included, ever
+/// changes it.
+pub struct AnalyticsConsentState {
+  state : signals::Signal[AnalyticsConsent]
+  mut read : Option[AnalyticsRead]
+  mut legacy : Option[Bool]
+}
+
+///|
+/// Waiting, nothing known.
+pub fn AnalyticsConsentState::new() -> AnalyticsConsentState {
+  AnalyticsConsentState::{ state: signals::signal(AnalyticsConsent::ConsentWaiting), read: None, legacy: None }
+}
+
+///|
+/// The consent now; read in a binding, it follows each change.
+pub fn AnalyticsConsentState::get(self : AnalyticsConsentState) -> AnalyticsConsent {
+  self.state.get()
+}
+
+fn AnalyticsConsentState::decide(self : AnalyticsConsentState) -> Unit {
+  if signals::untracked(fn() { self.state.get() }) != AnalyticsConsent::ConsentWaiting {
+    return
+  }
+  match self.read {
+    Some(r) =>
+      match analytics_consent_decided(r, self.legacy) {
+        Some(c) => self.state.set(c)
+        None => ()
+      }
+    None => ()
+  }
+}
+
+///|
+/// The start's read (only the first counts), while waiting.
+pub fn AnalyticsConsentState::read(self : AnalyticsConsentState, r : AnalyticsRead) -> Unit {
+  if self.read is None {
+    self.read = Some(r)
+  }
+  self.decide()
+}
+
+///|
+/// The old app's settings' import done after the start's read (its record published once its batch was kept): the
+/// read again, taken only while waiting on a read of none kept and not imported; anything else is left as it was.
+pub fn AnalyticsConsentState::imported(self : AnalyticsConsentState, r : AnalyticsRead) -> Unit {
+  if self.read == Some(AnalyticsRead::ReadAbsent(false)) {
+    self.read = Some(r)
+  }
+  self.decide()
+}
+
+///|
+/// The host's word on the old app's profile (only the first counts), while waiting.
+pub fn AnalyticsConsentState::legacy_profile(self : AnalyticsConsentState, there : Bool) -> Unit {
+  if self.legacy is None {
+    self.legacy = Some(there)
+  }
+  self.decide()
+}
+
+///|
+/// The person's choice in Settings: the consent from now on, whatever it was.
+pub fn AnalyticsConsentState::choose(self : AnalyticsConsentState, on : Bool) -> Unit {
+  let c = if on { AnalyticsConsent::ConsentOn } else { AnalyticsConsent::ConsentOff }
+  if signals::untracked(fn() { self.state.get() }) != c {
+    self.state.set(c)
+  }
+}
+
+///|
+/// What a change of the consent does to the reporter (design §4.3, §4.4).
+#[derive(Eq, Debug)]
+pub enum AnalyticsTurn {
+  // Nothing changes.
+  TurnNone
+  // Reporting starts, with this consent generation; `resumed`: it reported before in this run (client.ts `reported`),
+  // so the first-time events (opened, launch, ready, the first page view) and the first snapshot's phase change are
+  // not sent again, those never sent included.
+  TurnStart(Int, Bool)
+  // Reporting stops: the generation is moved on, so whatever was made under the old one is dropped and never sent.
+  TurnStop(Int)
+}
+
+///|
+/// The reporter's state across this run: its consent generation (moved on each time it stops), whether it reported at
+/// all in this run, and whether it reports now.
+pub struct AnalyticsGate {
+  mut generation : Int
+  mut reported_in_process : Bool
+  mut reporting : Bool
+}
+
+///|
+/// A gate that has not reported.
+pub fn AnalyticsGate::new() -> AnalyticsGate {
+  AnalyticsGate::{ generation: 0, reported_in_process: false, reporting: false }
+}
+
+///|
+/// The consent generation now: an event made under another is not sent.
+pub fn AnalyticsGate::generation(self : AnalyticsGate) -> Int {
+  self.generation
+}
+
+///|
+/// Whether it reports now.
+pub fn AnalyticsGate::reporting(self : AnalyticsGate) -> Bool {
+  self.reporting
+}
+
+///|
+/// Follows the consent `c`: starts reporting when it turns on, stops when it turns anything else from on. Reporting
+/// counts as done in this run from its start, whether or not any event left (client.ts sets `reported` as it starts).
+pub fn AnalyticsGate::follow(self : AnalyticsGate, c : AnalyticsConsent) -> AnalyticsTurn {
+  let on = c == AnalyticsConsent::ConsentOn
+  if on && !self.reporting {
+    let resumed = self.reported_in_process
+    self.reported_in_process = true
+    self.reporting = true
+    return AnalyticsTurn::TurnStart(self.generation, resumed)
+  }
+  if !on && self.reporting {
+    self.reporting = false
+    self.generation = self.generation + 1
+    return AnalyticsTurn::TurnStop(self.generation)
+  }
+  AnalyticsTurn::TurnNone
+}
+
+///|
+/// Usage analytics' consent now (`AnalyticsConsentState`); read in a binding, it follows each change.
+pub fn AppModel::analytics_consent(self : AppModel) -> AnalyticsConsent {
+  self.analytics_consent.get()
+}

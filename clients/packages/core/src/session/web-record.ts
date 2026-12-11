@@ -8,8 +8,6 @@
 import { lazySchema } from "@comma/chat-contract";
 import { z } from "zod";
 
-export const WEB_SESSION_LIFECYCLE_VERSION = "1";
-
 const safeInteger = lazySchema(() =>
   z.number().int().min(0).max(Number.MAX_SAFE_INTEGER)
 );

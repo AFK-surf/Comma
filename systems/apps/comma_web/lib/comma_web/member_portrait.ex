@@ -84,7 +84,9 @@ defmodule CommaWeb.MemberPortrait do
   @ignored_repeat_min 3
   @feedback_noise_threshold_bp 7_000
   @feedback_jev_limit 4
-  @agent_feedback_accounts ~w(task station_task)
+  # Not the Router's notifications: Task and station stops, and desktop T/R
+  # proposals (whose dismissal is no feedback on the Router).
+  @agent_feedback_accounts ~w(task station_task proactive_root)
   @webmail_hosts MapSet.new(~w(
     mail.google.com outlook.live.com outlook.office.com outlook.office365.com mail.yahoo.com
   ))

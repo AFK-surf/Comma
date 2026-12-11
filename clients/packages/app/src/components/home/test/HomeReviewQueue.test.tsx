@@ -26,13 +26,6 @@ import {
   pickActionLabel,
   type HomeReviewItem,
 } from "../homeReviewModels";
-import {
-  clearSnoozedReviewItems,
-  getSnoozePresets,
-  readSnoozedReviewItems,
-  snoozeReviewItem,
-  unsnoozeReviewItem,
-} from "../reviewSnooze";
 
 const FIXED_NOW = Date.UTC(2026, 11, 1, 14, 0, 0);
 
@@ -44,13 +37,11 @@ beforeEach(() => {
   clock = virtual;
   restoreClock = installUiClock(virtual);
   localStorage.clear();
-  clearSnoozedReviewItems();
   initializeCommaI18n(["en"]);
 });
 
 afterEach(() => {
   act(() => toast.dismissAll());
-  clearSnoozedReviewItems();
   localStorage.clear();
   restoreClock?.();
   restoreClock = undefined;
@@ -121,33 +112,7 @@ function sampleItems(): HomeReviewItem[] {
   ];
 }
 
-describe("reviewSnooze & parseFieldDiffLines", () => {
-  it("persists, filters expired entries, and unsnoozes per workspace", () => {
-    const presets = getSnoozePresets(FIXED_NOW, "en", {
-      laterToday: "Later today",
-      tomorrow: "Tomorrow",
-      nextWeek: "Next week",
-    });
-    expect(presets).toHaveLength(3);
-    expect(presets[0]!.until).toBeGreaterThan(FIXED_NOW);
-    expect(presets[1]!.until).toBeGreaterThan(presets[0]!.until);
-
-    snoozeReviewItem({
-      key: "item-1",
-      kind: "routine",
-      label: "Later today 8:00 PM",
-      title: "Reply to demo mail",
-      until: FIXED_NOW + 60_000,
-      workspaceId: "ws-1",
-    });
-    expect(readSnoozedReviewItems("ws-1", FIXED_NOW)).toHaveLength(1);
-    expect(readSnoozedReviewItems("ws-2", FIXED_NOW)).toHaveLength(0);
-    expect(readSnoozedReviewItems("ws-1", FIXED_NOW + 120_000)).toHaveLength(0);
-
-    unsnoozeReviewItem("ws-1", "routine", "item-1");
-    expect(readSnoozedReviewItems("ws-1", FIXED_NOW)).toHaveLength(0);
-  });
-
+describe("parseFieldDiffLines", () => {
   it("extracts Before -> After diffs from Worker summaries", () => {
     const diffs = parseFieldDiffLines(
       "- Assignee: Unassigned -> Dana Park\n- Priority: Medium → High\nNote: Ready."
@@ -248,7 +213,7 @@ describe("reviewSnooze & parseFieldDiffLines", () => {
   });
 });
 
-/** Opens the decision window from the greeting, as a reader does. */
+/** Opens the decision reel from the greeting, as a reader does. */
 function openDeck() {
   if (screen.queryByTestId("fp-deck-sheet")) return;
   fireEvent.click(screen.getByTestId("fp-greeting-subtitle"));
@@ -306,7 +271,7 @@ function renderDesk(props: Partial<Parameters<typeof HomeFirstPrinciples>[0]> = 
 }
 
 describe("HomeFirstPrinciples (Two-Column Desk + Decision Window)", () => {
-  it("keeps the deck in a window: closed by default, opened from the greeting", async () => {
+  it("keeps the deck in a reel: closed by default, opened from the greeting", async () => {
     const user = userEvent.setup();
     renderDesk();
 
@@ -321,7 +286,7 @@ describe("HomeFirstPrinciples (Two-Column Desk + Decision Window)", () => {
 
     await user.click(subtitle);
     expect(screen.getByTestId("fp-deck-sheet")).toBeVisible();
-    expect(screen.getByRole("heading", { name: "To decide" })).toBeVisible();
+    expect(screen.getByRole("dialog", { name: "To decide" })).toBeVisible();
     expect(subtitle).toHaveAttribute("aria-expanded", "true");
     expect(screen.getByTestId("router-deck-state")).toHaveTextContent("false");
   });
@@ -403,7 +368,7 @@ describe("HomeFirstPrinciples (Two-Column Desk + Decision Window)", () => {
     expect(screen.queryByTestId("fp-deck-sheet")).toBeNull();
 
     openDeck();
-    const scrim = document.querySelector(".comma-fp-deck-sheet-overlay");
+    const scrim = document.querySelector(".comma-ig-reel-overlay");
     expect(scrim).not.toBeNull();
     fireEvent.pointerDown(scrim!);
     fireEvent.pointerUp(scrim!);
@@ -438,15 +403,14 @@ describe("HomeFirstPrinciples (Two-Column Desk + Decision Window)", () => {
     openDeck();
 
     // A Task's card is done by its main action and talked to in its own
-    // conversation: it has no chat or dismiss button, only Remind later.
+    // conversation: it has no chat or dismiss button.
     showCard("task:launch-diff");
     const taskCard = screen.getByTestId("fp-card-task:launch-diff");
     expect(within(taskCard).queryByTestId("fp-discuss-task:launch-diff")).toBeNull();
     expect(within(taskCard).queryByTestId("fp-dismiss-task:launch-diff")).toBeNull();
     expect(within(taskCard).queryByTestId("fp-more-task:launch-diff")).toBeNull();
-    expect(within(taskCard).getByTestId("fp-snooze-task:launch-diff")).toBeVisible();
 
-    // Marked done: the card leaves, the one after it takes its place, and
+    // Left as it is: the card leaves, the one after it takes its place, and
     // Undo brings it back on top.
     showCard("routine:mail:northwind");
     await user.click(screen.getByTestId("fp-dismiss-routine:mail:northwind"));
@@ -458,14 +422,6 @@ describe("HomeFirstPrinciples (Two-Column Desk + Decision Window)", () => {
     expect(screen.getByTestId("fp-card-routine:mail:northwind")).toBeVisible();
     expect(screen.getByTestId("fp-deck-counter")).toHaveTextContent("1 / 3");
 
-    // Snoozed: it leaves for the later list, and Undo brings it back too.
-    await user.click(screen.getByTestId("fp-snooze-routine:mail:northwind"));
-    await user.click(await screen.findByRole("menuitem", { name: /Later today/ }));
-    expect(screen.queryByTestId("fp-card-routine:mail:northwind")).toBeNull();
-    expect(screen.getByTestId("fp-later-toggle")).toBeVisible();
-    await user.click(screen.getByTestId("fp-settled-undo"));
-    expect(screen.getByTestId("fp-card-routine:mail:northwind")).toBeVisible();
-
     // A sent reply cannot be taken back: the note says it was sent, offers no
     // Undo, and fades by itself.
     await user.click(screen.getByTestId("fp-primary-routine:mail:northwind"));
@@ -476,25 +432,6 @@ describe("HomeFirstPrinciples (Two-Column Desk + Decision Window)", () => {
     expect(screen.queryByTestId("fp-settled-undo")).toBeNull();
     act(() => clock.advance(4000));
     expect(screen.queryByTestId("fp-settled-banner")).toBeNull();
-  });
-
-  it("restores a snoozed card from the later list onto the top of the deck", async () => {
-    const user = userEvent.setup();
-    renderDesk();
-    openDeck();
-
-    showCard("routine:auto:monday");
-    await user.click(screen.getByTestId("fp-snooze-routine:auto:monday"));
-    await user.click(await screen.findByRole("menuitem", { name: /Tomorrow/ }));
-    expect(screen.queryByTestId("fp-card-routine:auto:monday")).toBeNull();
-
-    await user.click(screen.getByTestId("fp-later-toggle"));
-    const tray = screen.getByTestId("fp-snoozed-tray");
-    // The later list takes the stage while it is open.
-    expect(screen.queryByTestId("fp-card-feed")).toBeNull();
-    await user.click(within(tray).getByRole("button", { name: "Restore" }));
-    expect(screen.queryByTestId("fp-snoozed-tray")).toBeNull();
-    expect(screen.getByTestId("fp-card-routine:auto:monday")).toBeVisible();
   });
 
   it("says the deck is cleared inside the window when nothing is left", () => {
@@ -514,7 +451,7 @@ describe("HomeFirstPrinciples (Two-Column Desk + Decision Window)", () => {
 
     // The greeting stays the window's button with nothing to decide.
     openDeck();
-    expect(screen.getByRole("heading", { name: "To decide" })).toBeVisible();
+    expect(screen.getByRole("dialog", { name: "To decide" })).toBeVisible();
     expect(screen.queryByTestId("fp-deck-counter")).toBeNull();
     expect(screen.getByTestId("fp-refresh-briefing")).toBeVisible();
     expect(screen.getByTestId("fp-cleared-state")).toHaveTextContent("All caught up");
@@ -654,7 +591,7 @@ describe("Home decision deck: actions, Undo and refresh", () => {
     await user.click(screen.getByTestId("fp-dismiss-routine:card:row"));
     expect(screen.queryByTestId("fp-card-routine:card:row")).toBeNull();
     expect(screen.getByTestId("fp-settled-banner")).toHaveTextContent(
-      "Marked done: Summarise the open pricing questions"
+      "Left as it is: Summarise the open pricing questions"
     );
     act(() => clock.advance(DISMISS_UNDO_WINDOW_MS - 1));
     expect(onDismiss).not.toHaveBeenCalled();
@@ -765,19 +702,6 @@ describe("Home decision deck: actions, Undo and refresh", () => {
     );
   });
 
-  it("undoes a snooze by bringing the card back from later", async () => {
-    const user = userEvent.setup();
-    renderDeck();
-    await user.click(screen.getByTestId("fp-snooze-routine:card:row"));
-    await user.click(await screen.findByRole("menuitem", { name: /Tomorrow/ }));
-    expect(screen.queryByTestId("fp-card-routine:card:row")).toBeNull();
-    expect(readSnoozedReviewItems("ws-undo")).toHaveLength(1);
-
-    await user.click(screen.getByTestId("fp-settled-undo"));
-    expect(screen.getByTestId("fp-card-routine:card:row")).toBeVisible();
-    expect(readSnoozedReviewItems("ws-undo")).toHaveLength(0);
-  });
-
   it("offers no Undo after asking Comma or approving a Task", async () => {
     const user = userEvent.setup();
     const approve: HomeReviewItem = {
@@ -807,11 +731,8 @@ describe("Home decision deck: actions, Undo and refresh", () => {
     expect(screen.getByTestId("fp-discuss-routine:card:row")).toHaveAccessibleName(
       "Edit in chat"
     );
-    expect(screen.getByTestId("fp-snooze-routine:card:row")).toHaveAccessibleName(
-      "Later"
-    );
     expect(screen.getByTestId("fp-dismiss-routine:card:row")).toHaveAccessibleName(
-      "Done"
+      "Leave it"
     );
   });
 
@@ -1024,6 +945,38 @@ describe("A card's chat button and its other actions", () => {
     );
   });
 
+  it("sends words for Comma from the card's foot, with what the card is about", async () => {
+    const user = userEvent.setup();
+    const onAskRouter = vi.fn();
+    const onDiscuss = vi.fn();
+    render(
+      <CommaI18nProvider>
+        <HomeFirstPrinciples
+          items={[first, second]}
+          onAskRouter={onAskRouter}
+          onDiscuss={onDiscuss}
+          onExecute={vi.fn()}
+          renderRouterChat={() => <div />}
+          workspaceId="ws-ask"
+        />
+      </CommaI18nProvider>
+    );
+    openDeck();
+    // The line takes the staging button's place.
+    expect(screen.queryByTestId("fp-discuss-routine:a")).toBeNull();
+    const field = screen.getByTestId("fp-ask-routine:a");
+    expect(screen.getByTestId("fp-ask-send-routine:a")).toBeDisabled();
+    await user.type(field, "Only the P0s, please{Enter}");
+    expect(onAskRouter).toHaveBeenCalledTimes(1);
+    const sent = onAskRouter.mock.calls[0]![0] as string;
+    expect(sent.startsWith("Only the P0s, please")).toBe(true);
+    expect(sent).toContain("Triage the launch issues");
+    expect(onDiscuss).not.toHaveBeenCalled();
+    // The card stays, the line empties for the next words.
+    expect(field).toHaveValue("");
+    expect(screen.getByTestId("fp-deck-sheet")).toBeVisible();
+  });
+
   it("names the card's other actions in its More menu", async () => {
     const user = userEvent.setup();
     const onDiscuss = vi.fn();
@@ -1035,7 +988,7 @@ describe("A card's chat button and its other actions", () => {
 
     openDeck();
     await user.click(screen.getByTestId("fp-more-routine:a"));
-    await user.click(await screen.findByRole("menuitem", { name: "Mark as done" }));
+    await user.click(await screen.findByRole("menuitem", { name: "Leave it" }));
     expect(screen.queryByTestId("fp-card-routine:a")).toBeNull();
     expect(screen.getByTestId("fp-settled-banner")).toBeVisible();
   });
@@ -1292,7 +1245,7 @@ describe("The deck's motion", () => {
   const second = routineCard("routine:second", "Summarise the customer bugs");
   const arrival = routineCard("routine:arrival", "Reply to the pricing question");
 
-  it("throws a decided card off the stack and raises the next, but stays still for what nobody did here", () => {
+  it("lifts a decided card off the row and brings in the next, but stays still for what nobody did here", () => {
     const played = recordAnimations();
     const view = render(liveDeck([first, second]));
     openDeck();
@@ -1302,10 +1255,17 @@ describe("The deck's motion", () => {
     expect(screen.getByTestId("fp-card-routine:first")).toBeVisible();
 
     fireEvent.click(screen.getByTestId("fp-dismiss-routine:first"));
-    const thrown = played.find((entry) => entry.ghost);
-    // Marked done goes left, and the copy thrown is no card.
-    expect(String(thrown?.keyframes.at(-1)?.transform)).toContain("translate(-");
-    expect(thrown?.card).toBeUndefined();
+    const lifted = played.filter((entry) => entry.ghost);
+    // Left as it is, the card is lifted up and fades (the rise and the fade
+    // run on their own clocks), and the copy lifted is no card.
+    expect(
+      lifted.some((entry) =>
+        String(entry.keyframes.at(-1)?.transform).includes("translateY(-")
+      )
+    ).toBe(true);
+    expect(lifted.some((entry) => entry.keyframes.at(-1)?.opacity === 0)).toBe(true);
+    expect(lifted.length).toBeGreaterThan(0);
+    expect(lifted.every((entry) => entry.card === undefined)).toBe(true);
     expect(played.some((entry) => entry.card === "routine:second")).toBe(true);
     expect(screen.getByTestId("fp-card-routine:second")).toBeVisible();
   });
@@ -1658,7 +1618,7 @@ describe("An empty deck before the first briefing", () => {
     expect(onOpenUrl).toHaveBeenCalledTimes(1);
   });
 
-  it("renders unified 4-layer brief cards with selectable options, honest delivery verbs, and collapsed original disclosure", () => {
+  it("renders unified 4-layer brief cards with selectable options, honest delivery verbs, and the original in full", () => {
     const slackUrl = "https://acme.slack.com/archives/C1/p1796376540000100";
     const mailUrl = "https://mail.google.com/mail/u/0/#inbox/msg-2";
 
@@ -1851,13 +1811,7 @@ describe("An empty deck before the first briefing", () => {
     const primaryBtn = within(slackCard).getByTestId(`fp-primary-${slackItem.id}`);
     expect(primaryBtn).toHaveTextContent("Reply as Comma in #comma-app");
 
-    // Layer 4: Original message is collapsed by default; toggling does NOT trigger card jump.
-    expect(
-      within(slackCard).queryByTestId(`fp-original-quote-${slackItem.id}`)
-    ).toBeNull();
-    fireEvent.click(
-      within(slackCard).getByTestId(`fp-original-toggle-${slackItem.id}`)
-    );
+    // Layer 4: The original message reads in full under the summary.
     expect(
       within(slackCard).getByTestId(`fp-original-quote-${slackItem.id}`)
     ).toHaveTextContent("Should we ship v0.4 today or wait for the build fix?");

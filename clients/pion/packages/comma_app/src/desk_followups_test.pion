@@ -269,6 +269,8 @@ test "New task: the place chosen from the Machine chip: a Monoid workspace's sta
   m.act(comma_app_state::AppAction::NewTaskDevicesLoaded([
     comma_app_state::NewTaskDevice::{ id: "dev-1", name: "Smoke Lab", own_station: "st-a", stations: [("st-a", "alpha"), ("st-b", "beta")], task_models: [] },
   ]))
+  // (the devices and the machines known: the host tells both, `NewTaskPlacesKnown`)
+  m.act(comma_app_state::AppAction::NewTaskPlacesKnown(Some([]), true))
   t.run_shown(400.0)
   debug_assert(target_of(m) == Some(comma_app_state::NewTaskTarget::TargetCloud), "the cloud by default")
   t.click(view::Role::Button, label=msg("station_task_cloud"))

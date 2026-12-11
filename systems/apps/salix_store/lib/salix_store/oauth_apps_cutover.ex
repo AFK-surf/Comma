@@ -30,7 +30,9 @@ defmodule SalixStore.OAuthAppsCutover do
   writers=0 window.
   """
 
-  alias SalixStore.{Keys, OAuthProviderApps, Repo, S3}
+  import SalixStore.CutoverEnumeration, only: [enumerate_prefix: 2, reduce_ok: 2]
+
+  alias SalixStore.{Keys, OAuthProviderApps, Repo}
 
   @marker_name "oauth_apps_v1"
   @suffix ".json"
@@ -279,28 +281,6 @@ defmodule SalixStore.OAuthAppsCutover do
     }
   end
 
-  # --- shared enumeration + validation helpers ---
-
-  # Fail-closed prefix walk: full pagination, every object fetched, decoded, and
-  # validated by `check`; any error aborts the whole enumeration.
-  defp enumerate_prefix(prefix, check) do
-    with {:ok, objects} <- S3.list_all(prefix) do
-      objects
-      |> Enum.reduce_while({:ok, []}, fn %{key: key}, {:ok, acc} ->
-        with {:ok, rec} <- read_json(key),
-             {:ok, value} <- check.(key, rec) do
-          {:cont, {:ok, [value | acc]}}
-        else
-          {:error, reason} -> {:halt, {:error, {:enumerate_failed, key, reason}}}
-        end
-      end)
-      |> case do
-        {:ok, values} -> {:ok, Enum.reverse(values)}
-        {:error, _} = error -> error
-      end
-    end
-  end
-
   # ctl/oauth/provider_apps/{tenant}/{provider}.json → {tenant, provider}. The
   # parsed pair must rebuild the EXACT canonical key, so a non-canonical object
   # (no `.json` suffix, a `.bak` variant, a trailing slash) fails closed rather
@@ -344,18 +324,6 @@ defmodule SalixStore.OAuthAppsCutover do
     end
   end
 
-  # Require a JSON object: a top-level array/scalar body fails closed here, before
-  # any caller accesses `rec["field"]` (Access on a non-map raises).
-  defp read_json(key) do
-    with {:ok, %{body: body}} <- S3.get(key),
-         {:ok, record} when is_map(record) <- Jason.decode(body) do
-      {:ok, record}
-    else
-      {:error, _} = error -> error
-      _ -> {:error, :invalid_record}
-    end
-  end
-
   # from_record feeds these into :string columns; a non-string JSON value raises
   # Ecto.ChangeError at insert. nil is fine (from_record substitutes a default).
   defp optional_string?(value), do: is_nil(value) or is_binary(value)
@@ -364,15 +332,6 @@ defmodule SalixStore.OAuthAppsCutover do
   # a non-integer or out-of-range value raises mid-import.
   defp valid_updated_at?(value),
     do: is_integer(value) and value >= 0 and value <= @max_epoch_seconds
-
-  defp reduce_ok(items, fun) do
-    Enum.reduce_while(items, :ok, fn item, :ok ->
-      case fun.(item) do
-        :ok -> {:cont, :ok}
-        {:error, _} = error -> {:halt, error}
-      end
-    end)
-  end
 
   defp mark!(evidence, timeout_ms) when is_map(evidence) do
     now = SystemsClock.utc_now()

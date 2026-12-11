@@ -1,0 +1,100 @@
+// Drive keeps the node's listing and the core's apart (drive/index.ts `#nodeSpaces`/`#nodeFiles` beside `#hosted` and
+// `#taskFiles`): the core listing again (each page of Task Files) never takes the node's files away, and with a node its
+// `comma-drive` stands for the hosted one.
+
+import "signals"
+
+fn ts_core_spaces() -> Array[DriveSpace] {
+  [
+    DriveSpace::{ id: "comma-drive", name: "Lin", remote: true, synced: true, writable: true },
+    DriveSpace::{ id: "comma-task-files", name: "Task Files", remote: true, synced: true, writable: false },
+  ]
+}
+
+fn ts_core_files(n : Int) -> Array[DriveFile] {
+  let out : Array[DriveFile] = []
+  for i in 0..<n {
+    out.push(DriveFile::{ id: "task-" + i.to_string(), space: "comma-task-files", path: [], name: "out-" + i.to_string() + ".md", folder: false, size: 10L, modified_ms: fixture_now_ms, versions: 1, kind: FileKind::KindMarkdown, body: "" })
+  }
+  out
+}
+
+fn ts_node_space() -> DriveSpace {
+  DriveSpace::{ id: "comma-drive", name: "Lin's Comma Drive", remote: false, synced: true, writable: true }
+}
+
+fn ts_node_file() -> DriveFile {
+  DriveFile::{ id: "synch:comma-drive:notes.md", space: "comma-drive", path: [], name: "notes.md", folder: false, size: 5L, modified_ms: fixture_now_ms, versions: 1, kind: FileKind::KindMarkdown, body: "" }
+}
+
+fn ts_has_file(m : AppModel, id : String) -> Bool {
+  for f in signals::untracked(fn() { m.files.get() }) {
+    if f.id == id {
+      return true
+    }
+  }
+  false
+}
+
+// (the spaces shown with this id, and whether each is the node's)
+fn ts_spaces_of(m : AppModel, id : String) -> Array[Bool] {
+  let out : Array[Bool] = []
+  for sp in signals::untracked(fn() { m.drive_spaces.get() }) {
+    if sp.id == id {
+      out.push(!sp.remote)
+    }
+  }
+  out
+}
+
+test "drive: the core listing again (each Task Files page) keeps the node's files; one comma-drive, the node's" {
+  let m = AppModel::new(clock=fixture_now_ms)
+  let _ = m.dispatch(AppAction::DriveLoaded(ts_core_spaces(), []))
+  let _ = m.dispatch(AppAction::DriveLocalSpacesLoaded([ts_node_space()], [ts_node_file()], []))
+  debug_assert(ts_has_file(m, "synch:comma-drive:notes.md"), "the node's file after its snapshot")
+  // (the core's refresh: the tree, then Task Files page by page)
+  let _ = m.dispatch(AppAction::DriveLoaded(ts_core_spaces(), ts_core_files(1)))
+  debug_assert(ts_has_file(m, "synch:comma-drive:notes.md") && ts_has_file(m, "task-0"), "a core listing after the node's keeps both")
+  let _ = m.dispatch(AppAction::DriveLoaded(ts_core_spaces(), ts_core_files(2)))
+  debug_assert(ts_has_file(m, "synch:comma-drive:notes.md") && ts_has_file(m, "task-1"), "and the next page too")
+  debug_assert(ts_spaces_of(m, "comma-drive") == [true], "one comma-drive, the node's")
+  debug_assert(signals::untracked(fn() { m.drive.get() }).space == "comma-drive", "the space open stays")
+  debug_assert(m.drive_node_space("comma-drive") && !m.drive_node_space("comma-task-files"), "the node's space is the node's")
+}
+
+test "drive: the node's snapshot after the core's listing keeps the core's Task Files; one comma-drive, the node's" {
+  let m = AppModel::new(clock=fixture_now_ms)
+  let _ = m.dispatch(AppAction::DriveLoaded(ts_core_spaces(), ts_core_files(2)))
+  debug_assert(ts_spaces_of(m, "comma-drive") == [false], "before the node: the hosted space")
+  let _ = m.dispatch(AppAction::DriveLocalSpacesLoaded([ts_node_space()], [ts_node_file()], []))
+  let _ = m.dispatch(AppAction::DriveLocalSpacesLoaded([ts_node_space()], [ts_node_file()], []))
+  debug_assert(ts_has_file(m, "synch:comma-drive:notes.md") && ts_has_file(m, "task-0") && ts_has_file(m, "task-1"), "both sources")
+  debug_assert(ts_spaces_of(m, "comma-drive") == [true], "one comma-drive, the node's")
+}
+
+test "drive: without the grant none of the node's shows, whatever the order; the grant back shows it again" {
+  let m = AppModel::new(clock=fixture_now_ms)
+  let _ = m.dispatch(AppAction::WorkspaceKind(false, false))
+  let _ = m.dispatch(AppAction::DriveLocalSpacesLoaded([ts_node_space()], [ts_node_file()], []))
+  let _ = m.dispatch(AppAction::DriveLoaded(ts_core_spaces(), ts_core_files(1)))
+  debug_assert(!ts_has_file(m, "synch:comma-drive:notes.md") && ts_has_file(m, "task-0"), "the core's only")
+  debug_assert(ts_spaces_of(m, "comma-drive") == [false] && !m.drive_node_space("comma-drive"), "the hosted comma-drive")
+  let _ = m.dispatch(AppAction::WorkspaceKind(false, true))
+  debug_assert(ts_has_file(m, "synch:comma-drive:notes.md") && ts_has_file(m, "task-0"), "the grant: both")
+  debug_assert(ts_spaces_of(m, "comma-drive") == [true], "one comma-drive, the node's")
+}
+
+test "drive: signed out or switched, the core's listing goes and the node's hides; an own workspace again shows the node's without a new snapshot" {
+  for reset in [AppAction::SignedOut, AppAction::WorkspaceSwitched] {
+    let m = AppModel::new(clock=fixture_now_ms)
+    let _ = m.dispatch(AppAction::DriveLoaded(ts_core_spaces(), ts_core_files(1)))
+    let _ = m.dispatch(AppAction::DriveLocalSpacesLoaded([ts_node_space()], [ts_node_file()], []))
+    let _ = m.dispatch(reset)
+    debug_assert(!ts_has_file(m, "synch:comma-drive:notes.md") && !ts_has_file(m, "task-0"), "nothing of either after the reset")
+    // (the next workspace's listing, before the core says it may use this computer's Drive)
+    let _ = m.dispatch(AppAction::DriveLoaded(ts_core_spaces(), []))
+    debug_assert(!ts_has_file(m, "synch:comma-drive:notes.md") && !ts_has_file(m, "task-0"), "not the node's before the grant, nor the old Task Files")
+    let _ = m.dispatch(AppAction::WorkspaceKind(false, true))
+    debug_assert(ts_has_file(m, "synch:comma-drive:notes.md") && ts_spaces_of(m, "comma-drive") == [true], "an own workspace: the node's as last said")
+  }
+}

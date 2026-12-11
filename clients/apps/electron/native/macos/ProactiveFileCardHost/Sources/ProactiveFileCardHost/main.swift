@@ -16,54 +16,73 @@
 //            {"type":"reposition","cardId","anchorRect"}
 //            {"type":"updateMode","cardId","actionMode","primaryActionLabel","notice"?}
 //            {"type":"hide","cardId","immediate"?}
+//            {"type":"showProposals","items":[{"id","mailKey","lane":"R"|"T","title","subtitle",
+//             "primaryActionLabel","dismissLabel","draftId"?,"draftRev"?,"intentEpoch","sourceKind",
+//             "state"?:"applying"|"failed"|"created","statusText"?,"autoDismissMs"?}],"undoBanner"?:{"draftId",
+//             "draftRev","rowGeneration","label","undoLabel","remainingMs"},"anchorRect","targetWindowNumber",
+//             "appearance"}
+//            {"type":"repositionProposals","anchorRect","targetWindowNumber"}
+//            {"type":"hideProposals","immediate"?}
 //            {"type":"quit"}
 //   stdout → {"type":"ready"}
 //            {"type":"shown","cardId"}
 //            {"type":"skipped","cardId","reason":"no_room"|"no_screen"}
 //            {"type":"closed","cardId","reason":"hidden"|"replaced"|"dismissed"|"timeout"|"quit"|"no_room"|"no_screen"}
 //            {"type":"action","cardId","action":"attach"|"copy"|"drag_started"|"dismiss"}
+//            {"type":"proposalAction","action":"preview"|"apply"|"dismiss"|"undo_discard"|"open_task","itemId"?,
+//             "mailKey"?,"draftId"?,"draftRev"?,"rowGeneration"?}
+//            {"type":"proposalClosed","itemId","mailKey"?,"reason":"timeout"}
+//            {"type":"proposalsHeld","items":[{"itemId","mailKey"?,"remainingMs"}]}
+// The proposal rows (lanes R and T, and a discarded draft's undo) float 16pt inside the focused
+// window's bottom-right corner over one feathered field, apart from the file card (ProposalController).
+// Their words are Main's; the host keeps each row's time (`autoDismissMs`), held while the pointer is on
+// a control, and says `proposalClosed` when it runs out. While the pointer holds the rows it says
+// `proposalsHeld` at once and every 5 s: each timed row and the time it will have when the pointer lets go.
 // stdin EOF quits, as `quit` does.
-//
-// `--render-snapshots <dir> [--only <name prefix>]` renders the suggestion's
-// states as PNGs (the same Core Animation layers, offscreen) and exits.
 
 import AppKit
 import Foundation
 import ProactiveFileCardCore
+import ProactiveFileCardUI
 
-func write(_ event: CardEvent) {
-    guard let line = event.line else { return }
+func write(line: String?) {
+    guard let line else { return }
     print(line)
     fflush(stdout)
 }
 
-let arguments = CommandLine.arguments
-
-if let index = arguments.firstIndex(of: "--render-snapshots") {
-    let directory = index + 1 < arguments.count ? arguments[index + 1] : "snapshots"
-    let only = arguments.firstIndex(of: "--only").flatMap { $0 + 1 < arguments.count ? arguments[$0 + 1] : nil }
-    _ = NSApplication.shared
-    exit(SnapshotRenderer.renderAll(to: URL(fileURLWithPath: directory, isDirectory: true), only: only) ? 0 : 1)
-}
+func write(_ event: CardEvent) { write(line: event.line) }
 
 NSApplication.shared.setActivationPolicy(.accessory)
 let controller = CardController(emit: write)
+let proposals = ProposalController(emit: { write(line: $0.line) })
 
 DispatchQueue.global(qos: .userInitiated).async {
     while let line = readLine() {
         guard let data = line.data(using: .utf8) else { continue }
         do {
-            let command = try JSONDecoder().decode(CardCommand.self, from: data)
+            let command = try JSONDecoder().decode(HostCommand.self, from: data)
             // The main queue keeps Main's order: a hide never overtakes its show.
             DispatchQueue.main.async {
-                MainActor.assumeIsolated { controller.handle(command) }
+                MainActor.assumeIsolated {
+                    switch command {
+                    case let .card(command):
+                        if command == .quit { proposals.closeNow() }
+                        controller.handle(command)
+                    case let .proposals(command):
+                        proposals.handle(command)
+                    }
+                }
             }
         } catch {
             FileHandle.standardError.write(Data("ProactiveFileCardHost ignored a command: \(error)\n".utf8))
         }
     }
     DispatchQueue.main.async {
-        MainActor.assumeIsolated { controller.quit() }
+        MainActor.assumeIsolated {
+            proposals.closeNow()
+            controller.quit()
+        }
     }
 }
 

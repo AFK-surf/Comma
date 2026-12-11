@@ -238,11 +238,12 @@ defmodule SalixStore.TriageProductRuntime do
 
   Every candidate is attributed to `knowledge_scope: "project"` with
   `scope_owner: %{"kind" => "project", "id" => project_id}` so `subject_key`
-  matches Slack triage's project-scoped entries. Activation follows the exact
-  same automatic rules as Slack triage: `explicit` candidates with no active
-  entry on that `subject_key` activate automatically, matching active entries
-  reinforce their evidence without mutating values or evicting original
-  provenance, and `inferred` or conflicting values land as `proposed`.
+  matches Slack triage's project-scoped entries. Only what takes effect is
+  kept: `explicit` candidates with no active entry on that `subject_key`
+  activate automatically, and matching active entries reinforce their
+  evidence without mutating values or evicting original provenance. An
+  `inferred` or conflicting value is not written (`not_retained`): nothing
+  would ever promote it.
   """
   @spec record_group_triage_context(String.t(), String.t(), String.t(), [map()]) ::
           {:ok, map()} | {:error, :invalid | :unavailable}
@@ -254,8 +255,7 @@ defmodule SalixStore.TriageProductRuntime do
         {:error, :invalid}
 
       candidates == [] ->
-        {:ok,
-         %{"candidate_count" => 0, "active_count" => 0, "proposed_count" => 0, "entries" => []}}
+        {:ok, %{"candidate_count" => 0, "active_count" => 0, "entries" => []}}
 
       length(candidates) > @max_group_triage_candidates or
           not Enum.all?(candidates, &valid_group_triage_candidate?/1) ->
@@ -273,13 +273,19 @@ defmodule SalixStore.TriageProductRuntime do
                 |> Map.put("knowledge_scope", "project")
                 |> Map.put("scope_owner", %{"kind" => "project", "id" => project_id})
 
-              apply_context_candidate(project_id, agent_id, obligation_id, normalized, %{})
+              apply_context_candidate(
+                project_id,
+                agent_id,
+                obligation_id,
+                normalized,
+                %{},
+                :active_only
+              )
             end)
 
           %{
             "candidate_count" => length(entries),
             "active_count" => Enum.count(entries, &(&1["state"] == "active")),
-            "proposed_count" => Enum.count(entries, &(&1["state"] == "proposed")),
             "entries" => entries
           }
         end)
@@ -1548,7 +1554,15 @@ defmodule SalixStore.TriageProductRuntime do
   defp reuse_context_follow_up(_project_id, _obligation_id, _candidate, _obligation, _effect),
     do: %{"state" => "ignored", "disposition" => "follow_up_reuse_not_applied"}
 
-  defp apply_context_candidate(project_id, agent_id, obligation_id, candidate, obligation) do
+  # `admission` `:active_only` writes nothing that would not take effect.
+  defp apply_context_candidate(
+         project_id,
+         agent_id,
+         obligation_id,
+         candidate,
+         obligation,
+         admission \\ :any
+       ) do
     kind = candidate["kind"]
     subject = String.trim(candidate["subject"])
     value = String.trim(candidate["value"])
@@ -1600,25 +1614,30 @@ defmodule SalixStore.TriageProductRuntime do
 
     active = lock_active_context(project_id, kind, subject_key)
 
-    if active != nil and active.value_key == value_key do
-      reinforce_context(active, source_refs, obligation_id, candidate)
-    else
-      state = context_state(candidate, active)
+    state = context_state(candidate, active)
 
-      insert_context_entry(
-        entry_id,
-        project_id,
-        agent_id,
-        kind,
-        subject_key,
-        value_key,
-        evidence_key,
-        state,
-        candidate,
-        source_refs,
-        obligation_id,
-        obligation
-      )
+    cond do
+      active != nil and active.value_key == value_key ->
+        reinforce_context(active, source_refs, obligation_id, candidate)
+
+      admission == :active_only and state != "active" ->
+        %{"state" => "ignored", "disposition" => "not_retained"}
+
+      true ->
+        insert_context_entry(
+          entry_id,
+          project_id,
+          agent_id,
+          kind,
+          subject_key,
+          value_key,
+          evidence_key,
+          state,
+          candidate,
+          source_refs,
+          obligation_id,
+          obligation
+        )
     end
   end
 

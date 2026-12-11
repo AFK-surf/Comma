@@ -23,18 +23,23 @@ defmodule SalixCluster.SchedulesTest do
     SalixAgent.TestSupport.stop_all_agents()
     prev = SystemsRuntime.get_env(:salix_store, :s3_backend)
     prev_schedule_sink = SystemsRuntime.get_env(:salix_cluster, :schedule_diagnostic_sink)
+    prev_llm = SystemsRuntime.get_env(:salix_agent, :llm)
     SystemsRuntime.put_env(:salix_store, :s3_backend, SalixStore.S3.Fake)
     SystemsRuntime.delete_env(:salix_cluster, :schedule_diagnostic_sink)
     start_supervised!(SalixStore.S3.Fake)
+    start_supervised!(SalixAgent.LLM.Mock)
+    SalixAgent.LLM.Mock.script([])
+    SystemsRuntime.put_env(:salix_agent, :llm, SalixAgent.LLM.Mock)
 
     # Schedules live in the node-global control Postgres now, which no
     # S3.Fake.reset can clear — every file expecting a clean slate truncates.
-    SalixStore.Repo.query!("TRUNCATE schedules, schedule_runs")
+    SalixStore.Repo.query!("WITH _r AS (DELETE FROM schedule_runs) DELETE FROM schedules")
 
     on_exit(fn ->
       SalixAgent.TestSupport.stop_all_agents()
       SystemsRuntime.put_env(:salix_store, :s3_backend, prev)
       restore_env(:salix_cluster, :schedule_diagnostic_sink, prev_schedule_sink)
+      restore_env(:salix_agent, :llm, prev_llm)
     end)
 
     # Delivery now goes through the SalixAgent.deliver ingress, which reads

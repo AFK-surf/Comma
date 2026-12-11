@@ -13,6 +13,8 @@ export interface DialogAction {
   hierarchy?: ButtonHierarchy;
   /** Renders the button disabled and takes it out of the Enter shortcut. */
   disabled?: boolean;
+  /** On its way: the button spins where its icon is and takes no press or shortcut until it is not. */
+  pending?: boolean;
   /** Footer shortcut badge rendered as a trailing icon. Defaults: secondary-gray → esc, primary/destructive → enter. */
   shortcut?: DialogShortcut | false;
   /** Sits at the footer's leading edge, apart from the actions that end the dialog (a way to get help). */

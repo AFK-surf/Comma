@@ -9,8 +9,12 @@ defmodule SalixIM.GroupTriage.LarkSuite do
     changes the webhook answer.
   * Senders are named from the directory; recent context is the thread's or
     the chat's history.
-  * A reply goes in the newest message's thread. An escalation is a Task
-    (`:task_thread`, `TaskDelegator`).
+  * Before a reaction or reply, the thread's (or the chat's) newest page is
+    read again (`current?/3`): the newest message must still be there,
+    neither deleted nor edited, with no person or bot writing after it.
+  * A reply goes in the newest message's thread. An escalation is a private,
+    read-only investigation Task (`:task_thread`, `TaskDelegator`): nothing is
+    written to the chat when it starts.
   """
 
   @behaviour SalixIM.GroupTriage.Adapter
@@ -289,7 +293,10 @@ defmodule SalixIM.GroupTriage.LarkSuite do
       |> Enum.filter(&(is_integer(&1) and &1 > 0))
       |> Enum.min(fn -> 0 end)
 
+    # The page lists the newest first; oldest first, the sort keeps messages
+    # of one millisecond in the order they were written.
     raw_messages
+    |> Enum.reverse()
     |> Enum.filter(&is_map/1)
     |> Enum.reject(&(&1["deleted"] == true))
     |> Enum.map(&normalize_context_message/1)
@@ -299,7 +306,7 @@ defmodule SalixIM.GroupTriage.LarkSuite do
         msg["text"] == "" or
         (earliest_ms > 0 and msg["sent_at_ms"] > earliest_ms)
     end)
-    |> Enum.sort_by(&{&1["sent_at_ms"], &1["message_id"]})
+    |> Enum.sort_by(&Store.message_order(batch.provider, &1))
     |> Enum.take(-@max_context_messages)
   rescue
     _exception -> []
@@ -584,10 +591,146 @@ defmodule SalixIM.GroupTriage.LarkSuite do
   end
 
   @impl true
+  def current?(batch, connect, opts) do
+    if batch.thread_key != "" do
+      with {:ok, page} <- live_page(batch, connect, "get_thread_replies", batch.thread_key, opts),
+           {:ok, target} <- unchanged_target(page, batch) do
+        not written_after?(page, target, batch)
+      else
+        _unprovable -> false
+      end
+    else
+      # The chat's page lists thread roots only: once someone answers the
+      # target in its own thread, that thread is read too.
+      with {:ok, page} <- live_page(batch, connect, "get_chat_history", batch.chat_id, opts),
+           {:ok, target} <- unchanged_target(page, batch),
+           false <- written_after?(page, target, batch) do
+        case text(target["thread_id"]) do
+          "" ->
+            true
+
+          thread_id ->
+            with {:ok, thread} <- live_page(batch, connect, "get_thread_replies", thread_id, opts),
+                 {:ok, thread_target} <- unchanged_target(thread, batch) do
+              not written_after?(thread, thread_target, batch)
+            else
+              _changed_or_unreadable -> false
+            end
+        end
+      else
+        _unprovable_or_answered -> false
+      end
+    end
+  rescue
+    _exception -> false
+  catch
+    _kind, _reason -> false
+  end
+
+  # The newest page of a chat or thread, read live from the platform. A page
+  # from the local message index (a chat the platform refuses to read) does
+  # not record edits and recalls, so it proves nothing.
+  defp live_page(batch, connect, operation, container_id, opts) do
+    key = if operation == "get_chat_history", do: "chat_id", else: "thread_id"
+    params = %{key => container_id, "page_size" => 20, "sort_type" => "ByCreateTimeDesc"}
+
+    case call(batch, connect, operation, params, opts) do
+      {:ok, %{"messages" => messages} = page} when is_list(messages) ->
+        if is_nil(page["source"]),
+          do: {:ok, Enum.filter(messages, &is_map/1)},
+          else: :not_live
+
+      _unreadable ->
+        :unreadable
+    end
+  end
+
+  # The target, still there, neither recalled nor edited. Absent: recalled, or
+  # more than a page was written after it.
+  defp unchanged_target(page, batch) do
+    case Enum.find(page, &(text(&1["message_id"]) == batch.target_message_id)) do
+      %{} = target ->
+        if target["deleted"] == true or target["updated"] == true,
+          do: :changed,
+          else: {:ok, target}
+
+      nil ->
+        :changed
+    end
+  end
+
+  # Whether a person or a bot (this one included) wrote after the target on
+  # the page: someone answered or took it already. Newest first, so a message
+  # listed before the target at the same millisecond came after it.
+  defp written_after?(page, target, batch) do
+    target? = &(text(&1["message_id"]) == batch.target_message_id)
+    {before_target, _rest} = Enum.split_while(page, &(not target?.(&1)))
+
+    Enum.any?(page, fn message ->
+      not target?.(message) and message["deleted"] != true and
+        text(get_in(message, ["sender", "sender_type"])) in ["user", "app", "bot"] and
+        text(message["message_id"]) not in List.wrap(batch.message_ids) and
+        (created_ms(message) > created_ms(target) or
+           (created_ms(message) == created_ms(target) and message in before_target))
+    end)
+  end
+
+  defp created_ms(message) do
+    case Integer.parse(text(message["create_time"])) do
+      {ms, ""} -> ms
+      _missing -> 0
+    end
+  end
+
+  @impl true
   def router_allowed?(_batch, _connect), do: true
 
   @impl true
   def router_reacts?, do: true
+
+  # Read live; only an explicit `external: false` counts as inside.
+  @impl true
+  def external_chat?(batch, connect, opts) do
+    case call(batch, connect, "get_chat", %{"chat_id" => batch.chat_id}, opts) do
+      {:ok, %{"external" => false}} -> false
+      _outside_or_unknown -> true
+    end
+  rescue
+    _exception -> true
+  catch
+    _kind, _reason -> true
+  end
+
+  @doc false
+  def operator_audience(batch, connect, opts) do
+    audience_opts =
+      if is_function(Keyword.get(opts, :provider_call), 5) do
+        [
+          fetch_chat: fn ->
+            call(batch, connect, "get_chat", %{"chat_id" => batch.chat_id}, opts)
+          end,
+          fetch_members: fn ->
+            case call(batch, connect, "list_chat_members", %{"chat_id" => batch.chat_id}, opts) do
+              {:ok, %{"items" => items}} when is_list(items) -> {:ok, items}
+              {:ok, items} when is_list(items) -> {:ok, items}
+              other -> other
+            end
+          end
+        ]
+      else
+        []
+      end
+
+    SalixIM.OperatorAudience.classify_conversation(connect, batch.chat_id, audience_opts)
+  rescue
+    _exception -> :unknown
+  catch
+    _kind, _reason -> :unknown
+  end
+
+  @doc false
+  def provider_call(batch, connect, operation, params, opts),
+    do: call(batch, connect, operation, params, opts)
 
   @impl true
   def escalate(batch, connect, decision, opts) do
@@ -597,10 +740,6 @@ defmodule SalixIM.GroupTriage.LarkSuite do
       do: delegator.delegate(batch, connect, decision, opts),
       else: delegator.delegate(batch, connect, decision)
   end
-
-  @doc false
-  def provider_call(batch, connect, operation, params, opts),
-    do: call(batch, connect, operation, params, opts)
 
   defp call(batch, connect, operation, params, opts) do
     scope = %{tool_call_id: "lark-triage:" <> batch.id}
@@ -707,47 +846,70 @@ defmodule SalixIM.GroupTriage.LarkSuite do
 
   defmodule TaskDelegator do
     @moduledoc """
-    Hands a triage investigation to the Group's Task agent through
-    `SalixIM.TaskPlacement`, at the Group's default place and default Task
-    model (no place is named here), then binds the source thread to the Task
-    so later replies there reach it. For a top-level message (`thread_key == ""`),
-    opens a thread with a brief receipt after Task creation succeeds and binds
-    the new thread to the Task. A Group without a Task agent gets no Task and
-    no message.
+    Hands a triage investigation (Feishu, Lark or Slack) to the Group's
+    read-only triage Worker in a private Task (`SalixIM.TaskPlacement.create_group_triage_task_conversation/4`).
+    Nothing is written to the chat: no receipt, no card, no thread binding.
+    The Task carries the chat scope the Worker's tools are held to, with
+    whether the chat has outside members, read live (the adapter's
+    `external_chat?/3`).
+    The Task's result settles the batch (`SalixIM.GroupTriageTask`), and only
+    a substantive one is ever sent, by the batch. A Group whose Worker cannot
+    be placed gets no Task.
     """
 
-    require Logger
+    import SalixIM.GroupTriage, only: [text: 1, bounded: 2]
 
-    alias SalixIM.{FeishuThreadTaskBinding, LarkThreadTaskBinding, TaskPlacement}
+    alias SalixIM.TaskPlacement
+
+    @max_content_bytes 12_000
 
     @spec delegate(map(), map(), map(), keyword()) :: {:ok, String.t()} | {:error, term()}
     def delegate(batch, connect, decision, opts \\ []) do
       attrs = %{
         "title" => decision.task_title,
-        "content" => decision.task_prompt <> "\n\n" <> source(batch),
-        "client_request_id" => "lark-triage:" <> batch.id,
-        "source_refs" => %{"origin_agent_id" => batch.router_agent_id}
+        "content" =>
+          Enum.join([decision.task_prompt, messages(batch), source(batch)], "\n\n")
+          |> bounded(@max_content_bytes)
       }
 
-      case TaskPlacement.create_task_conversation(batch.group_id, batch.router_agent_id, attrs) do
-        {:ok, %{"conversation_id" => conversation_id}} ->
-          bind_or_open_thread(batch, connect, conversation_id, opts)
-          {:ok, conversation_id}
+      case TaskPlacement.create_group_triage_task_conversation(
+             batch.group_id,
+             batch.router_agent_id,
+             attrs,
+             %{
+               provider: batch.provider,
+               batch_id: batch.id,
+               connect_id: batch.connect_id,
+               chat_id: batch.chat_id,
+               thread_key: batch.thread_key,
+               external: external?(batch, connect, opts)
+             }
+           ) do
+        {:ok, %{"conversation_id" => conversation_id}} -> {:ok, conversation_id}
+        {:error, _reason} = error -> error
+      end
+    end
 
-        {:error, {:task_worker, _reason}} ->
-          {:error, :worker_unavailable}
+    # Whether the chat may have outside members: what the Worker may read
+    # follows (`SalixAgent.GroupTriagePolicy`). The batch's own live read when
+    # it was evaluated (`:external_chat`), else read now.
+    defp external?(batch, connect, opts) do
+      case Keyword.get(opts, :external_chat) do
+        external when is_boolean(external) ->
+          external
 
-        {:error, _reason} = error ->
-          error
+        nil ->
+          SalixIM.GroupTriage.Adapter.for(batch.provider).external_chat?(batch, connect, opts)
       end
     end
 
     @doc false
     def source(batch) do
-      platform = if batch.provider == "feishu", do: "Feishu", else: "Lark"
+      platform =
+        Map.fetch!(%{"feishu" => "Feishu", "lark" => "Lark", "slack" => "Slack"}, batch.provider)
 
       [
-        "Source: #{platform} group chat",
+        "Source: #{platform} #{if(batch.provider == "slack", do: "channel", else: "group chat")}",
         if(batch.chat_name != "", do: " \"#{batch.chat_name}\""),
         " (chat_id #{batch.chat_id}, connect_id #{batch.connect_id}),",
         " message #{batch.target_message_id}",
@@ -758,90 +920,14 @@ defmodule SalixIM.GroupTriage.LarkSuite do
       |> Enum.join()
     end
 
-    defp bind_or_open_thread(%{thread_key: ""} = batch, connect, conversation_id, opts) do
-      params = %{
-        "chat_id" => batch.chat_id,
-        "reply_to" => batch.target_message_id,
-        "reply_in_thread" => true,
-        "text" => receipt_text(batch)
-      }
+    defp messages(batch) do
+      lines =
+        Enum.map_join(batch.messages_json, "\n", fn message ->
+          sender = text(message["sender_name"])
+          "- #{if(sender == "", do: "someone", else: sender)}: #{text(message["text"])}"
+        end)
 
-      case SalixIM.GroupTriage.LarkSuite.provider_call(
-             batch,
-             connect,
-             "send_message",
-             params,
-             opts
-           ) do
-        {:ok, %{} = sent} ->
-          thread_id = extract_text(get_in(sent, ["message", "thread_id"]) || sent["thread_id"])
-          receipt_id = extract_text(get_in(sent, ["message", "message_id"]) || sent["message_id"])
-
-          if thread_id != "" do
-            bind_message_id = if(receipt_id != "", do: receipt_id, else: batch.target_message_id)
-            bind(batch, connect, conversation_id, thread_id, bind_message_id, opts)
-          else
-            Logger.warning(
-              "lark_suite_triage_delegate_receipt_missing_thread provider=#{batch.provider}"
-            )
-
-            :ok
-          end
-
-        {:error, _reason} ->
-          Logger.warning("lark_suite_triage_delegate_receipt_failed provider=#{batch.provider}")
-          :ok
-      end
-    rescue
-      _exception ->
-        Logger.warning("lark_suite_triage_delegate_receipt_failed provider=#{batch.provider}")
-        :ok
-    end
-
-    defp bind_or_open_thread(batch, connect, conversation_id, opts) do
-      bind(batch, connect, conversation_id, batch.thread_key, batch.target_message_id, opts)
-    end
-
-    defp receipt_text(%{provider: "feishu"}),
-      do: "收到，我来跟进排查，进展会同步在这个话题里。"
-
-    defp receipt_text(_batch),
-      do: "Got it, I'll look into this and follow up in this thread."
-
-    defp extract_text(value) when is_binary(value), do: String.trim(value)
-    defp extract_text(_value), do: ""
-
-    defp bind(batch, connect, conversation_id, thread_id, message_id, opts) do
-      scope = %{
-        agent: %{"role" => "router"},
-        agent_id: batch.router_agent_id,
-        tenant_id: batch.tenant_id,
-        group_id: batch.group_id
-      }
-
-      params = %{
-        "conversation_id" => conversation_id,
-        "chat_id" => batch.chat_id,
-        "thread_id" => thread_id,
-        "message_id" => message_id
-      }
-
-      case Keyword.get(opts, :thread_binder) do
-        fun when is_function(fun, 4) ->
-          _ = fun.(batch.provider, scope, connect, params)
-
-        nil ->
-          module =
-            if batch.provider == "feishu",
-              do: FeishuThreadTaskBinding,
-              else: LarkThreadTaskBinding
-
-          _ = module.bind_thread_to_task(scope, connect, params)
-      end
-
-      :ok
-    rescue
-      _exception -> :ok
+      "Messages, oldest first:\n" <> lines
     end
   end
 end

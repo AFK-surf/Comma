@@ -456,6 +456,59 @@ defmodule SalixMeet.CommaProviderTest do
            ] = origin_post.text
   end
 
+  test "a failed join tells the Meeting Task to send the link in Home chat, where a join can start",
+       %{source: source} do
+    prev = SystemsRuntime.get_env(:salix_meet, :comma_test_task_id)
+    SystemsRuntime.put_env(:salix_meet, :comma_test_task_id, "cnv1_meeting_task_7")
+
+    on_exit(fn ->
+      if prev,
+        do: SystemsRuntime.put_env(:salix_meet, :comma_test_task_id, prev),
+        else: SystemsRuntime.delete_env(:salix_meet, :comma_test_task_id)
+    end)
+
+    {:ok, %{"meeting_id" => meeting_id}} = CommaProvider.join_from_router(source, %{})
+    runtime_status(meeting_id, %{"status" => "error", "message" => "boom"}, "s-err")
+
+    error_key = "meeting:#{meeting_id}:status:error"
+    posts = Map.new(Chat.posts(), &{&1.key, &1})
+
+    assert posts[error_key].conversation == source["conversation_id"]
+    assert posts[error_key].text == "无法加入会议。请重新发送会议链接再试。"
+    assert posts[error_key <> ":task"].conversation == "cnv1_meeting_task_7"
+    assert posts[error_key <> ":task"].text == "无法加入会议。请在主页聊天重新发送会议链接再试。"
+  end
+
+  test "a guest join that Meet refused is named in chat and in the Meeting Task",
+       %{source: source} do
+    prev = SystemsRuntime.get_env(:salix_meet, :comma_test_task_id)
+    SystemsRuntime.put_env(:salix_meet, :comma_test_task_id, "cnv1_meeting_task_8")
+
+    on_exit(fn ->
+      if prev,
+        do: SystemsRuntime.put_env(:salix_meet, :comma_test_task_id, prev),
+        else: SystemsRuntime.delete_env(:salix_meet, :comma_test_task_id)
+    end)
+
+    {:ok, %{"meeting_id" => meeting_id}} = CommaProvider.join_from_router(source, %{})
+
+    runtime_status(
+      meeting_id,
+      %{
+        "status" => "error",
+        "reason_code" => "meet-rejected",
+        "message" => "This meeting can't be joined as a guest."
+      },
+      "s-err"
+    )
+
+    error_key = "meeting:#{meeting_id}:status:error"
+    posts = Map.new(Chat.posts(), &{&1.key, &1})
+
+    assert posts[error_key].text == "Google Meet 拒绝访客加入。"
+    assert posts[error_key <> ":task"].text == "Google Meet 拒绝访客加入。"
+  end
+
   test "router join gates Telegram/Signal on opt-in while preserving legacy Comma chat fallback",
        %{source: source} do
     tg_source =

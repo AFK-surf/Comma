@@ -54,14 +54,14 @@ defmodule SalixIM.GroupTriageTelegramTest do
     :ok = SalixStore.S3.Fake.reset()
 
     Repo.query!(
-      "TRUNCATE lark_suite_triage_sources, lark_suite_triage_chats, lark_suite_triage_batches"
+      "WITH _s AS (DELETE FROM slack_group_triage_batches), _b AS (DELETE FROM lark_suite_triage_batches), _c AS (DELETE FROM lark_suite_triage_chats) DELETE FROM lark_suite_triage_sources"
     )
 
     keys = [:telegram_api_base_url, :lark_triage_test_owner, :lark_triage_test_decision]
     previous = for key <- keys, do: {key, SystemsRuntime.get_env(:salix_im, key)}
 
     start_supervised!(BotApi)
-    port = BanditServer.start!(fn p -> {Bandit, plug: BotApi, port: p} end)
+    port = BanditServer.start_plug!(BotApi)
     SystemsRuntime.put_env(:salix_im, :telegram_api_base_url, "http://127.0.0.1:#{port}")
     SystemsRuntime.put_env(:salix_im, :lark_triage_test_owner, SystemsRuntime.Proc.self())
 
@@ -91,6 +91,15 @@ defmodule SalixIM.GroupTriageTelegramTest do
       "created_at" => 1,
       "updated_at" => 1
     }
+
+    {:ok, _group} =
+      CasRecord.create(Keys.ctl_group(group), %{
+        "group_id" => group,
+        "tenant_id" => tenant,
+        "name" => "Telegram Triage Swarm",
+        "router_conversation_id" => "cnv1_router_#{group}",
+        "router_agent_id" => router
+      })
 
     {:ok, _created} = CasRecord.create(Keys.ctl_im_connect(group, connect["connect_id"]), connect)
 
@@ -210,7 +219,8 @@ defmodule SalixIM.GroupTriageTelegramTest do
     refute Map.has_key?(hd(request["messages"]), "reply_to_message_id")
   end
 
-  test "the knowledge query includes the quoted message", %{connect: connect} do
+  test "a Telegram group, open to anyone, neither reads nor hears the team's knowledge",
+       %{connect: connect} do
     owner = SystemsRuntime.Proc.self()
     quoted = %{"message_id" => 9, "date" => 1_795_079_000, "text" => "充值以后余额没变"}
 
@@ -233,9 +243,30 @@ defmodule SalixIM.GroupTriageTelegramTest do
                context_reader: reader
              )
 
-    assert_received {:knowledge_query, query}
-    assert query =~ "充值以后余额没变"
-    assert query =~ "同问"
+    refute_received {:knowledge_query, _query}
+    assert_received {:evaluated, request}
+    refute Map.has_key?(request, "team_knowledge")
+    refute Map.has_key?(request, "team_context")
+  end
+
+  test "messages of one second are ordered by id: the batch holding the newest answers, a late older one does not",
+       %{connect: connect} do
+    # 98 and 100 share a second; 100 is the newest though "100" < "98" as text.
+    :ok = GroupTriage.Telegram.observe_telegram(connect, message(98))
+    :ok = GroupTriage.Telegram.observe_telegram(connect, message(100))
+    decide(%{"kind" => "reply", "text" => "按官方价 8 折计。"})
+
+    assert [{_first, "applied"}] = run()
+    assert [{"sendMessage", body}] = BotApi.requests()
+    assert body["reply_parameters"]["message_id"] == "100"
+
+    # 99 of the same second arrives late: the batch that answered 100 is newer.
+    :ok = GroupTriage.Telegram.observe_telegram(connect, message(99))
+    assert [{late, "stale"}] = run()
+    assert [{"sendMessage", _body}] = BotApi.requests()
+
+    assert %{rows: [["superseded"]]} =
+             Repo.query!("SELECT reason_code FROM lark_suite_triage_batches WHERE id = $1", [late])
   end
 
   test "a reply answers the newest message as a Telegram reply", %{connect: connect} do
@@ -421,11 +452,60 @@ defmodule SalixIM.GroupTriageTelegramTest do
     refute_received :handed_off
   end
 
-  test "reads project-scoped Swarm knowledge only, proposes grounded candidates after lease confirmation",
+  defmodule LeadVoice do
+    @moduledoc false
+    def triage_voice(_group_id), do: {:ok, :lead}
+  end
+
+  defmodule OperatorVoice do
+    @moduledoc false
+    def triage_voice(_group_id), do: {:ok, :operator}
+  end
+
+  defp batch_row(id),
+    do:
+      hd(
+        Repo.query!(
+          "SELECT state, decision_kind, reason_code, error_code FROM lark_suite_triage_batches WHERE id = $1",
+          [id]
+        ).rows
+      )
+
+  test "an AI colleague's Telegram group has no enterprise audience proof and is silenced before evaluation",
+       %{connect: connect} do
+    owner = SystemsRuntime.Proc.self()
+
+    handoff = fn group_id, content, _metadata, _source_id, opts ->
+      SystemsRuntime.Proc.send(owner, {:handoff, group_id, content, opts})
+      {:ok, :queued}
+    end
+
+    decide(%{"kind" => "wake"})
+
+    for {voice, v} <- Enum.with_index([LeadVoice, OperatorVoice]) do
+      :ok = GroupTriage.Telegram.observe_telegram(connect, message(100 + v))
+      assert [{id, "applied"}] = run(voice_port: voice, router_handoff: handoff)
+      assert ["applied", "silence", "audience_unknown", nil] = batch_row(id)
+    end
+
+    assert flush_evaluated() == []
+    refute_received {:handoff, _, _, _}
+    assert BotApi.requests() == []
+  end
+
+  defp flush_evaluated do
+    receive do
+      {:evaluated, _request} = message -> [message | flush_evaluated()]
+    after
+      0 -> []
+    end
+  end
+
+  test "keeps project knowledge out of a Telegram group, and records nothing it states",
        %{
          connect: connect
        } do
-    Repo.query!("TRUNCATE triage_context_entries CASCADE")
+    Repo.query!("DELETE FROM triage_context_entries")
     project_id = "prj_shared_#{SystemsRuntime.Proc.unique_integer([:positive])}"
     bft_agent_id = "bft_agt_#{SystemsRuntime.Proc.unique_integer([:positive])}"
     scope = {:ok, %{project_id: project_id, agent_id: bft_agent_id}}
@@ -521,53 +601,19 @@ defmodule SalixIM.GroupTriageTelegramTest do
       )
 
     assert outcome.state == "applied"
+    refute Map.has_key?(outcome, :context_write)
 
-    assert %{rows: [[0]]} =
-             Repo.query!(
-               "SELECT count(*) FROM triage_context_entries WHERE payload->>'subject' = '中转站充值渠道'"
-             )
-
-    # Confirming lease ownership via wrong holder loses the lease and persists nothing.
-    assert {:error, :lease_lost} =
-             SalixStore.GroupTriage.complete_batch(claimed.id, "other-holder", outcome)
-
-    assert %{rows: [[0]]} =
-             Repo.query!(
-               "SELECT count(*) FROM triage_context_entries WHERE payload->>'subject' = '中转站充值渠道'"
-             )
-
-    # Confirming with the real holder auto-activates the grounded explicit candidate.
     assert :ok = SalixStore.GroupTriage.complete_batch(claimed.id, "holder-test", outcome)
     assert :ok = GroupTriage.persist_context(claimed, outcome, knowledge_scope: scope)
 
     assert_received {:evaluated, request}
     assert request["capabilities"] == %{"thread_escalation" => "router_reply"}
+    refute Map.has_key?(request, "team_knowledge")
 
-    # Only the project-scoped fact reached Telegram; personal preference was excluded.
-    assert [
-             %{
-               "kind" => "project_fact",
-               "subject" => "中转站 gpt-5 计费",
-               "value" => "按官方价 8 折计费"
-             }
-           ] = request["team_knowledge"]
-
-    %{rows: [[state, payload]]} =
-      Repo.query!(
-        """
-        SELECT state, payload
-        FROM triage_context_entries
-        WHERE project_id = $1 AND payload->>'subject' = '中转站充值渠道'
-        """,
-        [project_id]
-      )
-
-    assert state == "active"
-    assert payload["subject"] == "中转站充值渠道"
-    assert payload["value"] == "统一走工单并附 [Bearer-credential withheld] 校验"
-    assert payload["knowledge_scope"] == "project"
-    assert payload["scope_owner"] == %{"kind" => "project", "id" => project_id}
-    assert payload["source_refs"] == ["telegram://#{connect["connect_id"]}/#{@chat}/60"]
+    assert %{rows: [[0]]} =
+             Repo.query!(
+               "SELECT count(*) FROM triage_context_entries WHERE payload->>'subject' = '中转站充值渠道'"
+             )
   end
 
   test "supports expanded standard emojis, admin available_reactions, and custom emoji reactions",

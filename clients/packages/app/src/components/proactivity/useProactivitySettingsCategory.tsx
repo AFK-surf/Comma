@@ -1,6 +1,12 @@
 import { formatDate, formatList, formatNumber } from "@comma/i18n";
 import { useCommaLocale, useCommaMessages } from "@comma/i18n/react";
 import { Dialog } from "@comma/ui/components/dialog";
+import { HelpCircleIcon } from "@comma/ui/components/icons";
+import {
+  LocalCliRuntimeIcon,
+  localCliRuntimeName,
+  shortFolder,
+} from "@comma/ui/components/proactivity";
 import {
   ProactiveFileCardPreview,
   type ProactiveFileCardPreviewAnchor,
@@ -22,9 +28,11 @@ import {
   withoutExcludedWindow,
   withSensor,
 } from "./proactivitySettingsModel";
-import type {
-  ProactivityRuntimeSnapshot,
-  ProactivitySettingsValue,
+import {
+  type LocalCliSettings,
+  type ProactivityRuntimeSnapshot,
+  type ProactivitySettingsValue,
+  type ReadyDraft,
 } from "./proactivitySettingsTypes";
 
 export interface ProactivitySettingsCategoryParams {
@@ -58,6 +66,21 @@ export interface ProactivitySettingsCategoryParams {
   ) => void;
   /** Pauses or resumes suggestions without changing any setting. Without it there is no Pause. */
   onSetPaused?: (paused: boolean) => void | Promise<void>;
+  /**
+   * Coding tools on this Mac: off until turned on, each only offered in the confirmation
+   * before a Task runs here. Without it (the web, or before Main reports them) the
+   * section explains and its switches wait.
+   */
+  localCli?: LocalCliSettings;
+  /**
+   * Drafts made in the background and still in memory (`proactivity.listDrafts`): the way
+   * back to one whose row left. None: the section takes no room.
+   */
+  readyDrafts?: readonly ReadyDraft[];
+  /** Opens a ready draft's preview. */
+  onOpenDraft?: (draftId: string) => void;
+  /** Opens Settings → Devices so the person can turn coding tools on or off for this Mac. */
+  onOpenDevices?: () => void;
 }
 
 /** The latest of a value, for a callback that runs after the render that made it. */
@@ -357,6 +380,12 @@ export function useProactivitySettingsCategory(
         description: m.settings_proactivity_files_folders_description(),
       },
       {
+        id: "proactivity.permissions.recent-files",
+        title: m.settings_proactivity_recent_files(),
+        description: m.settings_proactivity_recent_files_description(),
+        status: { label: m.settings_proactivity_not_needed(), color: "gray" },
+      },
+      {
         id: "proactivity.permissions.screen",
         title: m.settings_proactivity_screen(),
         description: m.settings_proactivity_screen_description(),
@@ -488,6 +517,162 @@ export function useProactivitySettingsCategory(
         ],
   };
 
+  // Default tool and working folder for Tasks run on this Mac. Individual tool switches
+  // live under Settings → Devices → This Mac (`DeviceLocalCliSection`).
+  const localCli = params.localCli;
+  const offered = Array.from(
+    new Set(
+      (localCli?.preferences ?? [])
+        .filter((preference) => preference.enabled && preference.available !== false)
+        .map((preference) => preference.runtime)
+    )
+  );
+  const choice = localCli?.choice;
+  const choiceLoaded = choice !== undefined;
+  const current =
+    choice && offered.includes(choice.runtime) ? choice.runtime : undefined;
+  const ASK_NEXT_RUN = "__ask_next_run__";
+  const dropdownItems = choiceLoaded
+    ? [
+        ...offered.map((tool) => ({
+          id: tool,
+          label: localCliRuntimeName(tool),
+          leading: <LocalCliRuntimeIcon runtime={tool} />,
+        })),
+        {
+          id: ASK_NEXT_RUN,
+          label: m.settings_proactivity_local_cli_default_ask(),
+          leading: <HelpCircleIcon className="size-4 shrink-0 text-tertiary" />,
+          ...(offered.length > 0 ? { separatorBefore: true } : {}),
+        },
+      ]
+    : [];
+  const selectedTool = !choiceLoaded ? "" : (current ?? "");
+  const dropdownDisabled = !choiceLoaded;
+  const dropdownPlaceholder = !choiceLoaded
+    ? localCli?.failure === "load"
+      ? m.settings_proactivity_local_cli_default_unavailable()
+      : m.common_loading()
+    : m.settings_proactivity_local_cli_default_ask();
+  const choiceDescription = !choiceLoaded
+    ? localCli?.failure === "load"
+      ? m.settings_proactivity_local_cli_load_failed()
+      : m.common_loading()
+    : current
+      ? undefined
+      : choice
+        ? m.settings_proactivity_local_cli_default_off({
+            runtime: localCliRuntimeName(choice.runtime),
+          })
+        : m.settings_proactivity_local_cli_choice_none();
+  const choiceItems: SettingsPanelItem[] =
+    supported && localCli
+      ? [
+          {
+            id: "proactivity.local-cli.choice",
+            title: m.settings_proactivity_local_cli_default(),
+            ...(choiceDescription ? { description: choiceDescription } : {}),
+            ...(localCli.forgetFailed
+              ? { errorMessage: m.settings_proactivity_local_cli_save_failed() }
+              : {}),
+            control: {
+              type: "dropdown",
+              ariaLabel: m.settings_proactivity_local_cli_default(),
+              items: dropdownItems,
+              value: selectedTool,
+              placeholder: dropdownPlaceholder,
+              disabled: dropdownDisabled,
+              onChange: (id) => {
+                if (id === ASK_NEXT_RUN) {
+                  localCli.onClearChoice?.();
+                } else if (id !== current) {
+                  localCli.onChooseTool?.(id);
+                }
+              },
+            },
+          } satisfies SettingsPanelItem,
+          ...(current && choice
+            ? [
+                {
+                  id: "proactivity.local-cli.folder",
+                  title: m.settings_proactivity_local_cli_folder(),
+                  description: shortFolder(choice.targetDir),
+                  ...(localCli.onChangeChoice
+                    ? {
+                        control: {
+                          type: "button",
+                          tone: "quiet",
+                          label: m.settings_proactivity_local_cli_choice_change(),
+                          ariaLabel: m.settings_proactivity_local_cli_folder_change(),
+                          onPress: localCli.onChangeChoice,
+                        },
+                      }
+                    : {}),
+                } satisfies SettingsPanelItem,
+              ]
+            : []),
+          {
+            id: "proactivity.local-cli.manage",
+            title: m.settings_proactivity_local_cli_manage_title(),
+            description: m.settings_proactivity_local_cli_manage_description(),
+            ...(params.onOpenDevices
+              ? {
+                  control: {
+                    type: "button",
+                    tone: "quiet",
+                    label: m.settings_proactivity_local_cli_manage_action(),
+                    onPress: params.onOpenDevices,
+                  },
+                }
+              : {}),
+          } satisfies SettingsPanelItem,
+        ]
+      : [];
+
+  const localCliSection: SettingsPanelSection[] =
+    choiceItems.length > 0
+      ? [
+          {
+            id: "proactivity.local-cli",
+            title: m.settings_proactivity_local_cli(),
+            items: choiceItems,
+          },
+        ]
+      : [];
+
+  // Drafts still in memory whose rows may have left: each opens again from here. Only
+  // while there are some.
+  const readyDrafts = params.readyDrafts ?? [];
+  const draftsSection: SettingsPanelSection[] =
+    readyDrafts.length > 0 && params.onOpenDraft
+      ? [
+          {
+            id: "proactivity.ready-drafts",
+            title: m.settings_proactivity_ready_drafts(),
+            description: m.settings_proactivity_ready_drafts_description(),
+            items: readyDrafts.map(
+              (draft): SettingsPanelItem => ({
+                id: `proactivity.ready-drafts.${draft.draftId}`,
+                title: draft.title,
+                description: m.settings_proactivity_ready_draft_expires({
+                  time: formatDate(draft.expiresAtMs, locale, {
+                    hour: "numeric",
+                    minute: "2-digit",
+                  }),
+                }),
+                control: {
+                  type: "button",
+                  tone: "quiet",
+                  label: m.settings_proactivity_ready_draft_open(),
+                  ariaLabel: `${m.settings_proactivity_ready_draft_open()} ${draft.title}`,
+                  onPress: () => params.onOpenDraft?.(draft.draftId),
+                },
+              })
+            ),
+          },
+        ]
+      : [];
+
   const overlay =
     windowDraft === undefined ? undefined : (
       <Dialog
@@ -543,14 +728,30 @@ export function useProactivitySettingsCategory(
       "截图",
       "隐私",
       "暂停",
+      "claude",
+      "codex",
+      "cursor",
+      "deepseek",
+      "antigravity",
+      "agy",
+      "cli",
+      "本机",
+      "编码工具",
     ],
+    // Every row here says what Comma reads, keeps or sends: its description shows whole, however
+    // long it is in a language or at a width.
     sections: [
+      ...draftsSection,
       filesSection,
+      ...localCliSection,
       permissionsSection,
       appsSection,
       windowsSection,
       mutedSection,
-    ],
+    ].map((section) => ({
+      ...section,
+      items: section.items.map((item) => ({ ...item, wholeDescription: true })),
+    })),
     ...(overlay ? { overlay } : {}),
   };
 }

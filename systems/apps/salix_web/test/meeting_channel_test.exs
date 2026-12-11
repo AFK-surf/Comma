@@ -81,20 +81,8 @@ defmodule Salix.Bindings.MeetingChannelTest do
     setup context do
       previous = SystemsRuntime.get_env(:salix_im, :slack_api_base_url)
       ensure_started!(MockExternalHTTP)
-
-      port =
-        Enum.find_value(1..10, fn _ ->
-          port = 40_000 + :erlang.phash2(SystemsRuntime.Proc.make_ref(), 20_000)
-
-          case start_supervised({Bandit, plug: MockExternalHTTP, port: port, ip: {127, 0, 0, 1}},
-                 id: {:meeting_channel_bandit, port}
-               ) do
-            {:ok, _pid} -> port
-            {:error, _reason} -> nil
-          end
-        end)
-
-      SystemsRuntime.put_env(:salix_im, :slack_api_base_url, "http://127.0.0.1:#{port}/api")
+      base_url = SalixIM.TestSupport.BanditServer.serve_shared_plug!(MockExternalHTTP)
+      SystemsRuntime.put_env(:salix_im, :slack_api_base_url, base_url <> "/api")
       on_exit(fn -> restore_env(:salix_im, :slack_api_base_url, previous) end)
       seed_connect(context, "slack-primary", "T-primary")
 

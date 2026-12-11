@@ -133,7 +133,6 @@ it("shows each installed agent with its version only, signed in or not", async (
   expect(card).not.toHaveTextContent(
     /ChatGPT|Signed in|Not signed in|Sign in required/
   );
-  expect(within(card).queryByRole("button", { name: "Open Model & API" })).toBeNull();
 });
 
 it("tells two devices of one name apart on the list", async () => {

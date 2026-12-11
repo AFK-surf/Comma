@@ -10,6 +10,7 @@ it("reaps a real helper that ignores EOF and SIGTERM", async () => {
   let child: ChildProcess | undefined;
   const capture = new HelperMicrophoneCapture({
     executablePath: process.execPath,
+    stopGraceMs: 50,
     spawn: () => {
       child = spawn(
         process.execPath,

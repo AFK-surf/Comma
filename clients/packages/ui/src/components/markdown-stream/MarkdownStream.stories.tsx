@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { Meta, StoryObj } from "@storybook/react-vite";
 import { Pane } from "tweakpane";
+import { uiClock, type CancelUiTimer } from "../../clock";
 import { Button } from "../Button";
 import { Slider } from "../slider";
 import { Toggle } from "../toggle";
@@ -291,7 +292,7 @@ export const Streaming: Story = {
     const blurDebugRef = useRef({ ...defaultBlurDebug });
     const blurPaneRef = useRef<HTMLDivElement>(null);
     const renderedContentRef = useRef<HTMLDivElement>(null);
-    const scrollFrameRef = useRef<number | null>(null);
+    const scrollFrameRef = useRef<CancelUiTimer | null>(null);
     const scrollContainerRef = useRef<HTMLDivElement>(null);
     const blurAnimation = useMemo(
       () => ({
@@ -305,22 +306,14 @@ export const Streaming: Story = {
       [blurDebug]
     );
 
+    const finished = progress >= 100;
+
     useEffect(() => {
-      if (!playing) return;
-      const timer = window.setInterval(
-        () => {
-          setProgress((current) => {
-            if (current >= 100) {
-              window.clearInterval(timer);
-              return 100;
-            }
-            return Math.min(current + 1, 100);
-          });
-        },
-        Math.max(24, Math.round(streamIntervalMs / speed))
-      );
-      return () => window.clearInterval(timer);
-    }, [playing, speed]);
+      if (!playing || finished) return;
+      return uiClock.every(Math.max(24, Math.round(streamIntervalMs / speed)), () => {
+        setProgress((current) => Math.min(current + 1, 100));
+      });
+    }, [finished, playing, speed]);
 
     useEffect(() => {
       const container = blurPaneRef.current;
@@ -406,7 +399,7 @@ export const Streaming: Story = {
 
     const cancelScheduledAutoScroll = useCallback(() => {
       if (scrollFrameRef.current !== null) {
-        window.cancelAnimationFrame(scrollFrameRef.current);
+        scrollFrameRef.current();
         scrollFrameRef.current = null;
       }
     }, []);
@@ -428,7 +421,7 @@ export const Streaming: Story = {
     const scheduleAutoScroll = useCallback(() => {
       if (scrollFrameRef.current !== null) return;
 
-      scrollFrameRef.current = window.requestAnimationFrame(() => {
+      scrollFrameRef.current = uiClock.frame(() => {
         scrollFrameRef.current = null;
         scrollToBottom();
       });

@@ -31,6 +31,9 @@ export type NewChat = {
   clientKey?: string | null;
   /// The Station whose Task it takes part in (tasks.ts), whose Workspace's account source it keeps to.
   host?: string | null;
+  /// The directory its agent works in, when it is not the Session's own workspace: a proactive local launch the person
+  /// confirmed for that directory (tasks/proactive-local-cli.ts).
+  cwd?: string | null;
 };
 
 const trimmed = (v: string | null | undefined) => {
@@ -142,7 +145,7 @@ export function newSession(hub: Hub, options: NewChat, lang: Lang = stationLang(
     effort,
     fast: runtime === "codex" ? (options.fast ?? null) : null,
     workspace,
-    cwd: null,
+    cwd: trimmed(options.cwd),
     runtimeSessionId: null,
     token: newToken(),
     createdAt: now,
@@ -224,7 +227,7 @@ export function newSessionAtomic(
     effort,
     fast: runtime === "codex" ? (options.fast ?? null) : null,
     workspace,
-    cwd: null,
+    cwd: trimmed(options.cwd),
     runtimeSessionId: null,
     token: newToken(),
     createdAt: now,

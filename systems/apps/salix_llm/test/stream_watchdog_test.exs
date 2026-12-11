@@ -123,7 +123,7 @@ defmodule SalixLlm.StreamWatchdogTest do
          plug: StallServer,
          port: 0,
          startup_log: false,
-         thousand_island_options: [shutdown_timeout: 0]},
+         thousand_island_options: [num_acceptors: 2, shutdown_timeout: 0]},
         id: :stream_watchdog_mock_server
       )
 

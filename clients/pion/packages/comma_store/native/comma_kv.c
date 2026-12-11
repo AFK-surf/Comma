@@ -26,6 +26,7 @@ typedef struct sqlite3_stmt sqlite3_stmt;
 extern int sqlite3_open_v2(const char *filename, sqlite3 **db, int flags, const char *vfs);
 extern int sqlite3_close_v2(sqlite3 *db);
 extern int sqlite3_busy_timeout(sqlite3 *db, int ms);
+extern const char *sqlite3_db_filename(sqlite3 *db, const char *name);
 extern int sqlite3_exec(sqlite3 *db, const char *sql, void *cb, void *arg, char **err);
 extern int sqlite3_prepare_v2(sqlite3 *db, const char *sql, int n, sqlite3_stmt **st, const char **tail);
 extern int sqlite3_finalize(sqlite3_stmt *st);
@@ -79,6 +80,15 @@ int64_t comma_kv_open(const char *path) {
     kv_unlock(&g_lock);
     sqlite3_close_v2(db);
     return -3;
+}
+
+// Whether the open database is a file on disk: SQLite names no file for an in-memory (`:memory:`, `mode=memory`) or
+// temporary (empty name) database. 1 yes, 0 no, -1 no such handle.
+int32_t comma_kv_on_disk(int64_t h) {
+    sqlite3 *db = kv_db(h);
+    if (!db) return -1;
+    const char *f = sqlite3_db_filename(db, "main");
+    return (f && f[0]) ? 1 : 0;
 }
 
 int32_t comma_kv_close(int64_t h) {
@@ -207,7 +217,8 @@ void *comma_kv_dump(int64_t h, int64_t *out_len) {
     if (sqlite3_prepare_v2(db, "SELECT k, v FROM kv ORDER BY k", -1, &st, NULL) != 0) return NULL;
     size_t cap = 1024, len = 0;
     unsigned char *buf = malloc(cap);
-    while (buf && sqlite3_step(st) == KV_ROW) {
+    int rc = KV_DONE;
+    while (buf && (rc = sqlite3_step(st)) == KV_ROW) {
         for (int col = 0; col < 2; col++) {
             int n = sqlite3_column_bytes(st, col);
             const unsigned char *p = sqlite3_column_text(st, col);
@@ -226,6 +237,11 @@ void *comma_kv_dump(int64_t h, int64_t *out_len) {
         }
     }
     sqlite3_finalize(st);
+    // (a read that stopped before the table's end, an error and not its last row: no dump, never a short one)
+    if (buf && rc != KV_DONE) {
+        free(buf);
+        buf = NULL;
+    }
     if (buf) *out_len = (int64_t)len;
     return buf;
 }

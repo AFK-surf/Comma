@@ -29,6 +29,8 @@ defmodule SalixIM.LarkMessageRecord.Backfill do
 
   require Logger
 
+  alias SalixIM.Provider.LarkSuite.BackfillPage
+
   alias SalixIM.LarkMessageRecord
   alias SalixIM.LarkMessageRecord.Row
   alias SalixIM.Provider.Lark.API
@@ -141,13 +143,7 @@ defmodule SalixIM.LarkMessageRecord.Backfill do
 
         with {:ok, data} <- reader(opts).list_chats(connect, token),
              :ok <-
-               ledger.upsert_containers(
-                 scope,
-                 for %{"chat_id" => chat_id} when is_binary(chat_id) and chat_id != "" <-
-                       List.wrap(data["items"]) do
-                   %{"container_type" => "chat", "container_id" => chat_id, "chat_id" => chat_id}
-                 end
-               ),
+               ledger.upsert_containers(scope, BackfillPage.chat_containers(data)),
              next = next_chat_page(data),
              :ok <- ledger.commit_discovery(scope, next) do
           if is_nil(next), do: {:halt, :ok}, else: {:cont, next}
@@ -241,15 +237,7 @@ defmodule SalixIM.LarkMessageRecord.Backfill do
   end
 
   defp fetch(connect, container, opts) do
-    token = blank_nil(container["page_token"])
-
-    # Lark accepts end_time in whole seconds. Resume at the next second
-    # so messages below the millisecond watermark are not skipped.
-    end_time =
-      if is_nil(token) and container["container_type"] == "chat" and
-           is_integer(container["indexed_from_us"]),
-         do: Integer.to_string(div(container["indexed_from_us"], 1_000_000) + 1)
-
+    {token, end_time} = BackfillPage.cursor(container)
     reader(opts).list_messages(connect, container, token, end_time)
   end
 
@@ -267,34 +255,12 @@ defmodule SalixIM.LarkMessageRecord.Backfill do
           SalixIM.LarkSuiteInboundGate.admit_history_item?(connect, policy, item),
           do: row
 
-    threads =
-      if container["container_type"] == "chat" do
-        for %{"thread_id" => thread_id, "chat_id" => chat_id} <- rows, thread_id != "" do
-          %{"container_type" => "thread", "container_id" => thread_id, "chat_id" => chat_id}
-        end
-      else
-        []
-      end
-
-    next = if data["has_more"] == true, do: blank_nil(data["page_token"])
-    exhausted? = is_nil(next)
-
-    oldest_us =
-      all_rows
-      |> Enum.map(fn {_item, row} -> row["create_time_us"] end)
-      |> Enum.filter(&(&1 > 0))
-      |> Enum.min(fn -> nil end)
+    {threads, page} = BackfillPage.commit_values(container, data, observed_us, all_rows, rows)
 
     with :ok <- writer(opts).write_batch(rows),
          :ok <- ledger.upsert_containers(scope, threads),
-         :ok <-
-           ledger.commit_page(scope, container, %{
-             "oldest_us" => oldest_us,
-             "observed_us" => observed_us,
-             "page_token" => next,
-             "exhausted" => exhausted?
-           }) do
-      {:ok, exhausted?}
+         :ok <- ledger.commit_page(scope, container, page) do
+      {:ok, page["exhausted"]}
     end
   end
 
@@ -307,7 +273,4 @@ defmodule SalixIM.LarkMessageRecord.Backfill do
 
   defp reader(opts), do: opts[:reader] || LarkReader
   defp writer(opts), do: opts[:writer] || LarkMessageRecord
-
-  defp blank_nil(value) when is_binary(value) and value != "", do: value
-  defp blank_nil(_value), do: nil
 end

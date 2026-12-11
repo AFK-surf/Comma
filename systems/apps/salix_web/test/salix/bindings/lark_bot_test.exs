@@ -277,12 +277,10 @@ defmodule Salix.Bindings.LarkBotTest do
     SystemsRuntime.delete_env(:salix_meet, :router_summary_mod)
     SystemsRuntime.put_env(:salix_meet, :provider_mod, SalixMeet.ProviderDispatcher)
 
-    bandit =
-      start_supervised!({Bandit, plug: FakeLark, ip: {127, 0, 0, 1}, port: 0, startup_log: false})
-
-    {:ok, {_ip, port}} = ThousandIsland.listener_info(bandit)
-    SystemsRuntime.put_env(:salix_im, :lark_api_base_url, "http://127.0.0.1:#{port}/open-apis")
-    SystemsRuntime.put_env(:salix_im, :feishu_api_base_url, "http://127.0.0.1:#{port}/open-apis")
+    base_url = SalixIM.TestSupport.BanditServer.serve_shared_plug!(FakeLark)
+    port = URI.parse(base_url).port
+    SystemsRuntime.put_env(:salix_im, :lark_api_base_url, base_url <> "/open-apis")
+    SystemsRuntime.put_env(:salix_im, :feishu_api_base_url, base_url <> "/open-apis")
     SalixIM.Provider.Lark.API.reset_token_cache()
     SalixIM.Provider.Feishu.API.reset_token_cache()
 

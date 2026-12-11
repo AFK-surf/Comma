@@ -142,10 +142,16 @@ function useDocumentPlayback(
     }
   }, [playback, typing, writer?.active]);
 
+  const pendingFirst =
+    playback === undefined && writes && text !== undefined && shown.current === "";
   // Between versions the caret stays where the writer stopped, while the writer is at work.
   const present = playback !== undefined && (typing || writer?.active === true);
   return {
-    content: present ? documentPlaybackFrame(playback.span, playback.count) : text,
+    content: present
+      ? documentPlaybackFrame(playback.span, playback.count)
+      : pendingFirst
+        ? ""
+        : text,
     present,
     typing,
     shining: present && (typing || shining),

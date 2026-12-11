@@ -78,7 +78,11 @@ defmodule SalixLlm.OpenAIResponsesRequestSeamTest do
 
     bandit =
       start_supervised!(
-        {Bandit, plug: {MockServer, server}, port: 0, startup_log: false},
+        {Bandit,
+         plug: {MockServer, server},
+         port: 0,
+         startup_log: false,
+         thousand_island_options: [num_acceptors: 2]},
         id: :openai_responses_request_seam_server
       )
 
@@ -208,13 +212,7 @@ defmodule SalixLlm.OpenAIResponsesRequestSeamTest do
     server: server,
     base_url: base_url
   } do
-    llm_opts = %{
-      "protocol" => "responses",
-      "model" => "gpt-test",
-      "base_url" => base_url,
-      "api_key" => "test-key",
-      :transport_retry => false
-    }
+    llm_opts = responses_opts(base_url)
 
     assert {:error,
             %{
@@ -232,13 +230,7 @@ defmodule SalixLlm.OpenAIResponsesRequestSeamTest do
   } do
     MockServer.enable_redirect(server)
 
-    llm_opts = %{
-      "protocol" => "responses",
-      "model" => "gpt-test",
-      "base_url" => base_url,
-      "api_key" => "test-key",
-      :transport_retry => false
-    }
+    llm_opts = responses_opts(base_url)
 
     assert {:error, %{"provider" => "openai_responses", "status" => 307}} =
              Provider.complete([%{role: "user", content: "hello"}], [], llm_opts)
@@ -316,13 +308,7 @@ defmodule SalixLlm.OpenAIResponsesRequestSeamTest do
     MockServer.set_response(server, MockServer.success_response("ok"))
     truncated = binary_part("接入", 0, 4)
 
-    llm_opts = %{
-      "protocol" => "responses",
-      "model" => "gpt-test",
-      "base_url" => base_url,
-      "api_key" => "test-key",
-      :transport_retry => false
-    }
+    llm_opts = responses_opts(base_url)
 
     assert {:final, "ok"} =
              Provider.complete([%{role: "user", content: "把我的电脑 " <> truncated}], [], llm_opts)
@@ -350,13 +336,7 @@ defmodule SalixLlm.OpenAIResponsesRequestSeamTest do
       %{role: "user", content: "and now?"}
     ]
 
-    llm_opts = %{
-      "protocol" => "responses",
-      "model" => "gpt-test",
-      "base_url" => base_url,
-      "api_key" => "test-key",
-      :transport_retry => false
-    }
+    llm_opts = responses_opts(base_url)
 
     assert {:final, "ok"} = Provider.complete(messages, [], llm_opts)
 
@@ -392,13 +372,7 @@ defmodule SalixLlm.OpenAIResponsesRequestSeamTest do
       %{role: "user", content: "continue"}
     ]
 
-    llm_opts = %{
-      "protocol" => "responses",
-      "model" => "gpt-test",
-      "base_url" => base_url,
-      "api_key" => "test-key",
-      :transport_retry => false
-    }
+    llm_opts = responses_opts(base_url)
 
     assert {:final, "ok"} = Provider.complete(messages, [], llm_opts)
 
@@ -411,5 +385,15 @@ defmodule SalixLlm.OpenAIResponsesRequestSeamTest do
              item["role"] == "system" and
                item["content"] =~ "im_api.internal.read_conversation"
            end)
+  end
+
+  defp responses_opts(base_url) do
+    %{
+      "protocol" => "responses",
+      "model" => "gpt-test",
+      "base_url" => base_url,
+      "api_key" => "test-key",
+      :transport_retry => false
+    }
   end
 end

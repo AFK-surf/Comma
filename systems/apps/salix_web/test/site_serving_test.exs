@@ -1209,7 +1209,10 @@ defmodule SalixWeb.SiteServingTest do
        plug: MockProvider,
        port: 0,
        startup_log: false,
-       thousand_island_options: [supervisor_options: [name: __MODULE__.MockServer]]}
+       thousand_island_options: [
+         num_acceptors: 2,
+         supervisor_options: [name: __MODULE__.MockServer]
+       ]}
     )
 
     {:ok, {_addr, port}} = ThousandIsland.listener_info(__MODULE__.MockServer)

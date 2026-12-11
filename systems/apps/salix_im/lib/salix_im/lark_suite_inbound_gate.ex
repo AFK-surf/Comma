@@ -265,6 +265,7 @@ defmodule SalixIM.LarkSuiteInboundGate do
   defp decide(connect, event) do
     case group(connect) do
       {:ok, group} -> decide_group(connect, group, event)
+      {:error, :not_found} -> {:deny, :group_not_found}
       {:error, _reason} = error -> error
     end
   end
@@ -278,6 +279,7 @@ defmodule SalixIM.LarkSuiteInboundGate do
 
       kind when kind in @known_kinds ->
         with :pass <- decide_external(connect, group, event),
+             :pass <- decide_operator_internal_only(connect, group, event),
              :pass <- decide_governance(connect, group, kind, event) do
           decide_whitelist(connect, group, kind, event)
         end
@@ -338,6 +340,39 @@ defmodule SalixIM.LarkSuiteInboundGate do
 
       true ->
         :pass
+    end
+  end
+
+  # An AI colleague (`operator`) Group only participates in proven internal
+  # chats. Check both the signed actor tenant and the live conversation
+  # audience before mirror, triage, Router, bound Task threads, or welcome.
+  defp decide_operator_internal_only(connect, group, event) do
+    cond do
+      not SalixIM.OperatorAudience.operator_group_record?(group) ->
+        :pass
+
+      event.category == :chat_presence ->
+        :pass
+
+      actor_required?(event) and external_actor?(connect, event) ->
+        {:deny, :external_chat}
+
+      event.chat_id != "" ->
+        case SalixIM.OperatorAudience.classify_conversation(connect, event.chat_id) do
+          :internal_only -> :pass
+          :external -> {:deny, :external_chat}
+          :unknown -> {:deny, :audience_unknown}
+        end
+
+      event.actor_open_id != "" ->
+        case SalixIM.OperatorAudience.classify_conversation(connect, "@" <> event.actor_open_id) do
+          :internal_only -> :pass
+          :external -> {:deny, :external_chat}
+          :unknown -> {:deny, :audience_unknown}
+        end
+
+      true ->
+        {:deny, :audience_unknown}
     end
   end
 
@@ -481,17 +516,11 @@ defmodule SalixIM.LarkSuiteInboundGate do
     end
   end
 
-  # The connect's Group. A connect whose Group is gone keeps today's answer:
-  # the later steps refuse it as they always did. A restricted Group cannot
-  # slip through as `:not_found`: deleting a Group retires its connects first
-  # (`Salix.Control.Groups.delete/1`), so no live connect names a Group that
-  # is gone.
+  # The connect's Group. A missing or unreadable Group record never falls back
+  # to ordinary Swarm behavior: fail closed so restricted or operator Groups
+  # cannot slip through.
   defp group(connect) do
-    case GroupDirectory.get_group(text(connect["group_id"])) do
-      {:ok, group} -> {:ok, group}
-      {:error, :not_found} -> {:ok, %{}}
-      {:error, _reason} = error -> error
-    end
+    GroupDirectory.get_group(text(connect["group_id"]))
   end
 
   @doc "The Group `project_kind` values other than `\"standard\"`."

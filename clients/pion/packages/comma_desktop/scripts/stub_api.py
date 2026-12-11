@@ -4,9 +4,14 @@
 Usage: stub_api.py [port]   (0 or none: a free port; the first line printed is `PORT <n>`)
 
 Signs in lin@example.com with code 424242, serves one workspace and four Tasks (a fifth on the list's next page), two of
-them with chats. cnv_1's reply streams as a draft and lands; cnv_2's stream is held open forever and only the client can
-end it: the server notes when it saw the client go (`GET /__stub/hold` answers `{"closed_at_ms": <wall ms or 0>}`). Also
-Home's Router chat (r_1), the hosted Drive (one Markdown file), the Plugins catalog (installing GitHub waits on a
+them with chats, read as the server lets a Task be read: its detail (`GET .../conversations/<id>[?after_seq=]`), then its
+Tasks' list stream said for it (`.../conversations/events?wait=..&conversation_id=<id>`; `/events` is a user chat's
+alone: a Task's `/events` is refused with 409 `unsupported_for_kind`, as the server does, and counted). cnv_1's reply
+lands with its detail read again once its stream says it changed; cnv_2's stream is held open forever and only the
+client can end it: each connection is noted (`GET /__stub/conns` answers `{"conns": [{"id", "open_ms", "close_ms"}]}`,
+wall ms, 0 still open) and says its number in a participant snapshot (`conn_<n>`), which only the open conversation
+shows, so the client tells its read from the Worker feed's on the same path. Also Home's Router chat (r_1; its reply
+to "plan my week" streams as a draft that grows, then the message), the hosted Drive (one Markdown file), the Plugins catalog (installing GitHub waits on a
 sign-in page), an Agent's requests stream held open per chat, and one Mini App (Standup Board: its list, its open
 through the Workspace's access path, its Version's bundle as a real ustar archive, its app storage). `GET /__stub/hold`
 also says what reached the server: the Router chat's message, the list's next page, the file read, the install, the
@@ -26,7 +31,13 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
 class _LoopbackServer(ThreadingHTTPServer):
-    """Avoid `HTTPServer.server_bind`'s blocking `socket.getfqdn('127.0.0.1')` on macOS runners."""
+    """Avoid `HTTPServer.server_bind`'s blocking `socket.getfqdn('127.0.0.1')` on macOS runners.
+
+    The listen backlog is the app's burst at sign-in, not `socketserver`'s 5: macOS refuses a connect past a full
+    backlog (Linux keeps retrying it), so a request there failed as a network error before the stub saw it.
+    """
+
+    request_queue_size = 128
 
     def server_bind(self):
         socketserver.TCPServer.server_bind(self)
@@ -35,7 +46,9 @@ class _LoopbackServer(ThreadingHTTPServer):
         self.server_port = port
 
 BEARER = "bearer-smoke-5d1c"
-STATE = {"sent": 0, "closed_at_ms": 0, "requests": [], "logout": False,
+DELAY_S = int(os.environ.get("STUB_DELAY_MS") or 0) / 1000
+STATE = {"sent": 0, "said": False, "reread": False, "conns": [], "task_events": 0, "home_replied": False,
+         "requests": [], "logout": False,
          "home_message": "", "next_page": False, "file_read": False, "installed": False,
          "app_opened": "", "bundle_read": False, "app_storage": {}}
 AUTH_PAGE = "https://example.com/oauth/github"
@@ -112,6 +125,8 @@ class Handler(BaseHTTPRequestHandler):
         self.close_connection = True
 
     def stream_head(self):
+        if DELAY_S:
+            time.sleep(DELAY_S)
         self.send_response(200)
         self.send_header("content-type", "text/event-stream")
         self.send_header("transfer-encoding", "chunked")
@@ -119,6 +134,9 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def chunk(self, text):
+        # (`STUB_DELAY_MS`: each stream's piece late, as a loaded machine sends it, to drill the client slow)
+        if DELAY_S:
+            time.sleep(DELAY_S)
         data = text.encode()
         self.wfile.write(b"%x\r\n" % len(data) + data + b"\r\n")
         self.wfile.flush()
@@ -163,12 +181,15 @@ class Handler(BaseHTTPRequestHandler):
             STATE["requests"].append(f"{method} {t} auth={'bearer' if auth else '-'}")
         if os.environ.get("STUB_VERBOSE"):
             print(f"{method} {t} {body[:200]}", file=sys.stderr, flush=True)
+        if t == "/__stub/conns":
+            with LOCK:
+                return self.json(200, {"conns": list(STATE["conns"])})
         if t in ("/__stub/feed.json", "/__stub/bad-feed.json"):
             return self.json(200, {"version": "2.4.0", "versionCode": 240,
                                    "file": "releases/comma-fixture.zip", "size": 1024,
                                    "sha256": "a" * 64 if t == "/__stub/feed.json" else "invalid"})
         if t == "/__stub/hold":
-            return self.json(200, {"closed_at_ms": STATE["closed_at_ms"], "logout": STATE["logout"],
+            return self.json(200, {"task_events": STATE["task_events"], "logout": STATE["logout"], "reread": STATE["reread"],
                                    "requests": len(STATE["requests"]), "home_message": STATE["home_message"],
                                    "next_page": STATE["next_page"], "file_read": STATE["file_read"],
                                    "installed": STATE["installed"], "app_opened": STATE["app_opened"],
@@ -219,10 +240,28 @@ class Handler(BaseHTTPRequestHandler):
             return self.json(200, {"group_id": "g_1", "id": "r_1", "title": "Comma", "status": "active",
                                    "kind": "user_chat", "accepted_message_id": "h1",
                                    "messages": [msg("h1", 1, "user", STATE["home_message"], sent.get("client_request_id", ""))]})
+        # Home's Router chat streams its reply: a draft that grows, then the reply itself (`message_created`), read by
+        # the next connection's snapshot as the canonical message that replaces the draft. Decided by the connection's
+        # cursor alone: any connection that has not seen the reply streams it again until one was written whole.
         if t.startswith("/v1/comma/groups/g_1/conversations/r_1/events"):
+            after = int(t.split("after_seq=")[1].split("&")[0]) if "after_seq=" in t else 0
             self.stream_head()
-            self.chunk('data: {"type":"snapshot","messages":[]}\n\n')
-            time.sleep(0.2)
+            if STATE["home_message"] == "plan my week" and not STATE["home_replied"] and after < 2:
+                self.chunk('event: snapshot\ndata: {"type":"snapshot","after_seq":%d,"messages":[]}\n\n' % after)
+                time.sleep(0.15)
+                self.chunk('event: message_draft_started\ndata: {"type":"message_draft_started","draft_id":"hd1",'
+                           '"response_key":"hk1","revision":0,"source_message_ids":["h1"],"text":"Here"}\n\n')
+                time.sleep(0.15)
+                self.chunk('event: message_draft_delta\ndata: {"type":"message_draft_delta","draft_id":"hd1",'
+                           '"response_key":"hk1","revision":1,"delta":" is your week","source_message_ids":["h1"],'
+                           '"text":"Here is your week"}\n\n')
+                time.sleep(0.15)
+                self.chunk('event: message_created\ndata: {"type":"message_created","role":"assistant","message_id":"h2"}\n\n')
+                STATE["home_replied"] = True
+            else:
+                rows = [msg("h2", 2, "agent", "Here is your week")] if STATE["home_replied"] else []
+                self.chunk('data: ' + json.dumps({"type": "snapshot", "messages": [r for r in rows if r["seq"] > after]}) + '\n\n')
+                time.sleep(0.2)
             return self.end_stream()
         # An Agent's requests in a chat: none, the stream held until the client lets it go.
         if "/requests/events" in t:
@@ -286,6 +325,26 @@ class Handler(BaseHTTPRequestHandler):
             if kept is None:
                 return self.json(404, {"error": "not_found"})
             return self.json(200, {"key": key, "value": kept["value"], "version": kept["version"]})
+        # A Task's detail: its messages after `after_seq` (all without it); cnv_1's reply among them once it was sent.
+        for conv in ("cnv_1", "cnv_2"):
+            base = "/v1/comma/groups/g_1/conversations/" + conv
+            if method == "GET" and (t == base or t.startswith(base + "?after_seq=")):
+                after = int(t.split("after_seq=")[1]) if "after_seq=" in t else 0
+                if conv == "cnv_1":
+                    rows = [msg("m1", 1, "user", "hi")]
+                    # (the person's message once sent; the agent's reply once the Tasks' list stream said it changed)
+                    if STATE["sent"] >= 1:
+                        rows += [msg("m2", 2, "user", "hello there")]
+                    if STATE["said"]:
+                        rows += [msg("m3", 3, "agent", "Hello!")]
+                        STATE["reread"] = True
+                else:
+                    rows = [msg("m9", 1, "user", "hold")]
+                body = {"group_id": "g_1", "id": conv, "title": "Chat" if conv == "cnv_1" else "Hold", "status": "active",
+                        "kind": "agent_task", "messages": [r for r in rows if r["seq"] > after]}
+                if after:
+                    body["after_seq"] = after
+                return self.json(200, body)
         if t.startswith("/v1/comma/groups/g_1/conversations/cnv_1/messages?limit="):
             return self.json(200, {"data": [msg("m1", 1, "user", "hi")]})
         if t.startswith("/v1/comma/groups/g_1/conversations/cnv_2/messages?limit="):
@@ -294,36 +353,45 @@ class Handler(BaseHTTPRequestHandler):
             crid = json.loads(body).get("client_request_id", "")
             STATE["sent"] = 1
             return self.json(200, {"group_id": "g_1", "id": "cnv_1", "title": "Chat", "status": "active",
-                                   "kind": "user_chat", "accepted_message_id": "m2",
+                                   "kind": "agent_task", "accepted_message_id": "m2",
                                    "messages": [msg("m2", 2, "user", "hello there", crid)]})
-        if t.startswith("/v1/comma/groups/g_1/conversations/cnv_2/events"):
-            self.stream_head()
-            self.chunk('event: snapshot\ndata: {"type":"snapshot","messages":[]}\n\n')
-            self.chunk('event: message_draft_started\ndata: {"type":"message_draft_started","draft_id":"d9",'
-                       '"response_key":"k9","revision":0,"source_message_ids":["m9"],"text":"Thinking"}\n\n')
-            # Held: only the client ends it. Note when its side went.
-            while self.rfile.read(1):
+        # A Task has no `/events` of its own: the server refuses it (router.ex `comma_error` for `unsupported_for_kind`).
+        if t.startswith("/v1/comma/groups/g_1/conversations/cnv_1/events") or t.startswith("/v1/comma/groups/g_1/conversations/cnv_2/events"):
+            with LOCK:
+                STATE["task_events"] += 1
+            return self.json(409, {"error": "unsupported_for_kind", "code": "unsupported_for_kind", "kind": "agent_task",
+                                   "operation": "events"})
+        # The Tasks' list stream said for one Task: cnv_2's held open (only the client ends it); cnv_1's says it changed
+        # once its message was sent.
+        # cnv_2's: each connection is noted (opened, closed, wall ms) and says itself in a participant snapshot
+        # (`conn_<n>`), so the client's open conversation, which alone shows it, tells which connection it reads.
+        if t.startswith("/v1/comma/groups/g_1/conversations/events") and "conversation_id=cnv_2" in t:
+            with LOCK:
+                conn = {"id": len(STATE["conns"]) + 1, "open_ms": int(time.time() * 1000), "close_ms": 0}
+                STATE["conns"].append(conn)
+            # (its close noted however it went: the client gone while the stub still writes is a close too)
+            try:
+                self.stream_head()
+                self.chunk('event: task_participant_statuses\ndata: ' + json.dumps({
+                    "type": "task_participant_statuses", "group_id": "g_1", "conversation_id": "cnv_2", "bound_worker": None,
+                    "participants": [{"conversation_id": "cnv_2", "participant_id": "conn_%d" % conn["id"], "name": "Router",
+                                      "actor_role": "router", "state": "stopped", "updated_at": conn["id"]}]}) + '\n\n')
+                while self.rfile.read(1):
+                    pass
+            except OSError:
                 pass
-            STATE["closed_at_ms"] = int(time.time() * 1000)
+            finally:
+                with LOCK:
+                    conn["close_ms"] = int(time.time() * 1000)
             self.close_connection = True
             return None
-        if t.startswith("/v1/comma/groups/g_1/conversations/cnv_1/events"):
+        if t.startswith("/v1/comma/groups/g_1/conversations/events") and "conversation_id=cnv_1" in t:
             self.stream_head()
-            if "after_seq=2" in t and STATE["sent"] == 1:
-                STATE["sent"] = 2
-                self.chunk('event: snapshot\ndata: {"type":"snapshot","after_seq":2,"messages":[]}\n\n')
-                self.chunk('event: message_draft_started\ndata: {"type":"message_draft_started","draft_id":"d1",'
-                           '"response_key":"k1","revision":0,"source_message_ids":["m2"],"text":"Hel"}\n')
-                self.chunk('\nevent: message_draft_delta\ndata: {"type":"message_draft_delta","draft_id":"d1",'
-                           '"response_key":"k1","revision":1,"delta":"lo!","source_message_ids":["m2"],"text":"Hello!"}\n\n')
-                time.sleep(0.15)
-                self.chunk('event: message_created\ndata: {"type":"message_created","role":"assistant","message_id":"m3"}\n\n')
-            elif STATE["sent"] == 2:
-                self.chunk('data: ' + json.dumps({"type": "snapshot", "messages": [msg("m3", 3, "agent", "Hello!")]}) + '\n\n')
-                time.sleep(0.2)
-            else:
-                self.chunk('data: {"type":"snapshot","messages":[]}\n\n')
-                time.sleep(0.2)
+            # (said on every connection until the client read the reply, noted once written)
+            if STATE["sent"] >= 1 and not STATE["reread"]:
+                self.chunk('data: {"type":"conversation_list_invalidated","group_id":"g_1","kind":"agent_task","version":"v2"}\n\n')
+                STATE["said"] = True
+            time.sleep(0.2)
             return self.end_stream()
         if t.startswith("/v1/comma/groups/g_1/conversations/events"):
             self.stream_head()

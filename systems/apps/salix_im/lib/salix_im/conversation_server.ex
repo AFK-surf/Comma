@@ -617,6 +617,10 @@ defmodule SalixIM.ConversationServer do
   def mail_interaction(group_id, conversation_id, owner_id, agent_id, command),
     do: call(group_id, conversation_id, {:mail_interaction, owner_id, agent_id, command})
 
+  @doc "Applies one desktop T/R proposal command to the owner's Home matter."
+  def mail_tr(group_id, conversation_id, owner_id, command) when is_map(command),
+    do: call(group_id, conversation_id, {:mail_tr, owner_id, command})
+
   def configure_proactive(group_id, conversation_id, owner_id, enabled, request_id),
     do: call(group_id, conversation_id, {:configure_proactive, owner_id, enabled, request_id})
 

@@ -1,0 +1,469 @@
+// A Router message's words as a system notification shows them (`clients/packages/core/src/chat/model/
+// conversationChannel.ts` `previewText`, `blockLines`, `inlineWords`, `rowWords`): the Markdown read as the chat reads
+// it, its marks dropped, one line for each paragraph line, list item, code line or table row, an admonition's title
+// before its body, rules, footnotes and blank lines left out, at most 500 UTF-16 code units (`NOTICE_PREVIEW_MAX`, a
+// JavaScript `slice`) with no ellipsis of its own.
+//
+// The pion-packages parser reads no `:::name` container directive, so the directive is read here first (Incremark's
+// `containerDirective`, `markdown/parse.ts`): an admonition's opening line becomes its title on a line of its own, an
+// other directive's is dropped, and the closing line goes. A cut that would split a character past U+FFFF keeps the
+// whole character out: JavaScript keeps its first half, which no system shows as the character.
+
+import "markdown"
+
+let NOTICE_PREVIEW_MAX : Int = 500
+
+// (`markdown/parse.ts` `ADMONITIONS`)
+let ADMONITIONS : Array[String] = ["warning", "info", "note", "tip", "danger", "caution"]
+
+///|
+/// `text` as the plain words of a notification about it (`previewText`): "" when nothing would show.
+pub fn notice_preview(text : String) -> String {
+  let doc = markdown::parse_document_extended(
+    np_read_directives(text),
+    markdown::ExtendedOptions::{
+      ..markdown::ExtendedOptions::from_options(markdown::Options::{ ..markdown::Options::gfm(), cjk_friendly: true }),
+      footnotes: true,
+    },
+  )
+  let lines : Array[String] = []
+  for b in doc.blocks {
+    np_block_lines(b, lines)
+  }
+  let sb = StringBuilder::new()
+  let mut first = true
+  for line in lines {
+    let l = np_js_trim(np_squeeze_blanks(line))
+    if l != "" {
+      if !first {
+        sb.write_string("\n")
+      }
+      sb.write_string(l)
+      first = false
+    }
+  }
+  np_utf16_prefix(sb.to_string(), NOTICE_PREVIEW_MAX)
+}
+
+// (`blockLines`)
+fn np_block_lines(b : markdown::Block, out : Array[String]) -> Unit {
+  match b {
+    markdown::Block::Paragraph(xs) | markdown::Block::Heading(_, xs) => np_split_into(np_inline_words(xs), out)
+    markdown::Block::BlockQuote(bs) => {
+      for x in bs {
+        np_block_lines(x, out)
+      }
+    }
+    markdown::Block::CodeBlock(_, _, code) => np_split_into(code, out)
+    markdown::Block::List(_, _, items) => {
+      for it in items {
+        for x in it.blocks {
+          np_block_lines(x, out)
+        }
+      }
+    }
+    markdown::Block::Table(_, header, rows) => {
+      out.push(np_row_words(header))
+      for r in rows {
+        out.push(np_row_words(r))
+      }
+    }
+    markdown::Block::HtmlBlock(html) => np_split_into(np_strip_tags(html), out)
+    markdown::Block::ThematicBreak | markdown::Block::FootnoteDefinition(_, _) => ()
+  }
+}
+
+// (`rowWords`: each cell's words, blanks squeezed, an empty cell "—", joined " · ")
+fn np_row_words(cells : Array[markdown::TableCell]) -> String {
+  let sb = StringBuilder::new()
+  for i, c in cells {
+    if i > 0 {
+      sb.write_string(" · ")
+    }
+    let w = np_js_trim(np_squeeze_space(np_inline_words(c.inlines)))
+    sb.write_string(if w == "" { "—" } else { w })
+  }
+  sb.to_string()
+}
+
+// (`inlineWords`: marks dropped, a link as its words, an image as its alt, code as written)
+fn np_inline_words(xs : Array[markdown::Inline]) -> String {
+  let sb = StringBuilder::new()
+  for x in xs {
+    match x {
+      markdown::Inline::Text(s) | markdown::Inline::Code(s) | markdown::Inline::Math(_, s) => sb.write_string(s)
+      markdown::Inline::SoftBreak | markdown::Inline::HardBreak => sb.write_string("\n")
+      markdown::Inline::Emphasis(cs) | markdown::Inline::Strong(cs) | markdown::Inline::Strikethrough(cs) =>
+        sb.write_string(np_inline_words(cs))
+      markdown::Inline::Link(_, _, cs) | markdown::Inline::Image(_, _, cs) => sb.write_string(np_inline_words(cs))
+      // (inline HTML shows nothing but a line break: `<br>`)
+      markdown::Inline::HtmlInline(h) => {
+        if np_is_br(h) {
+          sb.write_string("\n")
+        }
+      }
+      markdown::Inline::FootnoteReference(_) => ()
+    }
+  }
+  sb.to_string()
+}
+
+fn np_split_into(s : String, out : Array[String]) -> Unit {
+  let mut from = 0
+  for i in 0..<s.length() {
+    if np_at(s, i) == 0x0A {
+      out.push(s.slice(from, i))
+      from = i + 1
+    }
+  }
+  out.push(s.slice(from, s.length()))
+}
+
+// (`/^<br\s*\/?>$/i`)
+fn np_is_br(h : String) -> Bool {
+  let n = h.length()
+  if n < 4 || np_at(h, 0) != 0x3C || np_at(h, n - 1) != 0x3E {
+    return false
+  }
+  let b = np_at(h, 1) | 0x20
+  let r = np_at(h, 2) | 0x20
+  if b != 0x62 || r != 0x72 {
+    return false
+  }
+  let mut i = 3
+  while i < n - 1 && np_is_js_space_byte(np_at(h, i)) {
+    i = i + 1
+  }
+  if i < n - 1 && np_at(h, i) == 0x2F {
+    i = i + 1
+  }
+  i == n - 1
+}
+
+// (`/<[^>]*>/g` → "")
+fn np_strip_tags(s : String) -> String {
+  let sb = StringBuilder::new()
+  let mut i = 0
+  let n = s.length()
+  while i < n {
+    if np_at(s, i) == 0x3C {
+      let mut j = i + 1
+      while j < n && np_at(s, j) != 0x3E {
+        j = j + 1
+      }
+      if j < n {
+        i = j + 1
+        continue
+      }
+    }
+    let k = np_next_char(s, i)
+    sb.write_string(s.slice(i, k))
+    i = k
+  }
+  sb.to_string()
+}
+
+// (`/[ \t]+/g` → " ")
+fn np_squeeze_blanks(s : String) -> String {
+  np_squeeze(s, fn(c : Int) { c == 0x20 || c == 0x09 })
+}
+
+// (`/\s+/g` → " ", on one cell's words)
+fn np_squeeze_space(s : String) -> String {
+  let sb = StringBuilder::new()
+  let mut i = 0
+  let n = s.length()
+  let mut blank = false
+  while i < n {
+    let k = np_next_char(s, i)
+    if np_is_js_space(s, i, k) {
+      if !blank {
+        sb.write_string(" ")
+      }
+      blank = true
+    } else {
+      sb.write_string(s.slice(i, k))
+      blank = false
+    }
+    i = k
+  }
+  sb.to_string()
+}
+
+fn np_squeeze(s : String, blank_byte : (Int) -> Bool) -> String {
+  let sb = StringBuilder::new()
+  let mut i = 0
+  let n = s.length()
+  let mut blank = false
+  while i < n {
+    let c = np_at(s, i)
+    if blank_byte(c) {
+      if !blank {
+        sb.write_string(" ")
+      }
+      blank = true
+      i = i + 1
+    } else {
+      let k = np_next_char(s, i)
+      sb.write_string(s.slice(i, k))
+      blank = false
+      i = k
+    }
+  }
+  sb.to_string()
+}
+
+// (JavaScript's `trim`: its white space and line terminators, U+FEFF and the Unicode space separators)
+fn np_js_trim(s : String) -> String {
+  let n = s.length()
+  let mut a = 0
+  while a < n {
+    let k = np_next_char(s, a)
+    if !np_is_js_space(s, a, k) {
+      break
+    }
+    a = k
+  }
+  let mut b = n
+  while b > a {
+    let mut st = b - 1
+    while st > a && (np_at(s, st) & 0xC0) == 0x80 {
+      st = st - 1
+    }
+    if !np_is_js_space(s, st, b) {
+      break
+    }
+    b = st
+  }
+  if a == 0 && b == n { s } else { s.slice(a, b) }
+}
+
+fn np_is_js_space_byte(c : Int) -> Bool {
+  c == 0x20 || (c >= 0x09 && c <= 0x0D)
+}
+
+// (the character `s[i..k]`)
+fn np_is_js_space(s : String, i : Int, k : Int) -> Bool {
+  if k - i == 1 {
+    return np_is_js_space_byte(np_at(s, i))
+  }
+  let cp = np_code_point(s, i, k)
+  cp == 0xA0 || cp == 0x1680 || (cp >= 0x2000 && cp <= 0x200A) || cp == 0x2028 || cp == 0x2029 || cp == 0x202F ||
+  cp == 0x205F || cp == 0x3000 || cp == 0xFEFF
+}
+
+fn np_code_point(s : String, i : Int, k : Int) -> Int {
+  let b0 = np_at(s, i)
+  let n = k - i
+  if n == 1 {
+    return b0
+  }
+  let mut cp = if n == 2 { b0 & 0x1F } else if n == 3 { b0 & 0x0F } else { b0 & 0x07 }
+  for j in (i + 1)..<k {
+    cp = (cp << 6) | (np_at(s, j) & 0x3F)
+  }
+  cp
+}
+
+// (the end of the character that starts at `i`)
+fn np_next_char(s : String, i : Int) -> Int {
+  let b = np_at(s, i)
+  let w = if b < 0x80 { 1 } else if b >= 0xF0 { 4 } else if b >= 0xE0 { 3 } else if b >= 0xC0 { 2 } else { 1 }
+  if i + w > s.length() { s.length() } else { i + w }
+}
+
+// (the longest start of `s` of at most `max` UTF-16 code units, a character past U+FFFF counting two)
+fn np_utf16_prefix(s : String, max : Int) -> String {
+  let mut units = 0
+  let mut i = 0
+  let n = s.length()
+  while i < n {
+    let k = np_next_char(s, i)
+    let w = if k - i == 4 { 2 } else { 1 }
+    if units + w > max {
+      return s.slice(0, i)
+    }
+    units = units + w
+    i = k
+  }
+  s
+}
+
+// `text` with its top-level `:::name[label]{attributes}` … `:::` containers read (Incremark's `containerDirective`):
+// an admonition's opening line as its title in a paragraph of its own (`markdown/parse.ts`: its attributes' names
+// joined, else its name capitalized), an other one's dropped, the closing line gone; nothing inside a code fence.
+fn np_read_directives(text : String) -> String {
+  if text.index_of(":::") < 0 {
+    return text
+  }
+  let lines : Array[String] = []
+  np_split_into(text, lines)
+  let sb = StringBuilder::new()
+  // (the colons of each container open, innermost last)
+  let open : Array[Int] = []
+  let mut fence = ""
+  for i, line in lines {
+    if i > 0 {
+      sb.write_string("\n")
+    }
+    let t = np_trim_start_upto3(line)
+    if fence != "" {
+      let run = np_leading(t, np_at(fence, 0))
+      if run >= fence.length() && np_js_trim(t.slice(run, t.length())) == "" {
+        fence = ""
+      }
+      sb.write_string(line)
+      continue
+    }
+    let f = np_fence_of(t)
+    if f != "" {
+      fence = f
+      sb.write_string(line)
+      continue
+    }
+    let colons = np_leading(t, 0x3A)
+    if colons >= 3 {
+      let rest = t.slice(colons, t.length())
+      if open.length() > 0 && np_js_trim(rest) == "" && colons >= open[open.length() - 1] {
+        let _ = open.pop()
+        sb.write_string("\n")
+        continue
+      }
+      match np_directive_title(rest) {
+        Some(title) => {
+          open.push(colons)
+          sb.write_string("\n")
+          if title != "" {
+            sb.write_string(np_md_escape(title))
+            sb.write_string("\n")
+          }
+          continue
+        }
+        None => ()
+      }
+    }
+    sb.write_string(line)
+  }
+  sb.to_string()
+}
+
+// (after the colons: the name, an optional `[label]`, optional `{attributes}`, nothing else; Some(the title) for an
+// admonition, Some("") for an other directive, None for no directive)
+fn np_directive_title(rest : String) -> Option[String] {
+  let n = rest.length()
+  let mut i = 0
+  if i >= n || !np_is_ascii_alpha(np_at(rest, i)) {
+    return None
+  }
+  while i < n && np_is_name_byte(np_at(rest, i)) {
+    i = i + 1
+  }
+  let name = rest.slice(0, i)
+  if i < n && np_at(rest, i) == 0x5B {
+    let j = rest.slice(i, n).index_of("]")
+    if j < 0 {
+      return None
+    }
+    i = i + j + 1
+  }
+  let mut keys : Array[String] = []
+  if i < n && np_at(rest, i) == 0x7B {
+    let j = rest.slice(i, n).index_of("}")
+    if j < 0 {
+      return None
+    }
+    keys = np_attribute_names(rest.slice(i + 1, i + j))
+    i = i + j + 1
+  }
+  if np_js_trim(rest.slice(i, n)) != "" {
+    return None
+  }
+  if !ADMONITIONS.contains(name) {
+    return Some("")
+  }
+  if keys.length() > 0 {
+    return Some(keys.join(" "))
+  }
+  Some(ascii_upper(name.slice(0, 1)) + name.slice(1, name.length()))
+}
+
+// (the names of `{a b=c .d #e}`: a, b, class, id; none when one of them is no attribute name)
+fn np_attribute_names(attrs : String) -> Array[String] {
+  let out : Array[String] = []
+  for raw in attrs.split(" ") {
+    let w = np_js_trim(raw)
+    if w == "" {
+      continue
+    }
+    let c = np_at(w, 0)
+    let name = if c == 0x2E { "class" } else if c == 0x23 { "id" } else {
+      let j = w.index_of("=")
+      if j >= 0 { w.slice(0, j) } else { w }
+    }
+    if name == "" || !(np_is_ascii_alpha(np_at(name, 0)) || np_at(name, 0) == 0x5F || np_at(name, 0) == 0x3A) {
+      return []
+    }
+    for k in 0..<name.length() {
+      let b = np_at(name, k)
+      if !(np_is_name_byte(b) || b == 0x2E || b == 0x3A) {
+        return []
+      }
+    }
+    if !out.contains(name) {
+      out.push(name)
+    }
+  }
+  out
+}
+
+fn np_is_ascii_alpha(b : Int) -> Bool {
+  (b >= 0x41 && b <= 0x5A) || (b >= 0x61 && b <= 0x7A)
+}
+
+fn np_is_name_byte(b : Int) -> Bool {
+  np_is_ascii_alpha(b) || (b >= 0x30 && b <= 0x39) || b == 0x2D || b == 0x5F
+}
+
+fn np_leading(s : String, b : Int) -> Int {
+  let mut i = 0
+  while i < s.length() && np_at(s, i) == b {
+    i = i + 1
+  }
+  i
+}
+
+// (a code fence's opening run, "" for none)
+fn np_fence_of(t : String) -> String {
+  let ticks = np_leading(t, 0x60)
+  if ticks >= 3 {
+    return t.slice(0, ticks)
+  }
+  let tildes = np_leading(t, 0x7E)
+  if tildes >= 3 { t.slice(0, tildes) } else { "" }
+}
+
+// (a line's indent of up to three spaces dropped)
+fn np_trim_start_upto3(line : String) -> String {
+  let mut i = 0
+  while i < 3 && i < line.length() && np_at(line, i) == 0x20 {
+    i = i + 1
+  }
+  if i == 0 { line } else { line.slice(i, line.length()) }
+}
+
+// (each ASCII punctuation mark escaped, so a title reads as its words)
+fn np_md_escape(s : String) -> String {
+  let sb = StringBuilder::new()
+  for i in 0..<s.length() {
+    let b = np_at(s, i)
+    if (b >= 0x21 && b <= 0x2F) || (b >= 0x3A && b <= 0x40) || (b >= 0x5B && b <= 0x60) || (b >= 0x7B && b <= 0x7E) {
+      sb.write_string("\\")
+    }
+    sb.write_string(s.slice(i, i + 1))
+  }
+  sb.to_string()
+}
+
+fn np_at(s : String, i : Int) -> Int {
+  s.code_unit_at(i).to_int()
+}

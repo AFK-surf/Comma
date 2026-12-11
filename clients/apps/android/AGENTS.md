@@ -1,20 +1,9 @@
 # Comma Android agent rules
 
-These rules apply to every change in `clients/apps/android`. The repository
-root `AGENTS.md` also applies.
-
 ## Scrolling
 
-- Every scrolling surface in the app must use the `:scroll` module (`surf.comma.android.scroll`).
-  This includes lists, whole pages, bottom sheets, and horizontal strips.
-- Do not use `android.widget.ScrollView`, `android.widget.HorizontalScrollView`,
-  `androidx.core.widget.NestedScrollView`, or `androidx.recyclerview.widget.RecyclerView`
-  in app code or layouts. Use the `:scroll` equivalents instead.
-- If the `:scroll` module does not provide what you need, add it to the module.
-  Do not work around the rule in app code.
-- The only exception is text scrolling inside an `EditText`.
-- `:app:checkScrollUsage` enforces this rule before every lint task. Do not
-  weaken or bypass it.
+Use the `:scroll` module. Extend it when it lacks a needed surface.
+Keep `:app:checkScrollUsage` enabled for Android lint.
 
 ## Design
 
@@ -31,12 +20,7 @@ root `AGENTS.md` also applies.
   and list them in `NOTICE`.
 - Licensed icons must be registered in `IconSources`.
 
-## Versions and builds
+## Signing and releases
 
-- `version.properties` owns production versions and the base staging version name.
-  Staging CI uses `1000000 + Client Checks run_number` as its independent versionCode.
-  Do not reset this workflow's counter or use another workflow's counter for staging.
-- Increase production `versionCode` before distribution. Each environment's codes must increase.
-  A retry keeps the original commit and code. Never replace a published APK.
-- Keep signing keys outside the Git repository. Tests, lint and development
-  builds must work without signing settings or service credentials.
+Keep signing credentials outside Git. Keep tests, lint, and development builds independent of signing and service credentials.
+Each environment's version codes must strictly increase: raise `versionCode` in `version.properties` before a production distribution, and never lower or reuse one. Use the original commit and version code for a retry. Never replace a published APK or reset the staging version counter.

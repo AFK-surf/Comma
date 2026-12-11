@@ -21,8 +21,10 @@ defmodule SalixAgent.WorkerTaskFailureTest do
   @group_id "grp1_0000000000000000977"
   @encoded_source "groupconv:#{@task}:#{@source_message_id}:par1_0000000000000000977"
   @owner_key {__MODULE__, :owner}
-  # The model request time limit in the lost-call tests (600 s in production).
-  @llm_limit_ms 60_000
+  # The model request time limit in the lost-call tests (600 s in production),
+  # and the idle recovery gap between the first two lost calls.
+  @llm_limit_ms 5_000
+  @recovery_gap_ms 5_000
 
   # The scripted model, recording each request's messages.
   defmodule RecordingLLM do
@@ -409,9 +411,13 @@ defmodule SalixAgent.WorkerTaskFailureTest do
 
     report = await_final_report(agent)
 
-    assert (SystemsClock.monotonic_time(:millisecond) - started) in (3 * @llm_limit_ms)..(3 *
-                                                                                            @llm_limit_ms +
-                                                                                            30_000)
+    expected_min = 3 * @llm_limit_ms + 2 * @recovery_gap_ms
+
+    assert (SystemsClock.monotonic_time(:millisecond) - started) in expected_min..(expected_min +
+                                                                                     @llm_limit_ms -
+                                                                                     1)
+
+    assert length(llm_requests()) == 3
 
     assert report =~
              "I stopped without a result: the model service could not continue this request"
@@ -766,7 +772,7 @@ defmodule SalixAgent.WorkerTaskFailureTest do
   # and wakes it; nothing is sent to the Task before the last.
   defp await_final_report(agent) do
     for _lost_call <- 1..2 do
-      SystemsClock.run_for(@llm_limit_ms + 10_000)
+      SystemsClock.run_for(@llm_limit_ms + @recovery_gap_ms)
       assert task_message(agent) == nil
       {:ok, _pid} = Fleet.ensure_started(agent)
       :ok = Server.wake(agent)

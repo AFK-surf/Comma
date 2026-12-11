@@ -24,6 +24,7 @@ import "hostapi"
 import "json"
 import "signals"
 import "ui"
+import "utf16"
 
 ///|
 /// The files the desktop keeps in its data directory beside the core's cache and vault (and its recordings,
@@ -44,7 +45,7 @@ pub enum DeskCmd {
   // (the data directory)
   Reset(String)
   // (the package's resources directory, its architecture, PATH, the data directory)
-  Probe(String, String, String, String)
+  Probe(String, String, String, String, Bool)
   // (the mDNS tool, this computer's receiver id)
   Browse(String, String)
   // (the helper's program, its arguments, the method, the params' JSON)
@@ -246,7 +247,7 @@ pub fn desk_step_with(w : World, cmd : DeskCmd, emit : (DeskEv) -> Unit, sleep_g
       n = n + remove_tree(w, dir + "/recording", failed)
       emit(DeskEv::ResetDone(n, failed.to_imm()))
     }
-    DeskCmd::Probe(resources, arch, path, dir) => {
+    DeskCmd::Probe(resources, arch, path, dir, inherit) => {
       let os = desktop_os()
       let darwin_major = if os == DesktopOs::MacOS {
         match proc_exec_capture(w, ["/usr/bin/uname", "-r"]) {
@@ -260,9 +261,13 @@ pub fn desk_step_with(w : World, cmd : DeskCmd, emit : (DeskEv) -> Unit, sleep_g
       let mut synch = ""
       for h in all_helpers() {
         let env = env_get(w, h.env_name()).unwrap_or("")
-        let s = probe_helper(h, os, helper_candidates(h, os, env, resources, arch, path), fn(p : String) { fs_exists(w, p) && !fs_is_dir(w, p) }, darwin_major~)
+        let s = probe_helper(h, os, helper_candidates(h, os, env, resources, arch, path, inherit~), fn(p : String) { fs_exists(w, p) && !fs_is_dir(w, p) }, darwin_major~)
         states.push(helper_json(h, s))
         match (h, s) {
+          // (no Drive node of this app's to ask while the Electron app's data is not settled here: `dir` ""; its
+          // program is never run on this app's folder then)
+          (Helper::Synch, HelperState::Found(_)) if dir == "" =>
+            synch = comma_protocol::encode(comma_protocol::jobj([("status", comma_protocol::jstr("unavailable")), ("reason", comma_protocol::jstr("held"))]))
           (Helper::Synch, HelperState::Found(program)) => {
             let st = synch_status(w, program, dir + "/synchronicity")
             synch = comma_protocol::encode(match st {
@@ -315,14 +320,17 @@ pub fn desk_step_with(w : World, cmd : DeskCmd, emit : (DeskEv) -> Unit, sleep_g
 
 ///|
 /// Electron Connector's per-workspace directory name under `<userData>/connectors` (connector-runtime/index.ts
-/// `workspaceStateDirName`: `safe(<=64)-sha256(ws)[0..12]`).
+/// `workspaceStateDirName`: `safe(<=64)-sha256(ws)[0..12]`), as JavaScript counts: by UTF-16 code unit, so the folder
+/// the Electron app made is the one found here for any id (a character outside `[A-Za-z0-9._-]` is one `_` per code
+/// unit, a surrogate pair two), and the hash over the id's UTF-8.
 pub fn connector_workspace_dir_name(workspace_id : String) -> String {
   let sb = StringBuilder::new()
-  let limit = if workspace_id.length() < 64 { workspace_id.length() } else { 64 }
+  let units = utf16::utf16_units(workspace_id)
+  let limit = if units.length() < 64 { units.length() } else { 64 }
   for i in 0..<limit {
-    let c = workspace_id.code_unit_at(i)
+    let c = units[i]
     let ok = (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A) || (c >= 0x30 && c <= 0x39) || c == 0x2E || c == 0x5F || c == 0x2D
-    sb.write_string(if ok { workspace_id.slice(i, i + 1) } else { "_" })
+    sb.write_char(if ok { c.unsafe_to_char() } else { '_' })
   }
   let digest = comma_protocol::sha256(workspace_id.to_bytes())
   let hex = "0123456789abcdef"
@@ -405,7 +413,7 @@ pub fn electron_user_data_dirs(w : World, channel : comma_protocol::CommaChannel
 ///|
 /// Pure lookup of this computer's device id for `workspace_id` across candidate Electron/Pion userData dirs using
 /// `read_file` (`Some(text)` when present): checks `<ud>/connectors/<workspaceStateDirName>/device.json` first, then
-/// `<ud>/station/instances/<dir>.json.status.json` and this app's `<ud>/station/connector/instances/ws-<dir>.json.status.json`,
+/// `<ud>/station/instances/<dir>.json.status.json` and this app's `<ud>/station/connector/instances/<dir>.json.status.json`,
 /// then legacy `connector.json.status.json` / `static.json.status.json`.
 pub fn read_local_device_id_with(user_data_dirs : Array[String], workspace_id : String, read_file : (String) -> Option[String], sep~ : String = "/") -> String {
   let try_file = fn(path : String) -> String {
@@ -427,7 +435,7 @@ pub fn read_local_device_id_with(user_data_dirs : Array[String], workspace_id : 
       }
       // (this app's own connector's status: connector_runtime.pion `connector_instance_status_path` under
       // `<data>/station`)
-      let own = try_file(ud + sep + "station" + sep + "connector" + sep + "instances" + sep + "ws-" + dir_name + ".json.status.json")
+      let own = try_file(ud + sep + "station" + sep + "connector" + sep + "instances" + sep + dir_name + ".json.status.json")
       if own != "" {
         return own
       }
@@ -473,8 +481,6 @@ fn parent_of_path(p : String) -> String {
 /// This device's desktop preferences.
 #derive(Eq)
 pub struct DeskPrefs {
-  // Keep the computer awake while a Task is in progress.
-  pub awake_while_working : Bool
   // Comma's icon in the menu bar (macOS) or the system tray (Windows, Linux): app-preferences.ts `showInMenuBar`.
   pub in_menu_bar : Bool
   // macOS General settings (P1-148): persisted in desktop-prefs.json and wired to real host primitives.
@@ -488,7 +494,6 @@ pub struct DeskPrefs {
 ///|
 pub fn default_desk_prefs() -> DeskPrefs {
   DeskPrefs::{
-    awake_while_working: false,
     in_menu_bar: true,
     keep_awake_when_lid_closed: false,
     // (native-bridge `appPreferences` default: shown nearby unless turned off)
@@ -502,7 +507,6 @@ pub fn default_desk_prefs() -> DeskPrefs {
 ///|
 pub fn DeskPrefs::to_json(self : DeskPrefs) -> String {
   comma_protocol::encode(comma_protocol::jobj([
-    ("awakeWhileWorking", json::Json::Bool(self.awake_while_working)),
     ("showInMenuBar", json::Json::Bool(self.in_menu_bar)),
     ("keepAwakeWhenLidClosed", json::Json::Bool(self.keep_awake_when_lid_closed)),
     ("showInAirDrop", json::Json::Bool(self.show_in_airdrop)),
@@ -517,7 +521,8 @@ pub fn DeskPrefs::to_json(self : DeskPrefs) -> String {
 pub fn desk_prefs_of(text : String) -> DeskPrefs {
   match json::parse(text) {
     Ok(v) => DeskPrefs::{
-      awake_while_working: v.get_bool("awakeWhileWorking").unwrap_or(false),
+      // (`awakeWhileWorking`, a Task in progress keeping the computer awake, is no more: the Electron app never had it,
+      // only macOS's lid-closed guard; one an earlier build wrote is let go of unread)
       in_menu_bar: v.get_bool("showInMenuBar").unwrap_or(true),
       keep_awake_when_lid_closed: v.get_bool("keepAwakeWhenLidClosed").unwrap_or(false),
       show_in_airdrop: v.get_bool("showInAirDrop").unwrap_or(true),
@@ -680,6 +685,9 @@ pub struct DeskHost {
   // (who hears that an app reset finished removing the desktop's files: the Mac apps)
   reset_done : Array[() -> Unit]
   connector_dirs : Array[String]
+  // the Drive node held this launch (electron_handoff.pion): its program never asked about this app's folder, and
+  // neither side's `connectors` is read for this computer's device until it is let go (`release_drive`)
+  mut drive_held : Bool
   mut local_ws_seen : String
 }
 
@@ -687,7 +695,7 @@ pub struct DeskHost {
 /// The desk for `bridge`, its files in `dir`, its worker `worker` (its loop `desk_step`); `wipe` lets the cache go
 /// (comma_host `NetApp::wipe_store`; nothing for the demo); `prefs` as read before the window, till the worker reads
 /// them; `connector_dirs` are the Electron/Pion userData dirs searched for this computer's Connector `device.json`.
-pub fn DeskHost::new(bridge : comma_bridge::Bridge, worker : ui::Worker[DeskCmd, DeskEv], dir : String, book : comma_host::WindowBook, wipe~ : () -> Unit = fn() { () }, audio? : AudioHost, awake? : AwakeGuard, prefs~ : DeskPrefs = default_desk_prefs(), connector_dirs~ : Array[String] = []) -> DeskHost {
+pub fn DeskHost::new(bridge : comma_bridge::Bridge, worker : ui::Worker[DeskCmd, DeskEv], dir : String, book : comma_host::WindowBook, wipe~ : () -> Unit = fn() { () }, audio? : AudioHost, awake? : AwakeGuard, prefs~ : DeskPrefs = default_desk_prefs(), connector_dirs~ : Array[String] = [], drive_held~ : Bool = false) -> DeskHost {
   let d = DeskHost::{
     bridge,
     worker,
@@ -719,6 +727,7 @@ pub fn DeskHost::new(bridge : comma_bridge::Bridge, worker : ui::Worker[DeskCmd,
     probed: [],
     reset_done: [],
     connector_dirs: connector_dirs.copy(),
+    drive_held,
     local_ws_seen: "",
   }
   // Offline local computer access changes take the local Connector scope path; when no embedded Connector runs, report
@@ -763,7 +772,28 @@ pub fn DeskHost::sync_local_device(self : DeskHost, workspace_id : String) -> Un
     return
   }
   self.bridge.set_local_device_resolving(true)
+  // (the folders still being taken over from the Electron app: read once they are, `release_drive`)
+  if self.drive_held {
+    return
+  }
   let _ = self.worker.send(DeskCmd::ReadLocalDevice(self.connector_dirs.to_imm(), workspace_id))
+}
+
+///|
+/// The Electron app's folders taken over within this launch (main.pion): this computer's device read for the workspace
+/// shown now, and the helpers probed again with this app's folder.
+pub fn DeskHost::release_drive(self : DeskHost, resources : String, path : String, inherit~ : Bool = false) -> Unit {
+  if !self.drive_held {
+    return
+  }
+  self.drive_held = false
+  let ws = signals::untracked(fn() { self.bridge.model.ui.workspace_id.get() })
+  // (no workspace id: the one shown now is read again)
+  self.local_ws_seen = "#released"
+  if self.connector_dirs.length() > 0 {
+    self.sync_local_device(ws)
+  }
+  self.probe(resources, "", path, inherit~)
 }
 
 fn DeskHost::save(self : DeskHost, name : String, text : String) -> Unit {
@@ -884,14 +914,6 @@ fn DeskHost::heard(self : DeskHost, ev : DeskEv) -> Unit {
       }
     }
   }
-}
-
-///|
-/// Keep the computer awake while a Task runs: turned on or off, kept.
-pub fn DeskHost::set_awake_while_working(self : DeskHost, on : Bool) -> Unit {
-  let p = DeskPrefs::{ ..signals::untracked(fn() { self.prefs.get() }), awake_while_working: on }
-  self.prefs.set(p)
-  self.save("desktop-prefs.json", p.to_json())
 }
 
 ///|
@@ -1147,10 +1169,9 @@ pub fn DeskHost::set_airdrop_name(self : DeskHost, name : String) -> Unit {
 }
 
 ///|
-/// What keeps the computer awake now, given whether a Task is in progress and a recording runs.
-pub fn DeskHost::follow_work(self : DeskHost, tasks_running : Bool, recording : Bool) -> Unit {
-  let p = signals::untracked(fn() { self.prefs.get() })
-  self.awake.hold("tasks", p.awake_while_working && tasks_running)
+/// What keeps the computer awake now: a recording that runs. A Task in progress does not (the Electron app has no such
+/// reason: `lid-sleep-guard.ts` is the lid's alone).
+pub fn DeskHost::follow_work(self : DeskHost, recording : Bool) -> Unit {
   self.awake.hold("recording", recording)
 }
 
@@ -1197,9 +1218,10 @@ pub fn DeskHost::play(self : DeskHost, file : String) -> Unit {
 }
 
 ///|
-/// The helpers probed again (`resources` the package's, `arch` its architecture, `path` PATH).
-pub fn DeskHost::probe(self : DeskHost, resources : String, arch : String, path : String) -> Unit {
-  let _ = self.worker.send(DeskCmd::Probe(resources, arch, path, self.dir))
+/// The helpers probed again (`resources` the package's, `arch` its architecture, `path` PATH, `inherit` an inheriting
+/// build's layout: `helper_candidates`).
+pub fn DeskHost::probe(self : DeskHost, resources : String, arch : String, path : String, inherit~ : Bool = false) -> Unit {
+  let _ = self.worker.send(DeskCmd::Probe(resources, arch, path, if self.drive_held { "" } else { self.dir }, inherit))
 }
 
 ///|
@@ -1251,6 +1273,8 @@ pub fn DeskHost::reset(self : DeskHost, done~ : () -> Unit = fn() { () }) -> Boo
   for f in self.closers {
     f()
   }
+  // (the browser's data, every partition of it, while `browserPartitions` still names them)
+  drop_all_browser_partitions(self.bridge)
   // (the session: revoked at the server, the vault's entry let go, the account's cache with it)
   if signals::untracked(fn() { self.bridge.model.route.get() }) != comma_app_state::Route::Login {
     self.bridge.sign_out()
@@ -1326,12 +1350,3 @@ pub fn ask_about_pdf(bridge : comma_bridge::Bridge, id : String, a : comma_app::
   bridge.effect(comma_app_state::Effect::SendMessage(m.thread_now(), comma_app::pdf_ask_message(name, a)))
 }
 
-///|
-/// The words of the menu's keep-awake item.
-pub fn awake_item_words(on : Bool) -> String {
-  if on {
-    comma_app::en_zh("✓ Keep Awake While Tasks Run", "✓ 任务运行时保持唤醒")
-  } else {
-    comma_app::en_zh("Keep Awake While Tasks Run", "任务运行时保持唤醒")
-  }
-}

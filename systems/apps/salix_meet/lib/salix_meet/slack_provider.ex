@@ -13,6 +13,7 @@ defmodule SalixMeet.SlackProvider do
   `tla/salix/SlackCanvasDelivery.tla`.
   """
 
+  require SalixMeet.Outcome
   require Logger
 
   alias SalixIM.Provider.Slack.API
@@ -5785,7 +5786,7 @@ defmodule SalixMeet.SlackProvider do
         "disconnected before reporting completion, so no summary is available."
 
   defp failed_text(%{"reason_code" => code} = state)
-       when code in ~w(admission_denied meeting_full removed_from_meeting admission_timeout),
+       when SalixMeet.Outcome.is_outcome(code),
        do: ":x: " <> SalixMeet.Outcome.notice(state)
 
   defp failed_text(%{"error" => ""}), do: ":x: Meeting failed."

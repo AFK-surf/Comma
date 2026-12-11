@@ -396,7 +396,7 @@ defmodule SalixWeb.RouterTest do
   defp req_as(token, method, path, opts \\ []) do
     headers = [{"authorization", "Bearer " <> token}]
     opts = Keyword.put_new(opts, :retry, false)
-    Req.request!([method: method, url: base() <> path, headers: headers] ++ opts)
+    SalixWeb.TestSupport.EndpointClient.request!(method, path, [headers: headers] ++ opts)
   end
 
   test "runtime eval results expose bounded raw records without creating candidates", %{
@@ -497,10 +497,10 @@ defmodule SalixWeb.RouterTest do
   defp site_req("http" <> _ = url) do
     uri = URI.parse(url)
     path = (uri.path || "/") <> if(uri.query, do: "?" <> uri.query, else: "")
-    Req.request!(method: :get, url: base() <> path, headers: [{"host", uri.host}])
+    SalixWeb.TestSupport.EndpointClient.request!(:get, path, headers: [{"host", uri.host}])
   end
 
-  defp site_req(path), do: Req.request!(method: :get, url: base() <> path)
+  defp site_req(path), do: SalixWeb.TestSupport.EndpointClient.request!(:get, path)
 
   # Explicitly create an agent under the test tenant (lazy creation is gone).
   # Creates a group (tenant) and an agent (tenant) that follows the platform
@@ -655,9 +655,7 @@ defmodule SalixWeb.RouterTest do
   end
 
   defp post_slack_event(raw_body, timestamp, signature) do
-    Req.request!(
-      method: :post,
-      url: base() <> "/v1/im/slack/events",
+    SalixWeb.TestSupport.EndpointClient.request!(:post, "/v1/im/slack/events",
       headers: [
         {"content-type", "application/json"},
         {"x-slack-request-timestamp", timestamp},
@@ -848,17 +846,17 @@ defmodule SalixWeb.RouterTest do
 
   test "missing/invalid bearer token is rejected", %{agent: a} do
     resp =
-      Req.request!(
-        method: :get,
-        url: base() <> "/v1/runtime/agents/#{a}/sessions/main/messages"
+      SalixWeb.TestSupport.EndpointClient.request!(
+        :get,
+        "/v1/runtime/agents/#{a}/sessions/main/messages"
       )
 
     assert resp.status == 401
 
     invalid_resp =
-      Req.request!(
-        method: :get,
-        url: base() <> "/v1/runtime/agents/#{a}/sessions/main/messages",
+      SalixWeb.TestSupport.EndpointClient.request!(
+        :get,
+        "/v1/runtime/agents/#{a}/sessions/main/messages",
         headers: [{"authorization", "Bearer invalid-token"}]
       )
 
@@ -902,9 +900,7 @@ defmodule SalixWeb.RouterTest do
 
   test "v1 CORS preflight succeeds before auth" do
     resp =
-      Req.request!(
-        method: :options,
-        url: base() <> "/v1/admin/vm/worker-release",
+      SalixWeb.TestSupport.EndpointClient.request!(:options, "/v1/admin/vm/worker-release",
         headers: [
           {"origin", "http://127.0.0.1:5173"},
           {"access-control-request-method", "GET"},
@@ -1046,7 +1042,12 @@ defmodule SalixWeb.RouterTest do
 
   test "Slack Connect OAuth and Events verify exact raw body before routing" do
     start_supervised!(MockSlackOAuth)
-    port = start_bandit_retry!(fn p -> {Bandit, plug: MockSlackOAuth, port: p} end)
+
+    port =
+      start_bandit_retry!(fn p ->
+        {Bandit, plug: MockSlackOAuth, port: p, thousand_island_options: [num_acceptors: 2]}
+      end)
+
     api_base = "http://127.0.0.1:#{port}/api"
     secret = "slack-signing-secret"
     SystemsRuntime.put_env(:salix_im, :slack_api_base_url, api_base)
@@ -1091,11 +1092,9 @@ defmodule SalixWeb.RouterTest do
       URI.parse(connect.body["oauth_url"]).query |> URI.decode_query() |> Map.fetch!("state")
 
     callback =
-      Req.request!(
-        method: :get,
-        url:
-          base() <>
-            "/v1/im/slack/oauth/callback?" <> URI.encode_query(%{state: state, code: "code-1"})
+      SalixWeb.TestSupport.EndpointClient.request!(
+        :get,
+        "/v1/im/slack/oauth/callback?" <> URI.encode_query(%{state: state, code: "code-1"})
       )
 
     assert callback.status == 200
@@ -1193,7 +1192,12 @@ defmodule SalixWeb.RouterTest do
 
   test "Telegram and Feishu provider connects support Commaboard installation lifecycle" do
     start_supervised!(MockIMProviderAPI)
-    port = start_bandit_retry!(fn p -> {Bandit, plug: MockIMProviderAPI, port: p} end)
+
+    port =
+      start_bandit_retry!(fn p ->
+        {Bandit, plug: MockIMProviderAPI, port: p, thousand_island_options: [num_acceptors: 2]}
+      end)
+
     SystemsRuntime.put_env(:salix_im, :telegram_api_base_url, "http://127.0.0.1:#{port}/telegram")
     SystemsRuntime.put_env(:salix_im, :feishu_api_base_url, "http://127.0.0.1:#{port}/open-apis")
 
@@ -1352,7 +1356,12 @@ defmodule SalixWeb.RouterTest do
 
   test "two Feishu apps of one tenant each verify and sign in with their own secrets" do
     start_supervised!(MockIMProviderAPI)
-    port = start_bandit_retry!(fn p -> {Bandit, plug: MockIMProviderAPI, port: p} end)
+
+    port =
+      start_bandit_retry!(fn p ->
+        {Bandit, plug: MockIMProviderAPI, port: p, thousand_island_options: [num_acceptors: 2]}
+      end)
+
     SystemsRuntime.put_env(:salix_im, :feishu_api_base_url, "http://127.0.0.1:#{port}/open-apis")
     SalixIM.Provider.Feishu.API.reset_token_cache()
 
@@ -1392,9 +1401,7 @@ defmodule SalixWeb.RouterTest do
              Salix.Control.Tenants.get_feishu_tenant_app(tenant_id(), rd.app_id)
 
     challenge = fn app, token ->
-      Req.request!(
-        method: :post,
-        url: base() <> "/v1/im/feishu/events",
+      SalixWeb.TestSupport.EndpointClient.request!(:post, "/v1/im/feishu/events",
         headers: [{"content-type", "application/json"}],
         retry: false,
         json: %{
@@ -1461,7 +1468,12 @@ defmodule SalixWeb.RouterTest do
 
   test "Feishu provider webhook verifies, routes, and dedupes into the group router session" do
     start_supervised!(MockIMProviderAPI)
-    port = start_bandit_retry!(fn p -> {Bandit, plug: MockIMProviderAPI, port: p} end)
+
+    port =
+      start_bandit_retry!(fn p ->
+        {Bandit, plug: MockIMProviderAPI, port: p, thousand_island_options: [num_acceptors: 2]}
+      end)
+
     SystemsRuntime.put_env(:salix_im, :feishu_api_base_url, "http://127.0.0.1:#{port}/open-apis")
 
     suffix = SystemsRuntime.Proc.unique_integer([:positive])
@@ -1500,9 +1512,7 @@ defmodule SalixWeb.RouterTest do
     connect_id = connect.body["connect_id"]
 
     challenge =
-      Req.request!(
-        method: :post,
-        url: base() <> "/v1/im/feishu/events",
+      SalixWeb.TestSupport.EndpointClient.request!(:post, "/v1/im/feishu/events",
         headers: [{"content-type", "application/json"}],
         json: %{
           "type" => "url_verification",
@@ -1516,9 +1526,7 @@ defmodule SalixWeb.RouterTest do
     assert challenge.body == %{"challenge" => "chal-1"}
 
     v2_challenge =
-      Req.request!(
-        method: :post,
-        url: base() <> "/v1/im/feishu/events",
+      SalixWeb.TestSupport.EndpointClient.request!(:post, "/v1/im/feishu/events",
         headers: [{"content-type", "application/json"}],
         json: %{
           "schema" => "2.0",
@@ -1535,9 +1543,7 @@ defmodule SalixWeb.RouterTest do
     assert v2_challenge.body == %{"challenge" => "chal-v2"}
 
     encrypted_challenge =
-      Req.request!(
-        method: :post,
-        url: base() <> "/v1/im/feishu/events?app_id=cli_hook",
+      SalixWeb.TestSupport.EndpointClient.request!(:post, "/v1/im/feishu/events?app_id=cli_hook",
         headers: [{"content-type", "application/json"}],
         json: %{
           "encrypt" =>
@@ -1597,9 +1603,7 @@ defmodule SalixWeb.RouterTest do
 
     malformed_challenge_responses =
       Enum.map(malformed_challenges, fn envelope ->
-        Req.request!(
-          method: :post,
-          url: base() <> "/v1/im/feishu/events",
+        SalixWeb.TestSupport.EndpointClient.request!(:post, "/v1/im/feishu/events",
           headers: [{"content-type", "application/json"}],
           json: envelope,
           retry: false
@@ -1613,9 +1617,7 @@ defmodule SalixWeb.RouterTest do
            end)
 
     malformed_request_id_with_header =
-      Req.request!(
-        method: :post,
-        url: base() <> "/v1/im/feishu/events",
+      SalixWeb.TestSupport.EndpointClient.request!(:post, "/v1/im/feishu/events",
         headers: [
           {"content-type", "application/json"},
           {"x-request-id", "request-id-from-header"}
@@ -1655,9 +1657,7 @@ defmodule SalixWeb.RouterTest do
         )
       ]
       |> Enum.map(fn envelope ->
-        Req.request!(
-          method: :post,
-          url: base() <> "/v1/im/feishu/events",
+        SalixWeb.TestSupport.EndpointClient.request!(:post, "/v1/im/feishu/events",
           headers: [{"content-type", "application/json"}],
           json: envelope,
           retry: false
@@ -1671,9 +1671,7 @@ defmodule SalixWeb.RouterTest do
            end)
 
     body_retry =
-      Req.request!(
-        method: :post,
-        url: base() <> "/v1/im/feishu/events",
+      SalixWeb.TestSupport.EndpointClient.request!(:post, "/v1/im/feishu/events",
         headers: [{"content-type", "application/json"}],
         json: feishu_message_event("evt-bad-body", "om-bad-body", "body retry delivered"),
         retry: false
@@ -1690,9 +1688,7 @@ defmodule SalixWeb.RouterTest do
     )
 
     bad_token =
-      Req.request!(
-        method: :post,
-        url: base() <> "/v1/im/feishu/events",
+      SalixWeb.TestSupport.EndpointClient.request!(:post, "/v1/im/feishu/events",
         headers: [{"content-type", "application/json"}],
         json: %{
           "type" => "url_verification",
@@ -1716,9 +1712,7 @@ defmodule SalixWeb.RouterTest do
       ])
 
     ignored =
-      Req.request!(
-        method: :post,
-        url: base() <> "/v1/im/feishu/events",
+      SalixWeb.TestSupport.EndpointClient.request!(:post, "/v1/im/feishu/events",
         headers: [{"content-type", "application/json"}],
         json: missing_identity_event
       )
@@ -1754,9 +1748,7 @@ defmodule SalixWeb.RouterTest do
       ])
 
     accepted =
-      Req.request!(
-        method: :post,
-        url: base() <> "/v1/im/feishu/events",
+      SalixWeb.TestSupport.EndpointClient.request!(:post, "/v1/im/feishu/events",
         headers: [{"content-type", "application/json"}],
         json: event
       )
@@ -1772,9 +1764,7 @@ defmodule SalixWeb.RouterTest do
     )
 
     duplicate =
-      Req.request!(
-        method: :post,
-        url: base() <> "/v1/im/feishu/events",
+      SalixWeb.TestSupport.EndpointClient.request!(:post, "/v1/im/feishu/events",
         headers: [{"content-type", "application/json"}],
         json: event
       )
@@ -2316,9 +2306,9 @@ defmodule SalixWeb.RouterTest do
     assert Enum.any?(fork_messages, &(&1["content"] == "source message"))
 
     fork_file =
-      Req.request!(
-        method: :get,
-        url: base() <> "/v1/runtime/agents/#{forked_agent["agent_id"]}/files/memory/fork.txt",
+      SalixWeb.TestSupport.EndpointClient.request!(
+        :get,
+        "/v1/runtime/agents/#{forked_agent["agent_id"]}/files/memory/fork.txt",
         headers: [{"authorization", "Bearer " <> tenant_key()}]
       )
 
@@ -2412,7 +2402,17 @@ defmodule SalixWeb.RouterTest do
 
     assert treq(:post, "/v1/runtime/agents/#{agent_id}/cancel").body["status"] == "cancelled"
     poll_agent_stopped(agent_id)
+    {:ok, %{epoch: before_wake_epoch}} = SalixStore.AgentPGStore.peek(agent_id)
     assert treq(:post, "/v1/runtime/agents/#{agent_id}/wake").body["status"] == "queued"
+
+    # Wait for the woken Server to finish its ownership claim so subsequent
+    # direct fixture writes cannot race with the epoch increment.
+    assert eventually(fn ->
+             match?(
+               {:ok, %{epoch: epoch}} when epoch > before_wake_epoch,
+               SalixStore.AgentPGStore.peek(agent_id)
+             )
+           end)
 
     {:ok, file_event} =
       SalixAgent.AgentWorkspace.prepare_write(agent_id, "/docs/readme.txt", "hello from vfs")
@@ -2509,9 +2509,9 @@ defmodule SalixWeb.RouterTest do
     assert byte_size(large_resp.body) == large_size
 
     put_resp =
-      Req.request!(
-        method: :put,
-        url: base() <> "/v1/runtime/agents/#{agent_id}/files/uploads/new.txt",
+      SalixWeb.TestSupport.EndpointClient.request!(
+        :put,
+        "/v1/runtime/agents/#{agent_id}/files/uploads/new.txt",
         headers: [{"authorization", "Bearer " <> tenant_key()}],
         body: "uploaded over http"
       )
@@ -2521,9 +2521,9 @@ defmodule SalixWeb.RouterTest do
     assert put_resp.body["kind"] == "file"
 
     upload_resp =
-      Req.request!(
-        method: :get,
-        url: base() <> "/v1/runtime/agents/#{agent_id}/files/uploads/new.txt",
+      SalixWeb.TestSupport.EndpointClient.request!(
+        :get,
+        "/v1/runtime/agents/#{agent_id}/files/uploads/new.txt",
         headers: [{"authorization", "Bearer " <> tenant_key()}]
       )
 
@@ -2538,9 +2538,9 @@ defmodule SalixWeb.RouterTest do
                "deleted" => 1
              }
 
-    assert Req.request!(
-             method: :get,
-             url: base() <> "/v1/runtime/agents/#{agent_id}/files/uploads/new.txt",
+    assert SalixWeb.TestSupport.EndpointClient.request!(
+             :get,
+             "/v1/runtime/agents/#{agent_id}/files/uploads/new.txt",
              headers: [{"authorization", "Bearer " <> tenant_key()}]
            ).status == 404
 
@@ -3113,7 +3113,7 @@ defmodule SalixWeb.RouterTest do
     assert snake_resp.status == 200
     assert snake_resp.body =~ "snake"
 
-    assert Req.request!(method: :get, url: base() <> "/site/#{agent_id}/docs/_api.json").status ==
+    assert SalixWeb.TestSupport.EndpointClient.request!(:get, "/site/#{agent_id}/docs/_api.json").status ==
              404
 
     admin_sessions = treq(:get, "/v1/runtime/agents/#{agent_id}/sessions").body
@@ -3126,25 +3126,25 @@ defmodule SalixWeb.RouterTest do
            ] == heartbeat_b_session_id
 
     admin_memory_resp =
-      Req.request!(
-        method: :get,
-        url: base() <> "/v1/runtime/agents/#{agent_id}/files/memory/semantic/user.md",
+      SalixWeb.TestSupport.EndpointClient.request!(
+        :get,
+        "/v1/runtime/agents/#{agent_id}/files/memory/semantic/user.md",
         headers: [{"authorization", "Bearer " <> tenant_key()}]
       )
 
     assert admin_memory_resp.status == 200
     assert admin_memory_resp.body == "tenant memory"
 
-    assert Req.request!(
-             method: :get,
-             url: base() <> "/v1/runtime/agents/#{agent_id}/files/memory/missing.md",
+    assert SalixWeb.TestSupport.EndpointClient.request!(
+             :get,
+             "/v1/runtime/agents/#{agent_id}/files/memory/missing.md",
              headers: [{"authorization", "Bearer " <> tenant_key()}]
            ).status == 404
 
     admin_runtime_file =
-      Req.request!(
-        method: :get,
-        url: base() <> "/v1/runtime/agents/#{agent_id}/files/docs/readme.txt",
+      SalixWeb.TestSupport.EndpointClient.request!(
+        :get,
+        "/v1/runtime/agents/#{agent_id}/files/docs/readme.txt",
         headers: [{"authorization", "Bearer " <> tenant_key()}]
       )
 
@@ -3304,9 +3304,7 @@ defmodule SalixWeb.RouterTest do
     runtime_path = "/v1/agent-groups/#{group_id}/meeting-agent/runtime-events"
 
     rejected =
-      Req.request!(
-        method: :post,
-        url: base() <> runtime_path,
+      SalixWeb.TestSupport.EndpointClient.request!(:post, runtime_path,
         json: %{
           event: %{
             "type" => "meeting_runtime_update",
@@ -3321,9 +3319,7 @@ defmodule SalixWeb.RouterTest do
     assert rejected.status == 401
 
     accepted =
-      Req.request!(
-        method: :post,
-        url: base() <> runtime_path,
+      SalixWeb.TestSupport.EndpointClient.request!(:post, runtime_path,
         json: %{
           event: %{
             "type" => "meeting_runtime_update",
@@ -4589,9 +4585,7 @@ defmodule SalixWeb.RouterTest do
     SalixStore.S3.Fake.reset_read_log()
 
     resp =
-      Req.request!(
-        method: :post,
-        url: base() <> "/v1/im/slack/events",
+      SalixWeb.TestSupport.EndpointClient.request!(:post, "/v1/im/slack/events",
         headers: [{"content-type", "application/json"}],
         body: Jason.encode!(%{type: "event_callback", api_app_id: "A-ROUTE-KNOWN"}),
         retry: false
@@ -4616,7 +4610,12 @@ defmodule SalixWeb.RouterTest do
 
     setup %{tenant_id: tenant_id} do
       start_supervised!(MockSlackOAuth)
-      port = start_bandit_retry!(fn p -> {Bandit, plug: MockSlackOAuth, port: p} end)
+
+      port =
+        start_bandit_retry!(fn p ->
+          {Bandit, plug: MockSlackOAuth, port: p, thousand_island_options: [num_acceptors: 2]}
+        end)
+
       SystemsRuntime.put_env(:salix_im, :slack_api_base_url, "http://127.0.0.1:#{port}/api")
       MockSlackOAuth.respond(&slash_slack_response/1)
 
@@ -4933,10 +4932,410 @@ defmodule SalixWeb.RouterTest do
 
       assert InternalSessionStore.read(ctx.router_id, session_id) == {:error, :not_found}
     end
+
+    # A paused AI colleague hears no person. Slack shows the person why,
+    # and the command starts no Router turn.
+    test "a paused AI colleague answers a command with a note only its sender sees", ctx do
+      previous = SystemsRuntime.get_env(:salix_im, :cmft_voice_mod)
+      SystemsRuntime.put_env(:salix_im, :cmft_voice_mod, __MODULE__.PausedSwarm)
+      on_exit(fn -> restore_env(:salix_im, :cmft_voice_mod, previous) end)
+
+      {:ok, _group} =
+        SalixStore.CasRecord.update(Keys.ctl_group(ctx.group_id), &Map.put(&1, "operator", true))
+
+      response = post_slack_command(ctx.command_path, ctx.command)
+      assert response.status == 200
+      assert %{"response_type" => "ephemeral", "text" => text} = response.body
+      assert text =~ "paused"
+
+      {:ok, session_id} =
+        ProviderConnects.agent_group_router_session_id(ctx.router_id, ctx.group_id)
+
+      assert InternalSessionStore.read(ctx.router_id, session_id) == {:error, :not_found}
+    end
+
+    # Slow Slack audience lookup on an operator Group must fail closed with an
+    # empty HTTP 200 (never an ephemeral "still processing" reply) and never
+    # enter SlackCommandThread.ensure.
+    test "slow audience check on an operator Group returns empty 200 without ephemeral text",
+         ctx do
+      {:ok, _group} =
+        SalixStore.CasRecord.update(Keys.ctl_group(ctx.group_id), &Map.put(&1, "operator", true))
+
+      owner = SystemsRuntime.Proc.self()
+
+      MockSlackOAuth.respond(fn
+        %{method: "conversations.members"} ->
+          SystemsRuntime.Proc.send(owner, {:slow_members_pid, SystemsRuntime.Proc.self()})
+
+          SystemsRuntime.Proc.receive do
+            :release_slow_members ->
+              %{"ok" => true, "members" => ["U-OWNER", "U-SLASH"]}
+          end
+
+        req ->
+          slash_slack_response(req)
+      end)
+
+      on_exit(fn ->
+        receive do
+          {:slow_members_pid, pid} -> SystemsRuntime.Proc.send(pid, :release_slow_members)
+        after
+          0 -> :ok
+        end
+      end)
+
+      response = post_slack_command(ctx.command_path, ctx.command)
+      assert response.status == 200
+      assert response.body == ""
+
+      posted =
+        MockSlackOAuth.requests()
+        |> Enum.filter(&(&1.method == "chat.postMessage"))
+
+      assert posted == []
+    end
+
+    test "slow ctl_group read on Slack slash command returns empty 200 without ephemeral text",
+         ctx do
+      {:ok, _group} =
+        SalixStore.CasRecord.update(Keys.ctl_group(ctx.group_id), &Map.put(&1, "operator", true))
+
+      :ok = SalixStore.S3.Fake.set_fault({:pause, :get, Keys.ctl_group(ctx.group_id)})
+
+      on_exit(fn ->
+        _ = SalixStore.S3.Fake.release_pause()
+        SalixStore.S3.Fake.reset()
+      end)
+
+      response = post_slack_command(ctx.command_path, ctx.command)
+      assert response.status == 200
+      assert response.body == ""
+
+      posted =
+        MockSlackOAuth.requests()
+        |> Enum.filter(&(&1.method == "chat.postMessage"))
+
+      assert posted == []
+    end
+  end
+
+  describe "QQ webhook for operator Groups" do
+    defmodule MockQQAPI do
+      @moduledoc false
+      import Plug.Conn
+
+      def init(opts), do: opts
+
+      def call(conn, _opts) do
+        body =
+          case conn.path_info do
+            ["app", "getAppAccessToken"] -> %{"access_token" => "qq_tok", "expires_in" => 7200}
+            ["users", "@me"] -> %{"id" => "bot_qq_1", "username" => "QQ Op"}
+            _ -> %{"panel_id" => "p_1"}
+          end
+
+        conn
+        |> put_resp_content_type("application/json")
+        |> send_resp(200, Jason.encode!(body))
+      end
+    end
+
+    defp qq_sign(secret, message) do
+      seed = secret |> String.duplicate(div(32, byte_size(secret)) + 1) |> binary_part(0, 32)
+      {_public, private} = SystemsRuntime.Proc.generate_key(:eddsa, :ed25519, seed)
+
+      :eddsa
+      |> SystemsRuntime.Proc.sign(:none, message, [private, :ed25519])
+      |> Base.encode16(case: :lower)
+    end
+
+    defp post_qq_webhook(app_id, secret, payload, opts \\ []) do
+      raw = Jason.encode!(payload)
+      ts = Integer.to_string(SystemsClock.system_time(:second))
+      sig = Keyword.get_lazy(opts, :signature, fn -> qq_sign(secret, ts <> raw) end)
+
+      Req.post!(
+        SalixWeb.Application.base_url() <> "/v1/im/qq/events?app_id=" <> URI.encode(app_id),
+        body: raw,
+        headers: [
+          {"content-type", "application/json"},
+          {"x-bot-appid", app_id},
+          {"x-signature-ed25519", sig},
+          {"x-signature-timestamp", ts}
+        ],
+        retry: false
+      )
+    end
+
+    test "operator Group QQ DM and group mention return HTTP 200 ignored; bad sig 401; infra error 500",
+         %{tenant_id: tenant_id} do
+      prev_qq_api = SystemsRuntime.get_env(:salix_im, :qq_api_base_url)
+
+      qq_port =
+        start_bandit_retry!(fn p ->
+          {Bandit, plug: MockQQAPI, port: p, thousand_island_options: [num_acceptors: 2]}
+        end)
+
+      SystemsRuntime.put_env(:salix_im, :qq_api_base_url, "http://127.0.0.1:#{qq_port}")
+      SalixIM.Provider.QQ.API.reset_token_cache()
+
+      on_exit(fn ->
+        restore_env(:salix_im, :qq_api_base_url, prev_qq_api)
+      end)
+
+      group_id = create_test_group("QQ Operator")["group_id"]
+
+      router =
+        treq(:post, "/v1/runtime/agents",
+          json: %{group_id: group_id, name: "QQ Router", role: "router"}
+        )
+
+      assert router.status == 201
+      router_id = router.body["agent_id"]
+
+      assert treq(:patch, "/v1/runtime/agent-groups/#{group_id}",
+               json: %{router_agent_id: router_id}
+             ).status == 200
+
+      {:ok, _group} =
+        SalixStore.CasRecord.update(Keys.ctl_group(group_id), &Map.put(&1, "operator", true))
+
+      app_id = "102030405"
+      secret = "qq-operator-secret-32bytes-seed!"
+
+      {:ok, _connect} =
+        ProviderConnects.create_qq_im_connect(tenant_id, group_id, %{
+          "app_id" => app_id,
+          "app_secret" => secret,
+          "app_name" => "QQ Op"
+        })
+
+      dm_payload = %{
+        "op" => 0,
+        "id" => "C2C_MESSAGE_CREATE:qq_dm_1",
+        "t" => "C2C_MESSAGE_CREATE",
+        "d" => %{
+          "id" => "qq_dm_1",
+          "author" => %{"id" => "u_qq_1", "user_openid" => "u_qq_1", "username" => ""},
+          "content" => "hello operator",
+          "timestamp" => "2026-12-11T14:00:00+08:00"
+        }
+      }
+
+      dm_resp = post_qq_webhook(app_id, secret, dm_payload)
+      assert dm_resp.status == 200
+      assert dm_resp.body == %{"ignored" => true}
+
+      group_payload = %{
+        "op" => 0,
+        "id" => "GROUP_AT_MESSAGE_CREATE:qq_grp_1",
+        "t" => "GROUP_AT_MESSAGE_CREATE",
+        "d" => %{
+          "id" => "qq_grp_1",
+          "group_openid" => "g_qq_1",
+          "author" => %{"member_openid" => "u_qq_1"},
+          "content" => "hello group",
+          "timestamp" => "2026-12-11T14:00:01+08:00"
+        }
+      }
+
+      grp_resp = post_qq_webhook(app_id, secret, group_payload)
+      assert grp_resp.status == 200
+      assert grp_resp.body == %{"ignored" => true}
+
+      {:ok, session_id} = ProviderConnects.agent_group_router_session_id(router_id, group_id)
+      assert InternalSessionStore.read(router_id, session_id) == {:error, :not_found}
+
+      bad_sig_resp =
+        post_qq_webhook(app_id, secret, dm_payload, signature: String.duplicate("0", 128))
+
+      assert bad_sig_resp.status == 401
+
+      :ok = SalixStore.S3.Fake.set_fault({:fail, 503, :get, Keys.ctl_group(group_id)})
+      on_exit(fn -> SalixStore.S3.Fake.reset() end)
+
+      infra_payload = put_in(dm_payload, ["id"], "C2C_MESSAGE_CREATE:qq_dm_infra")
+      infra_payload = put_in(infra_payload, ["d", "id"], "qq_dm_infra")
+      infra_resp = post_qq_webhook(app_id, secret, infra_payload)
+      assert infra_resp.status == 500
+    end
+  end
+
+  describe "Lark HTTP webhook for operator Groups" do
+    defmodule MockLarkWebhookAPI do
+      @moduledoc false
+      import Plug.Conn
+
+      def init(opts), do: opts
+
+      def call(%{request_path: "/open-apis/auth/v3/tenant_access_token/internal"} = conn, _opts) do
+        json(conn, %{"code" => 0, "tenant_access_token" => "lark_tok", "expire" => 7200})
+      end
+
+      def call(%{request_path: "/open-apis/bot/v3/info"} = conn, _opts) do
+        json(conn, %{"code" => 0, "bot" => %{"open_id" => "ou_lark_bot"}})
+      end
+
+      def call(%{request_path: "/open-apis/im/v1/chats/oc_lark_ext"} = conn, _opts) do
+        json(conn, %{
+          "code" => 0,
+          "data" => %{"chat_id" => "oc_lark_ext", "external" => true, "chat_mode" => "group"}
+        })
+      end
+
+      def call(%{request_path: "/open-apis/im/v1/chats/oc_lark_unknown"} = conn, _opts) do
+        conn |> put_resp_content_type("application/json") |> send_resp(500, "{}")
+      end
+
+      def call(conn, _opts), do: send_resp(conn, 404, "")
+
+      defp json(conn, body) do
+        conn
+        |> put_resp_content_type("application/json")
+        |> send_resp(200, Jason.encode!(body))
+      end
+    end
+
+    defp post_lark_webhook(app_id, payload) do
+      Req.post!(
+        SalixWeb.Application.base_url() <> "/v1/im/lark/events?app_id=" <> URI.encode(app_id),
+        body: Jason.encode!(payload),
+        headers: [{"content-type", "application/json"}],
+        retry: false
+      )
+    end
+
+    test "Lark HTTP webhook returns HTTP 200 (never 500) for external_chat, audience_unknown, and group_not_found",
+         %{tenant_id: tenant_id} do
+      prev_lark_api = SystemsRuntime.get_env(:salix_im, :lark_api_base_url)
+
+      lark_port =
+        start_bandit_retry!(fn p ->
+          {Bandit, plug: MockLarkWebhookAPI, port: p, thousand_island_options: [num_acceptors: 2]}
+        end)
+
+      SystemsRuntime.put_env(
+        :salix_im,
+        :lark_api_base_url,
+        "http://127.0.0.1:#{lark_port}/open-apis"
+      )
+
+      SalixIM.Provider.Lark.API.reset_token_cache()
+
+      on_exit(fn ->
+        restore_env(:salix_im, :lark_api_base_url, prev_lark_api)
+      end)
+
+      group_id = create_test_group("Lark Operator")["group_id"]
+
+      router =
+        treq(:post, "/v1/runtime/agents",
+          json: %{group_id: group_id, name: "Lark Router", role: "router"}
+        )
+
+      assert router.status == 201
+      router_id = router.body["agent_id"]
+
+      assert treq(:patch, "/v1/runtime/agent-groups/#{group_id}",
+               json: %{router_agent_id: router_id}
+             ).status == 200
+
+      {:ok, _group} =
+        SalixStore.CasRecord.update(Keys.ctl_group(group_id), &Map.put(&1, "operator", true))
+
+      app_id = "cli_lark_op_#{SystemsRuntime.Proc.unique_integer([:positive])}"
+      verify_token = "lark_verify_tok"
+
+      {:ok, _connect} =
+        ProviderConnects.create_lark_im_connect(tenant_id, group_id, %{
+          "app_id" => app_id,
+          "app_secret" => "lark-secret",
+          "verification_token" => verify_token,
+          "tenant_key" => "tk_lark_op",
+          "app_name" => "Lark Op"
+        })
+
+      lark_event = fn event_id, chat_id ->
+        %{
+          "schema" => "2.0",
+          "header" => %{
+            "event_id" => event_id,
+            "event_type" => "im.message.receive_v1",
+            "token" => verify_token,
+            "app_id" => app_id,
+            "tenant_key" => "tk_lark_op"
+          },
+          "event" => %{
+            "sender" => %{
+              "sender_id" => %{"open_id" => "ou_lark_user"},
+              "sender_type" => "user",
+              "tenant_key" => "tk_lark_op"
+            },
+            "message" => %{
+              "message_id" => "om_" <> event_id,
+              "chat_id" => chat_id,
+              "chat_type" => "group",
+              "message_type" => "text",
+              "mentions" => [%{"key" => "@_user_1", "id" => %{"open_id" => "ou_lark_bot"}}],
+              "content" => Jason.encode!(%{"text" => "@_user_1 hello"})
+            }
+          }
+        }
+      end
+
+      ext_resp = post_lark_webhook(app_id, lark_event.("evt_lark_ext", "oc_lark_ext"))
+      assert ext_resp.status == 200
+
+      unk_resp = post_lark_webhook(app_id, lark_event.("evt_lark_unk", "oc_lark_unknown"))
+      assert unk_resp.status == 200
+
+      {:ok, session_id} = ProviderConnects.agent_group_router_session_id(router_id, group_id)
+      assert InternalSessionStore.read(router_id, session_id) == {:error, :not_found}
+
+      _ = SalixStore.S3.delete(Keys.ctl_group(group_id))
+      gone_resp = post_lark_webhook(app_id, lark_event.("evt_lark_gone", "oc_lark_ext"))
+      assert gone_resp.status == 200
+    end
+  end
+
+  defmodule PausedSwarm do
+    @moduledoc "An AI colleague whose lead paused it (`SalixIM.Ports.CmftVoice`)."
+    def triage_voice(_group_id), do: {:ok, :paused}
+    def swarm_paused?(_group_id), do: {:ok, true}
   end
 
   defp slash_slack_response(%{method: "chat.postMessage", params: params}),
     do: %{"ok" => true, "channel" => params["channel"], "ts" => "1234567890.123456"}
+
+  defp slash_slack_response(%{method: "conversations.info", params: params}),
+    do: %{
+      "ok" => true,
+      "channel" => %{
+        "id" => params["channel"] || "C-SLASH",
+        "is_member" => true,
+        "is_ext_shared" => false
+      }
+    }
+
+  defp slash_slack_response(%{method: "conversations.members"}),
+    do: %{
+      "ok" => true,
+      "members" => ["U-OWNER", "U-SLASH"],
+      "response_metadata" => %{"next_cursor" => ""}
+    }
+
+  defp slash_slack_response(%{method: "users.info", params: params}),
+    do: %{
+      "ok" => true,
+      "user" => %{
+        "id" => params["user"] || "U-OWNER",
+        "team_id" => "T-SLASH",
+        "is_restricted" => false,
+        "is_ultra_restricted" => false,
+        "is_stranger" => false
+      }
+    }
 
   defp slash_slack_response(_request),
     do: %{"ok" => true, "channel" => %{"is_member" => true}}
@@ -4961,14 +5360,23 @@ defmodule SalixWeb.RouterTest do
       body = if conn.resp_body == "", do: "", else: Jason.decode!(conn.resp_body)
       %{status: conn.status, body: body}
     else
-      Req.request!(method: :post, url: base() <> path, headers: headers, body: raw, retry: false)
+      SalixWeb.TestSupport.EndpointClient.request!(:post, path,
+        headers: headers,
+        body: raw,
+        retry: false
+      )
     end
   end
 
   test "the public Slack interaction route accepts signed form payloads and updates checkbox state",
        %{tenant_id: tenant_id} do
     start_supervised!(MockSlackOAuth)
-    port = start_bandit_retry!(fn p -> {Bandit, plug: MockSlackOAuth, port: p} end)
+
+    port =
+      start_bandit_retry!(fn p ->
+        {Bandit, plug: MockSlackOAuth, port: p, thousand_island_options: [num_acceptors: 2]}
+      end)
+
     SystemsRuntime.put_env(:salix_im, :slack_api_base_url, "http://127.0.0.1:#{port}/api")
 
     group_id = create_test_group("Slack Checkbox Route")["group_id"]
@@ -5036,9 +5444,7 @@ defmodule SalixWeb.RouterTest do
     timestamp = Integer.to_string(SystemsClock.system_time(:second))
 
     response =
-      Req.request!(
-        method: :post,
-        url: base() <> "/v1/im/slack/interactions",
+      SalixWeb.TestSupport.EndpointClient.request!(:post, "/v1/im/slack/interactions",
         headers: [
           {"content-type", "application/x-www-form-urlencoded"},
           {"x-slack-request-timestamp", timestamp},

@@ -3,9 +3,11 @@ import { access, mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import type {
-  CommaOperatingSystem,
-  SystemNotificationsStatus,
+import {
+  proactiveDraftPreviewStateSchema,
+  type CommaOperatingSystem,
+  type ProactiveDraftPreviewState,
+  type SystemNotificationsStatus,
 } from "@comma/native-bridge";
 import { WebSocket, type RawData } from "ws";
 import type { SleepGuardAddon } from "../../native/macos/SleepGuard";
@@ -20,6 +22,7 @@ import type { SecureSessionInput } from "./secure-store";
 import type { StatusTrayMenuItem } from "./status-tray";
 import type { CoreHostService } from "./modules/core";
 import type { UpdateFeed } from "./updates";
+import { e2eLocalRunSchema, type E2eLocalRun } from "./proactivity/e2e-local-run";
 
 const e2eSessionExpiresAtEpochSeconds = 4_102_444_800;
 
@@ -121,6 +124,16 @@ export interface ElectronE2eHooks {
   updateFeed?: "scripted";
   /** Where the test's stations listen, by endpoint id: the core reaches them there (loopback, no relays). */
   stationPeers?: Record<string, string[]>;
+  /**
+   * A draft preview to show: Main answers it as `proactivity.activePreview` (where lanes T and R do not run, as in
+   * e2e) and opens the real preview window on it at start. Nothing else of the lanes runs for it.
+   */
+  proactivePreview?: ProactiveDraftPreviewState;
+  /**
+   * A local run to drive (`COMMA_ELECTRON_E2E_LOCAL_RUN`): Main runs the real local run domain and its
+   * `proactivity.localRun` snapshot over this scripted scope and an in-memory station; a run starts nothing.
+   */
+  localRun?: E2eLocalRun;
 }
 
 interface ElectronE2eHookEnv {
@@ -170,6 +183,8 @@ interface ElectronE2eHookEnv {
   COMMA_ELECTRON_E2E_BACKGROUND_WINDOWS?: string | undefined;
   COMMA_ELECTRON_E2E_TEST_CLOCK?: string | undefined;
   COMMA_ELECTRON_E2E_STATION_PEERS?: string | undefined;
+  COMMA_ELECTRON_E2E_PROACTIVE_PREVIEW?: string | undefined;
+  COMMA_ELECTRON_E2E_LOCAL_RUN?: string | undefined;
   COMMA_ELECTRON_E2E_UPDATE_FEED?: string | undefined;
   NODE_ENV?: string | undefined;
 }
@@ -297,6 +312,13 @@ export function resolveElectronE2eHooks({
   if (env.COMMA_ELECTRON_E2E_UPDATE_FEED === "scripted") hooks.updateFeed = "scripted";
   const stationPeers = env.COMMA_ELECTRON_E2E_STATION_PEERS?.trim();
   if (stationPeers) hooks.stationPeers = resolveStationPeers(stationPeers);
+  const proactivePreview = env.COMMA_ELECTRON_E2E_PROACTIVE_PREVIEW?.trim();
+  if (proactivePreview)
+    hooks.proactivePreview = proactiveDraftPreviewStateSchema.parse(
+      JSON.parse(proactivePreview)
+    );
+  const localRun = env.COMMA_ELECTRON_E2E_LOCAL_RUN?.trim();
+  if (localRun) hooks.localRun = e2eLocalRunSchema.parse(JSON.parse(localRun));
 
   const cablePhoneOrigin = env.COMMA_ELECTRON_E2E_CABLE_PHONE_ORIGIN?.trim();
   if (cablePhoneOrigin) {
@@ -752,7 +774,8 @@ function hasAnyHook(hooks: ElectronE2eHooks) {
     hooks.systemNotificationsStatus ||
     hooks.testClock ||
     hooks.updateFeed ||
-    hooks.stationPeers
+    hooks.stationPeers ||
+    hooks.proactivePreview
   );
 }
 

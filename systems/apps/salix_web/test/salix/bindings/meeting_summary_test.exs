@@ -227,7 +227,10 @@ defmodule Salix.Bindings.MeetingSummaryTest do
          plug: MockSummaryProvider,
          port: 0,
          startup_log: false,
-         thousand_island_options: [supervisor_options: [name: __MODULE__.MockSummaryServer]]}
+         thousand_island_options: [
+           num_acceptors: 2,
+           supervisor_options: [name: __MODULE__.MockSummaryServer]
+         ]}
       )
 
       {:ok, {_addr, port}} = ThousandIsland.listener_info(__MODULE__.MockSummaryServer)

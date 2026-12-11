@@ -1324,20 +1324,20 @@ defmodule Comma.Recommendations do
   # saves the timezone of the device the member sets the delivery time on, and
   # a read never moves the daily run between devices.
 
-  # A read that carries no timezone creates the profile with the Etc/UTC
-  # default, so the daily run would start at 08:00 UTC. Etc/UTC therefore means
-  # unset: the first read that reports a device timezone fills it once. A member
-  # whose device is on UTC reports UTC and keeps it. The caller reconciles the
-  # schedule after the read.
-  defp fill_timezone(%RecommendationProfile{timezone: "Etc/UTC"} = profile, timezone) do
+  # Refresh the profile timezone whenever a client reports a valid non-UTC
+  # IANA timezone that differs from the stored value (including initial fill
+  # from the default `Etc/UTC` or when the member travels), while ignoring
+  # unset/UTC fallbacks so quiet hours and local due dates track actual local time.
+  defp fill_timezone(%RecommendationProfile{} = profile, timezone) do
     case strict_timezone(timezone) do
-      {:ok, "Etc/UTC"} -> {:ok, profile}
-      {:ok, zone} -> profile |> Ecto.Changeset.change(timezone: zone) |> Repo.update()
-      :error -> {:ok, profile}
+      {:ok, zone}
+      when zone not in ~w(Etc/UTC UTC Etc/GMT GMT) and zone != profile.timezone ->
+        profile |> Ecto.Changeset.change(timezone: zone) |> Repo.update()
+
+      _ ->
+        {:ok, profile}
     end
   end
-
-  defp fill_timezone(profile, _timezone), do: {:ok, profile}
 
   defp locked_profile(workspace_id, user_id) do
     case Repo.one(

@@ -12,13 +12,13 @@ const release = (version: string): AppRelease => ({
   release: { TargetFullRelease: { Version: version } },
 });
 
-function setup(options: { replays?: boolean } = {}) {
+function setup() {
   const host = new FakeHost();
   const updates = new FakeUpdates();
   const desktop = new FakeDesktop();
   desktop.updates = updates;
   host.desktop = desktop;
-  const core = startTestCore(host, options);
+  const core = startTestCore(host);
   const client = new CoreClient(inProcessOpener(core, host), {
     schedule: () => undefined,
   });
@@ -194,8 +194,7 @@ describe("the app's update", () => {
   });
 
   it("catches up a check the computer slept through when the window comes back", async () => {
-    // The wall clock jumps while no timer runs: a replay's clock cannot sleep through it.
-    const t = setup({ replays: false });
+    const t = setup();
     await t.time.pass(10);
     await t.call("appUpdate.wake");
     await t.time.pass(10);

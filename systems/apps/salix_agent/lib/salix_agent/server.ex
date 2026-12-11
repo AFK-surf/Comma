@@ -90,19 +90,19 @@ defmodule SalixAgent.Server do
 
   def start_link(opts) do
     agent_id = Keyword.fetch!(opts, :agent_id)
-    SystemsRuntime.StateMachine.start_link(via(agent_id), __MODULE__, opts, [])
+    :gen_statem.start_link(via(agent_id), __MODULE__, opts, [])
   end
 
   @doc "Nudge the agent to process pending work (a delivery arrived)."
   def wake(agent_id) when is_binary(agent_id) do
     case SystemsRuntime.Registry.lookup(SalixAgent.Registry, agent_id) do
-      [{pid, _}] -> SystemsRuntime.StateMachine.cast(pid, :wake)
+      [{pid, _}] -> :gen_statem.cast(pid, :wake)
       [] -> {:error, :not_running}
     end
   end
 
   def wake(pid) when SystemsRuntime.Proc.is_process(pid),
-    do: SystemsRuntime.StateMachine.cast(pid, :wake)
+    do: :gen_statem.cast(pid, :wake)
 
   @doc false
   def wake_confirm(pid, timeout \\ 5_000) when SystemsRuntime.Proc.is_process(pid) do
@@ -153,7 +153,7 @@ defmodule SalixAgent.Server do
     end
   end
 
-  def stop(agent_or_pid), do: SystemsRuntime.StateMachine.stop(pid_of(agent_or_pid))
+  def stop(agent_or_pid), do: :gen_statem.stop(pid_of(agent_or_pid))
 
   @doc """
   Generation-conditional stop, the only way a superseded-runtime abort may

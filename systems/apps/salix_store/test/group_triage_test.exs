@@ -7,9 +7,14 @@ defmodule SalixStore.GroupTriageTest do
   @at ~U[2026-11-19 08:00:00.000000Z]
 
   setup do
-    Repo.query!(
-      "TRUNCATE lark_suite_triage_sources, lark_suite_triage_chats, lark_suite_triage_batches"
-    )
+    Repo.query!("""
+    DO $$
+    BEGIN
+      DELETE FROM lark_suite_triage_batches;
+      DELETE FROM lark_suite_triage_chats;
+      DELETE FROM lark_suite_triage_sources;
+    END $$;
+    """)
 
     :ok
   end
@@ -187,7 +192,7 @@ defmodule SalixStore.GroupTriageTest do
              GroupTriage.append_ambient_message(context(), message("om_4", 4), at(5_000))
 
     assert newer != id
-    assert GroupTriage.newer_pending?(batch)
+    assert GroupTriage.superseded?(batch)
 
     assert :ok =
              GroupTriage.complete_batch(
@@ -200,6 +205,354 @@ defmodule SalixStore.GroupTriageTest do
     assert {:error, :lease_lost} =
              GroupTriage.complete_batch(id, "w1", %{state: "applied"}, at(5_200))
   end
+
+  test "a newer batch of the thread supersedes an older one whatever its state" do
+    {:ok, :appended, old} =
+      GroupTriage.append_ambient_message(context(), message("om_1", 1), at(0))
+
+    assert {:ok, [batch]} = GroupTriage.claim_due_batches("w1", 8, at(4_000))
+    refute GroupTriage.superseded?(batch)
+
+    # Another thread, or an older message, does not supersede it.
+    {:ok, :appended, _other} =
+      GroupTriage.append_ambient_message(context("omt_1"), message("om_2", 2), at(4_100))
+
+    refute GroupTriage.superseded?(batch)
+
+    # A newer message's batch settles first (silence): the older batch is still
+    # superseded and writes nothing.
+    {:ok, :appended, newer} =
+      GroupTriage.append_ambient_message(context(), message("om_3", 3), at(4_200))
+
+    assert {:ok, claimed} = GroupTriage.claim_due_batches("w2", 8, at(9_000))
+    assert newer in Enum.map(claimed, & &1.id)
+
+    assert :ok =
+             GroupTriage.complete_batch(
+               newer,
+               "w2",
+               %{state: "applied", decision_kind: "silence", reason_code: "ambient_chatter"},
+               at(9_100)
+             )
+
+    assert %{id: ^old} = batch
+    assert GroupTriage.superseded?(batch)
+  end
+
+  test "message time decides supersession, whatever clock stamped the batches" do
+    {:ok, :appended, _old} =
+      GroupTriage.append_ambient_message(context(), message("om_1", 1_000), at(0))
+
+    assert {:ok, [batch]} = GroupTriage.claim_due_batches("w1", 8, at(4_000))
+    refute GroupTriage.superseded?(batch)
+
+    # {another batch started this long before ours (after, if negative), its
+    # newest message's time, superseded?}
+    for {before_ms, message_ms, superseded?} <- [
+          {61_000, 1_001, true},
+          {600_000, 1_001, true},
+          # Lark ids carry no order: at the same millisecond both stop.
+          {-1_000, 1_000, true},
+          {1_000, 1_000, true},
+          {-1_000, 999, false}
+        ] do
+      {:ok, :appended, other} =
+        GroupTriage.append_ambient_message(context(), message("om_x", message_ms), at(5_000))
+
+      Repo.query!(
+        "UPDATE lark_suite_triage_batches SET inserted_at = $2, latest_message_at_ms = $3 WHERE id = $1",
+        [other, NaiveDateTime.add(batch.inserted_at, -before_ms, :millisecond), message_ms]
+      )
+
+      assert GroupTriage.superseded?(batch) == superseded?, inspect({before_ms, message_ms})
+      Repo.query!("DELETE FROM lark_suite_triage_batches WHERE id = $1", [other])
+    end
+  end
+
+  test "the write to the chat is granted under the batch's lock, to its claim holder only" do
+    source("grp_rd", "con_rd", %{provider: "lark"})
+    {:ok, _chat} = add("grp_rd", "con_rd", "oc_rd", "lark")
+
+    {:ok, :appended, _id} =
+      GroupTriage.append_ambient_message(context(), message("om_1", 1), at(0))
+
+    assert {:ok, [batch]} = GroupTriage.claim_due_batches("w1", 8, at(4_000))
+    assert :ok = GroupTriage.confirm_send_authority(batch, at(4_100))
+    # Another holder, or a lapsed claim, is refused.
+    assert :refused = GroupTriage.confirm_send_authority(%{batch | lease_holder: "w2"}, at(4_100))
+    assert :refused = GroupTriage.confirm_send_authority(batch, at(200_000))
+
+    # A newer message in the thread, then a pause: each refuses it.
+    {:ok, :appended, newer} =
+      GroupTriage.append_ambient_message(context(), message("om_2", 2), at(4_200))
+
+    assert :refused = GroupTriage.confirm_send_authority(batch, at(4_300))
+
+    # A hand-off to a CMFT Router is not refused by it (the Router reads
+    # both); an AI colleague's wake-up is.
+    assert :ok = GroupTriage.confirm_send_authority(batch, at(4_300) ++ [handoff: true])
+
+    assert :refused =
+             GroupTriage.confirm_send_authority(
+               batch,
+               at(4_300) ++ [handoff: true, check_superseded: true]
+             )
+
+    Repo.query!("DELETE FROM lark_suite_triage_batches WHERE id = $1", [newer])
+    assert :ok = GroupTriage.confirm_send_authority(batch, at(4_300))
+
+    {:ok, _chat} =
+      GroupTriage.set_chat_enabled(@tenant, "lark", "con_rd", "oc_rd", false, at(4_400))
+
+    assert :refused = GroupTriage.confirm_send_authority(batch, at(4_500))
+  end
+
+  test "a Telegram message id orders batches of the same second, however late one arrives" do
+    telegram = %{context() | provider: "telegram", chat_id: "-1001"}
+
+    batch_of = fn id ->
+      hd(
+        Repo.query!(
+          "SELECT id, lease_holder FROM lark_suite_triage_batches WHERE $1 = ANY(message_ids)",
+          [id]
+        ).rows
+      )
+      |> then(fn [batch_id, holder] -> %{id: batch_id, lease_holder: holder} end)
+    end
+
+    # 102 arrives first and 101, of the same second, 4 s later.
+    {:ok, :appended, _} =
+      GroupTriage.append_ambient_message(telegram, message("102", 1_795_080_000_000), at(0))
+
+    assert {:ok, [_]} = GroupTriage.claim_due_batches("w1", 8, at(4_000))
+
+    {:ok, :appended, _} =
+      GroupTriage.append_ambient_message(telegram, message("101", 1_795_080_000_000), at(4_000))
+
+    refute GroupTriage.superseded?(batch_of.("102"))
+    assert GroupTriage.superseded?(batch_of.("101"))
+
+    # In order: 103 then 104 of one second.
+    assert {:ok, [_]} = GroupTriage.claim_due_batches("w1", 8, at(10_000))
+
+    {:ok, :appended, _} =
+      GroupTriage.append_ambient_message(telegram, message("103", 1_795_080_001_000), at(20_000))
+
+    assert {:ok, [_]} = GroupTriage.claim_due_batches("w1", 8, at(25_000))
+
+    {:ok, :appended, _} =
+      GroupTriage.append_ambient_message(telegram, message("104", 1_795_080_001_000), at(40_000))
+
+    assert GroupTriage.superseded?(batch_of.("103"))
+    refute GroupTriage.superseded?(batch_of.("104"))
+  end
+
+  test "a Telegram batch orders the messages of one second by id, as batches are ordered" do
+    telegram = %{context() | provider: "telegram", chat_id: "-1001"}
+    second = 1_795_080_000_000
+
+    for id <- ~w(98 100) do
+      {:ok, :appended, _} =
+        GroupTriage.append_ambient_message(telegram, message(id, second), at(0))
+    end
+
+    assert {:ok, [first]} = GroupTriage.claim_due_batches("w1", 8, at(4_000))
+    assert first.target_message_id == "100"
+    assert Enum.map(first.messages_json, & &1["message_id"]) == ~w(98 100)
+
+    # 99 of the same second arrives 4 s later: the batch holding 100 is newer.
+    {:ok, :appended, _} =
+      GroupTriage.append_ambient_message(telegram, message("99", second), at(4_000))
+
+    assert {:ok, [late]} = GroupTriage.claim_due_batches("w1", 8, at(8_000))
+    refute GroupTriage.superseded?(first)
+    assert GroupTriage.superseded?(late)
+
+    # Eleven of one second, across digit counts: the newest ten stay.
+    eleven = %{telegram | thread_key: "omt_11"}
+
+    for id <- [1_003, 995, 1_005, 999, 1_000, 997, 1_001, 996, 1_004, 998, 1_002] do
+      {:ok, :appended, _} =
+        GroupTriage.append_ambient_message(
+          eleven,
+          message(Integer.to_string(id), second),
+          at(10_000)
+        )
+    end
+
+    assert {:ok, [batch]} = GroupTriage.claim_due_batches("w1", 8, at(20_000))
+    assert batch.target_message_id == "1005"
+
+    assert Enum.map(batch.messages_json, & &1["message_id"]) ==
+             Enum.map(996..1_005, &Integer.to_string/1)
+  end
+
+  test "running investigations are checked by one node at a time, and every late one ends" do
+    # Due 14 and 16 minutes, 61 minutes and a day before the check.
+    for {n, due_ago_ms} <- [{1, 14}, {2, 16}, {3, 61}, {4, 24 * 60}, {5, 24 * 60}] do
+      {:ok, :appended, id} =
+        GroupTriage.append_ambient_message(context("omt_#{n}"), message("om_#{n}", n), at(0))
+
+      Repo.query!(
+        """
+        UPDATE lark_suite_triage_batches SET
+          state = 'applied', decision_kind = 'delegate', reason_code = 'investigating',
+          task_conversation_id = $2, due_at = $3, updated_at = $3
+        WHERE id = $1
+        """,
+        [id, "cnv1_#{n}", NaiveDateTime.add(@at, -due_ago_ms * 60_000, :millisecond)]
+      )
+    end
+
+    ids =
+      Map.new(
+        Repo.query!("SELECT task_conversation_id, id FROM lark_suite_triage_batches").rows,
+        &List.to_tuple/1
+      )
+
+    # Two per call: the late ones end over successive calls, and the one still
+    # running is checked once, then not again for 30 s.
+    assert {:ok, [%{task_conversation_id: "cnv1_1"}]} = GroupTriage.take_investigations(2, at(0))
+    assert {:ok, []} = GroupTriage.take_investigations(2, at(10_000))
+
+    assert {:ok, [%{task_conversation_id: "cnv1_1"}]} =
+             GroupTriage.take_investigations(2, at(40_000))
+
+    for n <- 2..5 do
+      assert state(ids["cnv1_#{n}"]) == ["stale", "investigation_expired"], "#{n}"
+    end
+
+    # Two more minutes on, the first ends as well.
+    assert {:ok, []} = GroupTriage.take_investigations(2, at(2 * 60_000))
+    assert state(ids["cnv1_1"]) == ["stale", "investigation_expired"]
+  end
+
+  for provider <- ~w(feishu lark) do
+    @provider provider
+
+    test "#{provider}: pausing a chat or source stales its unsettled batches and investigations" do
+      source("grp_rd", "con_rd", %{provider: @provider})
+      {:ok, _chat} = add("grp_rd", "con_rd", "oc_rd", @provider)
+      ctx = %{context() | provider: @provider}
+
+      # A batch still collecting, then the chat is paused.
+      {:ok, :appended, collecting} =
+        GroupTriage.append_ambient_message(ctx, message("om_1", 1), at(0))
+
+      {:ok, _chat} =
+        GroupTriage.set_chat_enabled(@tenant, @provider, "con_rd", "oc_rd", false, at(100))
+
+      assert state(collecting) == ["stale", "source_disabled"]
+      assert {:ok, []} = GroupTriage.claim_due_batches("w1", 8, at(60_000))
+
+      # An investigation running when the source is switched off.
+      {:ok, _chat} = GroupTriage.set_chat_enabled(@tenant, @provider, "con_rd", "oc_rd", true)
+
+      {:ok, :appended, investigating} =
+        GroupTriage.append_ambient_message(ctx, message("om_2", 2), at(61_000))
+
+      assert {:ok, [_batch]} = GroupTriage.claim_due_batches("w1", 8, at(70_000))
+
+      :ok =
+        GroupTriage.complete_batch(
+          investigating,
+          "w1",
+          %{
+            state: "applied",
+            decision_kind: "delegate",
+            reason_code: "investigating",
+            task_conversation_id: "cnv1_task"
+          },
+          at(70_100)
+        )
+
+      source("grp_rd", "con_rd", %{provider: @provider, enabled: false})
+      assert state(investigating) == ["stale", "source_disabled"]
+
+      # Its Task settles later: nothing moves, nothing becomes claimable.
+      assert :ok =
+               GroupTriage.settle_investigation(
+                 "grp_rd",
+                 investigating,
+                 "cnv1_task",
+                 {:reply, "answer"}
+               )
+
+      assert state(investigating) == ["stale", "source_disabled"]
+      assert {:ok, []} = GroupTriage.claim_due_batches("w1", 8, at(200_000))
+    end
+  end
+
+  test "an investigation settles once: a draft comes back redacted and claimable, silence ends it" do
+    for {id, n} <- [{"om_1", 1}, {"om_2", 2}] do
+      {:ok, :appended, _batch} =
+        GroupTriage.append_ambient_message(context("omt_#{n}"), message(id, n), at(0))
+    end
+
+    assert {:ok, [first, second]} = GroupTriage.claim_due_batches("w1", 8, at(4_000))
+
+    for batch <- [first, second] do
+      :ok =
+        GroupTriage.complete_batch(
+          batch.id,
+          "w1",
+          %{
+            state: "applied",
+            decision_kind: "delegate",
+            reason_code: "investigating",
+            task_conversation_id: "cnv1_" <> batch.id
+          },
+          at(4_100)
+        )
+    end
+
+    # A settlement before its batch records the Task is refused, so it comes again.
+    {:ok, :appended, _early} =
+      GroupTriage.append_ambient_message(context("omt_3"), message("om_3", 3), at(4_200))
+
+    assert {:ok, [early]} = GroupTriage.claim_due_batches("w1", 8, at(8_000))
+
+    assert {:error, :batch_not_investigating} =
+             GroupTriage.settle_investigation("grp_rd", early.id, "cnv1_early", :silent)
+
+    # Another Group's or another Task's settlement moves nothing.
+    assert :ok =
+             GroupTriage.settle_investigation("grp_fin", first.id, "cnv1_" <> first.id, :silent)
+
+    assert :ok = GroupTriage.settle_investigation("grp_rd", first.id, "cnv1_other", :silent)
+    assert state(first.id) == ["applied", "investigating"]
+
+    assert :ok =
+             GroupTriage.settle_investigation(
+               "grp_rd",
+               first.id,
+               "cnv1_" <> first.id,
+               {:reply, "token Bearer sk-live-1 rotated"},
+               at(5_000)
+             )
+
+    # Asked again, it changes nothing.
+    assert :ok =
+             GroupTriage.settle_investigation("grp_rd", first.id, "cnv1_" <> first.id, :silent)
+
+    assert :ok =
+             GroupTriage.settle_investigation("grp_rd", second.id, "cnv1_" <> second.id, :silent)
+
+    assert state(second.id) == ["applied", "investigation_silent"]
+
+    assert {:ok, [ready]} = GroupTriage.claim_due_batches("w2", 8, at(5_000))
+    assert ready.id == first.id
+    assert ready.reason_code == "investigation_ready"
+    assert ready.reply_text == "token [Bearer-credential withheld] rotated"
+  end
+
+  defp state(id),
+    do:
+      hd(
+        Repo.query!("SELECT state, reason_code FROM lark_suite_triage_batches WHERE id = $1", [
+          id
+        ]).rows
+      )
 
   test "a batch keeps the newest ten messages" do
     for n <- 1..12 do

@@ -1,0 +1,405 @@
+// Usage analytics through the bridge (design v3.1 §7): the model's consent starts a reporting fed the core's session
+// and the place shown; what it makes reaches the host's sender in order, each under the identity and generation it was
+// made in; turning it off stops it, a stop told with the next generation.
+
+import "comma_app_state"
+import "comma_core"
+import "json"
+
+fn wired(on : Bool) -> (DemoApp, Bridge, Array[comma_app_state::AnalyticsRecord], Array[Int]) {
+  let app = DemoApp::new(test_info(), fn(_s : comma_core::Settings) { () })
+  if !on {
+    app.host.store.set(comma_core::PREFS_KEY, "[[\"usageAnalyticsEnabled\",\"false\"]]")
+  }
+  let b = Bridge::new(app.ports(fn(_u : String) { () }, comma_app_state::Platform::MacOS, false))
+  app.on_step(fn() { b.sync() })
+  let got : Array[comma_app_state::AnalyticsRecord] = []
+  let stops : Array[Int] = []
+  b.set_analytics(
+    comma_app_state::AnalyticsCommon::{ channel: "staging", app_version: "2.0.0-pion.1", build_sha: "unknown" },
+    fn() { 10L },
+    fn(r : comma_app_state::AnalyticsRecord) { got.push(r) },
+    fn(g : Int) { stops.push(g) },
+  )
+  b.act(comma_app_state::AppAction::AnalyticsLegacyProfile(false))
+  app.start()
+  b.sync()
+  (app, b, got, stops)
+}
+
+fn wired_names(rs : Array[comma_app_state::AnalyticsRecord]) -> String {
+  let out : Array[String] = []
+  for r in rs {
+    out.push(r.event.name)
+  }
+  out.join(",")
+}
+
+test "analytics wire: on, the first resolved session opens the reporting; a sign-in identifies" {
+  let (_, b, got, _) = wired(true)
+  debug_assert(wired_names(got).starts_with("comma_session_state_changed,comma_client_opened,$pageview"), wired_names(got))
+  b.analytics_launch("new_profile")
+  b.analytics_ui_committed()
+  let n = got.length()
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  b.act(comma_app_state::AppAction::TypeCode("424242"))
+  b.sync()
+  let after : Array[comma_app_state::AnalyticsRecord] = []
+  for i in n..<got.length() {
+    after.push(got[i])
+  }
+  debug_assert(wired_names(after).contains("$identify"), "signed in: identified: " + wired_names(after))
+  let mut identified = false
+  for r in after {
+    match r.who {
+      comma_app_state::AnalyticsWho::Identified(_) => identified = true
+      _ => ()
+    }
+  }
+  debug_assert(identified, "events after the sign-in under the user")
+}
+
+test "analytics wire: off, nothing is made; turned on, a first start; off again, a stop with the next generation" {
+  let (_, b, got, stops) = wired(false)
+  debug_assert(got.length() == 0, "off: nothing")
+  b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetUsageAnalytics(true))))
+  b.sync()
+  debug_assert(wired_names(got).contains("comma_client_opened"), "turned on in this run after off at launch: a first start")
+  b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetUsageAnalytics(false))))
+  b.sync()
+  debug_assert(stops == [1], "a stop with the next generation")
+  let n = got.length()
+  b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetUsageAnalytics(true))))
+  b.sync()
+  let again : Array[comma_app_state::AnalyticsRecord] = []
+  for i in n..<got.length() {
+    again.push(got[i])
+  }
+  debug_assert(!wired_names(again).contains("comma_client_opened") && !wired_names(again).contains("comma_session_state_changed"), "a resume: no first-time events: " + wired_names(again))
+  // (the reviewer's) Old: a resume took the place shown as a new navigation. New: where it stands, not a view.
+  debug_assert(!wired_names(again).contains("$pageview"), "a resume on the same place: no page view: " + wired_names(again))
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Inbox)))
+  b.sync()
+  debug_assert(wired_names(got).ends_with("$pageview"), "the next real change of place: a page view")
+  for r in again {
+    debug_assert(r.generation == 1, "made in the new generation")
+  }
+}
+
+fn wired_of(got : Array[comma_app_state::AnalyticsRecord], name : String) -> Array[comma_app_state::AnalyticsRecord] {
+  let out : Array[comma_app_state::AnalyticsRecord] = []
+  for r in got {
+    if r.event.name == name {
+      out.push(r)
+    }
+  }
+  out
+}
+
+fn wired_prop(r : comma_app_state::AnalyticsRecord, k : String) -> String {
+  for p in r.event.props {
+    if p.0 == k {
+      return match p.1 {
+        json::Json::Str(s) => s
+        _ => "?"
+      }
+    }
+  }
+  "-"
+}
+
+// (the reviewer's) Each submission is its own attempt, bound when the core takes it: one the core refuses before it is
+// a request fails at dispatch at once; the next, taken, is its own; a submission with files waiting is counted too.
+test "analytics wire: two submissions, the first refused before it is a request, each result its own" {
+  let (app, b, got, _) = wired(true)
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  b.act(comma_app_state::AppAction::TypeCode("424242"))
+  b.sync()
+  debug_assert(app.host.core.home_chat().status == "ready", "Home's chat ready")
+  let n = got.length()
+  b.effect(comma_app_state::Effect::SendMessage("conv-not-there", "first"))
+  b.effect(comma_app_state::Effect::SendMessage("home", "second"))
+  b.sync()
+  let after : Array[comma_app_state::AnalyticsRecord] = []
+  for i in n..<got.length() {
+    after.push(got[i])
+  }
+  debug_assert(wired_of(after, "comma_message_send_requested").length() == 2, "two asked: " + wired_names(after))
+  let results : Array[comma_app_state::AnalyticsRecord] = []
+  for r in after {
+    if r.event.name == "comma_message_send_failed" || r.event.name == "comma_message_send_accepted" {
+      results.push(r)
+    }
+  }
+  let said = StringBuilder::new()
+  for r in results {
+    said.write_string(r.event.name + "/" + wired_prop(r, "surface") + "/" + wired_prop(r, "boundary") + "/" + wired_prop(r, "error_kind") + " ")
+  }
+  debug_assert(results.length() >= 1 && results[0].event.name == "comma_message_send_failed" && wired_prop(results[0], "surface") == "route" && wired_prop(results[0], "boundary") == "runtime", "the first not taken by the core: failed in the runtime, its own: " + said.to_string())
+  let mut home_results = 0
+  for r in results {
+    if wired_prop(r, "surface") == "home" {
+      home_results = home_results + 1
+      debug_assert(wired_prop(r, "boundary") == "runtime", "the second was taken: " + said.to_string())
+    }
+  }
+  // (the reviewer's) Old: `home_results <= 1` let the second go unanswered. New: it is answered, accepted, once.
+  debug_assert(results.length() - home_results == 1 && home_results == 1, "each answered once, its own: " + said.to_string())
+  debug_assert(wired_of(after, "comma_message_send_accepted").length() == 1, "the second taken: accepted once: " + said.to_string())
+  let m = got.length()
+  b.effect(comma_app_state::Effect::SendAfterUploads("home", "with files", []))
+  b.sync()
+  let more : Array[comma_app_state::AnalyticsRecord] = []
+  for i in m..<got.length() {
+    more.push(got[i])
+  }
+  debug_assert(wired_of(more, "comma_message_send_requested").length() == 1, "a submission with files waiting: asked: " + wired_names(more))
+}
+
+fn wired_signed_in() -> (DemoApp, Bridge, Array[comma_app_state::AnalyticsRecord], Array[Int]) {
+  let (app, b, got, stops) = wired(true)
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  b.act(comma_app_state::AppAction::TypeCode("424242"))
+  b.sync()
+  (app, b, got, stops)
+}
+
+test "analytics wire: two submissions both taken, each accepted exactly once" {
+  let (app, b, got, _) = wired_signed_in()
+  debug_assert(app.host.core.home_chat().status == "ready", "Home's chat ready")
+  got.clear()
+  b.effect(comma_app_state::Effect::SendMessage("home", "first"))
+  b.sync()
+  b.effect(comma_app_state::Effect::SendMessage("home", "second"))
+  b.sync()
+  debug_assert(wired_of(got, "comma_message_send_requested").length() == 2, "two asked: " + wired_names(got))
+  debug_assert(wired_of(got, "comma_message_send_accepted").length() == 2 && wired_of(got, "comma_message_send_failed").length() == 0, "each accepted once: " + wired_names(got))
+  debug_assert(b.analytics_waiting() == 0, "nothing left waiting")
+}
+
+// (the reviewer's) A local file's snapshot that fails gives its files back and says so; its submission ends there.
+// Old: only `requested`. New: one `failed`, nothing left waiting.
+test "analytics wire: a local file snapshot that fails ends its submission once" {
+  let (_, b, got, _) = wired_signed_in()
+  let ids : Array[(Int, String)] = []
+  b.on_local_files_send(fn(_ws : String) { true }, fn(id : Int, _ws : String, conv : String, _words : String, _files : Array[(String, String, String)]) { ids.push((id, conv)) })
+  b.attach_paths("home", [("f1", "fixture.pdf", "/fixture.pdf", 10L)])
+  got.clear()
+  b.effect(comma_app_state::Effect::SendMessage("home", "file"))
+  debug_assert(ids.length() == 1 && wired_of(got, "comma_message_send_requested").length() == 1, "one snapshot and one request")
+  debug_assert(b.analytics_waiting() == 1, "its local send waited for")
+  b.local_files_failed(ids[0].0, ids[0].1, "snapshot_read_error")
+  b.sync()
+  let failed = wired_of(got, "comma_message_send_failed")
+  debug_assert(failed.length() == 1 && wired_prop(failed[0], "boundary") == "runtime" && wired_prop(failed[0], "surface") == "home", "snapshot failure events: " + wired_names(got))
+  debug_assert(b.analytics_waiting() == 0, "nothing left waiting")
+  b.local_files_failed(ids[0].0, ids[0].1, "snapshot_read_error")
+  debug_assert(wired_of(got, "comma_message_send_failed").length() == 1, "told twice: still once")
+}
+
+// Turned off while a submission waits: let go at once; turned on again, its late end is not counted.
+test "analytics wire: an attempt waiting when the consent turns off is let go, its late end never counted" {
+  let (_, b, got, _) = wired_signed_in()
+  let ids : Array[(Int, String)] = []
+  b.on_local_files_send(fn(_ws : String) { true }, fn(id : Int, _ws : String, conv : String, _words : String, _files : Array[(String, String, String)]) { ids.push((id, conv)) })
+  b.attach_paths("home", [("f1", "fixture.pdf", "/fixture.pdf", 10L)])
+  b.effect(comma_app_state::Effect::SendMessage("home", "file"))
+  debug_assert(b.analytics_waiting() == 1, "waiting")
+  b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetUsageAnalytics(false))))
+  b.sync()
+  debug_assert(b.analytics_waiting() == 0, "off: let go")
+  b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetUsageAnalytics(true))))
+  b.sync()
+  got.clear()
+  b.local_files_failed(ids[0].0, ids[0].1, "snapshot_read_error")
+  b.sync()
+  debug_assert(wired_of(got, "comma_message_send_failed").length() == 0, "its late end not counted: " + wired_names(got))
+}
+
+// The person identified is kept in this device's preferences and read back at the next start, as posthog-js keeps its
+// `distinct_id`; the reporter then sends no `$identify` for the same person (comma_app_state's sdk oracle test).
+test "analytics wire: the person identified is kept and read back at the next start" {
+  let (app, b, got, _) = wired_signed_in()
+  debug_assert(wired_names(got).contains("$identify"), "first: identified")
+  let kept = app.host.core.device_pref(comma_app_state::analytics_identified_pref)
+  debug_assert(kept is Some(_) && kept != Some(""), "kept")
+  let next = DemoApp::new(test_info(), fn(_s : comma_core::Settings) { () })
+  match app.host.store.get(comma_core::PREFS_KEY) {
+    Some(t) => next.host.store.set(comma_core::PREFS_KEY, t)
+    None => ()
+  }
+  let nb = Bridge::new(next.ports(fn(_u : String) { () }, comma_app_state::Platform::MacOS, false))
+  next.on_step(fn() { nb.sync() })
+  nb.set_analytics(comma_app_state::AnalyticsCommon::{ channel: "staging", app_version: "2.0.0-pion.1", build_sha: "unknown" }, fn() { 10L }, fn(_r : comma_app_state::AnalyticsRecord) { () }, fn(_g : Int) { () })
+  nb.act(comma_app_state::AppAction::AnalyticsLegacyProfile(false))
+  debug_assert(nb.analytics.identified_kept is None, "nothing read before the start")
+  next.start()
+  nb.sync()
+  // (this start resolves signed out: let go, as the SDK's reset, and written so)
+  debug_assert(next.host.core.device_pref(comma_app_state::analytics_identified_pref) == Some(""), "signed out: let go and written")
+  let _ = b
+}
+
+// Where a submission was made, as client.ts's `ChatSurface`: Home, the Chat Sidebar's Task (`rail`), the route.
+test "analytics wire: a submission's surface" {
+  debug_assert(analytics_surface("home", "") == "home" && analytics_surface("home", "t_1") == "home", "Home")
+  debug_assert(analytics_surface("t_1", "t_1") == "rail", "the sidebar's Task: rail")
+  debug_assert(analytics_surface("t_2", "t_1") == "route" && analytics_surface("t_2", "") == "route", "the route's")
+}
+
+// A reply is a submission: asked once, its result its own.
+test "analytics wire: a reply is counted as a submission" {
+  let (_, b, got, _) = wired_signed_in()
+  got.clear()
+  b.effect(comma_app_state::Effect::SendReply("home", "a reply", "m_1"))
+  b.sync()
+  debug_assert(wired_of(got, "comma_message_send_requested").length() == 1, "asked once: " + wired_names(got))
+  debug_assert(wired_of(got, "comma_message_send_accepted").length() + wired_of(got, "comma_message_send_failed").length() == 1, "one result: " + wired_names(got))
+}
+
+// As the desktop app counts a submission (CoreConversationChannel.ts `accepted`: once the core holds it pending): the
+// core's taking it is its result, accepted in the runtime, whatever the server says after; not taken, failed in the
+// runtime; to Home while its chat is not resolved, held, and failed at the server should it fail. Never `dispatch`.
+test "analytics wire: a submission's result is the core's taking it, as the desktop app counts it" {
+  let host = comma_core::FakeHost::new(test_info())
+  let sig = comma_core::CoreSignals::new(host.core)
+  let ports = BridgePorts::{
+    core: host.core,
+    signals: sig,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      host.cmd(c)
+      let _ = sig.apply(host.core)
+    },
+    open_url: fn(_u : String) { () },
+    platform: comma_app_state::Platform::Linux,
+    traffic_lights: false,
+  }
+  let b = Bridge::new(ports)
+  let settle = fn() {
+    let _ = sig.apply(host.core)
+    b.sync()
+  }
+  let got : Array[comma_app_state::AnalyticsRecord] = []
+  b.set_analytics(comma_app_state::AnalyticsCommon::{ channel: "staging", app_version: "2.0.0", build_sha: "unknown" }, fn() { 10L }, fn(r : comma_app_state::AnalyticsRecord) { got.push(r) }, fn(_g : Int) { () })
+  b.act(comma_app_state::AppAction::AnalyticsLegacyProfile(false))
+  host.start()
+  settle()
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  let _ = host.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_h\",\"expires_in\":600}")
+  settle()
+  b.act(comma_app_state::AppAction::TypeCode("123456"))
+  let _ = host.respond("POST", "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_h\",\"token\":\"t-h\",\"user\":{\"id\":\"u_h\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}}")
+  let _ = host.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u_h\",\"email\":\"lin@example.com\",\"name\":\"Lin\",\"locale\":\"en\"}")
+  let _ = host.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"group_id\":\"g_p\",\"id\":\"ws_p\",\"name\":\"Mine\",\"kind\":\"standard\",\"status\":\"ready\"}]}")
+  settle()
+  let chat_path = "/v1/comma/groups/g_p/assistant-chat"
+  let results = fn() {
+    let out : Array[String] = []
+    for r in got {
+      if r.event.name == "comma_message_send_accepted" || r.event.name == "comma_message_send_failed" {
+        out.push((if r.event.name == "comma_message_send_accepted" { "accepted" } else { "failed" }) + "/" + wired_prop(r, "boundary"))
+      }
+    }
+    out.join(" ")
+  }
+  // (1) Home not resolved: held; its chat then fails: failed at the server, once
+  got.clear()
+  b.effect(comma_app_state::Effect::SendMessage("home", "plan my week"))
+  settle()
+  debug_assert(results() == "" && b.analytics_waiting() == 1, "held: " + results())
+  debug_assert(host.respond("POST", chat_path, 500, "{\"error\":{\"code\":\"internal\"}}"), "the chat refused")
+  settle()
+  debug_assert(results() == "failed/server" && b.analytics_waiting() == 0, "failed at the server: " + results())
+  // (2) Home resolved: taken at once, accepted in the runtime; the server's refusal after is not this result
+  b.act(comma_app_state::AppAction::RetryHomeChat)
+  settle()
+  debug_assert(host.respond("POST", chat_path, 200, "{\"group_id\":\"g_p\",\"id\":\"r_home\",\"title\":\"Comma\",\"status\":\"active\",\"kind\":\"user_chat\"}"), "ready")
+  settle()
+  got.clear()
+  b.effect(comma_app_state::Effect::SendMessage("home", "second"))
+  settle()
+  debug_assert(results() == "accepted/runtime", "taken: " + results())
+  debug_assert(host.respond("POST", "/v1/comma/groups/g_p/conversations/r_home/messages", 422, "{\"error\":{\"code\":\"invalid_params\"}}"), "the 422 reached the request")
+  settle()
+  debug_assert(results() == "accepted/runtime", "the server's refusal after: no other result: " + results())
+  // (3) not taken by the core: failed in the runtime, at once
+  got.clear()
+  b.effect(comma_app_state::Effect::SendMessage("conv-not-there", "third"))
+  settle()
+  debug_assert(results() == "failed/runtime", "not taken: " + results())
+  for r in got {
+    debug_assert(wired_prop(r, "boundary") != "dispatch", "never dispatch")
+  }
+}
+
+// (the reviewer's) Old: another workspace's Home resolving accepted a submission held for the first. New: let go.
+test "analytics wire: another workspace's Home never settles a submission held for the first" {
+  let host = comma_core::FakeHost::new(test_info())
+  let sig = comma_core::CoreSignals::new(host.core)
+  let ports = BridgePorts::{
+    core: host.core,
+    signals: sig,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      host.cmd(c)
+      let _ = sig.apply(host.core)
+    },
+    open_url: fn(_u : String) { () },
+    platform: comma_app_state::Platform::Linux,
+    traffic_lights: false,
+  }
+  let b = Bridge::new(ports)
+  let settle = fn() {
+    let _ = sig.apply(host.core)
+    b.sync()
+  }
+  let got : Array[comma_app_state::AnalyticsRecord] = []
+  b.set_analytics(comma_app_state::AnalyticsCommon::{ channel: "staging", app_version: "2.0.0", build_sha: "unknown" }, fn() { 10L }, fn(r : comma_app_state::AnalyticsRecord) { got.push(r) }, fn(_g : Int) { () })
+  b.act(comma_app_state::AppAction::AnalyticsLegacyProfile(false))
+  host.start()
+  settle()
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  let _ = host.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_h\",\"expires_in\":600}")
+  settle()
+  b.act(comma_app_state::AppAction::TypeCode("123456"))
+  let _ = host.respond("POST", "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_h\",\"token\":\"t-h\",\"user\":{\"id\":\"u_h\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}}")
+  let _ = host.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u_h\",\"email\":\"lin@example.com\",\"name\":\"Lin\",\"locale\":\"en\"}")
+  let _ = host.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"group_id\":\"g_p\",\"id\":\"ws_p\",\"name\":\"Mine\",\"kind\":\"standard\",\"status\":\"ready\"},{\"group_id\":\"g_q\",\"id\":\"ws_q\",\"name\":\"Two\",\"kind\":\"standard\",\"status\":\"ready\"}]}")
+  settle()
+  let chat_path = "/v1/comma/groups/g_p/assistant-chat"
+  let results = fn() {
+    let out : Array[String] = []
+    for r in got {
+      if r.event.name == "comma_message_send_accepted" || r.event.name == "comma_message_send_failed" {
+        out.push((if r.event.name == "comma_message_send_accepted" { "accepted" } else { "failed" }) + "/" + wired_prop(r, "boundary"))
+      }
+    }
+    out.join(" ")
+  }
+  // (1) Home not resolved: held; its chat then fails: failed at the server, once
+  got.clear()
+  b.effect(comma_app_state::Effect::SendMessage("home", "plan my week"))
+  settle()
+  debug_assert(results() == "" && b.analytics_waiting() == 1, "held: " + results())
+  host.cmd(comma_core::CoreCmd::SelectWorkspace("ws_q"))
+  settle()
+  debug_assert(host.respond("POST", "/v1/comma/groups/g_q/assistant-chat", 200, "{\"group_id\":\"g_q\",\"id\":\"r_q\",\"title\":\"Two\",\"status\":\"active\",\"kind\":\"user_chat\"}"), "second workspace resolution received")
+  settle()
+  debug_assert(!results().contains("accepted/runtime"), "other workspace supplied success: "+results())
+  debug_assert(results() == "" && b.analytics_waiting() == 0, "let go, unanswered: " + results())
+  // (the same workspace's Home still settles its own: back to the first, held, resolved: accepted once)
+  host.cmd(comma_core::CoreCmd::SelectWorkspace("ws_p"))
+  settle()
+  got.clear()
+  b.effect(comma_app_state::Effect::SendMessage("home", "again"))
+  settle()
+  if b.analytics_waiting() == 1 {
+    let _ = host.respond("POST", chat_path, 200, "{\"group_id\":\"g_p\",\"id\":\"r_home\",\"title\":\"Comma\",\"status\":\"active\",\"kind\":\"user_chat\"}")
+    settle()
+  }
+  debug_assert(results() == "accepted/runtime", "its own Home: once: " + results())
+}

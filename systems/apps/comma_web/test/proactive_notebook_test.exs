@@ -176,7 +176,7 @@ defmodule CommaWeb.ProactiveNotebookTest do
 
     quiet = section(notebook, "Did not interrupt you")
     assert quiet =~ "[quiet](https://example.com/quiet) — stayed quiet: Milo owns it"
-    assert quiet =~ "[newsletter](https://example.com/n) — rated low, left for the daily briefing"
+    assert quiet =~ "[newsletter](https://example.com/n) — rated low, stayed quiet"
     refute quiet =~ "routed"
     refute quiet =~ "notes"
     assert quiet =~ "[teammate pr](https://example.com/tpr) — information or someone else's work"
@@ -630,5 +630,52 @@ defmodule CommaWeb.ProactiveNotebookTest do
     assert en =~ "assigned to you"
     assert en =~ "overdue (due 12-24)"
     assert en =~ "due 12-31"
+  end
+
+  test "strip_briefing/1 removes Latest briefing sections in EN/ZH and render labels quiet_hours deferrals" do
+    deferred_quiet = %Comma.Data.MemberSourceItem{
+      id: "item-qh",
+      title: "Certum order proof",
+      url: "https://mail.google.com/mail/u/0/#inbox/certum",
+      facts: %{},
+      attention: %{
+        "role" => "act",
+        "outcome" => "deferred",
+        "urgency" => "high",
+        "reason" => "quiet_hours",
+        "next_at" => DateTime.to_unix(~U[2026-12-11 01:00:00Z], :millisecond),
+        "assessment" => %{"link" => "account"}
+      }
+    }
+
+    briefing = %{
+      generated_at: DateTime.to_unix(~U[2026-12-11 00:00:00Z], :millisecond),
+      items: [
+        %{
+          "title" => "Unpushed routine item",
+          "url" => "https://example.com/r1",
+          "matter" => nil
+        }
+      ]
+    }
+
+    for {locale, expected_reason} <- [{"en", "during quiet hours"}, {"zh-CN", "夜间免打扰"}] do
+      rendered =
+        ProactiveNotebook.render(
+          facts(%{
+            locale: locale,
+            timezone: "Asia/Singapore",
+            briefing: briefing,
+            obligations: [deferred_quiet]
+          })
+        )
+
+      assert rendered =~ "Unpushed routine item"
+      assert rendered =~ expected_reason
+
+      stripped = ProactiveNotebook.strip_briefing(rendered)
+      refute stripped =~ "Unpushed routine item"
+      assert stripped =~ "Certum order proof"
+    end
   end
 end

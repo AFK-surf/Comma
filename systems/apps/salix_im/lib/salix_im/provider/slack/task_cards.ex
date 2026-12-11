@@ -2,7 +2,7 @@ defmodule SalixIM.Provider.Slack.TaskCards do
   @moduledoc false
 
   alias SalixIM.Provider.Util
-  alias SalixIM.Triage.CanonicalJSON
+  alias SalixIM.CanonicalJSON
 
   @max_output_bytes 4_096
   @max_nodes 128

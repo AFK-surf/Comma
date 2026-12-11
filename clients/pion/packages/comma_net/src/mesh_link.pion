@@ -1,4 +1,4 @@
-// The native host's side of the core's mesh (`Effect::MeshOpen`, `MeshAsk`, `MeshCancel`): one thread of the net
+// The native host's side of the core's mesh (`Effect::MeshOpen`, `MeshAsk`, `MeshStream`, `MeshCancel`): one thread of the net
 // worker's owns the clients' iroh (comma_mesh, loaded from where the app carries it: `NetHost::set_mesh_lib`) and runs
 // its links to stations as one loop (`comma_mesh::MeshHub`), so a station slow to answer holds no other. It starts with
 // the first endpoint the core asks for, and says each answer to the host's inbox. Without the library every request
@@ -11,12 +11,22 @@ import "comma_mesh"
 pub enum MeshJob {
   // id, key (hex, "" a new one), relays, route policy
   Open(Int, String, ImmArray[String], String)
-  // id, link, station, relays, ips, credential, method, path, headers, body ("" none), timeout (ms)
-  Ask(Int, String, String, ImmArray[String], ImmArray[String], String, String, String, ImmArray[(String, String)], String, Int)
+  // id, link, station, relays, ips, credential, method, path, headers, body ("" none), timeout (ms), a stream
+  Ask(Int, String, String, ImmArray[String], ImmArray[String], String, String, String, ImmArray[(String, String)], String, Int, Bool)
   Cancel(Int)
+  // A socket through Salix: id, its URL, its single-use ticket; and its close.
+  Carry(Int, String, String)
+  Uncarry(Int)
   // The account changed: every link let go.
   Reset
   Stop
+}
+
+///|
+/// Hands the mesh's thread `job`, and wakes it from its wait for the mesh.
+pub fn send_mesh_job(jobs : Channel[MeshJob], job : MeshJob) -> Unit {
+  jobs.send(job)
+  comma_mesh::mesh_wake()
 }
 
 fn hex_of(b : Bytes) -> String {
@@ -59,41 +69,65 @@ fn bytes_of_hex(s : String) -> Option[Bytes] {
   Some(out)
 }
 
+///|
+/// `why` with the socket's URL and ticket taken out: neither leaves the mesh's thread, nor reaches a log.
+pub fn carry_why(why : String, url : String, ticket : String) -> String {
+  let mut out = why
+  for secret in [url, ticket] {
+    while secret != "" && out.contains(secret) {
+      out = out.replace(secret, "…")
+    }
+  }
+  out
+}
+
 fn mesh_said(id : Int, o : comma_mesh::MeshOutcome) -> NetEvent {
   match o {
+    comma_mesh::MeshOutcome::Carried => NetEvent::MeshCarried(id, true, "")
+    comma_mesh::MeshOutcome::Uncarried => NetEvent::MeshCarryEnded(id)
     comma_mesh::MeshOutcome::Answered(status, headers, body) => NetEvent::MeshDone(id, 0, status, headers.to_imm(), body.to_string(), "", "")
     comma_mesh::MeshOutcome::Refused(code, message) => NetEvent::MeshDone(id, 1, 0, [].to_imm(), "", code, message)
     comma_mesh::MeshOutcome::Failed(code, message) => NetEvent::MeshDone(id, 2, 0, [].to_imm(), "", code, message)
+    comma_mesh::MeshOutcome::Head(status, headers) => NetEvent::MeshHead(id, status, headers.to_imm())
+    comma_mesh::MeshOutcome::Chunk(b) => NetEvent::MeshData(id, b.to_string())
   }
 }
 
 ///|
-/// The mesh's thread: runs until `Stop` (or its inbox closes), saying each answer to `events`.
-pub fn run_mesh(lib : String, jobs : Channel[MeshJob], events : Channel[NetEvent], peers~ : ImmArray[(String, ImmArray[String])] = [].to_imm()) -> Unit {
+/// The mesh's thread: runs until `Stop`, saying each answer to `events`. `Stop` sent through `send_mesh_job` is the one
+/// way to end it (`NetHost::shut`): once it has a hub it waits on the mesh, which closing its inbox alone does not wake
+/// (that is noticed at its next wake). It sleeps until there is something to do: a job (`send_mesh_job` wakes it), an
+/// answer of the mesh's, or a request's deadline; never on a fixed tick. It takes one job, then the mesh's answers and
+/// deadlines, in turn, so steady jobs do not hold back an answer or a timeout. `wakes` counts its waits that ended,
+/// `answers` those that ended with an answer of the mesh's.
+pub fn run_mesh(lib : String, jobs : Channel[MeshJob], events : Channel[NetEvent], peers~ : ImmArray[(String, ImmArray[String])] = [].to_imm(), wakes~ : AtomicInt = AtomicInt::new(0), answers~ : AtomicInt = AtomicInt::new(0)) -> Unit {
   let loaded = lib != "" && comma_mesh::mesh_load(lib)
   let c = comma_mesh::MeshCaller::new()
   let mut hub : Option[comma_mesh::MeshHub] = None
   let mut endpoint = ""
   let mut key_hex = ""
   let mut running = true
+  // The sockets through Salix open or opening: each one's URL and ticket, kept only to take them out of what is said.
+  let carrying : Map[Int, (String, String)] = Map::new()
   while running {
-    let busy = match hub {
-      Some(h) => h.busy()
-      None => false
-    }
-    // Idle, it waits for work; busy, it takes what came and goes on with the mesh's answers.
-    let first = if busy {
-      match jobs.try_recv() {
-        Ok(Some(j)) => Some(j)
-        Ok(None) => Some(MeshJob::Stop)
-        Err(_) => None
+    // One job if there is one; none and no hub, it waits on the job inbox.
+    let first = match jobs.try_recv() {
+      Ok(Some(j)) => Some(j)
+      Ok(None) => Some(MeshJob::Stop)
+      Err(_) =>
+      match hub {
+        Some(_) => None
+        None => {
+          let j = jobs.recv()
+          let _ = wakes.fetch_add(1)
+          match j {
+            Some(j) => Some(j)
+            None => Some(MeshJob::Stop)
+          }
+        }
       }
-    } else {
-      match jobs.recv() {
-        Some(j) => Some(j)
-        None => Some(MeshJob::Stop)
-      }
     }
+    let took = first is Some(_)
     match first {
       Some(job) =>
       match job {
@@ -108,7 +142,8 @@ pub fn run_mesh(lib : String, jobs : Channel[MeshJob], events : Channel[NetEvent
             Some(b) => if b.length() == 32 { b } else { os_random(32) }
             None => os_random(32)
           }
-          match comma_mesh::mesh_bind(c, k, relays=relays.to_array(), route_policy=policy) {
+          // (through Salix too, the relay of last resort, as the desktop app's endpoint is: `salixRelay`)
+          match comma_mesh::mesh_bind(c, k, relays=relays.to_array(), salix_relay=true, route_policy=policy) {
             Ok(e) => {
               endpoint = e.id
               key_hex = hex_of(k)
@@ -118,7 +153,7 @@ pub fn run_mesh(lib : String, jobs : Channel[MeshJob], events : Channel[NetEvent
             Err(e) => events.send(NetEvent::MeshOpened(id, false, "", "", e.code + ": " + e.message))
           }
         }
-        MeshJob::Ask(id, link, station, relays, ips, credential, method, path, headers, body, timeout) =>
+        MeshJob::Ask(id, link, station, relays, ips, credential, method, path, headers, body, timeout, stream) =>
         match hub {
           Some(h) => {
             let mut at = ips.to_array()
@@ -127,7 +162,12 @@ pub fn run_mesh(lib : String, jobs : Channel[MeshJob], events : Channel[NetEvent
                 at = p.1.to_array()
               }
             }
-            h.ask(id, comma_mesh::MeshAsk::{ link, station, relays: relays.to_array(), ips: at, credential, method, path, headers: headers.to_array(), body: body.to_bytes(), timeout_ms: timeout })
+            let a = comma_mesh::MeshAsk::{ link, station, relays: relays.to_array(), ips: at, credential, method, path, headers: headers.to_array(), body: body.to_bytes(), timeout_ms: timeout }
+            if stream {
+              h.stream(id, a)
+            } else {
+              h.ask(id, a)
+            }
           }
           None => events.send(mesh_said(id, comma_mesh::MeshOutcome::Failed("unavailable", "No endpoint is bound.")))
         }
@@ -136,19 +176,59 @@ pub fn run_mesh(lib : String, jobs : Channel[MeshJob], events : Channel[NetEvent
           Some(h) => h.cancel(id)
           None => ()
         }
-        MeshJob::Reset =>
+        MeshJob::Carry(id, url, ticket) =>
         match hub {
-          Some(h) => h.reset()
-          None => ()
+          Some(h) => {
+            carrying.set(id, (url, ticket))
+            h.carry(id, url, ticket)
+          }
+          None => events.send(NetEvent::MeshCarried(id, false, "No endpoint is bound."))
+        }
+        MeshJob::Uncarry(id) => {
+          carrying.remove(id)
+          match hub {
+            Some(h) => h.uncarry(id)
+            None => ()
+          }
+        }
+        MeshJob::Reset => {
+          carrying.clear()
+          match hub {
+            Some(h) => h.reset()
+            None => ()
+          }
         }
       }
       None => ()
     }
+    // Then the mesh: what is ready at once after a job; else it waits until an answer, a job or the nearest deadline.
     match hub {
       Some(h) =>
       if running {
-        for done in h.step(if h.busy() { 20 } else { 0 }) {
-          events.send(mesh_said(done.0, done.1))
+        let before = h.taken()
+        let done = h.step(if took { 0 } else { h.wait_ms() })
+        if !took {
+          let _ = wakes.fetch_add(1)
+        }
+        let _ = answers.fetch_add(h.taken() - before)
+        for d in done {
+          match carrying.get(d.0) {
+            // (a socket through Salix: what it says goes without its URL or ticket)
+            Some((url, ticket)) => {
+              match d.1 {
+                comma_mesh::MeshOutcome::Failed(_, why) => {
+                  carrying.remove(d.0)
+                  events.send(NetEvent::MeshCarried(d.0, false, carry_why(why, url, ticket)))
+                }
+                comma_mesh::MeshOutcome::Uncarried => {
+                  carrying.remove(d.0)
+                  events.send(NetEvent::MeshCarryEnded(d.0))
+                }
+                o => events.send(mesh_said(d.0, o))
+              }
+            }
+            None => events.send(mesh_said(d.0, d.1))
+          }
         }
       }
       None => ()

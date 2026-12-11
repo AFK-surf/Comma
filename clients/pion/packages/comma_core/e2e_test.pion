@@ -174,7 +174,7 @@ test "e2e: a probe that finds no server keeps the session and re-probes at 1, 3,
 test "e2e: history, send with an optimistic row, SSE draft streaming, and the canonical reply" {
   let h = signed_in_host()
   h.cmd(CoreCmd::OpenChat(GROUP, CONV))
-  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations/cnv_1/messages?limit=50", 200, "{\"data\":[" + msg("m1", 1, "user", "hi", "") + "," + msg("m2", 2, "agent", "hello", "") + "],\"has_older\":true}"), "history page")
+  debug_assert(h.answer_detail("g_1", "cnv_1", "{\"data\":[" + msg("m1", 11, "user", "hi", "") + "," + msg("m2", 12, "agent", "hello", "") + "],\"has_older\":true}", kind="user_chat"), "history page")
   debug_assert(h.stream_accept("/v1/comma/groups/g_1/conversations/cnv_1/events?message_limit=24", 200, ""), "events stream with after_seq")
   match h.core.chat_view(CONV) {
     Some(v) => debug_assert(v.rows.length() == 2 && v.has_older && v.live, "history shown, live")
@@ -208,7 +208,7 @@ test "e2e: history, send with an optimistic row, SSE draft streaming, and the ca
     }
     None => ()
   }
-  let _ = h.respond("POST", "/v1/comma/groups/g_1/conversations/cnv_1/messages", 200, "{\"group_id\":\"g_1\",\"id\":\"cnv_1\",\"title\":\"Chat\",\"status\":\"active\",\"kind\":\"user_chat\",\"accepted_message_id\":\"m3\",\"messages\":[" + msg("m3", 3, "user", "write a poem", crid) + "]}")
+  let _ = h.respond("POST", "/v1/comma/groups/g_1/conversations/cnv_1/messages", 200, "{\"group_id\":\"g_1\",\"id\":\"cnv_1\",\"title\":\"Chat\",\"status\":\"active\",\"kind\":\"user_chat\",\"accepted_message_id\":\"m3\",\"messages\":[" + msg("m3", 13, "user", "write a poem", crid) + "]}")
   // Draft frames split across chunks.
   let path = "/v1/comma/groups/g_1/conversations/cnv_1/events"
   let _ = h.stream_push(path, "event: message_draft_started\ndata: {\"type\":\"message_draft_started\",\"draft_id\":\"d1\",\"response_key\":\"k1\",\"revision\":0,\"source_message_ids\":[\"m3\"],\"text\":\"Roses\"}\n")
@@ -225,8 +225,8 @@ test "e2e: history, send with an optimistic row, SSE draft streaming, and the ca
   }
   // The reply lands: the stream restarts and its snapshot brings the canonical message.
   let _ = h.stream_push(path, "event: message_created\ndata: {\"type\":\"message_created\",\"role\":\"assistant\",\"message_id\":\"m4\"}\n\n")
-  debug_assert(h.stream_accept(path + "?message_limit=24&after_seq=3", 200, ""), "reopened after the newest seq")
-  let _ = h.stream_push(path, "data: {\"type\":\"snapshot\",\"after_seq\":3,\"messages\":[" + msg("m4", 4, "agent", "Roses are red, violets are blue", "") + "]}\n\n")
+  debug_assert(h.stream_accept(path + "?message_limit=24&after_seq=13", 200, ""), "reopened after the newest seq")
+  let _ = h.stream_push(path, "data: {\"type\":\"snapshot\",\"after_seq\":13,\"messages\":[" + msg("m4", 14, "agent", "Roses are red, violets are blue", "") + "]}\n\n")
   match h.core.chat_view(CONV) {
     Some(v) => {
       debug_assert(v.rows.length() == 4, "4 canonical rows, no draft")
@@ -239,7 +239,7 @@ test "e2e: history, send with an optimistic row, SSE draft streaming, and the ca
   }
   // Older history pages in before the oldest seq.
   h.cmd(CoreCmd::LoadOlder(CONV))
-  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations/cnv_1/messages?limit=50&before=1", 200, "{\"data\":[" + msg("m0", 0, "user", "older", "") + "],\"has_older\":false}"), "older page by seq")
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations/cnv_1/messages?limit=100&before=11", 200, "{\"data\":[" + msg("m0", 1, "user", "older", "") + "],\"covered\":{\"first\":1,\"last\":10},\"has_older\":false}"), "older page by seq")
   match h.core.chat_view(CONV) {
     Some(v) =>
     match v.rows[0] {
@@ -302,7 +302,7 @@ test "e2e: stop hides the draft and closes the stream; a broken stream reconnect
   let h = signed_in_host()
   let path = "/v1/comma/groups/g_1/conversations/cnv_1/events"
   h.cmd(CoreCmd::OpenChat(GROUP, CONV))
-  let _ = h.respond("GET", "/v1/comma/groups/g_1/conversations/cnv_1/messages", 200, "{\"data\":[" + msg("m1", 1, "user", "hi", "") + "]}")
+  let _ = h.answer_detail("g_1", "cnv_1", "{\"data\":[" + msg("m1", 1, "user", "hi", "") + "]}", kind="user_chat")
   let _ = h.stream_accept(path, 200, "")
   let _ = h.stream_push(path, "data: {\"type\":\"snapshot\"}\n\n")
   let _ = h.stream_push(path, "data: {\"type\":\"message_draft_started\",\"draft_id\":\"d\",\"response_key\":\"k\",\"source_message_ids\":[\"m1\"],\"text\":\"thinking\"}\n\n")
@@ -318,12 +318,13 @@ test "e2e: stop hides the draft and closes the stream; a broken stream reconnect
   let _ = h.stream_end(path, Some("connection reset"))
   h.advance(999L)
   debug_assert(!h.stream_open(path), "not before 1 s")
-  h.advance(1L)
+  // (and up to 249 ms more, `jitterMs`)
+  h.advance(250L)
   debug_assert(h.stream_open(path), "reconnected at 1 s")
   let _ = h.stream_end(path, Some("connection reset"))
   h.advance(1999L)
   debug_assert(!h.stream_open(path), "backoff 2 s")
-  h.advance(1L)
+  h.advance(250L)
   debug_assert(h.stream_open(path), "reconnected at 2 s")
 }
 
@@ -342,7 +343,7 @@ test "e2e: Tasks buckets, Home attention queue and opening a task's conversation
   debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations?archive=include", 200, "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"t_run\",\"kind\":\"agent_task\",\"status\":\"ready_for_review\",\"title\":\"Write the report\",\"updated_at\":40}]}"), "re-read")
   debug_assert(h.core.home().attention.length() == 1 && h.core.home().attention[0].id == "t_run", "moved to attention")
   h.cmd(CoreCmd::OpenTask("t_run"))
-  debug_assert(h.has_request("GET", "/v1/comma/groups/g_1/conversations/t_run/messages"), "task conversation opened")
+  debug_assert(h.has_request("GET", "/v1/comma/groups/g_1/conversations/t_run"), "task conversation opened")
 }
 
 test "e2e: a 401 closes the lease at once; answers of the old lease are dropped" {
@@ -351,7 +352,7 @@ test "e2e: a 401 closes the lease at once; answers of the old lease are dropped"
   let gen = h.core.session().generation
   let _ = h.stream_accept("/v1/comma/groups/g_1/conversations/cnv_1/events", 200, "")
   // The history read is answered 401.
-  let _ = h.respond("GET", "/v1/comma/groups/g_1/conversations/cnv_1/messages", 401, "{\"error\":\"unauthorized\"}")
+  let _ = h.respond("GET", "/v1/comma/groups/g_1/conversations/cnv_1", 401, "{\"error\":\"unauthorized\"}")
   debug_assert(phase(h) == "signed_out", "invalidated, signed out")
   match h.core.session().phase {
     comma_protocol::SessionPhase::SignedOut(r) => debug_assert(r.name() == "unauthorized", "reason unauthorized")
@@ -372,8 +373,9 @@ test "e2e: a request made for an old lease is refused by the host's gate" {
   h.cmd(CoreCmd::OpenChat(GROUP, CONV))
   h.cmd(CoreCmd::SignOut)
   debug_assert(phase(h) == "signed_out", "signed out")
-  let late = h.respond("GET", "/v1/comma/groups/g_1/conversations/cnv_1/messages", 200, "{\"data\":[" + msg("m1", 1, "user", "secret", "") + "]}")
-  debug_assert(late, "the late answer arrived")
+  // (its read ends with its lease: the request is given up, so no late answer of it lands)
+  let late = h.answer_detail("g_1", "cnv_1", "{\"data\":[" + msg("m1", 1, "user", "secret", "") + "]}", kind="user_chat")
+  debug_assert(!late, "the request was given up with its lease")
   debug_assert(h.core.chat_view(CONV).is_none(), "nothing of the old account applied")
 }
 
@@ -497,7 +499,7 @@ test "e2e: a 409 session_changed asks the server again and keeps a confirmed ses
   let h = signed_in_host()
   h.cmd(CoreCmd::OpenChat(GROUP, CONV))
   let gen = h.core.session().generation
-  let _ = h.respond("GET", "/v1/comma/groups/g_1/conversations/cnv_1/messages", 409, "{\"error\":{\"code\":\"session_changed\"}}")
+  let _ = h.respond("GET", "/v1/comma/groups/g_1/conversations/cnv_1", 409, "{\"error\":{\"code\":\"session_changed\"}}")
   match h.find("GET", "/v1/comma/auth/session") {
     Some(r) => debug_assert(r.authorization == Some("Bearer bearer-1"), "re-probe by reference")
     None => debug_assert(false, "re-probed")

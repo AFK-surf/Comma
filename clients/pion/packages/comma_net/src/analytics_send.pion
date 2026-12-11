@@ -1,0 +1,274 @@
+// Usage analytics' sender on the net worker (design v3.1 §3, §3.4): each event one POST of its body to PostHog's single
+// event capture (`<base>/i/v0/e/`, https://posthog.com/docs/api/capture) under the consent generation it was made in,
+// with `content-type` alone: no credential, cookie, referrer or Comma header, no query. One request at a time, in
+// order; the rest wait in memory alone (never on disk), at most `ANALYTICS_QUEUE_MAX` events and
+// `ANALYTICS_QUEUE_BYTES` bytes, each for `ANALYTICS_MAX_AGE_US` at most: past any of these the oldest are dropped. An
+// answer of 3xx is a failure and is never followed. A failure of the network or a 5xx is tried again (the same body: its
+// uuid and time) at most `ANALYTICS_RETRIES` times, `ANALYTICS_BACKOFF_MS` later and twice that each time after; a 4xx
+// is not. A stop (the consent turned off) moves the generation on: what waits of an older one is dropped, the request
+// under way shut and never tried again. Only the event's generation and status are ever said
+// (`NetEvent::AnalyticsDone`): never its body, the URL or the answer.
+
+///|
+/// The most events waiting at once.
+pub let ANALYTICS_QUEUE_MAX : Int = 100
+
+///|
+/// The most bytes of the events waiting at once.
+pub let ANALYTICS_QUEUE_BYTES : Int = 262144
+
+///|
+/// How long an event may wait, on the monotonic clock (µs): an hour.
+pub let ANALYTICS_MAX_AGE_US : Int64 = 3600000000L
+
+///|
+/// How many times an event is tried again after a failure of the network or a 5xx.
+pub let ANALYTICS_RETRIES : Int = 3
+
+///|
+/// The wait before the first try again (ms), doubled for each after.
+pub let ANALYTICS_BACKOFF_MS : Int = 2000
+
+///|
+/// The generation a quit moves to: no event is made under it, so nothing is sent after.
+pub let ANALYTICS_ENDED : Int = 2147483647
+
+///|
+/// One event waiting: its generation, where it goes, its request, its size and when it was queued (µs, monotonic).
+pub struct AnalyticsItem {
+  gen : Int
+  origin : Origin
+  request : String
+  queued_us : Int64
+}
+
+///|
+/// The events waiting, oldest first, and whether the one sender runs.
+pub struct AnalyticsQueue {
+  items : Array[AnalyticsItem]
+  mut bytes : Int
+  mut running : Bool
+}
+
+///|
+/// Nothing waiting.
+pub fn AnalyticsQueue::new() -> AnalyticsQueue {
+  AnalyticsQueue::{ items: [], bytes: 0, running: false }
+}
+
+///|
+/// How many wait.
+pub fn AnalyticsQueue::length(self : AnalyticsQueue) -> Int {
+  self.items.length()
+}
+
+///|
+/// `item` added last; the oldest dropped while more than `ANALYTICS_QUEUE_MAX` wait or their bytes pass
+/// `ANALYTICS_QUEUE_BYTES` (one bigger than that alone is dropped too). Answers how many were dropped.
+pub fn AnalyticsQueue::push(self : AnalyticsQueue, item : AnalyticsItem) -> Int {
+  self.items.push(item)
+  self.bytes = self.bytes + item.request.length()
+  let mut dropped = 0
+  while self.items.length() > 0 && (self.items.length() > ANALYTICS_QUEUE_MAX || self.bytes > ANALYTICS_QUEUE_BYTES) {
+    let old = self.items.remove(0)
+    self.bytes = self.bytes - old.request.length()
+    dropped = dropped + 1
+  }
+  dropped
+}
+
+///|
+/// The next to send at `now_us` under generation `gen`: those of an older generation or waiting longer than
+/// `ANALYTICS_MAX_AGE_US` are dropped first. None when nothing is left.
+pub fn AnalyticsQueue::next(self : AnalyticsQueue, now_us : Int64, gen : Int) -> Option[AnalyticsItem] {
+  while self.items.length() > 0 {
+    let it = self.items.remove(0)
+    self.bytes = self.bytes - it.request.length()
+    if it.gen == gen && now_us - it.queued_us <= ANALYTICS_MAX_AGE_US {
+      return Some(it)
+    }
+  }
+  None
+}
+
+///|
+/// Everything waiting dropped.
+pub fn AnalyticsQueue::clear(self : AnalyticsQueue) -> Unit {
+  self.items.clear()
+  self.bytes = 0
+}
+
+///|
+/// The sender's state: the generation now, the events waiting, and the way to stop the request under way.
+pub struct AnalyticsSends {
+  generation : AtomicInt
+  queue : Mutex[AnalyticsQueue]
+  current : Mutex[Array[comma_tls::Interrupt]]
+}
+
+///|
+/// Nothing waiting, generation 0.
+pub fn AnalyticsSends::new() -> AnalyticsSends {
+  AnalyticsSends::{ generation: AtomicInt::new(0), queue: Mutex::new(AnalyticsQueue::new()), current: Mutex::new([]) }
+}
+
+///|
+/// Where an event goes on `base` (`https://…`, no path): the origin and the capture path; Err for anything else.
+pub fn analytics_target(base : String) -> Result[(Origin, String), String] {
+  if !base.starts_with("https://") || base.contains("?") || base.contains("#") {
+    return Err("analytics host not https")
+  }
+  let trimmed = if base.ends_with("/") { base.slice(0, base.length() - 1).to_string() } else { base }
+  if trimmed.slice(8, trimmed.length()).to_string().contains("/") {
+    return Err("analytics host has a path")
+  }
+  match parse_origin(trimmed) {
+    Ok(o) => Ok((o, "/i/v0/e/"))
+    Err(why) => Err(why)
+  }
+}
+
+///|
+/// The request an event is sent as: a POST of `body` with `content-type: application/json` alone.
+pub fn analytics_request(origin : Origin, path : String, body : String) -> Result[String, String] {
+  match encode_request(origin, "POST", path, [("content-type", "application/json")], None, Some(body), keep_alive=false) {
+    Ok(b) => Ok(b.to_string())
+    Err(why) => Err(why)
+  }
+}
+
+///|
+/// The consent turned off: generation `gen` from now on; what waits is dropped, the request under way shut, never tried
+/// again.
+pub fn AnalyticsSends::stop(self : AnalyticsSends, gen : Int) -> Unit {
+  self.generation.store(gen)
+  self.queue.with_lock(fn(q : AnalyticsQueue) -> Unit { q.clear() })
+  self.current.with_lock(fn(all : Array[comma_tls::Interrupt]) -> Unit {
+    for i in all {
+      i.fire()
+    }
+  })
+}
+
+fn NetHost::analytics_stop(self : NetHost, gen : Int) -> Unit {
+  self.analytics.stop(gen)
+}
+
+///|
+/// One event's request to `origin` under generation `gen`, queued; the one sender started in `s` if it does not run.
+/// `events` is told of each event's end (`NetEvent::AnalyticsDone`: status 0, dropped or failed). The https host is
+/// checked by the caller (`NetHost::analytics_capture`); the tests' local receiver comes in here.
+pub fn AnalyticsSends::enqueue(self : AnalyticsSends, w : World, s : Scope, gen : Int, origin : Origin, request : String, events : Channel[NetEvent]) -> Unit {
+  let done = fn(g : Int, st : Int) { events.send(NetEvent::AnalyticsDone(g, st)) }
+  if gen != self.generation.load() {
+    done(gen, 0)
+    return
+  }
+  let mut start = false
+  let mut dropped = 0
+  self.queue.with_lock(fn(q : AnalyticsQueue) -> Unit {
+    dropped = q.push(AnalyticsItem::{ gen, origin, request, queued_us: clock_monotonic_us() })
+    if !q.running {
+      q.running = true
+      start = true
+    }
+  })
+  for _ in 0..<dropped {
+    done(gen, 0)
+  }
+  if start {
+    spawn(s, fn() -> Unit { self.drain(w, events) })
+  }
+}
+
+// (the one sender: the next event, tried till it is answered, given up or stopped, then the next; ends when nothing
+// waits, `running` let go under the same lock that a new event is queued under)
+fn AnalyticsSends::drain(self : AnalyticsSends, w : World, events : Channel[NetEvent]) -> Unit {
+  while true {
+    let mut next : Option[AnalyticsItem] = None
+    let gen_now = self.generation.load()
+    self.queue.with_lock(fn(q : AnalyticsQueue) -> Unit {
+      next = q.next(clock_monotonic_us(), gen_now)
+      if next is None {
+        q.running = false
+      }
+    })
+    match next {
+      None => return
+      Some(it) => {
+        let status = self.send_one(w, it)
+        events.send(NetEvent::AnalyticsDone(it.gen, if status >= 200 && status < 300 { status } else { 0 }))
+      }
+    }
+  }
+}
+
+// (whether generation `gen` was stopped)
+fn AnalyticsSends::stopped(self : AnalyticsSends, gen : Int) -> Bool {
+  self.generation.load() != gen
+}
+
+// (one event to its end: its status, 0 when the network failed, it was stopped or given up)
+fn AnalyticsSends::send_one(self : AnalyticsSends, w : World, it : AnalyticsItem) -> Int {
+  let intr = comma_tls::Interrupt::new()
+  self.current.with_lock(fn(all : Array[comma_tls::Interrupt]) -> Unit {
+    all.clear()
+    all.push(intr)
+  })
+  let mut status = 0
+  let mut attempt = 0
+  let mut wait_ms = ANALYTICS_BACKOFF_MS
+  while true {
+    if self.stopped(it.gen) || intr.fired() {
+      status = 0
+      break
+    }
+    let mut got = 0
+    let r = exchange(w, it.origin, it.request, intr, fn(ev : ResponseEvent) -> Bool {
+      match ev {
+        ResponseEvent::Head(st, _) => got = st
+        _ => ()
+      }
+      !intr.fired()
+    })
+    status = match r {
+      Ok(_) => got
+      Err(_) => 0
+    }
+    // (answered: 2xx done; 3xx and 4xx given up, a 3xx never followed)
+    if status >= 200 && status < 500 {
+      break
+    }
+    if attempt >= ANALYTICS_RETRIES {
+      break
+    }
+    attempt = attempt + 1
+    // (the wait, in slices, a stop ending it at once)
+    let mut left = wait_ms
+    while left > 0 && !self.stopped(it.gen) && !intr.fired() {
+      let step = if left < 50 { left } else { 50 }
+      sleep_ms(w, step)
+      left = left - step
+    }
+    wait_ms = wait_ms * 2
+  }
+  self.current.with_lock(fn(all : Array[comma_tls::Interrupt]) -> Unit { all.clear() })
+  if self.stopped(it.gen) { 0 } else { status }
+}
+
+fn NetHost::analytics_capture(self : NetHost, w : World, s : Scope, gen : Int, base : String, body : String) -> Unit {
+  let events = self.events
+  let done = fn(g : Int, st : Int) { events.send(NetEvent::AnalyticsDone(g, st)) }
+  let (origin, path) = match analytics_target(base) {
+    Ok(t) => t
+    Err(_) => {
+      done(gen, 0)
+      return
+    }
+  }
+  let to = self.analytics_fixture.unwrap_or(origin)
+  match analytics_request(origin, path, body) {
+    Ok(r) => self.analytics.enqueue(w, s, gen, to, r, events)
+    Err(_) => done(gen, 0)
+  }
+}

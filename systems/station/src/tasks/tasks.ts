@@ -71,6 +71,7 @@ import { newSessionAtomic } from "../sessions/lifecycle.ts";
 import { Refused, Unreachable } from "../sessions/neighbours.ts";
 import { MAX_TASK_FILE, TASK_CHANNEL, TASK_CONNECT, TASK_SURFACE } from "./names.ts";
 import { type Repo, repoBranchOf, repoOf } from "./coding.ts";
+import { type LocalCliAdmission, LocalCliConsent } from "./proactive-local-cli.ts";
 
 type Json = any;
 
@@ -148,6 +149,10 @@ export type TaskStart = {
   is_primary?: boolean;
   roster?: Json[] | null;
   repo?: Repo | null;
+  /// A proactive Task's launch of a local CLI here (REQ-GOV-05, proactive-local-cli.ts): admitted only as the person
+  /// allowed and confirmed it on this computer. `proactive: true` without it is refused.
+  proactive?: boolean;
+  proactive_local_cli?: Json;
 };
 
 /// A Message as task.put gives it. `author.session`: the Session of the receiver's that posted it, one it has now or
@@ -241,6 +246,8 @@ export class Tasks implements ChatSurface {
   /// Per-host coalesced `task.hello` retry state driven by `hub.clock` (no wall-clock setTimeout).
   private readonly fibers: Fibers;
   private readonly helloState = new Map<string, { generation: number; cancel: (() => void) | null }>();
+  /// The person's local CLI switches and confirmed launches on this computer (REQ-GOV-05).
+  readonly localCli: LocalCliConsent;
 
   /// Records a persistent multi-holder claim in SQLite (`task_session_claims` + `claim_committed`)
   /// so concurrent creates sharing a session survive Station restarts, and if ALL sharers fail,
@@ -275,6 +282,7 @@ export class Tasks implements ChatSurface {
     this.hub = hub;
     this.call = call;
     this.fibers = new Fibers("tasks", hub.clock);
+    this.localCli = new LocalCliConsent(hub.store.db, () => hub.now());
   }
 
   private get db() {
@@ -901,6 +909,28 @@ export class Tasks implements ChatSurface {
 
     const thread = this.elsewhere(peer, task);
     const before = thread !== null ? this.hub.store.threadSessions(thread).map((m) => m.session) : [];
+    // Before anything is written or started: a proactive local launch the person did not allow and confirm here is
+    // refused (permanently, by invite id), and no Session, thread or process is made for it. Asked again, it is
+    // answered with the very Session it made, and nothing else is made. Its generation is used in the transaction that
+    // makes the Session (`useLocal`), or on its own where a Session here, already in its directory, is taken as it is.
+    const local = this.localCli.prepare(peer, task, start, before);
+    if (local?.replaySessionId) {
+      const kept = thread !== null ? this.hub.store.getThread(thread) : null;
+      return { session: local.replaySessionId, slot, ...(kept ? { thread: threadAddress(kept.channel, kept.threadTs) } : {}) };
+    }
+    const useLocal = (sessionKey: string) =>
+      local ? { alsoInTransaction: () => this.localCli.commit(peer, task, local, sessionKey) } : {};
+    // A Session here taken as it is must already be the confirmed launch's: checked (reading only) before anything
+    // of the reuse is written or checked out; its generation is used just before the answer.
+    const assertLocalMatchesSession = (sessionKey: string) => {
+      if (!local) return;
+      const session = this.hub.store.getSession(sessionKey);
+      if (session?.cwd !== local.cwd || session?.runtime !== local.runtime)
+        throw new Error("local_cli_consent_required: the Task's Session here is not the confirmed launch's directory and runtime");
+    };
+    const keepLocal = (sessionKey: string) => {
+      if (local) this.localCli.commitAlone(peer, task, local, sessionKey);
+    };
     const person = canonicalUsagePerson(text(start, "person"));
 
     if (join) {
@@ -972,6 +1002,7 @@ export class Tasks implements ChatSurface {
             throw new Error(`slot_config_conflict: slot ${slot} already bound to profile ${existingRow.profile ?? "default"}, requested ${reqProfile}`);
           }
         }
+        assertLocalMatchesSession(existingSlotSession);
         const ans = count(request?.answered);
         if (ans !== null && ans > 0) this.answeredSlotThrough(thread, slot, ans);
         if (existingSlotCommitted === 1 && reqInviteId !== "" && existingSlotInviteId !== reqInviteId) {
@@ -981,21 +1012,23 @@ export class Tasks implements ChatSurface {
         if (Array.isArray(start?.roster)) this.saveRoster(thread, start.roster);
         this.maybeRecoverCheckout(existingSlotSession, start);
         const kept = this.hub.store.getThread(thread);
+        keepLocal(existingSlotSession);
         return { session: existingSlotSession, slot, ...(kept ? { thread: threadAddress(kept.channel, kept.threadTs) } : {}) };
       }
       const requester = text(start, "requester");
       if (requester === "") throw new Error("start needs its requester");
       const runtimes = this.hub.config().profiles.flatMap((p) => p.runtimes);
-      const runtime = (text(start, "runtime") || (runtimes.includes("claude") ? "claude" : runtimes[0])) as Runtime;
+      const runtime = (local?.runtime ?? (text(start, "runtime") || (runtimes.includes("claude") ? "claude" : runtimes[0]))) as Runtime;
       if (runtime === undefined) throw new Error("this station runs no agents");
       const title = text(start, "title") || null;
       const kept = this.hub.store.getThread(thread);
       if (!kept) throw new Error("cannot join: task thread missing");
       const [session] = newSessionAtomic(
         this.hub,
-        { runtime, model: text(start, "model") || null, effort: text(start, "effort") || null, title, createdBy: requester, host: peer },
+        { runtime, model: text(start, "model") || null, effort: text(start, "effort") || null, title, createdBy: requester, host: peer, ...cwdOf(local) },
         (prepared) =>
           this.hub.store.openTaskSessionAtomic({
+            ...useLocal(prepared.key),
             session: prepared,
             existingThreadId: kept.id,
             connect: TASK_CONNECT,
@@ -1039,11 +1072,13 @@ export class Tasks implements ChatSurface {
       if (thread !== null) {
         const existingSlot = this.db.prepare("SELECT session FROM task_session_slots WHERE thread = ? AND slot = ?").get(thread, slot) as { session: string } | undefined;
         if (existingSlot && before.includes(existingSlot.session)) {
+          assertLocalMatchesSession(existingSlot.session);
           const ans = count(request?.answered);
           if (ans !== null && ans > 0) this.answeredSlotThrough(thread, slot, ans);
           this.recordSlotClaim(thread, slot, existingSlot.session, primaryClaimToken, false);
           if (Array.isArray(start?.roster)) this.saveRoster(thread, start.roster);
           this.maybeRecoverCheckout(existingSlot.session, start);
+          keepLocal(existingSlot.session);
           return { session: existingSlot.session, slot };
         }
         // Only reuse `before[0]` on legacy threads that have NO slot rows yet.
@@ -1051,30 +1086,35 @@ export class Tasks implements ChatSurface {
         // fall through to create a fresh primary session without adopting or quitting secondaries.
         if (existingSlots.length === 0) {
           const primarySession = before[0]!;
+          assertLocalMatchesSession(primarySession);
           const threadAnswered = (this.db.prepare("SELECT answered FROM tasks_elsewhere WHERE thread = ?").get(thread) as { answered: number } | undefined)?.answered ?? 0;
           this.db
             .prepare("INSERT OR IGNORE INTO task_session_slots (thread, slot, session, is_primary, answered, claim_token, claim_shared, claim_committed) VALUES (?, ?, ?, 1, ?, NULL, 1, 1)")
             .run(thread, slot, primarySession, threadAnswered);
           if (Array.isArray(start?.roster)) this.saveRoster(thread, start.roster);
           this.maybeRecoverCheckout(primarySession, start);
+          keepLocal(primarySession);
           return { session: primarySession, slot };
         }
       } else {
+        assertLocalMatchesSession(before[0]!);
+        keepLocal(before[0]!);
         return { session: before[0], slot };
       }
     }
     const requester = text(start, "requester");
     if (requester === "") throw new Error("start needs its requester");
     const runtimes = this.hub.config().profiles.flatMap((p) => p.runtimes);
-    const runtime = (text(start, "runtime") || (runtimes.includes("claude") ? "claude" : runtimes[0])) as Runtime;
+    const runtime = (local?.runtime ?? (text(start, "runtime") || (runtimes.includes("claude") ? "claude" : runtimes[0]))) as Runtime;
     if (runtime === undefined) throw new Error("this station runs no agents");
     const title = text(start, "title") || null;
     // What it cannot run (no profile with the model, say) throws here: the host is told why, and nothing is made.
     const [session, made] = newSessionAtomic(
       this.hub,
-      { runtime, model: text(start, "model") || null, effort: text(start, "effort") || null, title, createdBy: requester, host: peer },
+      { runtime, model: text(start, "model") || null, effort: text(start, "effort") || null, title, createdBy: requester, host: peer, ...cwdOf(local) },
       (prepared) =>
         this.hub.store.openTaskSessionAtomic({
+          ...useLocal(prepared.key),
           session: prepared,
           existingThreadId: thread,
           newThread: { surface: TASK_SURFACE, channel: TASK_CHANNEL, threadTs: this.hub.nextTs(), title, createdBy: requester },
@@ -2190,6 +2230,9 @@ export class Tasks implements ChatSurface {
     return await this.via()(host.station, { method: LOGIN_RESTORE, task: host.task, session, program });
   }
 }
+
+/// The directory an admitted local launch runs in.
+const cwdOf = (local: LocalCliAdmission | null) => (local ? { cwd: local.cwd } : {});
 
 function isPermanentInviteRefusal(message: string): boolean {
   if (!message) return false;

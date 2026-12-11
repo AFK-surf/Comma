@@ -827,6 +827,9 @@ defmodule BridgeForTeams.Triage do
       provisioning marker and leaves the connect **disabled**, so provisioning
       and enabling stay two deliberate acts.
 
+  The older Slack triage does not serve an AI colleague's Swarm: turning it
+  on there (`:enable`, a provision, resuming a channel) is `:ai_colleague`.
+
   Every outcome is audited: success through `record_audit/1`, denial and
   failure through `record_write_attempt/1`. The metadata is a fixed allowlist
   of connect identity and old→new posture — never message text.
@@ -1034,7 +1037,8 @@ defmodule BridgeForTeams.Triage do
     connect_id = trim(connect_ref[:connect_id] || connect_ref["connect_id"])
 
     with {:ok, scope} <- connect_scope(org),
-         {:ok, before} <- resolve_connect(scope, connect_id, connect_ref) do
+         {:ok, before} <- resolve_connect(scope, connect_id, connect_ref),
+         :ok <- older_triage_serves(before, action) do
       result = call_write(org, before, action)
       finish_connect_triage(org, actor_id, before, action, result, opts)
     else
@@ -1052,6 +1056,28 @@ defmodule BridgeForTeams.Triage do
         error
     end
   end
+
+  # The older Slack triage does not serve an AI colleague's Swarm
+  # (`SalixIM.ProviderConnects.get_slack_triage_authority/4`): turning it on
+  # there is refused rather than left to do nothing. Turning it off is not.
+  defp older_triage_serves(before, action) do
+    if turns_on?(action) and ai_colleague?(Map.get(before, :project_id)),
+      do: {:error, :ai_colleague},
+      else: :ok
+  end
+
+  defp turns_on?(:enable), do: true
+  defp turns_on?({:provision, _channel_id}), do: true
+  defp turns_on?({:set_channel, _channel_id, enabled?}), do: enabled?
+  defp turns_on?(_action), do: false
+
+  defp ai_colleague?(project_id) when is_binary(project_id) do
+    from(p in Project, where: p.id == ^project_id, select: p.operator_role_template)
+    |> Repo.one()
+    |> is_binary()
+  end
+
+  defp ai_colleague?(_project_id), do: false
 
   defp call_write(%Organization{} = org, before, :enable),
     do: client().triage_set_enabled(org.salix_tenant_id, before.group_id, before.connect_id, true)

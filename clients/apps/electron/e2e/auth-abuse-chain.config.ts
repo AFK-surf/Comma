@@ -1,7 +1,9 @@
 import { defineConfig } from "vitest/config";
+import { nativeCapabilityArtifacts } from "../../../vite/native-capability-artifacts";
 
 // This integration target needs real loopback HTTP and filesystem custody, not the unit IO stand-in or an Electron binary.
 export default defineConfig({
+  plugins: [nativeCapabilityArtifacts()],
   test: {
     environment: "node",
     pool: "forks",

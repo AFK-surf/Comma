@@ -64,7 +64,7 @@ defmodule SalixIM.LarkAPIErrorsTest do
   end
 
   setup do
-    base = BanditServer.serve!(Gateway) <> "/open-apis"
+    base = BanditServer.serve_shared_plug!(Gateway) <> "/open-apis"
 
     previous =
       {SystemsRuntime.get_env(:salix_im, :lark_api_base_url),

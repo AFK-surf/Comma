@@ -20,7 +20,7 @@ defmodule SalixIM.Triage.ClickHousePatrol do
   """
 
   alias SalixIM.Provider.Slack.{ConversationIngress, ThreadRouteOwner, TriageThreadSubscription}
-  alias SalixIM.{ProviderConnects, ProviderReceipts, Triage.ClickHouseReader}
+  alias SalixIM.{ProviderConnects, ProviderReceipts, SlackMessageMirror.Reader}
   alias SalixStore.TriagePatrolScanState
 
   @max_page 200
@@ -32,7 +32,7 @@ defmodule SalixIM.Triage.ClickHousePatrol do
   def scan(authority, cursor, opts \\ [])
 
   def scan(authority, scan_state, opts) when is_map(authority) and is_map(scan_state) do
-    reader = Keyword.get(opts, :reader, ClickHouseReader.impl())
+    reader = Keyword.get(opts, :reader, Reader.impl())
     limit = Keyword.get(opts, :limit, 50)
     cursor_revision = Keyword.get(opts, :cursor_revision)
     overlap_ms = Keyword.get(opts, :overlap_ms, @default_overlap_ms)

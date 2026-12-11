@@ -116,6 +116,9 @@ fn AppModel::set_router_open(self : AppModel, on : Bool) -> Unit {
   let now = signals::untracked(fn() { self.ui.router_open.get() })
   let next = on && signed_in && !on_home
   if now != next {
+    if next {
+      self.router_opened_at.set(signals::untracked(fn() { self.sends_made.get() }))
+    }
     self.ui.router_open.set(next)
   }
   if on && signed_in {

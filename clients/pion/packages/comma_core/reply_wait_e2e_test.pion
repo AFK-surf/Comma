@@ -1,0 +1,201 @@
+// Whether a chat waits on a reply, and when that wait has lasted 150 s (conversationChannel.ts `rebuildState`:
+// `awaitingReply`, `awaitingSince`, `awaitingTimedOut`; `beginLocalReplyWait`, `clearLocalReplyWait`,
+// `deriveAwaitingReply`), end to end through `FakeHost`: a send this device began (a Task's too), the conversation's own
+// word (Home's last message asking the Router), a send that failed, and a person's message sent from another device.
+
+// (what chat `conv` says of its wait now)
+fn rw_wait(h : FakeHost, conv : String) -> ReplyWait {
+  match h.core.chat_view(conv) {
+    Some(v) => v.reply_wait
+    None => {
+      debug_assert(false, "no chat " + conv)
+      panic()
+    }
+  }
+}
+
+// (the client request id of the send under way to `path`)
+fn rw_crid(h : FakeHost, path : String) -> String {
+  let b = match h.find("POST", path) {
+    Some(r) => r.req.body.unwrap_or("")
+    None => ""
+  }
+  let i = b.index_of("\"client_request_id\":\"")
+  if i < 0 { "" } else { let rest = b.slice(i + 21, b.length()); rest.slice(0, rest.index_of("\"")) }
+}
+
+fn rw_s(w : ReplyWait) -> String {
+  match w {
+    ReplyWait::NotAwaited => "not awaited"
+    ReplyWait::Awaited => "awaited"
+    ReplyWait::AwaitedHere => "awaited here"
+    ReplyWait::AwaitTimedOut => "timed out"
+  }
+}
+
+test "reply wait: Home's last message asking the Router, sent elsewhere: awaited, timed out at 150 s with no read" {
+  let h = nt_home([nt_msg("a1", 1, "agent", "Hello"), nt_msg("u2", 2, "user", "Report please")])
+  debug_assert(rw_wait(h, "r_1") == ReplyWait::Awaited, "awaited: \{rw_s(rw_wait(h, "r_1"))}")
+  let sent = h.sent.length()
+  h.advance(149999L)
+  debug_assert(rw_wait(h, "r_1") == ReplyWait::Awaited, "149.999 s: still awaited")
+  let ver = h.core.version_chats()
+  h.advance(1L)
+  debug_assert(rw_wait(h, "r_1") == ReplyWait::AwaitTimedOut, "150 s: timed out")
+  debug_assert(h.core.version_chats() > ver, "the chats said changed at 150 s, so what shows them reads it")
+  debug_assert(h.sent.length() == sent, "the 150 s wake reads nothing")
+  // (the reply comes: no longer awaited)
+  nt_snapshot(h, [nt_msg("a3", 3, "agent", "Report")])
+  debug_assert(rw_wait(h, "r_1") == ReplyWait::NotAwaited, "answered: \{rw_s(rw_wait(h, "r_1"))}")
+}
+
+test "reply wait: a send begun here is awaited from when it began, not when it was taken; its reply ends it" {
+  let h = nt_home([nt_msg("a1", 1, "agent", "History")])
+  debug_assert(rw_wait(h, "r_1") == ReplyWait::NotAwaited, "nothing asked")
+  h.cmd(CoreCmd::SetComposer("r_1", "ping"))
+  h.cmd(CoreCmd::Send("r_1"))
+  debug_assert(rw_wait(h, "r_1") == ReplyWait::AwaitedHere, "sending: awaited")
+  h.advance(10000L)
+  let u2 = nt_msg("u2", 2, "user", "ping", more=",\"client_request_id\":\"" + rw_crid(h, "/v1/comma/groups/g_1/conversations/r_1/messages") + "\"")
+  debug_assert(
+    h.respond("POST", "/v1/comma/groups/g_1/conversations/r_1/messages", 200, "{\"group_id\":\"g_1\",\"id\":\"r_1\",\"title\":\"Comma\",\"status\":\"active\",\"kind\":\"user_chat\",\"accepted_message_id\":\"u2\",\"messages\":[" + u2 + "]}"),
+    "taken 10 s on",
+  )
+  h.advance(139999L)
+  debug_assert(rw_wait(h, "r_1") == ReplyWait::AwaitedHere, "149.999 s after it began: awaited")
+  h.advance(1L)
+  debug_assert(rw_wait(h, "r_1") == ReplyWait::AwaitTimedOut, "150 s after it began, 140 s after it was taken: timed out")
+  // (another send begins the wait anew)
+  h.cmd(CoreCmd::SetComposer("r_1", "again"))
+  h.cmd(CoreCmd::Send("r_1"))
+  debug_assert(rw_wait(h, "r_1") == ReplyWait::AwaitedHere, "a new send: awaited again")
+  let crid = rw_crid(h, "/v1/comma/groups/g_1/conversations/r_1/messages")
+  debug_assert(crid != "", "its request id")
+  let u3 = nt_msg("u3", 3, "user", "again", more=",\"client_request_id\":\"" + crid + "\"")
+  debug_assert(
+    h.respond("POST", "/v1/comma/groups/g_1/conversations/r_1/messages", 200, "{\"group_id\":\"g_1\",\"id\":\"r_1\",\"title\":\"Comma\",\"status\":\"active\",\"kind\":\"user_chat\",\"accepted_message_id\":\"u3\",\"messages\":[" + u2 + "," + u3 + "]}"),
+    "the new send taken",
+  )
+  h.advance(149000L)
+  debug_assert(rw_wait(h, "r_1") == ReplyWait::AwaitedHere, "149 s after the new send: awaited")
+  nt_snapshot(h, [u2, u3, nt_msg("a4", 4, "agent", "pong")])
+  debug_assert(rw_wait(h, "r_1") == ReplyWait::NotAwaited, "a reply: not awaited")
+}
+
+test "reply wait: a send that failed is no longer awaited" {
+  let h = nt_home([nt_msg("a1", 1, "agent", "History")])
+  h.cmd(CoreCmd::SetComposer("r_1", "ping"))
+  h.cmd(CoreCmd::Send("r_1"))
+  debug_assert(rw_wait(h, "r_1") == ReplyWait::AwaitedHere, "sending: awaited")
+  debug_assert(h.respond("POST", "/v1/comma/groups/g_1/conversations/r_1/messages", 403, "{\"error\":{\"code\":\"forbidden\",\"message\":\"no\"}}"), "refused")
+  debug_assert(rw_wait(h, "r_1") == ReplyWait::NotAwaited, "failed: not awaited: \{rw_s(rw_wait(h, "r_1"))}")
+  h.advance(150000L)
+  debug_assert(rw_wait(h, "r_1") == ReplyWait::NotAwaited, "and never timed out")
+}
+
+test "reply wait: in a Task, a send begun here is awaited and times out; the person's message sent from another device is not awaited" {
+  let h = nt_joined([nt_router("r1", 1, "Base")])
+  debug_assert(rw_wait(h, "t9") == ReplyWait::NotAwaited, "nothing asked")
+  // (the person writes from their phone: a Task's conversation itself awaits nothing)
+  nt_task_changed(h, [nt_msg("u2", 2, "user", "From my phone")])
+  debug_assert(rw_wait(h, "t9") == ReplyWait::NotAwaited, "another device's send: not awaited here: \{rw_s(rw_wait(h, "t9"))}")
+  h.advance(150000L)
+  debug_assert(rw_wait(h, "t9") == ReplyWait::NotAwaited, "nor timed out")
+  // (sent here: awaited, as `beginLocalReplyWait` does in a Task too)
+  h.cmd(CoreCmd::SetComposer("t9", "ship it"))
+  h.cmd(CoreCmd::Send("t9"))
+  debug_assert(h.has_request("POST", "/v1/comma/collaborations/g_h/t9/messages"), "written as a member")
+  debug_assert(rw_wait(h, "t9") == ReplyWait::AwaitedHere, "sent here: awaited: \{rw_s(rw_wait(h, "t9"))}")
+  debug_assert(
+    h.respond("POST", "/v1/comma/collaborations/g_h/t9/messages", 200, "{\"group_id\":\"g_h\",\"id\":\"t9\",\"kind\":\"agent_task\",\"status\":\"active\",\"title\":\"Trip\",\"accepted_message_id\":\"u3\",\"messages\":[" + nt_msg("u3", 3, "user", "ship it") + "]}"),
+    "taken",
+  )
+  debug_assert(rw_wait(h, "t9") == ReplyWait::AwaitedHere, "taken: still awaited")
+  h.advance(150000L)
+  debug_assert(rw_wait(h, "t9") == ReplyWait::AwaitTimedOut, "150 s: timed out")
+}
+
+test "reply wait: a Task's history in a send's answer answers nothing; the reply after the ask ends the wait" {
+  let old = nt_router("r1", 1, "History")
+  let h = nt_joined([old])
+  let path = "/v1/comma/collaborations/g_h/t9/messages"
+  h.cmd(CoreCmd::SetComposer("t9", "New ask"))
+  h.cmd(CoreCmd::Send("t9"))
+  let cr = rw_crid(h, path)
+  let ask = nt_msg("u2", 2, "user", "New ask", more=",\"client_request_id\":\"" + cr + "\"")
+  debug_assert(h.respond("POST", path, 200, "{\"group_id\":\"g_h\",\"id\":\"t9\",\"kind\":\"agent_task\",\"status\":\"active\",\"title\":\"Trip\",\"accepted_message_id\":\"u2\",\"messages\":[" + old + "," + ask + "]}"), "taken, its history with it")
+  debug_assert(rw_wait(h, "t9") == ReplyWait::AwaitedHere, "the history answers nothing: \{rw_s(rw_wait(h, "t9"))}")
+  h.advance(150000L)
+  debug_assert(rw_wait(h, "t9") == ReplyWait::AwaitTimedOut, "150 s, no reply: \{rw_s(rw_wait(h, "t9"))}")
+  // (while a reply is awaited the Task's detail is read again after the newest held: the reply comes in that read)
+  debug_assert(h.respond("GET", NT_TASK_DETAIL + "?after_seq=2", 200, nt_detail([nt_router("r3", 3, "Here it is")], after="2")), "the reply read")
+  debug_assert(rw_wait(h, "t9") == ReplyWait::NotAwaited, "the reply after the ask: \{rw_s(rw_wait(h, "t9"))}")
+  // (the history kept, the ask and its reply after it)
+  let ids : Array[String] = []
+  let rows = match h.core.chat_view("t9") {
+    Some(v) => v.rows
+    None => []
+  }
+  for row in rows {
+    match row {
+      ChatRow::Message(msg) => ids.push(msg.message_id)
+      _ => ()
+    }
+  }
+  debug_assert(ids.join(",") == "r1,u2,r3", "the transcript: \{ids.join(",")}")
+}
+
+test "reply wait: an earlier send's answer keeps the newest send's 150 s from when it began" {
+  let h = nt_home([nt_msg("a1", 1, "agent", "History")])
+  let path = "/v1/comma/groups/g_1/conversations/r_1/messages"
+  let issue = fn(s : String) {
+    h.cmd(CoreCmd::SetComposer("r_1", s))
+    h.cmd(CoreCmd::Send("r_1"))
+  }
+  let ack = fn(id : String, seq : Int, body : String) {
+    let cr = rw_crid(h, path)
+    debug_assert(cr != "", "a send under way for \{id}")
+    let row = nt_msg(id, seq, "user", body, more=",\"client_request_id\":\"" + cr + "\"")
+    debug_assert(h.respond("POST", path, 200, "{\"group_id\":\"g_1\",\"id\":\"r_1\",\"kind\":\"user_chat\",\"status\":\"active\",\"title\":\"Router\",\"accepted_message_id\":\"" + id + "\",\"messages\":[" + row + "]}"), "taken")
+  }
+  issue("first")
+  h.advance(1000L)
+  issue("second")
+  h.advance(10000L)
+  ack("u2", 2, "first")
+  h.advance(10000L)
+  ack("u3", 3, "second")
+  h.advance(129999L)
+  debug_assert(rw_wait(h, "r_1") == ReplyWait::AwaitedHere, "149.999 s after the second began: \{rw_s(rw_wait(h, "r_1"))}")
+  h.advance(1L)
+  debug_assert(rw_wait(h, "r_1") == ReplyWait::AwaitTimedOut, "150 s after the second began: \{rw_s(rw_wait(h, "r_1"))}")
+}
+
+// (a Task with history, a new ask sent here and taken, 150 s with no reply)
+fn rw_task_timed_out() -> FakeHost {
+  let old = nt_router("r1", 1, "History")
+  let h = nt_joined([old])
+  let path = "/v1/comma/collaborations/g_h/t9/messages"
+  h.cmd(CoreCmd::SetComposer("t9", "New ask"))
+  h.cmd(CoreCmd::Send("t9"))
+  let cr = rw_crid(h, path)
+  let ask = nt_msg("u2", 2, "user", "New ask", more=",\"client_request_id\":\"" + cr + "\"")
+  debug_assert(h.respond("POST", path, 200, "{\"group_id\":\"g_h\",\"id\":\"t9\",\"kind\":\"agent_task\",\"status\":\"active\",\"title\":\"Trip\",\"accepted_message_id\":\"u2\",\"messages\":[" + old + "," + ask + "]}"), "taken")
+  h.advance(150000L)
+  debug_assert(rw_wait(h, "t9") == ReplyWait::AwaitTimedOut, "150 s, no reply: \{rw_s(rw_wait(h, "t9"))}")
+  h
+}
+
+test "reply wait: a message relayed from a platform after the ask is no reply; the wait goes on" {
+  let h = rw_task_timed_out()
+  let relayed = nt_msg("p3", 3, "agent", "From Slack", more=",\"role_label\":\"delegator\",\"platform_message\":{\"provider\":\"slack\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"From Slack\"}]}")
+  debug_assert(h.respond("GET", NT_TASK_DETAIL + "?after_seq=2", 200, nt_detail([relayed], after="2")), "the relayed message read")
+  debug_assert(rw_wait(h, "t9") == ReplyWait::AwaitTimedOut, "after a relayed message: \{rw_s(rw_wait(h, "t9"))}")
+}
+
+test "reply wait: a message that only records a milestone after the ask is no reply; the wait goes on" {
+  let h = rw_task_timed_out()
+  let milestone = "{\"message_id\":\"ms3\",\"kind\":\"message\",\"actor_type\":\"agent\",\"seq\":3,\"content\":[{\"type\":\"milestone\",\"title\":\"Checked outline\"}]}"
+  debug_assert(h.respond("GET", NT_TASK_DETAIL + "?after_seq=2", 200, nt_detail([milestone], after="2")), "the milestone read")
+  debug_assert(rw_wait(h, "t9") == ReplyWait::AwaitTimedOut, "after a milestone: \{rw_s(rw_wait(h, "t9"))}")
+}

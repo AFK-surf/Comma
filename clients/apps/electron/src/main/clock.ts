@@ -4,12 +4,15 @@
 export interface MainClock {
   /** Milliseconds since the epoch. */
   now(): number;
+  /** Monotonic milliseconds for elapsed-time budgets (immune to wall-clock jumps). */
+  monotonicNowMs?(): number;
   /** Runs `run` once `ms` have passed; the returned function cancels it. A timer never keeps the app alive. */
   setTimer(ms: number, run: () => void): () => void;
 }
 
 export const realMainClock: MainClock = {
   now: () => Date.now(),
+  monotonicNowMs: () => performance.now(),
   setTimer: (ms, run) => {
     const timer = setTimeout(run, ms);
     timer.unref?.();

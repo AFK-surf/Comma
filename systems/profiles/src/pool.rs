@@ -71,14 +71,30 @@ fn yes() -> bool {
 
 /// Whether a Profile serves a model (none: its own default).
 pub fn serves(profile: &Profile, model: Option<&str>) -> bool {
-    let Some(model) = model else { return true };
-    if profile.disabled_models.iter().any(|m| same_model(m, model)) {
-        return false;
+    serves_model(profile, model, None)
+}
+
+/// Whether a Profile serves a request's model: `disabled_models` is matched against the catalog
+/// `model` (and `provider_model` if given), while `profile.models` is matched against
+/// `provider_model` (falling back to `model` when no separate provider id is given).
+pub fn serves_model(profile: &Profile, model: Option<&str>, provider_model: Option<&str>) -> bool {
+    let Some(target) = provider_model.or(model) else {
+        return true;
+    };
+    if let Some(catalog) = model {
+        if profile.disabled_models.iter().any(|m| same_model(m, catalog)) {
+            return false;
+        }
+    }
+    if let Some(pm) = provider_model {
+        if profile.disabled_models.iter().any(|m| same_model(m, pm)) {
+            return false;
+        }
     }
     profile
         .models
         .as_ref()
-        .is_none_or(|listed| listed.iter().any(|m| same_model(m, model)))
+        .is_none_or(|listed| listed.iter().any(|m| same_model(m, target)))
 }
 
 /// Whether a window counts for this model: a window of one model family counts for its models, as `gpt-5` for
@@ -215,7 +231,12 @@ pub fn rank(profiles: &[Profile], request: &Request) -> Result<Vec<String>, Stri
         .enumerate()
         .filter(|(_, p)| request.runtime.is_none_or(|r| runtimes(p).contains(&r)))
         .collect();
-    let mut serving: Vec<(usize, &Profile)> = candidates.iter().copied().filter(|(_, p)| serves(p, model)).collect();
+    let provider_model = request.provider_model.as_deref();
+    let mut serving: Vec<(usize, &Profile)> = candidates
+        .iter()
+        .copied()
+        .filter(|(_, p)| serves_model(p, model, provider_model))
+        .collect();
     if serving.is_empty() {
         if request.strict {
             return Err(format!(
@@ -443,5 +464,17 @@ mod tests {
         let u = urgency(&p, None, NOW);
         assert_eq!((u.crowded, u.soon), (false, false));
         assert_eq!(u.pace, 1.0);
+    }
+
+    #[test]
+    fn rank_matches_listed_against_provider_model_and_disabled_against_catalog_model() {
+        let mut a = profile("a");
+        a.models = Some(vec!["gpt-5.2-chat".into()]);
+        let mut req = request(Some("gpt-5.2-chat-latest"));
+        req.provider_model = Some("gpt-5.2-chat".into());
+        assert_eq!(rank(&[a.clone()], &req).unwrap(), ["a"]);
+
+        a.disabled_models = vec!["gpt-5.2-chat-latest".into()];
+        assert!(rank(&[a], &req).is_err());
     }
 }

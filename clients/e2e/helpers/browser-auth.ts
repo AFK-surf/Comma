@@ -1,4 +1,4 @@
-import { expect, type Page } from "@playwright/test";
+import type { Page } from "@playwright/test";
 import { defaultCommaClientSettings } from "@comma/native-bridge";
 import {
   createE2eSessionProjection,
@@ -163,15 +163,4 @@ export async function recordOnboardingCompleted(
     },
     { defaults: defaultCommaClientSettings, ids: [...userIds] }
   );
-}
-
-/**
- * Closes the web's first-launch intro card the way a user does. For specs
- * that start from legacy renderer stores: recording it up front would write
- * the client settings those stores are migrated into.
- */
-export async function dismissWebIntro(page: Page) {
-  const card = page.getByRole("complementary", { name: "Comma on the web" });
-  await card.getByRole("button", { name: "Close" }).click();
-  await expect(card).toHaveCount(0);
 }

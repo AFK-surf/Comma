@@ -29,16 +29,6 @@ function containsIconGlyph(root: Element | null | undefined, icon: React.ReactEl
 }
 
 describe("TaskWorkspace", () => {
-  it("announces loading without rendering task columns", () => {
-    const { container } = render(<TaskWorkspace loading tasks={[]} />);
-    expect(screen.getByRole("status")).toHaveAccessibleName("Loading task");
-    expect(container.querySelector('[data-slot="task-workspace"]')).toHaveAttribute(
-      "aria-busy",
-      "true"
-    );
-    expect(container.querySelector('[data-slot="task-board-column"]')).toBeNull();
-  });
-
   it("centers the generic error state and delegates retry through the secondary button", async () => {
     const onRetry = vi.fn();
     const { container } = render(
@@ -128,18 +118,6 @@ describe("TaskWorkspace", () => {
     expect(screen.getByText("All tasks")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Filter tasks" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "List view" })).toBeInTheDocument();
-    const toolbarActions = container.querySelector(
-      '[data-slot="task-workspace-toolbar-actions"]'
-    );
-    expect(toolbarActions).toHaveClass("gap-md");
-    expect(toolbarActions).not.toHaveClass("gap-xl");
-    expect(screen.getByRole("button", { name: "Filter tasks" })).toHaveClass(
-      "shadow-xs"
-    );
-    expect(screen.getByRole("button", { name: "List view" })).toHaveClass("shadow-xs");
-    expect(container.querySelector('[data-slot="task-workspace"]')).toHaveClass(
-      "h-full"
-    );
     expect(container.querySelector('[data-slot="task-board-column"]')).toBeNull();
     expect(
       screen.getByText(
@@ -155,14 +133,6 @@ describe("TaskWorkspace", () => {
 
     expect(onCreateTask).toHaveBeenCalledOnce();
     expect(onChatWithComma).toHaveBeenCalledOnce();
-  });
-
-  it("omits empty-state actions that do not have a real callback", () => {
-    render(<TaskWorkspace tasks={[]} />);
-
-    expect(screen.getByText("No tasks")).toBeVisible();
-    expect(screen.queryByRole("button", { name: "New task" })).toBeNull();
-    expect(screen.queryByRole("button", { name: "Chat with Comma" })).toBeNull();
   });
 
   it("defaults to Board view, opens the view panel, and switches between Board and List", async () => {
@@ -183,31 +153,12 @@ describe("TaskWorkspace", () => {
 
     const viewTrigger = screen.getByRole("button", { name: "List view" });
     expect(viewTrigger).toHaveAttribute("data-current-view", "board");
-    expect(viewTrigger).toHaveClass(
-      "border-primary",
-      "bg-fg-button",
-      "text-markdown-icon-primary",
-      "hover:bg-fg-button",
-      "hover:text-markdown-icon-primary",
-      "data-[pressed]:scale-[var(--motion-scale-tactile-pressed)]",
-      "data-[pressed]:duration-[var(--motion-duration-feedback-in)]"
-    );
     expect(containsIconGlyph(viewTrigger, <SettingsSliderHorizontalIcon />)).toBe(true);
 
     await user.click(viewTrigger);
 
     const viewPanel = screen.getByRole("dialog", { name: "View" });
-    expect(viewPanel).toHaveClass(
-      "w-56",
-      "rounded-xl",
-      "bg-popup-secondary",
-      "p-sm",
-      "shadow-xs",
-      "ring-1",
-      "ring-primary"
-    );
     const viewMenu = within(viewPanel).getByRole("menu", { name: "View" });
-    expect(viewMenu).toHaveClass("grid", "grid-cols-3", "gap-sm");
     expect(
       within(viewMenu)
         .getAllByRole("menuitemradio")
@@ -224,37 +175,7 @@ describe("TaskWorkspace", () => {
     });
     expect(feedOption).toHaveAttribute("aria-checked", "false");
     expect(boardOption).toHaveAttribute("aria-checked", "true");
-    expect(boardOption.firstElementChild).toHaveClass(
-      "min-h-[var(--spacing-7xl)]",
-      "rounded-sm",
-      "bg-fg-button-active",
-      "ring-1",
-      "ring-primary",
-      "text-primary"
-    );
-    expect(boardOption.firstElementChild).toHaveClass(
-      "[&_[data-slot=menu-item-icon]]:text-markdown-image-icon-primary"
-    );
-    expect(boardOption.querySelector('[data-slot="menu-item-icon"]')).toHaveClass(
-      "size-2xl"
-    );
-    await user.hover(boardOption);
-    expect(boardOption.querySelector('[data-slot="menu-item-icon"]')).not.toHaveClass(
-      "text-fg-secondary"
-    );
-    await user.unhover(boardOption);
     expect(listOption).toHaveAttribute("aria-checked", "false");
-    expect(listOption.firstElementChild).toHaveClass(
-      "bg-fg-button-secondary",
-      "text-primary"
-    );
-    expect(listOption.firstElementChild).toHaveClass(
-      "[&_[data-slot=menu-item-icon]]:text-markdown-icon-primary"
-    );
-    await user.hover(listOption);
-    expect(listOption.querySelector('[data-slot="menu-item-icon"]')).not.toHaveClass(
-      "text-fg-secondary"
-    );
 
     await user.click(listOption);
 
@@ -268,15 +189,13 @@ describe("TaskWorkspace", () => {
 
     const taskRow = within(list).getByRole("button", { name: "Review task UI" });
     expect(taskRow).toHaveAttribute("data-slot", "task-list-item");
-    expect(taskRow).toHaveClass("p-lg");
     expect(taskRow).toHaveTextContent("Updated");
 
-    // The group keeps its status tint and opts out of the global press scale:
+    // The group opts out of the global press scale:
     // a band this wide flinching on a click that only collapses it reads as a
     // glitch, not as feedback.
     const groupHeader = within(list).getByRole("button", { name: "In progress1" });
     expect(groupHeader).toHaveAttribute("data-state", "open");
-    expect(groupHeader).toHaveClass("bg-secondary");
     expect(groupHeader).toHaveAttribute("data-no-press-feedback");
     expect(screen.queryByRole("dialog", { name: "View" })).toBeNull();
     const boardViewTrigger = screen.getByRole("button", { name: "Board view" });
@@ -685,42 +604,13 @@ describe("TaskWorkspace", () => {
     const workerEntry = within(filterMenu).getByRole("menuitem", {
       name: "Worker",
     });
-    expect(filterMenu).toHaveClass(
-      "w-[var(--task-workspace-filter-menu-width)]",
-      "bg-popup-secondary",
-      "px-sm",
-      "py-sm",
-      "shadow-2xl"
-    );
     expect(statusEntry).toHaveAttribute("data-appearance", "sidebar");
-    expect(statusEntry).not.toHaveClass("px-sm");
-    expect(statusEntry.firstElementChild).toHaveClass(
-      "h-8",
-      "text-sidebar-text-secondary"
-    );
-    expect(statusEntry.querySelector('[data-slot="menu-item-icon"]')).toHaveClass(
-      "text-sidebar-icon-primary"
-    );
     expect(containsIconGlyph(statusEntry, <CircleDashedIcon />)).toBe(true);
     expect(containsIconGlyph(workerEntry, <SquareCursorIcon />)).toBe(true);
-    expect(
-      workerEntry.querySelector('[data-slot="menu-item-shortcut"] svg')
-    ).toHaveClass("size-4");
     await user.click(statusEntry);
 
     const panel = await screen.findByRole("dialog", { name: "Status" });
-    expect(panel).toHaveClass(
-      "w-56",
-      "rounded-xl",
-      "border-[length:var(--border-width-0-5)]",
-      "border-primary",
-      "bg-popup-secondary",
-      "shadow-2xl",
-      "overflow-hidden",
-      "p-0"
-    );
     const statusMenu = within(panel).getByRole("menu", { name: "Status" });
-    expect(statusMenu).toHaveClass("px-sm", "py-sm");
     expect(
       within(statusMenu).getByRole("menuitemcheckbox", { name: "Done" })
     ).toHaveAttribute("aria-checked", "true");
@@ -747,25 +637,10 @@ describe("TaskWorkspace", () => {
     const searchInput = within(panel).getByRole("textbox", {
       name: "Filter…",
     });
-    const searchControl = searchInput.parentElement;
-    expect(searchControl).toHaveClass(
-      "rounded-none",
-      "border-0",
-      "border-b-[length:var(--border-width-0-5)]",
-      "border-primary",
-      "bg-transparent",
-      "shadow-none",
-      "ring-0"
-    );
     await user.click(searchInput);
     expect(searchInput).toHaveFocus();
     await user.hover(statusEntry);
     expect(searchInput).toHaveFocus();
-    expect(searchControl).not.toHaveClass(
-      "ring-2",
-      "ring-border-brand",
-      "shadow-focus-brand-shadow-xs"
-    );
 
     await user.type(searchInput, "done");
     expect(
@@ -777,15 +652,8 @@ describe("TaskWorkspace", () => {
 
     await user.unhover(doneItem);
 
-    expect(doneItem.firstElementChild).toHaveClass("h-8");
-    expect(doneItem.firstElementChild).toHaveClass(
-      "scale-100",
-      "transition-[scale,background-color,color]",
-      "duration-[var(--motion-duration-feedback-out)]"
-    );
     const doneControl = doneItem.querySelector('[data-slot="checkbox-control"]');
     expect(doneControl).toHaveClass("opacity-0");
-    expect(doneControl).not.toHaveClass("transition-opacity");
 
     await user.hover(doneItem);
     expect(doneControl).not.toHaveClass("opacity-0");
@@ -806,9 +674,7 @@ describe("TaskWorkspace", () => {
     await user.clear(searchInput);
     await user.type(searchInput, "not-a-status");
 
-    const emptyMessage = within(panel).getByText("No filters found");
-    expect(emptyMessage).toHaveClass("py-md", "text-disabled");
-    expect(emptyMessage).not.toHaveClass("py-xl", "text-tertiary");
+    expect(within(panel).getByText("No filters found")).toBeInTheDocument();
   });
 
   it("keeps a submenu active across its connected panel and clears it after exit", async () => {

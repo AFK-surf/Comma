@@ -46,7 +46,7 @@ test "senders: a Task's delegator is its Router, its other agent a Worker, anoth
   ]), "user-lin", false)
   debug_assert(home[0].role == "self" && home[1].role == "router", "Home")
   // (the thread's rows never name the Router by its role)
-  let v = comma_core::ChatView::{ conversation_id: "c", group_id: "g", title: "", rows, composer: "", has_older: false, loading: false, loading_older: false, live: false, error: None, history_known: true, reply_to: None, participant_status: None, activity: None }
+  let v = comma_core::ChatView::{ conversation_id: "c", group_id: "g", title: "", rows, composer: "", has_older: false, loading: false, loading_older: false, live: false, error: None, history_known: true, reply_to: None, participant_status: None, sync_warning: "", activity: None, reply_wait: comma_core::ReplyWait::NotAwaited }
   let msgs = thread_of(Some(v))
   debug_assert(msgs[1].from == comma_app_state::ASSISTANT_BRAND_NAME, "the Router by its name: \{msgs[1].from}")
 }
@@ -57,7 +57,7 @@ test "#9: a question_answer block's summary is never a second bubble; the person
     "{\"message_id\":\"a1\",\"kind\":\"message\",\"actor_type\":\"user\",\"user_id\":\"current\",\"content\":[{\"type\":\"text\",\"text\":\"Ship it now.\"},{\"type\":\"question_answer\",\"question_message_id\":\"q1\",\"choice_ids\":[\"now\"],\"summary\":\"Now\"}]}",
     "{\"message_id\":\"s1\",\"kind\":\"message\",\"actor_type\":\"system\",\"content\":[{\"type\":\"question_answer\",\"question_message_id\":\"q1\",\"choice_ids\":[\"now\"],\"summary\":\"Now\"}]}",
   ])
-  let v = comma_core::ChatView::{ conversation_id: "c", group_id: "g", title: "", rows, composer: "", has_older: false, loading: false, loading_older: false, live: false, error: None, history_known: true, reply_to: None, participant_status: None, activity: None }
+  let v = comma_core::ChatView::{ conversation_id: "c", group_id: "g", title: "", rows, composer: "", has_older: false, loading: false, loading_older: false, live: false, error: None, history_known: true, reply_to: None, participant_status: None, sync_warning: "", activity: None, reply_wait: comma_core::ReplyWait::NotAwaited }
   let msgs = thread_of(Some(v))
   let mut summaries = 0
   for m in msgs {
@@ -88,7 +88,7 @@ test "#14: a reply rooted at or answering a hidden Task watch message roots and 
   debug_assert(ss.length() == 3, "the watch notices are no one's rows: \{ss.length()}")
   debug_assert(ss[0].message == "r1" && ss[0].root == "r1", "the brief roots its own thread: \{ss[0].root}")
   debug_assert(ss[1].root == "r1" && ss[2].root == "r1", "the reports root at the brief: \{ss[1].root} \{ss[2].root}")
-  let v = comma_core::ChatView::{ conversation_id: "c", group_id: "g", title: "", rows, composer: "", has_older: false, loading: false, loading_older: false, live: false, error: None, history_known: true, reply_to: None, participant_status: None, activity: None }
+  let v = comma_core::ChatView::{ conversation_id: "c", group_id: "g", title: "", rows, composer: "", has_older: false, loading: false, loading_older: false, live: false, error: None, history_known: true, reply_to: None, participant_status: None, sync_warning: "", activity: None, reply_wait: comma_core::ReplyWait::NotAwaited }
   let links = chat_replies_of_view(v)
   debug_assert(links.length() == 2, "the brief answers nothing shown: \{links.length()}")
   debug_assert(links[0].message == "w1" && links[0].reply_to == "r1" && links[0].thread_root == "r1", "w1 answers the brief")
@@ -100,7 +100,7 @@ test "a station-hosted Task's message files are marked its station's, a Comma Ta
     "{\"message_id\":\"m1\",\"kind\":\"message\",\"actor_type\":\"agent\",\"agent_id\":\"ag-w\",\"content\":[{\"type\":\"file\",\"file_name\":\"clip.mp4\",\"mime_type\":\"video/mp4\"}]}",
   ])
   let view_of = fn(conv : String) {
-    comma_core::ChatView::{ conversation_id: conv, group_id: "g", title: "", rows, composer: "", has_older: false, loading: false, loading_older: false, live: false, error: None, history_known: true, reply_to: None, participant_status: None, activity: None }
+    comma_core::ChatView::{ conversation_id: conv, group_id: "g", title: "", rows, composer: "", has_older: false, loading: false, loading_older: false, live: false, error: None, history_known: true, reply_to: None, participant_status: None, sync_warning: "", activity: None, reply_wait: comma_core::ReplyWait::NotAwaited }
   }
   let station = chat_files_of_view(view_of("station:device1:task1"))
   debug_assert(station.length() == 1 && station[0].hosted, "the station's: no download on its card")

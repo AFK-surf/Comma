@@ -94,10 +94,6 @@ export function menuBarHostDistAppPath(appDir: string) {
   return resolve(sharedMacOSNativeDistDir(appDir), `${menuBarAppName}.app`);
 }
 
-export function menuBarHostExecutablePath(appDir: string) {
-  return resolve(menuBarHostDistAppPath(appDir), "Contents/MacOS", menuBarAppName);
-}
-
 export function fileApplicationsAddonDistPath(appDir: string) {
   return resolve(sharedMacOSNativeDistDir(appDir), fileApplicationsAddonName);
 }
@@ -148,14 +144,6 @@ export function packagedProactiveFileCardHostPath(appBundle: string) {
 
 export function packagedMenuBarHostAppPath(appBundle: string) {
   return resolve(appBundle, "Contents/Resources/native/macos", `${menuBarAppName}.app`);
-}
-
-export function packagedNotificationAuthorizationAddonPath(appBundle: string) {
-  return resolve(
-    appBundle,
-    "Contents/Resources/native/macos",
-    notificationAuthorizationAddonName
-  );
 }
 
 export function packagedComputerUseAppPath(

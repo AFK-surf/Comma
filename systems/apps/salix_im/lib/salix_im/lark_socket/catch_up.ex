@@ -172,7 +172,7 @@ defmodule SalixIM.LarkSocket.CatchUp do
 
     event_sender =
       %{
-        "sender_type" => if(sender["sender_type"] == "app", do: "app", else: "user"),
+        "sender_type" => if(sender["sender_type"] in ["app", "bot"], do: "app", else: "user"),
         "sender_id" => %{"open_id" => to_string(sender["id"] || "")}
       }
       |> put_non_empty("tenant_key", sender_tenant)

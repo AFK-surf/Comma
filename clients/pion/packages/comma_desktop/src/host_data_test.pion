@@ -1,0 +1,48 @@
+// An inheriting build's data folder (host_data.pion), on scripted folders.
+
+test "inheriting build: its data folder made and written to before the host is asked; kept only where the host settled on it, else no browser data and it is said" {
+  let wanted = "C:\\L\\Comma\\surf.comma.desktop.staging\\staging\\host"
+  let asked : Array[String] = []
+  let installs = ["C:\\L\\surf.comma.desktop.staging\\current", "C:\\L\\surf.comma.desktop.staging"]
+  let ports = fn(ready : Bool, root : String) -> HostDataPorts {
+    HostDataPorts::{
+      root: fn() {
+        asked.push("root")
+        root
+      },
+      ready: fn(p : String) {
+        asked.push("ready " + p)
+        ready
+      },
+    }
+  }
+  // (the folder cannot be made or written to)
+  let failed = host_data_start(wanted, installs, ports(false, wanted))
+  debug_assert(!failed.keep && failed.notice && failed.said.contains("could not be made"), "no browser data, said on the log and the screen")
+  debug_assert(asked == ["ready " + wanted], "the host never asked before the folder is ready")
+  // (made, but the host settled on its default: the Electron app's install folder)
+  let elsewhere = host_data_start(wanted, installs, ports(true, "C:\\L\\surf.comma.desktop.staging"))
+  debug_assert(!elsewhere.keep && elsewhere.notice && elsewhere.said.contains("another folder"), "the host elsewhere: no browser data, said")
+  let none = host_data_start(wanted, installs, ports(true, ""))
+  debug_assert(!none.keep && none.notice, "the host with no folder: no browser data, said")
+  // (its folder in use, whatever the case and separators the host gives it in)
+  let ok = host_data_start(wanted, installs, ports(true, "c:/L/Comma/surf.comma.desktop.staging/staging/host/"))
+  debug_assert(ok.keep && !ok.notice && ok.said == "", "its folder in use: browser data kept, nothing said")
+  // (a folder with letters past ASCII: the host's to take or not; the same folder whatever its length in bytes)
+  let wide = "C:\\Users\\林晓明的工作电脑账户名字很长很长很长很长很长很长\\AppData\\Local\\Comma\\surf.comma.desktop.staging\\staging\\host"
+  let w = host_data_start(wide, installs, ports(true, wide))
+  debug_assert(w.keep && !w.notice, "a long non-ASCII folder the host took: kept")
+  let unnamed = host_data_start("", installs, ports(true, wanted))
+  debug_assert(!unnamed.keep && unnamed.notice, "no folder named: no browser data, said")
+  debug_assert(same_folder("C:\\A\\b\\", "c:/a/B") && !same_folder("C:\\A", "C:\\AB") && !same_folder("", ""), "the same folder, whatever the case and separators")
+  // (the environment's %LOCALAPPDATA% set to the install folder: the folder named lies in it; never made, nothing kept)
+  let inside = "C:\\L\\surf.comma.desktop.staging\\Comma\\surf.comma.desktop.staging\\staging\\host"
+  let before = asked.length()
+  let ins = host_data_start(inside, installs, ports(true, inside))
+  debug_assert(!ins.keep && ins.notice && ins.said.contains("install folder"), "in the install folder: no browser data, said")
+  debug_assert(asked.length() == before, "neither made nor the host asked")
+  // (the host settled on a folder in the install folder though the one named is not)
+  let host_in = host_data_start(wanted, ["C:\\L\\Comma"], ports(true, wanted))
+  debug_assert(!host_in.keep && host_in.notice, "the host's folder in an install folder: no browser data")
+  debug_assert(folder_inside("C:/L/X/y", "c:\\l\\x\\") && folder_inside("C:\\L\\X", "C:\\L\\X") && !folder_inside("C:\\L\\XY", "C:\\L\\X"), "inside, whatever the case and separators")
+}

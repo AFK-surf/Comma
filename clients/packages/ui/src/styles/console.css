@@ -1,0 +1,39 @@
+/* Shared console primitives for BFT and Admin apps. */
+
+:root {
+  --console-line: #ececef;
+}
+
+.cmft-step-actions {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.cmft-header-actions {
+  align-items: center;
+  display: flex;
+  gap: 8px;
+}
+
+.bft-always-on-row + .bft-always-on-row {
+  border-top: 1px solid var(--console-line);
+}
+
+.admin-row-link {
+  cursor: pointer;
+}
+
+.compute-command-actions,
+.cmft-active-card-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.cmft-drawer-account-main .cmft-brand-icon,
+.cmft-drawer-account-main .cmft-brand-fallback,
+.cmft-ws-identity .cmft-runtime-meta {
+  margin-top: 2px;
+}

@@ -11,7 +11,8 @@ import "comma_tls"
 import "json"
 
 extern "C" fn comma_proc_pid() -> Int
-extern "C" fn comma_proc_spawn(exe : Ptr, argv_nul : Ptr, argc : Int, env_nul : Ptr, envc : Int, cwd : Ptr) -> Int
+extern "C" fn comma_proc_uid() -> Int
+extern "C" fn comma_proc_spawn(exe : Ptr, argv_nul : Ptr, argc : Int, env_nul : Ptr, envc : Int, cwd : Ptr, out_log : Ptr) -> Int
 extern "C" fn comma_proc_poll(h : Int, out_exit_code : Ptr) -> Int
 extern "C" fn comma_proc_signal(h : Int, force : Int) -> Int
 extern "C" fn comma_proc_close(h : Int) -> Unit
@@ -21,10 +22,46 @@ extern "C" fn comma_fs_exists(path : Ptr) -> Int
 extern "C" fn comma_fs_size(path : Ptr) -> Int64
 extern "C" fn comma_fs_read_file(path : Ptr, out_len : Ptr) -> Ptr
 extern "C" fn comma_fs_rename(src : Ptr, dst : Ptr) -> Int
+extern "C" fn comma_fs_rename_dir(src : Ptr, dst : Ptr) -> Int
+extern "C" fn comma_fs_write_journal(path : Ptr, data : Ptr, len : Int, mode_0600 : Int, retries : Int) -> Int
+extern "C" fn comma_fs_last_error_stage() -> Int
+extern "C" fn comma_fs_last_error_code() -> Int
+extern "C" fn comma_fs_kind(path : Ptr, out_vol : Ptr, out_id : Ptr) -> Int
+extern "C" fn comma_fs_try_lock(path : Ptr) -> Int64
+extern "C" fn comma_fs_unlock(h : Int64) -> Unit
+extern "C" fn comma_fs_copy_mtime(from : Ptr, to : Ptr) -> Int
+extern "C" fn comma_fs_rmdir_empty(path : Ptr) -> Int
 extern "C" fn comma_fs_list_dir(dir : Ptr, out_len : Ptr) -> Ptr
+extern "C" fn comma_fs_list_dir_whole(dir : Ptr, out_len : Ptr) -> Ptr
 extern "C" fn comma_fs_chmod_exec(path : Ptr) -> Int
 extern "C" fn comma_clock_now_ms() -> Int64
 extern "C" fn comma_sleep_ms(ms : Int) -> Unit
+
+///| An exclusive lock on the file at `path` (comma_fs_try_lock): Some(handle) held, None another holds it, Err the file
+/// does not open.
+pub fn ls_fs_try_lock(path : String) -> Result[Option[Int64], String] {
+  let h = comma_fs_try_lock(path.as_cstr())
+  let _ = path.length()
+  if h > 0L { Ok(Some(h)) } else if h == 0L { Ok(None) } else { Err("the lock file does not open") }
+}
+
+pub fn ls_fs_unlock(h : Int64) -> Unit {
+  comma_fs_unlock(h)
+}
+
+///| Gives the file at `to` the modification time of the one at `from` (tests).
+pub fn ls_fs_copy_mtime(from : String, to : String) -> Bool {
+  let rc = comma_fs_copy_mtime(from.as_cstr(), to.as_cstr())
+  let _ = from.length() + to.length()
+  rc == 0
+}
+
+///| Removes the directory at `path` only if it is empty (comma_fs_rmdir_empty).
+pub fn ls_fs_rmdir_empty(path : String) -> Bool {
+  let rc = comma_fs_rmdir_empty(path.as_cstr())
+  let _ = path.length()
+  rc == 0
+}
 
 pub fn ls_fs_exists(path : String) -> Bool {
   let rc = comma_fs_exists(path.as_cstr())
@@ -67,10 +104,51 @@ pub fn ls_fs_rename(src : String, dst : String) -> Bool {
   rc == 0
 }
 
+///| A folder moved to `dst` only where nothing is there (never replacing it): 0 moved, else the system's error code
+/// (Windows' GetLastError, elsewhere errno; -1 a bad argument).
+pub fn ls_fs_rename_dir(src : String, dst : String) -> Int {
+  let rc = comma_fs_rename_dir(src.as_cstr(), dst.as_cstr())
+  let _ = src.length()
+  let _ = dst.length()
+  rc
+}
+
 pub fn ls_fs_remove(path : String) -> Bool {
   let rc = comma_browser_unlink(path.as_cstr())
   let _ = path.length()
   rc == 0
+}
+
+///| The names in `dir`, all of them, or None when they cannot all be read (comma_fs_list_dir_whole): an empty
+/// directory is Some([]), never the same as one that does not list.
+pub fn ls_fs_list_dir_whole(dir : String) -> Option[Array[String]] {
+  let out_len = ptr_alloc(8L)
+  ptr_write_i64(out_len, 0L, 0L)
+  let p = comma_fs_list_dir_whole(dir.as_cstr(), out_len)
+  let _ = dir.length()
+  let n = ptr_read_i64(out_len, 0L)
+  ptr_free(out_len)
+  if ptr_is_null(p) {
+    return None
+  }
+  let raw = if n > 0L { bytes_from_ptr(p, n.to_int()) } else { Bytes::new(0) }
+  ptr_free(p)
+  let out : Array[String] = []
+  let mut start = 0
+  for i in 0..<raw.length() {
+    if raw[i].to_int() == 0 {
+      let name = Bytes::new(i - start)
+      for j in 0..<(i - start) {
+        name[j] = raw[start + j]
+      }
+      out.push(name.to_string())
+      start = i + 1
+    }
+  }
+  if start != raw.length() {
+    return None
+  }
+  Some(out)
 }
 
 pub fn ls_fs_list_dir(dir : String) -> Array[String] {
@@ -122,6 +200,21 @@ pub let LOCAL_STATION_BACKOFF_MIN_MS : Int64 = 1000L
 pub let LOCAL_STATION_BACKOFF_MAX_MS : Int64 = 30000L
 pub let LOCAL_STATION_STABLE_RUN_MS : Int64 = 60000L
 pub let LOCAL_STATION_STOP_GRACE_MS : Int64 = 25000L
+/// A station held by another (HELD) within this long of this app's first start is the previous app's, still ending
+/// (an update's restart, a quit cut short): tried again, at most LOCAL_STATION_HELD_RETRIES times, with the usual
+/// back-off. Later, or past that, HELD means another app runs the data directory: this one starts none (Electron's).
+///
+/// The previous app's launcher checks its parent every 2 s, then asks Node to stop and forces it after 30 s, and lets
+/// the lock go only as it ends (systems/station/native/launcher run_windows.rs, lifecycle.rs): about 32 s before it
+/// even forces Node. So the tries back off at most LOCAL_STATION_HELD_BACKOFF_MAX_MS (1, 2, 4, 8, 16, 16, 16, 16 s),
+/// each counted from the tick that saw the last launcher end and made at a later tick (2 s apart): at most
+/// LOCAL_STATION_HELD_RETRIES of them, the window counted from this app's first start; with 2 s ticks they fall near 4,
+/// 8, 14, 24, 42 s and on, several after 32 s. These are bounds, not the times they are made.
+pub let LOCAL_STATION_HELD_RETRY_WINDOW_MS : Int64 = 90000L
+pub let LOCAL_STATION_HELD_RETRIES : Int = 8
+pub let LOCAL_STATION_HELD_BACKOFF_MAX_MS : Int64 = 16000L
+/// `LocalStation::unavailable` once the HELD tries are spent: another Comma uses this computer's station directory.
+pub let LOCAL_STATION_TAKEN : String = "local_station_taken"
 
 pub fn fs_mkdir_private(path : String) -> Bool {
   let rc = comma_fs_mkdir_private(path.as_cstr())
@@ -136,6 +229,23 @@ pub fn fs_write_atomic(path : String, content : String, mode_0600~ : Bool = true
   let _ = path.length()
   let _ = raw.length()
   rc == 0
+}
+
+///| `fs_write_atomic` for a journal: on Windows, its putting in place tried `retries` more times (5 at most), 200 ms
+/// apart, while a reader that did not share deletion holds the file (an antivirus, an indexer, a script reading it).
+pub fn fs_write_journal(path : String, content : String, retries~ : Int = 5) -> Bool {
+  let bytes = content.to_bytes()
+  let raw = bytes.to_string()
+  let rc = comma_fs_write_journal(path.as_cstr(), raw.as_cstr(), bytes.length(), 1, if retries > 5 { 5 } else { retries })
+  let _ = path.length()
+  let _ = raw.length()
+  rc == 0
+}
+
+///| This thread's last failed atomic write: (stage, the system's error code): stage 1 the temporary file made, 2 written,
+/// 3 put in place; (0, 0) none.
+pub fn fs_last_write_error() -> (Int, Int) {
+  (comma_fs_last_error_stage(), comma_fs_last_error_code())
 }
 
 fn pack_nul_strings(items : Array[String]) -> Bytes {
@@ -185,6 +295,18 @@ fn augmented_station_path(w : World, os : DesktopOs) -> String {
 }
 
 ///|
+/// The station release's directory in the package (`resources` its resources): an inheriting Windows build keeps it
+/// where the Electron app did (connector.ts:591, `resources\native\station`), so its programs keep the paths Windows
+/// Firewall knows them by (`package-win.ps1` lays it there); every other build has it in `resources` itself.
+pub fn packaged_station_dir(resources : String, os : DesktopOs, inherit : Bool) -> String {
+  if inherit && os == DesktopOs::Windows {
+    resources + "\\native\\station"
+  } else {
+    resources
+  }
+}
+
+///|
 /// Bundled `comma-station` binary path under `app_dir` (`station.ts`).
 pub fn local_station_binary_path(app_dir : String, os : DesktopOs) -> String {
   if os == DesktopOs::Windows {
@@ -209,6 +331,20 @@ pub struct LocalStation {
   pub mut stopped : Bool
   pub mut stop_sent_ms : Int64
   pub mut restarts : Int
+  /// When this app first tried to start it, on the monotonic clock (`mono`; -1 before): the start of the HELD window.
+  pub mut first_start_mono : Int64
+  /// HELD retries made (counted as each is made, not as it is scheduled)
+  pub mut held_retries : Int
+  /// The next start scheduled is a HELD retry: the window and the count are checked again as it is made.
+  pub mut held_retry_due : Bool
+  /// Why this app runs no station after all its tries ("" while it may): what Settings › Devices says.
+  pub mut unavailable : String
+  /// The monotonic clock in ms (tests set their own).
+  pub mut mono : () -> Int64
+  /// Whether the app is quitting (its Shutdown may still be queued behind a slow command): no launcher started then
+  pub mut quit_asked : () -> Bool
+  /// Where every start that does not happen, and every end, is said (the app's log; tests keep it).
+  pub mut log : (String) -> Unit
 }
 
 pub fn LocalStation::new(app_dir : String, data_dir : String, os : DesktopOs, bin_override~ : String = "") -> LocalStation {
@@ -225,7 +361,62 @@ pub fn LocalStation::new(app_dir : String, data_dir : String, os : DesktopOs, bi
     stopped: false,
     stop_sent_ms: 0L,
     restarts: 0,
+    first_start_mono: -1L,
+    held_retries: 0,
+    held_retry_due: false,
+    unavailable: "",
+    mono: fn() { clock_monotonic_us() / 1000L },
+    quit_asked: fn() { false },
+    log: fn(_ : String) { () },
   }
+}
+
+/// The launcher's own output, as Electron keeps it (`station.ts`: `<data>/station.log`).
+pub fn local_station_log_path(data_dir : String, os : DesktopOs) -> String {
+  if os == DesktopOs::Windows { data_dir + "\\station.log" } else { data_dir + "/station.log" }
+}
+
+/// The launcher's last line in its log (what it said as it ended: the HELD reason, for one), "" if none or too big.
+fn LocalStation::last_said(self : LocalStation) -> String {
+  let path = local_station_log_path(self.data_dir, self.os)
+  if ls_fs_size(path) > 1048576L {
+    return ""
+  }
+  match ls_fs_read_text(path) {
+    Some(text) => {
+      let mut last = ""
+      for raw in text.split("\n") {
+        let line = raw.trim()
+        if line != "" {
+          last = line
+        }
+      }
+      last
+    }
+    None => ""
+  }
+}
+
+/// Whether a HELD retry may be made now: within the window after this app's first start, and tries left.
+fn LocalStation::held_retry_allowed(self : LocalStation) -> Bool {
+  (self.mono)() - self.first_start_mono < LOCAL_STATION_HELD_RETRY_WINDOW_MS && self.held_retries < LOCAL_STATION_HELD_RETRIES
+}
+
+/// HELD past the window or the tries: another app runs the directory; this one starts none, says so, and says why
+/// to Settings › Devices (`unavailable`).
+fn LocalStation::give_up_held(self : LocalStation) -> Unit {
+  self.held = true
+  self.unavailable = LOCAL_STATION_TAKEN
+  (self.log)("station: another station runs " + self.data_dir + "; this app does not start one (" + self.held_retries.to_string() + " tries made); the launcher said: " + self.last_said())
+}
+
+/// After a start that did not happen: the next try after the back-off, which then doubles (Electron's on a spawn error).
+fn LocalStation::retry_later(self : LocalStation, now_ms : Int64, max~ : Int64 = LOCAL_STATION_BACKOFF_MAX_MS) -> Int64 {
+  let wait = if self.backoff_ms > max { max } else { self.backoff_ms }
+  self.next_start_ms = now_ms + wait
+  let next_bo = wait * 2L
+  self.backoff_ms = if next_bo > max { max } else { next_bo }
+  wait
 }
 
 pub fn LocalStation::running(self : LocalStation) -> Bool {
@@ -233,11 +424,16 @@ pub fn LocalStation::running(self : LocalStation) -> Bool {
 }
 
 pub fn LocalStation::start(self : LocalStation, now_ms : Int64, path_env~ : String = "/usr/local/bin:/usr/bin:/bin") -> Bool {
-  if self.stopped || self.held || self.handle > 0 {
+  if self.stopped || self.held || self.handle > 0 || (self.quit_asked)() {
     return self.handle > 0
+  }
+  if self.first_start_mono < 0L {
+    self.first_start_mono = (self.mono)()
   }
   let bin = if self.bin_override != "" { self.bin_override } else { local_station_binary_path(self.app_dir, self.os) }
   if bin == "" || !ls_fs_exists(bin) {
+    let wait = self.retry_later(now_ms)
+    (self.log)("station: not started: no launcher at " + bin + "; trying again in " + wait.to_string() + " ms")
     return false
   }
   let _ = fs_mkdir_private(self.data_dir)
@@ -251,12 +447,16 @@ pub fn LocalStation::start(self : LocalStation, now_ms : Int64, path_env~ : Stri
   let env_b = pack_nul_strings(envs)
   let argv_s = argv_b.to_string()
   let env_s = env_b.to_string()
-  let h = comma_proc_spawn(bin.as_cstr(), argv_s.as_cstr(), args.length(), env_s.as_cstr(), envs.length(), self.data_dir.as_cstr())
+  let log_path = local_station_log_path(self.data_dir, self.os)
+  let h = comma_proc_spawn(bin.as_cstr(), argv_s.as_cstr(), args.length(), env_s.as_cstr(), envs.length(), self.data_dir.as_cstr(), log_path.as_cstr())
   let _ = bin.length()
   let _ = argv_s.length()
   let _ = env_s.length()
   let _ = self.data_dir.length()
+  let _ = log_path.length()
   if h <= 0 {
+    let wait = self.retry_later(now_ms)
+    (self.log)("station: not started: " + bin + " did not run; trying again in " + wait.to_string() + " ms")
     return false
   }
   self.handle = h
@@ -287,20 +487,36 @@ pub fn LocalStation::poll_and_supervise(self : LocalStation, now_ms : Int64, pat
       return Some(code)
     }
     if code == LOCAL_STATION_HELD_EXIT_CODE {
-      self.held = true
+      // (the previous app's station, still ending, within the window: a retry scheduled, the launcher started again and
+      // nothing else; otherwise another app's: none)
+      if self.held_retry_allowed() {
+        let wait = self.retry_later(now_ms, max=LOCAL_STATION_HELD_BACKOFF_MAX_MS)
+        self.held_retry_due = true
+        (self.log)("station: another station runs " + self.data_dir + " (the previous app's, ending?); trying again in " + wait.to_string() + " ms (try " + (self.held_retries + 1).to_string() + " of " + LOCAL_STATION_HELD_RETRIES.to_string() + "); the launcher said: " + self.last_said())
+        return Some(code)
+      }
+      self.give_up_held()
       return Some(code)
     }
     let lived = now_ms - self.started_at_ms
     if lived >= LOCAL_STATION_STABLE_RUN_MS {
       self.backoff_ms = LOCAL_STATION_BACKOFF_MIN_MS
     }
-    self.next_start_ms = now_ms + self.backoff_ms
-    let next_bo = self.backoff_ms * 2L
-    self.backoff_ms = if next_bo > LOCAL_STATION_BACKOFF_MAX_MS { LOCAL_STATION_BACKOFF_MAX_MS } else { next_bo }
+    let wait = self.retry_later(now_ms)
+    (self.log)("station: the station ended (code " + code.to_string() + "); starting it again in " + wait.to_string() + " ms")
     return Some(code)
   }
   if !self.stopped && !self.held && self.next_start_ms > 0L && now_ms >= self.next_start_ms {
     self.next_start_ms = 0L
+    if self.held_retry_due {
+      // (the window and the count as the retry is made, not as it was scheduled)
+      self.held_retry_due = false
+      if !self.held_retry_allowed() {
+        self.give_up_held()
+        return None
+      }
+      self.held_retries = self.held_retries + 1
+    }
     if self.start(now_ms, path_env=path_env) {
       self.restarts = self.restarts + 1
     }
@@ -841,4 +1057,86 @@ pub fn local_models_feed_for_workspace(
     action_error: "",
     runtimes: [].to_imm(),
   }
+}
+
+///| What is at `path`, a link never followed (comma_fs_kind): "none", "dir", "other" (a link, a junction, a device),
+/// "unknown" (it could not be told), or "file:<volume>:<number>" for a plain file: that file's identity, which a rename
+/// keeps and a new file by the same name does not have.
+pub fn ls_fs_kind(path : String) -> String {
+  let vol = ptr_alloc(8L)
+  let id = ptr_alloc(8L)
+  let k = comma_fs_kind(path.as_cstr(), vol, id)
+  let _ = path.length()
+  let said = match k {
+    1 => "file:" + ptr_read_i64(vol, 0L).to_string() + ":" + ptr_read_i64(id, 0L).to_string()
+    2 => "dir"
+    3 => "other"
+    0 => "none"
+    _ => "unknown"
+  }
+  ptr_free(vol)
+  ptr_free(id)
+  said
+}
+
+extern "C" fn comma_user_home(out_len : Ptr) -> Ptr
+
+///|
+/// The person's home as the system's account says it (`comma_user_home`: `SHGetKnownFolderPath(FOLDERID_Profile)` on
+/// Windows, the user database elsewhere); "" where it names none.
+pub fn system_user_home() -> String {
+  let lb = ptr_alloc(8L)
+  ptr_write_i64(lb, 0L, -1L)
+  let p = comma_user_home(lb)
+  let n = ptr_read_i64(lb, 0L)
+  ptr_free(lb)
+  if ptr_is_null(p) || n <= 0L {
+    return ""
+  }
+  let s = bytes_from_ptr(p, n.to_int()).to_string()
+  comma_browser_free(p)
+  s
+}
+
+///|
+/// The person's home, as Electron's `app.getPath("home")` (Chromium's `DIR_HOME`) has it: on Windows and macOS the
+/// system's (`SHGetFolderPath(CSIDL_PROFILE)`; `NSHomeDirectory`, which does not read `HOME`), on Linux `HOME`, then
+/// the user database. Only an absolute path counts. "" where none does: where Chromium then takes the temporary folder,
+/// this app makes no connection (`StationEv::ConnectorBlocked`).
+pub fn pick_user_home(os : DesktopOs, home_env : String, system : () -> String) -> String {
+  match os {
+    DesktopOs::Windows => {
+      let sys = system()
+      if windows_absolute(sys) { sys } else { "" }
+    }
+    DesktopOs::MacOS => {
+      let sys = system()
+      if sys.starts_with("/") { sys } else { "" }
+    }
+    _ =>
+      if home_env.starts_with("/") {
+        home_env
+      } else {
+        let sys = system()
+        if sys.starts_with("/") { sys } else { "" }
+      }
+  }
+}
+
+// (a drive's root path `X:\…` or `X:/…`, or a UNC path `\\server\…`)
+fn windows_absolute(p : String) -> Bool {
+  if p.starts_with("\\\\") {
+    return p.length() > 2
+  }
+  if p.length() < 3 {
+    return false
+  }
+  let c = p.code_unit_at(0)
+  let letter = (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A)
+  letter && p.code_unit_at(1) == 0x3A && (p.code_unit_at(2) == 0x5C || p.code_unit_at(2) == 0x2F)
+}
+
+///| The person's home on this computer (`pick_user_home`).
+pub fn user_home(w : World) -> String {
+  pick_user_home(desktop_os(), env_get(w, "HOME").unwrap_or(""), system_user_home)
 }

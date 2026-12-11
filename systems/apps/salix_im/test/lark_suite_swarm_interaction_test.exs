@@ -93,15 +93,17 @@ defmodule SalixIM.LarkSuiteSwarmInteractionTest do
     SalixAgent.TestSupport.stop_all_agents()
     prev_backend = SystemsRuntime.get_env(:salix_store, :s3_backend)
     prev_cmd_exec = SystemsRuntime.get_env(:salix_im, :control_command_execution)
+    prev_delivery = SystemsRuntime.get_env(:salix_im, :agent_delivery_mod)
     SystemsRuntime.put_env(:salix_store, :s3_backend, SalixStore.S3.Fake)
     SystemsRuntime.put_env(:salix_im, :control_command_execution, :sync)
+    SystemsRuntime.put_env(:salix_im, :agent_delivery_mod, SalixIM.TestSupport.NoopAgentDelivery)
 
     prev_api = {
       SystemsRuntime.get_env(:salix_im, :feishu_api_base_url),
       SystemsRuntime.get_env(:salix_im, :lark_api_base_url)
     }
 
-    api_base = BanditServer.serve!(API, SystemsRuntime.Proc.self()) <> "/open-apis"
+    api_base = BanditServer.serve_plug!(API, SystemsRuntime.Proc.self()) <> "/open-apis"
     SystemsRuntime.put_env(:salix_im, :feishu_api_base_url, api_base)
     SystemsRuntime.put_env(:salix_im, :lark_api_base_url, api_base)
     SalixIM.Provider.Feishu.API.reset_token_cache()
@@ -110,7 +112,7 @@ defmodule SalixIM.LarkSuiteSwarmInteractionTest do
     :ok = SalixStore.S3.Fake.reset()
 
     Repo.query!(
-      "TRUNCATE lark_suite_triage_sources, lark_suite_triage_chats, lark_suite_triage_batches"
+      "WITH _b AS (DELETE FROM lark_suite_triage_batches), _c AS (DELETE FROM lark_suite_triage_chats) DELETE FROM lark_suite_triage_sources"
     )
 
     on_exit(fn ->
@@ -127,6 +129,11 @@ defmodule SalixIM.LarkSuiteSwarmInteractionTest do
       case prev_cmd_exec do
         nil -> SystemsRuntime.delete_env(:salix_im, :control_command_execution)
         value -> SystemsRuntime.put_env(:salix_im, :control_command_execution, value)
+      end
+
+      case prev_delivery do
+        nil -> SystemsRuntime.delete_env(:salix_im, :agent_delivery_mod)
+        value -> SystemsRuntime.put_env(:salix_im, :agent_delivery_mod, value)
       end
     end)
 
@@ -557,6 +564,69 @@ defmodule SalixIM.LarkSuiteSwarmInteractionTest do
       assert origin["source_actor_type"] == "provider_system"
       assert origin["provider_context"]["app_authored"] == true
       refute Map.has_key?(origin, "principal_ref")
+    end
+
+    test "#{provider}: a real-time sender_type bot event is a peer bot: app_authored, blocked in a left thread, own echo dropped",
+         ctx do
+      connect = ctx.connects[@provider]
+      # `im.message.receive_v1` names a bot sender "bot" with open_id and
+      # union_id only; REST message items name it "app".
+      bot_sender = %{"open_id" => @peer_bot, "union_id" => "on_bot_peer"}
+
+      assert {:ok, ack} =
+               deliver(
+                 @provider,
+                 connect,
+                 envelope("om_bot_type_cmd",
+                   sender_id: bot_sender,
+                   sender_type: "bot",
+                   text: "@_user_1 <salix-command>status</salix-command>",
+                   mentions: [self_mention()]
+                 )
+               )
+
+      refute ack["status"] == "command" or ack[:status] == "command"
+      assert [input] = router_inputs(ctx.group_id, @provider, connect, "om_bot_type_cmd")
+      origin = get_in(input, ["agent_input", :trusted_origin])
+      assert origin["source_actor_type"] == "provider_system"
+      assert origin["provider_context"]["app_authored"] == true
+      refute Map.has_key?(origin, "principal_ref")
+
+      thread_id = "omt_bot_type_left_#{@provider}"
+      assert :ok = join_thread(@provider, connect, @chat, thread_id)
+      assert :ok = leave_thread(@provider, connect, @chat, thread_id)
+
+      assert {:ok, _ack} =
+               deliver(
+                 @provider,
+                 connect,
+                 envelope("om_bot_type_pull_back",
+                   thread_id: thread_id,
+                   sender_id: bot_sender,
+                   sender_type: "bot",
+                   text: "@_user_1 come back",
+                   mentions: [self_mention()]
+                 )
+               )
+
+      assert router_inputs(ctx.group_id, @provider, connect, "om_bot_type_pull_back") == []
+      refute "om_bot_type_pull_back" in triage_message_ids()
+      assert thread_status(@provider, connect, @chat, thread_id) == :left
+
+      _ =
+        deliver(
+          @provider,
+          connect,
+          envelope("om_bot_type_echo",
+            sender_id: %{"open_id" => @bot, "union_id" => "on_bot_self"},
+            sender_type: "bot",
+            text: "@_user_1 echo",
+            mentions: [self_mention()]
+          )
+        )
+
+      assert router_inputs(ctx.group_id, @provider, connect, "om_bot_type_echo") == []
+      refute "om_bot_type_echo" in triage_message_ids()
     end
 
     test "#{provider}: peer bot with app_id only (no open_id) delivers with sender_app_id attribution",

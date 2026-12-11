@@ -140,7 +140,7 @@ export class FakeSession implements AgentSession {
 }
 
 export class FakeDriver implements AgentDriver {
-  readonly kind: "claude" | "codex";
+  readonly kind: "claude" | "codex" | "dsh";
   sessions: FakeSession[] = [];
   /// Runtime session ids that resume fails for.
   unresumable = new Set<string>();
@@ -152,7 +152,7 @@ export class FakeDriver implements AgentDriver {
   /// Whether its sessions are given browser tools (AgentDriver.browser).
   browserTools = false;
 
-  constructor(kind: "claude" | "codex") {
+  constructor(kind: "claude" | "codex" | "dsh") {
     this.kind = kind;
   }
   runtime() {
@@ -212,7 +212,7 @@ export const reply = (to: InboundMessage, ts: string, text: string, over: Partia
   ...over,
 });
 
-export type Setup = { maxNudges?: number; maxWarmClaude?: number; warmMinutes?: number; teamRequireMention?: boolean; link?: boolean; cold?: ColdStorage; clock?: Clock.Clock; eligible?: HubOptions["eligible"] };
+export type Setup = { maxNudges?: number; maxWarmClaude?: number; warmMinutes?: number; teamRequireMention?: boolean; link?: boolean; dsh?: boolean; cold?: ColdStorage; clock?: Clock.Clock; eligible?: HubOptions["eligible"] };
 
 /// A TestClock for a rig (its hub's, its store's, its sessions'): `adjust(ms)` moves it on, and what was due by then runs.
 /// `asked()` counts the waits begun on it; `begun(n)` resolves once `n` have, each then sleeping on it (an adjust
@@ -249,6 +249,8 @@ export class Rig {
   teamChat = new FakeChat("UTEAM");
   claude = new FakeDriver("claude");
   codex = new FakeDriver("codex");
+  /// DeepSeek Harness: a profile and a driver only for a rig set up with `dsh`.
+  dsh = new FakeDriver("dsh");
   hub: Hub;
   clock: Clock.Clock | undefined;
   eligible: HubOptions["eligible"];
@@ -268,6 +270,7 @@ export class Rig {
         { id: "team", mode: "single-session", requireMention: o.teamRequireMention ?? true, bind: { runtime: "claude" } },
       ],
     };
+    if (o.dsh) this.raw.profiles.push({ id: "ds", runtime: "dsh", credential: "env", home: "homes/ds" });
     if (o.maxNudges !== undefined) this.raw.maxNudges = o.maxNudges;
     if (o.maxWarmClaude !== undefined) this.raw.maxWarmClaude = o.maxWarmClaude;
     if (o.warmMinutes !== undefined) this.raw.warmMinutes = o.warmMinutes;
@@ -278,7 +281,7 @@ export class Rig {
       ["gpt", this.gptChat],
       ["team", this.teamChat],
     ]);
-    this.hub = this.newHub({ chats: (id) => chats.get(id), link: o.link, cold: o.cold });
+    this.hub = this.newHub({ chats: (id) => chats.get(id), link: o.link, cold: o.cold, ...(o.dsh ? { drivers: [this.claude, this.codex, this.dsh] } : {}) });
   }
 
   /// A hub over this rig's store and config (another station's, after a restart: given its own drivers).

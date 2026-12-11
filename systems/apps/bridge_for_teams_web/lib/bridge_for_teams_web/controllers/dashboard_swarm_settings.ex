@@ -23,6 +23,7 @@ defmodule BridgeForTeamsWeb.DashboardSwarmSettings do
     Departments,
     Memberships,
     Models,
+    Operators,
     ProjectIMConnects,
     Projects,
     Schedules,
@@ -567,21 +568,25 @@ defmodule BridgeForTeamsWeb.DashboardSwarmSettings do
     end
   end
 
+  # An AI colleague's own schedules do not count: archiving deletes them.
   defp schedules_quiet(project) do
-    case Schedules.list_project_schedules(project) do
-      {:ok, []} ->
-        :ok
+    own = Operators.own_schedule_ids(project)
 
-      {:ok, _schedules} ->
-        blocked(
-          gettext(
-            "Delete every schedule in the Scheduled view of Tasks before archiving this Agent Swarm."
-          )
-        )
+    case Schedules.list_project_schedules(project) do
+      {:ok, schedules} ->
+        if Enum.all?(schedules, &(&1["id"] in own)), do: :ok, else: schedules_blocked()
 
       {:error, _reason} ->
         unverified()
     end
+  end
+
+  defp schedules_blocked do
+    blocked(
+      gettext(
+        "Delete every schedule in the Scheduled view of Tasks before archiving this Agent Swarm."
+      )
+    )
   end
 
   defp blocked(message), do: {:error, 409, "archive_blocked", message, %{}}

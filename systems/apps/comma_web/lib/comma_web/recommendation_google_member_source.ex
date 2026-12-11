@@ -167,10 +167,17 @@ defmodule CommaWeb.RecommendationGoogleMemberSource do
           _ -> []
         end
 
-      results =
+      unique_threads =
         (List.wrap(important["threads"]) ++ primary_threads ++ List.wrap(recent["threads"]))
         |> Enum.filter(&(is_map(&1) and valid_id?(&1["id"])))
         |> Enum.uniq_by(& &1["id"])
+
+      window_truncated? =
+        length(unique_threads) > @max_inbox_threads or
+          (is_binary(recent["nextPageToken"]) and recent["nextPageToken"] != "")
+
+      results =
+        unique_threads
         |> Enum.take(@max_inbox_threads)
         |> RecommendationMemberRead.map(
           &request.("GET", @gmail <> "/threads/" <> &1["id"] <> "?format=full", []),
@@ -193,6 +200,8 @@ defmodule CommaWeb.RecommendationGoogleMemberSource do
             readable ++ promoted ++ spam_items(spam, request, readable ++ promoted, email),
           "memberRelation" => "awaiting_your_reply"
         }
+
+        data = if window_truncated?, do: Map.put(data, :source_truncated, true), else: data
 
         data =
           if missing == 0,

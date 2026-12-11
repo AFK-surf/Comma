@@ -1,0 +1,24 @@
+// What the node said of each file it listed (the origin whose copy was chosen, its content root) is replaced with the
+// files, whole: a list that no longer has a file leaves nothing said of it, and a file listed again without it has none.
+
+fn dns_file(name : String) -> DriveFile {
+  DriveFile::{ id: "synch:s-mine:" + name, space: "s-mine", path: [], name, folder: false, size: 2L, modified_ms: fixture_now_ms, versions: 1, kind: FileKind::KindOther, body: "" }
+}
+
+test "drive: what the node said of its files goes with them" {
+  let m = AppModel::new(clock=fixture_now_ms)
+  let sp = DriveSpace::{ id: "s-mine", name: "Lin's Comma Drive", remote: false, synced: true, writable: true }
+  let _ = m.dispatch(AppAction::DriveLocalSpacesLoaded([sp], [dns_file("a.md"), dns_file("b.md")], [
+    ("synch:s-mine:a.md", "key:lin-macbook", "aa"),
+    ("synch:s-mine:b.md", "key:lin-studio", "bb"),
+  ]))
+  debug_assert(m.local_node_said.get().get("synch:s-mine:a.md") == Some(("key:lin-macbook", "aa")), "a's origin and root")
+  debug_assert(m.local_node_said.get().get("synch:s-mine:b.md") == Some(("key:lin-studio", "bb")), "b's origin and root")
+  // (b gone from the node's list; a listed again with a new copy)
+  let _ = m.dispatch(AppAction::DriveLocalSpacesLoaded([sp], [dns_file("a.md")], [("synch:s-mine:a.md", "key:lin-studio", "cc")]))
+  debug_assert(m.local_node_said.get().get("synch:s-mine:b.md") == None, "nothing said of a file no longer listed")
+  debug_assert(m.local_node_said.get().get("synch:s-mine:a.md") == Some(("key:lin-studio", "cc")), "a's new copy")
+  // (a listed without what was said of it: nothing kept from before)
+  let _ = m.dispatch(AppAction::DriveLocalSpacesLoaded([sp], [dns_file("a.md")], []))
+  debug_assert(m.local_node_said.get().get("synch:s-mine:a.md") == None, "nothing kept from an earlier list")
+}

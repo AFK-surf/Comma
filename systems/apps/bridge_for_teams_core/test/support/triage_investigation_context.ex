@@ -149,7 +149,7 @@ defmodule BridgeForTeams.TriageInvestigationContext do
       for {app, key} <- [
             {:bridge_for_teams_core, @state_key},
             {:salix_agent, :im_provider_mod},
-            {:salix_im, :slack_triage_clickhouse_reader_mod},
+            {:salix_im, :slack_message_mirror_reader_mod},
             {:salix_im, :slack_message_mirror_mod}
           ],
           do: {app, key, SystemsRuntime.fetch_env(app, key)}
@@ -157,7 +157,7 @@ defmodule BridgeForTeams.TriageInvestigationContext do
     Agent.update(state, &Map.put(&1, :context, context))
     SystemsRuntime.put_env(:bridge_for_teams_core, @state_key, state)
     SystemsRuntime.put_env(:salix_agent, :im_provider_mod, __MODULE__)
-    SystemsRuntime.put_env(:salix_im, :slack_triage_clickhouse_reader_mod, __MODULE__)
+    SystemsRuntime.put_env(:salix_im, :slack_message_mirror_reader_mod, __MODULE__)
     SystemsRuntime.put_env(:salix_im, :slack_message_mirror_mod, __MODULE__)
 
     fn ->

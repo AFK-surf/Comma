@@ -1,0 +1,204 @@
+// The chat's bare addresses against the Electron client (`parse_chat_markdown`). Generated from Cue's
+// `MarkdownAstBuilder` (clients/packages/core/src/markdown/syntax.ts with Incremark 1.0.2 and marked 17.0.6) run over
+// each input: its links and images in order as `L:<href>=<words>` / `I:<href>=<alt>`, joined by ` | `.
+
+///|
+fn cm_text(xs : Array[markdown::Inline], sb : StringBuilder) -> Unit {
+  for x in xs {
+    match x {
+      markdown::Inline::Text(t) | markdown::Inline::Code(t) | markdown::Inline::HtmlInline(t) => sb.write_string(t)
+      markdown::Inline::Emphasis(c) | markdown::Inline::Strong(c) | markdown::Inline::Strikethrough(c) => cm_text(c, sb)
+      markdown::Inline::Link(_, _, c) => cm_text(c, sb)
+      _ => ()
+    }
+  }
+}
+
+///|
+fn cm_links(xs : Array[markdown::Inline], out : Array[String]) -> Unit {
+  for x in xs {
+    match x {
+      markdown::Inline::Link(u, _, c) => {
+        let sb = StringBuilder::new()
+        cm_text(c, sb)
+        out.push("L:" + u + "=" + sb.to_string())
+        cm_links(c, out)
+      }
+      markdown::Inline::Image(u, _, c) => {
+        let sb = StringBuilder::new()
+        cm_text(c, sb)
+        out.push("I:" + u + "=" + sb.to_string())
+        cm_links(c, out)
+      }
+      markdown::Inline::Emphasis(c) | markdown::Inline::Strong(c) | markdown::Inline::Strikethrough(c) => cm_links(c, out)
+      _ => ()
+    }
+  }
+}
+
+///|
+fn cm_dump(src : String) -> String {
+  let out : Array[String] = []
+  for b in parse_chat_markdown(src).blocks {
+    match b {
+      markdown::Block::Paragraph(xs) | markdown::Block::Heading(_, xs) => cm_links(xs, out)
+      _ => ()
+    }
+  }
+  out.join(" | ")
+}
+
+///|
+test "chat markdown: bare addresses and e-mail addresses read as the Electron client reads them" {
+  let cases : Array[(String, String)] = [
+    ("中：https://x.test/a。尾", "L:https://x.test/a=https://x.test/a"),
+    ("https://x.test/a_(b)).", "L:https://x.test/a_(b)=https://x.test/a_(b)"),
+    ("(https://x.test/(a))", "L:https://x.test/(a)=https://x.test/(a)"),
+    ("www.example.org", "L:http://www.example.org=www.example.org"),
+    ("WWW.example.org", ""),
+    ("WwW.example.org", ""),
+    ("中文www.example.org，", "L:http://www.example.org=www.example.org"),
+    ("https://example.org:8443/a?q=1&lang=en#h", "L:https://example.org:8443/a?q=1&lang=en#h=https://example.org:8443/a?q=1&lang=en#h"),
+    ("https://x.test/a?x=1&amp;y=2", "L:https://x.test/a?x=1&amp;y=2=https://x.test/a?x=1&y=2"),
+    ("https://x.test/a&gt;", "L:https://x.test/a=https://x.test/a"),
+    ("a+b@example.com", "L:mailto:a+b@example.com=a+b@example.com"),
+    ("联系lin@example.org即可", "L:mailto:lin@example.org=lin@example.org"),
+    ("x!lin@example.org", "L:mailto:lin@example.org=lin@example.org"),
+    ("a@b", ""),
+    ("x@y.test.", "L:mailto:x@y.test=x@y.test"),
+    ("a..b@example.com", "L:mailto:a..b@example.com=a..b@example.com"),
+    ("a@b.c_", ""),
+    ("a_b@example.com", "L:mailto:a_b@example.com=a_b@example.com"),
+    ("[中文](https://x.test/中文)", "L:https://x.test/中文=中文"),
+    ("<https://x.test/中文>", "L:https://x.test/中文=https://x.test/中文"),
+    ("<lin@example.org>", "L:mailto:lin@example.org=lin@example.org"),
+    ("`https://x.test/a`", ""),
+    ("```txt\nhttps://x.test/a\n```", ""),
+    ("before\nhttps://x.test/after", "L:https://x.test/after=https://x.test/after"),
+    ("ftp://x.test/path", "L:ftp://x.test/path=ftp://x.test/path"),
+    ("HTTP://example.com/ok", "L:HTTP://example.com/ok=HTTP://example.com/ok"),
+    ("https://x.test/a*b*c", "L:https://x.test/a*b*c=https://x.test/a*b*c"),
+    ("https://x.test/a**b**c", "L:https://x.test/a**b**c=https://x.test/a**b**c"),
+    ("https://x.test/_under_/end", "L:https://x.test/_under_/end=https://x.test/_under_/end"),
+    ("https://x.test/~foo~", "L:https://x.test/~foo=https://x.test/~foo"),
+    ("https://x.test/a\\(b\\)", "L:https://x.test/a=https://x.test/a"),
+    ("https\\://x.test/no", ""),
+    ("[https://x.test/标签](https://x.test/目标)", "L:https://x.test/目标=https://x.test/标签"),
+    ("**www.example.org**", "L:http://www.example.org=www.example.org"),
+    ("x www.example.org:8080/a?b=c,", "L:http://www.example.org:8080/a?b=c=www.example.org:8080/a?b=c"),
+    ("mailto:a@example.com", "L:mailto:a@example.com=a@example.com"),
+    ("https://[::1]:8443/p", "L:https://[::1]:8443/p=https://[::1]:8443/p"),
+    ("alphahttps://x.test,a", "L:https://x.test,a=https://x.test,a"),
+    ("www.local", "L:http://www.local=www.local"),
+    ("lin@example.com, next@example.com", "L:mailto:lin@example.com=lin@example.com | L:mailto:next@example.com=next@example.com"),
+    ("[doc](url) www.example.org", "L:url=doc | L:http://www.example.org=www.example.org"),
+    ("https://x.test/a?tag=%E4%B8%AD", "L:https://x.test/a?tag=%E4%B8%AD=https://x.test/a?tag=%E4%B8%AD"),
+    ("https://x.test/a[b]", "L:https://x.test/a[b]=https://x.test/a[b]"),
+    ("https://x.test/a?x=y&amp;", "L:https://x.test/a?x=y=https://x.test/a?x=y"),
+    ("www.example.org/a_b_c", "L:http://www.example.org/a_b_c=www.example.org/a_b_c"),
+    ("https://x.test/a~~b~~c", "L:https://x.test/a~~b~~c=https://x.test/a~~b~~c"),
+    ("价格 $5 or $10 https://x.test/p", "L:https://x.test/p=https://x.test/p"),
+    ("\\(x_1\\) https://x.test/q", "L:https://x.test/q=https://x.test/q"),
+    ("$$x^2$$ https://x.test/r", "L:https://x.test/r=https://x.test/r"),
+    ("see $x_1$ and [t](/u)", "L:/u=t"),
+    ("$a b c d$ https://x.test/s", "L:https://x.test/s=https://x.test/s"),
+    ("https://x.test/?q[0]=1", "L:https://x.test/?q[0]=1=https://x.test/?q[0]=1"),
+    ("<a href=\"/h\">https://x.test/in</a> https://y.test/out", "L:https://y.test/out=https://y.test/out"),
+    ("[see https://x.test/l](/u)", "L:/u=see https://x.test/l"),
+    ("![alt https://x.test/i](/p.png)", "I:/p.png=alt https://x.test/i"),
+    ("https://-x.test/a", "L:https://-x.test/a=https://-x.test/a"),
+    ("www.-x.test", "L:http://www.-x.test=www.-x.test"),
+    ("https://_x.test/a", ""),
+    ("联系：lin@example.org。", "L:mailto:lin@example.org=lin@example.org"),
+    ("邮箱lin@example.org谢谢", "L:mailto:lin@example.org=lin@example.org"),
+    ("**https://x.test/b**中文", "L:https://x.test/b=https://x.test/b"),
+    ("原视频链接: https://x.com/a/status/1", "L:https://x.com/a/status/1=https://x.com/a/status/1"),
+    ("原视频在 X 上:\nhttps://x.com/b", "L:https://x.com/b=https://x.com/b"),
+    ("https://x.test/a)中文", "L:https://x.test/a=https://x.test/a"),
+    ("(见https://x.test/a)", "L:https://x.test/a=https://x.test/a"),
+    ("https://x.test/a，中文", "L:https://x.test/a=https://x.test/a"),
+    ("`code` https://x.test/c `more`", "L:https://x.test/c=https://x.test/c"),
+    ("https://x.test/a<b>", "L:https://x.test/a=https://x.test/a"),
+    ("x https://x.test/a&amp;b y", "L:https://x.test/a&amp;b=https://x.test/a&b"),
+    ("https://x.test/a\"b", "L:https://x.test/a=https://x.test/a"),
+    ("see:https://x.test/colon", "L:https://x.test/colon=https://x.test/colon"),
+    ("[t][r] https://x.test/ref\n\n[r]: /ref", "L:/ref=t | L:https://x.test/ref=https://x.test/ref"),
+    ("*em https://x.test/e*", "L:https://x.test/e=https://x.test/e"),
+    ("_https://x.test/u_", "L:https://x.test/u=https://x.test/u"),
+    ("~~https://x.test/d~~", "L:https://x.test/d=https://x.test/d"),
+    ("https://x.test/a~b~c", "L:https://x.test/a~b~c=https://x.test/a~b~c"),
+    ("HTTPS://X.TEST/UP", "L:HTTPS://X.TEST/UP=HTTPS://X.TEST/UP"),
+    ("Www.example.org", ""),
+    ("ftp://f.test/x.", "L:ftp://f.test/x=ftp://f.test/x"),
+    ("a.b-c+d@ex-ample.co.uk", "L:mailto:a.b-c+d@ex-ample.co.uk=a.b-c+d@ex-ample.co.uk"),
+    ("x@y", ""),
+    ("mail:me@ex.test,you@ex.test", "L:mailto:me@ex.test=me@ex.test | L:mailto:you@ex.test=you@ex.test"),
+    ("https://x.test/a'b'", "L:https://x.test/a'b=https://x.test/a'b"),
+    ("https://x.test/a*", "L:https://x.test/a=https://x.test/a"),
+    ("https://x.test/(a)b)c", "L:https://x.test/(a)b)c=https://x.test/(a)b)c"),
+    ("https://x.test/a?b=c&d=e;", "L:https://x.test/a?b=c&d=e=https://x.test/a?b=c&d=e"),
+    ("https://[::1]/x", "L:https://[::1]/x=https://[::1]/x"),
+    ("\\$x$ https://x.test/esc", "L:https://x.test/esc=https://x.test/esc"),
+    ("$x$y https://x.test/z", "L:https://x.test/z=https://x.test/z"),
+    ("$ x$ https://x.test/sp", "L:https://x.test/sp=https://x.test/sp"),
+    ("$x $ https://x.test/sp2", "L:https://x.test/sp2=https://x.test/sp2"),
+    ("$x$5 https://x.test/d", "L:https://x.test/d=https://x.test/d"),
+  ]
+  let bad = StringBuilder::new()
+  for k in cases {
+    let got = cm_dump(k.0)
+    if got != k.1 {
+      bad.write_string(k.0 + " => " + got + "; ")
+    }
+  }
+  debug_assert(bad.to_string() == "", bad.to_string())
+}
+
+///|
+/// Where the chat's reading differs from the Electron client's, one example of each kind: the input, what this reads,
+/// and what Electron reads.
+test "chat markdown: the kept differences from the Electron client" {
+  let cases : Array[(String, String, String)] = [
+    // (math) inline math is not read here (it waits for the parser's math form): what Electron keeps inside `$…$` is read
+    // as Markdown, a written link or a bare address
+    ("$a[i](j)$ https://x.test/a", "L:j=i | L:https://x.test/a=https://x.test/a", "L:https://x.test/a=https://x.test/a"),
+    ("$https://x.test/a$ b", "L:https://x.test/a$=https://x.test/a$", ""),
+    // (C) a bare address stops at the next committed structure: marked's rule runs on through `[b](v)`
+    ("https://x.test/a[b](v)", "L:https://x.test/a=https://x.test/a | L:v=b", "L:https://x.test/a[b](v)=https://x.test/a[b](v)"),
+    // (B) the builder lets a definition's label run over blank lines (Incremark's explicit definitions), so the text is a label
+    ("[\n\nhttps://p.test/0\n\n[r]: /ref", "L:https://p.test/0=https://p.test/0", ""),
+    // (U) the builder reads `[t …][nodef]` as a reference although `nodef` is not defined; here its brackets are text and the address runs on
+    ("[t https://p.test/0][nodef] https://p.test/1\n\n[r]: /ref", "L:https://p.test/0][nodef=https://p.test/0][nodef | L:https://p.test/1=https://p.test/1", "L:https://p.test/0=https://p.test/0 | L:https://p.test/1=https://p.test/1"),
+    // (R) the builder links an address inside a reference link's text (a link in a link); here it is the reference's text
+    ("[t https://p.test/0][r] https://p.test/1 ![i https://p.test/2](/p)\n\nhttps://p.test/3\n\n[r]: /ref", "L:/ref=t https://p.test/0 | L:https://p.test/1=https://p.test/1 | I:/p=i https://p.test/2 | L:https://p.test/3=https://p.test/3", "L:/ref=t https://p.test/0 | L:https://p.test/0=https://p.test/0 | L:https://p.test/1=https://p.test/1 | I:/p=i https://p.test/2 | L:https://p.test/3=https://p.test/3"),
+    // (S) marked lets an image inside a link's text end the link state, so a later address in that text is a link; here it is the link's text
+    ("[![z](/p) https://p.test/0](/u) https://p.test/1\n\n[r]: /ref", "L:/u= https://p.test/0 | I:/p=z | L:https://p.test/1=https://p.test/1", "L:/u= https://p.test/0 | I:/p=z | L:https://p.test/0=https://p.test/0 | L:https://p.test/1=https://p.test/1"),
+    // (A) marked ends its `inLink` at the end of any link, also inside a raw `<a …>`; here the `<a …>` holds until its `</a>`
+    ("[t <a href=\"/h\"> https://p.test/0][r] https://p.test/1 [t][] https://p.test/2\n\n[r]: /ref", "L:/ref=t <a href=\"/h\"> https://p.test/0", "L:/ref=t <a href=\"/h\"> https://p.test/0 | L:https://p.test/1=https://p.test/1 | L:https://p.test/2=https://p.test/2"),
+    // (D) the builder ends a paragraph at a `[label]:` inside it and reads the rest of the line as a definition (Incremark's
+    // explicit definitions), so an address after it is no link; here the line stays the paragraph's text
+    ("x [r]: https://p.test/0", "L:https://p.test/0=https://p.test/0", ""),
+    // (N) the builder keeps the outer link of `[x [y](/v) z](/u)`; CommonMark (and this parser) makes it text
+    ("[x [y](/v) z](/u) https://p.test/0\n\n[r]: /ref", "L:/v=y | L:https://p.test/0=https://p.test/0", "L:/u=x y z | L:/v=y | L:https://p.test/0=https://p.test/0"),
+  ]
+  for k in cases {
+    let got = cm_dump(k.0)
+    debug_assert(got == k.1 && got != k.2, k.0 + " => " + got)
+  }
+}
+
+test "chat markdown: an e-mail domain is read in one pass, a long token after `@` too" {
+  let sb = StringBuilder::new()
+  sb.write_string("lin@")
+  for _ in 0..<20000 {
+    sb.write_string("b")
+  }
+  let long = sb.to_string()
+  debug_assert(email_at(long, 0, long.length()) is None, "no dot: no address")
+  let ok = long + ".org"
+  debug_assert(email_at(ok, 0, ok.length()) == Some(ok.length()), "the whole domain")
+  // (marked's greedy groups give back: no `-` or `_` right after the address)
+  debug_assert(email_at("lin@x.org-", 0, 10) == Some(8), "lin@x.or")
+  debug_assert(email_at("lin@x.org.-y", 0, 12) == Some(12), "a group may hold `-` before its last letter")
+  debug_assert(email_at("lin@.org", 0, 8) is None, "an empty first label")
+}

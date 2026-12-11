@@ -407,7 +407,6 @@ describe("CollabGuestApp & error mappings", () => {
     render(<CollabGuestApp client={client} inviteToken="tok_live" />);
 
     await screen.findByText("Looks good to me too");
-    expect(screen.queryByTestId("chat-suggestion-ask-comma")).toBeNull();
     const preview = screen.getByRole("button", {
       name: /Jordan: Can we move the launch to Thursday\?/i,
     });

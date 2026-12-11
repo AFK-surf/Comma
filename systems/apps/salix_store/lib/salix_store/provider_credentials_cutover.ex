@@ -18,7 +18,9 @@ defmodule SalixStore.ProviderCredentialsCutover do
   exists; the OAuth app credentials migrate later under their own marker.
   """
 
-  alias SalixStore.{ComposioSettings, FeishuTenantApps, Keys, Repo, S3}
+  import SalixStore.CutoverEnumeration, only: [enumerate_prefix: 2, read_json: 1, reduce_ok: 2]
+
+  alias SalixStore.{ComposioSettings, FeishuTenantApps, Keys, Repo}
 
   @marker_name "provider_credentials_v1"
 
@@ -214,47 +216,6 @@ defmodule SalixStore.ProviderCredentialsCutover do
   # (int/list/map/bool) would raise Ecto.ChangeError at Repo.insert. nil is fine
   # (from_record substitutes ""). Validate here so the crash never reaches import.
   defp optional_string?(value), do: is_nil(value) or is_binary(value)
-
-  # Fail-closed prefix walk: full pagination, every object fetched, decoded, and
-  # validated by `check`; any error aborts the whole enumeration.
-  defp enumerate_prefix(prefix, check) do
-    with {:ok, objects} <- S3.list_all(prefix) do
-      objects
-      |> Enum.reduce_while({:ok, []}, fn %{key: key}, {:ok, acc} ->
-        with {:ok, rec} <- read_json(key),
-             {:ok, value} <- check.(key, rec) do
-          {:cont, {:ok, [value | acc]}}
-        else
-          {:error, reason} -> {:halt, {:error, {:enumerate_failed, key, reason}}}
-        end
-      end)
-      |> case do
-        {:ok, values} -> {:ok, Enum.reverse(values)}
-        {:error, _} = error -> error
-      end
-    end
-  end
-
-  # Require a JSON object: a top-level array/scalar body must fail closed here,
-  # before any caller accesses `rec["field"]` (Access on a non-map raises).
-  defp read_json(key) do
-    with {:ok, %{body: body}} <- S3.get(key),
-         {:ok, record} when is_map(record) <- Jason.decode(body) do
-      {:ok, record}
-    else
-      {:error, _} = error -> error
-      _ -> {:error, :invalid_record}
-    end
-  end
-
-  defp reduce_ok(items, fun) do
-    Enum.reduce_while(items, :ok, fn item, :ok ->
-      case fun.(item) do
-        :ok -> {:cont, :ok}
-        {:error, _} = error -> {:halt, error}
-      end
-    end)
-  end
 
   defp marker_status do
     case Repo.query("SELECT 1 FROM salix_cutover_markers WHERE name = $1", [@marker_name]) do

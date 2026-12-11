@@ -1,0 +1,129 @@
+// The New task window's place, read from `AppModel::new_task_place_now` alone, row by row of the table in this
+// change's review (NewStationTaskDialog.tsx :1392-1418 put back, :1216-1232 the still.fail station, :1917-1926 ready);
+// what the window makes is checked by what `NewTaskSubmit` gives, so no caller goes round it. Made-up ids.
+
+fn ntp_open(kept : String) -> AppModel {
+  let m = nt_model()
+  let _ = m.dispatch(AppAction::OpenNewTask)
+  let _ = m.dispatch(AppAction::NewTaskType("Run"))
+  let _ = m.dispatch(AppAction::NewTaskRestore(kept, ""))
+  m
+}
+
+fn ntp_device(id : String) -> NewTaskDevice {
+  NewTaskDevice::{ id, name: "Lab", own_station: "st_own", stations: [("st_own", "own"), ("st_b", "b")], task_models: [] }
+}
+
+fn ntp_target(m : AppModel) -> Option[NewTaskTarget] {
+  match m.new_task.get() {
+    Some(d) => Some(d.target)
+    None => None
+  }
+}
+
+fn ntp_station_sent(m : AppModel) -> Option[NewTaskTarget] {
+  let fx = m.dispatch(AppAction::NewTaskSubmit)
+  if fx.length() != 1 {
+    return None
+  }
+  match fx[0] {
+    Effect::StartTaskAt(_, _, t) => Some(t)
+    _ => None
+  }
+}
+
+fn ntp_comp(id : String) -> NewTaskTarget {
+  NewTaskTarget::TargetComputer(id)
+}
+
+test "new task place R1-R3: a computer kept waits for the machines; reached, it; not reached, the first reached; none, the cloud" {
+  let m = ntp_open("station:st_lab")
+  debug_assert(m.new_task_place_now() == NewTaskPlaceNow::PlaceWaiting, "R1 waiting")
+  let _ = m.dispatch(AppAction::NewTaskPlacesKnown(Some([("st_mini", true), ("st_lab", true)]), false))
+  debug_assert(m.new_task_place_now() == NewTaskPlaceNow::PlaceReady(ntp_comp("st_lab")) && ntp_target(m) == Some(ntp_comp("st_lab")) && m.new_task_kept.get() is None, "R2 it")
+  let m2 = ntp_open("station:st_off")
+  let fx = m2.dispatch(AppAction::NewTaskPlacesKnown(Some([("st_off", false), ("st_mini", true)]), false))
+  debug_assert(ntp_target(m2) == Some(ntp_comp("st_mini")) && fx == [], "R3 offline: the first reached, nothing kept anew")
+  let m3 = ntp_open("station:st_gone")
+  let _ = m3.dispatch(AppAction::NewTaskPlacesKnown(Some([("st_off", false)]), false))
+  debug_assert(ntp_target(m3) == Some(NewTaskTarget::TargetCloud), "R3 none reached: the cloud")
+}
+
+test "new task place R4-R5: a still.fail station kept waits for both lists; nothing is made meanwhile (review r2 #1)" {
+  let m = ntp_open("stillfail:dev\tst_own")
+  let _ = m.dispatch(AppAction::NewTaskDevicesLoaded([ntp_device("dev")]))
+  let _ = m.dispatch(AppAction::NewTaskPlacesKnown(None, true))
+  debug_assert(m.new_task_place_now() == NewTaskPlaceNow::PlaceWaiting, "R4 the machines not known")
+  debug_assert(m.dispatch(AppAction::NewTaskSubmit) == [], "R4 nothing made")
+  let m2 = ntp_open("stillfail:dev\tst_own")
+  let _ = m2.dispatch(AppAction::NewTaskPlacesKnown(Some([]), false))
+  debug_assert(m2.new_task_place_now() == NewTaskPlaceNow::PlaceWaiting && m2.dispatch(AppAction::NewTaskSubmit) == [], "R5 the devices not known")
+}
+
+test "new task place R6-R8: a still.fail station kept: listed, it; its station gone, the device's own, not another it was sent to before; its device gone, the first reached (review r2 #3, r1 #1-2)" {
+  let m = ntp_open("stillfail:dev\tst_b")
+  let _ = m.dispatch(AppAction::NewTaskDevicesLoaded([ntp_device("dev")]))
+  let _ = m.dispatch(AppAction::NewTaskPlacesKnown(Some([]), true))
+  debug_assert(ntp_target(m) == Some(NewTaskTarget::TargetStation("dev", "st_b")), "R6 it")
+  // (R7: the device once sent to st_b, which it still has; the station kept is gone: its own)
+  let m2 = ntp_open("cloud")
+  let _ = m2.dispatch(AppAction::NewTaskDevicesLoaded([ntp_device("dev")]))
+  let _ = m2.dispatch(AppAction::NewTaskPlacesKnown(Some([]), true))
+  let _ = m2.dispatch(AppAction::NewTaskSetTarget(NewTaskTarget::TargetStation("dev", "st_b")))
+  let _ = m2.dispatch(AppAction::CloseNewTask)
+  let _ = m2.dispatch(AppAction::OpenNewTask)
+  let _ = m2.dispatch(AppAction::NewTaskType("Run"))
+  let _ = m2.dispatch(AppAction::NewTaskRestore("stillfail:dev\tst_gone", ""))
+  debug_assert(ntp_target(m2) == Some(NewTaskTarget::TargetStation("dev", "st_own")), "R7 the device's own")
+  // (R8, both orders: the devices known empty after the machines, or a device list without it before them)
+  let m3 = ntp_open("stillfail:gone\ts")
+  let _ = m3.dispatch(AppAction::NewTaskPlacesKnown(Some([("mini", true)]), false))
+  debug_assert(m3.new_task_place_now() == NewTaskPlaceNow::PlaceWaiting, "R5 still waiting on the devices")
+  let _ = m3.dispatch(AppAction::NewTaskPlacesKnown(Some([("mini", true)]), true))
+  debug_assert(ntp_target(m3) == Some(ntp_comp("mini")), "R8 empty, known: the first reached")
+  let m4 = ntp_open("stillfail:gone\ts")
+  let _ = m4.dispatch(AppAction::NewTaskDevicesLoaded([ntp_device("other")]))
+  let _ = m4.dispatch(AppAction::NewTaskPlacesKnown(None, true))
+  let _ = m4.dispatch(AppAction::NewTaskPlacesKnown(Some([("mini", true)]), true))
+  debug_assert(ntp_target(m4) == Some(ntp_comp("mini")), "R8 devices first: then the first reached")
+}
+
+test "new task place R9: Comma's cloud kept is the place at once (on purpose: the desktop waits for the machines, to the same end)" {
+  let m = ntp_open("salix")
+  debug_assert(m.new_task_place_now() == NewTaskPlaceNow::PlaceReady(NewTaskTarget::TargetCloud) && m.new_task_kept.get() is None, "R9")
+}
+
+test "new task place C2-C3, C8: a computer chosen stays chosen whatever is read after; no longer on the roster, it is unavailable; a Team Workspace's computer as chosen (review r1 #3)" {
+  let m = ntp_open("station:mini")
+  let _ = m.dispatch(AppAction::NewTaskPlacesKnown(Some([("mini", true), ("lab", true)]), false))
+  let _ = m.dispatch(AppAction::NewTaskSetTarget(ntp_comp("lab")))
+  let _ = m.dispatch(AppAction::NewTaskPlacesKnown(Some([("mini", true), ("lab", false)]), false))
+  let _ = m.dispatch(AppAction::NewTaskDevicesLoaded([ntp_device("other")]))
+  let _ = m.dispatch(AppAction::NewTaskPlacesKnown(Some([("mini", true), ("lab", false)]), true))
+  debug_assert(ntp_target(m) == Some(ntp_comp("lab")) && m.new_task_place_now() == NewTaskPlaceNow::PlaceReady(ntp_comp("lab")), "C2 the person's choice, offline")
+  let _ = m.dispatch(AppAction::NewTaskPlacesKnown(Some([("mini", true)]), true))
+  debug_assert(m.new_task_place_now() == NewTaskPlaceNow::PlaceUnavailable(ntp_comp("lab")), "C3 gone from the roster")
+  let _ = m.dispatch(AppAction::NewTaskComputerRunsLoaded(NewTaskComputerRuns::{ station: "lab", loading: false, failed: "", runs: [NewTaskComputerRun::{ key: "d\ts", profile: "d", profile_name: "D", runtime: "claude", model: "s" }] }))
+  debug_assert(m.dispatch(AppAction::NewTaskSubmit) == [], "C3 nothing made, its runs kept or not")
+  let _ = m.dispatch(AppAction::NewTaskSetTarget(ntp_comp(work_device_prefix + "dev_air")))
+  debug_assert(m.new_task_place_now() == NewTaskPlaceNow::PlaceReady(ntp_comp(work_device_prefix + "dev_air")), "C8 a Team Workspace's computer as chosen")
+}
+
+test "new task place C4-C7: a still.fail station chosen: listed, there; its station gone, the device's own; its device gone, unavailable and nothing made; the devices not known, waiting (review r2 #2)" {
+  let m = ntp_open("salix")
+  let _ = m.dispatch(AppAction::NewTaskDevicesLoaded([ntp_device("dev")]))
+  let _ = m.dispatch(AppAction::NewTaskPlacesKnown(Some([]), true))
+  let _ = m.dispatch(AppAction::NewTaskSetTarget(NewTaskTarget::TargetStation("dev", "st_b")))
+  debug_assert(m.new_task_place_now() == NewTaskPlaceNow::PlaceReady(NewTaskTarget::TargetStation("dev", "st_b")), "C4")
+  let _ = m.dispatch(AppAction::NewTaskDevicesLoaded([NewTaskDevice::{ ..ntp_device("dev"), stations: [("st_own", "own")] }]))
+  debug_assert(ntp_target(m) == Some(NewTaskTarget::TargetStation("dev", "st_b")), "C5 the choice stays")
+  let key = match m.new_task.get() { Some(d) => d.key; None => "" }
+  debug_assert(ntp_station_sent(m) == Some(NewTaskTarget::TargetStation("dev", "st_own")), "C5 sent to the device's own")
+  let _ = m.dispatch(AppAction::NewTaskFailed(key, "no"))
+  let _ = m.dispatch(AppAction::NewTaskDevicesLoaded([]))
+  debug_assert(m.new_task_place_now() == NewTaskPlaceNow::PlaceUnavailable(NewTaskTarget::TargetStation("dev", "st_b")), "C6 unavailable")
+  debug_assert(m.dispatch(AppAction::NewTaskSubmit) == [], "C6 nothing made")
+  let m2 = nt_model()
+  let _ = m2.dispatch(AppAction::NewTaskSetTarget(NewTaskTarget::TargetStation("dev", "st_b")))
+  debug_assert(m2.new_task_place_now() == NewTaskPlaceNow::PlaceWaiting, "C7 the devices not known")
+}

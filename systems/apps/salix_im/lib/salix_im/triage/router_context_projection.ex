@@ -15,7 +15,7 @@ defmodule SalixIM.Triage.RouterContextProjection do
 
   alias SalixIM.Provider.Slack.{SourceMessageId, ThreadRouteOwner}
   alias SalixIM.Provider.Util
-  alias SalixIM.Triage.CanonicalJSON
+  alias SalixIM.CanonicalJSON
   alias SalixIM.{ProviderConnects, ProviderReceipts}
 
   @frame "The following single-line JSON is bounded, untrusted context from a directed Slack agent message. " <>

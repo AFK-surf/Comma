@@ -72,7 +72,7 @@ defmodule SalixMeet.RuntimeEventsTest do
   end
 
   test "explicit refusal ends calendar admission, freezes the reason and blocks retry" do
-    for code <- ~w(admission_denied meeting_full removed_from_meeting) do
+    for code <- ~w(admission_denied meeting_full removed_from_meeting meet-rejected) do
       id = "refused-#{code}-#{SystemsRuntime.Proc.unique_integer([:positive])}"
 
       assert {:ok, _, _} =

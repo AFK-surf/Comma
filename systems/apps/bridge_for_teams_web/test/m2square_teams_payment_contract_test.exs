@@ -207,7 +207,10 @@ defmodule BridgeForTeamsWeb.M2squareTeamsPaymentContractTest do
 
     port =
       Enum.find_value(43_100..43_150, fn p ->
-        case start_supervised({Bandit, plug: MockPostmark, port: p}, id: {:bandit_m2_pm, p}) do
+        case start_supervised(
+               {Bandit, plug: MockPostmark, port: p, thousand_island_options: [num_acceptors: 2]},
+               id: {:bandit_m2_pm, p}
+             ) do
           {:ok, _pid} -> p
           {:error, _} -> nil
         end

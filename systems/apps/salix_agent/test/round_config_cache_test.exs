@@ -1,7 +1,8 @@
 defmodule SalixAgent.RoundConfigCacheTest do
   require SystemsRuntime.Proc
 
-  use SystemsClock.Case, async: true
+  use SystemsClock.Case, async: false
+  use SalixAgent.TestSupport.Settle
   alias SalixAgent.RoundConfigCache, as: Cache
 
   defp without_refresh_floor do
@@ -29,7 +30,7 @@ defmodule SalixAgent.RoundConfigCacheTest do
     end
 
     assert {:ok, :v1, cache} = Cache.begin_round(%Cache{current: :v1}, build)
-    assert_receive {:refresh_started, pid}
+    settle_receive({:refresh_started, pid})
 
     on_exit(fn ->
       if SystemsRuntime.Proc.alive?(pid), do: SystemsRuntime.Proc.exit(pid, :kill)
@@ -37,14 +38,14 @@ defmodule SalixAgent.RoundConfigCacheTest do
 
     assert {:ok, :v1, same} = Cache.begin_round(cache, build)
     assert same.task.ref == cache.task.ref
-    refute_receive {:refresh_started, _}, 20
+    settle_refute_receive({:refresh_started, _}, 20)
 
     SystemsRuntime.Proc.send(pid, {:finish, {:ok, :v2}})
-    assert_receive {ref, {:ok, :v2}}
+    settle_receive({ref, {:ok, :v2}})
     ready = Cache.completed(cache, ref, {:ok, :v2})
     assert ready.current == :v1
     assert {:ok, :v2, next} = Cache.begin_round(ready, build)
-    assert_receive {:refresh_started, next_pid}
+    settle_receive({:refresh_started, next_pid})
     refute next_pid == pid
     Cache.stop(next)
     refute SystemsRuntime.Proc.alive?(next_pid)

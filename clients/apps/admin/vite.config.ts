@@ -5,6 +5,7 @@ import localGroupSelectors from "../../vite/comma-tailwind";
 import { getCommaConfig, parseCommaChannelStrict } from "@comma/config";
 import { defineConfig } from "vite";
 import { commaBrandHtmlPlugin } from "../../vite/comma-brand-html";
+import { nativeCapabilityArtifacts } from "../../vite/native-capability-artifacts";
 
 export function resolveAdminBuildConfiguration(environment: {
   COMMA_API_BASE_URL?: string;
@@ -60,11 +61,13 @@ export function createAdminViteConfig(environment: {
     resolve: {
       alias: {
         "@comma/config": resolve("../../packages/config/src/index.ts"),
+        "@comma/ui/console.css": resolve("../../packages/ui/src/styles/console.css"),
         "@comma/ui/styles.css": resolve("../../packages/ui/src/styles.css"),
         "@comma/ui": resolve("../../packages/ui/src"),
       },
     },
     plugins: [
+      nativeCapabilityArtifacts(),
       commaBrandHtmlPlugin({
         channel: commaBuildFlavor,
         productName: `${commaConfig.productName} Admin`,

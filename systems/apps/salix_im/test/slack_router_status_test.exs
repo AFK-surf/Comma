@@ -212,9 +212,22 @@ defmodule SalixIM.SlackRouterStatusTest do
           )
 
         nil ->
+          body =
+            if method == "api/conversations.info" do
+              %{
+                "ok" => true,
+                "channel" => %{
+                  "id" => request.params["channel"] || "C-1",
+                  "is_ext_shared" => true
+                }
+              }
+            else
+              %{"ok" => true}
+            end
+
           conn
           |> put_resp_content_type("application/json")
-          |> send_resp(200, Jason.encode!(%{"ok" => true}))
+          |> send_resp(200, Jason.encode!(body))
       end
     end
   end
@@ -798,6 +811,63 @@ defmodule SalixIM.SlackRouterStatusTest do
 
   defp target_status(_targets, _thread_index), do: nil
 
+  test "operator Group blocks status and reaction writes in external Slack channels and records rejected_projection without retrying; ordinary Swarm does zero audience reads",
+       context do
+    # Ordinary Swarm writes status with zero conversations.info audience reads.
+    actor = start_actor(context)
+    activate(actor, context, 1)
+    assert eventually(fn -> length(status_requests()) == 1 end)
+
+    assert Enum.filter(SlackMock.requests(), &(&1.method == "api/conversations.info")) == []
+
+    # Now flip the Group to an AI colleague (operator: true) in an external channel.
+    {:ok, _} =
+      SalixStore.CasRecord.update(
+        Keys.ctl_group(context.group_id),
+        &Map.put(&1, "operator", true)
+      )
+
+    put_router_activity(context, "active", "thinking", %{
+      "_active_source_message_ids" => ["source-1-1", "source-other"]
+    })
+
+    # Status update on thread 1 fails with :external_chat -> rejected_projection, zero new Slack writes.
+    assert eventually(fn ->
+             case target_of(context, 1) do
+               %{"rejected_projection" => rejected} when is_map(rejected) -> true
+               _ -> false
+             end
+           end)
+
+    assert length(status_requests()) == 1
+
+    # Also trigger session error to verify warning reaction write is blocked with zero Slack writes.
+    put_router_activity(context, "error", "error", %{
+      "_active_source_message_ids" => ["source-1-1"]
+    })
+
+    assert eventually(fn ->
+             case target_of(context, 1) do
+               %{"warned_source_message_id" => "source-1-1"} -> true
+               _ -> false
+             end
+           end)
+
+    assert length(status_requests()) == 1
+    assert reaction_requests() == []
+
+    # Verify rejected_projection prevents retries on subsequent clock ticks.
+    before_count =
+      Enum.count(SlackMock.requests(), &(&1.method == "api/conversations.info"))
+
+    SystemsClock.run_for(30_000)
+
+    after_count =
+      Enum.count(SlackMock.requests(), &(&1.method == "api/conversations.info"))
+
+    assert after_count == before_count
+  end
+
   defp status_requests do
     Enum.filter(SlackMock.requests(), &(&1.method == "api/assistant.threads.setStatus"))
   end
@@ -856,7 +926,10 @@ defmodule SalixIM.SlackRouterStatusTest do
     Enum.find_value(1..10, fn _attempt ->
       port = 40_000 + :erlang.phash2(SystemsRuntime.Proc.make_ref(), 20_000)
 
-      case start_supervised({Bandit, plug: SlackMock, port: port}, id: {:slack_mock, port}) do
+      case start_supervised(
+             {Bandit, plug: SlackMock, port: port, thousand_island_options: [num_acceptors: 2]},
+             id: {:slack_mock, port}
+           ) do
         {:ok, _pid} -> port
         {:error, _reason} -> nil
       end

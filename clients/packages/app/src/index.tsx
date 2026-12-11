@@ -7,14 +7,13 @@ import {
   createRoute,
   createRouter,
 } from "@tanstack/react-router";
-import { Suspense, lazy, useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useCommaClientSettings } from "./components/commaClientSettings";
 import { captureCommaPageView } from "./analytics/client";
 import {
   CommaAuthenticatedLayout,
   CommaProductLayout,
   CommaRootLayout,
-  CommaWorkbenchHost,
 } from "./components/AppLayout";
 import {
   CommaAppearanceProvider,
@@ -464,40 +463,10 @@ const imClaimRoute = createRoute({
   },
 });
 
-const routeTree = (() => {
-  if (import.meta.env.DEV) {
-    const RuntimeWorkbenchRoute = lazy(() =>
-      import("./devtools/runtime-workbench/RuntimeWorkbenchRoute").then((module) => ({
-        default: module.RuntimeWorkbenchRoute,
-      }))
-    );
-
-    // Dev-only: a sibling of the authenticated tree (not a child), so it
-    // renders bare — no auth gate, no product chrome — via CommaWorkbenchHost.
-    const runtimeWorkbenchRoute = createRoute({
-      getParentRoute: () => rootRoute,
-      path: "dev/workbench",
-      component: () => (
-        <CommaWorkbenchHost>
-          <Suspense fallback={null}>
-            <RuntimeWorkbenchRoute />
-          </Suspense>
-        </CommaWorkbenchHost>
-      ),
-    });
-
-    return rootRoute.addChildren({
-      authedRouteTree,
-      imClaimRoute,
-      runtimeWorkbenchRoute,
-    });
-  }
-
-  return rootRoute.addChildren({
-    authedRouteTree,
-    imClaimRoute,
-  });
-})();
+const routeTree = rootRoute.addChildren({
+  authedRouteTree,
+  imClaimRoute,
+});
 
 function createCommaRouter() {
   return createRouter({
@@ -560,6 +529,7 @@ export function CommaApp() {
 export { MeetingRecorderWindowApp } from "./components/MeetingRecorderWindowApp";
 
 export { SitePermissionMenuApp } from "./components/SitePermissionMenuApp";
+export { ProactivePreviewWindow } from "./components/proactivity/ProactivePreviewWindow";
 export { TaskPanelApp } from "./components/tasks/TaskPanelApp";
 
 export { adoptCftLinkReturn } from "./components/tasks/cftPersonalLink";

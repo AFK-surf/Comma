@@ -219,9 +219,9 @@ defmodule Salix.Bindings.MeetingCalendarTest do
 
     ensure_started!(MockExternalHTTP)
     Agent.update(MockExternalHTTP, fn _ -> %{responses: %{}, requests: []} end)
-    port = start_bandit_retry!()
-    SystemsRuntime.put_env(:salix_store, :composio_base_url_override, "http://127.0.0.1:#{port}")
-    SystemsRuntime.put_env(:salix_im, :slack_api_base_url, "http://127.0.0.1:#{port}/api")
+    base_url = SalixIM.TestSupport.BanditServer.serve_shared_plug!(MockExternalHTTP)
+    SystemsRuntime.put_env(:salix_store, :composio_base_url_override, base_url)
+    SystemsRuntime.put_env(:salix_im, :slack_api_base_url, base_url <> "/api")
 
     tenant_id = Ids.new_tenant_id()
     group_id = Ids.new_group_id(tenant_id)
@@ -483,9 +483,9 @@ defmodule Salix.Bindings.MeetingCalendarTest do
       |> List.last()
 
     rejected =
-      Req.post!(
-        SalixWeb.Application.base_url() <>
-          "/v1/calendar/google/notifications/#{group["group_id"]}/#{group["calendar_id"]}/#{source["source_id"]}",
+      SalixWeb.TestSupport.EndpointClient.request!(
+        :post,
+        "/v1/calendar/google/notifications/#{group["group_id"]}/#{group["calendar_id"]}/#{source["source_id"]}",
         headers: [
           {"x-goog-channel-id", renewed_watch["channel_id"]},
           {"x-goog-channel-token", "wrong-token"},
@@ -498,9 +498,9 @@ defmodule Salix.Bindings.MeetingCalendarTest do
     assert provider_list_request_count() == 1
 
     response =
-      Req.post!(
-        SalixWeb.Application.base_url() <>
-          "/v1/calendar/google/notifications/#{group["group_id"]}/#{group["calendar_id"]}/#{source["source_id"]}",
+      SalixWeb.TestSupport.EndpointClient.request!(
+        :post,
+        "/v1/calendar/google/notifications/#{group["group_id"]}/#{group["calendar_id"]}/#{source["source_id"]}",
         headers: [
           {"x-goog-channel-id", renewed_watch["channel_id"]},
           {"x-goog-channel-token", get_in(proxy_request, [:body, "arguments", "token"])},
@@ -659,9 +659,9 @@ defmodule Salix.Bindings.MeetingCalendarTest do
     assert Registry.lookup(SalixCalendar.Registry, actor_key) == []
 
     response =
-      Req.post!(
-        SalixWeb.Application.base_url() <>
-          "/v1/calendar/google/notifications/#{group_id}/#{calendar_id}/#{source_id}",
+      SalixWeb.TestSupport.EndpointClient.request!(
+        :post,
+        "/v1/calendar/google/notifications/#{group_id}/#{calendar_id}/#{source_id}",
         headers: [
           {"x-goog-channel-id", "forged"},
           {"x-goog-channel-token", "forged"},
@@ -5648,20 +5648,6 @@ defmodule Salix.Bindings.MeetingCalendarTest do
 
   # Settles until the condition holds; it fails on clock time if it never does.
   defp eventually(fun, _retries \\ nil), do: settle_until(fun)
-
-  defp start_bandit_retry! do
-    Enum.find_value(1..10, fn _ ->
-      port = 40_000 + :erlang.phash2(SystemsRuntime.Proc.make_ref(), 20_000)
-
-      case ExUnit.Callbacks.start_supervised(
-             {Bandit, plug: MockExternalHTTP, port: port, ip: {127, 0, 0, 1}},
-             id: {:meeting_calendar_bandit, port}
-           ) do
-        {:ok, _pid} -> port
-        {:error, _reason} -> nil
-      end
-    end) || raise "could not bind meeting calendar test server"
-  end
 
   defp ensure_started!(module) do
     case SystemsRuntime.Proc.whereis(module) do

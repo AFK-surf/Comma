@@ -443,13 +443,6 @@ export type ScreenListed = {
   clipboard?: ClipType[];
 };
 
-/**
- * `POST /screens/start`'s body: the Android Virtual Device to start, named as `GET /screens?devices=1` said it. It answers
- * the id it will be listed as; the client takes the device listed there under that AVD's `name`, and its instance.
- * `POST /screens/<id>/close`'s body: `{instance}`, the one it means.
- */
-export type ScreenStart = { avd: string };
-
 /** The 画质 a view may ask besides 自动 (none): 流畅, 高清, 原画. */
 export const SCREEN_QUALITIES = ["smooth", "hd", "original"] as const;
 export type ScreenQuality = (typeof SCREEN_QUALITIES)[number];

@@ -293,6 +293,15 @@ fn default_commit_batch(
   on_done : (CookieBatchCommitResult) -> Unit,
 ) -> Unit {
   let batch_len = batch.length()
+  // (this run keeps no browser data, host_data.pion: nothing written into the host's folder)
+  if !browser_keeps_data.v {
+    let items : Array[CookieItemOutcome] = []
+    for _ in 0..<batch_len {
+      items.push(CookieItemOutcome::ItemFailed)
+    }
+    on_done(CookieBatchCommitResult::{ ok: false, error: "browser data is not kept this run", items })
+    return
+  }
   let req_id = ui::browser_set_cookies_async(
     partition,
     batch,
@@ -368,6 +377,24 @@ fn BrowserImportHost::forget_touched(self : BrowserImportHost, partition : Strin
   for p in keep {
     self.touched_partitions.push(p)
   }
+}
+
+///|
+/// The partitions an import is writing or has written that may not be named in `browserPartitions` yet (the app reset
+/// lets them go with the rest).
+pub fn browser_import_partitions_open() -> Array[String] {
+  let out : Array[String] = []
+  for h in active_import_hosts {
+    if h.busy && h.import_partition != "" && !out.contains(h.import_partition) {
+      out.push(h.import_partition)
+    }
+    for tp in h.touched_partitions {
+      if !out.contains(tp) {
+        out.push(tp)
+      }
+    }
+  }
+  out
 }
 
 ///|

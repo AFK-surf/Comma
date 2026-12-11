@@ -1,0 +1,491 @@
+// Usage analytics' second batch through the bridge (design v3.1 batch 2, events 15-19): the Settings pages counted as
+// entered (Usage & billing with where it was opened from, Channels), a checkout's way (asked, refused, returned from
+// once), each made only while a reporting is and its session resolved.
+
+import "comma_app_state"
+import "comma_core"
+import "json"
+
+fn b2_events(got : Array[comma_app_state::AnalyticsRecord], name : String) -> Array[String] {
+  let out : Array[String] = []
+  for r in got {
+    if r.event.name == name {
+      let props : Array[String] = []
+      for p in r.event.props {
+        if ["billing_entry", "plan_key", "error_kind", "state"].contains(p.0) {
+          props.push(p.0 + "=" + (match p.1 { json::Json::Str(s) => s; _ => "?" }))
+        }
+      }
+      out.push(props.join(","))
+    }
+  }
+  out
+}
+
+test "analytics batch 2: Settings pages counted as entered, Usage & billing with where it was opened from" {
+  let (_, b, got, _) = wired_signed_in()
+  got.clear()
+  b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Channels))
+  b.sync()
+  b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::General))
+  b.sync()
+  b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Channels))
+  b.sync()
+  debug_assert(b2_events(got, "comma_channels_opened").length() == 2, "each entry once: " + wired_names(got))
+  b.act(comma_app_state::AppAction::OpenBilling("menu_bar"))
+  b.sync()
+  b.act(comma_app_state::AppAction::OpenBilling("credit_warning"))
+  b.sync()
+  b.act(comma_app_state::AppAction::CloseSettings)
+  b.sync()
+  b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::UsageBilling))
+  b.sync()
+  b.act(comma_app_state::AppAction::Rich(comma_app_state::RichCardAct::SetCreditWarning(None)))
+  debug_assert(b2_events(got, "comma_billing_opened") == ["billing_entry=menu_bar", "billing_entry=settings"], "entered twice, from where; a notice followed while it is open not again: " + b2_events(got, "comma_billing_opened").join(" | "))
+}
+
+test "analytics batch 2: a page shown as the reporting starts is not counted; one entered while off never is" {
+  let (_, b, got, _) = wired_signed_in()
+  b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetUsageAnalytics(false))))
+  b.sync()
+  b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Channels))
+  b.sync()
+  b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetUsageAnalytics(true))))
+  b.sync()
+  debug_assert(b2_events(got, "comma_channels_opened").length() == 0, "entered while off, kept open as it starts: none")
+}
+
+// (a signed-in bridge over a FakeHost answered by hand, analytics on, its events kept)
+fn b2_host() -> (comma_core::FakeHost, Bridge, Array[comma_app_state::AnalyticsRecord]) {
+  let host = comma_core::FakeHost::new(test_info())
+  let sig = comma_core::CoreSignals::new(host.core)
+  let ports = BridgePorts::{
+    core: host.core,
+    signals: sig,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      host.cmd(c)
+      let _ = sig.apply(host.core)
+    },
+    open_url: fn(_u : String) { () },
+    platform: comma_app_state::Platform::Linux,
+    traffic_lights: false,
+  }
+  let b = Bridge::new(ports)
+  let got : Array[comma_app_state::AnalyticsRecord] = []
+  b.set_analytics(comma_app_state::AnalyticsCommon::{ channel: "staging", app_version: "2.0.0", build_sha: "unknown" }, fn() { 10L }, fn(r : comma_app_state::AnalyticsRecord) { got.push(r) }, fn(_g : Int) { () })
+  b.act(comma_app_state::AppAction::AnalyticsLegacyProfile(false))
+  host.start()
+  let settle = fn() {
+    let _ = sig.apply(host.core)
+    b.sync()
+  }
+  settle()
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  let _ = host.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_h\",\"expires_in\":600}")
+  settle()
+  b.act(comma_app_state::AppAction::TypeCode("123456"))
+  let _ = host.respond("POST", "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_h\",\"token\":\"t-h\",\"user\":{\"id\":\"u_h\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}}")
+  let _ = host.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u_h\",\"email\":\"lin@example.com\",\"name\":\"Lin\",\"locale\":\"en\"}")
+  let _ = host.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"group_id\":\"g_p\",\"id\":\"ws_p\",\"name\":\"Mine\",\"kind\":\"standard\",\"status\":\"ready\"}]}")
+  settle()
+  (host, b, got)
+}
+
+test "analytics batch 2: a checkout asked, opened, returned from twice: requested, then one return" {
+  let (host, b, got) = b2_host()
+  let checkout = "/v1/comma/workspaces/ws_p/billing/checkout"
+  got.clear()
+  b.effect(comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::Checkout("pro_monthly")))
+  b.sync()
+  debug_assert(host.respond("POST", checkout, 200, "{\"url\":\"https://checkout.example.test/s\"}"), "the checkout's session")
+  b.sync()
+  b.effect(comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::Checkout("pro_monthly")))
+  b.sync()
+  debug_assert(host.respond("POST", checkout, 200, "{\"url\":\"https://checkout.example.test/s2\"}"), "the second's")
+  b.sync()
+  b.act(comma_app_state::AppAction::OpenLink(comma_app_state::AppLink::LinkBillingReturn("portal")))
+  b.sync()
+  b.act(comma_app_state::AppAction::OpenLink(comma_app_state::AppLink::LinkBillingReturn("success")))
+  b.sync()
+  b.act(comma_app_state::AppAction::OpenLink(comma_app_state::AppLink::LinkBillingReturn("cancel")))
+  b.sync()
+  debug_assert(b2_events(got, "comma_checkout_requested") == ["plan_key=pro_monthly", "plan_key=pro_monthly"], "asked twice: " + wired_names(got))
+  debug_assert(b2_events(got, "comma_billing_returned") == ["state=success"], "two checkouts, a portal return left, then two returns: one: " + b2_events(got, "comma_billing_returned").join(" | "))
+  b.effect(comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::Checkout("Bad Plan!")))
+  b.sync()
+  debug_assert(host.respond("POST", checkout, 500, "{\"error\":{\"code\":\"internal\"}}"), "refused")
+  b.sync()
+  debug_assert(b2_events(got, "comma_checkout_requested").contains("") && b2_events(got, "comma_checkout_open_failed") == ["error_kind=request_failed"], "a plan not a key's shape left out; refused: request_failed: " + wired_names(got))
+}
+
+fn b2_claim(got : Array[comma_app_state::AnalyticsRecord]) -> String {
+  let out : Array[String] = []
+  for r in got {
+    if r.event.name.starts_with("comma_im_claim_") {
+      let props : Array[String] = []
+      for p in r.event.props {
+        if p.0 == "provider" || p.0 == "claim_outcome" {
+          props.push(match p.1 { json::Json::Str(s) => s; _ => "?" })
+        }
+      }
+      out.push(r.event.name.slice(15, r.event.name.length()).to_string() + "(" + props.join(",") + ")")
+    }
+  }
+  out.join(" ")
+}
+
+// ImClaimRoute.tsx's counts on an IM claim's page: its preview viewed once per status in a row, sign-in on a valid
+// one, each confirm the person makes (a replace is a new one), each redeem's end with its outcome (the answer's
+// provider where it gives one).
+test "analytics batch 2: an IM claim's page, viewed, replaced, then connected" {
+  let (host, b, got) = b2_host()
+  let preview = "/v1/comma/public/im-guest/claims/cimc_live1234"
+  let redeem = "/v1/comma/integrations/im-guest/claim"
+  got.clear()
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OpenRoute("/im-claim/cimc_live1234")))
+  b.sync()
+  debug_assert(host.respond("GET", preview, 200, "{\"provider\":\"imessage\",\"peer_hint\":\"+14155550101\",\"expires_at\":2000000000}"), "preview")
+  b.sync()
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::ClaimConfirm))
+  b.sync()
+  debug_assert(host.respond("POST", redeem, 409, "{\"error\":{\"code\":\"channel_already_linked\",\"message\":\"linked\"}}"), "409 replace")
+  b.sync()
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::ClaimConfirm))
+  b.sync()
+  debug_assert(host.respond("POST", redeem, 200, "{\"provider\":\"imessage\",\"workspace_id\":\"ws_p\",\"already_redeemed\":false,\"return_url\":\"sms:+14155550101\",\"import\":{\"status\":\"completed\"}}"), "connected")
+  b.sync()
+  let said = b2_claim(got)
+  debug_assert(said == "viewed(imessage,valid) confirmed(imessage) failed(imessage,channel_already_linked) confirmed(imessage) succeeded(imessage,connected)", "counted as the desktop app does: " + said)
+}
+
+// experience.ts per surface: Home's Router chat ready once while shown; out of sight and back, ready again.
+test "analytics batch 2: a conversation shown is ready once each time it is shown" {
+  let (_, b, got, _) = wired_signed_in()
+  let readies = fn() { b2_events(got, "comma_conversation_ready").length() }
+  let first = readies()
+  debug_assert(first == 1, "Home's chat ready once: " + wired_names(got))
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Inbox)))
+  b.sync()
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+  b.sync()
+  debug_assert(readies() == 2, "shown again: ready again: " + wired_names(got))
+  for r in got {
+    if r.event.name == "comma_conversation_ready" {
+      debug_assert(r.event.props.contains(("surface", json::Json::Str("home"))), "on Home")
+    }
+  }
+}
+
+// (a conversation as the core shows it: its person's messages (id, request id), the reply's draft (words, sources),
+// its participant's error (when updated), read or not)
+fn b2_view(ready : Bool, users : Array[(String, String)], draft : Option[(String, Array[String])], error : Option[Int64]) -> comma_core::ChatView {
+  let rows : Array[comma_core::ChatRow] = []
+  for u in users {
+    let j = "{\"message_id\":\"" + u.0 + "\",\"kind\":\"text\",\"actor_type\":\"user\",\"client_request_id\":\"" + u.1 + "\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"}]}"
+    match json::parse(j) {
+      Ok(v) => match comma_protocol::decode_message(v, "$") { Ok(m) => rows.push(comma_core::ChatRow::Message(m)); Err(e) => debug_assert(false, e.message) }
+      Err(_) => ()
+    }
+  }
+  match draft {
+    Some((words, sources)) => rows.push(comma_core::ChatRow::Draft(comma_protocol::AssistantDraft::{ conversation_id: "c_1", draft_id: "d_1", response_key: "r_1", revision: None, source_message_ids: sources, status: comma_protocol::DraftStatus::Streaming, text: words }))
+    None => ()
+  }
+  let ps = match error {
+    Some(at) => Some(comma_protocol::ParticipantStatus::{ conversation_id: "c_1", participant_id: "p_1", state: "error", updated_at: at, issue: "runtime_failed", issue_trigger: "", issue_source: "", issue_profile_name: "", issue_reset_at_ms: 0L, issue_scope: "", loop_wake: false, waiting: false, wait_tool: "", wait_started_at: 0L, working_conversation_ids: [] })
+    None => None
+  }
+  comma_core::ChatView::{ conversation_id: "c_1", group_id: "g_1", title: "", rows, composer: "", has_older: false, loading: false, loading_older: false, live: true, error: None, history_known: ready, reply_to: None, participant_status: ps, sync_warning: "", activity: None, reply_wait: comma_core::ReplyWait::NotAwaited }
+}
+
+// (the reviewer's three moments) A ready conversation with an error already there: ready alone. Another identity
+// (re-authenticating): from nothing, ready again alone. A new error under it: counted. A's again: from nothing.
+test "analytics batch 2: re-authentication, the observer's three moments" {
+  let (_, b, got, _) = wired_signed_in()
+  got.clear()
+  b.analytics_conversation("route", true, Some(b2_view(true, [], None, Some(1L))), Some("u_a"), None, "live")
+  debug_assert(b2_events(got, "comma_conversation_ready").length() == 1 && b2_events(got, "comma_participant_failed").length() == 0, "(a) ready with an error already: ready alone: " + wired_names(got))
+  b.analytics_conversation("route", true, Some(b2_view(true, [], None, Some(1L))), None, None, "live")
+  debug_assert(b2_events(got, "comma_conversation_ready").length() == 2 && b2_events(got, "comma_participant_failed").length() == 0, "another identity: from nothing: " + wired_names(got))
+  b.analytics_conversation("route", true, Some(b2_view(true, [], None, Some(2L))), None, None, "live")
+  debug_assert(b2_events(got, "comma_participant_failed").length() == 1, "(b) a new error under it: " + wired_names(got))
+  b.analytics_conversation("route", true, Some(b2_view(true, [], None, Some(2L))), Some("u_a"), None, "live")
+  debug_assert(b2_events(got, "comma_conversation_ready").length() == 3 && b2_events(got, "comma_participant_failed").length() == 1, "(c) A again: from nothing: " + wired_names(got))
+}
+
+// (the reviewer's) A turn waited on, no longer waited on (its 150 s run out), then its first words: counted, its source
+// id told only in its own shape.
+test "analytics batch 2: the first words after the wait ran out are still counted" {
+  let (_, b, got, _) = wired_signed_in()
+  let src = "msg1_0000000000000000042"
+  b.analytics_conversation("rail", true, Some(b2_view(true, [], None, None)), Some("u_a"), None, "live")
+  b.analytics_conversation("rail", true, Some(b2_view(true, [(src, "cr_1")], None, None)), Some("u_a"), Some("cr_1"), "live")
+  b.analytics_conversation("rail", true, Some(b2_view(true, [(src, "cr_1")], None, None)), Some("u_a"), None, "live")
+  got.clear()
+  b.analytics_conversation("rail", true, Some(b2_view(true, [(src, "cr_1")], Some(("Here", [src])), None)), Some("u_a"), None, "live")
+  b.analytics_conversation("rail", true, Some(b2_view(true, [(src, "cr_1")], Some(("Here it is", [src])), None)), Some("u_a"), None, "live")
+  let first = b2_events(got, "comma_reply_first_visible")
+  debug_assert(first.length() == 1, "once: " + wired_names(got))
+  let mut told = ""
+  for r in got {
+    if r.event.name == "comma_reply_first_visible" {
+      for p in r.event.props {
+        if p.0 == "source_message_id" { told = match p.1 { json::Json::Str(s) => s; _ => "?" } }
+      }
+    }
+  }
+  debug_assert(told == src, "its source: " + told)
+}
+
+
+// conversationChannel.ts's connection as the core keeps it: after the first ready state, each change told; a
+// reconnecting then live told with how long it took.
+test "analytics batch 2: a conversation's connection, reconnecting then live with its time" {
+  let (_, b, got, _) = wired_signed_in()
+  b.analytics_conversation("route", true, Some(b2_view(true, [], None, None)), Some("u_a"), None, "live")
+  got.clear()
+  b.analytics_conversation("route", true, Some(b2_view(true, [], None, None)), Some("u_a"), None, "reconnecting")
+  b.analytics_conversation("route", true, Some(b2_view(true, [], None, None)), Some("u_a"), None, "live")
+  let said : Array[String] = []
+  for r in got {
+    if r.event.name == "comma_connection_state_changed" {
+      let mut st = ""
+      let mut timed = false
+      for p in r.event.props {
+        if p.0 == "state" { st = match p.1 { json::Json::Str(x) => x; _ => "?" } }
+        if p.0 == "duration_ms" { timed = true }
+      }
+      said.push(st + (if timed { "+time" } else { "" }))
+    }
+  }
+  debug_assert(said == ["reconnecting", "live+time"], "told: " + said.join(" "))
+}
+
+// (the reviewer's cases, as given: a redeem's 404 is no second preview; a portal's session opens no checkout; white
+// space is no first words)
+
+test "analytics batch 2: independent rejected redeem is not a second preview" {
+  let (host, b, got) = b2_host()
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OpenRoute("/im-claim/cimc_live1234")))
+  b.sync()
+  debug_assert(host.respond("GET", "/v1/comma/public/im-guest/claims/cimc_live1234", 200, "{\"provider\":\"imessage\",\"peer_hint\":\"example\",\"expires_at\":2000000000}"), "preview")
+  b.sync()
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::ClaimConfirm))
+  b.sync()
+  debug_assert(host.respond("POST", "/v1/comma/integrations/im-guest/claim", 404, "{}"), "redeem")
+  b.sync()
+  b.sync()
+  let said = b2_claim(got)
+  debug_assert(said == "viewed(imessage,valid) confirmed(imessage) failed(imessage,invalid)", "events: " + said)
+}
+
+test "analytics batch 2: independent portal cannot open another checkout" {
+  let (host,b,got) = b2_host()
+  b.effect(comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::Checkout("pro")))
+  b.sync()
+  b.effect(comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::OpenBillingPortal))
+  b.sync()
+  debug_assert(host.respond("POST","/v1/comma/workspaces/ws_p/billing/portal",200,"{\"id\":\"b\",\"provider\":\"stripe\",\"url\":\"https://billing.example.com/p\"}"), "portal responded")
+  b.sync()
+  debug_assert(host.respond("POST","/v1/comma/workspaces/ws_p/billing/checkout",500,"{}"), "checkout failed")
+  b.sync()
+  b.act(comma_app_state::AppAction::OpenLink(comma_app_state::AppLink::LinkBillingReturn("success")))
+  b.sync()
+  let f = b2_events(got,"comma_checkout_open_failed")
+  let r = b2_events(got,"comma_billing_returned")
+  debug_assert(f.length() == 1 && r.length() == 0, "failed=" + f.length().to_string() + ", returned=" + r.length().to_string())
+}
+
+test "analytics batch 2: independent whitespace is not first visible words" {
+  let (_, b, got, _) = wired_signed_in()
+  let src = "msg1_0000000000000000042"
+  b.analytics_conversation("rail", true, Some(b2_view(true, [], None, None)), Some("u_a"), None, "live")
+  b.analytics_conversation("rail", true, Some(b2_view(true, [(src,"cr")], None, None)), Some("u_a"), Some("cr"), "live")
+  got.clear()
+  b.analytics_conversation("rail", true, Some(b2_view(true, [(src,"cr")], Some(("\n\t", [src])), None)), Some("u_a"), None, "live")
+  debug_assert(b2_events(got,"comma_reply_first_visible").length() == 0, "blank tab and newline emitted first visible")
+}
+
+// (the reviewer's) Usage & billing opened before the workspace list is answered: counted once it is.
+
+
+fn b2_without_workspace() -> (comma_core::FakeHost, Bridge, Array[comma_app_state::AnalyticsRecord]) {
+  let host = comma_core::FakeHost::new(test_info())
+  let sig = comma_core::CoreSignals::new(host.core)
+  let ports = BridgePorts::{
+    core: host.core,
+    signals: sig,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      host.cmd(c)
+      let _ = sig.apply(host.core)
+    },
+    open_url: fn(_u : String) { () },
+    platform: comma_app_state::Platform::Linux,
+    traffic_lights: false,
+  }
+  let b = Bridge::new(ports)
+  let got : Array[comma_app_state::AnalyticsRecord] = []
+  b.set_analytics(comma_app_state::AnalyticsCommon::{ channel: "staging", app_version: "2.0.0", build_sha: "unknown" }, fn() { 10L }, fn(r : comma_app_state::AnalyticsRecord) { got.push(r) }, fn(_g : Int) { () })
+  b.act(comma_app_state::AppAction::AnalyticsLegacyProfile(false))
+  host.start()
+  let settle = fn() {
+    let _ = sig.apply(host.core)
+    b.sync()
+  }
+  settle()
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  let _ = host.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_h\",\"expires_in\":600}")
+  settle()
+  b.act(comma_app_state::AppAction::TypeCode("123456"))
+  let _ = host.respond("POST", "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_h\",\"token\":\"t-h\",\"user\":{\"id\":\"u_h\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}}")
+  let _ = host.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u_h\",\"email\":\"lin@example.com\",\"name\":\"Lin\",\"locale\":\"en\"}")
+  settle()
+  (host, b, got)
+}
+
+test "independent old gate billing waits for workspace preference" {
+  let (h,b,got) = b2_without_workspace()
+  b.act(comma_app_state::AppAction::OpenBilling("menu_bar"))
+  b.sync()
+  let before = b2_events(got,"comma_billing_opened").length()
+  debug_assert(h.respond("GET","/v1/comma/workspaces",200,"{\"data\":[]}"),"workspace lookup actually pending")
+  b.sync()
+  let after = b2_events(got,"comma_billing_opened")
+  debug_assert(before == 0 && after == ["billing_entry=menu_bar"], "before workspace resolved=" + before.to_string() + ", final=" + after.join(","))
+}
+
+// (the reviewer's second round, as given: the workspace list's answer is one account's; a page entered and waiting is
+// one report's; an IM claim's page opened again is a new page; a full-width space is white space)
+test "analytics batch 2: independent unicode whitespace is not first visible words" {
+  let (_, b, got, _) = wired_signed_in()
+  let src = "msg1_0000000000000000042"
+  b.analytics_conversation("rail", true, Some(b2_view(true, [], None, None)), Some("u_a"), None, "live")
+  b.analytics_conversation("rail", true, Some(b2_view(true, [(src,"cr")], None, None)), Some("u_a"), Some("cr"), "live")
+  got.clear()
+  b.analytics_conversation("rail", true, Some(b2_view(true, [(src,"cr")], Some(("　", [src])), None)), Some("u_a"), None, "live")
+  debug_assert(b2_events(got,"comma_reply_first_visible").length() == 0, "U+3000 emitted first visible")
+}
+
+test "analytics batch 2: independent re-enter claim" {
+  let (host, b, got) = b2_host()
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OpenRoute("/im-claim/cimc_live1234")))
+  b.sync()
+  debug_assert(host.respond("GET", "/v1/comma/public/im-guest/claims/cimc_live1234", 200, "{\"provider\":\"imessage\",\"peer_hint\":\"example\",\"expires_at\":2000000000}"), "preview")
+  b.sync()
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::CloseRoute))
+  b.sync()
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OpenRoute("/im-claim/cimc_live1234")))
+  b.sync()
+  debug_assert(host.respond("GET", "/v1/comma/public/im-guest/claims/cimc_live1234", 200, "{\"provider\":\"imessage\",\"peer_hint\":\"example\",\"expires_at\":2000000000}"), "preview")
+  b.sync()
+  debug_assert(b2_events(got,"comma_im_claim_viewed").length() == 2, b2_claim(got))
+}
+test "analytics batch 2: independent billing ready while off" {
+  let (h,b,got) = b2_without_workspace()
+  b.act(comma_app_state::AppAction::OpenBilling("menu_bar"))
+  b.sync()
+  b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetUsageAnalytics(false))))
+  b.sync()
+  debug_assert(h.respond("GET","/v1/comma/workspaces",200,"{\"data\":[]}"),"workspace lookup actually pending")
+  b.sync()
+  b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetUsageAnalytics(true))))
+  b.sync()
+  debug_assert(b2_events(got,"comma_billing_opened").length() == 0,"resumed onto billing: " + wired_names(got))
+}
+
+// The one fact of the process: a checkout opened while usage analytics was off is still one this run opened; a
+// return after it is turned on again is counted as the consent then says.
+test "analytics batch 2: a checkout opened while off, its return counted once on again" {
+  let (host, b, got) = b2_host()
+  b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetUsageAnalytics(false))))
+  b.sync()
+  b.effect(comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::Checkout("pro")))
+  b.sync()
+  debug_assert(host.respond("POST", "/v1/comma/workspaces/ws_p/billing/checkout", 200, "{\"url\":\"https://checkout.example.test/s\"}"), "opened")
+  b.sync()
+  b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetUsageAnalytics(true))))
+  b.sync()
+  got.clear()
+  b.act(comma_app_state::AppAction::OpenLink(comma_app_state::AppLink::LinkBillingReturn("success")))
+  b.sync()
+  debug_assert(b2_events(got, "comma_billing_returned") == ["state=success"] && b2_events(got, "comma_checkout_requested").length() == 0, "the return counted once, nothing made while off: " + wired_names(got))
+}
+
+// JS `String.prototype.trim`'s set: U+FEFF is white space, U+0085 is not.
+test "analytics batch 2: a draft of U+FEFF alone is no words, one of U+0085 is" {
+  let (_, b, got, _) = wired_signed_in()
+  let src = "msg1_0000000000000000042"
+  b.analytics_conversation("rail", true, Some(b2_view(true, [], None, None)), Some("u_a"), None, "live")
+  b.analytics_conversation("rail", true, Some(b2_view(true, [(src, "cr")], None, None)), Some("u_a"), Some("cr"), "live")
+  got.clear()
+  b.analytics_conversation("rail", true, Some(b2_view(true, [(src, "cr")], Some(("\u{FEFF}", [src])), None)), Some("u_a"), None, "live")
+  debug_assert(b2_events(got, "comma_reply_first_visible").length() == 0, "U+FEFF: none")
+  b.analytics_conversation("rail", true, Some(b2_view(true, [(src, "cr")], Some(("\u{0085}", [src])), None)), Some("u_a"), None, "live")
+  debug_assert(b2_events(got, "comma_reply_first_visible").length() == 1, "U+0085: words")
+}
+
+
+// (the reviewer's) B's own list answer, by its request, releases B's entry; a late answer of the lease before counts
+// nothing more.
+test "analytics batch 2: review leases under out-of-order replies" {
+  let (host,b,got) = b2_host()
+  b.act(comma_app_state::AppAction::SignOut)
+  let _ = b.ports.signals.apply(host.core)
+  b.sync()
+  b.act(comma_app_state::AppAction::TypeEmail("b@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  let _ = host.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_b\",\"expires_in\":600}")
+  let _ = b.ports.signals.apply(host.core)
+  b.sync()
+  b.act(comma_app_state::AppAction::TypeCode("123456"))
+  let _ = host.respond("POST", "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_b\",\"token\":\"t-b\",\"user\":{\"id\":\"u_b\",\"email\":\"b@example.com\",\"name\":\"Lin\"}}")
+  let _ = host.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u_b\",\"email\":\"b@example.com\",\"name\":\"Lin\",\"locale\":\"en\"}")
+  let _ = b.ports.signals.apply(host.core)
+  b.sync()
+  got.clear()
+  b.act(comma_app_state::AppAction::OpenBilling("menu_bar"))
+  let _ = b.ports.signals.apply(host.core)
+  b.sync()
+  let before = b2_events(got,"comma_billing_opened").length()
+  let reqs : Array[comma_core::SentRequest] = []
+  for req in host.waiting() {
+    if req.req.method == "GET" && req.req.path.starts_with("/v1/comma/workspaces") { reqs.push(req) }
+  }
+  let names : Array[String] = []
+  for x in reqs {
+    let g = match x.req.lease { Some(l) => l.generation; None => -1 }
+    names.push(x.req.path + " gen=" + g.to_string())
+  }
+  let current = host.find("GET", "/v1/comma/workspaces").is_some()
+  debug_assert(current && reqs.length() > 1, "workspace requests: " + names.join(" | "))
+  let mut index = -1
+  for i, req in reqs {
+    if req.req.path == "/v1/comma/workspaces" { index = i }
+  }
+  debug_assert(index >= 0, "list request found")
+  host.answer_id(reqs[index].id,200,[],"{\"data\":[]}".to_bytes())
+  let _ = b.ports.signals.apply(host.core)
+  b.sync()
+  debug_assert(before == 0 && b2_events(got,"comma_billing_opened") == ["billing_entry=menu_bar"], "B response releases B entry")
+  for req in reqs { if req.id != reqs[index].id { host.answer_id(req.id,200,[],"{\"data\":[]}".to_bytes()) } }
+  let _ = b.ports.signals.apply(host.core)
+  b.sync()
+  debug_assert(b2_events(got,"comma_billing_opened") == ["billing_entry=menu_bar"], "late stale response counted twice")
+}
+
+// useUsageBillingCategory.tsx:206-228: a checkout's session the host refuses to open is open_failed, and no return
+// from it is counted; a portal's page refused is no checkout's.
+test "analytics batch 2: a checkout's session the host refuses to open" {
+  let (host, b, got) = b2_host()
+  b.on_open_page(fn(u : String) { !u.contains("checkout") })
+  got.clear()
+  b.effect(comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::Checkout("pro")))
+  b.sync()
+  debug_assert(host.respond("POST", "/v1/comma/workspaces/ws_p/billing/checkout", 200, "{\"url\":\"https://checkout.example.test/s\"}"), "the session")
+  b.sync()
+  b.act(comma_app_state::AppAction::OpenLink(comma_app_state::AppLink::LinkBillingReturn("success")))
+  b.sync()
+  debug_assert(b2_events(got, "comma_checkout_open_failed") == ["plan_key=pro,error_kind=open_failed"] && b2_events(got, "comma_billing_returned").length() == 0, "open_failed, no return: " + wired_names(got) + " " + b2_events(got, "comma_checkout_open_failed").join("|"))
+}

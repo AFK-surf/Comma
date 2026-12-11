@@ -9,7 +9,7 @@ test "drive rail: a space's rename sheet opened in a Standard workspace goes wit
   sm_more(t, "Documents")
   t.click(view::Role::MenuItem, label=msg("drive_space_menu_rename"))
   t.run_for(400.0)
-  m.act(comma_app_state::AppAction::WorkspaceKind(true))
+  m.act(comma_app_state::AppAction::WorkspaceKind(true, false))
   t.run_for(400.0)
   if t.query(view::Role::TextField, label=msg("drive_new_folder_name_label")) is Some(_) {
     t.click(view::Role::TextField, label=msg("drive_new_folder_name_label"))

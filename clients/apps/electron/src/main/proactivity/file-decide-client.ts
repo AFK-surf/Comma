@@ -13,7 +13,7 @@ import type { proxyCommaApiRequest } from "../protocol";
 
 export const FILE_DECIDE_PATH = "/v1/comma/proactive/file-decide";
 
-const responseSchema = z
+export const fileDecideResponseSchema = z
   .object({
     // A skipped ranking answers `ok: false` with a `skipped_reason`; it fails this schema and is dropped silently.
     ok: z.literal(true),
@@ -33,11 +33,19 @@ export function fileDecideBody(
     ...(workspaceId ? { workspace_id: workspaceId } : {}),
     input_text: request.input_text,
     app_category: request.app_category,
+    local_date: request.local_date,
     candidates: request.candidates.map((candidate) => ({
       id: candidate.id,
       name: candidate.name,
       ext: candidate.ext,
-      age_sec: candidate.age_sec,
+      ...(candidate.age_sec === undefined ? {} : { age_sec: candidate.age_sec }),
+      modified_date: candidate.modified_date,
+      ...(candidate.opened_date === undefined
+        ? {}
+        : { opened_date: candidate.opened_date }),
+      ...(candidate.front_ago_sec === undefined
+        ? {}
+        : { front_ago_sec: candidate.front_ago_sec }),
       intent: candidate.intent,
       edge_match: candidate.edge_match,
     })),
@@ -86,7 +94,7 @@ export function createFileDecideClient({
         await response.body?.cancel();
         return null;
       }
-      const parsed = responseSchema.safeParse(await response.json());
+      const parsed = fileDecideResponseSchema.safeParse(await response.json());
       return parsed.success ? parsed.data : null;
     } catch {
       return null;

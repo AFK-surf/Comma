@@ -64,12 +64,8 @@ describe("Menu", () => {
     await user.click(screen.getByRole("button", { name: "Open filters" }));
 
     const statusEntry = screen.getByRole("menuitem", { name: "Status" });
-    const statusContent = statusEntry.firstElementChild;
-    const statusIcon = statusEntry.querySelector('[data-slot="menu-item-icon"]');
 
     expect(statusEntry).toHaveAttribute("data-appearance", "sidebar");
-    expect(statusContent).toHaveClass("text-sidebar-text-secondary");
-    expect(statusIcon).toHaveClass("text-sidebar-icon-primary");
 
     await user.click(statusEntry);
     const backlogEntry = await screen.findByRole("menuitem", { name: "Backlog" });
@@ -79,18 +75,12 @@ describe("Menu", () => {
     expect(statusEntry).toHaveAttribute("aria-expanded", "true");
     expect(statusEntry).toHaveAttribute("aria-haspopup", "menu");
     expect(statusEntry).not.toHaveAttribute("data-hovered");
-    expect(statusContent).toHaveClass("bg-quaternary", "text-sidebar-text-highlight");
-    expect(statusIcon).toHaveClass("text-sidebar-icon-primary");
     await user.hover(
       screen.getByRole("button", { name: "Open filters", hidden: true })
     );
 
     await act(() => vi.advanceTimersByTimeAsync(motionDuration.submenuCloseDelay));
     expect(statusEntry).toHaveAttribute("aria-expanded", "false");
-    expect(statusContent).not.toHaveClass(
-      "bg-quaternary",
-      "text-sidebar-text-highlight"
-    );
     expect(screen.getByRole("menu", { name: "Open filters" })).toBeVisible();
   });
 
@@ -109,27 +99,19 @@ describe("Menu", () => {
 
     const renameItem = screen.getByRole("menuitem", { name: "Rename task" });
     const deleteItem = screen.getByRole("menuitem", { name: "Delete" });
-    const renameContent = renameItem.firstElementChild;
-    const deleteContent = deleteItem.firstElementChild;
 
     await user.hover(renameItem);
     fireEvent.pointerMove(renameItem, { clientX: 32, clientY: 48 });
     expect(renameItem).toHaveFocus();
-    expect(renameContent).toHaveClass("bg-quaternary");
 
     await user.keyboard("{ArrowDown}");
     fireEvent.pointerMove(renameItem, { clientX: 33, clientY: 49 });
 
     expect(deleteItem).toHaveFocus();
     expect(renameItem).toHaveAttribute("data-hovered", "true");
-    expect(deleteContent).toHaveClass("bg-menu-hover-error", "shadow-focus-gray");
-    expect(renameContent).not.toHaveClass("bg-quaternary");
 
     await user.unhover(renameItem);
     await user.hover(renameItem);
-
-    expect(renameContent).toHaveClass("bg-quaternary");
-    expect(deleteContent).not.toHaveClass("bg-menu-hover-error", "shadow-focus-gray");
   });
 
   it.each([

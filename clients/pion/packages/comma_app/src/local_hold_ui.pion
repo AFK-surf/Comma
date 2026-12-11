@@ -1,0 +1,77 @@
+// What this computer's data not yet this app's (comma_app_state local_hold.pion) shows, the one view every place uses:
+// Drive above its list, Settings › Devices in place of this computer's error line, Settings › Models in place of the
+// local model servers. Its title (`text-sm font-semibold text-primary`), its words (`text-sm text-tertiary`), and where
+// support may be needed Copy diagnostic details (secondary-gray, `sm`), Copied once pressed. The host's code is never in
+// what it shows: only in what is copied.
+
+import "comma_app_state"
+import "comma_tokens"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+///|
+/// The hold's notice in `parent`, made only while what it speaks for is held: `drive` the Drive page's (the Drive
+/// node's code), else the station's (Settings › Devices, Settings › Models). A warning block on the utility warning scale
+/// as InboxItem's warning tone is (`bg-utility-warning-50 [&_svg]:text-utility-warning-700`, its edge
+/// `border-utility-warning-200`, `rounded-lg p-lg`): in light the same ground as `bg-warning-primary`, in dark a low one
+/// (`bg-warning-primary` is the solid warning colour there), the warning triangle (`size-4 text-utility-warning-700`), the
+/// title (`text-sm font-semibold text-primary`), the words
+/// (`text-sm text-secondary`, as wide as a settings page's column at most), and where support may be needed Copy
+/// diagnostic details (secondary-gray, `sm`), Copied once pressed. `inset` the room round the block where it is placed.
+pub fn local_hold_notice(parent : view::View, m : comma_app_state::AppModel, drive~ : Bool = false, inset~ : (Double, Double, Double, Double) = (0.0, 0.0, 0.0, 0.0)) -> Unit {
+  let code = fn() { let h = m.local_hold.get(); if drive { h.1 } else { h.0 } }
+  // (the Drive node held too: the words say its local sync is off; the station alone: the Agents alone)
+  let both = fn() { drive || m.drive_held() }
+  let kind = fn() { comma_app_state::local_hold_kind(code()) }
+  parent.show(fn() { kind() != comma_app_state::LocalHoldKind::HoldNone }, at_once=true, fn(v : view::View) -> Unit {
+    let copied = signals::signal(false)
+    let _ = v.box(fn(place : view::View) -> Unit {
+      let _ = place.padding(view::Live::Is(inset))
+      let _ = place.box(fn(n : view::View) -> Unit {
+        let title = fn() { msg(comma_app_state::local_hold_keys(code(), drive=both()).0) }
+        let _ = n
+        .row(view::Live::Is(true))
+        .gap(view::Live::Is(comma_tokens::space_md))
+        .max_width(view::Live::Is(Some(local_hold_width)))
+        .padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_lg, comma_tokens::space_lg, comma_tokens::space_lg)))
+        .says(view::Live::By(fn() { Some(view::said(view::Role::Status, label=title())) }))
+        comma_ui::face(n, fn() { comma_tokens::radius_lg }, fn() { comma_ui::colors().utility_warning_50 }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().utility_warning_200) })
+        let _ = comma_ui::icon_node(n, ic("ExclamationTriangleIcon"), comma_ui::tw(4.0), fn() { comma_ui::colors().utility_warning_700 })
+        let _ = n.box(fn(col : view::View) -> Unit {
+          let _ = col.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_xs))
+          let _ = words_node(col, title, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_semibold, wrap=true)
+          let _ = words_node(col, fn() { msg(comma_app_state::local_hold_keys(code(), drive=both()).1) }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, wrap=true)
+          col.show(fn() { comma_app_state::local_hold_copies(kind()) }, at_once=true, fn(b : view::View) -> Unit {
+            let _ = b.box(fn(r : view::View) -> Unit {
+              let _ = r.padding(view::Live::Is((0.0, comma_tokens::space_sm, 0.0, 0.0))).row(view::Live::Is(true))
+              let _ = comma_ui::button_node(r, fn() { if copied.get() { msg("local_hold_copied") } else { msg("local_hold_copy_diagnostics") } }, fn() {
+                let (station, drive_code, at) = signals::untracked(fn() { m.local_hold.get() })
+                ui::clipboard_set(comma_app_state::local_hold_diagnostics(station, drive_code, m.version, at))
+                comma_ui::cause(fn() { copied.set(true) })
+              }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm)
+            })
+          })
+        })
+      })
+    })
+  })
+}
+
+// (a settings page's column, `max-w-[640px]`: the block is never wider)
+let local_hold_width : Double = 640.0
+
+///|
+/// What a local file sent in a chat is told when it could not go because this computer's data is held: the host's
+/// failure `reason` is the hold's own code (`held`, the model's `local_hold`). Some((title, words)), the hold's kind as
+/// its words, Settings › Devices named where support is needed; None for any other reason, or none held.
+pub fn local_hold_failure_said(reason : String, held : String) -> Option[(String, String)] {
+  if held == "" || reason != held {
+    return None
+  }
+  let kind = comma_app_state::local_hold_kind(held)
+  let said = msg(comma_app_state::local_hold_keys(held).0) +
+    (if kind == comma_app_state::LocalHoldKind::HoldNeedsHelp { en_zh(". ", "。") + msg("local_hold_see_devices") } else { "" })
+  Some((msg("local_hold_local_files_failed"), said))
+}

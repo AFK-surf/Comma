@@ -1,7 +1,8 @@
 defmodule SalixIM.Triage.CorrelationTest do
   use SystemsClock.Case, async: false
 
-  alias SalixIM.Triage.{CanonicalJSON, Correlation}
+  alias SalixIM.Triage.Correlation
+  alias SalixIM.CanonicalJSON
   alias SalixStore.{CasRecord, S3, ULID}
 
   setup do

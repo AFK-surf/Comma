@@ -711,7 +711,7 @@ defmodule Comma.NativePushTest do
       end)
 
     :ok = Req.Test.allow(__MODULE__, owner, first.pid)
-    assert_receive {:parallel_alert, sender}
+    settle_receive({:parallel_alert, sender})
 
     # The first send is in APNs without holding a transaction or row lock.
     assert {:error, :delivery_busy} =

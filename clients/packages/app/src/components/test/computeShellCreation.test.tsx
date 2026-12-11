@@ -118,19 +118,6 @@ beforeEach(() => {
   localStorage.setItem("comma.activeWorkspaceId", workspace);
 });
 
-it("keeps Create Shell out of Add device More options", async () => {
-  const t = await openCompute({ workloads: [], creation: null, accepted: null });
-  await t.user.click(await content().findByRole("button", { name: "Add device" }));
-  const dialog = within(screen.getByRole("dialog", { name: "Add device" }));
-  await t.user.click(dialog.getByRole("button", { name: "More options" }));
-  expect(dialog.queryByRole("button", { name: "Create Shell" })).toBeNull();
-  expect(
-    screen
-      .getByRole("dialog", { name: "Add device" })
-      .querySelector('[data-slot="add-shell"]')
-  ).toBeNull();
-});
-
 it("shows a creation whose answer was lost, retries it, and surfaces any workload needing attention", async () => {
   // The core kept the creation on the device: its answer never came.
   const state: State = {

@@ -66,8 +66,6 @@ defmodule SalixAgent.InternalSessionAsyncTerminalTest do
       SystemsRuntime.Proc.receive do
         :allow_billing -> :ok
         :deny_billing -> {:error, :denied}
-      after
-        5_000 -> {:error, :test_timeout}
       end
     end
 
@@ -103,8 +101,6 @@ defmodule SalixAgent.InternalSessionAsyncTerminalTest do
                args: %{"outcome" => "done"}
              }
            ]}
-      after
-        5_000 -> {:error, %{reason: :activation_test_timeout}}
       end
     end
   end
@@ -139,8 +135,6 @@ defmodule SalixAgent.InternalSessionAsyncTerminalTest do
                args: %{"outcome" => "done"}
              }
            ]}
-      after
-        5_000 -> {:error, %{reason: :activation_test_timeout}}
       end
     end
   end

@@ -49,9 +49,14 @@ defmodule CommaWeb.RouterTest do
     prev_google_exchange_pid =
       SystemsRuntime.get_env(:comma_core, :google_adapter_fake_exchange_pid)
 
+    prev_llm = SystemsRuntime.get_env(:salix_agent, :llm)
+
     SystemsRuntime.put_env(:salix_store, :s3_backend, SalixStore.S3.Fake)
     SystemsRuntime.put_env(:comma_web, :api_token, @admin_token)
     SystemsRuntime.put_env(:comma_core, :salix_client, CommaWeb.SalixClient)
+    start_supervised!(SalixAgent.LLM.Mock)
+    SalixAgent.LLM.Mock.script([])
+    SystemsRuntime.put_env(:salix_agent, :llm, SalixAgent.LLM.Mock)
     Comma.PodLifecycle.reset_for_test()
 
     SystemsRuntime.put_env(:comma_core, :auth,
@@ -76,6 +81,7 @@ defmodule CommaWeb.RouterTest do
     Comma.AuthChallengeStore.Memory.reset!()
 
     on_exit(fn ->
+      SalixAgent.TestSupport.stop_all_agents()
       SystemsRuntime.put_env(:salix_store, :s3_backend, prev_backend)
       restore_env(:comma_web, :api_token, prev_api_token)
       restore_env(:comma_core, :auth, prev_auth)
@@ -84,6 +90,7 @@ defmodule CommaWeb.RouterTest do
       restore_env(:comma_core, :salix_client_test_pid, prev_salix_client_test_pid)
       restore_env(:comma_core, :google_adapter_fake_credentials, prev_google_credentials)
       restore_env(:comma_core, :google_adapter_fake_exchange_pid, prev_google_exchange_pid)
+      restore_env(:salix_agent, :llm, prev_llm)
       Comma.Migrations.LegacyS3Fixture.reset!()
       Comma.PodLifecycle.reset_for_test()
       Comma.AuthChallengeStore.Memory.reset!()
@@ -1193,12 +1200,7 @@ defmodule CommaWeb.RouterTest do
 
     workspace = create_ready_workspace!(user["id"], "Workspace")
 
-    session =
-      :post
-      |> json_conn("/v1/comma/admin/users/#{user["id"]}/sessions", %{})
-      |> admin_auth()
-      |> call()
-      |> expect_json(201)
+    session = admin_session!(user)
 
     body =
       :get
@@ -1223,12 +1225,7 @@ defmodule CommaWeb.RouterTest do
 
     workspace = create_ready_workspace!(user["id"], "Compute Workspace")
 
-    session =
-      :post
-      |> json_conn("/v1/comma/admin/users/#{user["id"]}/sessions", %{})
-      |> admin_auth()
-      |> call()
-      |> expect_json(201)
+    session = admin_session!(user)
 
     path =
       "/v1/comma/workspaces/#{workspace["id"]}/compute-nodes/agent-vmm/registrations"
@@ -1308,12 +1305,7 @@ defmodule CommaWeb.RouterTest do
 
     assert activity_response["registration"]["work_activity"] == "idle"
 
-    other_session =
-      :post
-      |> json_conn("/v1/comma/admin/users/#{user["id"]}/sessions", %{})
-      |> admin_auth()
-      |> call()
-      |> expect_json(201)
+    other_session = admin_session!(user)
 
     same_subject_read =
       :get
@@ -1336,12 +1328,7 @@ defmodule CommaWeb.RouterTest do
     foreign_path =
       "/v1/comma/workspaces/#{other_workspace["id"]}/compute-nodes/agent-vmm/registrations"
 
-    foreign_session =
-      :post
-      |> json_conn("/v1/comma/admin/users/#{other_user["id"]}/sessions", %{})
-      |> admin_auth()
-      |> call()
-      |> expect_json(201)
+    foreign_session = admin_session!(other_user)
 
     foreign_retry =
       :post
@@ -1371,12 +1358,7 @@ defmodule CommaWeb.RouterTest do
       |> call()
       |> expect_json(201)
 
-    ordinary =
-      :post
-      |> json_conn("/v1/comma/admin/users/#{user["id"]}/sessions", %{})
-      |> admin_auth()
-      |> call()
-      |> expect_json(201)
+    ordinary = admin_session!(user)
 
     restricted =
       :post
@@ -1458,12 +1440,7 @@ defmodule CommaWeb.RouterTest do
       |> call()
       |> expect_json(201)
 
-    session =
-      :post
-      |> json_conn("/v1/comma/admin/users/#{user["id"]}/sessions", %{})
-      |> admin_auth()
-      |> call()
-      |> expect_json(201)
+    session = admin_session!(user)
 
     ref = CommaWeb.LinkPreviewAvatar.ref("https://avatars.githubusercontent.com/u/1?v=4")
 
@@ -1592,12 +1569,7 @@ defmodule CommaWeb.RouterTest do
     workspace = create_ready_workspace!(user["id"], "Device checks")
     other = create_additional_ready_workspace!(user["id"], "Other devices")
 
-    session =
-      :post
-      |> json_conn("/v1/comma/admin/users/#{user["id"]}/sessions", %{})
-      |> admin_auth()
-      |> call()
-      |> expect_json(201)
+    session = admin_session!(user)
 
     outsider = email_login!("device-probe-outsider@example.com")
     :ok = CommaWeb.TestConvergence.workspace!(workspace["id"])
@@ -1685,7 +1657,10 @@ defmodule CommaWeb.RouterTest do
       if SystemsRuntime.Proc.alive?(owner), do: SystemsRuntime.Proc.send(owner, :stop)
     end)
 
-    assert_receive :probe_owner_ready
+    SystemsRuntime.Proc.receive do
+      :probe_owner_ready -> :ok
+    end
+
     path = "/v1/comma/workspaces/#{workspace["id"]}/devices/#{token["device_id"]}"
     before = :get |> conn(path) |> user_auth(session["token"]) |> call() |> expect_json(200)
     assert Enum.find(before["device_runtimes"], &(&1["provider"] == "codex"))["status"] == "stale"
@@ -1717,14 +1692,7 @@ defmodule CommaWeb.RouterTest do
     |> expect_json(404)
 
     restricted =
-      :post
-      |> json_conn("/v1/comma/admin/users/#{user["id"]}/sessions", %{
-        "restricted" => true,
-        "workspace_id" => workspace["id"]
-      })
-      |> admin_auth()
-      |> call()
-      |> expect_json(201)
+      admin_session!(user, %{"restricted" => true, "workspace_id" => workspace["id"]})
 
     :post
     |> json_conn(path <> "/probe", %{})
@@ -1756,12 +1724,7 @@ defmodule CommaWeb.RouterTest do
     {:ok, user} = Comma.Accounts.create_user(%{"email" => "device-access@example.com"})
     workspace = create_ready_workspace!(user["id"], "Device access")
 
-    session =
-      :post
-      |> json_conn("/v1/comma/admin/users/#{user["id"]}/sessions", %{})
-      |> admin_auth()
-      |> call()
-      |> expect_json(201)
+    session = admin_session!(user)
 
     :ok = CommaWeb.TestConvergence.workspace!(workspace["id"])
     group_id = workspace["default_group_id"]
@@ -1895,12 +1858,7 @@ defmodule CommaWeb.RouterTest do
     {:ok, user} = Comma.Accounts.create_user(%{"email" => "stillfail-device@example.com"})
     workspace = create_ready_workspace!(user["id"], "still.fail device")
 
-    session =
-      :post
-      |> json_conn("/v1/comma/admin/users/#{user["id"]}/sessions", %{})
-      |> admin_auth()
-      |> call()
-      |> expect_json(201)
+    session = admin_session!(user)
 
     :ok = CommaWeb.TestConvergence.workspace!(workspace["id"])
     group_id = workspace["default_group_id"]
@@ -2109,12 +2067,7 @@ defmodule CommaWeb.RouterTest do
     {:ok, other_user} = Comma.Accounts.create_user(%{"email" => "other-devices@example.com"})
     other = create_ready_workspace!(other_user["id"], "Other devices")
 
-    session =
-      :post
-      |> json_conn("/v1/comma/admin/users/#{user["id"]}/sessions", %{})
-      |> admin_auth()
-      |> call()
-      |> expect_json(201)
+    session = admin_session!(user)
 
     :ok = CommaWeb.TestConvergence.workspace!(workspace["id"])
     :ok = CommaWeb.TestConvergence.workspace!(other["id"])
@@ -2239,12 +2192,7 @@ defmodule CommaWeb.RouterTest do
     {:ok, user} = Comma.Accounts.create_user(%{"email" => "own-devices@example.com"})
     workspace = create_ready_workspace!(user["id"], "Own devices")
 
-    session =
-      :post
-      |> json_conn("/v1/comma/admin/users/#{user["id"]}/sessions", %{})
-      |> admin_auth()
-      |> call()
-      |> expect_json(201)
+    session = admin_session!(user)
 
     :ok = CommaWeb.TestConvergence.workspace!(workspace["id"])
     group_id = workspace["default_group_id"]
@@ -2490,12 +2438,7 @@ defmodule CommaWeb.RouterTest do
     group_id = workspace["default_group_id"]
     tenant_id = workspace["salix_tenant_id"]
 
-    session =
-      :post
-      |> json_conn("/v1/comma/admin/users/#{user["id"]}/sessions", %{})
-      |> admin_auth()
-      |> call()
-      |> expect_json(201)
+    session = admin_session!(user)
 
     {:ok, token} =
       SalixEnv.ConnectorTokens.create_group_connector_token(group_id, tenant_id, %{
@@ -2633,12 +2576,7 @@ defmodule CommaWeb.RouterTest do
 
     workspace = create_ready_workspace!(user["id"], "Scoped Connector Workspace")
 
-    session =
-      :post
-      |> json_conn("/v1/comma/admin/users/#{user["id"]}/sessions", %{})
-      |> admin_auth()
-      |> call()
-      |> expect_json(201)
+    session = admin_session!(user)
 
     :ok = CommaWeb.TestConvergence.workspace!(workspace["id"])
 
@@ -2803,12 +2741,7 @@ defmodule CommaWeb.RouterTest do
 
     workspace = create_ready_workspace!(user["id"], "Direct installation")
 
-    session =
-      :post
-      |> json_conn("/v1/comma/admin/users/#{user["id"]}/sessions", %{})
-      |> admin_auth()
-      |> call()
-      |> expect_json(201)
+    session = admin_session!(user)
 
     token =
       :post
@@ -2867,12 +2800,7 @@ defmodule CommaWeb.RouterTest do
 
     workspace = create_ready_workspace!(user["id"], "Connector Workspace")
 
-    session =
-      :post
-      |> json_conn("/v1/comma/admin/users/#{user["id"]}/sessions", %{})
-      |> admin_auth()
-      |> call()
-      |> expect_json(201)
+    session = admin_session!(user)
 
     :ok = CommaWeb.TestConvergence.workspace!(workspace["id"])
     tenant_id = workspace["salix_tenant_id"]
@@ -3314,12 +3242,7 @@ defmodule CommaWeb.RouterTest do
 
     assert group_after_provision_retry["router_agent_id"] == rotated_router_id
 
-    session =
-      :post
-      |> json_conn("/v1/comma/admin/users/#{user["id"]}/sessions", %{})
-      |> admin_auth()
-      |> call()
-      |> expect_json(201)
+    session = admin_session!(user)
 
     chat =
       :post
@@ -3370,12 +3293,7 @@ defmodule CommaWeb.RouterTest do
     assert_received {:provision_workspace_scope, %{"id" => workspace_id}}
     assert workspace_id == workspace["id"]
 
-    session =
-      :post
-      |> json_conn("/v1/comma/admin/users/#{user["id"]}/sessions", %{})
-      |> admin_auth()
-      |> call()
-      |> expect_json(201)
+    session = admin_session!(user)
 
     other_user =
       :post
@@ -3387,12 +3305,7 @@ defmodule CommaWeb.RouterTest do
       |> call()
       |> expect_json(201)
 
-    other_session =
-      :post
-      |> json_conn("/v1/comma/admin/users/#{other_user["id"]}/sessions", %{})
-      |> admin_auth()
-      |> call()
-      |> expect_json(201)
+    other_session = admin_session!(other_user)
 
     workspace_s3_keys =
       MapSet.new([
@@ -3489,12 +3402,7 @@ defmodule CommaWeb.RouterTest do
 
     workspace = create_ready_workspace!(user["id"], "Inbound API Workspace")
 
-    session =
-      :post
-      |> json_conn("/v1/comma/admin/users/#{user["id"]}/sessions", %{})
-      |> admin_auth()
-      |> call()
-      |> expect_json(201)
+    session = admin_session!(user)
 
     :ok = CommaWeb.TestConvergence.workspace!(workspace["id"])
     path = "/v1/comma/workspaces/#{workspace["id"]}/router-api-keys"
@@ -3567,12 +3475,7 @@ defmodule CommaWeb.RouterTest do
       |> call()
       |> expect_json(201)
 
-    stranger_session =
-      :post
-      |> json_conn("/v1/comma/admin/users/#{stranger["id"]}/sessions", %{})
-      |> admin_auth()
-      |> call()
-      |> expect_json(201)
+    stranger_session = admin_session!(stranger)
 
     stranger_status =
       conn(:get, path)
@@ -3592,14 +3495,7 @@ defmodule CommaWeb.RouterTest do
 
     # A restricted session is refused, as it is for connector tokens.
     restricted =
-      :post
-      |> json_conn("/v1/comma/admin/users/#{user["id"]}/sessions", %{
-        "restricted" => true,
-        "workspace_id" => workspace["id"]
-      })
-      |> admin_auth()
-      |> call()
-      |> expect_json(201)
+      admin_session!(user, %{"restricted" => true, "workspace_id" => workspace["id"]})
 
     assert %{"error" => "forbidden"} =
              :post
@@ -3643,7 +3539,12 @@ defmodule CommaWeb.RouterTest do
 
     twilio =
       start_supervised!(
-        {Bandit, plug: TwilioVerifyStub, ip: {127, 0, 0, 1}, port: 0, startup_log: false}
+        {Bandit,
+         plug: TwilioVerifyStub,
+         ip: {127, 0, 0, 1},
+         port: 0,
+         startup_log: false,
+         thousand_island_options: [num_acceptors: 2]}
       )
 
     {:ok, {_, twilio_port}} = ThousandIsland.listener_info(twilio)
@@ -3684,12 +3585,7 @@ defmodule CommaWeb.RouterTest do
 
     workspace = create_ready_workspace!(user["id"], "Voice Workspace")
 
-    session =
-      :post
-      |> json_conn("/v1/comma/admin/users/#{user["id"]}/sessions", %{})
-      |> admin_auth()
-      |> call()
-      |> expect_json(201)
+    session = admin_session!(user)
 
     :ok = CommaWeb.TestConvergence.workspace!(workspace["id"])
     group_id = workspace["default_group_id"]
@@ -3889,12 +3785,7 @@ defmodule CommaWeb.RouterTest do
       |> call()
       |> expect_json(201)
 
-    stranger_session =
-      :post
-      |> json_conn("/v1/comma/admin/users/#{stranger["id"]}/sessions", %{})
-      |> admin_auth()
-      |> call()
-      |> expect_json(201)
+    stranger_session = admin_session!(stranger)
 
     for path <- [voice, keys] do
       stranger_status =
@@ -3908,14 +3799,7 @@ defmodule CommaWeb.RouterTest do
 
     # A restricted session is refused, as it is for inbound keys.
     restricted =
-      :post
-      |> json_conn("/v1/comma/admin/users/#{user["id"]}/sessions", %{
-        "restricted" => true,
-        "workspace_id" => workspace["id"]
-      })
-      |> admin_auth()
-      |> call()
-      |> expect_json(201)
+      admin_session!(user, %{"restricted" => true, "workspace_id" => workspace["id"]})
 
     for {method, path, body} <- [
           {:post, keys, %{"name" => "Nope"}},
@@ -3963,7 +3847,12 @@ defmodule CommaWeb.RouterTest do
 
     openai =
       start_supervised!(
-        {Bandit, plug: OpenAIVoicesStub, ip: {127, 0, 0, 1}, port: 0, startup_log: false}
+        {Bandit,
+         plug: OpenAIVoicesStub,
+         ip: {127, 0, 0, 1},
+         port: 0,
+         startup_log: false,
+         thousand_island_options: [num_acceptors: 2]}
       )
 
     {:ok, {_, openai_port}} = ThousandIsland.listener_info(openai)
@@ -3991,12 +3880,7 @@ defmodule CommaWeb.RouterTest do
 
     workspace = create_ready_workspace!(user["id"], "Voice Preferences")
 
-    session =
-      :post
-      |> json_conn("/v1/comma/admin/users/#{user["id"]}/sessions", %{})
-      |> admin_auth()
-      |> call()
-      |> expect_json(201)
+    session = admin_session!(user)
 
     :ok = CommaWeb.TestConvergence.workspace!(workspace["id"])
     auth = &put_req_header(&1, "authorization", "Bearer #{session["token"]}")
@@ -4224,12 +4108,7 @@ defmodule CommaWeb.RouterTest do
 
     workspace = create_ready_workspace!(user["id"], "Signal Workspace")
 
-    session =
-      :post
-      |> json_conn("/v1/comma/admin/users/#{user["id"]}/sessions", %{})
-      |> admin_auth()
-      |> call()
-      |> expect_json(201)
+    session = admin_session!(user)
 
     :ok = CommaWeb.TestConvergence.workspace!(workspace["id"])
     auth = &put_req_header(&1, "authorization", "Bearer #{session["token"]}")
@@ -4323,12 +4202,7 @@ defmodule CommaWeb.RouterTest do
       |> call()
       |> expect_json(201)
 
-    stranger_session =
-      :post
-      |> json_conn("/v1/comma/admin/users/#{stranger["id"]}/sessions", %{})
-      |> admin_auth()
-      |> call()
-      |> expect_json(201)
+    stranger_session = admin_session!(stranger)
 
     for {method, path} <- [{:get, signal}, {:post, signal <> "/claims"}] do
       status =
@@ -4354,12 +4228,7 @@ defmodule CommaWeb.RouterTest do
 
     workspace = create_ready_workspace!(user["id"], "Restricted")
 
-    open_session =
-      :post
-      |> json_conn("/v1/comma/admin/users/#{user["id"]}/sessions", %{})
-      |> admin_auth()
-      |> call()
-      |> expect_json(201)
+    open_session = admin_session!(user)
 
     :ok = CommaWeb.TestConvergence.workspace!(workspace["id"])
 
@@ -4371,14 +4240,7 @@ defmodule CommaWeb.RouterTest do
       |> expect_json(200)
 
     workspace_restricted =
-      :post
-      |> json_conn("/v1/comma/admin/users/#{user["id"]}/sessions", %{
-        "restricted" => true,
-        "workspace_id" => workspace["id"]
-      })
-      |> admin_auth()
-      |> call()
-      |> expect_json(201)
+      admin_session!(user, %{"restricted" => true, "workspace_id" => workspace["id"]})
 
     conversation_restricted =
       :post
@@ -5811,14 +5673,7 @@ defmodule CommaWeb.RouterTest do
     |> expect_json(400)
 
     restricted =
-      :post
-      |> json_conn("/v1/comma/admin/users/#{login["user"]["id"]}/sessions", %{
-        "restricted" => true,
-        "workspace_id" => workspace["id"]
-      })
-      |> admin_auth()
-      |> call()
-      |> expect_json(201)
+      admin_session!(login["user"], %{"restricted" => true, "workspace_id" => workspace["id"]})
 
     :post
     |> json_conn(path, %{"account_pool" => "codex"})
@@ -5979,14 +5834,7 @@ defmodule CommaWeb.RouterTest do
     |> expect_json(404)
 
     restricted =
-      :post
-      |> json_conn("/v1/comma/admin/users/#{login["user"]["id"]}/sessions", %{
-        "restricted" => true,
-        "workspace_id" => workspace["id"]
-      })
-      |> admin_auth()
-      |> call()
-      |> expect_json(201)
+      admin_session!(login["user"], %{"restricted" => true, "workspace_id" => workspace["id"]})
 
     :get |> conn(path) |> user_auth(restricted["token"]) |> call() |> expect_json(403)
 
@@ -6605,14 +6453,7 @@ defmodule CommaWeb.RouterTest do
     |> expect_json(400)
 
     restricted =
-      :post
-      |> json_conn("/v1/comma/admin/users/#{login["user"]["id"]}/sessions", %{
-        "restricted" => true,
-        "workspace_id" => workspace["id"]
-      })
-      |> admin_auth()
-      |> call()
-      |> expect_json(201)
+      admin_session!(login["user"], %{"restricted" => true, "workspace_id" => workspace["id"]})
 
     :post
     |> json_conn(discovery_path, discovery_input)
@@ -6622,7 +6463,12 @@ defmodule CommaWeb.RouterTest do
 
     server =
       start_supervised!(
-        {Bandit, plug: DiscoveryProvider, ip: {127, 0, 0, 1}, port: 0, startup_log: false}
+        {Bandit,
+         plug: DiscoveryProvider,
+         ip: {127, 0, 0, 1},
+         port: 0,
+         startup_log: false,
+         thousand_island_options: [num_acceptors: 2]}
       )
 
     {:ok, {_, port}} = ThousandIsland.listener_info(server)
@@ -8698,12 +8544,7 @@ defmodule CommaWeb.RouterTest do
 
     refute Map.has_key?(user, "admin")
 
-    ops_session =
-      :post
-      |> json_conn("/v1/comma/admin/users/#{user["id"]}/sessions", %{})
-      |> admin_auth()
-      |> call()
-      |> expect_json(201)
+    ops_session = admin_session!(user)
 
     assert ops_session["session_source"] == "ops_api"
     assert ops_session["auth_method"] == nil
@@ -8948,6 +8789,14 @@ defmodule CommaWeb.RouterTest do
   end
 
   def handle_google_exchange_telemetry(_event, _measurements, _metadata, _pid), do: :ok
+
+  defp admin_session!(user, body \\ %{}) do
+    :post
+    |> json_conn("/v1/comma/admin/users/#{user["id"]}/sessions", body)
+    |> admin_auth()
+    |> call()
+    |> expect_json(201)
+  end
 
   defp admin_auth(conn), do: put_req_header(conn, "authorization", "Bearer #{@admin_token}")
   defp user_auth(conn, token), do: put_req_header(conn, "authorization", "Bearer #{token}")

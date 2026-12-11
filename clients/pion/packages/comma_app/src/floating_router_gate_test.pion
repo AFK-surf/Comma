@@ -469,6 +469,9 @@ test "floating Router keeps the user's question in view while the first reply st
   let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Drive), tasks=[], chat=[])
   let t = fr_page(m)
   fr_press(t, fr_open_label())
+  // (sent here: the bridge tells the model the row went from this device, under its client_request_id)
+  m.act(comma_app_state::AppAction::SendsMade(1))
+  m.act(comma_app_state::AppAction::SentRows("home", [("u-1", "cr-1", 1)]))
   m.act(comma_app_state::AppAction::ChatLoaded("home", [ctc_said("u-1", 0L, "First ask")]))
   t.run_for(100.0)
   m.act(comma_app_state::AppAction::ChatLoaded("home", [ctc_said("u-1", 0L, "First ask"), ctc_reply("a-1", 5L, fr_stream_reply(20))]))
@@ -477,16 +480,41 @@ test "floating Router keeps the user's question in view while the first reply st
   t.dispose()
 }
 
-test "floating Router opened on a just-sent user turn keeps that turn in view as its reply streams" {
-  let old = [ctc_said("u-0", 0L, "Old ask"), ctc_reply("a-0", 5L, "Old reply.\n\nMore."), ctc_said("u-1", 400L, "Sent ask")]
+test "floating Router opened by the send it shows keeps that turn in view as its reply streams" {
+  let old = [ctc_said("u-0", 0L, "Old ask"), ctc_reply("a-0", 5L, "Old reply.\n\nMore.")]
   let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Drive), tasks=[], chat=old)
   let t = fr_page(m)
+  // (opened, then the send it was opened for (a decision's Execute: RouterChatFloatingContext.tsx `sendPrompt`, home.pion's
+  // RouterOpen then SendTo) taken by the core)
   fr_press(t, fr_open_label())
-  let next = old.copy()
+  m.act(comma_app_state::AppAction::SendsMade(1))
+  m.act(comma_app_state::AppAction::SentRows("home", [("u-1", "cr-1", 1)]))
+  let sent = old.copy()
+  sent.push(ctc_said("u-1", 400L, "Sent ask"))
+  m.act(comma_app_state::AppAction::ChatLoaded("home", sent))
+  t.run_for(100.0)
+  let next = sent.copy()
   next.push(ctc_reply("a-1", 405L, fr_stream_reply(20)))
   m.act(comma_app_state::AppAction::ChatLoaded("home", next))
   t.run_for(200.0)
-  debug_assert(fr_shows(t, "Sent ask") && fr_shows(t, "Reply start."), "just-sent turn keeps user ask and reply start in view")
+  debug_assert(fr_shows(t, "Sent ask") && fr_shows(t, "Reply start."), "the turn that opened it keeps user ask and reply start in view")
+  t.dispose()
+}
+
+test "floating Router opened by hand on a turn this device sent before keeps to its foot" {
+  // (sent here earlier, its reply not yet come: the newest row is this device's ask, sent before the window opens)
+  let old = [ctc_said("u-0", 0L, "Old ask"), ctc_reply("a-0", 5L, "Old reply.\n\nMore."), ctc_said("u-1", 400L, "Sent ask")]
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Drive), tasks=[], chat=old)
+  m.act(comma_app_state::AppAction::SendsMade(1))
+  m.act(comma_app_state::AppAction::SentRows("home", [("u-1", "cr-1", 1)]))
+  let t = fr_page(m)
+  fr_press(t, fr_open_label())
+  t.run_for(300.0)
+  let next = old.copy()
+  next.push(ctc_reply("a-1", 405L, fr_stream_reply(20)))
+  m.act(comma_app_state::AppAction::ChatLoaded("home", next))
+  t.run_for(600.0)
+  debug_assert(fr_shows(t, "Chunk 19: streaming reply paragraph.") && t.query(view::Role::Button, label=msg("chat_back_to_bottom")) is None, "the reply's end in sight, no Back to bottom: " + fr_words(t).join(" | "))
   t.dispose()
 }
 
@@ -612,6 +640,27 @@ test "home desk: People collaborations show under Scheduled & Loops, disjoint fr
   debug_assert(!fr_shows(t, "Finished collab"), "done hosted collab excluded")
   debug_assert(fr_shows(t, msg("collab_guest_invited_title", args=[("host", "Bob")])), "invited meta shown")
   debug_assert(fr_shows(t, "Alice, Bob"), "active member collab participants shown")
+  // Single collaborator (hosted row: Alice), invited collaborator (Bob), and multi-collaborator stack (Alice + Bob)
+  let alice_nodes = t.all(view::Role::Image, label="Alice")
+  let bob_nodes = t.all(view::Role::Image, label="Bob")
+  let alice_imgs = alice_nodes.length()
+  let bob_imgs = bob_nodes.length()
+  let mut stack_alice_x = -1.0
+  let mut stack_alice_w = 0.0
+  let mut stack_bob_x = -1.0
+  for img in alice_nodes {
+    if img.rect.1 > ay && img.rect.1 < ay + 48.0 {
+      stack_alice_x = img.rect.0
+      stack_alice_w = img.rect.2
+    }
+  }
+  for img in bob_nodes {
+    if img.rect.1 > ay && img.rect.1 < ay + 48.0 {
+      stack_bob_x = img.rect.0
+    }
+  }
+  debug_assert(alice_imgs >= 2 && bob_imgs >= 2, "collab avatar images shown for single and multi-person rows: alice=\{alice_imgs} bob=\{bob_imgs}")
+  debug_assert(stack_alice_x >= 0.0 && stack_bob_x > stack_alice_x && stack_bob_x < stack_alice_x + stack_alice_w, "multi-person avatars overlap horizontally: alice=(\{stack_alice_x}, \{stack_alice_w}) bob=\{stack_bob_x}")
   t.tap_text("Review onboarding copy")
   t.run_for(300.0)
   debug_assert(m.route.get() == comma_app_state::Route::Place(comma_app_state::Nav::Inbox), "tapping invited collab opens Inbox")
@@ -621,4 +670,62 @@ test "home desk: People collaborations show under Scheduled & Loops, disjoint fr
   t.run_for(300.0)
   debug_assert(m.route.get() == comma_app_state::Route::Tasks(signals::untracked(fn() { m.tasks_view.get() }), None, Some("t-member")), "tapping active member collab opens its Task")
   t.dispose()
+}
+
+test "home desk: multi-person collaboration shows overflow +N badge and collab_avatar_key round-trips" {
+  debug_assert(collab_avatar_key("g1", "t1", "u1", "r1") == "collab-avatar:g1:t1:u1:r1", "collab_avatar_key format")
+  debug_assert(collab_avatar_of_key("collab-avatar:g1:t1:u1:r1") == Some(("g1", "t1", "u1", "r1")), "collab_avatar_of_key round-trip")
+  debug_assert(comma_app_state::avatar_media_key("collab-avatar:g1:t1:u1:r1"), "collab-avatar recognized as avatar media key")
+  let tasks = [
+    comma_app_state::TaskItem::{ id: "t-many", title: "Team launch room", state: comma_app_state::TaskState::InProgress, assignee: "Lin", priority: 1, updated_ms: comma_app_state::fixture_now_ms, report: "" },
+    comma_app_state::TaskItem::{ id: "t-anon", title: "Unknown people room", state: comma_app_state::TaskState::InProgress, assignee: "Lin", priority: 1, updated_ms: comma_app_state::fixture_now_ms - 500L, report: "" },
+  ]
+  let m = comma_app_state::AppModel::new(tasks~, clock=comma_app_state::fixture_now_ms)
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("peopleEnabled", "true"))))
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskMeta([
+    comma_app_state::TaskMeta::{ ..tbp_meta("t-many"), together: ["u-me", "u-alice", "u-bob"], together_count: 5 },
+    comma_app_state::TaskMeta::{ ..tbp_meta("t-anon"), together: ["u-me", "u-anon-1", "u-anon-2"], together_count: 4 },
+  ]))))
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{
+    ..m.settings_feed.get(),
+    people: Some([
+      comma_app_state::PersonRow::{ id: "u-alice", name: "Alice", email: "alice@example.com", sends: None, receives: "", blocked: false, avatar: "" },
+      comma_app_state::PersonRow::{ id: "u-bob", name: "Bob", email: "bob@example.com", sends: None, receives: "", blocked: false, avatar: "" },
+    ]),
+    collabs: Some([
+      comma_app_state::CollabRow::{ id: "c-ext", invited: false, title: "External sync", task: "t-ext", group: "g-ext", workspace: "ws-ext", host: "u-carol", host_name: "Carol", host_avatar: "rev-c", members: ["u-me", "u-bob"], member_people: [("u-me", "Lin", ""), ("u-bob", "Bob", "rev-b")], at_ms: comma_app_state::fixture_now_ms - 1000L },
+    ]),
+  })))
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Work(comma_app_state::WorkFeed::Me("u-me")))))
+  let rows = daily_collabs(m.tasks.get(), m.more.task_meta.get(), m.settings_feed.get().collabs.unwrap_or([]), m.settings_feed.get().people.unwrap_or([]), "u-me")
+  debug_assert(rows.length() == 3, "three collab rows")
+  debug_assert(rows[0].face_total == 4 && rows[0].faces.length() == 2, "hosted multi-person face_total excludes host")
+  debug_assert(rows[0].faces[1].name == "Bob" && rows[0].faces[1].avatar == "collab-avatar:g-ext:t-ext:u-bob:rev-b", "hosted row falls back to collaboration photo when contact avatar is empty")
+  debug_assert(rows[1].id == "collab:host:t-anon" && rows[1].faces.length() == 2 && rows[1].face_total == 3, "hosted row keeps placeholder faces and total for unknown together IDs")
+  debug_assert(rows[2].faces.length() == 2 && rows[2].faces[0].avatar == "collab-avatar:g-ext:t-ext:u-carol:rev-c", "external collab host uses collab-avatar key")
+  let t = fr_page(m, w=1440.0, h=960.0)
+  t.run_for(400.0)
+  debug_assert(fr_shows(t, "+2"), "overflow +2 pill shown for 4 other collaborators: " + fr_words(t).join(" | "))
+  t.dispose()
+}
+
+test "home desk: a hosted row takes a collaborator's photo from a later collaboration when the first lacks one" {
+  let tasks = [
+    comma_app_state::TaskItem::{ id: "t-h", title: "Hosted", state: comma_app_state::TaskState::InProgress, assignee: "Lin", priority: 1, updated_ms: comma_app_state::fixture_now_ms, report: "" },
+  ]
+  let metas = [comma_app_state::TaskMeta::{ ..tbp_meta("t-h"), together: ["u-me", "u-bob"], together_count: 2 }]
+  let collabs = [
+    comma_app_state::CollabRow::{ id: "c-1", invited: false, title: "One", task: "t-1", group: "g-1", workspace: "ws-1", host: "u-carol", host_name: "Carol", host_avatar: "", members: ["u-me", "u-bob"], member_people: [("u-me", "Lin", ""), ("u-bob", "Bob", "")], at_ms: comma_app_state::fixture_now_ms - 2000L },
+    comma_app_state::CollabRow::{ id: "c-2", invited: false, title: "Two", task: "t-2", group: "g-2", workspace: "ws-2", host: "u-carol", host_name: "Carol", host_avatar: "", members: ["u-me", "u-bob"], member_people: [("u-me", "Lin", ""), ("u-bob", "Bob", "rev-b")], at_ms: comma_app_state::fixture_now_ms - 1000L },
+  ]
+  let rows = daily_collabs(tasks, metas, collabs, [], "u-me")
+  let mut found = false
+  for r in rows {
+    if r.id == "collab:host:t-h" {
+      found = true
+      debug_assert(r.faces.length() == 1 && r.faces[0].name == "Bob", "hosted row keeps Bob")
+      debug_assert(r.faces[0].avatar == "collab-avatar:g-2:t-2:u-bob:rev-b", "hosted row uses the later collaboration's photo: " + r.faces[0].avatar)
+    }
+  }
+  debug_assert(found, "hosted row present")
 }

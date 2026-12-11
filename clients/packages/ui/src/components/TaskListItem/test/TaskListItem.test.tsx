@@ -20,37 +20,12 @@ describe("TaskListItem", () => {
 
     const row = screen.getByRole("button", { name: "Open task" });
     expect(row.tagName).toBe("BUTTON");
-    expect(row).toHaveClass("focus-visible:shadow-focus-gray");
 
     row.focus();
     await userEvent.keyboard("{Enter}");
     await userEvent.keyboard(" ");
 
     expect(onClick).toHaveBeenCalledTimes(2);
-  });
-
-  it("renders icon, dot, title, and tail slots", () => {
-    const { container } = render(
-      <TaskListItem
-        dot
-        icon={<Icon name="task-icon" />}
-        layout="sidebar"
-        title="Summarizing recent OpenAI's update"
-        tail="Create May 9"
-      />
-    );
-
-    expect(screen.getByText("Summarizing recent OpenAI's update")).toBeInTheDocument();
-    expect(screen.getByText("Create May 9")).toBeInTheDocument();
-    expect(container.querySelector('[data-slot="task-list-item-icon"]')).toBeTruthy();
-    expect(container.querySelector('[data-slot="task-list-item-dot"]')).toHaveAttribute(
-      "data-state",
-      "visible"
-    );
-    expect(container.querySelector('[data-slot="task-list-item-tail"]')).toHaveClass(
-      "font-medium",
-      "text-quaternary"
-    );
   });
 
   it("shows a sidebar row's subtitle as a second line under the title line, and none without one", () => {

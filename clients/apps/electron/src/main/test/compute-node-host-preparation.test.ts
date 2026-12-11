@@ -226,10 +226,14 @@ describe("Host preparation", () => {
       if (command === "/usr/bin/codesign") return "";
       if (args[0] === "publish-host") {
         publications.push(args);
-        return runCommand(process.execPath, [
-          "-e",
-          `process.stdout.write(JSON.stringify({error:{code:"host_uninstalled",reason:"owner_uninstalled"}}));process.exitCode=1;`,
-        ]);
+        const payload =
+          '{"error":{"code":"host_uninstalled","reason":"owner_uninstalled"}}';
+        return process.platform === "win32"
+          ? runCommand(process.execPath, [
+              "-e",
+              `process.stdout.write(${JSON.stringify(payload)});process.exitCode=1;`,
+            ])
+          : runCommand("/bin/sh", ["-c", `printf '%s' '${payload}'; exit 1`]);
       }
       if (args[0] === "version")
         return JSON.stringify({ contractVersion: 1, release_id: "local-release" });
@@ -1115,7 +1119,9 @@ describe("Host preparation", () => {
   it("reports a helper that ends without reading its input as a failed command", async () => {
     // More input than a pipe holds, so the write is still waiting when the helper ends.
     await expect(
-      runCommand(process.execPath, ["-e", "process.exit(3)"], "x".repeat(1_000_000))
+      process.platform === "win32"
+        ? runCommand(process.execPath, ["-e", "process.exit(3)"], "x".repeat(1_000_000))
+        : runCommand("/bin/sh", ["-c", "exit 3"], "x".repeat(1_000_000))
     ).rejects.toMatchObject({ reason: "command_failed" });
   });
 });

@@ -7,6 +7,7 @@ defmodule SalixAgent.LoopsRuntimeTest do
   its Agent's Server goes away. Fixtures are compiled by the Host's embedded
   compiler; skipped where the pinned binary is absent.
   """
+  require SystemsRuntime.Proc
   use SystemsClock.Case, async: false
 
   alias SalixAgent.{AgentWorkspace, Fleet, InternalSession, InternalSessionStore, Loops}
@@ -119,7 +120,7 @@ defmodule SalixAgent.LoopsRuntimeTest do
     end
 
     Mock.script([])
-    SalixStore.Repo.query!("TRUNCATE agent_loops, agent_loop_acks")
+    SalixStore.Repo.query!("WITH _a AS (DELETE FROM agent_loop_acks) DELETE FROM agent_loops")
 
     assert %{available: true} = await(fn -> Host.status() end, &match?(%{available: true}, &1))
 
@@ -151,7 +152,10 @@ defmodule SalixAgent.LoopsRuntimeTest do
   } do
     SalixAgent.DecideFixture.start_provider()
     loop = create_loop!(ctx, SalixAgent.Decide.example_program(:loop))
-    assert_receive {:decision_request, "/v1/systemone", _, _}
+
+    SystemsRuntime.Proc.receive do
+      {:decision_request, "/v1/systemone", _, _} -> :ok
+    end
 
     checkpoint =
       await(
@@ -266,13 +270,21 @@ defmodule SalixAgent.LoopsRuntimeTest do
     end)
   end
 
-  defp await(fun, pred, retries \\ 1200) do
+  defp await(fun, pred, retries \\ 1200), do: do_await(fun, pred, retries, 5)
+
+  defp do_await(fun, pred, retries, sleep_ms) do
     value = fun.()
 
     cond do
-      pred.(value) -> value
-      retries == 0 -> value
-      true -> SystemsRuntime.Proc.sleep(25) && await(fun, pred, retries - 1)
+      pred.(value) ->
+        value
+
+      retries == 0 ->
+        value
+
+      true ->
+        SystemsRuntime.Proc.sleep(sleep_ms)
+        do_await(fun, pred, retries - 1, min(sleep_ms * 2, 25))
     end
   end
 
@@ -296,7 +308,12 @@ defmodule SalixAgent.LoopsRuntimeTest do
       SystemsRuntime.PersistentTerm.erase({ReadSeam, :test})
     end)
 
-    server = start_supervised!({Bandit, plug: PagePlug, port: 0, startup_log: false})
+    server =
+      start_supervised!(
+        {Bandit,
+         plug: PagePlug, port: 0, startup_log: false, thousand_island_options: [num_acceptors: 2]}
+      )
+
     {:ok, {_address, port}} = ThousandIsland.listener_info(server)
 
     program = """
@@ -500,8 +517,12 @@ defmodule SalixAgent.LoopsRuntimeTest do
     loop = create_loop!(ctx, SpinfoamFixture.exec_program("df -h /"))
     loop_id = loop["loop_id"]
 
-    assert_receive {:loop_env_exec, agent_id, %{device_id: "dev-1", environment_id: "env-1"},
-                    "df -h /", %{"description" => "loop exec"}}
+    agent_id =
+      SystemsRuntime.Proc.receive do
+        {:loop_env_exec, agent_id, %{device_id: "dev-1", environment_id: "env-1"}, "df -h /",
+         %{"description" => "loop exec"}} ->
+          agent_id
+      end
 
     assert agent_id == ctx.agent_id
 

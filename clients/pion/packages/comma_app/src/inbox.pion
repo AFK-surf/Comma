@@ -1576,18 +1576,29 @@ fn inbox_request_look(sf : comma_app_state::SettingsFeed, sent : Bool, id : Stri
 // (a refused answer to a request said once (`answerFailed`): one the other side or its expiry closed first no longer
 // waits, and the lists are read again; anything else could not be done)
 fn follow_request_failures(v : view::View, m : comma_app_state::AppModel) -> Unit {
-  v.reacts(fn() { m.settings_feed.get().failed }, fn(failed : Option[(String, String)]) -> Unit {
-    match failed {
-      Some((key, code)) =>
-        if key.starts_with("task_request:") || key.starts_with("sent_request:") || key == "task_requests_more" {
-          if code == "task_request_closed" {
-            m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(msg("task_requests_no_longer_waiting"), "", comma_app_state::NoticeTone::NoticeInfo)))
-            request_do(m, comma_app_state::SettingsCmd::OpenArea("incoming_requests"))
-          } else {
-            m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(msg("task_requests_failed"), "", comma_app_state::NoticeTone::NoticeFailed)))
-          }
+  // (each change's result once, from those that come after the view opened)
+  let seen : signals::Ref[Int] = signals::ref_new(0)
+  for r in signals::untracked(fn() { m.settings_feed.get().request_results }) {
+    if r.id > seen.v {
+      seen.v = r.id
+    }
+  }
+  v.reacts(fn() { m.settings_feed.get().request_results }, fn(results : Array[comma_app_state::RequestResultRow]) -> Unit {
+    for r in results {
+      if r.id <= seen.v {
+        continue
+      }
+      seen.v = r.id
+      let key = r.key
+      let code = r.failed
+      if code != "" && (key.starts_with("task_request:") || key.starts_with("sent_request:") || key == "task_requests_more") {
+        if code == "task_request_closed" {
+          m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(msg("task_requests_no_longer_waiting"), "", comma_app_state::NoticeTone::NoticeInfo)))
+          request_do(m, comma_app_state::SettingsCmd::OpenArea("incoming_requests"))
+        } else {
+          m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(msg("task_requests_failed"), "", comma_app_state::NoticeTone::NoticeFailed)))
         }
-      None => ()
+      }
     }
   }, at_start=false)
 }
@@ -1782,10 +1793,8 @@ fn cft_reply_card(parent : view::View, m : comma_app_state::AppModel, request : 
   let key = "cft_reply:" + request
   let busy = fn() { m.settings_feed.get().busy.contains(key) }
   let failed = fn() -> String {
-    match m.settings_feed.get().failed {
-      Some((k, code)) => if k == key { msg(if code == "cft_reply_in_flight" { "cft_review_inflight" } else { "task_requests_failed" }) } else { "" }
-      None => ""
-    }
+    let code = m.request_failed(key)
+    if code == "" { "" } else { msg(if code == "cft_reply_in_flight" { "cft_review_inflight" } else { "task_requests_failed" }) }
   }
   let pending = p.status == "pending_review"
   let can_edit = pending && p.published is None

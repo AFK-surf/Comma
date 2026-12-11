@@ -33,14 +33,7 @@ defmodule CommaWeb.Coding.KeepaliveEndpointsTest do
       CommaWeb.TestRepoSandbox.stop_owner(owner)
     end)
 
-    server =
-      start_supervised!(
-        {Bandit, plug: CommaWeb.Router, ip: {127, 0, 0, 1}, port: 0, startup_log: false}
-      )
-
-    {:ok, {_, port}} = ThousandIsland.listener_info(server)
-
-    %{base_url: "http://127.0.0.1:#{port}"}
+    %{}
   end
 
   test "Team Workspace manager toggles, renews, and releases task keepalive with quota", ctx do
@@ -375,7 +368,7 @@ defmodule CommaWeb.Coding.KeepaliveEndpointsTest do
              delete(coding_base(ctx, ws) <> "/tasks/#{other_task_id}/keepalive", owner_session)
   end
 
-  defp coding_base(ctx, ws), do: ctx.base_url <> "/v1/comma/workspaces/#{ws.id}/coding"
+  defp coding_base(_ctx, ws), do: "/v1/comma/workspaces/#{ws.id}/coding"
 
   defp restore_env(key, nil), do: SystemsRuntime.delete_env(:salix_web, key)
   defp restore_env(key, value), do: SystemsRuntime.put_env(:salix_web, key, value)
@@ -490,13 +483,37 @@ defmodule CommaWeb.Coding.KeepaliveEndpointsTest do
   end
 
   defp auth(session), do: [{"authorization", "Bearer " <> session["token"]}]
-  defp get(url, session), do: Req.get!(url, headers: auth(session), retry: false)
+
+  defp get(url, session),
+    do:
+      CommaWeb.TestSupport.RouterClient.request!(:get, url, headers: auth(session), retry: false)
 
   defp post(url, session, body),
-    do: Req.post!(url, json: body, headers: auth(session), retry: false)
+    do:
+      CommaWeb.TestSupport.RouterClient.request!(
+        :post,
+        url,
+        json: body,
+        headers: auth(session),
+        retry: false
+      )
 
   defp put(url, session, body),
-    do: Req.put!(url, json: body, headers: auth(session), retry: false)
+    do:
+      CommaWeb.TestSupport.RouterClient.request!(
+        :put,
+        url,
+        json: body,
+        headers: auth(session),
+        retry: false
+      )
 
-  defp delete(url, session), do: Req.delete!(url, headers: auth(session), retry: false)
+  defp delete(url, session),
+    do:
+      CommaWeb.TestSupport.RouterClient.request!(
+        :delete,
+        url,
+        headers: auth(session),
+        retry: false
+      )
 end

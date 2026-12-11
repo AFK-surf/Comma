@@ -35,7 +35,13 @@ defmodule BridgeForTeamsWeb.DashboardAPIMeetingsTest do
       do: start_supervised!(SalixStore.S3.Fake)
 
     start_supervised!(Provider)
-    server = start_supervised!({Bandit, plug: Provider, port: 0, ip: {127, 0, 0, 1}})
+
+    server =
+      start_supervised!(
+        {Bandit,
+         plug: Provider, port: 0, ip: {127, 0, 0, 1}, thousand_island_options: [num_acceptors: 2]}
+      )
+
     {:ok, {_ip, port}} = ThousandIsland.listener_info(server)
     SystemsRuntime.put_env(:salix_store, :composio_base_url_override, "http://127.0.0.1:#{port}")
     SystemsRuntime.put_env(:salix_im, :slack_api_base_url, "http://127.0.0.1:#{port}/api")

@@ -1,0 +1,161 @@
+// Whether this computer has the Electron app's profile, judged once a launch (main.pion, before the handoff) and read by
+// everything that takes from it (the settings import, usage analytics' consent and launch count): there, surely none,
+// or cannot tell. Its data folder is located from the inputs it is made from, each checked first
+// (`electron_user_data_located`, the one entry for any reader of the old app's folder); one not located is cannot tell.
+
+import "comma_protocol"
+
+///|
+/// Whether this computer has the Electron app's profile (its data folder of this channel): the one judgment the settings
+/// import and usage analytics' consent both read. `ProfileNone` has one way only: a whole absolute path
+/// (`legacy_absolute`) with surely nothing at it. Anything else that is not a folder there (a path made from a missing
+/// variable, a link, a file, what cannot be read, any kind not known here) is `ProfileUnknown`.
+#[derive(Eq, Debug)]
+pub enum LegacyProfile {
+  ProfileThere(String)
+  ProfileNone
+  ProfileUnknown
+}
+
+///|
+/// The judgment for the Electron app's data folder `electron_dir` (`electron_user_data_dir`), `kind` what is at a path
+/// (`ls_fs_kind`).
+pub fn legacy_profile_of(electron_dir : String, kind : (String) -> String) -> LegacyProfile {
+  if legacy_absolute(electron_dir) {
+    let k = kind(electron_dir)
+    if k == "dir" {
+      return LegacyProfile::ProfileThere(electron_dir)
+    }
+    if k == "none" {
+      return LegacyProfile::ProfileNone
+    }
+  }
+  LegacyProfile::ProfileUnknown
+}
+
+///|
+/// The judgment for this computer: the Electron app's data folder of `channel` on `os` where it can be located
+/// (`electron_user_data_located`), `kind` what is at a path (`ls_fs_kind`); cannot tell where it cannot.
+pub fn legacy_profile(os : DesktopOs, env : (String) -> Option[String], channel : comma_protocol::CommaChannel, kind~ : (String) -> String = ls_fs_kind) -> LegacyProfile {
+  match electron_user_data_located(os, env, channel) {
+    Some(dir) => legacy_profile_of(dir, kind)
+    None => LegacyProfile::ProfileUnknown
+  }
+}
+
+///|
+/// Where the Electron app keeps its data (`join(app.getPath("appData"), runtimeNamespace)`,
+/// clients/apps/electron/src/main/runtime-paths.ts), located from its inputs, or None where any input it is made from
+/// is not one: unset, empty or not an absolute path, checked before the channel's folder is added. The app data folder
+/// is, on Windows, `APPDATA`; on macOS, `HOME` + `/Library/Application Support` (`HOME` not the root); on Linux,
+/// `XDG_CONFIG_HOME`, or where it is unset or empty, `HOME` + `/.config` (Chromium's `GetXDGDirectory`): one set but not
+/// absolute is not one, with no fall back.
+pub fn electron_user_data_located(os : DesktopOs, env : (String) -> Option[String], channel : comma_protocol::CommaChannel) -> Option[String] {
+  let ns = match channel {
+    comma_protocol::CommaChannel::Prod => "@comma"
+    comma_protocol::CommaChannel::Staging => "@comma-staging"
+    comma_protocol::CommaChannel::Dev => "@comma-dev"
+  }
+  let whole = fn(k : String) -> Option[String] {
+    match env(k) {
+      Some(v) if legacy_folder_of(os, v) => Some(v)
+      _ => None
+    }
+  }
+  match os {
+    DesktopOs::Windows =>
+      match whole("APPDATA") {
+        Some(a) => Some(a + "\\" + ns)
+        None => None
+      }
+    DesktopOs::MacOS =>
+      match whole("HOME") {
+        Some(h) => Some(h + "/Library/Application Support/" + ns)
+        None => None
+      }
+    DesktopOs::Linux =>
+      match env("XDG_CONFIG_HOME") {
+        Some(x) if x != "" =>
+          match whole("XDG_CONFIG_HOME") {
+            Some(_) => Some(x + "/" + ns)
+            None => None
+          }
+        _ =>
+          match whole("HOME") {
+            Some(h) => Some(h + "/.config/" + ns)
+            None => None
+          }
+      }
+  }
+}
+
+///|
+/// Whether `v`, an input the Electron app's data folder is made from, locates a folder of the person's own on `os`
+/// (the acceptance the lead set): an absolute path in that system's own form, not its root, with no `.` or `..` part.
+pub fn legacy_folder_of(os : DesktopOs, v : String) -> Bool {
+  match os {
+    DesktopOs::Windows => windows_own_folder(v)
+    _ => posix_own_folder(v)
+  }
+}
+
+// (its parts between `seps`, empty ones left out; None when one is `.` or `..`)
+fn folder_parts(v : String, seps : Array[Int]) -> Option[Array[String]] {
+  let parts : Array[String] = []
+  let cur = StringBuilder::new()
+  let flush = fn() -> Bool {
+    let x = cur.to_string()
+    cur.reset()
+    if x == "." || x == ".." {
+      return false
+    }
+    if x != "" {
+      parts.push(x)
+    }
+    true
+  }
+  for i in 0..<v.length() {
+    let c = v.code_unit_at(i)
+    if seps.contains(c) {
+      if !flush() {
+        return None
+      }
+    } else {
+      cur.write_char(c.unsafe_to_char())
+    }
+  }
+  if !flush() {
+    return None
+  }
+  Some(parts)
+}
+
+///|
+/// macOS and Linux: `/…`, not `/`, no `.` or `..` part.
+pub fn posix_own_folder(v : String) -> Bool {
+  if !v.starts_with("/") {
+    return false
+  }
+  match folder_parts(v, [0x2F]) {
+    Some(parts) => parts.length() >= 1
+    None => false
+  }
+}
+
+///|
+/// Windows: `X:\…` (or `X:/…`) past the drive's root, or `\\server\share\…` past the share's root; no `.` or `..` part.
+pub fn windows_own_folder(v : String) -> Bool {
+  let parts = match folder_parts(v, [0x2F, 0x5C]) {
+    Some(p) => p
+    None => return false
+  }
+  if v.starts_with("\\\\") || v.starts_with("//") {
+    return parts.length() >= 3 && !parts[0].contains(":")
+  }
+  if v.length() < 3 {
+    return false
+  }
+  let c = v.code_unit_at(0)
+  let letter = (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A)
+  letter && v.code_unit_at(1) == 0x3A && (v.code_unit_at(2) == 0x5C || v.code_unit_at(2) == 0x2F) && parts.length() >= 2
+}

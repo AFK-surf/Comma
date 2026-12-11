@@ -1,0 +1,50 @@
+// The Router's messages as system notifications, what the host needs beyond showing them
+// (`clients/apps/electron/src/main/modules/message-notifications.ts` `show`, `onAppFocused`): which banner sounds,
+// and the banners delivered while the person was away, taken back once they return.
+
+///|
+/// The banners for `ns`, in order, each with whether it sounds: only the first, and only while Notification sound is
+/// on (`playSound: preferences.notificationSound && deliveredCount === 0`; the system takes every banner it is given
+/// here, so the sound is never passed on to the next).
+pub fn router_banners(ns : Array[RouterNotice], sound : Bool) -> Array[(RouterNotice, Bool)] {
+  let out : Array[(RouterNotice, Bool)] = []
+  for i, n in ns {
+    out.push((n, sound && i == 0))
+  }
+  out
+}
+
+///|
+/// The notifications this device delivered while the person was away, in the order they were (`#unseenCount`): each
+/// one's tag and whether it was a Router message's. All are taken back when the person returns (`dismissAll`).
+pub struct DeliveredNotices {
+  mut shown : Array[(String, Bool)]
+}
+
+///|
+pub fn DeliveredNotices::new() -> DeliveredNotices {
+  DeliveredNotices::{ shown: [] }
+}
+
+///|
+/// One more delivered: its tag, and whether it is a Router message's.
+pub fn DeliveredNotices::delivered(self : DeliveredNotices, tag : String, router : Bool) -> Unit {
+  self.shown.push((tag, router))
+}
+
+///|
+/// How many were delivered since the person was last here.
+pub fn DeliveredNotices::count(self : DeliveredNotices) -> Int {
+  self.shown.length()
+}
+
+///|
+/// The person is back: the tags of all delivered, to take back, and none left.
+pub fn DeliveredNotices::take(self : DeliveredNotices) -> Array[String] {
+  let out : Array[String] = []
+  for x in self.shown {
+    out.push(x.0)
+  }
+  self.shown = []
+  out
+}

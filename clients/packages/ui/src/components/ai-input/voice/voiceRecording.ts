@@ -6,9 +6,6 @@ export const AI_INPUT_VOICE_WAVEFORM_BAR_WIDTH = 2.5;
 export const AI_INPUT_VOICE_WAVEFORM_BAR_GAP = 3;
 /** Matches iOS maxHeight = min(rowHeight - 12, 26) inside the 36px desktop toolbar. */
 export const AI_INPUT_VOICE_WAVEFORM_HEIGHT_PX = 24;
-/** Resting dots are circular with diameter equal to the bar width. */
-export const AI_INPUT_VOICE_WAVEFORM_BASELINE_HEIGHT =
-  AI_INPUT_VOICE_WAVEFORM_BAR_WIDTH;
 /** Matches iOS DictationWaveformRenderer.interval (0.11s) and Android INTERVAL_MS (110ms): 50px/s. */
 export const AI_INPUT_VOICE_WAVEFORM_STEP_MS = 110;
 /** Matches iOS DictationWaveformRenderer.grow (0.7s) and Android GROW_MS (700ms). */
@@ -44,24 +41,12 @@ export const createVoiceWaveformEdgeMaskImage = () => {
 
 export const voiceWaveformEdgeMaskImage = createVoiceWaveformEdgeMaskImage();
 
-const WAVEFORM_BAR_STEP =
-  AI_INPUT_VOICE_WAVEFORM_BAR_WIDTH + AI_INPUT_VOICE_WAVEFORM_BAR_GAP;
-
 export const formatVoiceDuration = (durationSeconds: number) => {
   const totalSeconds = Math.max(0, Math.floor(durationSeconds));
   const minutes = Math.floor(totalSeconds / 60);
   const seconds = totalSeconds % 60;
   return `${minutes}:${seconds.toString().padStart(2, "0")}`;
 };
-
-export const voiceWaveformBarCountForWidth = (width: number) =>
-  Math.max(
-    1,
-    Math.floor(
-      (Math.max(width, WAVEFORM_BAR_STEP) + AI_INPUT_VOICE_WAVEFORM_BAR_GAP) /
-        WAVEFORM_BAR_STEP
-    )
-  );
 
 /** Speech-shaped envelope used when no measured capture level is supplied. */
 export const simulatedVoiceLevel = (nowMs: number) => {

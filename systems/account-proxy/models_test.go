@@ -47,13 +47,13 @@ func TestModelsAdapterUsesSDKAndBodyCredential(t *testing.T) {
 					if r.URL.Path != "/backend-api/codex/models" || r.Header.Get("Originator") != "codex_cli_rs" || r.UserAgent() != "codex_cli_rs/"+r.URL.Query().Get("client_version") || r.Header.Get("Chatgpt-Account-Id") != "body-account" {
 						t.Error("missing Codex discovery contract")
 					}
-					// The provider selects the catalog by client version. Version 0.153.3
-					// omitted the Sol models; 0.159.0 lists them.
-					if r.URL.Query().Get("client_version") != "0.159.0" {
+					// The provider selects the catalog by client version: an older
+					// version omits newer models.
+					if r.URL.Query().Get("client_version") != "0.174.0" {
 						fmt.Fprint(w, `{"models":[{"slug":"legacy-model"}]}`)
 						return
 					}
-					fmt.Fprint(w, `{"models":[{"slug":"gpt-6.1-sol","display_name":"GPT-6.1-Sol","input_modalities":["text","image"]},{"slug":"gpt-6-sol","display_name":"GPT-6-Sol","input_modalities":["text","image"]}]}`)
+					fmt.Fprint(w, `{"models":[{"slug":"gpt-6.2-sol","display_name":"GPT-6.2-Sol","input_modalities":["text","image"]},{"slug":"gpt-6-sol","display_name":"GPT-6-Sol","input_modalities":["text","image"]}]}`)
 				} else {
 					if r.URL.Path != "/v1/models" || r.Header.Get("anthropic-beta") != "oauth-2025-04-20" || r.Header.Get("anthropic-version") != "2023-06-01" || r.URL.Query().Get("limit") != "1000" {
 						t.Error("missing Claude discovery contract")
@@ -66,7 +66,7 @@ func TestModelsAdapterUsesSDKAndBodyCredential(t *testing.T) {
 			var listing modelListing
 			wantIDs := []string{"live-claude"}
 			if provider == "codex" {
-				wantIDs = []string{"gpt-6.1-sol", "gpt-6-sol"}
+				wantIDs = []string{"gpt-6.2-sol", "gpt-6-sol"}
 			}
 			if got.Code != 200 || json.Unmarshal(got.Body.Bytes(), &listing) != nil || len(listing.Data) != len(wantIDs) || listing.Truncated || calls != 1 {
 				t.Fatalf("result=%+v body=%s calls=%d", got, got.Body, calls)

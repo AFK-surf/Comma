@@ -199,7 +199,7 @@ defmodule Mix.Tasks.Salix.MeetingNotes.ReplayTest do
        plug: plug,
        port: 0,
        startup_log: false,
-       thousand_island_options: [supervisor_options: [name: name]]}
+       thousand_island_options: [num_acceptors: 2, supervisor_options: [name: name]]}
     )
 
     {:ok, {_address, port}} = ThousandIsland.listener_info(name)

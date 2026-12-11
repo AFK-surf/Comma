@@ -33,10 +33,7 @@ const computerUseHelperExecutable = resolve(
   process.arch,
   `native/macos/${computerUseAppName}.app/Contents/MacOS/CommaComputerUseDaemon`
 );
-const computerUseResourceBundles = [
-  "ComputerUseHost_CUShared.bundle",
-  "ComputerUseHost_CUForeground.bundle",
-].map((bundle) =>
+const computerUseResourceBundles = ["ComputerUseHost_CUShared.bundle"].map((bundle) =>
   resolve(
     electronAppDir,
     "dist/native",

@@ -539,6 +539,11 @@ defmodule SalixIM.LarkInbound do
         command_text: menu.command_text
       )
       |> case do
+        # A paused AI colleague's intake: taken and dropped, as any event
+        # that asks nothing of the Router.
+        {:error, {:ignored, reason}} ->
+          {:ignored, reason}
+
         {:error, reason} = error ->
           lifecycle.({:delivery_failed, reason})
 
@@ -669,7 +674,7 @@ defmodule SalixIM.LarkInbound do
     %{chat_id: chat_id, thread_id: thread_id, root_id: root_id} = address(message)
 
     text(message["chat_type"]) != "p2p" and
-      text(sender["sender_type"]) == "app" and
+      text(sender["sender_type"]) in ["app", "bot"] and
       ((thread_id != "" and LarkThreads.status(connect, chat_id, thread_id) == :left) or
          (thread_id == "" and root_id != "" and
             LarkThreads.status(connect, chat_id, root_id) == :left))
@@ -859,7 +864,7 @@ defmodule SalixIM.LarkInbound do
     ids = map(sender["sender_id"])
     id = [text(ids["open_id"]), text(ids["app_id"])] |> Enum.find("", &(&1 != ""))
 
-    text(sender["sender_type"]) == "app" and id != "" and
+    text(sender["sender_type"]) in ["app", "bot"] and id != "" and
       id in [text(connect["bot_open_id"]), text(connect["app_id"])]
   end
 
@@ -897,7 +902,7 @@ defmodule SalixIM.LarkInbound do
         "sender_user_id" => text(sender_id["user_id"]),
         "sender_app_id" => text(sender_id["app_id"]),
         "sender_type" => sender_type,
-        "app_authored" => if(sender_type == "app", do: true),
+        "app_authored" => if(sender_type in ["app", "bot"], do: true),
         "bot_mentioned" => mentions_bot?(connect, message),
         "structured_mentions" => structured_mentions(connect, message),
         "event_type" => "lark.message"
@@ -981,6 +986,11 @@ defmodule SalixIM.LarkInbound do
 
         {:ok, :queued}
 
+      # A paused AI colleague's intake: taken and dropped, as any event
+      # that asks nothing of the Router.
+      {:error, {:ignored, reason}} ->
+        {:ignored, reason}
+
       {:error, reason} = error ->
         lifecycle.({:delivery_failed, reason})
 
@@ -1016,6 +1026,11 @@ defmodule SalixIM.LarkInbound do
       assigned: assigned?
     )
     |> case do
+      # A paused AI colleague's intake: taken and dropped, as any event
+      # that asks nothing of the Router.
+      {:error, {:ignored, reason}} ->
+        {:ignored, reason}
+
       {:error, reason} = error ->
         lifecycle.({:delivery_failed, reason})
 

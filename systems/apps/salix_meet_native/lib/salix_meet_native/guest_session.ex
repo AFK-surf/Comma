@@ -1,5 +1,9 @@
 defmodule SalixMeetNative.GuestSession do
   @moduledoc false
+
+  import SalixMeetNative.SessionProtocol,
+    only: [decode_answer: 1, roster_view: 1, self_status: 1, snippet: 1, put_attempt: 2]
+
   use GenServer, restart: :temporary
 
   require Logger
@@ -336,6 +340,8 @@ defmodule SalixMeetNative.GuestSession do
       :timeout -> true
       {:busy, _} -> true
       {:token_factory_unreachable, _} -> true
+      # Meet refused the guest: another attempt gets the same answer.
+      {:http, _status, _stage, "meet-rejected", _retry} -> false
       {:http, status, _stage, reason, _retry} -> status >= 500 or reason == "timeout"
       _ -> false
     end
@@ -357,13 +363,6 @@ defmodule SalixMeetNative.GuestSession do
 
   defp run_step(state, step, fun),
     do: {:noreply, put_attempt(state, task: Task.async(fun), step: step)}
-
-  defp decode_answer(body) do
-    case MediaSession.decode_answer(body) do
-      {:ok, answer} -> {:ok, answer}
-      :error -> {:error, :undecodable_answer}
-    end
-  end
 
   defp register_device(%{attempt: a} = state) do
     device = a.handoff.device
@@ -978,25 +977,10 @@ defmodule SalixMeetNative.GuestSession do
     }
   end
 
-  defp put_attempt(%{attempt: a} = state, kv), do: %{state | attempt: Enum.into(kv, a)}
-
   defp status(state, status) do
     Logger.info("meet guest: #{inspect(status)}")
     send(state.subscriber, {:meet_native, self(), {:status, status}})
   end
 
-  defp roster_view(roster),
-    do: roster |> Enum.map(&{&1["device"], &1["name"], &1["state"]}) |> Enum.sort()
-
-  defp self_status(js) when is_atom(js) do
-    case Events.join_state(js) do
-      "state" <> _ -> nil
-      st -> st
-    end
-  end
-
-  defp self_status(_js), do: nil
-
-  defp snippet(body), do: binary_part(body, 0, min(byte_size(body), 200))
   defp now, do: SystemsClock.monotonic_time(:millisecond)
 end

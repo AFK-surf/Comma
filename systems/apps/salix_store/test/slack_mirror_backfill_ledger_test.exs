@@ -13,7 +13,7 @@ defmodule SalixStore.SlackMirrorBackfillLedgerTest do
   alias SalixStore.{Repo, SlackMirrorBackfillLedger, ULID}
 
   setup do
-    Repo.query!("TRUNCATE slack_mirror_channel_watermarks")
+    Repo.query!("DELETE FROM slack_mirror_channel_watermarks")
 
     # The ledger's SQL reads the database's clock, which follows a manual
     # SystemsClock (SystemsRuntime.DbClock): a lease runs out because the test

@@ -241,6 +241,62 @@ describe("the workspace the app works in", () => {
     expect(list()).toMatchObject({ status: "ready", canCreateTeamWorkspace: true });
   });
 
+  it("offers Proactivity only while the server's list says so", async () => {
+    const t = setup();
+    t.api.on("GET", LIST, { data: [ws("own")] });
+    const list = t.watch({ topic: "workspaces" }) as unknown as () => WorkspacesValue;
+    await t.time.pass(100);
+    expect(list().status).toBe("ready");
+    expect(list().proactivityEnabled).toBeUndefined();
+
+    t.api.on("GET", LIST, { data: [ws("own")], proactivity_enabled: true });
+    await t.client.call("workspace.refresh", {});
+    await t.time.pass(100);
+    expect(list().proactivityEnabled).toBe(true);
+
+    // A read that fails is no answer: Proactivity is off until the server says so again.
+    t.api.on("GET", LIST, () => offline());
+    await t.client.call("workspace.refresh", {}).catch(() => undefined);
+    await t.time.pass(100);
+    expect(list()).toMatchObject({ status: "ready" });
+    expect(list().proactivityEnabled).toBeUndefined();
+
+    t.api.on("GET", LIST, { data: [ws("own")], proactivity_enabled: true });
+    await t.client.call("workspace.refresh", {});
+    await t.time.pass(100);
+    expect(list().proactivityEnabled).toBe(true);
+
+    // The server turned it off again (or stopped saying): the next list ends it.
+    t.api.on("GET", LIST, { data: [ws("own")] });
+    await t.client.call("workspace.refresh", {});
+    await t.time.pass(100);
+    expect(list().proactivityEnabled).toBeUndefined();
+  });
+
+  it("keeps Proactivity off after a restart until the server says so again, even with the list kept", async () => {
+    const host = new FakeHost();
+    const t = setup(host);
+    t.api.on("GET", LIST, { data: [ws("own")], proactivity_enabled: true });
+    const list = t.watch({ topic: "workspaces" }) as unknown as () => WorkspacesValue;
+    await t.time.pass(100);
+    expect(list().proactivityEnabled).toBe(true);
+
+    // The server turns it off while this core is closed, and the next start cannot read the list yet.
+    t.client.close();
+    await t.core.close();
+    t.api.on("GET", LIST, () => offline());
+    const u = setup(host);
+    const again = u.watch({ topic: "workspaces" }) as unknown as () => WorkspacesValue;
+    await u.time.pass(100);
+    expect(again()).toMatchObject({ status: "ready", workspaces: [{ id: "own" }] });
+    expect(again().proactivityEnabled).toBeUndefined();
+
+    u.api.on("GET", LIST, { data: [ws("own")] });
+    await u.client.call("workspace.refresh", {});
+    await u.time.pass(100);
+    expect(again().proactivityEnabled).toBeUndefined();
+  });
+
   it("falls back to no other workspace when the selected team workspace is revoked, until one is selected", async () => {
     const t = setup();
     const team = { ...ws("team"), kind: "team", org_id: "org", org_name: "Acme" };

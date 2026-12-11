@@ -282,8 +282,7 @@ defmodule CommaWeb.IMessagePhotonTest do
       do: SalixStore.S3.Fake.reset(),
       else: start_supervised!(SalixStore.S3.Fake)
 
-    port =
-      SalixIM.TestSupport.BanditServer.start!(fn port -> {Bandit, plug: Photon, port: port} end)
+    base_url = SalixIM.TestSupport.BanditServer.serve_shared_plug!(Photon)
 
     SystemsRuntime.put_env(:salix_im, :imessage, enabled: false)
 
@@ -292,7 +291,7 @@ defmodule CommaWeb.IMessagePhotonTest do
       project_id: @project,
       api_key: "pho_sk_test",
       webhook_secret: @webhook_secret,
-      base_url: "http://127.0.0.1:#{port}"
+      base_url: base_url
     )
 
     SystemsRuntime.put_env(:salix_im, :agent_delivery_mod, Delivery)

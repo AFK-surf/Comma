@@ -198,7 +198,12 @@ export function buildCatalog(snapshot, extra = additions) {
       if (entry.id.includes(":") || skipped.test(entry.id.toLowerCase())) continue;
       if (tiers.test(entry.id) || /\((fast|free)\)/i.test(entry.name ?? "")) continue;
       if (aliases.has(tail(entry.id).toLowerCase())) continue;
-      if (config.models && !config.models.includes(entry.id)) continue;
+      // A plan's `models` are what it serves by default; its maker's other models
+      // get a route in `listed_routes`: an account serves one only if it lists it
+      // (`SalixAgent.AccountPool.refresh_models/2`). Clients before listings read
+      // only `routes`, so they never offer one.
+      const listedOnly = !!config.models && !config.models.includes(entry.id);
+      if (listedOnly && config.kind !== "subscription") continue;
       // A gateway that forwards to a maker's own API takes that API's model id.
       let routeId = entry.id;
       if (config.native_prefixes) {
@@ -214,6 +219,7 @@ export function buildCatalog(snapshot, extra = additions) {
       const protocol = protocolFor(config, entry, vendor);
       if (!protocol) throw new Error(`No supported protocol for ${source}/${entry.id}`);
       let model = models.get(key);
+      if (!model && listedOnly) continue;
       if (!model) {
         model = {
           id: config.catalog_ids?.[entry.id] ?? config.same_as?.[entry.id] ?? (config.vendor && config.kind === "api_key" ? entry.id.replace(/-(\d{8}|\d{4}-\d{2}-\d{2})$/, "") : tail(entry.id).toLowerCase()),
@@ -230,7 +236,7 @@ export function buildCatalog(snapshot, extra = additions) {
         models.set(key, model);
       }
       if (!model.release_date && entry.release_date) model.release_date = entry.release_date;
-      if (config.overrides?.[entry.id]) Object.assign(model, config.overrides[entry.id]);
+      if (config.overrides?.[entry.id] && !listedOnly) Object.assign(model, config.overrides[entry.id]);
       // API list prices compare subscription models on the same reference basis.
       const cost = entry.cost ?? {};
       if (!model.price && (cost.input > 0 || cost.output > 0)) {
@@ -241,7 +247,9 @@ export function buildCatalog(snapshot, extra = additions) {
         // Keep context tiers beside the flat rates used by existing consumers.
         if (cost.tiers?.length) model.price_tiers = cost.tiers;
       }
-      if (!model.routes[source] || routeId.length < model.routes[source].model.length)
+      if (listedOnly) {
+        if (!model.routes[source]) (model.listed_routes ??= {})[source] = { model: routeId, protocol };
+      } else if (!model.routes[source] || routeId.length < model.routes[source].model.length)
         model.routes[source] = { model: routeId, protocol };
     }
   }

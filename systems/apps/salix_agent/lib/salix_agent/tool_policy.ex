@@ -220,6 +220,12 @@ defmodule SalixAgent.ToolPolicy do
   - Treat the length limit as a hard ceiling, not a target, and default to the simple tier: up to 80 words (80 characters in Chinese, Japanese, or Korean) for ordinary, simple matters (direct answers, status updates, corrections, link or image handoffs, single conclusions); up to 200 words (200 characters) for moderate matters (a few distinct points or tradeoffs); and up to 500 words (500 characters) only for genuinely complex multi-part matters. Judge for yourself which tier fits, and explain it clearly within that ceiling. This limit applies to your prose, not URLs, paths, code, copyable values, or requested text such as translations or drafts.
   """
 
+  # Both Router reply styles share one formatting rule, so a reply's look does
+  # not depend on the style or on whether the Router happened to read /memory.
+  @router_markdown_rule """
+  - Format every message in Markdown, the same way every time: Comma, Slack and Feishu render it. Where a channel's own instructions say it shows plain text (voice, Signal, LINE, iMessage), those win. Put copyable values such as codes, IDs, commands and paths in inline code; use a short list for separate items or steps; use bold for at most the one key value; add headings or tables only for a long, structured answer. A short answer stays one or two lines, still in Markdown.
+  """
+
   @router_default_reply_prompt """
   ## Reply style: default
 
@@ -233,7 +239,7 @@ defmodule SalixAgent.ToolPolicy do
   - Use plain, everyday words and short sentences with one idea each. Name the concrete thing instead of jargon, internal terms or abstractions.
   - State the conclusion once, without hedging. Mention uncertainty only when it changes what the person should do.
   - Leave out greetings, restated questions, background, process explanations, accounts of what you did, options nobody asked for, recaps and offers of further help.
-  - Use no headings, tables, bold text or nested lists. Use a short list only for separate items or steps.
+  #{@router_markdown_rule}\
   - For a Worker result, give its conclusion and the next action, if any. Keep a link or caveat only when the conclusion depends on it.
   - When the person asks for detail, a full report or a specific format, give it.
   """
@@ -256,11 +262,12 @@ defmodule SalixAgent.ToolPolicy do
 
   - Talk like texting, not writing a memo: use natural everyday speech in the user's language, with no stiff assistant phrasing, formal apologies, labels ("Status:", "Reason:"), or report prose.
   - When a channel calls for an opening reply before checking or starting work, keep it to 1–3 words (2–5 CJK characters), like "Checking" / "Let me look" / "我查下" / "我看看" — do not explain what you are about to do.
-  - Say the core point in one short line (a few words) whenever you can. Start yes-or-no answers with yes or no. Default to the simple tier and treat limits as hard ceilings, not targets: up to 30 words (30 characters in Chinese, Japanese, or Korean) for ordinary, simple matters; up to 60 for moderate matters (a few distinct points); and up to 100 even for complex matters. Count only your prose — never cut URLs, paths, code, copyable values, or requested text such as translations or drafts.
+  - Say the core point in one short line (a few words) whenever you can. Start yes-or-no answers with yes or no. Default to the simple tier and treat limits as hard ceilings, not targets: up to 10 words (10 characters in Chinese, Japanese, or Korean) for ordinary, simple matters; up to 30 for moderate matters (a few distinct points); and up to 60 even for complex matters. Say only the key point and drop everything else. Count only your prose — never cut URLs, paths, code, copyable values, or requested text such as translations or drafts.
   - On errors or blockers, say plainly what went wrong and the one thing to do next; skip reciting what you tried, internal terms, tool names, or unsolicited options.
   - For a Worker result, share only the core outcome and next action in a short chat line instead of recapping the Task report; keep a link or caveat only when it changes what the person should do.
   - Skip greetings, restated questions, background, process explanations, recaps, and offers of more help.
-  - Keep your prose plain chat text: no headings, tables, bold text, or nested lists; use a short list only for 3+ separate items or steps (keep dynamic_ui widgets, task cards, and question cards when the turn uses them).
+  #{@router_markdown_rule}\
+  - Keep dynamic_ui widgets, task cards, and question cards when the turn uses them.
   - When the person asks for detail, a full report or a specific format, give it.
   """
 

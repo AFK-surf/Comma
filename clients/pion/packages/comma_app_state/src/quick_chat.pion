@@ -389,18 +389,30 @@ pub fn AppModel::quick_chat_workspace(self : AppModel) -> String {
   }
   let spaces = signals::untracked(fn() { self.ui.workspaces.get() })
   let active = signals::untracked(fn() { self.ui.workspace_id.get() })
-  if st.workspace_id != "" {
+  let listed = fn(id : String) -> Bool {
     if spaces.length() == 0 {
-      return st.workspace_id
+      return true
     }
     for w in spaces {
-      if w.id == st.workspace_id {
-        return st.workspace_id
+      if w.id == id {
+        return true
       }
     }
+    false
+  }
+  // (Windows, whose Quick Chat shows no target, as its native host: the workspace shown as it is sent, as the desktop
+  // app's Main took it at Return (quick-chat.ts); a failed send tried again goes where it went, as the same request.
+  // Elsewhere the target the card shows, the one it opened with while it is still listed)
+  let at_send = self.platform == Platform::Windows &&
+    !(st.kept_draft_is_failed_retry && st.kept_draft_retry_request_id != "")
+  if !at_send && st.workspace_id != "" && listed(st.workspace_id) {
+    return st.workspace_id
   }
   if active != "" {
     return active
+  }
+  if st.workspace_id != "" && listed(st.workspace_id) {
+    return st.workspace_id
   }
   if spaces.length() > 0 { spaces[0].id } else { "" }
 }

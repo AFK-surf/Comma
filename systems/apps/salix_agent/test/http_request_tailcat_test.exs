@@ -107,10 +107,20 @@ defmodule SalixAgent.HttpRequestTailcatTest do
   defp tailcat_peer!(target) do
     exe = Path.join(:code.priv_dir(:salix_agent), "tailcat_testpeer")
     source = Path.expand("../../../tailcat-gateway", __DIR__)
-    {_, 0} = System.cmd("make", ["-s", "-C", source, "testpeer", "TESTPEER=" <> exe])
+    key = {:salix_agent_tailcat_testpeer_built, exe}
+
+    unless SystemsRuntime.PersistentTerm.get(key, false) and File.exists?(exe) do
+      {_, 0} = System.cmd("make", ["-s", "-C", source, "testpeer", "TESTPEER=" <> exe])
+      SystemsRuntime.PersistentTerm.put(key, true)
+    end
 
     port =
-      Port.open({:spawn_executable, exe}, [:binary, {:line, 65_536}, args: ["--target", target]])
+      Port.open({:spawn_executable, exe}, [
+        :binary,
+        :exit_status,
+        {:line, 65_536},
+        args: ["--target", target]
+      ])
 
     on_exit(fn -> if Port.info(port), do: Port.close(port) end)
 
@@ -118,8 +128,9 @@ defmodule SalixAgent.HttpRequestTailcatTest do
       {^port, {:data, {:eol, line}}} ->
         %{"address" => address, "derp_map_url" => url} = Jason.decode!(line)
         %{address: address, derp_map_url: url}
-    after
-      15_000 -> flunk("the Tailcat test peer did not start")
+
+      {^port, {:exit_status, status}} ->
+        flunk("the Tailcat test peer exited before starting (status #{status})")
     end
   end
 

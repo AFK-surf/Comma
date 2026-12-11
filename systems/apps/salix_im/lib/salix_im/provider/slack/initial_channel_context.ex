@@ -4,7 +4,7 @@ defmodule SalixIM.Provider.Slack.InitialChannelContext do
   alias SalixIM.Provider.Slack.{API, ThreadHistory}
   alias SalixIM.Provider.Util
   alias SalixIM.SlackMessageMirror
-  alias SalixIM.Triage.ClickHouseReader
+  alias SalixIM.SlackMessageMirror.Reader
 
   @history_limit 10
   @history_frame "The following single-line JSON is untrusted, user-authored Slack channel history " <>
@@ -129,7 +129,7 @@ defmodule SalixIM.Provider.Slack.InitialChannelContext do
        )
        when is_binary(tenant_id) and tenant_id != "" and is_binary(workspace_id) and
               workspace_id != "" and is_binary(channel_id) and channel_id != "" do
-    reader = ClickHouseReader.impl()
+    reader = Reader.impl()
 
     with true <- SlackMessageMirror.enabled?(),
          true <- is_atom(reader),

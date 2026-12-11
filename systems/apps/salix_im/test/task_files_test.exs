@@ -12,7 +12,17 @@ defmodule SalixIM.TaskFilesTest do
 
   setup do
     SalixStore.RepoTestSetup.exclusively(fn ->
-      Repo.query!("TRUNCATE salix_conversations, salix_task_files CASCADE")
+      Repo.query!("""
+      DO $$
+      BEGIN
+        DELETE FROM salix_conversation_archives;
+        DELETE FROM salix_conversation_deliveries;
+        DELETE FROM salix_conversation_messages;
+        DELETE FROM salix_conversation_participants;
+        DELETE FROM salix_conversations;
+        DELETE FROM salix_task_files;
+      END $$;
+      """)
     end)
 
     on_exit(fn ->
@@ -93,7 +103,7 @@ defmodule SalixIM.TaskFilesTest do
     Enum.each(tasks, &append!(&1, agent(ctx.agent, [file("out.txt", 1)])))
 
     # An earlier release appended these without rows, and has not opened the backfill.
-    Repo.query!("TRUNCATE salix_task_files")
+    Repo.query!("DELETE FROM salix_task_files")
     Repo.query!("DELETE FROM salix_cutover_markers WHERE name = 'task_files_v1'")
 
     assert {:error, :indexing} = TaskFiles.list_group(ctx.group)
@@ -188,7 +198,7 @@ defmodule SalixIM.TaskFilesTest do
     assert {:ok, :inserted, _, 1} = ConversationPGStore.create(chat, %{"kind" => "user_chat"})
     append!(chat, agent(ctx.agent, [file("chat.txt", 2)]))
 
-    Repo.query!("TRUNCATE salix_task_files")
+    Repo.query!("DELETE FROM salix_task_files")
     assert :ok = ConversationPGStore.index_task_files(deleted, gone)
     assert :ok = ConversationPGStore.index_task_files(chat, messages(chat))
     assert %{rows: [[0]]} = Repo.query!("SELECT count(*) FROM salix_task_files")
@@ -251,7 +261,7 @@ defmodule SalixIM.TaskFilesTest do
 
   # An earlier release appended the Messages without rows; the release opens the backfill.
   defp reopen_backfill! do
-    Repo.query!("TRUNCATE salix_task_files")
+    Repo.query!("DELETE FROM salix_task_files")
     Repo.query!("DELETE FROM salix_cutover_markers WHERE name = 'task_files_v1'")
     assert {:ok, :opened} = TaskFiles.open_after_rollout("release-test")
   end

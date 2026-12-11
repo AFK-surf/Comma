@@ -2,21 +2,10 @@
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import {
-  androidCiChanged,
-  appleCiChanged,
-  clientBuildChanged,
-  clientCiChanged,
-  computerUseCiChanged,
-  electronBuildChanged,
-  electronCiChanged,
+  clientCiOutputs,
   gitChangedFiles,
-  storybookChanged,
-  raycastCiChanged,
-  synchCiChanged,
   validateClientGate,
-  workflowCiChanged,
   writeGitHubOutput,
-  websiteChanged,
 } from "./client-ci-lib.mjs";
 
 const repositoryRoot = resolve(import.meta.dirname, "../..");
@@ -37,46 +26,24 @@ if (command === "changes") {
   const files = list
     ? (await readFile(list, "utf8")).split(/\r?\n/).filter(Boolean)
     : gitChangedFiles(base, head, repositoryRoot);
-  const changed =
-    all ||
-    (options.get("scope") === "build"
-      ? clientBuildChanged(files)
-      : clientCiChanged(files));
   // `--android-files` lists the paths since the last staging release on main,
   // so a run replaced by a newer push still publishes its Android changes.
   const androidList = options.get("android-files");
   const androidFiles = androidList
     ? (await readFile(androidList, "utf8")).split(/\r?\n/).filter(Boolean)
     : files;
-  const pullRequest = options.get("event") === "pull_request";
-  const outputs = {
-    client: changed,
-    apple: all || appleCiChanged(files, { pullRequest }),
-    android:
-      all ||
-      options.get("android-all") === "true" ||
-      androidCiChanged(androidFiles, { pullRequest }),
-  };
-  if (options.get("scope") === "build") {
-    outputs.electron = all || electronBuildChanged(files);
-  } else {
-    // Pull requests run the mac and cross-platform jobs only for their inputs;
-    // main runs them for every client change.
-    const full = !pullRequest && changed;
-    outputs.computer_use = full || computerUseCiChanged(files);
-    outputs.electron = full || electronCiChanged(files);
-    outputs.synch = full || synchCiChanged(files);
-    // The extension builds apart from the clients: only its own inputs run its job, on main too.
-    outputs.raycast = all || raycastCiChanged(files);
-    outputs.storybook = all || full || storybookChanged(files);
-    outputs.workflows = all || workflowCiChanged(files);
-  }
-  outputs.website = all || websiteChanged(files);
+  const outputs = clientCiOutputs(files, {
+    all,
+    scope: options.get("scope"),
+    pullRequest: options.get("event") === "pull_request",
+    androidFiles,
+    androidAll: options.get("android-all") === "true",
+  });
   for (const [key, value] of Object.entries(outputs)) {
     await writeGitHubOutput(output, key, String(value));
   }
   console.log(
-    `Client CI ${changed ? "required" : "not required"} for ${files.length} changed file(s).`
+    `Client CI ${outputs.client ? "required" : "not required"} for ${files.length} changed file(s).`
   );
 } else if (command === "gate") {
   let needs;

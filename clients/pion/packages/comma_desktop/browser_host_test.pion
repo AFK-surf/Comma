@@ -427,3 +427,34 @@ test "browser: a download is handed to the system's browser, never anything but 
   debug_assert(opened.length() == 1 && (match b.model.ui.notice.get() { Some(n) => n.title == "This file can't be downloaded here"; None => false }), "said, never opened")
   rig.done()
 }
+
+test "browser W24: the app reset closes the browser's pages and lets go of every partition it kept, the shared and the default too, before their names go (index.ts resetMain)" {
+  let rig = browser_rig()
+  rig.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(browser_partitions_pref, "comma-browser.task-t-2\ncomma-browser.task-t-1"))))
+  let a = rig.open("https://example.com/")
+  let old = rig.view(a)
+  debug_assert(rig.t.browser_partition(old) == Some("comma-browser"), "a tab in the shared partition")
+  let named = comma_app_state::browser_partitions_read(rig.b.model.pref(browser_partitions_pref, ""))
+  debug_assert(named.length() == 3, "three named: \{named.length()}")
+  let opened : Array[String] = []
+  let closed : Array[Int] = []
+  let (w, _ctx) : (ui::Worker[DeskCmd, DeskEv], ui::WorkerCtx[DeskCmd, DeskEv]) = ui::Worker::pair()
+  // (what the reset had let go of when the store, `browserPartitions` with it, was wiped)
+  let mut dropped_at_wipe = -1
+  let desk = DeskHost::new(rig.b, w, "", script_book(opened, closed), wipe=fn() { dropped_at_wipe = rig.t.browser_drops().length() })
+  debug_assert(desk.reset(), "a reset starts")
+  let drops = rig.t.browser_drops()
+  for p in named {
+    debug_assert(drops.contains(p), "\{p} let go of")
+  }
+  debug_assert(drops.contains("") && drops.length() == 4, "the default too, each once: \{drops.length()}")
+  debug_assert(dropped_at_wipe == 4, "before the store's wipe took the names: \{dropped_at_wipe}")
+  debug_assert(rig.t.browser_reloads(old) == 0, "the page of the account before is never loaded again")
+  debug_assert(rig.view(a) == 0, "its web view closed")
+  debug_assert(rig.b.model.pref(browser_partitions_pref, "") == "", "no name kept of data that is gone")
+  // (signed in again: the tab opens a new web view, in the partition made anew)
+  rig.t.frame(ms=16.0)
+  let b = rig.open("https://example.com/")
+  debug_assert(rig.view(b) != 0 && rig.view(b) != old && rig.t.browser_reloads(old) == 0, "a new web view, the old one never reloaded")
+  rig.done()
+}

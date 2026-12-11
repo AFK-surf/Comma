@@ -1,6 +1,7 @@
 import type {
   Collaboration,
   TaskRequestContact,
+  TaskRequestPerson,
   UpcomingMeetingItem,
   UpcomingMeetingPlatform,
 } from "@comma/core/contract";
@@ -10,7 +11,6 @@ import type {
   RecommendationSource,
 } from "@comma/recommendation-contract";
 import { uiClock } from "@comma/ui/clock";
-import { Button } from "@comma/ui/components/Button";
 import { Dialog } from "@comma/ui/components/dialog";
 import {
   CalendarIcon,
@@ -30,7 +30,9 @@ import {
 } from "@comma/ui/components/provider-brand-logos";
 import { taskStatusIcon } from "@comma/ui/components/task-workspace";
 import { memo, useCallback, useMemo, useState, type MouseEvent } from "react";
+import { Button as AriaButton } from "react-aria-components";
 import { LinkProviderIcon } from "../links/linkPreviewCards";
+import { AvatarStack, type Face } from "../people/AvatarStack";
 import { dedupeSourcesByApp } from "../recommendations/briefingShared";
 import type { TaskViewModel } from "../tasks/useWorkspaceTasks";
 import { HomeCalendarConnectMenu } from "./HomeCalendarConnectMenu";
@@ -90,6 +92,8 @@ export interface HomeDailyLoopReminder {
 
 export interface HomeDailyCollabReminder {
   collaboration?: Collaboration | undefined;
+  faces: readonly Face[];
+  faceTotal?: number | undefined;
   id: string;
   invited: boolean;
   kind: "hosted_task" | "collaboration";
@@ -546,6 +550,52 @@ export function buildHomeDailyReminders({
   for (const person of people ?? []) {
     peopleById.set(person.id, person);
   }
+  const collabFaceOf = (
+    person: TaskRequestPerson,
+    collaboration: Collaboration
+  ): Face => {
+    const contact = peopleById.get(person.id);
+    const avatar =
+      contact?.avatar ??
+      (person.avatar_id
+        ? {
+            group: collaboration.task.group_id,
+            revision: person.avatar_id,
+            source: "collaboration-avatar" as const,
+            task: collaboration.task.id,
+            user: person.id,
+          }
+        : null);
+    return {
+      avatar,
+      email: person.email ?? contact?.email ?? null,
+      id: person.id,
+      name: person.name ?? contact?.name ?? null,
+    };
+  };
+  const collabPeopleById = new Map<string, Face>();
+  // A later collaboration may carry the photo or name an earlier one lacked.
+  const rememberCollabFace = (person: TaskRequestPerson, item: Collaboration) => {
+    const next = collabFaceOf(person, item);
+    const prev = collabPeopleById.get(person.id);
+    collabPeopleById.set(
+      person.id,
+      prev
+        ? {
+            avatar: prev.avatar ?? next.avatar,
+            email: prev.email ?? next.email,
+            id: prev.id,
+            name: prev.name ?? next.name,
+          }
+        : next
+    );
+  };
+  for (const item of collaborations ?? []) {
+    if (item.host) rememberCollabFace(item.host, item);
+    for (const member of item.members) {
+      if (member.person) rememberCollabFace(member.person, item);
+    }
+  }
   const seenCollabTaskIds = new Set<string>();
   const collabItems: HomeDailyCollabReminder[] = [];
 
@@ -561,11 +611,23 @@ export function buildHomeDailyReminders({
     seenCollabTaskIds.add(task.conversationId);
     const seenIds = new Set<string>();
     const names: string[] = [];
+    const faces: Face[] = [];
+    let skippedSelf = false;
     for (const id of task.together ?? []) {
-      if (!id || id === currentUserId || seenIds.has(id)) continue;
+      if (!id || seenIds.has(id)) continue;
+      if (id === currentUserId) {
+        skippedSelf = true;
+        continue;
+      }
       seenIds.add(id);
-      const label = contactDisplayName(peopleById.get(id));
+      const contact = peopleById.get(id);
+      const fallback = collabPeopleById.get(id);
+      const name = contact?.name ?? fallback?.name ?? null;
+      const email = contact?.email ?? fallback?.email ?? null;
+      const avatar = contact?.avatar ?? fallback?.avatar ?? null;
+      const label = contactDisplayName({ email, name });
       if (label) names.push(label);
+      faces.push({ avatar, email, id, name });
     }
     const meta =
       names.length > 0
@@ -573,6 +635,16 @@ export function buildHomeDailyReminders({
         : task.latestAgentText?.trim() ||
           task.lastMessage?.content?.trim() ||
           undefined;
+    const otherCount =
+      task.togetherCount !== undefined
+        ? skippedSelf
+          ? Math.max(0, task.togetherCount - 1)
+          : task.togetherCount
+        : undefined;
+    const faceTotal =
+      faces.length > 0 && otherCount !== undefined && otherCount > faces.length
+        ? otherCount
+        : undefined;
     const status: HomeDailyCollabReminder["status"] =
       task.statusBucket === "in_progress"
         ? "in_progress"
@@ -580,6 +652,8 @@ export function buildHomeDailyReminders({
           ? "needs_review"
           : "active";
     collabItems.push({
+      faces,
+      ...(faceTotal !== undefined ? { faceTotal } : {}),
       id: `collab:host:${task.conversationId}`,
       invited: false,
       kind: "hosted_task",
@@ -598,37 +672,52 @@ export function buildHomeDailyReminders({
     const hostName =
       contactDisplayName(item.host) ??
       (item.host?.id ? contactDisplayName(peopleById.get(item.host.id)) : undefined);
-    let meta: string | undefined;
-    if (invited) {
-      meta = hostName
+    const seenIds = new Set<string>();
+    const names: string[] = [];
+    const faces: Face[] = [];
+    if (item.host && item.host.id !== currentUserId) {
+      seenIds.add(item.host.id);
+      if (hostName) names.push(hostName);
+      faces.push(collabFaceOf(item.host, item));
+    }
+    for (const [memberIndex, member] of item.members.entries()) {
+      const included = invited
+        ? member.status === "active" || member.status === "invited"
+        : member.status === "active";
+      if (!included) continue;
+      const memberId = member.person?.id;
+      if (memberId && (memberId === currentUserId || seenIds.has(memberId))) continue;
+      if (memberId) seenIds.add(memberId);
+      const label =
+        contactDisplayName(member.person) ??
+        (memberId ? contactDisplayName(peopleById.get(memberId)) : undefined) ??
+        member.guest_name?.trim() ??
+        member.invited_email?.trim() ??
+        undefined;
+      if (label) names.push(label);
+      if (member.person) {
+        faces.push(collabFaceOf(member.person, item));
+      } else if (label) {
+        faces.push({
+          avatar: null,
+          email: member.invited_email?.trim() || null,
+          id: `guest:${member.id ?? memberIndex}:${label}`,
+          name: member.guest_name?.trim() || null,
+        });
+      }
+    }
+    const meta = invited
+      ? hostName
         ? formatInvitedMeta
           ? formatInvitedMeta(hostName)
           : `${hostName} invited you`
-        : waitingLabel;
-    } else {
-      const seenIds = new Set<string>();
-      const names: string[] = [];
-      if (item.host && item.host.id !== currentUserId) {
-        seenIds.add(item.host.id);
-        if (hostName) names.push(hostName);
-      }
-      for (const member of item.members) {
-        if (member.status !== "active") continue;
-        const memberId = member.person?.id;
-        if (memberId && (memberId === currentUserId || seenIds.has(memberId))) continue;
-        if (memberId) seenIds.add(memberId);
-        const label =
-          contactDisplayName(member.person) ??
-          (memberId ? contactDisplayName(peopleById.get(memberId)) : undefined) ??
-          member.guest_name?.trim() ??
-          member.invited_email?.trim() ??
-          undefined;
-        if (label) names.push(label);
-      }
-      meta = names.length > 0 ? names.join(", ") : undefined;
-    }
+        : waitingLabel
+      : names.length > 0
+        ? names.join(", ")
+        : undefined;
     collabItems.push({
       collaboration: item,
+      faces,
       id: `collab:member:${item.id}`,
       invited,
       kind: "collaboration",
@@ -1166,6 +1255,7 @@ function HomeDailyCollabRow({
       data-testid="fp-daily-collab-row"
       disabled={!interactive}
       onClick={handleOpen}
+      onMouseDown={(event) => event.preventDefault()}
       type="button"
     >
       <span
@@ -1185,8 +1275,27 @@ function HomeDailyCollabRow({
       </span>
       <span className="comma-fp-daily-copy">
         <span className="comma-fp-daily-row-title">{collab.title}</span>
-        {collab.meta ? (
-          <span className="comma-fp-daily-row-meta">{collab.meta}</span>
+        {collab.faces.length > 0 || collab.meta ? (
+          <span className="comma-fp-daily-collab-meta">
+            {collab.faces.length > 0 ? (
+              <span
+                aria-hidden="true"
+                className="comma-fp-daily-collab-avatars"
+                data-testid="fp-daily-collab-avatars"
+              >
+                <AvatarStack
+                  max={3}
+                  people={collab.faces}
+                  size="2xs"
+                  surface="row"
+                  total={collab.faceTotal}
+                />
+              </span>
+            ) : null}
+            {collab.meta ? (
+              <span className="comma-fp-daily-row-meta">{collab.meta}</span>
+            ) : null}
+          </span>
         ) : null}
       </span>
     </button>
@@ -1209,14 +1318,15 @@ function HomeDailyCollabRow({
         {button}
         <div className="comma-fp-daily-row-actions">
           <MenuTrigger isOpen={menuOpen} onOpenChange={setMenuOpen}>
-            <Button
+            <AriaButton
               aria-label={messages.inbox_item_actions()}
+              className="comma-fp-daily-row-action-btn"
               data-testid="fp-daily-collab-actions"
-              hierarchy="tertiary-gray"
-              iconLeading={<MoreHorizontalIcon />}
-              iconOnly
-              size="xs"
-            />
+              onClick={(event) => event.stopPropagation()}
+              onPointerDown={(event) => event.stopPropagation()}
+            >
+              <MoreHorizontalIcon className="size-4" />
+            </AriaButton>
             <MenuPopover placement="bottom end">
               <Menu
                 aria-label={messages.inbox_item_actions()}

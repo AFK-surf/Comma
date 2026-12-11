@@ -266,13 +266,10 @@ defmodule SalixWeb.SignalTest do
   defp req(method, path, opts \\ []), do: req_as("test-token", method, path, opts)
 
   defp req_as(token, method, path, opts \\ []) do
-    Req.request!(
-      [
-        method: method,
-        url: SalixWeb.Application.base_url() <> path,
-        headers: [{"authorization", "Bearer " <> token}],
-        retry: false
-      ] ++ opts
+    SalixWeb.TestSupport.EndpointClient.request!(
+      method,
+      path,
+      [headers: [{"authorization", "Bearer " <> token}], retry: false] ++ opts
     )
   end
 end

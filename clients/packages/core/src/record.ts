@@ -1,13 +1,11 @@
-// What a core was told, in order, so a run can be read back and played again. A core's only inputs are its UIs'
+// What a core was told, in order, so tests can read its trace. A core's only inputs are its UIs'
 // messages, the session, the server's answers (auth requests' too) and stream pieces, the host's random bytes and its
 // legacy lists, the session hints of other contexts, Main's answers about its credential store and Google window
 // (by reference: no bearer is ever among them) and the refusals it saw, the web's Web Lock grants and digests, the desktop
 // ports' answers (`HOST` requests: a chat pick's too, its uploads' bytes as base64), the
 // operations its embedder ran on its session lifecycle, and the Clock's timers firing; each is noted here with a
 // sequence number and the Clock's time. What the core sent its UIs, the requests it made, the locks it let go, and what
-// it told Main's gate are noted beside them as outputs. What the core gave up itself (a request or a lock it stopped
-// waiting for) is no input: the replayed core gives it up again. `testing/replay.ts` feeds a log to a new core on a
-// TestClock: the same inputs at the same times give the same outputs.
+// it told Main's gate are noted beside them as outputs.
 import type {
   ClientId,
   CoreMessage,
@@ -72,7 +70,7 @@ export type Input =
       status: number;
       headers: [string, string][];
       body: string;
-      /** It came at once, in the turn the core asked (a free Web Lock, a digest): a replay answers it so too. */
+      /** It came at once, in the turn the core asked (a free Web Lock, a digest). */
       sync?: true;
     }
   /** No answer: the host failed (`defect`: its port threw instead, a bug of the host's). */
@@ -283,27 +281,18 @@ export function fromBase64(text: string): Uint8Array {
 }
 
 /** A pick's answer as the log keeps it: each upload's bytes as base64. */
-export type RecordedChatPick = Omit<ChatPickAnswer, "items"> & {
+type RecordedChatPick = Omit<ChatPickAnswer, "items"> & {
   items: (
     | Exclude<ChatPickAnswer["items"][number], { kind: "upload" }>
     | { kind: "upload"; name: string; size: number; bytes: string }
   )[];
 };
 
-export function recordChatPick(answer: ChatPickAnswer): RecordedChatPick {
+function recordChatPick(answer: ChatPickAnswer): RecordedChatPick {
   return {
     ...answer,
     items: answer.items.map((item) =>
       item.kind === "upload" ? { ...item, bytes: base64(item.bytes) } : item
-    ),
-  };
-}
-
-export function chatPickOf(recorded: RecordedChatPick): ChatPickAnswer {
-  return {
-    ...recorded,
-    items: recorded.items.map((item) =>
-      item.kind === "upload" ? { ...item, bytes: fromBase64(item.bytes) } : item
     ),
   };
 }
@@ -532,7 +521,7 @@ export class Recorder {
         ),
       memoryDb: Effect.suspend(() => host.memoryDb),
       deleteDb: (name) => host.deleteDb(name),
-      // Each turn the host gave is noted as an answer (`HOST turn`): replayed, it comes where the log has it.
+      // Each turn the host gave is noted as an answer (`HOST turn`).
       yieldTurn: Effect.suspend(() =>
         answered(
           { method: "HOST", path: "turn" },
@@ -884,7 +873,6 @@ export class Recorder {
                 credential: (station, credential) =>
                   links.credential(station, credential),
                 reach: (station, reach) => links.reach(station, reach),
-                // Told, nothing answered: a replay has nothing to tell.
                 networkChange: () =>
                   (links as StationLinks | undefined)?.networkChange?.() ?? Effect.void,
                 nextVia: (station, last) =>
@@ -1171,7 +1159,7 @@ const LIFECYCLE_OPERATIONS = new Set([
 
 type LockAnswer = { granted: true } | { unsupported: string };
 
-/** A port that threw (died) rather than failed: the core handles that otherwise, so a replay must too. */
+/** A port that threw (died) rather than failed: the core handles the two cases differently. */
 function defect(cause: Cause.Cause<unknown>): { defect?: true } {
   return !Cause.hasFails(cause) && Cause.hasDies(cause) ? { defect: true } : {};
 }
@@ -1191,13 +1179,9 @@ export type DbDump = {
 const quote = (name: string) => `"${name.replaceAll('"', '""')}"`;
 const toJson = (v: SqlValue): unknown =>
   v instanceof Uint8Array ? { $b: base64(v) } : v;
-const fromJson = (v: unknown): SqlValue =>
-  v !== null && typeof v === "object" && "$b" in v
-    ? fromBase64((v as { $b: string }).$b)
-    : (v as SqlValue);
 
 /** What `db` holds now. */
-export function dumpDb(db: Sql): DbDump {
+function dumpDb(db: Sql): DbDump {
   const objects = db.all(
     "SELECT type, name, sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%' ORDER BY rowid"
   );
@@ -1211,16 +1195,4 @@ export function dumpDb(db: Sql): DbDump {
         .map((row) => row.map(toJson));
   }
   return dump;
-}
-
-/** `dump` made again in `db` (empty). */
-export function restoreDb(db: Sql, dump: DbDump): void {
-  for (const sql of dump.schema) db.exec(sql);
-  if (dump.version) db.exec(`PRAGMA user_version = ${Math.trunc(dump.version)}`);
-  for (const [table, rows] of Object.entries(dump.rows))
-    for (const row of rows)
-      db.run(
-        `INSERT INTO ${quote(table)} VALUES (${row.map(() => "?").join(", ")})`,
-        row.map(fromJson)
-      );
 }

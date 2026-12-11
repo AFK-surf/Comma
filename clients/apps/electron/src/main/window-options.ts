@@ -12,9 +12,9 @@ export interface RendererWindowIdentityOptions {
   windowRole:
     | "site-permission-menu"
     | "meeting-recorder-window"
-    | "dev-workbench"
     | "main-window"
-    | "onboarding-window";
+    | "onboarding-window"
+    | "proactive-preview-window";
 }
 
 /** Windows 11 22H2, the first build that draws a window's backdrop material. */
@@ -126,40 +126,6 @@ export function createMainWindowOptions({
   };
 }
 
-export function createRuntimeWorkbenchWindowOptions({
-  iconPath,
-  preloadPath,
-  productName,
-  windowId,
-  windowRole,
-}: {
-  iconPath?: string;
-  preloadPath: string;
-  productName: string;
-} & RendererWindowIdentityOptions): BrowserWindowConstructorOptions {
-  return {
-    width: 1180,
-    height: 760,
-    minWidth: 980,
-    minHeight: 620,
-    show: false,
-    title: `${productName} Runtime Workbench`,
-    backgroundColor: "#f6f7f8",
-    ...(iconPath ? { icon: iconPath } : {}),
-    webPreferences: {
-      preload: preloadPath,
-      sandbox: true,
-      contextIsolation: true,
-      nodeIntegration: false,
-      webSecurity: true,
-      additionalArguments: createRendererWindowIdentityArguments({
-        windowId,
-        windowRole,
-      }),
-    },
-  };
-}
-
 /**
  * The first-launch onboarding: a transparent sheet over the display that holds
  * the main window, below its menu bar and over its Dock. It is created at the
@@ -230,6 +196,36 @@ function createRendererWindowIdentityArguments({
   windowRole,
 }: RendererWindowIdentityOptions) {
   return [`--window-id=${windowId}`, `--window-role=${windowRole}`];
+}
+
+/**
+ * The memory-only draft preview (proactivity/preview-window.ts): its web preferences are the hardened ones of
+ * `previewWebPreferences` (an in-memory partition, sandboxed, no Node), with the window's identity for the bridge.
+ * Its ground is the app's (`darkMode`), so a dark app's preview has no white first frame.
+ */
+export function createProactivePreviewWindowOptions({
+  darkMode = false,
+  webPreferences,
+}: {
+  darkMode?: boolean;
+  webPreferences: NonNullable<BrowserWindowConstructorOptions["webPreferences"]>;
+}): BrowserWindowConstructorOptions {
+  return {
+    width: 760,
+    height: 860,
+    minWidth: 480,
+    minHeight: 480,
+    show: false,
+    backgroundColor: opaqueWindowBackgroundColor(darkMode),
+    titleBarStyle: "hiddenInset",
+    webPreferences: {
+      ...webPreferences,
+      additionalArguments: createRendererWindowIdentityArguments({
+        windowId: "win_proactive_preview",
+        windowRole: "proactive-preview-window",
+      }),
+    },
+  };
 }
 
 /** Recorder-sized global accessory; geometry never uses a screen-sized sheet. */

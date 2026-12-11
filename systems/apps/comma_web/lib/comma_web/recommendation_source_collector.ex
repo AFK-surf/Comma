@@ -145,12 +145,14 @@ defmodule CommaWeb.RecommendationSourceCollector do
   """
   def member_fact(source, data, subject, now) do
     {warnings, data} = Map.pop(data, :source_warnings, [])
+    {source_truncated?, data} = Map.pop(data, :source_truncated, false)
     {data, contexts} = CommaWeb.RecommendationSourceContext.separate(data)
     {data, quotes} = CommaWeb.RecommendationSourceQuote.separate(data)
     {data, bodies} = separate_message_bodies(data)
     {data, identities} = separate_identities(data)
     {bounded, bound} = bound_data_with_counts(data, @max_member_data_bytes, drop_partial: true)
     bounded = bounded |> restore_identities(identities) |> restore_message_bodies(bodies)
+    bound = if source_truncated?, do: Map.put(bound, "truncated", true), else: bound
 
     # A record the bound cuts is not read; the run reports the source as partial.
     warnings =

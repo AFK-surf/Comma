@@ -60,7 +60,7 @@ defmodule SalixIM.TelegramRenderingTest do
     ]
 
     previous = Enum.map(keys, &{&1, SystemsRuntime.get_env(:salix_im, &1)})
-    port = BanditServer.start!(fn port -> {Bandit, plug: API, port: port} end)
+    port = BanditServer.start_plug!(API)
     SystemsRuntime.put_env(:salix_im, :telegram_api_base_url, "http://127.0.0.1:#{port}")
     SystemsRuntime.put_env(:salix_im, :telegram_rendering_test_pid, SystemsRuntime.Proc.self())
     SystemsRuntime.delete_env(:salix_im, :telegram_rendering_test_failure)

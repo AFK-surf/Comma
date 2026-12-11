@@ -1,0 +1,685 @@
+// The Velopack updater's files, network and the Velopack library (src/velopack.pion decides; this does): the install
+// found from the program's folder, the feed read, the package downloaded into this app's data folder and checked there,
+// handed to the SDK, checked again where the SDK put it with the updater it put in the root, the ledger written; and a
+// hand-over. All of it on the update worker, or in `main` before any window (the start).
+
+import "comma_net"
+import "crypto"
+import "json"
+
+extern "C" fn comma_velo_take(feed_json : Ptr, staged : Ptr) -> Int
+extern "C" fn comma_velo_apply(id : Ptr, version : Ptr, file : Ptr, sha256 : Ptr, size : Int64) -> Int
+extern "C" fn comma_velo_error() -> Ptr
+extern "C" fn comma_velo_error_len() -> Int
+extern "C" fn comma_velo_lock(packages_dir : Ptr) -> Int64
+extern "C" fn comma_velo_unlock(h : Int64) -> Unit
+extern "C" fn comma_velo_helpers(root : Ptr) -> Int
+extern "C" fn comma_velo_main_instance(app_id : Ptr) -> Int
+extern "C" fn comma_velo_window(app_id : Ptr) -> Int
+extern "C" fn comma_velo_same_drill(install_root : Ptr, data_dir : Ptr) -> Int
+
+///|
+/// Everything the updater needs to know of where it runs: the install, the feed it may read (the build's own, or a
+/// drill's), this app's data folder and the ledger's file name there.
+#derive(Eq, Show)
+pub struct VeloCtx {
+  pub install : VeloInstall
+  pub feed : String
+  pub data : String
+  pub ledger_name : String
+  // (a drill only: hand a ready candidate over at once, as the button would; `velo_drill_restart`)
+  pub restart_when_ready : Bool
+}
+
+fn sep() -> String {
+  "\\"
+}
+
+fn velo_packages(c : VeloCtx) -> String {
+  c.install.root + sep() + "packages"
+}
+
+fn velo_ledger_path(c : VeloCtx) -> String {
+  c.data + sep() + c.ledger_name
+}
+
+///|
+/// The Velopack install the program in `exe_dir` runs in: `sq.version` beside it, `Update.exe` one folder up. None
+/// outside one.
+pub fn velo_find_install(w : World, exe_dir : String) -> Option[VeloInstall] {
+  let mut d = exe_dir
+  while d.length() > 0 && (d.code_unit_at(d.length() - 1) == 0x5C || d.code_unit_at(d.length() - 1) == 0x2F) {
+    d = d.slice(0, d.length() - 1).to_string()
+  }
+  let mut i = d.length() - 1
+  while i >= 0 && d.code_unit_at(i) != 0x5C && d.code_unit_at(i) != 0x2F {
+    i = i - 1
+  }
+  if i <= 0 {
+    return None
+  }
+  let root = d.slice(0, i).to_string()
+  // (no plain-file Update.exe there, or it cannot be told: no Velopack install, so no updater this run)
+  let helper = ls_fs_kind(root + sep() + "Update.exe")
+  if !(helper.length() > 5 && helper.slice(0, 5).to_string() == "file:") {
+    if helper != "none" {
+      io_eprintln("comma_desktop: velopack: cannot tell whether " + root + sep() + "Update.exe is there (" + helper + "); no updates this run")
+    }
+    return None
+  }
+  match fs_read(w, d + sep() + "sq.version") {
+    Ok(text) =>
+    match parse_sq_version(text) {
+      Some((id, version, channel)) => Some(VeloInstall::{ root, current: d, id, version, channel })
+      None => None
+    }
+    Err(_) => None
+  }
+}
+
+///|
+/// The drill's feed (`velopack-drill.json` in the data folder, `{"feed": …}`), honoured only when the actual install
+/// root and the actual data folder lie in one and the same drill folder as the system resolves them (`same_drill`:
+/// `velo_same_drill_folder`), and only for a loopback `http` URL with a port; "" otherwise. A drill file in a real user's
+/// data folder, or an environment that merely names a drill folder, changes nothing.
+pub fn velo_drill_feed(text : String, same_drill : Bool) -> String {
+  if !same_drill {
+    return ""
+  }
+  match json::parse(text) {
+    Ok(v) =>
+    match v.get("feed") {
+      Some(json::Json::Str(u)) => if velo_loopback_url(u) { u } else { "" }
+      _ => ""
+    }
+    Err(_) => ""
+  }
+}
+
+///|
+/// Whether a drill (the same file and the same binding as `velo_drill_feed`) asks for a ready update to be handed over
+/// at once, as "Restart to update" would (`"restart_when_ready": true`): the drills have no window to press.
+pub fn velo_drill_restart(text : String, same_drill : Bool) -> Bool {
+  if velo_drill_feed(text, same_drill) == "" {
+    return false
+  }
+  match json::parse(text) {
+    Ok(v) =>
+    match v.get("restart_when_ready") {
+      Some(json::Json::Bool(b)) => b
+      _ => false
+    }
+    Err(_) => false
+  }
+}
+
+///|
+/// Whether the install root and the data folder lie in one and the same `comma-velopack-drill` folder, as Windows
+/// resolves the real directories (aliases, short names and links followed; Unicode names kept; case ignored as NTFS
+/// does). False elsewhere.
+pub fn velo_same_drill_folder(install_root : String, data_dir : String) -> Bool {
+  let same = comma_velo_same_drill(install_root.as_cstr(), data_dir.as_cstr()) == 1
+  let _ = install_root.length() + data_dir.length()
+  same
+}
+
+///|
+/// `http://127.0.0.1:<port>/…`, `http://[::1]:<port>/…` or `http://localhost:<port>/…`.
+pub fn velo_loopback_url(u : String) -> Bool {
+  for host in ["http://127.0.0.1:", "http://[::1]:", "http://localhost:"] {
+    if u.length() > host.length() && u.slice(0, host.length()).to_string() == host {
+      let rest = u.slice(host.length(), u.length()).to_string()
+      let slash = rest.index_of("/")
+      let port = if slash < 0 { rest } else { rest.slice(0, slash).to_string() }
+      return port.length() > 0 && port.length() <= 5 && (digits(port) is Some(_))
+    }
+  }
+  false
+}
+
+// (the feed's folder: its packages are named relative to it)
+fn feed_dir(url : String) -> String {
+  let mut i = url.length() - 1
+  while i >= 0 && url.code_unit_at(i) != 0x2F {
+    i = i - 1
+  }
+  if i < 0 { url } else { url.slice(0, i + 1).to_string() }
+}
+
+// GET `url` with no redirect followed (a 3xx is a failure), the body to `sink` as it comes; false from `sink` stops it.
+fn velo_get(w : World, url : String, sink : (Bytes) -> Bool) -> Result[Unit, String] {
+  if !velo_source_ok(url) {
+    return Err("not an update source: " + url)
+  }
+  let o = comma_net::parse_origin(url)?
+  let origin = comma_app_state::url_origin(url)
+  let path = if url.length() > origin.length() { url.slice(origin.length(), url.length()).to_string() } else { "/" }
+  let req = comma_net::encode_request(o, "GET", path, [("accept", "*/*")], None, None)?.to_string()
+  let mut status = 0
+  let mut stopped = false
+  comma_net::exchange(w, o, req, comma_tls::Interrupt::new(), fn(ev : comma_net::ResponseEvent) -> Bool {
+    match ev {
+      comma_net::ResponseEvent::Head(st, _) => status = st
+      comma_net::ResponseEvent::Body(b) =>
+      if status == 200 && !sink(b) {
+        stopped = true
+        return false
+      }
+      comma_net::ResponseEvent::End => ()
+    }
+    status == 200 || status == 0
+  })?
+  if status != 200 {
+    return Err("the server answered " + status.to_string())
+  }
+  if stopped {
+    return Err("the download was stopped")
+  }
+  Ok(())
+}
+
+fn velo_feed_text(w : World, url : String) -> Result[String, String] {
+  let body = StringBuilder::new()
+  let mut size = 0
+  velo_get(w, url, fn(b : Bytes) -> Bool {
+    size = size + b.length()
+    body.write_bytes(b)
+    size <= 4194304
+  })?
+  Ok(body.to_string())
+}
+
+// (the feed the SDK is handed: the one asset this updater chose, nothing else)
+fn velo_single_feed(a : VeloAsset) -> String {
+  let o = json::JsonObject::from_pairs([
+    ("PackageId", json::Json::Str(a.id)),
+    ("Version", json::Json::Str(a.version)),
+    ("Type", json::Json::Str("Full")),
+    ("FileName", json::Json::Str(a.file)),
+    ("SHA1", json::Json::Str(a.sha1)),
+    ("SHA256", json::Json::Str(a.sha256)),
+    ("Size", json::Json::Int(a.size)),
+  ])
+  match json::stringify(json::Json::Object(json::JsonObject::from_pairs([("Assets", json::Json::Array([json::Json::Object(o)]))]))) {
+    Ok(t) => t
+    Err(_) => ""
+  }
+}
+
+fn asset_of(l : VeloLedger) -> VeloAsset {
+  VeloAsset::{ id: l.id, version: l.version, file: l.file, sha256: l.sha256, sha1: "", size: l.size }
+}
+
+// (the ledger as it stands: certainly absent, read, or there but not readable or not one. The last stops every step that
+// relies on it and changes nothing on disk: it is never taken for "absent", never removed or written over)
+#derive(Eq, Show)
+enum LedgerRead {
+  LedgerAbsent
+  LedgerAt(VeloLedger)
+  LedgerUnknown(String)
+}
+
+fn read_ledger(w : World, c : VeloCtx) -> LedgerRead {
+  let p = velo_ledger_path(c)
+  let kind = ls_fs_kind(p)
+  ledger_read_of(kind, if kind.length() > 5 && kind.slice(0, 5).to_string() == "file:" { fs_read(w, p) } else { Err(kind) })
+}
+
+// (what the ledger's kind (`ls_fs_kind`) and read say: absent only when the lookup says certainly nothing is there; a
+// plain file is read, and a read that fails is "cannot read"; anything else (a directory, a link, a failed lookup) is
+// "cannot read")
+fn ledger_read_of(kind : String, read : Result[String, String]) -> LedgerRead {
+  if kind == "none" {
+    return LedgerRead::LedgerAbsent
+  }
+  if !(kind.length() > 5 && kind.slice(0, 5).to_string() == "file:") {
+    return LedgerRead::LedgerUnknown("the update record cannot be looked up (" + kind + ")")
+  }
+  match read {
+    Ok(t) =>
+    match parse_velo_ledger(t) {
+      Some(l) => LedgerRead::LedgerAt(l)
+      None => LedgerRead::LedgerUnknown("the update record is not readable")
+    }
+    Err(e) => LedgerRead::LedgerUnknown("the update record cannot be read: " + e)
+  }
+}
+
+// (what a check does about the final package's place, by its lookup: 0 certainly nothing there, fetch; 1 a plain file,
+// look at it; -1 anything else (cannot tell, a directory or link): stop before fetching)
+fn final_step(kind : String) -> Int {
+  if kind == "none" {
+    0
+  } else if kind.length() > 5 && kind.slice(0, 5).to_string() == "file:" {
+    1
+  } else {
+    -1
+  }
+}
+
+// (the staged file before a fetch, by its lookup before writing, whether the empty write was taken, and its lookup and
+// size after: only a plain file or nothing may be written; only a plain file of length 0 afterwards is fetched into.
+// Anything else stops the check before the package GET)
+fn staged_may_write(before : String) -> Bool {
+  before == "none" || final_step(before) == 1
+}
+
+fn staged_is_empty(wrote : Bool, after : String, size : Int64) -> Bool {
+  wrote && final_step(after) == 1 && size == 0L
+}
+
+fn empty_staged(w : World, staged : String) -> Option[String] {
+  let before = ls_fs_kind(staged)
+  if !staged_may_write(before) {
+    return Some("cannot tell what is at " + staged + " (" + before + ")")
+  }
+  let wrote = fs_write(w, staged, "") is Ok(_)
+  let after = ls_fs_kind(staged)
+  let size = ls_fs_size(staged)
+  if !staged_is_empty(wrote, after, size) {
+    return Some("no empty staged file at " + staged + " (" + after + ", " + size.to_string() + " bytes)")
+  }
+  None
+}
+
+// (a check's first step: stop before the feed on a hand-over not yet judged or a record that cannot be read; else the
+// candidate there is, if any)
+fn check_gate(r : LedgerRead) -> Result[Option[VeloLedger], VeloOutcome] {
+  match r {
+    LedgerRead::LedgerAt(l) if l.state == VeloState::VeloStarting => Err(VeloOutcome::VeloUndecided)
+    LedgerRead::LedgerUnknown(e) => Err(VeloOutcome::VeloError(e))
+    LedgerRead::LedgerAt(l) => Ok(Some(l))
+    LedgerRead::LedgerAbsent => Ok(None)
+  }
+}
+
+// (a file's check: it checks out, it certainly does not, or it could not be read)
+enum FileCheck {
+  FileOk(VeloManifest)
+  FileBad(String)
+  FileUnknown(String)
+}
+
+fn write_ledger(c : VeloCtx, l : VeloLedger) -> Bool {
+  fs_write_atomic(velo_ledger_path(c), velo_ledger_json(l), mode_0600=false)
+}
+
+// (the library's last error, as text)
+fn velo_error_text() -> String {
+  bytes_from_ptr(comma_velo_error(), comma_velo_error_len()).to_string()
+}
+
+// (the package at `path` checked as `a` for this install: not readable is not "bad")
+fn verify_file(w : World, path : String, a : VeloAsset, c : VeloCtx) -> FileCheck {
+  let data = match fs_read_bytes(w, path) {
+    Ok(b) => b
+    Err(e) => return FileCheck::FileUnknown("the package cannot be read: " + e)
+  }
+  match velo_verify(data, a, c.install.id, c.install.channel) {
+    Ok(m) => FileCheck::FileOk(m)
+    Err(e) => FileCheck::FileBad(e)
+  }
+}
+
+// (the complete check of a candidate where the SDK keeps it: the package itself, and the updater of its version in the
+// root; one check for every place that relies on a candidate)
+fn full_check(w : World, c : VeloCtx, file : String, a : VeloAsset) -> FileCheck {
+  match verify_file(w, velo_packages(c) + sep() + file, a, c) {
+    FileCheck::FileOk(m) =>
+    match helper_check(w, c, m) {
+      1 => FileCheck::FileOk(m)
+      0 => FileCheck::FileBad("the updater in the install is not this update's")
+      _ => FileCheck::FileUnknown("the updater in the install cannot be read")
+    }
+    other => other
+  }
+}
+
+fn check_why(f : FileCheck) -> String {
+  match f {
+    FileCheck::FileOk(_) => ""
+    FileCheck::FileBad(e) | FileCheck::FileUnknown(e) => e
+  }
+}
+
+// (a package put aside so the SDK fetches and prepares it afresh: one kept, for the logs; false when it could be
+// neither moved nor removed)
+fn quarantine(w : World, c : VeloCtx, path : String, name : String) -> Bool {
+  let q = c.data + sep() + "velopack-quarantine"
+  let _ = fs_mkdir_p(w, q)
+  let _ = fs_remove(w, q + sep() + name)
+  if fs_rename(w, path, q + sep() + name) {
+    return true
+  }
+  let _ = fs_remove(w, path)
+  // (gone only when the lookup says certainly nothing is there)
+  ls_fs_kind(path) == "none"
+}
+
+///|
+/// What a check came to.
+#derive(Eq, Show)
+pub enum VeloOutcome {
+  // (nothing newer)
+  VeloNothing
+  // (a candidate ready: its version)
+  VeloReadyAt(String)
+  // (a hand-over is still undecided (`starting`, judged at the next start): nothing is prepared or offered until then)
+  VeloUndecided
+  // (the newest artefact failed to install before: its version, and whether the one retry by hand is left)
+  VeloFailedBefore(String, Bool)
+  // (Velopack's lock is held by someone else: try again on the schedule)
+  VeloBusy
+  // (why it did not come to a candidate)
+  VeloError(String)
+}
+
+///|
+/// One check (the update worker's): the feed read, the release chosen, its package downloaded, checked and handed to
+/// the SDK, checked again with its updater, the ledger written (design v5 §4.1, §4.2, §4.8). `progress` is told the
+/// version and whole percents of the download. A failed check leaves a candidate already ready where it was.
+pub fn velo_check(w : World, c : VeloCtx, progress : (String, Int) -> Unit) -> VeloOutcome {
+  match velo_check_once(w, c, progress) {
+    VeloOutcome::VeloError(e) =>
+    match still_ready(w, c) {
+      Some(v) => VeloOutcome::VeloReadyAt(v)
+      None => VeloOutcome::VeloError(e)
+    }
+    o => o
+  }
+}
+
+// (the candidate already ready, when it still checks out completely: its version)
+fn still_ready(w : World, c : VeloCtx) -> Option[String] {
+  match read_ledger(w, c) {
+    LedgerRead::LedgerAt(l) if l.state == VeloState::VeloReady =>
+    match full_check(w, c, l.file, asset_of(l)) {
+      FileCheck::FileOk(_) => Some(l.version)
+      _ => None
+    }
+    _ => None
+  }
+}
+
+fn velo_check_once(w : World, c : VeloCtx, progress : (String, Int) -> Unit) -> VeloOutcome {
+  // (a hand-over not yet judged, or a record that cannot be read: no replacement prepared, nothing offered or changed,
+  // until a start has judged it or the record reads again)
+  let old = match check_gate(read_ledger(w, c)) {
+    Ok(o) => o
+    Err(stop) => return stop
+  }
+  let text = match velo_feed_text(w, c.feed) {
+    Ok(t) => t
+    Err(e) => return VeloOutcome::VeloError(e)
+  }
+  let a = match velo_pick(text, c.install.id, c.install.version) {
+    Ok(Some(a)) => a
+    Ok(None) => return VeloOutcome::VeloNothing
+    Err(e) => return VeloOutcome::VeloError(e)
+  }
+  match old {
+    Some(l) if l.sha256 == a.sha256 && l.state == VeloState::VeloFailed => return VeloOutcome::VeloFailedBefore(a.version, velo_may_apply(l, "button"))
+    _ => ()
+  }
+  let packages = velo_packages(c)
+  let final_path = packages + sep() + a.file
+  // (a package already there: ours only when our ledger names it and it checks out, its updater in the root;
+  // otherwise put aside so the SDK prepares it afresh, under Velopack's own lock)
+  // (whether a package of that name is already there: a plain file is looked at below; certainly none, go on; anything
+  // else (the folder cannot be queried, a directory or link by that name) stops here, before the package is fetched and
+  // with any staged copy left as it is)
+  let final_kind = ls_fs_kind(final_path)
+  let step = final_step(final_kind)
+  if step < 0 {
+    return VeloOutcome::VeloError("cannot tell what is at " + final_path + " (" + final_kind + ")")
+  }
+  if step == 1 {
+    let named = match old {
+      Some(l) => l.file == a.file && l.sha256 == a.sha256
+      None => false
+    }
+    let lock = comma_velo_lock(packages.as_cstr())
+    if lock == 0L {
+      return VeloOutcome::VeloBusy
+    }
+    let checked = if named { full_check(w, c, a.file, a) } else { FileCheck::FileBad("not ours") }
+    match checked {
+      FileCheck::FileOk(_) => {
+        comma_velo_unlock(lock)
+        return VeloOutcome::VeloReadyAt(a.version)
+      }
+      // (could not tell: nothing is moved)
+      FileCheck::FileUnknown(e) => {
+        comma_velo_unlock(lock)
+        return VeloOutcome::VeloError(e)
+      }
+      FileCheck::FileBad(_) => ()
+    }
+    let moved = quarantine(w, c, final_path, a.file)
+    comma_velo_unlock(lock)
+    // (the SDK would take a file of that name as done: stop rather than call it)
+    if !moved {
+      return VeloOutcome::VeloError("an old package of the same name could not be set aside")
+    }
+  }
+  // (the bytes into this app's data folder, checked there)
+  let staging = c.data + sep() + "velopack-staging"
+  let _ = fs_mkdir_p(w, staging)
+  let staged = staging + sep() + a.file
+  // (this download's own staged file, empty, before the package is fetched; else stop before the package GET (the old
+  // content may already be gone when the empty write was taken but the file does not look empty afterwards))
+  match empty_staged(w, staged) {
+    Some(e) => return VeloOutcome::VeloError(e)
+    None => ()
+  }
+  let held = StringBuilder::new()
+  let mut held_len = 0
+  let mut got = 0L
+  let mut said = -1
+  let mut write_err = ""
+  let flush = fn() -> Unit {
+    if held_len > 0 && write_err == "" {
+      match fs_append(w, staged, held.to_string()) {
+        Ok(_) => ()
+        Err(e) => write_err = e
+      }
+    }
+    held.reset()
+    held_len = 0
+  }
+  let r = velo_get(w, feed_dir(c.feed) + a.file, fn(b : Bytes) -> Bool {
+    got = got + b.length().to_int64()
+    if got > a.size {
+      return false
+    }
+    held.write_bytes(b)
+    held_len = held_len + b.length()
+    if held_len >= 1048576 {
+      flush()
+    }
+    let pct = (got * 100L / a.size).to_int()
+    if pct != said {
+      said = pct
+      progress(a.version, pct)
+    }
+    write_err == ""
+  })
+  flush()
+  let fail = fn(why : String) -> VeloOutcome {
+    // (a copy that cannot be removed is emptied; when that is refused too, part of a package may stay, and the next
+    // check must empty it before any package GET)
+    if !fs_remove(w, staged) {
+      let _ = fs_write(w, staged, "")
+    }
+    VeloOutcome::VeloError(why)
+  }
+  match r {
+    Err(e) => return fail(if got > a.size { "the package is larger than the feed says" } else if write_err != "" { "the package could not be written: " + write_err } else { e })
+    Ok(_) => ()
+  }
+  if write_err != "" {
+    return fail("the package could not be written: " + write_err)
+  }
+  match verify_file(w, staged, a, c) {
+    FileCheck::FileOk(_) => ()
+    f => return fail(check_why(f))
+  }
+  // (the SDK takes it: checks it, puts it in `packages\`, its updater in the root, older packages away)
+  let feed_json = velo_single_feed(a)
+  let ok = comma_velo_take(feed_json.as_cstr(), staged.as_cstr()) == 1
+  let _ = feed_json.length() + staged.length()
+  if !ok {
+    return fail("Velopack did not take the package: " + velo_error_text())
+  }
+  // (where the SDK put it, again; and the updater of its version in the root)
+  match full_check(w, c, a.file, a) {
+    FileCheck::FileOk(_) => ()
+    // (certainly not refreshed: the package is put aside so the next check runs the SDK's preparation again)
+    FileCheck::FileBad(e) => {
+      let lock = comma_velo_lock(packages.as_cstr())
+      if lock != 0L {
+        let _ = quarantine(w, c, final_path, a.file)
+        comma_velo_unlock(lock)
+      }
+      return VeloOutcome::VeloError("the installed update does not check out: " + e)
+    }
+    // (could not tell: nothing is moved or recorded)
+    FileCheck::FileUnknown(e) => return VeloOutcome::VeloError(e)
+  }
+  let fresh = VeloLedger::{
+    file: a.file,
+    id: a.id,
+    version: a.version,
+    channel: c.install.channel,
+    sha256: a.sha256,
+    size: a.size,
+    feed: c.feed,
+    state: VeloState::VeloReady,
+    attempts: [],
+  }
+  let l = velo_ledger_after_download(old, fresh)
+  if !write_ledger(c, l) {
+    return VeloOutcome::VeloError("the update could not be recorded (is the disk full?)")
+  }
+  match l.state {
+    VeloState::VeloFailed => VeloOutcome::VeloFailedBefore(l.version, velo_may_apply(l, "button"))
+    _ => VeloOutcome::VeloReadyAt(l.version)
+  }
+}
+
+// (whether the root's Update.exe is the updater the package carries: 1 yes, 0 no, -1 it cannot be read)
+fn helper_check(w : World, c : VeloCtx, m : VeloManifest) -> Int {
+  match fs_read_bytes(w, c.install.root + sep() + "Update.exe") {
+    Ok(b) => if crypto::sha256_hex(b) == m.helper_sha256 { 1 } else { 0 }
+    Err(_) => -1
+  }
+}
+
+///|
+/// Hand the candidate to Update.exe (`how`: `button`, `start`) after the gate (§4.4): the ledger's own checks, then the
+/// very file it names checked again; `starting` written before the hand-over (none if that write fails). Ok when
+/// Update.exe was started: the caller ends the app.
+pub fn velo_hand_over(w : World, c : VeloCtx, how : String) -> Result[Unit, String] {
+  let l = match read_ledger(w, c) {
+    LedgerRead::LedgerAt(l) => l
+    LedgerRead::LedgerAbsent => return Err("no update is ready")
+    LedgerRead::LedgerUnknown(e) => return Err(e)
+  }
+  velo_gate(l, how, c.install, c.feed)?
+  match full_check(w, c, l.file, asset_of(l)) {
+    FileCheck::FileOk(_) => ()
+    f => return Err("the update does not check out: " + check_why(f))
+  }
+  let was = l.state
+  // (a hand-over of a candidate that failed before is the one retry by hand)
+  let st = velo_starting(l, if was == VeloState::VeloFailed { "retry" } else { how })
+  if !write_ledger(c, st) {
+    return Err("the update could not be recorded (is the disk full?)")
+  }
+  let ok = comma_velo_apply(l.id.as_cstr(), l.version.as_cstr(), l.file.as_cstr(), l.sha256.as_cstr(), l.size) == 1
+  let _ = l.id.length() + l.version.length() + l.file.length() + l.sha256.length()
+  if !ok {
+    let why = velo_error_text()
+    let _ = write_ledger(c, velo_spawn_failed(st, was))
+    return Err("Update.exe could not be started: " + why)
+  }
+  Ok(())
+}
+
+///|
+/// What a start does about updates.
+#derive(Eq, Show)
+pub enum VeloStart {
+  // (go on starting)
+  VeloGoOn
+  // (Update.exe was started with the candidate: end now)
+  VeloEndForUpdate
+}
+
+///|
+/// A start of the main instance (§4.3, §4.5, §4.8): a hand-over under way judged (installed, or failed after waiting up
+/// to `wait_ms` for this root's Update.exe when it did not start this process), then a ready candidate handed over.
+/// `restarted`: VELOPACK_RESTART was set. `sleep_ms` waits.
+pub fn velo_start(w : World, c : VeloCtx, restarted : Bool, wait_ms : Int, sleep_ms : (Int) -> Unit) -> VeloStart {
+  let mut l = match read_ledger(w, c) {
+    LedgerRead::LedgerAt(l) => l
+    LedgerRead::LedgerAbsent => return VeloStart::VeloGoOn
+    // (could not tell: nothing judged or handed over; the app starts as the version it is)
+    LedgerRead::LedgerUnknown(e) => {
+      io_eprintln("comma_desktop: velopack: " + e + "; nothing is judged or installed now")
+      return VeloStart::VeloGoOn
+    }
+  }
+  let mut waited = 0
+  while true {
+    let n = if restarted { 0 } else { comma_velo_helpers(c.install.root.as_cstr()) }
+    // (whether an Update.exe still runs cannot be said, or it still runs when the wait is over: nothing is judged now,
+    // the hand-over stays under way for the next start, and this one goes on as the version it is)
+    if n < 0 || (n > 0 && waited >= wait_ms) {
+      io_eprintln("comma_desktop: velopack: " + (if n < 0 { "cannot tell whether Update.exe runs" } else { "Update.exe still runs" }) + "; the update is judged at the next start")
+      return VeloStart::VeloGoOn
+    }
+    let helpers = n > 0
+    match velo_reconcile(l, c.install.version, restarted, helpers) {
+      VeloReconcile::VeloInstalled => {
+        let _ = fs_remove(w, velo_ledger_path(c))
+        return VeloStart::VeloGoOn
+      }
+      VeloReconcile::VeloWaitHelper => {
+        sleep_ms(250)
+        waited = waited + 250
+      }
+      VeloReconcile::VeloKeep(k) => {
+        if k != l {
+          let _ = write_ledger(c, k)
+        }
+        l = k
+        break
+      }
+    }
+  }
+  if l.state == VeloState::VeloReady && !restarted {
+    match velo_hand_over(w, c, "start") {
+      Ok(_) => return VeloStart::VeloEndForUpdate
+      Err(e) => io_eprintln("comma_desktop: update at start: " + e)
+    }
+  }
+  VeloStart::VeloGoOn
+}
+
+///|
+/// Whether this process is the main instance (`Local\comma-main-<app id>`, held until it ends); a process that is not
+/// does nothing of the updater's or the takeover's and hands over inside `ui::run`.
+pub fn velo_main_instance(app_id : String) -> Bool {
+  let won = comma_velo_main_instance(app_id.as_cstr()) == 1
+  let _ = app_id.length()
+  won
+}
+
+///|
+/// Whether the main instance's window is up (Invar's single-instance class `mbui <app id>`).
+pub fn velo_window_up(app_id : String) -> Bool {
+  let up = comma_velo_window(app_id.as_cstr()) == 1
+  let _ = app_id.length()
+  up
+}

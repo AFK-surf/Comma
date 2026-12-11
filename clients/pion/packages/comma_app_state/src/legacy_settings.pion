@@ -1,0 +1,821 @@
+// The desktop app's own settings file (`app-preferences.json` in its user data) read as that app reads it, so a build
+// that takes over from it starts with what the person saw there: the file is judged whole by the schema it was written
+// under (native-bridge capability-leaves.ts `appPreferencesSchema`, `commaClientSettingsSchema`), after the retired keys
+// that app drops itself (`withoutRetiredAppPreferences`) and with its defaults revision applied (app-preferences.ts
+// `withCurrentDefaults`); then each key it holds becomes this app's own (preferences, the desktop's file, the language).
+// A file the old app read as nothing but defaults gives nothing. Nothing here reads or writes a file: the host does.
+
+import "json"
+
+///|
+/// What the old settings file gives this app: `valid` false when the old app itself read it as defaults alone (nothing
+/// is taken); the desktop file's keys (`desktop-prefs.json`), the preferences (`comma.client-prefs`, as their strings),
+/// the language (`comma.client-settings`' `locale`) and the names of the keys this app has nothing for or cannot hold.
+pub struct LegacySettings {
+  pub valid : Bool
+  pub desk : Array[(String, json::Json)]
+  pub prefs : Array[(String, String)]
+  pub locale : Option[String]
+  pub skipped : Array[String]
+}
+
+fn ls_invalid() -> LegacySettings {
+  LegacySettings::{ valid: false, desk: [], prefs: [], locale: None, skipped: [] }
+}
+
+// --- What the schema accepts ---------------------------------------------------------------------------------------
+
+fn ls_keys(v : json::Json) -> Array[String] {
+  match v {
+    json::Json::Object(m) => {
+      let out : Array[String] = []
+      for k in m.keys() {
+        out.push(k)
+      }
+      out
+    }
+    _ => []
+  }
+}
+
+fn ls_obj(v : json::Json) -> Bool {
+  match v {
+    json::Json::Object(_) => true
+    _ => false
+  }
+}
+
+// (a strict object: no key beyond `allowed`)
+fn ls_strict(v : json::Json, allowed : Array[String]) -> Bool {
+  for k in ls_keys(v) {
+    if !allowed.contains(k) {
+      return false
+    }
+  }
+  true
+}
+
+fn ls_bool(v : Option[json::Json], required~ : Bool = false) -> Bool {
+  match v {
+    Some(json::Json::Bool(_)) => true
+    None => !required
+    _ => false
+  }
+}
+
+fn ls_enum(v : Option[json::Json], values : Array[String], required~ : Bool = false) -> Bool {
+  match v {
+    Some(json::Json::Str(s)) => values.contains(s)
+    None => !required
+    _ => false
+  }
+}
+
+fn ls_number(v : json::Json) -> Option[Double] {
+  match v {
+    json::Json::Int(i) => Some(i.to_double())
+    json::Json::Float(f) => Some(f)
+    _ => None
+  }
+}
+
+fn ls_range(v : Option[json::Json], lo : Double, hi : Double, int~ : Bool = false, required~ : Bool = false) -> Bool {
+  match v {
+    None => !required
+    Some(x) =>
+      match ls_number(x) {
+        Some(n) => n >= lo && n <= hi && (!int || n == n.floor())
+        None => false
+      }
+  }
+}
+
+fn ls_strings(v : Option[json::Json], max_items~ : Int = -1) -> Bool {
+  match v {
+    None => true
+    Some(json::Json::Array(xs)) => {
+      if max_items >= 0 && xs.length() > max_items {
+        return false
+      }
+      for x in xs {
+        match x {
+          json::Json::Str(_) => ()
+          _ => return false
+        }
+      }
+      true
+    }
+    _ => false
+  }
+}
+
+// (a string's length as JavaScript counts it: UTF-16 code units)
+fn ls_js_length(s : String) -> Int {
+  let mut n = 0
+  let mut i = 0
+  while i < s.length() {
+    let b = s.code_unit_at(i).to_int()
+    if b < 0x80 {
+      n += 1
+      i += 1
+    } else if b >= 0xF0 {
+      n += 2
+      i += 4
+    } else if b >= 0xE0 {
+      n += 1
+      i += 3
+    } else {
+      n += 1
+      i += 2
+    }
+  }
+  n
+}
+
+// (JavaScript's `String.prototype.trim` white space, as UTF-8 at `i`: its length there, 0 for none)
+fn ls_space_at(s : String, i : Int) -> Int {
+  let b = s.code_unit_at(i).to_int()
+  if b == 0x20 || (b >= 0x09 && b <= 0x0D) {
+    return 1
+  }
+  let c = fn(j : Int) -> Int { if j < s.length() { s.code_unit_at(j).to_int() } else { -1 } }
+  // U+00A0
+  if b == 0xC2 && c(i + 1) == 0xA0 {
+    return 2
+  }
+  // U+1680
+  if b == 0xE1 && c(i + 1) == 0x9A && c(i + 2) == 0x80 {
+    return 3
+  }
+  if b == 0xE2 {
+    let x = c(i + 1)
+    let y = c(i + 2)
+    // U+2000–U+200A, U+2028, U+2029, U+202F
+    if x == 0x80 && ((y >= 0x80 && y <= 0x8A) || y == 0xA8 || y == 0xA9 || y == 0xAF) {
+      return 3
+    }
+    // U+205F
+    if x == 0x81 && y == 0x9F {
+      return 3
+    }
+  }
+  // U+3000
+  if b == 0xE3 && c(i + 1) == 0x80 && c(i + 2) == 0x80 {
+    return 3
+  }
+  // U+FEFF
+  if b == 0xEF && c(i + 1) == 0xBB && c(i + 2) == 0xBF {
+    return 3
+  }
+  0
+}
+
+fn ls_trim(s : String) -> String {
+  let mut start = 0
+  while start < s.length() {
+    let n = ls_space_at(s, start)
+    if n == 0 {
+      break
+    }
+    start += n
+  }
+  // (from the end: find the last code point that is not white space)
+  let mut end = start
+  let mut i = start
+  while i < s.length() {
+    let n = ls_space_at(s, i)
+    if n == 0 {
+      let b = s.code_unit_at(i).to_int()
+      let w = if b < 0x80 { 1 } else if b >= 0xF0 { 4 } else if b >= 0xE0 { 3 } else { 2 }
+      i += w
+      end = i
+    } else {
+      i += n
+    }
+  }
+  s.slice(start, end).to_string()
+}
+
+// (`airDropNameSchema`: trimmed, 1 to 64 UTF-16 units, no control character `\p{Cc}`)
+fn ls_airdrop_name(s : String) -> Option[String] {
+  let t = ls_trim(s)
+  let n = ls_js_length(t)
+  if n < 1 || n > 64 {
+    return None
+  }
+  for i in 0..<t.length() {
+    let b = t.code_unit_at(i).to_int()
+    // (C0, DEL; C1 is U+0080–U+009F: 0xC2 0x80–0x9F)
+    if b < 0x20 || b == 0x7F {
+      return None
+    }
+    if b == 0xC2 && i + 1 < t.length() {
+      let x = t.code_unit_at(i + 1).to_int()
+      if x >= 0x80 && x <= 0x9F {
+        return None
+      }
+    }
+  }
+  Some(t)
+}
+
+let ls_app_key_codes : Array[String] = [
+  "KeyA", "KeyB", "KeyC", "KeyD", "KeyE", "KeyF", "KeyG", "KeyH", "KeyI", "KeyJ", "KeyK", "KeyL", "KeyM", "KeyN", "KeyO",
+  "KeyP", "KeyQ", "KeyR", "KeyS", "KeyT", "KeyU", "KeyV", "KeyW", "KeyX", "KeyY", "KeyZ", "Digit0", "Digit1", "Digit2",
+  "Digit3", "Digit4", "Digit5", "Digit6", "Digit7", "Digit8", "Digit9", "Comma", "BracketLeft", "BracketRight",
+]
+
+// (`commaClientAppShortcutIds`)
+let ls_app_shortcut_ids : Array[String] = [
+  "go-settings", "go-comma-assistant", "go-search", "go-inbox", "go-drive", "go-tasks", "go-plugins", "new-task",
+  "toggle-left-sidebar", "history-back", "history-forward", "toggle-right-sidebar", "toggle-comma-chat",
+]
+
+// (`globalShortcutSchema.key`)
+let ls_global_keys : Array[String] = [
+  "space", "comma", "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q", "r", "s", "t",
+  "u", "v", "w", "x", "y", "z", "0", "1", "2", "3", "4", "5", "6", "7", "8", "9",
+]
+
+fn ls_flag(m : json::Json, k : String) -> Bool {
+  match m.get(k) {
+    Some(json::Json::Bool(b)) => b
+    _ => false
+  }
+}
+
+// (a strict `{alt, control, meta, shift}` of booleans)
+fn ls_app_modifiers(v : Option[json::Json]) -> Bool {
+  match v {
+    Some(m) => {
+      let keys = ["alt", "control", "meta", "shift"]
+      if !ls_strict(m, keys) {
+        return false
+      }
+      for k in keys {
+        if !ls_bool(m.get(k), required=true) {
+          return false
+        }
+      }
+      true
+    }
+    None => false
+  }
+}
+
+// (`commaClientAppKeybindingSchema`)
+fn ls_app_binding(v : json::Json) -> Bool {
+  match v.get("kind") {
+    Some(json::Json::Str("chord")) => {
+      if !ls_strict(v, ["kind", "stroke"]) {
+        return false
+      }
+      match v.get("stroke") {
+        Some(st) => {
+          if !ls_strict(st, ["code", "modifiers"]) || !ls_enum(st.get("code"), ls_app_key_codes, required=true) || !ls_app_modifiers(st.get("modifiers")) {
+            return false
+          }
+          let m = match st.get("modifiers") { Some(x) => x; None => return false }
+          let n = (if ls_flag(m, "alt") { 1 } else { 0 }) + (if ls_flag(m, "control") { 1 } else { 0 }) + (if ls_flag(m, "meta") { 1 } else { 0 })
+          n > 0 && 1 + n + (if ls_flag(m, "shift") { 1 } else { 0 }) <= 3
+        }
+        None => false
+      }
+    }
+    Some(json::Json::Str("sequence")) => {
+      if !ls_strict(v, ["kind", "codes"]) {
+        return false
+      }
+      match v.get("codes") {
+        Some(json::Json::Array(cs)) => {
+          if cs.length() < 2 || cs.length() > 3 {
+            return false
+          }
+          for c in cs {
+            if !ls_enum(Some(c), ls_app_key_codes, required=true) {
+              return false
+            }
+          }
+          true
+        }
+        _ => false
+      }
+    }
+    _ => false
+  }
+}
+
+// (`globalShortcutSchema`: unknown keys stripped, at least one modifier)
+fn ls_global_shortcut(v : json::Json) -> Bool {
+  match v {
+    json::Json::Object(_) => ()
+    _ => return false
+  }
+  if !ls_enum(v.get("key"), ls_global_keys, required=true) {
+    return false
+  }
+  match v.get("modifiers") {
+    Some(m) if ls_obj(m) => {
+      for k in ["alt", "control", "meta", "shift"] {
+        if !ls_bool(m.get(k), required=true) {
+          return false
+        }
+      }
+      ls_flag(m, "alt") || ls_flag(m, "control") || ls_flag(m, "meta") || ls_flag(m, "shift")
+    }
+    _ => false
+  }
+}
+
+// (`commaClientAppearancePreferencesSchema`, strict)
+fn ls_appearance(v : Option[json::Json]) -> Bool {
+  let a = match v {
+    Some(a) if ls_obj(a) => a
+    _ => return false
+  }
+  ls_strict(a, ["customChroma", "customHue", "customLightness", "customScheme", "fontFamily", "fontSize", "pointerCursors", "reducedMotion", "theme", "windowTranslucency", "windowTransparency"]) &&
+  ls_range(a.get("customChroma"), 0.0, 0.16, required=true) &&
+  ls_range(a.get("customHue"), 0.0, 360.0, required=true) &&
+  ls_range(a.get("customLightness"), 0.36, 0.64, required=true) &&
+  ls_enum(a.get("customScheme"), ["system", "light", "dark"], required=true) &&
+  (match a.get("fontFamily") {
+    None | Some(json::Json::Null) => true
+    Some(json::Json::Str(s)) => ls_js_length(s) >= 1 && ls_js_length(s) <= 256
+    _ => false
+  }) &&
+  ls_enum(a.get("fontSize"), ["small", "default", "large"], required=true) &&
+  ls_bool(a.get("pointerCursors"), required=true) &&
+  ls_bool(a.get("reducedMotion"), required=true) &&
+  ls_enum(a.get("theme"), ["default", "light", "dark", "signal-light", "signal-dark", "custom"], required=true) &&
+  ls_bool(a.get("windowTranslucency")) &&
+  ls_range(a.get("windowTransparency"), 0.0, 100.0, int=true)
+}
+
+// (`proactivitySettingsSchema`, strict, every field defaulted)
+fn ls_proactivity(v : Option[json::Json]) -> Bool {
+  match v {
+    None => true
+    Some(p) if ls_obj(p) =>
+      ls_strict(p, ["sensorEnabled", "fileLocalMatchEnabled", "fileCloudRankEnabled", "blockedAppBundleIds", "blockedWindowPatterns"]) &&
+      ls_bool(p.get("sensorEnabled")) &&
+      ls_bool(p.get("fileLocalMatchEnabled")) &&
+      ls_bool(p.get("fileCloudRankEnabled")) &&
+      ls_strings(p.get("blockedAppBundleIds")) &&
+      ls_strings(p.get("blockedWindowPatterns"))
+    _ => false
+  }
+}
+
+// (`commaClientSettingsSchema`, strict, after `withoutRetiredCommaClientSettings`)
+fn ls_client_settings(c : json::Json) -> Bool {
+  match c {
+    json::Json::Object(_) => ()
+    _ => return false
+  }
+  let allowed = [
+    "appShortcutOverrides", "appearance", "localePreference", "defaultHomeView", "sessionHistoryEnabled",
+    "computerUseScreenEnabled", "condensedWorkspaceSettingsVisible", "voiceLabsEnabled", "peopleEnabled",
+    "personalMeetingBotEnabled", "computerMesh", "meetingStartRecording", "meetingHideRecorder", "meetingSmartSummary",
+    "requestSound", "openCommaShortcut", "quickChatShortcut", "sidebarNavOrder", "onboardingCompletedUserIds",
+    "routerProfileNoticeSeen", "usageAnalyticsEnabled", "proactivity",
+  ]
+  if !ls_strict(c, allowed) {
+    return false
+  }
+  // (`commaClientAppShortcutOverridesSchema`: strict, each id a binding or null)
+  match c.get("appShortcutOverrides") {
+    Some(o) if ls_obj(o) => {
+      if !ls_strict(o, ls_app_shortcut_ids) {
+        return false
+      }
+      for k in ls_keys(o) {
+        match o.get(k) {
+          Some(json::Json::Null) => ()
+          Some(b) => if !ls_app_binding(b) { return false }
+          None => ()
+        }
+      }
+    }
+    _ => return false
+  }
+  for k in ["sessionHistoryEnabled", "computerUseScreenEnabled", "condensedWorkspaceSettingsVisible", "voiceLabsEnabled", "peopleEnabled", "personalMeetingBotEnabled", "meetingHideRecorder", "meetingSmartSummary", "requestSound", "routerProfileNoticeSeen", "usageAnalyticsEnabled"] {
+    if !ls_bool(c.get(k)) {
+      return false
+    }
+  }
+  ls_appearance(c.get("appearance")) &&
+  ls_enum(c.get("localePreference"), ["system", "en", "zh-CN"], required=true) &&
+  ls_enum(c.get("defaultHomeView"), ["home", "inbox", "people", "tasks", "drive", "apps", "plugins"]) &&
+  ls_enum(c.get("computerMesh"), ["off", "on", "salix"]) &&
+  ls_enum(c.get("meetingStartRecording"), ["reminder", "auto"]) &&
+  (match c.get("openCommaShortcut") {
+    None | Some(json::Json::Null) => true
+    Some(s) => ls_global_shortcut(s)
+  }) &&
+  (match c.get("quickChatShortcut") {
+    None | Some(json::Json::Null) => true
+    Some(s) =>
+      (ls_strict(s, ["tap"]) && ls_enum(s.get("tap"), ["alt", "control", "meta", "shift"], required=true)) ||
+      ls_global_shortcut(s)
+  }) &&
+  ls_strings(c.get("sidebarNavOrder")) &&
+  ls_strings(c.get("onboardingCompletedUserIds")) &&
+  ls_proactivity(c.get("proactivity"))
+}
+
+// (`appPreferencesSchema`, strict, after `withoutRetiredAppPreferences` and without `defaultsRevision`)
+fn ls_app_preferences(p : json::Json) -> Bool {
+  let allowed = [
+    "airDropName", "clientSettings", "keepAwakeWhenLidClosed", "launchAtLogin", "notchSideWidth", "notificationSound",
+    "notifyRouterMessages", "showInAirDrop", "showInDock", "showInMenuBar", "showComputerUseInNotch", "showInNotch",
+    "quickChatEnabled", "systemNotifications", "openCommaShortcutStatus", "quickChatShortcutStatus", "quickChatSupported",
+    "computerMeshAtLaunch", "launchAtLoginStatus", "keepAwakeWhenLidClosedStatus", "revision",
+    "systemNotificationsStatus", "systemLocationStatus", "systemMicrophoneStatus",
+  ]
+  if !ls_strict(p, allowed) {
+    return false
+  }
+  let shortcut_status = ["registered", "unset", "unavailable"]
+  let permission = ["authorized", "notDetermined", "denied", "unknown"]
+  ls_bool(p.get("launchAtLogin"), required=true) &&
+  ls_bool(p.get("showInDock"), required=true) &&
+  ls_bool(p.get("showInMenuBar"), required=true) &&
+  ls_bool(p.get("keepAwakeWhenLidClosed")) &&
+  ls_bool(p.get("notificationSound")) &&
+  ls_bool(p.get("notifyRouterMessages")) &&
+  ls_bool(p.get("showInAirDrop")) &&
+  ls_bool(p.get("showComputerUseInNotch")) &&
+  ls_bool(p.get("showInNotch")) &&
+  ls_bool(p.get("quickChatEnabled")) &&
+  ls_bool(p.get("systemNotifications")) &&
+  ls_bool(p.get("quickChatSupported")) &&
+  ls_range(p.get("notchSideWidth"), 32.0, 240.0, int=true) &&
+  ls_range(p.get("revision"), 0.0, 9007199254740991.0, int=true) &&
+  (match p.get("airDropName") {
+    None | Some(json::Json::Null) => true
+    Some(json::Json::Str(s)) => ls_airdrop_name(s) is Some(_)
+    _ => false
+  }) &&
+  ls_enum(p.get("openCommaShortcutStatus"), shortcut_status) &&
+  ls_enum(p.get("quickChatShortcutStatus"), shortcut_status) &&
+  ls_enum(p.get("computerMeshAtLaunch"), ["off", "on", "salix"]) &&
+  ls_enum(p.get("launchAtLoginStatus"), ["not-registered", "enabled", "requires-approval", "not-found"]) &&
+  ls_enum(p.get("keepAwakeWhenLidClosedStatus"), ["available", "not-registered", "requires-approval", "unavailable"]) &&
+  ls_enum(p.get("systemNotificationsStatus"), ["available", "undetermined", "denied", "unsupported", "unknown"]) &&
+  ls_enum(p.get("systemLocationStatus"), permission) &&
+  ls_enum(p.get("systemMicrophoneStatus"), permission) &&
+  (match p.get("clientSettings") {
+    None => true
+    Some(c) => ls_client_settings(c)
+  })
+}
+
+// (an object without `drop`)
+fn ls_without(v : json::Json, drop : Array[String]) -> json::Json {
+  let kept : Array[(String, json::Json)] = []
+  for k in ls_keys(v) {
+    if !drop.contains(k) {
+      match v.get(k) {
+        Some(x) => kept.push((k, x))
+        None => ()
+      }
+    }
+  }
+  json::Json::obj(kept)
+}
+
+// (`withoutRetiredAppPreferences`, with `withoutRetiredCommaClientSettings` inside, and `defaultsRevision` taken out)
+fn ls_without_retired(p : json::Json) -> json::Json {
+  let top = ls_without(p, ["sideChatEnabled", "stationsEnabled", "defaultsRevision"])
+  match top.get("clientSettings") {
+    Some(c) if ls_obj(c) => {
+      let mut cs = ls_without(c, ["sideChatAppearance", "sideChatShortcut"])
+      match cs.get("appShortcutOverrides") {
+        Some(o) if ls_obj(o) => {
+          let kept : Array[(String, json::Json)] = []
+          for k in ls_keys(cs) {
+            match cs.get(k) {
+              Some(x) => kept.push((k, if k == "appShortcutOverrides" { ls_without(o, ["go-stations"]) } else { x }))
+              None => ()
+            }
+          }
+          cs = json::Json::obj(kept)
+        }
+        _ => ()
+      }
+      let kept : Array[(String, json::Json)] = []
+      for k in ls_keys(top) {
+        match top.get(k) {
+          Some(x) => kept.push((k, if k == "clientSettings" { cs } else { x }))
+          None => ()
+        }
+      }
+      json::Json::obj(kept)
+    }
+    _ => top
+  }
+}
+
+// --- What this app holds ----------------------------------------------------------------------------------------------
+
+fn ls_bool_text(b : Bool) -> String {
+  if b { "true" } else { "false" }
+}
+
+fn ls_number_text(v : json::Json) -> String {
+  match v {
+    json::Json::Int(i) => "\{i.to_double()}"
+    json::Json::Float(f) => "\{f}"
+    _ => ""
+  }
+}
+
+// (a global shortcut as an accelerator, `Ctrl+Alt+Shift+Cmd+<key>` as `accel_of` writes one)
+fn ls_accelerator(s : json::Json) -> String {
+  let m = match s.get("modifiers") { Some(x) => x; None => return "" }
+  let parts : Array[String] = []
+  if ls_flag(m, "control") { parts.push("Ctrl") }
+  if ls_flag(m, "alt") { parts.push("Alt") }
+  if ls_flag(m, "shift") { parts.push("Shift") }
+  if ls_flag(m, "meta") { parts.push("Cmd") }
+  let key = match s.get("key") {
+    Some(json::Json::Str("space")) => "Space"
+    Some(json::Json::Str("comma")) => ","
+    Some(json::Json::Str(k)) => {
+      // (a letter as its capital, a digit as it is)
+      let c = k.code_unit_at(0).to_int()
+      if k.length() == 1 && c >= 97 && c <= 122 { "ABCDEFGHIJKLMNOPQRSTUVWXYZ".slice(c - 97, c - 96).to_string() } else { k }
+    }
+    _ => return ""
+  }
+  parts.push(key)
+  parts.join("+")
+}
+
+// (an app shortcut as `appShortcuts` writes one: `-` unbound, `chord:<mods>:<code>`, `seq:<a> <b>`; None for one this
+// app cannot hold: a sequence of three keys)
+fn ls_app_binding_text(v : json::Json) -> Option[String] {
+  match v {
+    json::Json::Null => Some("-")
+    _ =>
+      match v.get("kind") {
+        Some(json::Json::Str("chord")) => {
+          let st = match v.get("stroke") { Some(x) => x; None => return None }
+          let m = match st.get("modifiers") { Some(x) => x; None => return None }
+          let mods : Array[String] = []
+          if ls_flag(m, "meta") { mods.push("cmd") }
+          if ls_flag(m, "control") { mods.push("ctrl") }
+          if ls_flag(m, "alt") { mods.push("alt") }
+          if ls_flag(m, "shift") { mods.push("shift") }
+          match st.get("code") {
+            Some(json::Json::Str(code)) => Some("chord:" + mods.join("+") + ":" + code)
+            _ => None
+          }
+        }
+        Some(json::Json::Str("sequence")) =>
+          match v.get("codes") {
+            Some(json::Json::Array(cs)) if cs.length() == 2 =>
+              match (cs[0], cs[1]) {
+                (json::Json::Str(a), json::Json::Str(b)) => Some("seq:" + a + " " + b)
+                _ => None
+              }
+            _ => None
+          }
+        _ => None
+      }
+  }
+}
+
+// (the rail's places, `commaDefaultHomeViewSchema`'s ids in its order: the Electron app's default rail order)
+let ls_rail_ids : Array[String] = ["home", "inbox", "people", "tasks", "drive", "apps", "plugins"]
+
+///|
+/// The old settings file `text` as this app's settings (see the file's head).
+pub fn legacy_settings(text : String) -> LegacySettings {
+  let parsed = match json::parse(text) {
+    Ok(v) if ls_obj(v) => v
+    _ => return ls_invalid()
+  }
+  let revision = match parsed.get("defaultsRevision") {
+    Some(json::Json::Int(i)) => i.to_double()
+    Some(json::Json::Float(f)) => f
+    _ => 0.0
+  }
+  let p = ls_without_retired(parsed)
+  if !ls_app_preferences(p) {
+    return ls_invalid()
+  }
+  let desk : Array[(String, json::Json)] = []
+  let prefs : Array[(String, String)] = []
+  let skipped : Array[String] = []
+  let put_bool = fn(from : Option[json::Json], key : String) {
+    match from {
+      Some(json::Json::Bool(b)) => prefs.push((key, ls_bool_text(b)))
+      _ => ()
+    }
+  }
+  // (the app's own shell)
+  put_bool(p.get("systemNotifications"), "systemNotifications")
+  put_bool(p.get("notifyRouterMessages"), "routerNotifications")
+  put_bool(p.get("notificationSound"), "notificationSound")
+  put_bool(p.get("quickChatEnabled"), "quickChatEnabled")
+  put_bool(p.get("showInDock"), "showInDock")
+  for k in ["showInMenuBar", "keepAwakeWhenLidClosed", "showInAirDrop", "showInNotch", "showComputerUseInNotch"] {
+    match p.get(k) {
+      Some(json::Json::Bool(b)) => desk.push((k, json::Json::Bool(b)))
+      _ => ()
+    }
+  }
+  match p.get("airDropName") {
+    Some(json::Json::Str(s)) => desk.push(("airDropName", json::Json::Str(ls_airdrop_name(s).unwrap_or(""))))
+    Some(json::Json::Null) => desk.push(("airDropName", json::Json::Str("")))
+    _ => ()
+  }
+  if p.get("notchSideWidth") is Some(_) {
+    skipped.push("notchSideWidth")
+  }
+  let mut locale : Option[String] = None
+  match p.get("clientSettings") {
+    Some(c) => {
+      match c.get("appearance") {
+        Some(a) => {
+          for k in ["theme", "customScheme", "fontSize"] {
+            match a.get(k) {
+              Some(json::Json::Str(s)) => prefs.push((k, s))
+              _ => ()
+            }
+          }
+          for k in ["customHue", "customChroma", "customLightness", "windowTransparency"] {
+            match a.get(k) {
+              Some(n) => prefs.push((k, ls_number_text(n)))
+              None => ()
+            }
+          }
+          match a.get("fontFamily") {
+            Some(json::Json::Str(s)) => prefs.push(("fontFamily", s))
+            Some(json::Json::Null) => prefs.push(("fontFamily", ""))
+            _ => ()
+          }
+          put_bool(a.get("pointerCursors"), "pointerCursors")
+          put_bool(a.get("reducedMotion"), "reducedMotion")
+          put_bool(a.get("windowTranslucency"), "windowTranslucency")
+        }
+        None => ()
+      }
+      locale = match c.get("localePreference") {
+        Some(json::Json::Str("zh-CN")) => Some("zh")
+        Some(json::Json::Str("en")) => Some("en")
+        Some(json::Json::Str("system")) => Some("system")
+        _ => None
+      }
+      match c.get("appShortcutOverrides") {
+        Some(o) => {
+          let parts : Array[String] = []
+          for id in ls_keys(o) {
+            match o.get(id) {
+              Some(b) =>
+                match ls_app_binding_text(b) {
+                  Some(t) => parts.push(id + "=" + t)
+                  None => skipped.push("appShortcutOverrides." + id)
+                }
+              None => ()
+            }
+          }
+          if parts.length() > 0 {
+            prefs.push(("appShortcuts", parts.join(",")))
+          }
+        }
+        None => ()
+      }
+      // (`withCurrentDefaults`: before revision 1, the old default ⌥Space is the new one, so it is not taken)
+      match c.get("openCommaShortcut") {
+        Some(json::Json::Null) => prefs.push(("openCommaShortcut", ""))
+        Some(s) => {
+          let old_default = revision < 1.0 &&
+            (match s.get("key") { Some(json::Json::Str("space")) => true; _ => false }) &&
+            (match s.get("modifiers") { Some(m) => ls_flag(m, "alt") && !ls_flag(m, "control") && !ls_flag(m, "meta") && !ls_flag(m, "shift"); None => false })
+          if !old_default {
+            prefs.push(("openCommaShortcut", ls_accelerator(s)))
+          }
+        }
+        None => ()
+      }
+      match c.get("quickChatShortcut") {
+        Some(json::Json::Null) => prefs.push(("quickChatShortcut", ""))
+        Some(s) =>
+          match s.get("tap") {
+            Some(json::Json::Str(t)) => prefs.push(("quickChatShortcut", "tap:" + t))
+            _ => prefs.push(("quickChatShortcut", ls_accelerator(s)))
+          }
+        None => ()
+      }
+      match c.get("defaultHomeView") {
+        Some(json::Json::Str(s)) => prefs.push(("defaultHomeView", s))
+        _ => ()
+      }
+      match c.get("meetingStartRecording") {
+        Some(json::Json::Str(s)) => prefs.push(("meetingStartRecording", s))
+        _ => ()
+      }
+      match c.get("onboardingCompletedUserIds") {
+        Some(json::Json::Array(ids)) => {
+          let out : Array[String] = []
+          for id in ids {
+            match id {
+              json::Json::Str(s) => if s != "" && !out.contains(s) { out.push(s) }
+              _ => ()
+            }
+          }
+          if out.length() > 0 {
+            prefs.push(("onboardingCompletedUserIds", out.join("\n")))
+          }
+        }
+        _ => ()
+      }
+      // (usage analytics said always for a file the old app read (`.default(true)` where it has none): the analytics'
+      // consent reads a done import without it as a file not to rely on)
+      prefs.push(("usageAnalyticsEnabled", match c.get("usageAnalyticsEnabled") { Some(json::Json::Bool(false)) => "false"; _ => "true" }))
+      for k in ["requestSound", "meetingHideRecorder", "meetingSmartSummary", "sessionHistoryEnabled", "computerUseScreenEnabled", "condensedWorkspaceSettingsVisible", "peopleEnabled", "personalMeetingBotEnabled"] {
+        put_bool(c.get(k), k)
+      }
+      // (the rail's order (SidebarChrome `sidebarNavOrder`, ids of `defaultHomeView`'s set) as this app keeps it
+      // (`railOrder`: each place's `nav_<id>`, comma-separated), whole as `reconcileSidebarNavOrder` reads it: an id the
+      // rail does not have dropped, a second one of an id gone, the places it does not name after it in the Electron
+      // app's own order; an empty order is the default one, nothing to add)
+      match c.get("sidebarNavOrder") {
+        Some(json::Json::Array(ids)) => {
+          let out : Array[String] = []
+          for id in ids {
+            match id {
+              json::Json::Str(s) =>
+                if ls_rail_ids.contains(s) && !out.contains("nav_" + s) {
+                  out.push("nav_" + s)
+                }
+              _ => ()
+            }
+          }
+          if out.length() > 0 {
+            for id in ls_rail_ids {
+              if !out.contains("nav_" + id) {
+                out.push("nav_" + id)
+              }
+            }
+            prefs.push(("railOrder", out.join(",")))
+          }
+        }
+        _ => ()
+      }
+      // (the person's own computers over the mesh (`computerMesh`, Settings › Debug; `nativeStations`: `off` follows none
+      // of them ahead of time, `salix` reaches every station through Salix alone), kept as said: `off` and `salix`; `on`,
+      // the default, adds nothing. Before revision 2 `off` was the default, never chosen: the old app reads it as `on`
+      // (`withCurrentDefaults`), and so does this)
+      match c.get("computerMesh") {
+        Some(json::Json::Str("off")) => if revision >= 2.0 { prefs.push(("computerMesh", "off")) }
+        Some(json::Json::Str("salix")) => prefs.push(("computerMesh", "salix"))
+        _ => ()
+      }
+      for k in ["voiceLabsEnabled", "routerProfileNoticeSeen", "proactivity"] {
+        if c.get(k) is Some(_) {
+          skipped.push(k)
+        }
+      }
+    }
+    // (no client settings: every one the old app's default, usage analytics on)
+    None => prefs.push(("usageAnalyticsEnabled", "true"))
+  }
+  LegacySettings::{ valid: true, desk, prefs, locale, skipped }
+}
+
+///|
+/// Whether the old file says the person turned usage analytics off, on, or nothing this app can rely on (None): an
+/// unreadable or invalid file. A valid file without the key is the old app's default, on (`.default(true)`).
+pub fn legacy_usage_analytics(s : LegacySettings) -> Option[Bool] {
+  if !s.valid {
+    return None
+  }
+  for p in s.prefs {
+    if p.0 == "usageAnalyticsEnabled" {
+      return Some(p.1 == "true")
+    }
+  }
+  Some(true)
+}
+
+///|
+/// The import as the host stages it for the core (`comma_core::LEGACY_SETTINGS_ENTRY`): whether the old app read the file
+/// as more than defaults, the preferences to add, the language.
+pub fn legacy_settings_staged(s : LegacySettings) -> String {
+  let rows : Array[json::Json] = []
+  for p in s.prefs {
+    rows.push(json::Json::Array([json::Json::Str(p.0), json::Json::Str(p.1)]))
+  }
+  let text = json::stringify(json::Json::obj([
+    ("valid", json::Json::Bool(s.valid)),
+    ("prefs", json::Json::Array(rows)),
+    ("locale", match s.locale { Some(l) => json::Json::Str(l); None => json::Json::Null }),
+  ]))
+  match text {
+    Ok(t) => t
+    Err(_) => "{\"valid\":false,\"prefs\":[],\"locale\":null}"
+  }
+}

@@ -120,12 +120,16 @@ defmodule BillingCore.FeeControl.ServerTest do
 
   defp held_query(owner) do
     fn ->
+      owner_ref = SystemsRuntime.Proc.monitor(owner)
       SystemsRuntime.Proc.send(owner, {:query_held, SystemsRuntime.Proc.self()})
 
       SystemsRuntime.Proc.receive do
-        :release -> %{balance_snapshot: 100}
-      after
-        5_000 -> raise "query barrier was not released"
+        :release ->
+          SystemsRuntime.Proc.demonitor(owner_ref, [:flush])
+          %{balance_snapshot: 100}
+
+        {:DOWN, ^owner_ref, :process, _, _} ->
+          exit(:shutdown)
       end
     end
   end

@@ -120,7 +120,7 @@ defmodule SalixStore.RuntimeBundleCatalog do
   def load(opts \\ []) do
     root = Keyword.get(opts, :root, bundle_root())
 
-    with {:ok, raw} <- SystemsRuntime.FS.read(Path.join(root, "manifest.json")),
+    with {:ok, raw} <- File.read(Path.join(root, "manifest.json")),
          {:ok, %{"schemaVersion" => 4, "sourceRevision" => revision, "images" => images}}
          when is_binary(revision) and is_list(images) <- Jason.decode(raw),
          {:ok, indexed} <- validate_images(images) do

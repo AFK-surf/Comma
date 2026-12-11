@@ -103,3 +103,46 @@ test "web pictures: at most four read at once, the rest in their turn" {
   debug_assert(web_failed(h, us[1]) == "timeout", "given up after its time")
   debug_assert(h.has_request("GET", us[5]), "the last goes once the slots free")
 }
+
+// (the link previews' rules, recommendation-media/index.ts `#loadRemoteMedia`: 301, 302, 303, 307 and 308 only,
+// relative locations against the hop, every hop sent to the host to be checked where it is dialed, and no address of
+// Comma's own lending a picture its reach)
+test "web pictures: only the five redirect statuses are followed, each to a hop of its own; the API's origin is no exception" {
+  let h = wx_host()
+  let other = "https://images.example.com/other.png"
+  h.cmd(CoreCmd::ChatMore(ChatMoreCmd::LoadMedia(web_src(other))))
+  debug_assert(h.respond_with("GET", other, 300, [("location", "https://images.example.com/x.png")], ""), "answered 300")
+  debug_assert(web_failed(h, other) == "http_300", "300 is not followed")
+  let unchanged = "https://images.example.com/unchanged.png"
+  h.cmd(CoreCmd::ChatMore(ChatMoreCmd::LoadMedia(web_src(unchanged))))
+  debug_assert(h.respond_with("GET", unchanged, 304, [("location", "https://images.example.com/x.png")], ""), "answered 304")
+  debug_assert(web_failed(h, unchanged) == "http_304", "304 is not followed")
+  let rel = "https://images.example.com/a/b/rel.png?v=1"
+  h.cmd(CoreCmd::ChatMore(ChatMoreCmd::LoadMedia(web_src(rel))))
+  debug_assert(h.respond_with("GET", rel, 307, [("location", "c.png")], ""), "answered 307")
+  debug_assert(web_asked(h, "https://images.example.com/a/b/c.png") == 1, "a path-relative location against the hop's directory")
+  debug_assert(h.respond_with("GET", "https://images.example.com/a/b/c.png", 308, [("location", "//cdn.example.net/d.png")], ""), "answered 308")
+  debug_assert(web_asked(h, "https://cdn.example.net/d.png") == 1, "a scheme-relative location over https")
+  let api = h.core.config().api_base_url
+  let to_api = "https://images.example.com/to-api.png"
+  h.cmd(CoreCmd::ChatMore(ChatMoreCmd::LoadMedia(web_src(to_api))))
+  debug_assert(h.respond_with("GET", to_api, 302, [("location", api + "/v1/x.png")], ""), "answered 302")
+  debug_assert(api.starts_with("https://") || web_failed(h, to_api) == "redirect", "a plain-http API origin is no exception")
+  for u in [api + "/v1/x.png", "http://127.0.0.1:4200/a.png"] {
+    if !u.starts_with("https://") {
+      h.cmd(CoreCmd::ChatMore(ChatMoreCmd::LoadMedia(web_src(u))))
+      debug_assert(web_failed(h, u) == "invalid", "not https, whoever's origin: " + u)
+    }
+  }
+}
+
+test "web pictures: all of a picture's hops share one deadline" {
+  let h = wx_host()
+  let u = "https://images.example.com/slow.png"
+  h.cmd(CoreCmd::ChatMore(ChatMoreCmd::LoadMedia(web_src(u))))
+  h.advance(comma_protocol::WEB_IMAGE_TIMEOUT_MS - 1000L)
+  debug_assert(h.respond_with("GET", u, 302, [("location", "/next.png")], ""), "redirected late")
+  debug_assert(web_asked(h, "https://images.example.com/next.png") == 1, "the next hop asked")
+  h.advance(1001L)
+  debug_assert(web_failed(h, u) == "timeout", "the next hop had only what was left")
+}

@@ -1274,28 +1274,47 @@ defmodule Comma.MemberSourceItems do
         from(r in schema, where: r.source_id == ^source_id and r.profile_id in ^ids)
         |> Repo.delete_all()
       end
+
+      # Silent PRD drafts the account contributed to leave in the same
+      # transaction, under the same profile lock.
+      Comma.ProactiveDrafts.purge_source(ids, source_id)
     end)
   end
 
   @doc """
-  Deletes the profile's items, source states and open threads, so the next
-  collection records a new baseline.
+  Deletes the profile's items, source states, open threads and silent PRD
+  drafts, so the next collection records a new baseline.
   """
   def reset(profile_id) do
-    for schema <- @source_schemas do
-      from(r in schema, where: r.profile_id == ^profile_id) |> Repo.delete_all()
-    end
+    {:ok, _} =
+      Repo.transaction(fn ->
+        from(p in RecommendationProfile, where: p.id == ^profile_id, lock: "FOR UPDATE")
+        |> Repo.all()
+
+        for schema <- @source_schemas do
+          from(r in schema, where: r.profile_id == ^profile_id) |> Repo.delete_all()
+        end
+
+        Comma.ProactiveDrafts.purge_profile(profile_id)
+
+        # A draft judged before this reset can no longer be written
+        # (`Comma.ProactiveDrafts.put/3` compares it under this lock).
+        from(p in RecommendationProfile, where: p.id == ^profile_id)
+        |> Repo.update_all(inc: [proactive_reset_generation: 1])
+      end)
 
     :ok
   end
 
-  @doc "Deletes the workspace's items, states and open threads from removed apps."
+  @doc "Deletes the workspace's items, states, open threads and drafts from removed apps."
   def purge_toolkits(workspace_id, toolkits) when is_list(toolkits) do
     with_locked_profiles(workspace_id, nil, fn ids ->
       for schema <- @source_schemas do
         from(r in schema, where: r.toolkit in ^toolkits and r.profile_id in ^ids)
         |> Repo.delete_all()
       end
+
+      Comma.ProactiveDrafts.purge_toolkits(ids, toolkits)
     end)
   end
 

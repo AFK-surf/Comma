@@ -41,39 +41,7 @@ defmodule BridgeForTeams.FeishuScopes do
     contact:user.base:readonly
   )
 
-  @default_user_scopes ~w(
-    contact:user:search
-    minutes:minutes.basic:read
-    minutes:minutes.search:read
-    minutes:minutes.transcript:export
-    minutes:minutes.artifacts:read
-    calendar:calendar:readonly
-    calendar:calendar
-    vc:meeting.meetingid:read
-    vc:meeting.meetingevent:read
-    minutes:minutes.media:export
-    minutes:minutes.statistics:read
-    docx:document:readonly
-    docs:document:export
-    docx:document
-    bitable:app:readonly
-    board:whiteboard:node:read
-    task:task:read
-    task:tasklist:read
-    task:comment:read
-    task:task:write
-    task:tasklist:write
-    task:comment:write
-    mail:user_mailbox:readonly
-    mail:user_mailbox.message:readonly
-    mail:user_mailbox.message.address:read
-    mail:user_mailbox.message.subject:read
-    mail:user_mailbox.message.body:read
-    mail:user_mailbox.message:modify
-    mail:user_mailbox.message:send
-    okr:okr:readonly
-    okr:okr
-  )
+  @default_user_scopes BridgeForTeams.LarkSuiteScopes.user()
 
   @bot_messaging_scopes ~w(
     im:message:send_as_bot
@@ -108,131 +76,29 @@ defmodule BridgeForTeams.FeishuScopes do
 
   # Cloud documents read and edited, Base and spreadsheets read, and Minutes
   # read, as the bot by Routers and Workers. The names follow the official Lark CLI.
-  @bot_document_scopes ~w(
-    docx:document
-    docx:document:readonly
-    docx:document:create
-    docx:document:write_only
-    wiki:wiki
-    wiki:wiki:readonly
-    wiki:node:read
-    wiki:space:read
-    wiki:space:retrieve
-    wiki:node:retrieve
-    docs:document.comment:read
-    docs:document.comment:create
-    docs:document.comment:write_only
-    docs:document.media:download
-    docs:document.media:upload
-    docs:permission.member:retrieve
-    docs:permission.member:create
-    docs:permission.member:delete
-    docs:permission.setting:read
-    drive:drive
-    drive:drive:readonly
-    drive:drive:version
-    drive:drive:version:readonly
-    drive:drive.metadata:readonly
-    drive:drive.search:readonly
-    space:document:delete
-    space:document:retrieve
-    bitable:app:readonly
-    sheets:spreadsheet:readonly
-    minutes:minutes.basic:read
-    minutes:minutes.artifacts:read
-    minutes:minutes.media:export
-    minutes:minutes.search:read
-    minutes:minutes:readonly
-    minutes:permission:apply
-    search:docs:read
-    vc:meeting.search:read
-    vc:note:read
-    vc:record:readonly
-  )
+  @bot_document_scopes BridgeForTeams.LarkSuiteScopes.documents() ++
+                       ~w(
+                         vc:note:read
+                         vc:record:readonly
+                       )
 
   # The rest of the daily work as the bot: group messages and chats,
   # the directory and organization, search, Minutes, calendars and meeting
   # rooms, and video meetings. Taken from the official larksuite/cli and
   # checked against the platform's scope catalog for the app identity; no
   # administration (roles, resignations, group moderation).
-  @bot_work_scopes ~w(
-    calendar:calendar
-    calendar:calendar.event:create
-    calendar:calendar.event:delete
-    calendar:calendar.event:join
-    calendar:calendar.event:read
-    calendar:calendar.event:reply
-    calendar:calendar.event:transfer
-    calendar:calendar.event:update
-    calendar:calendar.free_busy:read
-    calendar:calendar:create
-    calendar:calendar:delete
-    calendar:calendar:read
-    calendar:calendar:readonly
-    calendar:calendar:update
-    calendar:room:readonly
-    contact:department.organize:readonly
-    contact:job_title:readonly
-    contact:user.basic_profile:readonly
-    contact:user.dotted_line_leader_info.read
-    contact:user.employee:readonly
-    contact:user.employee_id:readonly
-    contact:user.id:readonly
-    contact:user.phone:readonly
-    contact:work_city:readonly
-    directory:department.base:read
-    directory:department.count:read
-    directory:department.department_path:read
-    directory:department.has_child:read
-    directory:department.leader:read
-    directory:department.name:read
-    directory:department.organization:read
-    directory:department.parent_id:read
-    directory:department:list
-    directory:department:read
-    directory:department:search
-    directory:employee.base.avatar:read
-    directory:employee.base.base:read
-    directory:employee.base.department:read
-    directory:employee.base.department_path:read
-    directory:employee.base.description:read
-    directory:employee.base.dotted_line_leaders:read
-    directory:employee.base.email:read
-    directory:employee.base.enterprise_email:read
-    directory:employee.base.leader:read
-    directory:employee.base.leader_id:read
-    directory:employee.base.mobile:read
-    directory:employee.base.name.another_name:read
-    directory:employee.base.name.first_name:read
-    directory:employee.base.name.last_name:read
-    directory:employee.base.name.name:read
-    directory:employee.work.base_work:read
-    directory:employee.work.extension_number:read
-    directory:employee.work.job_number:read
-    directory:employee.work.job_title:read
-    directory:employee.work.join_date:read
-    directory:employee.work.positions:read
-    directory:employee.work.work_country_or_region:read
-    directory:employee.work.work_place:read
-    directory:employee.work.work_station:read
-    directory:employee:list
-    directory:employee:read
-    directory:employee:search
-    directory:job_title.base:read
-    directory:place.base:read
-    im:chat.announcement:read
-    im:chat.chat_pins:read
-    im:chat.members:bot_access
-    im:chat.members:write_only
-    im:chat:create
-    im:chat:readonly
-    im:message
-    im:message.group_msg.include_bot:read
-    im:message.urgent
-    minutes:minutes
-    search:message
-    vc:room:readonly
-  )
+  @bot_work_scopes BridgeForTeams.LarkSuiteScopes.work() ++
+                   ~w(
+                     im:chat.members:write_only
+                     im:chat:create
+                     im:chat:readonly
+                     im:message
+                     im:message.group_msg.include_bot:read
+                     im:message.urgent
+                     minutes:minutes
+                     search:message
+                     vc:room:readonly
+                   )
 
   # Whether the app is available to a person who asks for a station tool
   # (`SalixIM.Provider.Feishu.AppAvailability`).

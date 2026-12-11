@@ -74,7 +74,7 @@ pionc run clients/pion/packages/comma_net/e2e      # the core and the native hos
 PIONC=<pionc2> clients/pion/packages/comma_mesh/e2e/run.sh  # the desktop's mesh through the iroh C ABI to a loopback station
 PIONC=<pionc2> clients/pion/packages/comma_net/mesh_e2e/run.sh  # the core and native host to an own computer's loopback station
 PIONC=<pionc2> clients/pion/packages/comma_desktop/scripts/package.sh <dir> [--identity inherit]   # release build, .app/.dmg/.tar.gz, sizes
-node clients/pion/packages/comma_desktop/scripts/velopack-bridge.mjs --app <app> --version <v> --out <dir>  # an inheriting build as the Electron app's next Velopack release, for local drills: never notarized
+node clients/pion/packages/comma_desktop/scripts/velopack-bridge.mjs --app <app> --version <v> --out <dir>  # an inheriting build as the Electron app's next Velopack release (drills; the workflow's identity inherit): never notarized
 DOTNET_ROOT=<.NET> VPK=<vpk 1.2.0> bash clients/pion/packages/comma_desktop/scripts/velopack-bridge-matrix.sh  # macOS: the bridge with the real vpk, every way; rerun after changing it
 python3 clients/pion/packages/comma_desktop/scripts/stub_api.py   # prints PORT <n>; then:
 <dir>/comma_desktop --smoke-test http://127.0.0.1:<n>  # the whole app chain, no window; JSON, exit 0 if it held

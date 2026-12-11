@@ -167,16 +167,9 @@ defmodule CommaWeb.Coding.PullRequestEndpointsTest do
         "delivery_filter" => %{"participant_ids" => []}
       })
 
-    server =
-      start_supervised!(
-        {Bandit, plug: CommaWeb.Router, ip: {127, 0, 0, 1}, port: 0, startup_log: false}
-      )
-
-    {:ok, {_, port}} = ThousandIsland.listener_info(server)
-
     %{
       pr:
-        "http://127.0.0.1:#{port}/v1/comma/workspaces/#{workspace.id}/coding/sessions/" <>
+        "/v1/comma/workspaces/#{workspace.id}/coding/sessions/" <>
           task["conversation_id"] <> "/pull-request",
       owner: owner_session,
       owner_id: owner_user["id"],
@@ -509,10 +502,10 @@ defmodule CommaWeb.Coding.PullRequestEndpointsTest do
   end
 
   defp request(method, url, session, body \\ nil) do
-    Req.request!(
+    CommaWeb.TestSupport.RouterClient.request!(
+      method,
+      url,
       [
-        method: method,
-        url: url,
         headers: [{"authorization", "Bearer " <> session["token"]}],
         retry: false
       ] ++

@@ -16,8 +16,8 @@
 //   `file:`, `data:`, nor a user name or password in the address). Its cookies and storage are kept on the device in
 //   the partition the model names (comma_app_state `browser_partition_of`: a Team workspace's own, a Task's own under
 //   it where Settings says so), each named in this device's `browserPartitions` so that Settings › Browser's clear lets
-//   go of every one of the workspace's, and a Team workspace the account no longer has loses its own
-//   (`ui::browser_drop_partition`). What a site may use is kept by its origin (comma_host's `SitePermissions`, the
+//   go of every one of the workspace's, a Team workspace the account no longer has loses its own, and the app reset lets
+//   go of all of them, the default's too (`ui::browser_drop_partition`). What a site may use is kept by its origin (comma_host's `SitePermissions`, the
 //   desk's `site-permissions.json`), and its web view's asks are answered by it (browser_media.pion). The web view
 //   writes no download: its address is handed to the system's browser (`browser_downloads`).
 //   What the page shows is grabbed as a PNG on asking (`grab_browser`: Invar's `NativeView::grab_frame`), for the
@@ -55,8 +55,6 @@ pub fn host_keep(name : String, data : Bytes) -> Option[() -> hostapi::Kept] {
 
 // The keeps the system has not answered yet: how each is looked at and whom its answer is told.
 let keeps_waiting : Array[(() -> hostapi::Kept, (Result[String, String]) -> Unit)] = []
-
-let keeps_hooked : Array[Bool] = []
 
 fn kept_words(k : hostapi::Kept) -> Option[Result[String, String]] {
   match k {
@@ -103,14 +101,7 @@ pub fn keep_download(name : String, data : Bytes, told : (Result[String, String]
   match keep(name, data) {
     Some(look) => {
       keeps_waiting.push((look, told))
-      if keeps_hooked.length() == 0 {
-        keeps_hooked.push(true)
-        let _ = ui::on_before_frame(fn() {
-          if keeps_wait() {
-            tick_keeps()
-          }
-        })
-      }
+      // (looked at again each frame by the shell's frame hook, `install_shell`, while any waits)
       tick_keeps()
     }
     None =>
@@ -270,6 +261,37 @@ pub fn clear_browser_logins(bridge : comma_bridge::Bridge) -> Bool {
   true
 }
 
+///|
+/// The app reset's (`resetMain`, index.ts:2480-2497: `defaultSession`, `BROWSER_SIDEBAR_PARTITION` and every registered
+/// partition cleared): every partition the browser keeps data under let go of: the default (`""`), the shared one,
+/// each named in `browserPartitions`, each a web view open now shows and any an import is writing. Its imports stop and
+/// its web views close first, so no page of the account before is shown or loaded again (a partition dropped is made
+/// anew for a view opened after). Run while their names are still kept (before the sign-out and the store's wipe, which
+/// take `browserPartitions` with them), so none stays on the device unnamed.
+pub fn drop_all_browser_partitions(bridge : comma_bridge::Bridge) -> Unit {
+  let all : Array[String] = ["", comma_app_state::browser_partition_shared]
+  let add = fn(p : String) { if !all.contains(p) { all.push(p) } }
+  for p in partitions_kept(bridge) {
+    add(p)
+  }
+  for v in browser_views {
+    add(v.partition)
+  }
+  for p in browser_import_partitions_open() {
+    add(p)
+  }
+  browser_import_forget_partitions(all)
+  for v in browser_views {
+    browser_close(v)
+  }
+  browser_views.clear()
+  browser_views_changed()
+  for p in all {
+    ui::browser_drop_partition(p)
+  }
+  partitions_keep(bridge, [])
+}
+
 // (a link out of the web: only mail and phone links a person's own click set off go to the system)
 fn browser_leaves(bridge : comma_bridge::Bridge, url : String, gesture : Bool) -> Unit {
   let lower = comma_host::ascii_lower(url)
@@ -339,7 +361,7 @@ fn browser_view_at(bridge : comma_bridge::Bridge, tab : Int, url : String) -> Op
     None => ()
   }
   let partition = signals::untracked(fn() { bridge.model.browser_partition() })
-  let view = ui::NativeView::browser(url, leave_gesture=fn(u : String, gesture : Bool) { browser_leaves(bridge, u, gesture) }, partition~, persistent=true, download=fn(u : String, _name : String) { browser_downloads(bridge, u) }, media_ask=fn(ask : Int, origin : String, main_frame : Option[Bool], kinds : Array[String]) { media_asked(tab, ask, origin, main_frame, kinds) }, media_gone=fn(ask : Int) { media_gone(tab, ask) }, background=signals::untracked(fn() { browser_background() }), user_agent_app=browser_user_agent_app(hostapi::platform()))
+  let view = ui::NativeView::browser(url, leave_gesture=fn(u : String, gesture : Bool) { browser_leaves(bridge, u, gesture) }, partition~, persistent=browser_keeps_data.v, download=fn(u : String, _name : String) { browser_downloads(bridge, u) }, media_ask=fn(ask : Int, origin : String, main_frame : Option[Bool], kinds : Array[String]) { media_asked(tab, ask, origin, main_frame, kinds) }, media_gone=fn(ask : Int) { media_gone(tab, ask) }, background=signals::untracked(fn() { browser_background() }), user_agent_app=browser_user_agent_app(hostapi::platform()))
   if !view.here() {
     hostapi::log("browser: no web view (" + view.page_error() + ")")
     view.close()

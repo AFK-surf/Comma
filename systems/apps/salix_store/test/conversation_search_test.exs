@@ -13,10 +13,15 @@ defmodule SalixStore.ConversationSearchTest do
     previous = SystemsRuntime.get_env(:salix_store, :conversation_search_writer_generation)
     SystemsRuntime.put_env(:salix_store, :conversation_search_writer_generation, @generation)
 
-    Repo.query!(
-      "TRUNCATE conversation_search_gc_runs, conversation_search_states, " <>
-        "conversation_search_backfill_runs CASCADE"
-    )
+    Repo.query!("""
+    DO $$
+    BEGIN
+      DELETE FROM conversation_search_backfill_runs;
+      DELETE FROM conversation_search_documents;
+      DELETE FROM conversation_search_gc_runs;
+      DELETE FROM conversation_search_states;
+    END $$;
+    """)
 
     Repo.query!("DELETE FROM salix_cutover_markers WHERE name = $1", [@marker])
     seed_ready(@generation)

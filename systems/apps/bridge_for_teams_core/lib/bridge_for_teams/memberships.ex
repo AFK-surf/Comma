@@ -655,6 +655,7 @@ defmodule BridgeForTeams.Memberships do
       with :ok <- remove_result,
            :ok <- after_owner_change(org_id, existing && existing.role, nil),
            :ok <- InboundPrincipals.enqueue_led_by(org_id, user_id),
+           :ok <- BridgeForTeams.Operators.enqueue_led_by(org_id, user_id),
            {:ok, cascade_sync} <-
              BridgeForTeams.TeamWorkspaceBindings.cascade_suspend_in_tx(org_id, user_id, opts) do
         %{

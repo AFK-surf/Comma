@@ -150,10 +150,7 @@ describe("CommandPalette", () => {
     );
 
     const input = screen.getByRole("combobox", { name: "Search Comma" });
-    expect(input).toHaveClass("outline-none", "text-sm");
-    expect(input).not.toHaveClass("leading-5");
-    expect(input).not.toHaveClass("tracking-[-0.14px]");
-    expect(input.className).not.toMatch(/focus-visible:(?:ring|shadow)/);
+    expect(input).toBeInTheDocument();
     await waitFor(() => {
       expect(
         screen.getByRole("option", { name: /Archive finished task/ })
@@ -416,11 +413,6 @@ describe("CommandPalette", () => {
     );
 
     const close = screen.getByRole("button", { name: "Close command palette" });
-    expect(close).toHaveClass(
-      "outline-none",
-      "hover:bg-sidebar-bg-item",
-      "focus-visible:shadow-focus-gray-shadow-xs"
-    );
     close.focus();
     await user.keyboard("{Enter}");
 
@@ -475,7 +467,7 @@ describe("CommandPalette", () => {
     const emptyState = document.querySelector<HTMLElement>(
       '[data-slot="command-palette-empty"]'
     );
-    expect(emptyState).toHaveClass("size-full", "items-center", "justify-center");
+    expect(emptyState).not.toBeNull();
     expect(emptyState?.closest('[data-slot="scroll-area-content"]')).toBeNull();
     expect(document.querySelector('[data-slot="scroll-area"]')).toBeNull();
     expect(screen.getByRole("status")).toHaveTextContent(

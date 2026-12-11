@@ -1,0 +1,121 @@
+// Which profiles serve a model (model-view.test.ts): a plan's own listing adds its listed-only routes, never takes
+// away a base route; API keys are not filtered by a listing; and a model's spellings are one model (`model_key`).
+
+import "json"
+
+fn mv_json(s : String) -> json::Json {
+  match json::parse(s) {
+    Ok(v) => v
+    Err(_) => {
+      debug_assert(false, "bad json in test: " + s)
+      json::Json::Null
+    }
+  }
+}
+
+fn mv_catalog() -> ModelCatalog {
+  let v = mv_json(
+    "{\"sources\":{\"codex\":{\"name\":\"ChatGPT\",\"kind\":\"subscription\"},\"openrouter\":{\"name\":\"OpenRouter\",\"kind\":\"api_key\"}}," +
+    "\"models\":[" +
+    "{\"id\":\"gpt-6.1-sol\",\"name\":\"GPT-6.1 Sol\",\"vendor\":\"openai\",\"efforts\":[],\"routes\":{" +
+    "\"codex\":{\"model\":\"gpt-6.1-sol\",\"protocol\":\"responses\"}," +
+    "\"openrouter\":{\"model\":\"openai/gpt-6.1-sol\",\"protocol\":\"chat_completions\"}}}," +
+    "{\"id\":\"gpt-6.2-sol\",\"name\":\"GPT-6.2 Sol\",\"vendor\":\"openai\",\"efforts\":[],\"routes\":{" +
+    "\"openrouter\":{\"model\":\"openai/gpt-6.2-sol\",\"protocol\":\"chat_completions\"}}," +
+    "\"listed_routes\":{\"codex\":{\"model\":\"gpt-6.2-sol\",\"protocol\":\"responses\"}}}]}",
+  )
+  match decode_model_catalog(v, "$") {
+    Ok(c) => c
+    Err(e) => {
+      debug_assert(false, e.to_string())
+      ModelCatalog::{ models: [], names: [], endpoint_required: [] }
+    }
+  }
+}
+
+fn mv_profile(id : String, source : String, models : Array[String]) -> ModelProfile {
+  let listed = if models.length() == 0 {
+    ""
+  } else {
+    ",\"models\":[\"" + models.join("\",\"") + "\"]"
+  }
+  let kind = if source == "codex" { "subscription_oauth" } else { "provider_api_key" }
+  let v = mv_json(
+    "{\"id\":\"" + id + "\",\"credential_kind\":\"" + kind + "\",\"source\":\"" + source +
+    "\",\"disabled\":false,\"status\":\"active\",\"version\":\"1\"" + listed + "}",
+  )
+  match decode_model_profile(v, "$") {
+    Ok(p) => p
+    Err(e) => {
+      debug_assert(false, e.to_string())
+      ModelProfile::{ id, name: id, source, key_hint: None, models, disabled: true, subscription: false, status: "", version: "", disabled_models: [], protocol: "", plan: "", observed_at: "", windows: [] }
+    }
+  }
+}
+
+// (model-view.ts `modelsView` `serving`: each choosable model's usable profiles that serve it)
+fn mv_serving(profiles : Array[ModelProfile]) -> Array[(String, Array[String])] {
+  let c = mv_catalog()
+  let out : Array[(String, Array[String])] = []
+  for m in choosable(c, profiles) {
+    let ids : Array[String] = []
+    for p in profiles {
+      if profile_usable(p) && !p.disabled_models.contains(m.id) && servable(m, p, c) {
+        ids.push(p.id)
+      }
+    }
+    out.push((m.id, ids))
+  }
+  out
+}
+
+test "model view: a plan's listing adds its listed-only models and keeps its base ones" {
+  debug_assert(mv_serving([mv_profile("plan", "codex", [])]) == [("gpt-6.1-sol", ["plan"]), ("gpt-6.2-sol", [])], "no listing: base routes only")
+  // (additive only: the base gpt-6.1-sol stays servable when only gpt-6.2-sol is listed)
+  debug_assert(mv_serving([mv_profile("plan", "codex", ["gpt-6.2-sol"])]) == [("gpt-6.1-sol", ["plan"]), ("gpt-6.2-sol", ["plan"])], "listed adds")
+  // (a provider's dated spelling is the listed-only route's model)
+  debug_assert(mv_serving([mv_profile("plan", "codex", ["gpt-6.2-sol-20261201"])]) == [("gpt-6.1-sol", ["plan"]), ("gpt-6.2-sol", ["plan"])], "dated spelling")
+  // (an API key is not filtered by a listing)
+  debug_assert(mv_serving([mv_profile("key", "openrouter", ["openai/gpt-6.1-sol"])]) == [("gpt-6.1-sol", ["key"]), ("gpt-6.2-sol", ["key"])], "api key")
+}
+
+test "model view: a model's spellings are one model, as the server's model_key says" {
+  debug_assert(model_key("anthropic/claude-opus-5-5") == "claude-opus-5-5", "router prefix")
+  debug_assert(model_key("us.anthropic.claude-sonnet-4-5-20250929-v1:0") == "claude-sonnet-4-5", "bedrock")
+  debug_assert(model_key("gpt-5.1") == "gpt-5.1", "a version's dot")
+  debug_assert(model_key("gpt-4o-2024-08-06") == "gpt-4o", "dashed date")
+  debug_assert(model_key("Claude-Opus-5-5[1m]") == "claude-opus-5-5[1m]", "context kept")
+  debug_assert(model_key("gemini-2.5-pro@001") == "gemini-2.5-pro", "vertex version")
+}
+
+test "model view: a listed-only route is a plan's to serve, even one whose request id is empty" {
+  let c = mv_catalog()
+  let m = CatalogModel::{ ..c.models[1], listed_routes: [("codex", "", "responses")] }
+  debug_assert(!servable(m, mv_profile("plan", "codex", []), c), "a plan that lists no models")
+  debug_assert(servable(m, mv_profile("plan", "codex", [""]), c), "a plan that lists the empty id")
+}
+
+test "model view: a route of a protocol Comma does not speak makes the catalog unreadable" {
+  let model = "{\"id\":\"x\",\"name\":\"x\",\"vendor\":\"v\",\"efforts\":[],\"routes\":"
+  let listed = mv_json("{\"sources\":{},\"models\":[" + model + "{},\"listed_routes\":{\"codex\":{\"model\":\"x\",\"protocol\":\"future\"}}}]}")
+  debug_assert(decode_model_catalog(listed, "$") is Err(_), "listed-only route")
+  let base = mv_json("{\"sources\":{},\"models\":[" + model + "{\"codex\":{\"model\":\"x\",\"protocol\":\"future\"}}}]}")
+  debug_assert(decode_model_catalog(base, "$") is Err(_), "base route")
+}
+
+test "model view: a spelling is lowered as toLowerCase lowers any letter" {
+  debug_assert(model_key("vendor/ÉCHO-20261201") == "écho", "accented capital")
+  debug_assert(unicode_lower("\u{39F}\u{394}\u{39F}\u{3A3} \u{3A3}\u{391}") == "\u{3BF}\u{3B4}\u{3BF}\u{3C2} \u{3C3}\u{3B1}", "a word's last sigma")
+  debug_assert(unicode_lower("İSTANBUL") == "i\u{307}stanbul", "dotted capital I")
+  debug_assert(unicode_lower("\u{10400}X\u{1C4}") == "\u{10428}x\u{1C6}", "outside the first plane, and a digraph")
+  debug_assert(unicode_lower("a\xFFB") == "a\xFFb", "a byte that is no UTF-8 kept")
+}
+
+test "model view: a final sigma and the ends' white space are read as JavaScript reads them" {
+  // (a combining accent between is skipped; ª is a cased letter; a no-break space is trimmed)
+  debug_assert(model_key("\u{391}\u{301}\u{3A3}") == model_key("\u{3B1}\u{301}\u{3C2}"), "accent before the sigma")
+  debug_assert(unicode_lower("\u{39F}\u{3A3}\u{301}\u{391}") == "\u{3BF}\u{3C3}\u{301}\u{3B1}", "accent after the sigma")
+  debug_assert(unicode_lower("\u{AA}\u{3A3}") == "\u{AA}\u{3C2}", "a cased letter with no capital")
+  debug_assert(unicode_lower("\u{345}\u{3A3}") == "\u{345}\u{3C3}", "cased and case-ignorable is skipped")
+  debug_assert(model_key("\u{A0}TEST\u{3000}") == "test", "no-break and ideographic spaces")
+}

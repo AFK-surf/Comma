@@ -7,7 +7,7 @@ defmodule SalixIM.SlackMessageMirror.MetadataRow do
   """
 
   alias SalixIM.SlackMessageMirror.Row
-  alias SalixIM.Triage.CanonicalJSON
+  alias SalixIM.CanonicalJSON
 
   @spec from_event(map(), map()) :: {:ok, map()} | :ignore
   def from_event(connect, %{"event" => event}) when is_map(connect) and is_map(event) do

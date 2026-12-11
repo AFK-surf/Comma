@@ -1,0 +1,110 @@
+// The seq ranges of a conversation this device has read (`clients/packages/core/src/chat/model/seqCoverage.ts`
+// `SeqCoverage`): disjoint, non-adjacent, ascending `(first, last)`, both read. Hidden messages count as covered: it
+// follows the raw seq, never what is shown. What lies between two ranges is a gap not read yet. The end of the newest
+// range is where a read of what is new goes on from (`tail`); the end of the one below it, where filling a gap does
+// (`beforeTail`).
+
+///|
+/// `ranges` with `[first, last]` read too.
+pub fn cov_add(ranges : Array[(Int64, Int64)], first : Int64, last : Int64) -> Array[(Int64, Int64)] {
+  if first > last || first <= 0L {
+    return ranges
+  }
+  let merged : Array[(Int64, Int64)] = []
+  let mut start = first
+  let mut end = last
+  for held in ranges {
+    if held.1 + 1L < start || end + 1L < held.0 {
+      merged.push(held)
+    } else {
+      start = if held.0 < start { held.0 } else { start }
+      end = if held.1 > end { held.1 } else { end }
+    }
+  }
+  merged.push((start, end))
+  // (ascending by first)
+  let mut i = 1
+  while i < merged.length() {
+    let mut j = i
+    while j > 0 && merged[j - 1].0 > merged[j].0 {
+      merged.swap(j - 1, j)
+      j = j - 1
+    }
+    i = i + 1
+  }
+  merged
+}
+
+///|
+/// `ranges` with each run of consecutive seqs in `seqs` read (`addRuns`).
+pub fn cov_add_runs(ranges : Array[(Int64, Int64)], seqs : Array[Int64]) -> Array[(Int64, Int64)] {
+  let sorted : Array[Int64] = []
+  for s in seqs {
+    if !sorted.contains(s) {
+      sorted.push(s)
+    }
+  }
+  let mut i = 1
+  while i < sorted.length() {
+    let mut j = i
+    while j > 0 && sorted[j - 1] > sorted[j] {
+      sorted.swap(j - 1, j)
+      j = j - 1
+    }
+    i = i + 1
+  }
+  let mut out = ranges
+  let mut start = -1L
+  let mut previous = -1L
+  for s in sorted {
+    if start < 0L {
+      start = s
+    } else if s != previous + 1L {
+      out = cov_add(out, start, previous)
+      start = s
+    }
+    previous = s
+  }
+  if start >= 0L {
+    out = cov_add(out, start, previous)
+  }
+  out
+}
+
+///|
+/// Only what lies inside `[first, last]` (`clip`: the server's bounds, or what a device keeps).
+pub fn cov_clip(ranges : Array[(Int64, Int64)], first : Int64, last : Int64) -> Array[(Int64, Int64)] {
+  let out : Array[(Int64, Int64)] = []
+  for held in ranges {
+    let start = if held.0 > first { held.0 } else { first }
+    let end = if held.1 < last { held.1 } else { last }
+    if start <= end {
+      out.push((start, end))
+    }
+  }
+  out
+}
+
+///|
+/// The end of the newest range: what is new is read after it (`tail?.[1]`).
+pub fn cov_tail_end(ranges : Array[(Int64, Int64)]) -> Option[Int64] {
+  if ranges.length() == 0 { None } else { Some(ranges[ranges.length() - 1].1) }
+}
+
+///|
+/// The end of the range below the newest: a gap is filled after it (`beforeTail?.[1]`).
+pub fn cov_before_tail_end(ranges : Array[(Int64, Int64)]) -> Option[Int64] {
+  if ranges.length() < 2 { None } else { Some(ranges[ranges.length() - 2].1) }
+}
+
+fn cov_same(a : Array[(Int64, Int64)], b : Array[(Int64, Int64)]) -> Bool {
+  if a.length() != b.length() {
+    return false
+  }
+  for i, x in a {
+    if x.0 != b[i].0 || x.1 != b[i].1 {
+      return false
+    }
+  }
+  true
+}

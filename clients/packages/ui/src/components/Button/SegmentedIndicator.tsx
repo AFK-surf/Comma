@@ -25,22 +25,33 @@ const sameRect = (a: IndicatorRect | null, b: IndicatorRect | null) =>
   Math.abs(a.width - b.width) < 0.5 &&
   Math.abs(a.height - b.height) < 0.5;
 
-function parseScaleToken(token: string | undefined): number {
-  if (!token) return 1;
+function parsePositiveScaleToken(token: string | undefined): number | null {
+  if (!token) return null;
   if (token.endsWith("%")) {
-    const pct = Number.parseFloat(token);
-    return Number.isFinite(pct) && pct > 0 ? pct / 100 : 1;
+    const pct = Number(token.slice(0, -1));
+    return Number.isFinite(pct) && pct > 0 ? pct / 100 : null;
   }
-  const n = Number.parseFloat(token);
-  return Number.isFinite(n) && n > 0 ? n : 1;
+  const n = Number(token);
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+
+function parseStrictAxisScale(raw: string | undefined): [number, number] | null {
+  const trimmed = raw?.trim();
+  if (!trimmed || trimmed === "none") return [1, 1];
+  const parts = trimmed.split(/\s+/);
+  if (parts.length > 3) return null;
+  const sx = parsePositiveScaleToken(parts[0]);
+  const sy = parts.length > 1 ? parsePositiveScaleToken(parts[1]) : sx;
+  const sz = parts.length > 2 ? parsePositiveScaleToken(parts[2]) : 1;
+  return sx !== null && sy !== null && sz !== null ? [sx, sy] : null;
 }
 
 function parseCssScale(raw: string | undefined): [number, number] {
   const trimmed = raw?.trim();
   if (!trimmed || trimmed === "none") return [1, 1];
   const parts = trimmed.split(/\s+/);
-  const sx = parseScaleToken(parts[0]);
-  const sy = parts.length > 1 ? parseScaleToken(parts[1]) : sx;
+  const sx = parsePositiveScaleToken(parts[0]) ?? 1;
+  const sy = parts.length > 1 ? (parsePositiveScaleToken(parts[1]) ?? 1) : sx;
   return [sx, sy];
 }
 
@@ -57,17 +68,20 @@ function parseCssTranslate(raw: string | undefined): [number, number] {
   return [parsePxToken(parts[0]), parsePxToken(parts[1])];
 }
 
+const zeroMatrix3dIndices = [1, 2, 3, 4, 6, 7, 8, 9, 11] as const;
+const identityTransform = { sx: 1, sy: 1, tx: 0, ty: 0 } as const;
+
 function parseCssTransform(raw: string | undefined): {
   sx: number;
   sy: number;
   tx: number;
   ty: number;
-} {
+} | null {
   const trimmed = raw?.trim();
-  if (!trimmed || trimmed === "none") return { sx: 1, sy: 1, tx: 0, ty: 0 };
+  if (!trimmed || trimmed === "none") return identityTransform;
   const match2d = /^matrix\(([^)]+)\)$/.exec(trimmed);
   if (match2d) {
-    const nums = match2d[1]!.split(",").map((s) => Number.parseFloat(s.trim()));
+    const nums = match2d[1]!.split(",").map((s) => Number(s.trim()));
     if (
       nums.length === 6 &&
       nums.every(Number.isFinite) &&
@@ -78,22 +92,24 @@ function parseCssTransform(raw: string | undefined): {
     ) {
       return { sx: nums[0]!, sy: nums[3]!, tx: nums[4]!, ty: nums[5]! };
     }
+    return null;
   }
   const match3d = /^matrix3d\(([^)]+)\)$/.exec(trimmed);
   if (match3d) {
-    const nums = match3d[1]!.split(",").map((s) => Number.parseFloat(s.trim()));
+    const nums = match3d[1]!.split(",").map((s) => Number(s.trim()));
     if (
       nums.length === 16 &&
       nums.every(Number.isFinite) &&
-      Math.abs(nums[1]!) < 1e-4 &&
-      Math.abs(nums[4]!) < 1e-4 &&
       nums[0]! > 0 &&
-      nums[5]! > 0
+      nums[5]! > 0 &&
+      Math.abs(nums[15]! - 1) < 1e-4 &&
+      zeroMatrix3dIndices.every((i) => Math.abs(nums[i]!) < 1e-4)
     ) {
       return { sx: nums[0]!, sy: nums[5]!, tx: nums[12]!, ty: nums[13]! };
     }
+    return null;
   }
-  return { sx: 1, sy: 1, tx: 0, ty: 0 };
+  return null;
 }
 
 function parseOriginAxis(token: string | undefined, size: number): number {
@@ -104,6 +120,62 @@ function parseOriginAxis(token: string | undefined, size: number): number {
   }
   const px = Number.parseFloat(token);
   return Number.isFinite(px) ? px : size / 2;
+}
+
+function isZeroRotate(raw: string | undefined): boolean {
+  const trimmed = raw?.trim();
+  return (
+    !trimmed ||
+    trimmed === "none" ||
+    /^[+-]?(?:0+(?:\.0+)?|\.0+)(?:deg|rad|grad|turn)$/i.test(trimmed)
+  );
+}
+
+function measureAncestorScale(
+  container: HTMLElement,
+  win: Window | null
+): [number, number] | null {
+  if (!win) return null;
+  let scaleX = 1;
+  let scaleY = 1;
+  let el: Element | null = container;
+  while (el) {
+    const style = win.getComputedStyle(el);
+    const zoomRaw = style?.zoom?.trim();
+    if (zoomRaw && zoomRaw !== "normal") {
+      const zoom = parsePositiveScaleToken(zoomRaw);
+      if (zoom === null) return null;
+      scaleX *= zoom;
+      scaleY *= zoom;
+    }
+    const display = style?.display;
+    if (display !== "contents" && display !== "inline") {
+      const perspective = style?.perspective?.trim();
+      if (perspective && perspective !== "none") return null;
+      if (!isZeroRotate(style?.rotate)) return null;
+      const cssScale = parseStrictAxisScale(style?.scale);
+      const mat = parseCssTransform(style?.transform);
+      if (!cssScale || !mat) return null;
+      scaleX *= cssScale[0] * mat.sx;
+      scaleY *= cssScale[1] * mat.sy;
+    }
+    const parent: Node | null = el.parentNode;
+    el =
+      el.assignedSlot ??
+      el.parentElement ??
+      (parent && "host" in parent ? (parent as ShadowRoot).host : null);
+  }
+  return [scaleX, scaleY];
+}
+
+function ancestorScaleFits(
+  rectSize: number,
+  offsetSize: number,
+  scale: number
+): boolean {
+  return (
+    offsetSize <= 0 || Math.abs(rectSize - offsetSize * scale) <= Math.max(1, scale)
+  );
 }
 
 function measureActiveItem(
@@ -124,27 +196,43 @@ function measureActiveItem(
     return null;
   }
 
-  // `offsetWidth`/`offsetHeight` round to integers, so ignore sub-pixel drift
-  // when computing CSS transform scale on unscaled containers.
-  const containerScaleX =
+  const win = container.ownerDocument.defaultView;
+  const ancestorScale = measureAncestorScale(container, win);
+
+  // Prefer exact CSS scale from container/ancestors (handles small scales like
+  // dialog entrance `scale(.99)` where `|rect - offset| <= 1`). Fall back to
+  // rect/offset ratio when non-decomposable transforms are present or for
+  // unstyled test stubs, ignoring sub-pixel `offsetWidth`/`offsetHeight` drift.
+  const fallbackScaleX =
     container.offsetWidth > 0 &&
     Math.abs(containerRect.width - container.offsetWidth) > 1
       ? containerRect.width / container.offsetWidth
       : 1;
-  const containerScaleY =
+  const fallbackScaleY =
     container.offsetHeight > 0 &&
     Math.abs(containerRect.height - container.offsetHeight) > 1
       ? containerRect.height / container.offsetHeight
       : 1;
+  const containerScaleX =
+    ancestorScale !== null &&
+    Math.abs(ancestorScale[0] - 1) > 1e-4 &&
+    ancestorScaleFits(containerRect.width, container.offsetWidth, ancestorScale[0])
+      ? ancestorScale[0]
+      : fallbackScaleX;
+  const containerScaleY =
+    ancestorScale !== null &&
+    Math.abs(ancestorScale[1] - 1) > 1e-4 &&
+    ancestorScaleFits(containerRect.height, container.offsetHeight, ancestorScale[1])
+      ? ancestorScale[1]
+      : fallbackScaleY;
 
   // Strip the active button's own CSS `scale` / `transform` / `translate`
   // (e.g. `:active` press scale) so the indicator settles on the button's
   // untransformed layout bounds while preserving sub-pixel precision.
-  const win = container.ownerDocument.defaultView;
   const style = win?.getComputedStyle(item);
   const [cssScaleX, cssScaleY] = parseCssScale(style?.scale);
   const [cssTx, cssTy] = parseCssTranslate(style?.translate);
-  const mat = parseCssTransform(style?.transform);
+  const mat = parseCssTransform(style?.transform) ?? identityTransform;
   const itemScaleX = cssScaleX * mat.sx;
   const itemScaleY = cssScaleY * mat.sy;
 

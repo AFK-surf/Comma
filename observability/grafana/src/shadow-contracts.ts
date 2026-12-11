@@ -60,6 +60,24 @@ const meetingDeliveryErrors = meetingOperation("meeting_delivery", "error");
 const llmTtftSampleVolume = `sum by (workload) (increase(salix_llm_ttft_seconds_count{${commaWorkloads}}[${evaluationWindow}]))`;
 const llmTtftP95 = `histogram_quantile(0.95, sum by (workload, le) (rate(salix_llm_ttft_seconds_bucket{${commaWorkloads}}[${evaluationWindow}])))`;
 
+const proactiveTrWindow = "7d";
+const proactiveTrAccepted = `sum by (workload) (increase(comma_product_proactive_tr_outcomes_total{${commaWorkloads},outcome="accepted"}[${proactiveTrWindow}]))`;
+const proactiveTrDecided = `sum by (workload) (increase(comma_product_proactive_tr_outcomes_total{${commaWorkloads},outcome=~"accepted|dismissed|discarded"}[${proactiveTrWindow}]))`;
+const proactiveTrAcceptanceRatio = ratioExpression(
+  proactiveTrAccepted,
+  proactiveTrDecided,
+);
+
+function belowThresholdBreachExpression(
+  signal: string,
+  volume: string,
+  threshold: number,
+  minimumVolume: number,
+): string {
+  const breached = `(((${signal}) < bool ${threshold}) and on(workload) ((${volume}) >= ${minimumVolume}))`;
+  return `(${breached}) or on(workload) (0 * (${volume}))`;
+}
+
 export const businessAlertShadowContracts = {
   evaluationWindow,
   imIngress5xx: {
@@ -111,6 +129,19 @@ export const businessAlertShadowContracts = {
       llmTtftSampleVolume,
       30,
       20,
+    ),
+  },
+  proactiveTrAcceptance: {
+    window: proactiveTrWindow,
+    ratioThreshold: 0.2,
+    minimumVolume: 200,
+    ratioExpression: proactiveTrAcceptanceRatio,
+    volumeExpression: proactiveTrDecided,
+    breachExpression: belowThresholdBreachExpression(
+      proactiveTrAcceptanceRatio,
+      proactiveTrDecided,
+      0.2,
+      200,
     ),
   },
 } as const;

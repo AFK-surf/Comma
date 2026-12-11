@@ -1,0 +1,527 @@
+// The meeting recorder's own window (meeting-recorder-window.ts, recorder-window-geometry.ts): the recorder's card alone
+// in a borderless, clear panel that floats over every app and every desktop, never taking the keyboard, so a meeting
+// offered or recorded is seen while Comma's window is minimized or behind the meeting's. It shows by
+// comma_app_state::recorder_window_shows; it is made each time it is to show and closed when not, so what it shows is
+// always drawn for now (Invar draws no frame for a hidden window: shown again, it would show its last). It opens first
+// on the screen under the pointer, centered, its card's top 32 below the work area's; then where it was left. It fits
+// its card, grows for a menu of it, moves as the card is dragged and comes back onto its screen when let go, and is
+// put back onto its screen each time it shows and each time the recorder's state changes. Each opening is one: what
+// its card tells and what its timers do count only while that opening is the window's (`RecorderWindow::heard`); one
+// closed by the system leaves the offer to the app's window till nothing is recorded or offered.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_bridge"
+import "comma_host"
+import "hostapi"
+import "signals"
+import "ui"
+import "view"
+
+///|
+/// The window's kind in the window book (what it shows begins with it).
+pub let recorder_window_what : String = "meeting-recorder:main"
+
+// (what a menu of the card is given of the window while it is open before its height is known: 248
+// (useNativeRecorderWindow.ts), the window at most 720 by 640 (recorder-window-geometry.ts))
+let recorder_menu_room : Double = 248.0
+// (and once its size is known: its height and 8, at most 256 (useNativeRecorderWindow.ts `layoutMenu`))
+let recorder_menu_most : Double = 256.0
+let recorder_menu_gap : Double = 8.0
+let recorder_window_max_w : Double = 720.0
+let recorder_window_max_h : Double = 640.0
+// (the card's top below the work area's top the first time (meeting-recorder-window.ts `prepare`))
+let recorder_first_top : Double = 32.0
+// (a released drag's way back onto the screen (meeting-recorder-window.ts `drag`): 180 ms, cubic out, a step a frame)
+let recorder_rebound_ms : Double = 180.0
+let recorder_rebound_step_ms : Double = 16.0
+// (a smaller card's size applied once it has kept it this long: its own resizing takes 180 ms, and the window is never
+// made smaller than the card on its way)
+let recorder_settle_ms : Double = 200.0
+
+///|
+/// Where a menu of the card opens: none open, below the card, above it.
+#derive(Eq, Debug)
+pub enum RecorderMenu {
+  Closed
+  Below
+  Above
+}
+
+///|
+/// The window's frame for a card and what of it takes the pointer: rectangles in the window's points; none, the
+/// whole window.
+#derive(Eq, Debug)
+pub struct RecorderFrame {
+  pub x : Double
+  pub y : Double
+  pub w : Double
+  pub h : Double
+  pub takes : Array[(Double, Double, Double, Double)]
+}
+
+///|
+/// The window's frame for a card of `card` size whose anchor is at `center` on a screen whose work area is `area`
+/// (recorder-window-geometry.ts `recorderWindowBounds`): the card and `comma_app::recorder_window_margin` round it, room for an
+/// open menu below or above it (248 till the menu's size `menu_laid` is known, then its height and 8, at most 256, and
+/// at least its width (useNativeRecorderWindow.ts)), at most 720 by 640 and the work area; the anchor is the window's
+/// middle, the card's middle while a menu is open, so the card stays under the pointer as the window grows for it.
+/// `clamp`: kept in the work area. The one place that says how big the window is beside its card and what of it takes
+/// the pointer.
+pub fn recorder_window_frame(center : (Double, Double), card : (Double, Double), menu : RecorderMenu, menu_laid : Option[(Double, Double)], area : (Double, Double, Double, Double), clamp : Bool) -> RecorderFrame {
+  let m = comma_app::recorder_window_margin
+  let (ax, ay, aw, ah) = area
+  let least = fn(a : Double, b : Double) { if a < b { a } else { b } }
+  let (room, menu_w) = match (menu, menu_laid) {
+    (RecorderMenu::Closed, _) => (0.0, 0.0)
+    (_, None) => (recorder_menu_room, 0.0)
+    (_, Some((mw, mh))) => (least(recorder_menu_most, mh + recorder_menu_gap), mw)
+  }
+  let wide = if menu_w > card.0 { menu_w } else { card.0 }
+  let w = least(least((wide + m * 2.0).ceil(), recorder_window_max_w), if aw > 0.0 { aw } else { recorder_window_max_w })
+  let h = least(least((card.1 + m * 2.0 + room).ceil(), recorder_window_max_h), if ah > 0.0 { ah } else { recorder_window_max_h })
+  let anchor = match menu {
+    RecorderMenu::Closed => h / 2.0
+    RecorderMenu::Below => m + card.1 / 2.0
+    RecorderMenu::Above => h - m - card.1 / 2.0
+  }
+  let x0 = (center.0 - w / 2.0).round()
+  let y0 = (center.1 - anchor).round()
+  let keep = fn(v : Double, lo : Double, size : Double, span : Double) {
+    if !clamp || span <= 0.0 { v } else if v > lo + span - size { if lo + span - size < lo { lo } else { lo + span - size } } else if v < lo { lo } else { v }
+  }
+  let card_top = match menu {
+    RecorderMenu::Above => h - m - card.1
+    _ => m
+  }
+  RecorderFrame::{
+    x: keep(x0, ax, w, aw),
+    y: keep(y0, ay, h, ah),
+    w,
+    h,
+    takes: if m > 0.0 { [(m, card_top, card.0, card.1)] } else { [] },
+  }
+}
+
+///|
+/// Where a menu of a card whose middle is at `cy` opens on a work area `area` (useNativeRecorderWindow.ts `menuAbove`):
+/// above where there is no room for it below and room above, else below.
+pub fn recorder_menu_side(cy : Double, card_h : Double, area : (Double, Double, Double, Double)) -> RecorderMenu {
+  let (_, ay, _, ah) = area
+  let need = card_h / 2.0 + comma_app::recorder_window_margin + recorder_menu_room
+  if ay + ah - cy < need && cy - ay > need { RecorderMenu::Above } else { RecorderMenu::Below }
+}
+
+///|
+/// Whether `os` has the window: macOS and Windows, whose hosts make a clear panel; Linux's never clears a window
+/// (packages/host/DESKTOP.md), so there the app's window offers a meeting.
+pub fn recorder_window_supported(os : DesktopOs) -> Bool {
+  os == DesktopOs::MacOS || os == DesktopOs::Windows
+}
+
+///|
+/// What the window asks of the host (Invar's, or a test's).
+pub struct RecorderWindowPorts {
+  pub open : (String) -> Int
+  pub close : (Int) -> Unit
+  pub set_frame : (Int, Double, Double, Double, Double) -> Unit
+  // the work area of window `wid`'s screen, and of the screen under the pointer (x, y, w, h; 0s where unknown)
+  pub work : (Int) -> (Double, Double, Double, Double)
+  pub work_at_cursor : () -> (Double, Double, Double, Double)
+  pub reduced_motion : () -> Bool
+  // tells `f` each window the system closed (not one closed through `close`)
+  pub when_closed : ((Int) -> Unit) -> Unit
+}
+
+///|
+/// Invar's.
+pub fn recorder_window_ports() -> RecorderWindowPorts {
+  RecorderWindowPorts::{
+    open: fn(spec : String) { ui::window_open_here(spec) },
+    close: fn(wid : Int) { ui::after_frame(fn() { ui::window_close_here(wid) }) },
+    set_frame: fn(wid : Int, x : Double, y : Double, w : Double, h : Double) { hostapi::window_set_frame(wid, x, y, w, h) },
+    work: fn(wid : Int) { ui::screen_work_area(wid) },
+    work_at_cursor: fn() { ui::screen_work_area_at_cursor() },
+    reduced_motion: fn() { ui::reduced_motion() },
+    when_closed: fn(f : (Int) -> Unit) { ui::when_window_closed(f) },
+  }
+}
+
+///|
+/// The window's spec (window-options.ts `createMeetingRecorderWindowOptions`): a panel (no Dock or taskbar entry, on
+/// every desktop and over full-screen apps on macOS), borderless and clear, at the floating level
+/// (`setAlwaysOnTop(true, "floating")`), never taking the keyboard as it shows (`showInactive`), the whole of it taking
+/// the pointer (comma_app::recorder_window_margin), held by the host until its first frame is drawn; no least size of
+/// its own (`minW`, `minH` 1, as the tray's menu: one not given is the app window's 720 by 520 on Windows), so it is its
+/// card's.
+pub fn recorder_window_spec(f : RecorderFrame) -> String {
+  let n = fn(v : Double) { v.to_string() }
+  "{\"what\":\"" + recorder_window_what + "\",\"role\":\"meeting-recorder\",\"title\":\"Meeting recorder\",\"panel\":true,\"borderless\":true,\"clear\":true,\"noActivate\":true,\"level\":\"floating\",\"ignoresMouseEvents\":false,\"minW\":1,\"minH\":1,\"x\":" + n(f.x) + ",\"y\":" + n(f.y) + ",\"w\":" + n(f.w) + ",\"h\":" + n(f.h) + "}"
+}
+
+///|
+/// The recorder's own window.
+pub struct RecorderWindow {
+  model : comma_app_state::AppModel
+  ports : RecorderWindowPorts
+  // the window (0 none open)
+  pub mut wid : Int
+  // which opening it is (each its own, 0 while none is open), and how many there have been
+  mut opening : Int
+  mut openings : Int
+  // its tree's root while it is open (its timers run on it)
+  mut root : Option[view::View]
+  // its window could not be opened: the app's window offers a meeting from then on
+  mut broken : Bool
+  // the system closed it: the app's window offers a meeting till nothing is recorded or offered
+  mut dismissed : Bool
+  // the card's anchor on the screen: its middle; None till it first opens
+  pub mut center : Option[(Double, Double)]
+  // the card's size as last told (418 by 112 before (meeting-recorder-window.ts)), and the size the window is made for
+  mut card : (Double, Double)
+  mut fitted : (Double, Double)
+  mut told : Bool
+  pub mut menu : RecorderMenu
+  // the open menu's size once known
+  mut menu_laid : Option[(Double, Double)]
+  // where the card lies in the window, for its menu
+  lies : signals::Signal[view::Lies]
+  mut dragging : Bool
+  mut stop_motion : () -> Unit
+  mut stop_settle : () -> Unit
+  // the work area last kept to (the next opening's while no window is open)
+  mut area : (Double, Double, Double, Double)
+  // the state last seen (only its change puts the window back onto its screen)
+  mut seen : (comma_app_state::MeetingRecorder, Bool)
+}
+
+///|
+/// The window for `model`'s recorder, made with `ports`; not yet following it (`follow`).
+pub fn RecorderWindow::new(model : comma_app_state::AppModel, ports : RecorderWindowPorts) -> RecorderWindow {
+  RecorderWindow::{
+    model,
+    ports,
+    wid: 0,
+    opening: 0,
+    openings: 0,
+    root: None,
+    broken: false,
+    dismissed: false,
+    center: None,
+    card: (418.0, 112.0),
+    fitted: (418.0, 112.0),
+    told: false,
+    menu: RecorderMenu::Closed,
+    menu_laid: None,
+    lies: signals::signal(view::Lies::Middle),
+    dragging: false,
+    stop_motion: fn() { () },
+    stop_settle: fn() { () },
+    area: (0.0, 0.0, 0.0, 0.0),
+    seen: (comma_app_state::MeetingRecorder::NotRecording, false),
+  }
+}
+
+///|
+/// Whether it shows now.
+pub fn RecorderWindow::wanted(self : RecorderWindow) -> Bool {
+  signals::untracked(fn() { comma_app_state::recorder_window_shows(self.model.more.meeting.get(), self.model.pref_on("meetingHideRecorder", false)) })
+}
+
+///|
+/// `f` done only while opening `n` is the window's: what a closed window's card or timers say comes to nothing.
+fn RecorderWindow::heard(self : RecorderWindow, n : Int, f : () -> Unit) -> Unit {
+  if n != 0 && n == self.opening {
+    f()
+  }
+}
+
+///|
+/// What the card of the opening now tells and is told.
+pub fn RecorderWindow::side(self : RecorderWindow) -> comma_app::RecorderWindowSide {
+  let n = self.opening
+  comma_app::RecorderWindowSide::{
+    drag: fn(kind : view::DragIs, dx : Double, dy : Double) { self.heard(n, fn() { self.dragged(kind, dx, dy) }) },
+    card: fn(w : Double, h : Double, menu : Bool, menu_laid : Option[(Double, Double)]) { self.heard(n, fn() { self.card_told(w, h, menu, menu_laid) }) },
+    lies: fn() { self.lies.get() },
+  }
+}
+
+///|
+/// The tree of the opening now: the card alone, laid as its menu wants.
+pub fn RecorderWindow::tree(self : RecorderWindow, root : view::View) -> Unit {
+  let n = self.opening
+  self.root = Some(root)
+  let _ = root.owns(fn() { self.heard(n, fn() { self.root = None }) })
+  comma_app::meeting_recorder_window(root, self.model, self.side())
+}
+
+// (the frame for now)
+fn RecorderWindow::frame(self : RecorderWindow, clamp : Bool) -> RecorderFrame {
+  let center = match self.center {
+    Some(c) => c
+    None => (0.0, 0.0)
+  }
+  recorder_window_frame(center, self.fitted, self.menu, self.menu_laid, self.area, clamp)
+}
+
+// (the window made as the frame says, kept on its screen if `clamp`: where it was kept to becomes its anchor)
+fn RecorderWindow::apply(self : RecorderWindow, clamp : Bool) -> Unit {
+  if self.wid == 0 {
+    return
+  }
+  let area = (self.ports.work)(self.wid)
+  if area.2 > 0.0 && area.3 > 0.0 {
+    self.area = area
+  }
+  let f = self.frame(clamp)
+  (self.ports.set_frame)(self.wid, f.x, f.y, f.w, f.h)
+  if clamp {
+    let free = self.frame(false)
+    match self.center {
+      Some((cx, cy)) => self.center = Some((cx + f.x - free.x, cy + f.y - free.y))
+      None => ()
+    }
+  }
+}
+
+// (opened where it was left, or the first time on the screen under the pointer: centered, its card's top 32 down)
+fn RecorderWindow::open(self : RecorderWindow) -> Unit {
+  match self.center {
+    Some(_) => ()
+    None => {
+      let a = (self.ports.work_at_cursor)()
+      self.area = a
+      self.center = Some((a.0 + a.2 / 2.0, a.1 + recorder_first_top + self.card.1 / 2.0))
+    }
+  }
+  self.told = false
+  self.menu = RecorderMenu::Closed
+  self.menu_laid = None
+  self.lies.set(view::Lies::Middle)
+  self.fitted = self.card
+  let f = self.frame(true)
+  let wid = (self.ports.open)(recorder_window_spec(f))
+  if wid <= 0 {
+    hostapi::log("meeting recorder: its window could not be opened; the app's window offers the meeting")
+    self.broken = true
+    comma_app::meeting_window_port.set(false)
+    return
+  }
+  self.wid = wid
+  self.openings += 1
+  self.opening = self.openings
+  self.apply(true)
+}
+
+// (the opening over: its timers stopped, nothing of it heard again)
+fn RecorderWindow::ended(self : RecorderWindow) -> Unit {
+  (self.stop_motion)()
+  self.stop_motion = fn() { () }
+  (self.stop_settle)()
+  self.stop_settle = fn() { () }
+  self.dragging = false
+  self.opening = 0
+  self.wid = 0
+  self.root = None
+}
+
+// (closed: what it showed goes with it)
+fn RecorderWindow::close(self : RecorderWindow) -> Unit {
+  if self.wid != 0 {
+    (self.ports.close)(self.wid)
+  }
+  self.ended()
+}
+
+///|
+/// The system closed window `wid`: if it is this one, the opening is over and the app's window offers a meeting till
+/// nothing is recorded or offered (Quick Chat's `handle_external_close`).
+pub fn RecorderWindow::host_closed(self : RecorderWindow, wid : Int) -> Unit {
+  if wid == 0 || wid != self.wid {
+    return
+  }
+  self.ended()
+  self.dismissed = true
+  comma_app::meeting_window_port.set(false)
+}
+
+///|
+/// The recorder's state or the setting changed: open or close it; open, back onto its screen.
+pub fn RecorderWindow::state_changed(self : RecorderWindow) -> Unit {
+  let now = signals::untracked(fn() { (self.model.more.meeting.get(), self.model.pref_on("meetingHideRecorder", false)) })
+  if self.broken {
+    return
+  }
+  if self.dismissed {
+    if now.0 != comma_app_state::MeetingRecorder::NotRecording {
+      self.seen = now
+      return
+    }
+    self.dismissed = false
+    comma_app::meeting_window_port.set(true)
+  }
+  if self.wanted() {
+    if self.wid == 0 {
+      self.open()
+    } else if now != self.seen && !self.dragging {
+      self.apply(true)
+    }
+  } else {
+    self.close()
+  }
+  self.seen = now
+}
+
+// (the card's size for the window, whether a menu of it is open, and that menu's size once known)
+fn RecorderWindow::card_told(self : RecorderWindow, w : Double, h : Double, menu_open : Bool, menu_laid : Option[(Double, Double)]) -> Unit {
+  if self.wid == 0 || w <= 0.0 || h <= 0.0 {
+    return
+  }
+  self.card = (w, h)
+  self.menu_laid = if menu_open { menu_laid } else { None }
+  let menu = if !menu_open {
+    RecorderMenu::Closed
+  } else if self.menu != RecorderMenu::Closed {
+    self.menu
+  } else {
+    let cy = match self.center {
+      Some((_, y)) => y
+      None => 0.0
+    }
+    recorder_menu_side(cy, h, self.area)
+  }
+  if menu != self.menu {
+    self.menu = menu
+    self.lies.set(match menu {
+      RecorderMenu::Below => view::Lies::Start
+      RecorderMenu::Above => view::Lies::End
+      RecorderMenu::Closed => view::Lies::Middle
+    })
+  }
+  // (bigger at once; smaller once the card has kept its size a while, never smaller than the card on its way)
+  let (fw, fh) = self.fitted
+  if !self.told {
+    self.told = true
+    self.fitted = (w, h)
+  } else {
+    self.fitted = (if w > fw { w } else { fw }, if h > fh { h } else { fh })
+    if w < self.fitted.0 || h < self.fitted.1 {
+      (self.stop_settle)()
+      self.stop_settle = match self.root {
+        Some(r) => {
+          let n = self.opening
+          ui::after(r, recorder_settle_ms, fn() {
+            self.heard(n, fn() {
+              self.stop_settle = fn() { () }
+              self.fitted = self.card
+              self.apply(!self.dragging)
+            })
+          })
+        }
+        None => {
+          self.fitted = (w, h)
+          fn() { () }
+        }
+      }
+    }
+  }
+  self.apply(!self.dragging)
+}
+
+// (a press on the card moved by `(dx, dy)` from where it was pressed: the window with it; let go, back onto its screen
+// over 180 ms (at once while motion is reduced))
+fn RecorderWindow::dragged(self : RecorderWindow, kind : view::DragIs, dx : Double, dy : Double) -> Unit {
+  if self.wid == 0 {
+    return
+  }
+  match kind {
+    view::DragIs::Down => {
+      (self.stop_motion)()
+      self.stop_motion = fn() { () }
+      self.dragging = true
+    }
+    view::DragIs::Moved => {
+      if !self.dragging {
+        return
+      }
+      match self.center {
+        Some((cx, cy)) => self.center = Some((cx + dx, cy + dy))
+        None => ()
+      }
+      self.apply(false)
+    }
+    view::DragIs::Up | view::DragIs::Off => {
+      if !self.dragging {
+        return
+      }
+      self.dragging = false
+      let from = self.frame(false)
+      let to = self.frame(true)
+      if (self.ports.reduced_motion)() || (from.x == to.x && from.y == to.y) {
+        self.apply(true)
+        return
+      }
+      let (cx, cy) = match self.center {
+        Some(c) => c
+        None => (0.0, 0.0)
+      }
+      let (tx, ty) = (cx + to.x - from.x, cy + to.y - from.y)
+      self.rebound(cx, cy, tx, ty, 0.0)
+    }
+  }
+}
+
+// (one step of the way back: cubic out, a frame's time each)
+fn RecorderWindow::rebound(self : RecorderWindow, fx : Double, fy : Double, tx : Double, ty : Double, ran : Double) -> Unit {
+  let p = if ran >= recorder_rebound_ms { 1.0 } else { ran / recorder_rebound_ms }
+  let q = 1.0 - p
+  let e = 1.0 - q * q * q
+  self.center = Some((fx + (tx - fx) * e, fy + (ty - fy) * e))
+  self.apply(p >= 1.0)
+  if p >= 1.0 {
+    self.stop_motion = fn() { () }
+    return
+  }
+  self.stop_motion = match self.root {
+    Some(r) => {
+      let n = self.opening
+      ui::after(r, recorder_rebound_step_ms, fn() { self.heard(n, fn() { self.rebound(fx, fy, tx, ty, ran + recorder_rebound_step_ms) }) })
+    }
+    None => {
+      self.center = Some((tx, ty))
+      self.apply(true)
+      fn() { () }
+    }
+  }
+}
+
+///|
+/// Installs the recorder's window: its kind's tree, the app's window told it takes a meeting offered, and following
+/// the recorder's state and the setting from now.
+pub fn install_recorder_window(bridge : comma_bridge::Bridge, ports? : RecorderWindowPorts) -> RecorderWindow {
+  let rw = RecorderWindow::new(bridge.model, match ports {
+    Some(p) => p
+    None => recorder_window_ports()
+  })
+  comma_host::window_kind("meeting-recorder", fn(root : view::View, wid : Int, _what : String) {
+    if wid == rw.wid {
+      rw.tree(root)
+    }
+  })
+  rw.follow()
+  rw
+}
+
+///|
+/// Follows the recorder's state, the setting and the system's closing of its window: the app's window told it takes a
+/// meeting offered.
+pub fn RecorderWindow::follow(self : RecorderWindow) -> Unit {
+  comma_app::meeting_window_port.set(true)
+  (self.ports.when_closed)(fn(wid : Int) { self.host_closed(wid) })
+  let _ = signals::effect(fn() {
+    let _ = self.model.more.meeting.get()
+    let _ = self.model.pref_on("meetingHideRecorder", false)
+    signals::untracked(fn() { self.state_changed() })
+  })
+}

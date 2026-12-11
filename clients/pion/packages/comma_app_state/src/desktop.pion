@@ -8,11 +8,16 @@
 
 ///|
 /// A link the app was opened with: Home, a task (its workspace, group and task ids), a Mini App's link token. A
-/// navigation hint only: the server authorizes what it names.
+/// navigation hint only: the server authorizes what it names; none sends or grants anything on its own.
 #derive(Eq, Debug)
 pub enum AppLink {
   LinkHome
   LinkTask(String, String, String)
+  // A task in the Inbox (`<scheme>://task/<workspace>/<group>/<conversation>`, launcher-link.ts): the Inbox with it
+  // open.
+  LinkInbox(String, String, String)
+  // Words for Home's Router composer (`<scheme>://home/compose?text=…`, launcher-link.ts), never sent by the link.
+  LinkCompose(String)
   LinkMiniApp(String)
   // A channel's connect flow came back (`<scheme>://<telegram|linear>/return`, channel-return.ts): Settings ›
   // Channels, which reads the canonical binding.
@@ -31,6 +36,8 @@ pub fn AppLink::route(self : AppLink, view~ : TasksView = TasksView::Board) -> R
   match self {
     AppLink::LinkHome => Route::Home
     AppLink::LinkTask(_, _, task) => Route::Tasks(view, None, Some(task))
+    AppLink::LinkInbox(_, _, conv) => Route::InboxOpen(conv)
+    AppLink::LinkCompose(_) => Route::Home
     AppLink::LinkMiniApp(_) => Route::Place(Nav::Apps)
     // (these open over the page shown: `AppModel::open_link`)
     AppLink::LinkChannelReturn(_) | AppLink::LinkBillingReturn(_) | AppLink::LinkAuthorizationReturn => Route::Home
@@ -50,6 +57,36 @@ fn safe_id(s : String) -> Bool {
     }
   }
   true
+}
+
+// (launcher-link.ts `id`: 1 to 128 of `A-Z a-z 0-9 _ -`)
+fn launcher_id(s : String) -> Bool {
+  if s.length() == 0 || s.length() > 128 {
+    return false
+  }
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    let ok = (c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A) || c == 0x5F || c == 0x2D
+    if !ok {
+      return false
+    }
+  }
+  true
+}
+
+// (launcher-link.ts LAUNCHER_COMPOSE_MAX_CHARS: the most code points a compose link's text may have)
+let launcher_compose_max : Int = 8000
+
+// (`[...text].length`: code points, each UTF-8 byte that does not go on one before it)
+fn code_points(s : String) -> Int {
+  let mut n = 0
+  for i in 0..<s.length() {
+    let b = s.code_unit_at(i)
+    if b < 0x80 || b >= 0xC0 {
+      n = n + 1
+    }
+  }
+  n
 }
 
 // (mini-app-link.ts linkToken: 43 of `A-Z a-z 0-9 _ -`)
@@ -121,29 +158,31 @@ pub fn parse_app_link(url : String, scheme : String) -> Option[AppLink] {
     Some(p) => if p == "" { "" } else { "/" + p }
     None => ""
   }
+  // (its parameters as URLSearchParams reads them: names and values form-decoded, an empty piece skipped, a name
+  // repeated kept as many times)
   let params : Array[(String, String)] = []
   match query {
-    Some(q) =>
-    if q != "" {
+    Some(q) => {
       for part in q.split("&") {
-        let (k, v) = cut_at(part.to_string(), 0x3D)
-        for p in params {
-          if p.0 == k {
-            return None
-          }
+        let piece = part.to_string()
+        if piece != "" {
+          let (k, v) = cut_at(piece, 0x3D)
+          params.push((percent_decode(k, true), percent_decode(v.unwrap_or(""), true)))
         }
-        params.push((k, v.unwrap_or("")))
       }
     }
     None => ()
   }
+  // (launcher-link.ts `only`: each name once, and each of `names`)
   let only = fn(names : Array[String]) -> Bool {
-    if params.length() != names.length() {
-      return false
-    }
-    for p in params {
-      if !names.contains(p.0) {
+    for i in 0..<params.length() {
+      if !names.contains(params[i].0) {
         return false
+      }
+      for j in 0..<i {
+        if params[j].0 == params[i].0 {
+          return false
+        }
       }
     }
     true
@@ -156,14 +195,42 @@ pub fn parse_app_link(url : String, scheme : String) -> Option[AppLink] {
     }
     ""
   }
+  // (the launcher's links take a path with one `/` at its end as without it)
+  let bare = if path.length() > 1 && path.ends_with("/") { path.slice(0, path.length() - 1) } else { path }
+  let has = fn(k : String) -> Bool {
+    for p in params {
+      if p.0 == k {
+        return true
+      }
+    }
+    false
+  }
   if same_ci(host, "home") && path == "" && only([]) {
     return Some(AppLink::LinkHome)
   }
-  if same_ci(host, "task") && path == "" && only(["workspace", "group", "task"]) {
+  // (Home's composer given words: their text there, at most 8000 code points and not only white space; `entry`
+  // says where they were written and is left to the send, which Pion does not mark)
+  if same_ci(host, "home") && bare == "/compose" && only(["text", "entry"]) {
+    let text = param("text")
+    if js_trim(text) == "" || code_points(text) > launcher_compose_max || (has("entry") && param("entry") != "raycast") {
+      return None
+    }
+    return Some(AppLink::LinkCompose(text))
+  }
+  // (a task by its query: the first of each of its three ids, other parameters let be as task-link.ts does)
+  if same_ci(host, "task") && path == "" && query.is_some() {
     let (w, g, t) = (param("workspace"), param("group"), param("task"))
     return if safe_id(w) && safe_id(g) && safe_id(t) { Some(AppLink::LinkTask(w, g, t)) } else { None }
   }
-  if same_ci(host, "apps") && path.starts_with("/link/") && only([]) {
+  // (a task by its path, the launcher's: no parameters)
+  if same_ci(host, "task") && bare != "" && only([]) {
+    let ids : Array[String] = []
+    for x in bare.slice(1, bare.length()).split("/") {
+      ids.push(x.to_string())
+    }
+    return if ids.length() == 3 && launcher_id(ids[0]) && launcher_id(ids[1]) && launcher_id(ids[2]) { Some(AppLink::LinkInbox(ids[0], ids[1], ids[2])) } else { None }
+  }
+  if same_ci(host, "apps") && path.starts_with("/link/") && (query.is_none() || query == Some("")) {
     let token = path.slice(6, path.length())
     return if link_token(token) { Some(AppLink::LinkMiniApp(token)) } else { None }
   }
@@ -295,7 +362,7 @@ pub enum UpdateView {
 }
 
 ///|
-/// The tasks of `after` that need review and did not in `before` (new, or moved there): one system notification each.
+/// The tasks of `after` that need review and did not in `before` (new, or moved there): each unread in the Inbox.
 pub fn review_arrivals(before : Array[TaskItem], after : Array[TaskItem]) -> Array[TaskItem] {
   let out : Array[TaskItem] = []
   for t in after {

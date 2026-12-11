@@ -84,8 +84,9 @@ fn mst_streamed(bs : Array[StreamBlock]) -> Array[markdown::Block] {
   out
 }
 
+// (the whole source read at once, as the stream reads a message: the chat's rules)
 fn mst_whole(src : String) -> String {
-  mst_said(markdown::parse_document(src, comma_ui::markdown_options()).blocks)
+  mst_said(comma_ui::parse_chat_markdown(src).blocks)
 }
 
 // (`src` in chunks of `step` bytes: the stream's blocks at each against the whole source's)
@@ -105,6 +106,7 @@ let mst_pieces : Array[String] = [
   "```py\n", "```\n", "~~~\n", "  ```\n", "x = a[1]: 2\n", "> quote\n", "lazy\n", "| a | b |\n", "|---|---|\n", "| 1 | [r] |\n", "---\n", "===\n", "***\n",
   "[r]: https://e.com/a_b \"T \\\" & t\"\n", "see [r] and [R][] and [other]\n", "[other]: <x y>\n", "<div>\n", "</div>\n", "<!-- note\n", "-->\n", "<pre>\n", "</pre>\n",
   "* star\n", "10) ten\n", "- [x] done\n", "> - in quote\n", "\t tab\n", "1\n", "-\n", "text\r\n", "- ```\n", "中文段落\n", "[r]: /second\n",
+  "```\n```\n", "~~~https://example.org/info\n", "> ```\n", "> x = 1\n",
 ]
 
 test "a reply streaming in: at every chunk its blocks are the whole source's, for sources of every kind of line" {
@@ -119,6 +121,30 @@ test "a reply streaming in: at every chunk its blocks are the whole source's, fo
       sb.write_string(mst_pieces[next(mst_pieces.length())])
     }
     mst_follows("source \{i}", sb.to_string(), 1 + next(9))
+  }
+}
+
+// React: MarkdownStream.test.tsx:2675 "renders each label in bold through streaming completion" (Chinese bold labels,
+// as comma_protocol's retired IncrementalMarkdown tested them)
+test "a reply streaming in: Chinese bold labels ending in a full-width colon are bold at every chunk" {
+  let src = "- **做什么：**它是模型。\n- **和普通大模型有什么不同：**它返回结构化结果。\n- **为什么引人关注：**主打速度和成本。\n- **怎么用：**发布说明。\n"
+  mst_follows("bold labels", src, 1)
+  let said = mst_said(mst_streamed(MarkdownStream::new().blocks(src)))
+  for label in ["做什么：", "和普通大模型有什么不同：", "为什么引人关注：", "怎么用："] {
+    debug_assert(said.contains("st(t<" + label + ">)"), "bold: " + label + " in " + said)
+  }
+  debug_assert(!said.contains("**"), "no ** left: " + said)
+}
+
+test "a reply streaming in: letters after an address's given-back punctuation join the address, as read whole" {
+  for parts in [["https://x.test/a?", "q"], ["https://x.test/a,", "more"], ["见 https://x.test/a.", "b"], ["lin@example.org.", "uk"]] {
+    let s = MarkdownStream::new()
+    let mut src = ""
+    for p in parts {
+      src = src + p
+      let got = mst_said(mst_streamed(s.blocks(src)))
+      debug_assert(got == mst_whole(src), "\{src}:\n--- streamed\n\{got}\n--- whole\n\{mst_whole(src)}")
+    }
   }
 }
 
@@ -275,7 +301,7 @@ test "in-place streaming updates prose and code blocks without remounting views,
   debug_assert(streamed == at_once, "in-place streamed prose+code matches at-once:\n\{streamed.join("\n")}\n---\n\{at_once.join("\n")}")
 }
 
-test "Cycle 17 parity: O(delta) MarkdownStream::feed fast paths for open fences and plain prose match parse_document byte-for-byte" {
+test "Cycle 17 parity: O(delta) MarkdownStream::feed fast paths for open fences and plain prose match the whole source byte-for-byte" {
   // 1. Plain prose O(delta) fast path (ASCII + valid UTF-8 CJK) reads strictly O(delta) bytes and handles inline/space fallbacks.
   let sp = MarkdownStream::new()
   let mut psrc = "Streaming plain prose"
@@ -289,7 +315,7 @@ test "Cycle 17 parity: O(delta) MarkdownStream::feed fast paths for open fences 
     debug_assert(mst_said(mst_streamed(sp.blocks(psrc))) == mst_whole(psrc), "plain prose O(delta) matches: \{psrc}")
   }
   debug_assert(sp.read - read0 == delta_bytes, "plain prose fast path scanned strictly delta bytes: got \{sp.read - read0} want \{delta_bytes}")
-  // Trailing space + inline markdown fallback still matches parse_document verbatim.
+  // Trailing space + inline markdown fallback still matches the whole source verbatim.
   for d in [" ", "then **bold**", " and `code`", " and [ok](https://example.com)."] {
     psrc = psrc + d
     debug_assert(mst_said(mst_streamed(sp.blocks(psrc))) == mst_whole(psrc), "prose fallback matches: \{psrc}")

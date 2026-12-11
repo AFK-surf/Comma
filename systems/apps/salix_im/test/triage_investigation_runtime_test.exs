@@ -373,13 +373,10 @@ defmodule SalixIM.TriageInvestigationRuntimeTest do
     SalixIM.TestSupport.Fleet.stop_all!()
     SalixAgent.TestSupport.stop_all_agents()
 
-    port =
-      SalixIM.TestSupport.BanditServer.start!(fn port ->
-        {Bandit, plug: SlackHTTP, port: port}
-      end)
+    base_url = SalixIM.TestSupport.BanditServer.serve_shared_plug!(SlackHTTP)
 
     overrides = [
-      {:salix_im, :slack_api_base_url, "http://127.0.0.1:#{port}/api"},
+      {:salix_im, :slack_api_base_url, base_url <> "/api"},
       {:salix_im, :conversation_delivery_lease_ms, 200},
       {:salix_im, :conversation_delivery_retry_backoff_ms, 100},
       {:salix_store, :s3_backend, SalixStore.S3.Fake},
@@ -387,7 +384,7 @@ defmodule SalixIM.TriageInvestigationRuntimeTest do
       {:salix_im, :agent_delivery_mod, Ports},
       {:salix_agent, :conversation_source_mod, Source},
       {:salix_im, :triage_delegation_mod, Ports},
-      {:salix_im, :slack_triage_clickhouse_reader_mod, Ports},
+      {:salix_im, :slack_message_mirror_reader_mod, Ports},
       {:salix_im, :slack_triage_reply_delivery_mod, Ports},
       {:salix_im, :conversation_placement, SalixIM.ConversationPlacement.LocalFleet}
     ]
@@ -1144,7 +1141,7 @@ defmodule SalixIM.TriageInvestigationRuntimeTest do
     # Default Ports does not export history/2, so channel_context is omitted.
     refute Map.has_key?(read_source!(f), "channel_context")
 
-    SystemsRuntime.put_env(:salix_im, :slack_triage_clickhouse_reader_mod, HistoryPorts)
+    SystemsRuntime.put_env(:salix_im, :slack_message_mirror_reader_mod, HistoryPorts)
     long_text = String.duplicate("企业版额度", 40)
 
     before_messages = [
@@ -1330,7 +1327,7 @@ defmodule SalixIM.TriageInvestigationRuntimeTest do
 
   test "internal.triage.read_source degrades gracefully on one-sided or full channel history failure" do
     f = fixture!()
-    SystemsRuntime.put_env(:salix_im, :slack_triage_clickhouse_reader_mod, HistoryPorts)
+    SystemsRuntime.put_env(:salix_im, :slack_message_mirror_reader_mod, HistoryPorts)
 
     # One-sided failure: before succeeds, after fails -> still returns before + empty after
     Agent.update(Ports, fn state ->

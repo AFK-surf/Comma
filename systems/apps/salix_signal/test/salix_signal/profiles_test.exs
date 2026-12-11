@@ -1,15 +1,9 @@
 defmodule SalixSignal.ProfilesTest do
   # Setting and reading profiles (CRS-08 sections 5 to 8) against the fake
-  # chat service and a fake CDN 0 written from CRS-08, and the CRS-08 vectors
-  # profile-key-version-and-commitment.json and
-  # expiring-profile-key-credential.json (test/fixtures/crs/CRS-08).
-  use SystemsClock.Case, async: true
-
-  # Upper bounds on a loaded machine, not expectations: a TLS connect and
-  # upgrade (the chat client's own connect timeout is 10 s), and any other
-  # wait for a message or a task.
-  @connect_ms 30_000
-  @wait_ms 30_000
+  # chat service and a fake CDN 0 written from CRS-08. The credential test
+  # uses the expiring-profile-key-credential.json vectors.
+  use SystemsClock.Case, async: false
+  use SystemsClock.Test, scope: ["Elixir.SalixSignal", "Elixir.ThousandIsland", "Elixir.Bandit"]
 
   alias SalixSignal.Profiles
   alias SalixSignal.Service.{Chat, Credentials}
@@ -54,8 +48,8 @@ defmodule SalixSignal.ProfilesTest do
          credentials: Credentials.device(@aci, 1, "pw")}
       )
 
-    assert_receive {:signal_chat, ^chat, {:connected, _}}, @connect_ms
-    assert_receive {:fake_chat, :connected, socket}, @connect_ms
+    settle_receive({:signal_chat, ^chat, {:connected, _}})
+    settle_receive({:fake_chat, :connected, socket})
 
     %{
       chat: chat,
@@ -69,7 +63,7 @@ defmodule SalixSignal.ProfilesTest do
   end
 
   defp next_request(socket) do
-    assert_receive {:fake_chat, :frame, ^socket, %Frame.Request{} = request}, @wait_ms
+    settle_receive({:fake_chat, :frame, ^socket, %Frame.Request{} = request})
     request
   end
 

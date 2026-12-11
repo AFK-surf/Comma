@@ -21,7 +21,7 @@ describe("Comma web release API binding", () => {
     "ignores and removes a stale local API override in the %s artifact",
     async (flavor, expectedApiBaseUrl) => {
       vi.stubEnv("COMMA_BUILD_FLAVOR", flavor);
-      vi.stubEnv("COMMA_API_BASE_URL", "http://127.0.0.1:4300");
+      vi.stubEnv("COMMA_API_BASE_URL", "https://stale-override.example.test");
       vi.resetModules();
 
       const webConfig = (await import("../vite.config")).default;
@@ -50,7 +50,9 @@ describe("Comma web release API binding", () => {
           },
         });
 
-        const values = new Map([["comma.apiBaseUrl", "http://127.0.0.1:4300"]]);
+        const values = new Map([
+          ["comma.apiBaseUrl", "https://stale-override.example.test"],
+        ]);
         vi.stubGlobal("localStorage", {
           getItem: (key: string) => values.get(key) ?? null,
           removeItem: (key: string) => values.delete(key),

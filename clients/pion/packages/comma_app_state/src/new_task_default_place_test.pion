@@ -1,0 +1,40 @@
+// The New task window opened with nothing kept for the workspace (NewStationTaskDialog.tsx :1393-1397, :1180-1183):
+// it waits for the account's machines, then goes to the first station reached, else the cloud; a Team Workspace's to
+// the cloud. "Reached" is a station the roster says online on a host with the mesh: one the roster says online that
+// cannot be reached after all is taken (a known gap, until this app has the desktop's per-station link). Made-up ids.
+
+fn ntd_open() -> AppModel {
+  let m = nt_model()
+  let _ = m.dispatch(AppAction::OpenNewTask)
+  let _ = m.dispatch(AppAction::NewTaskType("Run"))
+  let _ = m.dispatch(AppAction::NewTaskRestore("", ""))
+  m
+}
+
+test "new task default place D1: nothing kept waits for the machines, and nothing is made meanwhile" {
+  let m = ntd_open()
+  debug_assert(m.new_task_kept.get() == Some(NewTaskKept::KeptNothing) && m.new_task_place_now() == NewTaskPlaceNow::PlaceWaiting, "D1 waiting")
+  debug_assert(m.dispatch(AppAction::NewTaskSubmit) == [], "D1 nothing made")
+}
+
+test "new task default place D2-D3: the first station reached, in the roster's order; none reached, the cloud" {
+  let m = ntd_open()
+  let _ = m.dispatch(AppAction::NewTaskPlacesKnown(Some([("st_off", false), ("st_lab", true), ("st_mini", true)]), false))
+  debug_assert(m.new_task_place_now() == NewTaskPlaceNow::PlaceReady(NewTaskTarget::TargetComputer("st_lab")) && m.new_task_kept.get() is None, "D2 the first reached")
+  let m2 = ntd_open()
+  let _ = m2.dispatch(AppAction::NewTaskPlacesKnown(Some([("st_off", false)]), false))
+  debug_assert(m2.new_task_place_now() == NewTaskPlaceNow::PlaceReady(NewTaskTarget::TargetCloud), "D3 none reached: the cloud")
+}
+
+test "new task default place D4: a Team Workspace's window goes to the cloud" {
+  let m = ntd_open()
+  m.workspace_team.set(true)
+  let _ = m.dispatch(AppAction::NewTaskPlacesKnown(Some([("st_lab", true)]), false))
+  debug_assert(m.new_task_place_now() == NewTaskPlaceNow::PlaceReady(NewTaskTarget::TargetCloud), "D4 the cloud")
+}
+
+test "new task default place D5 (known gap): a station the roster says online is taken, though it may not be reached" {
+  let m = ntd_open()
+  let _ = m.dispatch(AppAction::NewTaskPlacesKnown(Some([("st_unlinked", true)]), false))
+  debug_assert(m.new_task_place_now() == NewTaskPlaceNow::PlaceReady(NewTaskTarget::TargetComputer("st_unlinked")), "D5 taken; its runs then say it cannot be reached")
+}

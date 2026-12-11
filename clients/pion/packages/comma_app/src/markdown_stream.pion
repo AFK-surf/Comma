@@ -390,7 +390,7 @@ fn defs_source(defs : Array[(String, markdown::LinkDef)]) -> String {
 fn MarkdownStream::blocks_of(self : MarkdownStream, src : String, number : Option[Int64]) -> Array[(Bool, markdown::Block)] {
   self.read = self.read + src.length()
   let out : Array[(Bool, markdown::Block)] = []
-  for i, b in markdown::parse_document(src, comma_ui::markdown_options()).blocks {
+  for i, b in comma_ui::parse_chat_markdown(src).blocks {
     match b {
       markdown::Block::List(start, tight, items) => {
         let within = i == 0 && number is Some(_)
@@ -596,7 +596,9 @@ fn MarkdownStream::arm_fast_paths(self : MarkdownStream) -> Unit {
         }
       }
     }
-    markdown::Block::Paragraph(inlines) if inlines.length() >= 1 => {
+    // (never after a link in the paragraph: a bare address gives back its trailing `?`, `,` or `.` as text, and the
+    // next letters take it back into the address (`https://x.test/a?` then `q`))
+    markdown::Block::Paragraph(inlines) if inlines.length() >= 1 && inlines_plain_live(inlines) => {
       match inlines[inlines.length() - 1] {
         markdown::Inline::Text(prev_txt) if prev_txt.length() > 0 => {
           let start = n - prev_txt.length()
@@ -1183,7 +1185,7 @@ fn static_md_blocks(src : String) -> Array[(Bool, markdown::Block)] {
       None => ()
     }
   }
-  let parsed = markdown::parse_document(src, comma_ui::markdown_options()).blocks
+  let parsed = comma_ui::parse_chat_markdown(src).blocks
   let out : Array[(Bool, markdown::Block)] = Array::with_capacity(parsed.length())
   for b in parsed {
     match b {

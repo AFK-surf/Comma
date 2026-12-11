@@ -10,6 +10,7 @@ import {
   type TimerData,
 } from "@comma/chat-contract/dynamic-ui-cards";
 import { dynamicUiDocument } from "@comma/chat-contract/dynamic-ui-runtime";
+import { uiClock } from "@comma/ui/clock";
 import { Button } from "@comma/ui/components/Button";
 import { cardBrandIcons, cardCopy, cardIconMarkup, cardTokenProbe } from "./cardHost";
 
@@ -236,7 +237,9 @@ export const Table = gallery("table", [
 
 /** A countdown that really runs: the deadline is set when the story mounts. */
 const LiveTimer = ({ data, seconds }: { data: TimerData; seconds: number }) => {
-  const [endsAt] = useState(() => new Date(Date.now() + seconds * 1000).toISOString());
+  const [endsAt] = useState(() =>
+    new Date(uiClock.now() + seconds * 1000).toISOString()
+  );
   const [live] = useState(() => ({ ...data, endsAt }));
   return <RuntimeCard data={live} kind="timer" variant="countdown" />;
 };

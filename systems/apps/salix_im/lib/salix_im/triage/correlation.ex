@@ -17,7 +17,8 @@ defmodule SalixIM.Triage.Correlation do
   model" section.
   """
 
-  alias SalixIM.Triage.{CanonicalJSON, Ledger}
+  alias SalixIM.Triage.Ledger
+  alias SalixIM.CanonicalJSON
   alias SalixStore.{CasRecord, ULID}
 
   @binding_schema "comma.triage-run-correlation-binding.v1"

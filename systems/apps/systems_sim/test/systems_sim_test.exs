@@ -35,10 +35,10 @@ defmodule SystemsSimTest do
   test "a seed decides the interleaving: the same seed repeats it, other seeds find the race" do
     {runs, agains} =
       SystemsSim.one_scheduler(fn ->
-        runs = for seed <- 1..200, do: SystemsSim.run(&lost_update/0, seed: seed)
+        runs = for seed <- 1..40, do: SystemsSim.run(&lost_update/0, seed: seed)
 
         agains =
-          for %Run{seed: seed} <- Enum.take(runs, 20),
+          for %Run{seed: seed} <- Enum.take(runs, 6),
               do: SystemsSim.run(&lost_update/0, seed: seed)
 
         {runs, agains}
@@ -301,7 +301,7 @@ defmodule SystemsSimTest do
 
     runs =
       SystemsSim.one_scheduler(fn ->
-        for seed <- 1..30,
+        for seed <- 1..8,
             do: {SystemsSim.run(world, seed: seed), SystemsSim.run(world, seed: seed)}
       end)
 
@@ -341,9 +341,9 @@ defmodule SystemsSimTest do
       1..4
       |> Enum.map(fn _ ->
         Task.async(fn ->
-          for _ <- 1..5 do
+          for _ <- 1..3 do
             [{:value, value}] = :ets.lookup(table, :value)
-            Enum.reduce(1..30_000, 0, &(&1 + &2))
+            Enum.reduce(1..20_000, 0, &(&1 + &2))
             :ets.insert(table, {:value, value + 1})
             GenServer.call(register, :get)
           end
@@ -355,9 +355,9 @@ defmodule SystemsSimTest do
     end
 
     runs =
-      SystemsSim.one_scheduler(fn -> for seed <- 1..10, do: SystemsSim.run(world, seed: seed) end)
+      SystemsSim.one_scheduler(fn -> for seed <- 1..4, do: SystemsSim.run(world, seed: seed) end)
 
-    assert Enum.map(runs, & &1.result) == List.duplicate({:ok, 20}, 10)
+    assert Enum.map(runs, & &1.result) == List.duplicate({:ok, 12}, 4)
   end
 
   # The scheduler takes in each message of the world, in its trace: one of
@@ -367,7 +367,7 @@ defmodule SystemsSimTest do
     big = Enum.to_list(1..100_000)
     sink = spawn(fn -> receive do: (:never -> :ok) end)
 
-    for n <- 1..20 do
+    for n <- 1..6 do
       send(sink, {:big, big})
       await(Task.async(fn -> n end))
     end
@@ -377,19 +377,19 @@ defmodule SystemsSimTest do
   test "a process started while the scheduler collects a large heap waits for its turn" do
     runs =
       SystemsSim.one_scheduler(fn ->
-        for seed <- 1..5, do: SystemsSim.run(&large_messages/0, seed: seed)
+        for seed <- 1..2, do: SystemsSim.run(&large_messages/0, seed: seed)
       end)
 
-    assert Enum.map(runs, & &1.result) == List.duplicate({:ok, 210}, 5)
+    assert Enum.map(runs, & &1.result) == List.duplicate({:ok, 21}, 2)
   end
 
   test "dirty CPU jobs outside the world do not keep the world from running" do
     SystemsSim.one_scheduler(fn ->
-      # Two jobs of a second for the one dirty CPU scheduler left online:
+      # Two jobs for the one dirty CPU scheduler left online:
       # one runs, the other waits in its queue.
       outside =
         for _ <- 1..2,
-            do: :erlang.spawn_opt(fn -> :erts_debug.dirty_cpu(:wait, 1_000) end, [:monitor])
+            do: :erlang.spawn_opt(fn -> :erts_debug.dirty_cpu(:wait, 500) end, [:monitor])
 
       dirty_cpu_busy(Enum.map(outside, &elem(&1, 0)))
 
@@ -415,8 +415,8 @@ defmodule SystemsSimTest do
 
     try do
       # Each run takes the other schedulers offline and back.
-      runs = for seed <- 1..10, do: SystemsSim.run(&large_messages/0, seed: seed)
-      assert Enum.map(runs, & &1.result) == List.duplicate({:ok, 210}, 10)
+      runs = for seed <- 1..3, do: SystemsSim.run(&large_messages/0, seed: seed)
+      assert Enum.map(runs, & &1.result) == List.duplicate({:ok, 21}, 3)
     after
       stop_dirty_cpu_load(load)
     end

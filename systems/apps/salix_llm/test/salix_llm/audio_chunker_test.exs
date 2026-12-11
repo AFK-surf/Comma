@@ -19,29 +19,18 @@ defmodule SalixLlm.AudioChunkerTest do
 
     on_exit(fn -> File.rm_rf!(dir) end)
 
-    {_output, 0} =
-      System.cmd(
-        ffmpeg,
-        [
-          "-hide_banner",
-          "-loglevel",
-          "error",
-          "-f",
-          "lavfi",
-          "-i",
-          "anoisesrc=color=white:seed=20260826:duration=2.2:sample_rate=44100",
-          "-ar",
-          "44100",
-          "-ac",
-          "2",
-          "-c:a",
-          "vorbis",
-          "-strict",
-          "experimental",
-          source
-        ],
-        stderr_to_stdout: true
-      )
+    lavfi!(ffmpeg, [
+      "anoisesrc=color=white:seed=20260826:duration=2.2:sample_rate=44100",
+      "-ar",
+      "44100",
+      "-ac",
+      "2",
+      "-c:a",
+      "vorbis",
+      "-strict",
+      "experimental",
+      source
+    ])
 
     source_pcm = decoded_mono_16k_pcm(ffmpeg, source)
     source_sample_count = pcm_sample_count(source_pcm)
@@ -153,21 +142,10 @@ defmodule SalixLlm.AudioChunkerTest do
     on_exit(fn -> File.rm_rf!(dir) end)
 
     # A tone for speech at 0-8.3 s and 9.7-20 s, silence elsewhere, 30 s.
-    {_output, 0} =
-      System.cmd(
-        ffmpeg,
-        [
-          "-hide_banner",
-          "-loglevel",
-          "error",
-          "-f",
-          "lavfi",
-          "-i",
-          "aevalsrc=0.2*sin(2*PI*440*t)*(lt(t\\,8.3)+gte(t\\,9.7)*lt(t\\,20)):s=16000:d=30",
-          source
-        ],
-        stderr_to_stdout: true
-      )
+    lavfi!(ffmpeg, [
+      "aevalsrc=0.2*sin(2*PI*440*t)*(lt(t\\,8.3)+gte(t\\,9.7)*lt(t\\,20)):s=16000:d=30",
+      source
+    ])
 
     assert {:ok, chunks} =
              AudioChunker.with_mp3_chunks(
@@ -221,26 +199,15 @@ defmodule SalixLlm.AudioChunkerTest do
 
     # 10 s quiet meeting chunk (hum ~29, speech body ~114 at 1-8 s with peaks
     # ~417 at 2-3.5 s so p95 >= 180 while p50 < 180).
-    {_output, 0} =
-      System.cmd(
-        ffmpeg,
-        [
-          "-hide_banner",
-          "-loglevel",
-          "error",
-          "-f",
-          "lavfi",
-          "-i",
-          "aevalsrc=sin(2*PI*440*t)*(" <>
-            "0.0014*lt(t\\,1)+" <>
-            "0.0055*gte(t\\,1)*lt(t\\,2)+" <>
-            "0.020*gte(t\\,2)*lt(t\\,3.5)+" <>
-            "0.0055*gte(t\\,3.5)*lt(t\\,8)+" <>
-            "0.0014*gte(t\\,8)):s=16000:d=10",
-          quiet_meeting
-        ],
-        stderr_to_stdout: true
-      )
+    lavfi!(ffmpeg, [
+      "aevalsrc=sin(2*PI*440*t)*(" <>
+        "0.0014*lt(t\\,1)+" <>
+        "0.0055*gte(t\\,1)*lt(t\\,2)+" <>
+        "0.020*gte(t\\,2)*lt(t\\,3.5)+" <>
+        "0.0055*gte(t\\,3.5)*lt(t\\,8)+" <>
+        "0.0014*gte(t\\,8)):s=16000:d=10",
+      quiet_meeting
+    ])
 
     assert {:ok, [quiet]} =
              AudioChunker.with_mp3_chunks(
@@ -258,26 +225,15 @@ defmodule SalixLlm.AudioChunkerTest do
 
     # 8 dB quieter recording (p95 ~167 < 180): no cliff at 180 — adaptive
     # voiced seconds still tracks the full 7 s of quiet speech.
-    {_output, 0} =
-      System.cmd(
-        ffmpeg,
-        [
-          "-hide_banner",
-          "-loglevel",
-          "error",
-          "-f",
-          "lavfi",
-          "-i",
-          "aevalsrc=sin(2*PI*440*t)*(" <>
-            "0.0006*lt(t\\,1)+" <>
-            "0.0025*gte(t\\,1)*lt(t\\,2)+" <>
-            "0.008*gte(t\\,2)*lt(t\\,3.5)+" <>
-            "0.0025*gte(t\\,3.5)*lt(t\\,8)+" <>
-            "0.0006*gte(t\\,8)):s=16000:d=10",
-          quieter_meeting
-        ],
-        stderr_to_stdout: true
-      )
+    lavfi!(ffmpeg, [
+      "aevalsrc=sin(2*PI*440*t)*(" <>
+        "0.0006*lt(t\\,1)+" <>
+        "0.0025*gte(t\\,1)*lt(t\\,2)+" <>
+        "0.008*gte(t\\,2)*lt(t\\,3.5)+" <>
+        "0.0025*gte(t\\,3.5)*lt(t\\,8)+" <>
+        "0.0006*gte(t\\,8)):s=16000:d=10",
+      quieter_meeting
+    ])
 
     assert {:ok, [quieter]} =
              AudioChunker.with_mp3_chunks(
@@ -295,27 +251,16 @@ defmodule SalixLlm.AudioChunkerTest do
     # Non-stationary pink room noise (~60 mean) for 20 s with speech only in
     # 0-6 s: speech_end_seconds stays at ~6 s (never pushed to 20 s by tail
     # pink noise), and adaptive_voiced_seconds does not count the tail noise.
-    {_output, 0} =
-      System.cmd(
-        ffmpeg,
-        [
-          "-hide_banner",
-          "-loglevel",
-          "error",
-          "-f",
-          "lavfi",
-          "-i",
-          "anoisesrc=color=pink:amplitude=0.013:duration=20:sample_rate=16000:seed=1",
-          "-f",
-          "lavfi",
-          "-i",
-          "aevalsrc=0.025*sin(2*PI*440*t)*lt(t\\,6):s=16000:d=20",
-          "-filter_complex",
-          "[0:a][1:a]amix=inputs=2:normalize=0",
-          pink_then_quiet
-        ],
-        stderr_to_stdout: true
-      )
+    lavfi!(ffmpeg, [
+      "anoisesrc=color=pink:amplitude=0.013:duration=20:sample_rate=16000:seed=1",
+      "-f",
+      "lavfi",
+      "-i",
+      "aevalsrc=0.025*sin(2*PI*440*t)*lt(t\\,6):s=16000:d=20",
+      "-filter_complex",
+      "[0:a][1:a]amix=inputs=2:normalize=0",
+      pink_then_quiet
+    ])
 
     assert {:ok, [pink]} =
              AudioChunker.with_mp3_chunks(
@@ -333,27 +278,16 @@ defmodule SalixLlm.AudioChunkerTest do
 
     # Non-stationary brown room noise (~100 mean) for 10 s with one 1.2 s loud
     # event: 2.2 * p10 stays above the brown noise instead of inflating voiced.
-    {_output, 0} =
-      System.cmd(
-        ffmpeg,
-        [
-          "-hide_banner",
-          "-loglevel",
-          "error",
-          "-f",
-          "lavfi",
-          "-i",
-          "anoisesrc=color=brown:amplitude=0.018:duration=10:sample_rate=16000:seed=2",
-          "-f",
-          "lavfi",
-          "-i",
-          "aevalsrc=0.03*sin(2*PI*440*t)*gte(t\\,2)*lt(t\\,3.2):s=16000:d=10",
-          "-filter_complex",
-          "[0:a][1:a]amix=inputs=2:normalize=0",
-          brown_with_event
-        ],
-        stderr_to_stdout: true
-      )
+    lavfi!(ffmpeg, [
+      "anoisesrc=color=brown:amplitude=0.018:duration=10:sample_rate=16000:seed=2",
+      "-f",
+      "lavfi",
+      "-i",
+      "aevalsrc=0.03*sin(2*PI*440*t)*gte(t\\,2)*lt(t\\,3.2):s=16000:d=10",
+      "-filter_complex",
+      "[0:a][1:a]amix=inputs=2:normalize=0",
+      brown_with_event
+    ])
 
     assert {:ok, [brown]} =
              AudioChunker.with_mp3_chunks(
@@ -371,27 +305,16 @@ defmodule SalixLlm.AudioChunkerTest do
 
     # Pink noise 8 s with one 0.6 s door slam stays below 1.0 s on both strict
     # voiced_seconds (so recordings still skip it) and adaptive_voiced_seconds.
-    {_output, 0} =
-      System.cmd(
-        ffmpeg,
-        [
-          "-hide_banner",
-          "-loglevel",
-          "error",
-          "-f",
-          "lavfi",
-          "-i",
-          "anoisesrc=color=pink:amplitude=0.013:duration=8:sample_rate=16000:seed=3",
-          "-f",
-          "lavfi",
-          "-i",
-          "aevalsrc=0.04*sin(2*PI*440*t)*gte(t\\,3)*lt(t\\,3.6):s=16000:d=8",
-          "-filter_complex",
-          "[0:a][1:a]amix=inputs=2:normalize=0",
-          pink_door_slam
-        ],
-        stderr_to_stdout: true
-      )
+    lavfi!(ffmpeg, [
+      "anoisesrc=color=pink:amplitude=0.013:duration=8:sample_rate=16000:seed=3",
+      "-f",
+      "lavfi",
+      "-i",
+      "aevalsrc=0.04*sin(2*PI*440*t)*gte(t\\,3)*lt(t\\,3.6):s=16000:d=8",
+      "-filter_complex",
+      "[0:a][1:a]amix=inputs=2:normalize=0",
+      pink_door_slam
+    ])
 
     assert {:ok, [slam]} =
              AudioChunker.with_mp3_chunks(
@@ -422,29 +345,18 @@ defmodule SalixLlm.AudioChunkerTest do
     source = Path.join(dir, "source.ogg")
     on_exit(fn -> File.rm_rf!(dir) end)
 
-    {_output, 0} =
-      System.cmd(
-        ffmpeg,
-        [
-          "-hide_banner",
-          "-loglevel",
-          "error",
-          "-f",
-          "lavfi",
-          "-i",
-          "anoisesrc=color=white:seed=20260827:duration=2.00127:sample_rate=44100",
-          "-ar",
-          "44100",
-          "-ac",
-          "2",
-          "-c:a",
-          "vorbis",
-          "-strict",
-          "experimental",
-          source
-        ],
-        stderr_to_stdout: true
-      )
+    lavfi!(ffmpeg, [
+      "anoisesrc=color=white:seed=20260827:duration=2.00127:sample_rate=44100",
+      "-ar",
+      "44100",
+      "-ac",
+      "2",
+      "-c:a",
+      "vorbis",
+      "-strict",
+      "experimental",
+      source
+    ])
 
     source_sample_count = ffmpeg |> decoded_mono_16k_pcm(source) |> pcm_sample_count()
     assert source_sample_count == 32_020
@@ -552,49 +464,27 @@ defmodule SalixLlm.AudioChunkerTest do
     padded_duration_ffprobe = Path.join(fixture_dir, "ffprobe")
     on_exit(fn -> File.rm_rf!(fixture_dir) end)
 
-    {_output, 0} =
-      System.cmd(
-        ffmpeg,
-        [
-          "-hide_banner",
-          "-loglevel",
-          "error",
-          "-f",
-          "lavfi",
-          "-i",
-          "sine=frequency=880:duration=2.2",
-          "-c:a",
-          "libopus",
-          source
-        ],
-        stderr_to_stdout: true
-      )
+    lavfi!(ffmpeg, [
+      "sine=frequency=880:duration=2.2",
+      "-c:a",
+      "libopus",
+      source
+    ])
 
-    {_output, 0} =
-      System.cmd(
-        ffmpeg,
-        [
-          "-hide_banner",
-          "-loglevel",
-          "error",
-          "-f",
-          "lavfi",
-          "-i",
-          # A per-chunk 100ms allowance would accept this 0.92s payload for
-          # every full slice and accumulate the gap across a batch.
-          "sine=frequency=440:duration=0.92",
-          "-ac",
-          "1",
-          "-ar",
-          "16000",
-          "-c:a",
-          "libmp3lame",
-          "-b:a",
-          "32k",
-          truncated_chunk
-        ],
-        stderr_to_stdout: true
-      )
+    lavfi!(ffmpeg, [
+      # A per-chunk 100ms allowance would accept this 0.92s payload for
+      # every full slice and accumulate the gap across a batch.
+      "sine=frequency=440:duration=0.92",
+      "-ac",
+      "1",
+      "-ar",
+      "16000",
+      "-c:a",
+      "libmp3lame",
+      "-b:a",
+      "32k",
+      truncated_chunk
+    ])
 
     File.write!(
       truncating_ffmpeg,
@@ -776,23 +666,12 @@ defmodule SalixLlm.AudioChunkerTest do
     source = Path.join(fixture_dir, "source.ogg")
     on_exit(fn -> File.rm_rf!(fixture_dir) end)
 
-    {_output, 0} =
-      System.cmd(
-        ffmpeg,
-        [
-          "-hide_banner",
-          "-loglevel",
-          "error",
-          "-f",
-          "lavfi",
-          "-i",
-          "sine=frequency=440:duration=2.2",
-          "-c:a",
-          "libopus",
-          source
-        ],
-        stderr_to_stdout: true
-      )
+    lavfi!(ffmpeg, [
+      "sine=frequency=440:duration=2.2",
+      "-c:a",
+      "libopus",
+      source
+    ])
 
     callback = fn _chunks -> flunk("over-duration audio must fail before chunk callback") end
 
@@ -878,23 +757,12 @@ defmodule SalixLlm.AudioChunkerTest do
     on_exit(fn -> File.rm_rf!(dir) end)
     pcm = Path.join(dir, "speech.pcm")
 
-    {_output, 0} =
-      System.cmd(
-        ffmpeg,
-        [
-          "-hide_banner",
-          "-loglevel",
-          "error",
-          "-f",
-          "lavfi",
-          "-i",
-          "sine=frequency=440:duration=2:sample_rate=24000",
-          "-f",
-          "s16le",
-          pcm
-        ],
-        stderr_to_stdout: true
-      )
+    lavfi!(ffmpeg, [
+      "sine=frequency=440:duration=2:sample_rate=24000",
+      "-f",
+      "s16le",
+      pcm
+    ])
 
     File.write!(Path.join(dir, "header"), <<2, "#!SILK_V3">>)
 
@@ -988,25 +856,14 @@ defmodule SalixLlm.AudioChunkerTest do
     on_exit(fn -> File.rm_rf!(dir) end)
     ogg = Path.join(dir, "speech.ogg")
 
-    {_output, 0} =
-      System.cmd(
-        ffmpeg,
-        [
-          "-hide_banner",
-          "-loglevel",
-          "error",
-          "-f",
-          "lavfi",
-          "-i",
-          "sine=frequency=440:duration=2:sample_rate=48000",
-          "-c:a",
-          "opus",
-          "-strict",
-          "experimental",
-          ogg
-        ],
-        stderr_to_stdout: true
-      )
+    lavfi!(ffmpeg, [
+      "sine=frequency=440:duration=2:sample_rate=48000",
+      "-c:a",
+      "opus",
+      "-strict",
+      "experimental",
+      ogg
+    ])
 
     [_head, _tags | packets] = ogg_packets(File.read!(ogg))
     frame = fn bytes -> <<byte_size(bytes)::little-16, bytes::binary>> end
@@ -1099,5 +956,14 @@ defmodule SalixLlm.AudioChunkerTest do
         score + source_sample * chunk_sample
       end)
     end)
+  end
+
+  defp lavfi!(ffmpeg, args) do
+    {_output, 0} =
+      System.cmd(
+        ffmpeg,
+        ["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i" | args],
+        stderr_to_stdout: true
+      )
   end
 end

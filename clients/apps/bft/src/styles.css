@@ -1,8 +1,13 @@
-/*
- * BFT console shell. Quiet palette: hairline borders, neutral text, and the
- * brand blue only for primary buttons, active navigation, links and meters.
- */
 :root {
+  --console-canvas: var(--bft-canvas);
+  --console-surface: var(--bft-canvas);
+  --console-line: var(--bft-line);
+  --console-line-strong: var(--bft-line-strong);
+  --console-hover: var(--bft-hover);
+  --console-text: var(--bft-text);
+  --console-text-2: var(--bft-text-2);
+  --console-text-3: var(--bft-text-3);
+  --console-radius: var(--bft-radius);
   --bft-brand: #205bff;
   --bft-brand-strong: #1742b8;
   --bft-brand-wash: #f4f7ff;
@@ -19,21 +24,18 @@
   --bft-warn: #c27803;
   --bft-error: #d23b3b;
   --bft-radius: 10px;
-  /* Entries of a chart, in order; checked for color blindness as neighbors. */
   --bft-series-1: #3d7bfd;
   --bft-series-2: #ff9f2e;
   --bft-series-3: #2cc29c;
   --bft-series-4: #a07cfa;
   --bft-series-5: #f2649c;
   --bft-series-rest: #d5d7de;
-  /* The four figures of the usage page, as Apple Health colors a category. */
   --bft-usage-cost: #f97316;
   --bft-usage-calls: #3d7bfd;
   --bft-usage-input: #14a38b;
   --bft-usage-output: #8a5cf6;
   --bft-usage-chip: #f4f5f7;
   --bft-usage-card-line: #eceef2;
-  /* A day of the usage calendar, from none to the most, as GitHub's. */
   --bft-heat-0: #ebedf0;
   --bft-heat-1: #9be9a8;
   --bft-heat-2: #40c463;
@@ -79,8 +81,6 @@ body {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-
-/* Shell */
 
 .bft-shell {
   display: flex;
@@ -232,7 +232,6 @@ body {
   width: min(260px, calc(100vw - 24px));
 }
 
-/* Link items render as <a>; keep them block-level like button items. */
 .bft-menu-popover a[data-slot="menu-item"] {
   display: block;
   color: inherit;
@@ -270,8 +269,6 @@ body {
   min-height: 0;
   flex: 1;
 }
-
-/* Sidebar */
 
 .bft-sidebar {
   width: 216px;
@@ -384,7 +381,6 @@ body {
   font-weight: 500;
 }
 
-/* The active Agent Swarm's own pages. */
 .bft-subnav-nested {
   margin: 1px 0 4px 12px;
 }
@@ -407,15 +403,12 @@ body {
   padding: 0 10px;
 }
 
-/* Main */
-
 .bft-main {
   min-width: 0;
   min-height: 0;
   flex: 1;
 }
 
-/* A redirect's flash message sits above the page, which keeps the rest. */
 .bft-main:has(> .bft-flash) {
   display: flex;
   flex-direction: column;
@@ -463,7 +456,6 @@ body {
   border-left-color: var(--bft-line-strong);
 }
 
-/* The dismiss button sits on the notice's first line, however many it wraps to. */
 .bft-flash-dismiss {
   display: flex;
   height: 1lh;
@@ -576,8 +568,6 @@ body {
   color: var(--bft-text-4);
 }
 
-/* Project overview */
-
 .bft-crumb {
   display: flex;
   min-width: 0;
@@ -589,7 +579,8 @@ body {
   white-space: nowrap;
 }
 
-.bft-crumb .bft-link {
+.bft-crumb .bft-link,
+.bft-page-meta .bft-status {
   flex: none;
 }
 
@@ -600,11 +591,6 @@ body {
   gap: 12px;
 }
 
-.bft-page-meta .bft-status {
-  flex: none;
-}
-
-/* Two stacked tables share the column; each keeps a few rows visible. */
 .bft-panel-split {
   min-height: 150px;
 }
@@ -676,8 +662,6 @@ body {
   font-size: 13px;
 }
 
-/* Overview */
-
 .bft-overview-grid {
   display: grid;
   min-height: 0;
@@ -700,7 +684,6 @@ body {
   min-height: 0;
 }
 
-/* The first-run checklist on the Overview. */
 .bft-onboarding .bft-panel-header .bft-btn {
   margin-left: auto;
 }
@@ -804,7 +787,6 @@ body {
   flex: 1;
 }
 
-/* Natural height; scrolls inside once the rows outgrow the column. */
 .bft-panel-table {
   flex: 0 1 auto;
   container-type: inline-size;
@@ -851,7 +833,8 @@ body {
   padding: 12px 14px;
 }
 
-.bft-panel-scroll {
+.bft-panel-scroll,
+.bft-sched-page-scroll {
   min-height: 0;
   flex: 1;
 }
@@ -949,7 +932,6 @@ body {
   color: var(--bft-text-3);
 }
 
-/* The Swarm that sends a member's daily brief: wide enough for its picker. */
 .bft-table .bft-col-sender {
   width: 168px;
 }
@@ -1002,7 +984,8 @@ body {
   background: var(--bft-warn);
 }
 
-.bft-status[data-status="error"] {
+.bft-status[data-status="error"],
+.bft-status[data-tone="error"] {
   color: var(--bft-error);
 }
 
@@ -1016,10 +999,6 @@ body {
 
 .bft-status[data-tone="warn"]::before {
   background: var(--bft-warn);
-}
-
-.bft-status[data-tone="error"] {
-  color: var(--bft-error);
 }
 
 .bft-status[data-tone="error"]::before {
@@ -1172,8 +1151,6 @@ body {
   padding: 0;
 }
 
-/* Health */
-
 .bft-health-rail {
   display: flex;
   min-width: 0;
@@ -1207,7 +1184,6 @@ body {
   height: 8px;
 }
 
-/* Server-written reasons; a long list scrolls instead of pushing the page. */
 .bft-health-reasons-viewport {
   max-height: 60px;
 }
@@ -1360,9 +1336,6 @@ p.bft-health-reasons {
   }
 }
 
-/* Members */
-
-/* Team workspace shared credit pool hairline strip */
 .bft-pool-strip {
   display: flex;
   flex-direction: column;
@@ -1436,10 +1409,7 @@ p.bft-health-reasons {
 }
 
 .bft-table.bft-members th:first-child,
-.bft-table.bft-members td:first-child {
-  width: 24%;
-}
-
+.bft-table.bft-members td:first-child,
 .bft-table.bft-members-with-team th:first-child,
 .bft-table.bft-members-with-team td:first-child {
   width: 24%;
@@ -1476,12 +1446,10 @@ p.bft-health-reasons {
   text-overflow: clip;
 }
 
-/* The Monoid page's right-aligned actions stay clear of the page's overlay scrollbar. */
 .bft-stillfail-page {
   padding-right: 16px;
 }
 
-/* The swarm's one Monoid: connect it, and whether it is the Router. */
 .bft-monoid-card {
   display: flex;
   max-width: 640px;
@@ -1562,15 +1530,8 @@ p.bft-health-reasons {
   font-size: 12.5px;
 }
 
-/* Room for the "Disconnect" text button, wider than an icon action. */
 .bft-table .bft-stillfail-col-actions {
   width: 120px;
-}
-
-/* Schedules & Org Schedules (First-principles 3-tier Quiet UI hierarchy) */
-.bft-sched-page-scroll {
-  min-height: 0;
-  flex: 1;
 }
 
 .bft-sched-page-body {
@@ -1637,7 +1598,6 @@ p.bft-health-reasons {
   background: var(--bft-brand);
 }
 
-/* A row's state as a tinted badge: running, paused, stopped, ended. */
 .bft-sched-state {
   --bft-sched-tone: var(--bft-text-3);
   display: inline-flex;
@@ -1676,7 +1636,6 @@ p.bft-health-reasons {
   font-weight: 500;
 }
 
-/* Group headers: running first, then paused or stopped, then private. */
 .bft-table tbody tr.bft-sched-group-row:hover {
   background: transparent;
 }
@@ -1857,7 +1816,6 @@ p.bft-health-reasons {
   padding-bottom: 11px;
 }
 
-/* Column widths: Col 1 flexible (~45%) so prompts never get truncated early */
 .bft-sched-col-main {
   width: auto;
 }
@@ -1884,7 +1842,6 @@ p.bft-health-reasons {
   text-overflow: clip;
 }
 
-/* Tier 1: Primary Task & Cadence */
 .bft-sched-main-cell {
   display: flex;
   min-width: 0;
@@ -1918,7 +1875,10 @@ p.bft-health-reasons {
   transition: transform 120ms ease-out;
 }
 
-.bft-sched-expand-btn[aria-expanded="true"] .bft-sched-chevron {
+.bft-sched-expand-btn[aria-expanded="true"] .bft-sched-chevron,
+.bft-runner-toggle[aria-expanded="true"] .bft-runner-chevron,
+.bft-model-group-chevron[data-open],
+.bft-vendor-chevron[data-open] {
   transform: rotate(90deg);
 }
 
@@ -1993,7 +1953,6 @@ p.bft-health-reasons {
   font-weight: 500;
 }
 
-/* Tier 1.5: Unified Status & Next Run spine */
 .bft-sched-status-primary {
   display: flex;
   min-width: 0;
@@ -2028,7 +1987,6 @@ p.bft-health-reasons {
   font-weight: 500;
 }
 
-/* Tier 2: Quiet Execution Target (hover reveals link without stealing primary focus) */
 .bft-sched-target-link,
 .bft-sched-target-name {
   display: block;
@@ -2045,7 +2003,6 @@ p.bft-health-reasons {
   text-underline-offset: 2px;
 }
 
-/* Creator: avatar, name, and email or where it was made. */
 .bft-sched-owner {
   display: flex;
   min-width: 0;
@@ -2113,15 +2070,11 @@ p.bft-health-reasons {
   height: 15px;
 }
 
-.bft-sched-menu-danger {
-  color: var(--bft-error);
-}
-
+.bft-sched-menu-danger,
 .bft-sched-btn-danger {
   color: var(--bft-error);
 }
 
-/* Expanded Detail Drawer */
 .bft-table tbody tr.bft-sched-detail-row:hover {
   background: transparent;
 }
@@ -2228,7 +2181,6 @@ p.bft-health-reasons {
   gap: 10px;
 }
 
-/* Edit schedule dialog context card & live preview chip */
 .bft-sched-edit-context {
   display: flex;
   flex-direction: column;
@@ -2312,8 +2264,7 @@ p.bft-health-reasons {
 }
 
 .bft-member-ws-cell,
-.bft-member-usage-cell,
-.bft-member-cap-cell {
+.bft-member-usage-cell {
   display: flex;
   flex-direction: column;
   gap: 3px;
@@ -2355,12 +2306,6 @@ p.bft-health-reasons {
   align-items: center;
   gap: 6px;
   flex-wrap: wrap;
-}
-
-.bft-member-cap-amount {
-  font-size: 13px;
-  font-variant-numeric: tabular-nums;
-  color: var(--bft-text);
 }
 
 .bft-member-inline-actions {
@@ -2418,18 +2363,12 @@ p.bft-health-reasons {
   }
 }
 
-/* Runners */
-
 .bft-table .bft-col-runner-status {
   width: 140px;
 }
 
 .bft-table .bft-col-version {
   width: 168px;
-}
-
-.bft-table .bft-col-connectors {
-  width: 104px;
 }
 
 .bft-table .bft-col-menu {
@@ -2466,7 +2405,9 @@ p.bft-health-reasons {
   color: var(--bft-brand-strong);
 }
 
-.bft-runner-toggle:focus-visible {
+.bft-runner-toggle:focus-visible,
+.bft-plugin-row:focus-visible,
+.bft-skill-main:focus-visible {
   outline: 2px solid var(--bft-brand);
   outline-offset: -2px;
 }
@@ -2477,10 +2418,6 @@ p.bft-health-reasons {
   flex: none;
   color: var(--bft-text-4);
   transition: transform 120ms ease-out;
-}
-
-.bft-runner-toggle[aria-expanded="true"] .bft-runner-chevron {
-  transform: rotate(90deg);
 }
 
 .bft-runner-name {
@@ -2536,61 +2473,6 @@ p.bft-health-reasons {
   font-size: 12.5px;
 }
 
-.bft-connectors {
-  display: flex;
-  min-width: 0;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.bft-connectors-title {
-  display: flex;
-  align-items: baseline;
-  gap: 8px;
-  margin: 0;
-  color: var(--bft-text-3);
-  font-size: 12.5px;
-  font-weight: 500;
-}
-
-.bft-connectors-viewport {
-  max-height: 168px;
-}
-
-.bft-connector-list {
-  margin: 0;
-  padding: 0;
-  list-style: none;
-}
-
-.bft-connector {
-  display: grid;
-  min-width: 0;
-  grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr) 120px;
-  align-items: center;
-  gap: 12px;
-  border-bottom: 1px solid var(--bft-line);
-  padding: 5px 0;
-  font-size: 12.5px;
-}
-
-.bft-connector:last-child {
-  border-bottom: 0;
-}
-
-.bft-connector-swarm {
-  color: var(--bft-text-3);
-}
-
-.bft-connectors-more {
-  display: block;
-  padding: 6px 0;
-}
-
-.bft-connectors-state {
-  padding: 0;
-}
-
 @container (max-width: 860px) {
   .bft-table .bft-col-version {
     width: 124px;
@@ -2619,8 +2501,6 @@ p.bft-health-reasons {
   }
 }
 
-/* Dialogs */
-
 .bft-dialog-error,
 .bft-field-error {
   margin: 0;
@@ -2640,7 +2520,6 @@ p.bft-health-reasons {
   gap: 14px;
 }
 
-/* An API key's named values: a hairline list of rows, then "Add a field". */
 .bft-secret-fields {
   display: flex;
   flex-direction: column;
@@ -2657,7 +2536,6 @@ p.bft-health-reasons {
   padding: 6px 0;
 }
 
-/* Numbered steps in a dialog (hardware setup). */
 .bft-steps {
   display: grid;
   gap: 6px;
@@ -2679,7 +2557,6 @@ p.bft-health-reasons {
   margin: 0 -14px 0 -4px;
 }
 
-/* Room on the right so the hover scrollbar never covers a Copy button. */
 .bft-dialog-scroll {
   max-height: min(540px, calc(100dvh - 240px));
   padding: 0 14px 0 4px;
@@ -2863,8 +2740,6 @@ p.bft-health-reasons {
   font-size: 12px;
 }
 
-/* Settings: one readable column of hairline-separated sections. */
-
 .bft-settings {
   max-width: 640px;
   padding-bottom: 24px;
@@ -2874,12 +2749,10 @@ p.bft-health-reasons {
   max-width: none;
 }
 
-/* Only catches edits for EditableData; lays out as its children. */
 .bft-editable {
   display: contents;
 }
 
-/* Two columns on wide screens; one below 1100px. */
 .bft-settings-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -3049,7 +2922,6 @@ p.bft-health-reasons {
   white-space: nowrap;
 }
 
-/* A row's state: the status with its dot, then a quiet detail that truncates. */
 .bft-setting-state {
   display: flex;
   min-width: 0;
@@ -3061,7 +2933,6 @@ p.bft-health-reasons {
   flex: none;
 }
 
-/* What a Feishu app is used for, under its row: sign-in, then the bot's swarms. */
 .bft-app-uses {
   margin: 0 0 var(--spacing-lg);
   color: var(--bft-text-2);
@@ -3085,7 +2956,6 @@ p.bft-health-reasons {
   gap: var(--spacing-lg);
 }
 
-/* Fields inside a numbered step sit a little below its title. */
 .bft-step-form {
   margin-top: var(--spacing-xs);
 }
@@ -3106,9 +2976,8 @@ p.bft-health-reasons {
   gap: 10px;
 }
 
-/* AI models: the allowed models by the account that serves them. A group's
-   list scrolls inside a fixed height so the page stays short. */
-.bft-model-picker {
+.bft-model-picker,
+.bft-vendors {
   display: flex;
   min-width: 0;
   flex-direction: column;
@@ -3157,10 +3026,6 @@ p.bft-health-reasons {
   transition: transform 120ms ease;
 }
 
-.bft-model-group-chevron[data-open] {
-  transform: rotate(90deg);
-}
-
 .bft-model-group-chevron-empty {
   visibility: hidden;
 }
@@ -3172,12 +3037,6 @@ p.bft-health-reasons {
 
 .bft-model-group-count {
   margin-left: auto;
-  color: var(--bft-text-3);
-  font-size: 12px;
-}
-
-.bft-model-group-note {
-  margin: 0;
   color: var(--bft-text-3);
   font-size: 12px;
 }
@@ -3194,21 +3053,6 @@ p.bft-health-reasons {
   padding: var(--spacing-sm) 0 var(--spacing-xs) 26px;
 }
 
-.bft-model-more {
-  margin-top: 0;
-  color: var(--bft-text-2);
-}
-
-/* AI models: the catalog by vendor, one row each; a row opens to its models.
-   Check, logo, name and count keep one column each down the list. */
-.bft-vendors {
-  display: flex;
-  min-width: 0;
-  flex-direction: column;
-  gap: var(--spacing-md);
-}
-
-/* Under the accounts: whether a used-up subscription hands over to a key. */
 .bft-model-fallback {
   display: flex;
   align-items: center;
@@ -3238,7 +3082,6 @@ p.bft-health-reasons {
   font-size: 12.5px;
 }
 
-/* Beside "Available models": how wide the list is, and a way back to all. */
 .bft-model-scope {
   display: inline-flex;
   align-items: center;
@@ -3247,7 +3090,6 @@ p.bft-health-reasons {
   font-size: 13px;
 }
 
-/* The platform model, apart from the vendors: always available. */
 .bft-model-platform {
   display: flex;
   align-items: center;
@@ -3305,7 +3147,6 @@ p.bft-health-reasons {
   padding: 0 var(--spacing-xl);
 }
 
-/* A vendor no account serves: no check, its way to add an account instead. */
 .bft-vendor-row-locked {
   grid-template-columns: minmax(0, 1fr) auto 16px;
 }
@@ -3383,10 +3224,6 @@ p.bft-health-reasons {
   transition: transform 120ms ease;
 }
 
-.bft-vendor-chevron[data-open] {
-  transform: rotate(90deg);
-}
-
 .bft-vendor[data-locked] .bft-vendor-logo {
   opacity: 0.45;
 }
@@ -3400,8 +3237,6 @@ p.bft-health-reasons {
   background: var(--bft-sidebar);
 }
 
-/* A model's check lines up under its vendor's logo, its name under the name;
-   how it runs sits on the right of each row. */
 .bft-vendor-model {
   display: flex;
   align-items: center;
@@ -3457,14 +3292,12 @@ p.bft-health-reasons {
   color: var(--bft-text-2);
 }
 
-/* A default model: the platform, or a vendor's model from its submenu. */
 .bft-model-menu-trigger {
   width: 100%;
   justify-content: space-between;
   gap: var(--spacing-md);
 }
 
-/* The Button wraps its label in a span: let it take the row. */
 .bft-model-menu-trigger > span:has(> .bft-model-menu-value) {
   flex: 1;
 }
@@ -3500,7 +3333,6 @@ p.bft-health-reasons {
   white-space: nowrap;
 }
 
-/* A model's row names what serves it beside its name. */
 .bft-model-submenu [data-slot="menu"] {
   width: min(400px, calc(100vw - 24px));
 }
@@ -3515,7 +3347,6 @@ p.bft-health-reasons {
   color: var(--bft-warn);
 }
 
-/* With no account yet: one tile per way to add one. */
 .bft-account-starts {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
@@ -3603,7 +3434,6 @@ p.bft-health-reasons {
   gap: 8px;
 }
 
-/* A labelled field's button sits on the field's line, not on its label. */
 .bft-route-connect-field {
   align-items: flex-end;
 }
@@ -3613,8 +3443,6 @@ p.bft-health-reasons {
     grid-template-columns: minmax(0, 1fr);
   }
 }
-
-/* States */
 
 .bft-state {
   display: flex;
@@ -3688,8 +3516,6 @@ p.bft-health-reasons {
   }
 }
 
-/* Responsive: fit one screen from 900 to 1920 wide. */
-
 @media (max-width: 1250px) {
   .bft-overview-grid {
     grid-template-columns: minmax(0, 1fr) 260px;
@@ -3757,8 +3583,6 @@ p.bft-health-reasons {
   }
 }
 
-/* Agent Swarms */
-
 .bft-table .bft-col-slug {
   width: 16%;
   color: var(--bft-text-3);
@@ -3791,9 +3615,6 @@ p.bft-health-reasons {
   background: var(--bft-sidebar);
 }
 
-/* A department heading scrolls with its rows (only the column headers stay on
-   top) and may run on into the empty identifier cell beside it, which is about
-   16% of the table wide, instead of cutting the name short. */
 .bft-table tbody tr.bft-dept-row th {
   position: static;
   z-index: auto;
@@ -3886,8 +3707,6 @@ p.bft-health-reasons {
   }
 }
 
-/* Plugins */
-
 .bft-plugin-row {
   display: flex;
   width: 100%;
@@ -3907,22 +3726,10 @@ p.bft-health-reasons {
   background: var(--bft-hover);
 }
 
-.bft-plugin-row:focus-visible {
-  outline: 2px solid var(--bft-brand);
-  outline-offset: -2px;
-}
-
-/* Two columns inside one section stack with a gap below 1100px. */
 .bft-form > .bft-settings-grid {
   row-gap: 18px;
 }
 
-.bft-placement {
-  width: 220px;
-  flex: none;
-}
-
-/* Meetings: time, title and status on one hairline row. */
 .bft-meeting-row {
   display: grid;
   grid-template-columns: 112px minmax(0, 1fr) auto;
@@ -3957,7 +3764,6 @@ p.bft-health-reasons {
   white-space: nowrap;
 }
 
-/* A reminder recipient Slack cannot find: a quiet warning after the email. */
 .bft-recipient-unmatched {
   color: var(--bft-warn);
 }
@@ -4047,8 +3853,6 @@ p.bft-health-reasons {
     monospace;
 }
 
-/* AI models: organization accounts */
-
 .bft-row-title {
   display: flex;
   min-width: 0;
@@ -4076,8 +3880,6 @@ p.bft-health-reasons {
   font-size: 20px;
   letter-spacing: 0.12em;
 }
-
-/* BFT CLI login: a page outside any organization, so no sidebar */
 
 .bft-standalone {
   min-height: 100dvh;
@@ -4107,7 +3909,6 @@ p.bft-health-reasons {
   padding: 40px 24px;
 }
 
-/* The description says what approving does; keep it on short screens too. */
 .bft-standalone-main .bft-page-heading p {
   display: block;
   white-space: normal;
@@ -4116,8 +3917,6 @@ p.bft-health-reasons {
 .bft-standalone-section {
   margin: 0;
 }
-
-/* First-run onboarding wizard: a standalone page with hairline sections */
 
 .bft-standalone.bft-wizard-page {
   display: flex;
@@ -4194,7 +3993,6 @@ p.bft-health-reasons {
   font-size: 12.5px;
 }
 
-/* The step's one primary action stays in view while the step scrolls. */
 .bft-wizard-actions {
   position: sticky;
   bottom: 0;
@@ -4215,8 +4013,6 @@ p.bft-health-reasons {
   font-family: var(--font-mono, ui-monospace, monospace);
   letter-spacing: 0.06em;
 }
-
-/* Slack triage */
 
 .bft-btn[aria-pressed="true"] {
   border-color: var(--bft-text-3);
@@ -4258,7 +4054,6 @@ p.bft-health-reasons {
   width: min(320px, 100%);
 }
 
-/* Feed on the left, follow-ups and collected context in a rail. */
 .bft-triage-grid {
   display: grid;
   grid-template-columns: minmax(0, 1fr) 300px;
@@ -4342,7 +4137,6 @@ p.bft-health-reasons {
   padding-bottom: 12px;
 }
 
-/* Heatmap: one row per channel, one cell per hour (24h) or 6 hours (7d). */
 .bft-heatmap {
   display: flex;
   flex-direction: column;
@@ -4440,8 +4234,6 @@ p.bft-health-reasons {
   }
 }
 
-/* Agent Swarm Tasks and Settings */
-
 .bft-panel-tools {
   display: flex;
   min-width: 0;
@@ -4464,10 +4256,6 @@ p.bft-health-reasons {
   margin-right: 8px;
 }
 
-.bft-table .bft-col-target {
-  width: 30%;
-}
-
 .bft-website-row {
   display: flex;
   min-width: 0;
@@ -4486,8 +4274,6 @@ p.bft-health-reasons {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-
-/* Agent Swarm Agents: the list, and the selected agent in a rail. */
 
 .bft-agents-grid {
   display: grid;
@@ -4512,7 +4298,6 @@ p.bft-health-reasons {
   }
 }
 
-/* Values wrap in the narrow rail rather than cut off. */
 .bft-agent-rail .bft-kv dd {
   overflow-wrap: anywhere;
   white-space: normal;
@@ -4526,7 +4311,8 @@ p.bft-health-reasons {
   flex: 0 1 auto;
 }
 
-.bft-agent-rail .bft-panel-header h2 {
+.bft-agent-rail .bft-panel-header h2,
+.bft-connections-group {
   min-width: 0;
 }
 
@@ -4636,9 +4422,6 @@ p.bft-health-reasons {
   overflow-wrap: anywhere;
 }
 
-/* Agent Swarm Devices: hairline tables in sections; columns give way as the
-   page narrows so nothing scrolls sideways. */
-
 .bft-devices-table {
   min-width: 0;
   container-type: inline-size;
@@ -4657,11 +4440,11 @@ p.bft-health-reasons {
   font-size: 12px;
 }
 
-.bft-devices td {
+.bft-devices td,
+.bft-requests td {
   vertical-align: top;
 }
 
-/* A device that cannot take tasks: how to upgrade it, under its row. */
 .bft-devices tr[data-notice] td {
   border-bottom-color: transparent;
 }
@@ -4725,8 +4508,6 @@ p.bft-health-reasons {
   font-size: 13px;
 }
 
-/* Agent Swarm Plugins: hairline rows with the switch at the end */
-
 .bft-swarm-plugin {
   display: flex;
   min-width: 0;
@@ -4785,7 +4566,6 @@ p.bft-health-reasons {
   margin-left: auto;
 }
 
-/* An MCP server's credentials sit under it, set in by a hairline. */
 .bft-mcp .bft-credentials {
   margin: 6px 0 0 2px;
   border-left: 1px solid var(--bft-line);
@@ -4822,8 +4602,6 @@ p.bft-health-reasons {
   font-size: 12px;
 }
 
-/* Agent Swarm Skills */
-
 .bft-skill {
   display: flex;
   min-width: 0;
@@ -4848,11 +4626,6 @@ p.bft-health-reasons {
 
 .bft-skill-main:hover {
   background: var(--bft-hover);
-}
-
-.bft-skill-main:focus-visible {
-  outline: 2px solid var(--bft-brand);
-  outline-offset: -2px;
 }
 
 .bft-skill-reason {
@@ -4886,12 +4659,6 @@ p.bft-health-reasons {
   .bft-credential > .bft-status {
     width: auto;
   }
-}
-
-/* Agent Swarm Connections: a titled column of hairline sections each. */
-
-.bft-connections-group {
-  min-width: 0;
 }
 
 .bft-connections-group-head {
@@ -5048,7 +4815,6 @@ p.bft-health-reasons {
   flex: 1;
 }
 
-/* A connect's Members choice, its line, and the people with access when external. */
 .bft-connect-members {
   display: flex;
   min-width: 0;
@@ -5090,7 +4856,6 @@ p.bft-health-reasons {
   white-space: nowrap;
 }
 
-/* One repeated group of fields in a form, such as a menu shortcut. */
 .bft-form-group {
   display: flex;
   min-width: 0;
@@ -5145,8 +4910,10 @@ p.bft-health-reasons {
   margin: 6px 0;
 }
 
-/* Values such as callback URLs and check evidence wrap instead of truncating. */
-.bft-kv-wrap dd {
+.bft-kv-wrap dd,
+.bft-metrics[data-count="5"] .bft-metric-label,
+.bft-metric-value[data-wrap],
+.bft-metric-detail[data-wrap] {
   overflow-wrap: anywhere;
   white-space: normal;
 }
@@ -5186,7 +4953,6 @@ p.bft-health-reasons {
   overflow-wrap: anywhere;
 }
 
-/* A manifest is long; it scrolls inside its own frame in the dialog. */
 .bft-manifest {
   border: 1px solid var(--bft-line);
   border-radius: 7px;
@@ -5215,46 +4981,6 @@ p.bft-health-reasons {
   }
 }
 
-/* Task detail: the conversation and its composer, and a rail with the
-   schedule and participants; the rail narrows with the collapsed sidebar. */
-
-.bft-task-meta {
-  margin-top: 4px;
-  color: var(--bft-text-3);
-  font-size: 13px;
-}
-
-.bft-task-meta .bft-tag {
-  border: 1px solid var(--bft-line);
-  border-radius: 999px;
-  padding: 0 8px;
-}
-
-.bft-task-grid {
-  display: grid;
-  min-height: 0;
-  flex: 1;
-  grid-template-columns: minmax(0, 1fr) 300px;
-  gap: 16px;
-}
-
-.bft-task-thread {
-  min-height: 0;
-  flex: 1;
-}
-
-.bft-task-rail {
-  min-height: 0;
-  align-self: start;
-  max-height: 100%;
-}
-
-.bft-task-rail .bft-rail-section:first-child {
-  border-top: 0;
-  padding-top: 0;
-}
-
-/* Older messages are put back above the reader's place by the page itself. */
 .bft-task-scroll {
   overflow-anchor: none;
 }
@@ -5279,201 +5005,6 @@ p.bft-health-reasons {
   border-bottom: 0;
 }
 
-.bft-message-head {
-  display: flex;
-  min-width: 0;
-  align-items: baseline;
-  gap: 8px;
-  color: var(--bft-text-3);
-  font-size: 12.5px;
-}
-
-.bft-message-author {
-  min-width: 0;
-  overflow: hidden;
-  color: var(--bft-text);
-  font-weight: 600;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.bft-message[data-person] .bft-message-author {
-  color: var(--bft-text-2);
-}
-
-.bft-markdown {
-  min-width: 0;
-  color: var(--bft-text);
-  line-height: 1.55;
-  overflow-wrap: anywhere;
-}
-
-.bft-markdown > :first-child {
-  margin-top: 0;
-}
-
-.bft-markdown > :last-child {
-  margin-bottom: 0;
-}
-
-.bft-markdown p,
-.bft-markdown ul,
-.bft-markdown ol,
-.bft-markdown blockquote,
-.bft-markdown pre,
-.bft-markdown table {
-  margin: 6px 0;
-}
-
-.bft-markdown p {
-  white-space: pre-wrap;
-}
-
-.bft-markdown ul,
-.bft-markdown ol {
-  padding-left: 20px;
-}
-
-.bft-markdown a {
-  color: var(--bft-brand-strong);
-}
-
-.bft-markdown blockquote {
-  border-left: 2px solid var(--bft-line-strong);
-  padding-left: 10px;
-  color: var(--bft-text-2);
-}
-
-.bft-markdown code {
-  border-radius: 4px;
-  background: var(--bft-hover);
-  padding: 1px 4px;
-  font:
-    12px/1.5 ui-monospace,
-    SFMono-Regular,
-    Menlo,
-    monospace;
-}
-
-/* Long lines wrap rather than widen the thread. */
-.bft-markdown pre {
-  border: 1px solid var(--bft-line);
-  border-radius: 7px;
-  background: var(--bft-sidebar);
-  padding: 8px 10px;
-  white-space: pre-wrap;
-}
-
-.bft-markdown pre code {
-  background: transparent;
-  padding: 0;
-}
-
-.bft-markdown table {
-  display: block;
-  max-width: 100%;
-  overflow-x: auto;
-  border-collapse: collapse;
-}
-
-.bft-markdown th,
-.bft-markdown td {
-  border: 1px solid var(--bft-line);
-  padding: 4px 8px;
-}
-
-.bft-attachment {
-  display: flex;
-  min-width: 0;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 2px;
-  border-left: 2px solid var(--bft-line-strong);
-  padding: 2px 0 2px 10px;
-  font-size: 13px;
-}
-
-.bft-attachment-name {
-  font-weight: 500;
-  overflow-wrap: anywhere;
-}
-
-.bft-attachment-meta {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-  color: var(--bft-text-3);
-  font-size: 12px;
-}
-
-.bft-attachment-path {
-  color: var(--bft-text-3);
-  font:
-    12px/1.5 ui-monospace,
-    SFMono-Regular,
-    Menlo,
-    monospace;
-  overflow-wrap: anywhere;
-}
-
-.bft-composer {
-  display: flex;
-  flex: none;
-  flex-direction: column;
-  gap: 8px;
-  border-top: 1px solid var(--bft-line);
-  padding: 10px 14px 12px;
-}
-
-.bft-composer-input {
-  width: 100%;
-  box-sizing: border-box;
-  min-height: 64px;
-  max-height: 200px;
-}
-
-.bft-composer-actions {
-  display: flex;
-  min-width: 0;
-  align-items: center;
-  justify-content: flex-end;
-  gap: 12px;
-}
-
-.bft-composer-actions > :first-child {
-  min-width: 0;
-  flex: 1;
-}
-
-.bft-composer-hint {
-  color: var(--bft-text-4);
-  font-size: 12px;
-}
-
-.bft-task-section {
-  align-items: stretch;
-}
-
-.bft-task-section-head {
-  display: flex;
-  min-width: 0;
-  min-height: 28px;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-
-.bft-task-note {
-  margin: 0;
-  color: var(--bft-text-3);
-  font-size: 13px;
-}
-
-.bft-task-recurrence {
-  margin: 0;
-  font-weight: 500;
-}
-
 .bft-task-label {
   margin-top: 6px;
   color: var(--bft-text-3);
@@ -5493,39 +5024,6 @@ p.bft-health-reasons {
 
 .bft-link-danger {
   color: var(--bft-error);
-}
-
-.bft-task-participants {
-  margin: 0;
-  padding: 0;
-  list-style: none;
-}
-
-.bft-task-participants li {
-  display: flex;
-  min-width: 0;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 1px;
-  border-bottom: 1px solid var(--bft-line);
-  padding: 8px 0;
-}
-
-.bft-task-participants li:last-child {
-  border-bottom: 0;
-}
-
-.bft-task-participants li > .bft-truncate {
-  max-width: 100%;
-}
-
-.bft-task-role {
-  color: var(--bft-text-3);
-  font-size: 12px;
-}
-
-.bft-task-thread-link {
-  font-size: 12.5px;
 }
 
 .bft-task-modes {
@@ -5569,8 +5067,6 @@ p.bft-health-reasons {
   color: var(--bft-text-2);
   font-size: 13px;
 }
-
-/* Task detail — Comma client conversation + details rail UI. */
 
 .bft-task-page {
   display: flex;
@@ -5619,7 +5115,8 @@ p.bft-health-reasons {
   color: var(--color-text-primary);
 }
 
-.bft-td-back:focus-visible {
+.bft-td-back:focus-visible,
+.bft-td-copy-btn:focus-visible {
   outline: none;
   box-shadow: var(--shadow-focus-gray);
 }
@@ -5645,11 +5142,7 @@ p.bft-health-reasons {
   height: 18px;
 }
 
-.bft-td-status-glyph-md {
-  width: 20px;
-  height: 20px;
-}
-
+.bft-td-status-glyph-md,
 .bft-td-status-glyph-md svg {
   width: 20px;
   height: 20px;
@@ -5944,13 +5437,6 @@ p.bft-health-reasons {
   color: var(--color-text-primary);
 }
 
-.bft-td-copy-btn:focus-visible {
-  outline: none;
-  box-shadow: var(--shadow-focus-gray);
-}
-
-/* Markdown prose inside Comma task bubbles */
-
 .bft-td-markdown + .bft-td-markdown {
   margin-top: 8px;
 }
@@ -6108,8 +5594,6 @@ p.bft-health-reasons {
   color: rgb(255 255 255 / 88%);
 }
 
-/* Attachment cards (matching Comma ChatPanelFile) */
-
 .bft-td-attachments {
   display: flex;
   width: min(460px, 100%);
@@ -6216,8 +5700,6 @@ p.bft-health-reasons {
   box-shadow: var(--shadow-focus-gray);
 }
 
-/* Composer zone (matching Comma .comma-chat-composer-zone + compact AiInput) */
-
 .bft-td-composer-zone {
   display: flex;
   flex: none;
@@ -6235,8 +5717,6 @@ p.bft-health-reasons {
   padding-inline-start: 32px;
 }
 
-/* Without leading attach or voice buttons, compact AiInput aligns its single-line
-   prompt cleanly to the pill's leading edge and clears just the 30px send button. */
 .bft-td-composer[data-compact="true"] [data-slot="ai-input-content"] {
   padding-inline-start: 6px;
   padding-inline-end: 38px;
@@ -6256,8 +5736,6 @@ p.bft-health-reasons {
   font-size: var(--text-xs);
   line-height: var(--text-xs--line-height);
 }
-
-/* Right details panel (matching Comma TaskDetailsPanel — borderless, airy, pill rows) */
 
 .bft-td-rail {
   display: flex;
@@ -6304,8 +5782,6 @@ p.bft-health-reasons {
   gap: var(--spacing-xxs);
 }
 
-/* Comma TaskDetailsPanel pill: no outline, hangs its padding and glyph inset
-   outside the column so the glyph aligns with the section title above. */
 .bft-td-pill {
   display: inline-flex;
   min-width: 0;
@@ -6347,7 +5823,8 @@ p.bft-health-reasons {
   opacity: 0.55;
 }
 
-.bft-td-pill-interactive:focus-visible {
+.bft-td-pill-interactive:focus-visible,
+.bft-td-inline-action:focus-visible {
   box-shadow: var(--shadow-focus-gray);
 }
 
@@ -6441,10 +5918,6 @@ p.bft-health-reasons {
 .bft-td-inline-action:disabled {
   cursor: default;
   opacity: 0.45;
-}
-
-.bft-td-inline-action:focus-visible {
-  box-shadow: var(--shadow-focus-gray);
 }
 
 .bft-td-participants {
@@ -6567,7 +6040,6 @@ p.bft-health-reasons {
   }
 }
 
-/* Daily brief operations */
 .bft-daily-brief-today {
   display: flex;
   flex-direction: column;
@@ -6590,19 +6062,16 @@ p.bft-health-reasons {
   font-variant-numeric: tabular-nums;
 }
 
-/* A section's two header actions, side by side. */
 .bft-actions {
   display: inline-flex;
   gap: var(--spacing-md);
 }
 
-/* The QR code of a Lark app made by a scan, with its link under it. */
 .bft-lark-scan {
   align-items: center;
   text-align: center;
 }
 
-/* The Members choice above the code reads as a form field. */
 .bft-lark-scan > .bft-form-field {
   text-align: start;
 }
@@ -6613,8 +6082,6 @@ p.bft-health-reasons {
   border-radius: var(--radius-md);
 }
 
-/* Feishu / Lark triage timeline: one hairline row per batch. The reveal
-   button sits on the row's first line; revealed text opens below it. */
 .bft-lark-triage-row {
   display: flex;
   min-width: 0;
@@ -6640,7 +6107,6 @@ p.bft-health-reasons {
   flex: 1;
 }
 
-/* Each fact stays whole on a narrow screen; the dots go between them. */
 .bft-lark-triage-facts {
   display: flex;
   flex-wrap: wrap;
@@ -6651,7 +6117,6 @@ p.bft-health-reasons {
   white-space: nowrap;
 }
 
-/* The dot ends a line, never starts one. */
 .bft-lark-triage-facts > span:not(:last-child)::after {
   content: " · ";
   white-space: pre;
@@ -6681,10 +6146,6 @@ p.bft-health-reasons {
   margin: 0;
 }
 
-/*
- * Organization credits and audit: the balance, then hairline sections whose
- * sub-groups carry a small label instead of another divider.
- */
 .bft-org-billing {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
@@ -6775,7 +6236,9 @@ p.bft-health-reasons {
   gap: var(--spacing-xs) var(--spacing-md);
 }
 
-.bft-billing-spent-head p {
+.bft-billing-spent-head p,
+.bft-billing-total p,
+.bft-governance-effects p {
   margin: 0;
 }
 
@@ -6812,7 +6275,6 @@ p.bft-health-reasons {
   );
 }
 
-/* Both caps and the alert percentages share one row; inputs line up at the bottom. */
 .bft-billing-caps {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -6832,7 +6294,6 @@ p.bft-health-reasons {
   padding: var(--spacing-md) 0;
 }
 
-/* A channel's own fields start under its switch label. */
 .bft-billing-nested {
   padding-inline-start: calc(var(--spacing-4xl) + var(--spacing-lg));
 }
@@ -6858,10 +6319,6 @@ p.bft-health-reasons {
 .bft-billing-total {
   display: grid;
   gap: var(--spacing-xxs);
-}
-
-.bft-billing-total p {
-  margin: 0;
 }
 
 .bft-billing-total-line {
@@ -6896,7 +6353,6 @@ p.bft-health-reasons {
   justify-content: space-between;
 }
 
-/* Billing tables sit flush with their section: hairlines, no header band. */
 .bft-billing-table-wrap {
   max-width: 100%;
   overflow-x: auto;
@@ -6931,7 +6387,6 @@ p.bft-health-reasons {
   background: none;
 }
 
-/* The text, not the dot, sets the baseline; the dot centers on the first line. */
 .bft-billing-table .bft-status {
   align-items: baseline;
 }
@@ -6951,7 +6406,6 @@ p.bft-health-reasons {
   white-space: nowrap;
 }
 
-/* On a phone the time wraps between date and time so the amount stays in view. */
 @container (max-width: 480px) {
   .bft-billing-table .bft-billing-time {
     width: auto;
@@ -6981,12 +6435,11 @@ p.bft-health-reasons {
   align-items: center;
   justify-content: flex-end;
   gap: var(--spacing-md);
-  /* Text buttons: their label, not their padding, meets the column edge. */
   margin-inline-end: calc(-1 * var(--spacing-lg));
 }
 
-/* What the last save did: plain text whose edge tells the outcome. */
-.bft-billing-result {
+.bft-billing-result,
+.bft-metric-heading .bft-metric-label a {
   color: var(--bft-text);
 }
 
@@ -7013,10 +6466,6 @@ p.bft-health-reasons {
   gap: var(--spacing-xs);
 }
 
-.bft-metric-heading .bft-metric-label a {
-  color: var(--bft-text);
-}
-
 .bft-metric-heading button {
   inline-size: var(--spacing-3xl);
   block-size: var(--spacing-3xl);
@@ -7024,13 +6473,6 @@ p.bft-health-reasons {
   flex: none;
   margin-block: calc(-1 * var(--spacing-xs));
   padding: 0;
-}
-
-.bft-metrics[data-count="5"] .bft-metric-label,
-.bft-metric-value[data-wrap],
-.bft-metric-detail[data-wrap] {
-  overflow-wrap: anywhere;
-  white-space: normal;
 }
 
 .bft-coverage-filters,
@@ -7088,7 +6530,10 @@ p.bft-health-reasons {
 }
 
 .bft-coverage-platform small,
-.bft-coverage-row-context {
+.bft-coverage-row-context,
+.bft-always-on-name span,
+.bft-always-on-name code,
+.bft-always-on-facts dt {
   color: var(--bft-text-3);
 }
 
@@ -7131,9 +6576,6 @@ p.bft-health-reasons {
   }
 }
 
-/* Agent Swarm requests under strict governance: an owner's queue or the
-   caller's own, above the Agent Swarms. Natural height up to about half the
-   column, then the rows scroll inside. */
 .bft-requests-panel {
   flex: 0 1 auto;
   max-height: 46%;
@@ -7150,11 +6592,6 @@ p.bft-health-reasons {
 .bft-requests-notice {
   flex: none;
   border-bottom: 1px solid var(--bft-line);
-}
-
-/* Two-line cells: everything sits on the first line of text. */
-.bft-requests td {
-  vertical-align: top;
 }
 
 .bft-table .bft-col-person {
@@ -7174,13 +6611,11 @@ p.bft-health-reasons {
   text-align: right;
 }
 
-/* An owner's note on a decision is read whole, not cut at the column's edge. */
 .bft-requests .bft-request-note {
   white-space: normal;
   overflow-wrap: anywhere;
 }
 
-/* 28px buttons centered on the row's 13px first line. */
 .bft-row-actions {
   display: inline-flex;
   gap: 8px;
@@ -7200,7 +6635,6 @@ p.bft-health-reasons {
   }
 }
 
-/* A Swarm's name, then the tag of a restricted kind. */
 .bft-swarm-name {
   display: flex;
   min-width: 0;
@@ -7216,10 +6650,6 @@ p.bft-health-reasons {
   color: var(--bft-text-2);
   font-size: 13px;
   line-height: 1.5;
-}
-
-.bft-governance-effects p {
-  margin: 0;
 }
 
 .bft-governance-effects ul {
@@ -7263,22 +6693,12 @@ p.bft-health-reasons {
   }
 }
 
-.bft-always-on-row + .bft-always-on-row {
-  border-top: 1px solid var(--bft-line);
-}
-
 .bft-always-on-name {
   display: grid;
   flex: 1 1 12rem;
   align-content: start;
   min-width: 0;
   overflow-wrap: anywhere;
-}
-
-.bft-always-on-name span,
-.bft-always-on-name code,
-.bft-always-on-facts dt {
-  color: var(--bft-text-3);
 }
 
 .bft-always-on-facts {
@@ -7294,8 +6714,6 @@ p.bft-health-reasons {
 .bft-always-on-facts dd {
   margin: 0;
 }
-
-/* Token usage: soft cards, a headline over each chart and rounded bars. */
 
 .bft-usage-scroll {
   min-height: 0;
@@ -7399,7 +6817,6 @@ p.bft-health-reasons {
   letter-spacing: 0;
 }
 
-/* The figure's days, small, under it. */
 .bft-usage-spark {
   display: flex;
   height: 30px;
@@ -7459,7 +6876,6 @@ p.bft-health-reasons {
   font-weight: 600;
 }
 
-/* The chart's headline: the daily average, or the day pointed at. */
 .bft-usage-hero {
   display: flex;
   flex-wrap: wrap;
@@ -7556,7 +6972,6 @@ p.bft-health-reasons {
   padding-right: 52px;
 }
 
-/* Dashed lines at the top, half and zero, labeled on the right. */
 .bft-usage-grid-lines {
   position: absolute;
   inset: 0 0 26px;
@@ -7623,7 +7038,6 @@ p.bft-health-reasons {
   justify-content: center;
 }
 
-/* The day pointed at: a guide line from the bar up to the top. */
 .bft-usage-day[data-at] .bft-usage-column::before {
   position: absolute;
   top: 0;
@@ -7780,7 +7194,6 @@ p.bft-health-reasons {
   border-radius: 999px;
 }
 
-/* A year of days, as GitHub draws contributions. */
 .bft-usage-year {
   display: flex;
   flex-wrap: wrap;
@@ -7915,8 +7328,6 @@ p.bft-health-reasons {
   }
 }
 
-/* What's new: one toast at the window's bottom-right corner, where the
-   shared toast stack sits in the Comma app. */
 .bft-whats-new-toast {
   position: fixed;
   right: var(--toast-viewport-inset);
@@ -7978,4 +7389,55 @@ p.bft-health-reasons {
   color: var(--color-text-secondary);
   font-size: var(--text-sm);
   line-height: var(--text-sm--line-height);
+}
+
+.bft-operator {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  gap: var(--spacing-lg);
+}
+
+.bft-operator-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--spacing-lg);
+  padding: var(--spacing-lg) var(--spacing-xl);
+}
+
+.bft-operator-head-main {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: var(--spacing-lg);
+}
+
+.bft-operator-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--spacing-xl);
+}
+
+.bft-operator-grid .bft-panel-body {
+  max-height: calc(var(--spacing-11xl) + var(--spacing-2xl));
+  overflow: auto;
+}
+
+.bft-operator-grid .bft-panel-body.bft-operator-schedules {
+  max-height: none;
+  overflow: visible;
+}
+
+.bft-operator-text {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 1099px) {
+  .bft-operator-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }

@@ -1,0 +1,144 @@
+// This device's socket through Salix to a workspace's stations (station_relay.pion, `stations/index.ts`
+// `#keepRelayed`): a ticket and its socket once a station is asked there, again after it closed with the pauses Electron
+// takes, none for a workspace after its 404 until the next sign-in (the others go on), and none once signed out.
+
+import "json"
+
+let RELAY_PATH : String = "/v1/comma/workspaces/ws_1/station-relay"
+let RELAY_URL : String = "wss://salix.example.com/v1/comma/station-relay"
+
+fn relay_tickets(h : FakeHost) -> Int {
+  let mut n = 0
+  for r in h.sent {
+    if r.req.method == "POST" && r.req.path == RELAY_PATH {
+      n = n + 1
+    }
+  }
+  n
+}
+
+fn relay_answer(h : FakeHost, ticket : String) -> Int {
+  debug_assert(h.respond("POST", RELAY_PATH, 200, "{\"ticket\":\"" + ticket + "\",\"url\":\"" + RELAY_URL + "\"}"), "a ticket asked")
+  let (id, url, t) = h.mesh_carries[h.mesh_carries.length() - 1]
+  debug_assert(url == RELAY_URL && t == ticket, "its socket opened with that ticket: \{t}")
+  id
+}
+
+fn relay_state(h : FakeHost) -> String {
+  h.core.station_relay_state("ws_1").0
+}
+
+// Signed in, a station asked in ws_1: `me`, the endpoint, the credential; the request goes.
+fn relay_linked(h : FakeHost) -> Unit {
+  h.cmd(CoreCmd::ReadStationProfiles("", "mac-1"))
+  debug_assert(relay_tickets(h) == 0, "no ticket before a station is asked")
+  linked(h)
+}
+
+test "station relay: a station asked keeps one socket through Salix; again after it went, after 1 s, 5 s, then 30 s, started over by one that lasted a minute" {
+  let h = signed_in_host()
+  relay_linked(h)
+  debug_assert(relay_tickets(h) == 1 && relay_state(h) == "asking", "one ticket asked once a station is: \{relay_state(h)}")
+  let c1 = relay_answer(h, "t1.secret")
+  debug_assert(relay_state(h) == "carrying", "opening")
+  h.mesh_carried(c1, Ok(()))
+  debug_assert(relay_state(h) == "registered", "registered")
+  // (a second station asked in the workspace: still one socket)
+  h.cmd(CoreCmd::ReadStationProfiles("", "mac-2"))
+  debug_assert(relay_tickets(h) == 1 && h.mesh_carries.length() == 1, "one socket for the workspace")
+  // (Salix closes it at once: 1 s)
+  h.mesh_carry_ended(c1)
+  debug_assert(relay_state(h) == "paused", "paused")
+  h.advance(999L)
+  debug_assert(relay_tickets(h) == 1, "not before 1 s")
+  h.advance(1L)
+  debug_assert(relay_tickets(h) == 2, "a new ticket after 1 s")
+  let c2 = relay_answer(h, "t2.secret")
+  // (it fails before it registered: 5 s)
+  h.mesh_carried(c2, Err("the Salix relay closed before it registered"))
+  h.advance(4999L)
+  debug_assert(relay_tickets(h) == 2, "not before 5 s")
+  h.advance(1L)
+  debug_assert(relay_tickets(h) == 3, "a new ticket after 5 s")
+  let c3 = relay_answer(h, "t3.secret")
+  h.mesh_carried(c3, Ok(()))
+  h.mesh_carry_ended(c3)
+  h.advance(29999L)
+  debug_assert(relay_tickets(h) == 3, "not before 30 s")
+  h.advance(1L)
+  debug_assert(relay_tickets(h) == 4, "a new ticket after 30 s, the longest pause")
+  let c4 = relay_answer(h, "t4.secret")
+  h.mesh_carried(c4, Ok(()))
+  // (one that lasted a minute: the pauses start over)
+  h.advance(60000L)
+  h.mesh_carry_ended(c4)
+  h.advance(1000L)
+  debug_assert(relay_tickets(h) == 5, "1 s again after one that lasted")
+  // (a ticket is never used twice: each socket its own)
+  let tickets : Array[String] = []
+  for c in h.mesh_carries {
+    debug_assert(!tickets.contains(c.2), "a ticket used once: \{c.2}")
+    tickets.push(c.2)
+  }
+  // (a ticket the control plane could not give: a pause too)
+  debug_assert(h.respond("POST", RELAY_PATH, 503, "{\"error\":\"unavailable\"}"), "refused")
+  h.advance(4999L)
+  debug_assert(relay_tickets(h) == 5, "not before 5 s")
+  h.advance(1L)
+  debug_assert(relay_tickets(h) == 6, "asked again after 5 s")
+}
+
+test "station relay: a 404 stops it for the session; signing out closes the socket, and a new sign-in starts it again" {
+  let h = signed_in_host()
+  relay_linked(h)
+  debug_assert(h.respond("POST", RELAY_PATH, 404, "{\"error\":\"not_found\"}"), "no client relay there")
+  debug_assert(h.core.station_relay_state("ws_1") == ("", true), "stopped for the session")
+  h.advance(120000L)
+  h.cmd(CoreCmd::ReadStationProfiles("", "mac-2"))
+  debug_assert(relay_tickets(h) == 1, "never asked again this session")
+  // (a new sign-in: asked again once a station is)
+  h.cmd(CoreCmd::SignOut)
+  sign_in_again(h)
+  h.cmd(CoreCmd::ReadStationProfiles("", "mac-1"))
+  debug_assert(h.respond("GET", "/v1/comma/stations/me", 200, ME), "me read again")
+  debug_assert(h.respond("POST", "/v1/comma/workspaces/ws_1/station-credential", 200, "{\"credential\":\"cred_2\",\"expires_at\":9999999999}"), "a credential again")
+  debug_assert(relay_tickets(h) == 2 && h.core.station_relay_state("ws_1") == ("asking", false), "asked again after a new sign-in")
+  let c = relay_answer(h, "t5.secret")
+  h.mesh_carried(c, Ok(()))
+  // (signing out closes it, and nothing more is asked)
+  h.cmd(CoreCmd::SignOut)
+  debug_assert(h.mesh_uncarries.contains(c), "closed at sign-out")
+  h.mesh_carry_ended(c)
+  h.advance(60000L)
+  debug_assert(relay_tickets(h) == 2 && relay_state(h) == "", "nothing asked once signed out")
+}
+
+// Signs in again on the same device after signing out.
+fn sign_in_again(h : FakeHost) -> Unit {
+  h.cmd(CoreCmd::RequestEmailCode("lin@example.com"))
+  debug_assert(h.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_2\",\"expires_in\":600}"), "login asked")
+  h.cmd(CoreCmd::VerifyEmailCode("123456"))
+  debug_assert(h.respond("POST", "/v1/comma/auth/email/verify", 200, session_json("s_2", "bearer-2")), "verify asked")
+  debug_assert(h.respond("GET", "/v1/comma/me/profile", 200, PROFILE), "profile asked")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces", 200, WORKSPACES), "workspaces asked")
+}
+
+test "station relay: a 404 for one workspace stops only its own; another workspace's registered socket stays" {
+  let h = signed_in_host()
+  relay_linked(h)
+  let c = relay_answer(h, "t1.secret")
+  h.mesh_carried(c, Ok(()))
+  // (the account lists a second workspace, and a station is asked there)
+  h.core.on_workspaces(json::Json::obj([("data", json::Json::Array([
+    json::Json::obj([("group_id", json::Json::Str("g_1")), ("id", json::Json::Str("ws_1")), ("name", json::Json::Str("One")), ("status", json::Json::Str("ready"))]),
+    json::Json::obj([("group_id", json::Json::Str("g_2")), ("id", json::Json::Str("ws_2")), ("name", json::Json::Str("Two")), ("status", json::Json::Str("ready"))]),
+  ]))]))
+  h.cmd(CoreCmd::ReadStationProfiles("ws_2", "mac-2"))
+  debug_assert(h.respond("POST", "/v1/comma/workspaces/ws_2/station-credential", 200, "{\"credential\":\"c2\",\"expires_at\":9999999999}"), "ws_2's credential")
+  debug_assert(h.respond("POST", "/v1/comma/workspaces/ws_2/station-relay", 404, "{\"error\":\"not_found\"}"), "ws_2's ticket refused")
+  debug_assert(relay_state(h) == "registered" && !h.mesh_uncarries.contains(c), "ws_1's socket stays")
+  debug_assert(h.core.station_relay_state("ws_2") == ("", true), "ws_2 stopped for the session")
+  h.advance(120000L)
+  h.cmd(CoreCmd::ReadStationProfiles("ws_2", "mac-3"))
+  debug_assert(!h.has_request("POST", "/v1/comma/workspaces/ws_2/station-relay"), "ws_2 not asked again")
+}

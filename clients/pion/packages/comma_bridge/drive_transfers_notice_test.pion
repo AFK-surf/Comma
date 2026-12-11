@@ -8,7 +8,7 @@ import "comma_core"
 fn dtn_notice(b : Bridge) -> comma_app_state::Notice {
   match b.model.ui.notice.get() {
     Some(n) => n
-    None => comma_app_state::Notice::{ serial: 0, title: "", title_zh: "", detail: "", tone: comma_app_state::NoticeTone::NoticeInfo, said: "", said_args: [], actions: [], key: "", stays: false }
+    None => comma_app_state::Notice::{ serial: 0, title: "", title_zh: "", detail: "", tone: comma_app_state::NoticeTone::NoticeInfo, said: "", said_args: [], actions: [], tertiary: [], key: "", stays: false }
   }
 }
 
@@ -85,4 +85,48 @@ test "P1-216 Drive: Try again (the model's RefreshDrive) reads the listing again
   b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::RefreshDrive))
   debug_assert(count() == before + 1, "read again")
   debug_assert(!b.model.ui.drive_load.get().loading && b.model.ui.drive_load.get().error == "", "listed: neither loading nor failed")
+}
+
+test "Drive shown in a Standard workspace tells the desktop's node host, and leaving it or a Team Workspace tells it no longer (packages/core/src/drive/index.ts #show)" {
+  let s = DrServer::{ md: ["v1"], md_at: [1719990000], refuse: Map::new(), reads: [] }
+  let app = DemoApp::new(test_info(), fn(_s : comma_core::Settings) { () })
+  let ports = BridgePorts::{
+    core: app.host.core,
+    signals: app.signals,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      app.host.cmd(c)
+      dr_answer(app.host, s)
+      app.settle()
+    },
+    open_url: fn(_u : String) { () },
+    platform: comma_app_state::Platform::Linux,
+    traffic_lights: false,
+  }
+  let b = Bridge::new(ports)
+  let told : Array[Bool] = []
+  let fx : Array[comma_app_state::SurfaceFx] = []
+  b.on_local_drive_seen(fn(on : Bool) { told.push(on) })
+  b.on_local_drive(fn(f : comma_app_state::SurfaceFx) -> Bool {
+    fx.push(f)
+    true
+  })
+  app.on_step(fn() { b.sync() })
+  app.start()
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  b.act(comma_app_state::AppAction::TypeCode("424242"))
+  debug_assert(told.length() == 0, "not before Drive is shown")
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+  debug_assert(told == [true], "Drive shown")
+  // (Drive read again: the host is told too)
+  b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::RefreshDrive))
+  debug_assert(fx.contains(comma_app_state::SurfaceFx::RefreshDrive), "read again")
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+  debug_assert(told == [true, false], "Drive left")
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+  debug_assert(told == [true, false, true], "shown again")
+  // (the workspace worked in may not use this computer's Drive (what the core's grant says of it, set here directly))
+  b.model.workspace_local_drive.set(false)
+  b.local_drive_seen_from_model(comma_app_state::Route::Place(comma_app_state::Nav::Drive))
+  debug_assert(told == [true, false, true, false], "a workspace without the grant never uses this device's node")
 }

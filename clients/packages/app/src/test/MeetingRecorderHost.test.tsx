@@ -422,10 +422,4 @@ describe("shared meeting recorder surfaces", () => {
     await waitFor(() => expect(failed).toHaveBeenCalled());
     expect(failed.mock.calls.at(-1)![0]).toMatch(/could not be saved to this device/);
   });
-
-  it("renders nothing without a core (the web)", () => {
-    installNativeBridgeMock({ platform: "web" });
-    const { container } = render(<MeetingRecorderHost />);
-    expect(container).toBeEmptyDOMElement();
-  });
 });

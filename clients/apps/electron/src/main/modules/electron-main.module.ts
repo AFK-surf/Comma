@@ -4,7 +4,7 @@ import { observeDesktopLaunch } from "../analytics-launch";
 import { clockInterval, realMainClock, type MainClock } from "../clock";
 import { ComputeNodeInstallAuthorization } from "./compute-node/install-authorization";
 import { LocalHostMaintenance } from "./compute-node/host-maintenance";
-import { homedir } from "node:os";
+import { homedir, hostname } from "node:os";
 import { AccountComputeNodeService } from "./compute-node/account-service";
 import { getCommaReleaseConfig } from "../../release-config";
 import {
@@ -58,12 +58,14 @@ import {
   audioCaptureStateChangedEvent,
   audioCaptureTranscriptionFailedEvent,
   meetingPresenceStateChangedEvent,
-  offProactivityState,
   proactivityStateChangedEvent,
+  proactivityActivePreviewChangedEvent,
+  proactivityLocalRunChangedEvent,
   computeNodeStateChangedEvent,
   unavailableBrowserSidebarState,
   type AppPreferences,
   type CommaOperatingSystem,
+  type ProactiveDraftPreviewState,
 } from "@comma/native-bridge";
 import { existsSync } from "node:fs";
 import { mkdir, rename as renameFile, rm, writeFile } from "node:fs/promises";
@@ -147,6 +149,7 @@ import type { DesktopGoogleAuthProvider } from "../google-desktop-auth";
 import { DownloadsService, type FilesProvider } from "./files/downloads";
 import type { FileApplicationsPlatform } from "./files/open-applications";
 import { SynchronicityNodeService, type SynchronicityProvider } from "./synchronicity";
+import type { Duplex } from "node:stream";
 import { LocalStationAdmin } from "./local-station";
 import {
   CHAT_UPLOAD_IMAGE_EXTENSIONS,
@@ -159,6 +162,7 @@ import {
   WorkspaceConnectorRuntimeService,
   type StationHost,
   type WorkspaceConnectorRuntimeLike,
+  type WorkspaceConnectorScopeSnapshot,
 } from "./connector-runtime";
 import { canonicalizeSessionAudience } from "./session/credential";
 import { MainNativeSessionAdmissionGuard } from "./session";
@@ -209,11 +213,28 @@ import { loopbackAuthorizationPages } from "../subscription-authorization-page";
 import { MeetingPresenceService } from "./meeting-presence";
 import {
   createMacProactivityService,
+  gatedProactivityProvider,
+  proactivityFeatureEnabled,
   type MacProactivityOptions,
-  type ProactivityProvider,
   type ProactivityService,
 } from "../proactivity";
+import {
+  createE2eLocalRun,
+  e2eLocalRunProvider,
+  type E2eLocalRun,
+} from "../proactivity/e2e-local-run";
 import { createFileDecideClient } from "../proactivity/file-decide-client";
+import type { LocalRunDomain } from "../proactivity/local-run";
+import { createProactiveApi } from "../proactivity/proactive-api";
+import { proposalLabels } from "../proactivity/proposal-labels";
+import { ProactivityWorkspaceSync } from "../proactivity/workspace-sync";
+import {
+  gatedProactiveProposalsProvider,
+  ProactiveProposalsService,
+  unavailableProactiveProposalsProvider,
+  type ProactiveProposalsProvider,
+  type ProactiveProposalsPlatform,
+} from "../proactivity/tr-orchestrator";
 import { proxyCommaApiRequest } from "../protocol";
 import { proactivityLabels } from "../proactivity/proactivity-labels";
 import {
@@ -270,7 +291,7 @@ export interface ElectronMainRuntimeDeps {
    * host, thumbnails and the clipboard. Absent: proactivity stays off and Settings shows it unavailable.
    */
   proactivity?:
-    | Pick<
+    | (Pick<
         MacProactivityOptions,
         | "prepareHelperApp"
         | "cardHostPath"
@@ -280,8 +301,22 @@ export interface ElectronMainRuntimeDeps {
         | "chooseApp"
         | "previewAnchor"
         | "sampleThumbnail"
-      >
+        | "machine"
+      > & {
+        /** Lanes T and R (REQ-TR-06, REQ-R-02..04): absent, no anchor triggers and no proposals. */
+        proposals?: ProactiveProposalsPlatform | undefined;
+      })
     | undefined;
+  /**
+   * An e2e's draft preview (`COMMA_ELECTRON_E2E_PROACTIVE_PREVIEW`, e2e-hooks.ts: never in a release): where lanes T
+   * and R do not run, `proactivity.activePreview` answers it and nothing else of them does.
+   */
+  e2eProactivePreview?: ProactiveDraftPreviewState | undefined;
+  /**
+   * An e2e's local run (`COMMA_ELECTRON_E2E_LOCAL_RUN`, e2e-hooks.ts: never in a release): where lanes T and R do
+   * not run, the real local run domain answers over a scripted scope and an in-memory station.
+   */
+  e2eLocalRun?: E2eLocalRun | undefined;
   /** Bundle id used to open this app's row in the macOS Notifications pane. */
   appBundleId?: string | undefined;
   decorateAppPreferencesProvider?:
@@ -336,6 +371,8 @@ export interface ElectronMainRuntimeDeps {
    * Mac are read and set there. Absent (tests, unbuilt dev) those calls fail with a retryable error.
    */
   stationData?: string | undefined;
+  /** Opens the station's local admin address: a socket by default; an assembly test gives an in-memory stream. */
+  connectLocalStation?: ((address: string) => Duplex) | undefined;
   /** The Computer Use helper the app carries, for the connections' Computer Use. */
   computerUseHelperApp?: string | undefined;
   airDropBinaryPath?: string | undefined;
@@ -519,6 +556,11 @@ export interface ElectronMainContext {
   audioCapture: AudioCaptureRuntime;
   meetingPresence: MeetingPresenceService;
   proactivity: ProactivityService | undefined;
+  proactiveProposals: ProactiveProposalsService | undefined;
+  /** An e2e's draft preview (`COMMA_ELECTRON_E2E_PROACTIVE_PREVIEW`), answered where lanes T and R do not run. */
+  e2eProactivePreview: ProactiveDraftPreviewState | undefined;
+  /** An e2e's local run domain (`COMMA_ELECTRON_E2E_LOCAL_RUN`), answered where lanes T and R do not run. */
+  e2eLocalRun: LocalRunDomain | undefined;
   meetingRecorder: MeetingRecorderMain;
   voiceCall: VoiceCallSocket | undefined;
   browserSidebar: BrowserSidebarProvider;
@@ -569,9 +611,6 @@ const generatedNativePermissions = generatedNativeCapabilityManifest.map(
   (capability) => capability.permission
 );
 const mainWindowNativePermissions = generatedNativePermissions;
-const devWorkbenchNativePermissions = generatedNativeCapabilityManifest
-  .filter(({ id }) => !id.startsWith("session.") || id === "session.state")
-  .map(({ permission }) => permission);
 // The onboarding window reads the session and client settings, opens the
 // browser for plugin authorization, asks for the macOS grants, reads the
 // output volume for its sound, and closes itself; Main records its
@@ -669,9 +708,7 @@ export async function createElectronMainContext(
     clock,
     ...(deps.logger ? { logger: deps.logger } : {}),
     ...(deps.observability ? { observability: deps.observability } : {}),
-    permissionPolicy: createNativePermissionPolicy({
-      isDevelopment: deps.isDevelopment,
-    }),
+    permissionPolicy: createNativePermissionPolicy(),
     registry: webContentsRegistry,
   });
   let meetingRecorder: MeetingRecorderMain | undefined;
@@ -795,6 +832,24 @@ export async function createElectronMainContext(
   const currentMainLocale = () => mainLocale;
   let quickChat: QuickChatService | undefined;
   let proactivity: ProactivityService | undefined;
+  let proactiveProposals: ProactiveProposalsService | undefined;
+  let proposalWorkspaceName = "";
+  /** Lanes F, T and R in the client core's active workspace, and T and R's automatic messages switch. */
+  const proactivityWorkspace = new ProactivityWorkspaceSync({
+    sessionId: () => {
+      const snapshot = session.state();
+      return snapshot.phase === "signed_in" ? snapshot.session.sessionId : undefined;
+    },
+    watchAutomatic: (workspaceId, onValue) =>
+      coreHost
+        ?.client()
+        .subscribe(
+          { topic: "proactive", prefer: workspaceId },
+          onValue,
+          () => undefined
+        ),
+  });
+
   /** The menu-bar menu has a Quick Chat row while it runs. */
   let quickChatAvailable = false;
   const appPreferencesService = await AppPreferencesService.open({
@@ -1044,10 +1099,9 @@ export async function createElectronMainContext(
     ...(deps.googleAuth ? { googleAuth: deps.googleAuth } : {}),
     onSnapshotChanged: (state) => {
       computeNodeSession?.sessionChanged(state);
-      proactivity?.setAuthorization({
-        sessionId: state.phase === "signed_in" ? state.session.sessionId : undefined,
-        workspaceId: state.phase === "signed_in" ? proactivity.workspaceId : undefined,
-      });
+      proactivityWorkspace.sync(
+        state.phase === "signed_in" ? state.session.sessionId : undefined
+      );
       quickChat?.sessionChanged(state);
       if (state.generation !== publishedSessionGeneration) {
         publishedSessionGeneration = state.generation;
@@ -1182,9 +1236,13 @@ export async function createElectronMainContext(
       (value) => {
         const parsed = value as {
           status?: unknown;
-          workspace?: { id?: unknown; kind?: unknown } | null;
+          workspace?: { id?: unknown; kind?: unknown; name?: unknown } | null;
         } | null;
         const workspace = parsed?.status === "ready" ? parsed.workspace : null;
+        proposalWorkspaceName =
+          typeof workspace?.name === "string" ? workspace.name.slice(0, 256) : "";
+        // The local run's sheet names the workspace it acts in.
+        proactiveProposals?.localRunScopeChanged();
         const kind = typeof workspace?.kind === "string" ? workspace.kind : undefined;
         const grants = getWorkspaceCapabilities(workspace ? { kind } : undefined);
         const nextWorkspaceId =
@@ -1194,14 +1252,8 @@ export async function createElectronMainContext(
         if (nextWorkspaceId) {
           workspaceKinds.set(nextWorkspaceId, kind);
         }
-        if (proactivity) {
-          const snapshot = session.state();
-          proactivity.setAuthorization({
-            sessionId:
-              snapshot.phase === "signed_in" ? snapshot.session.sessionId : undefined,
-            workspaceId: nextWorkspaceId,
-          });
-        }
+        // Proactivity is made later (after the session settles): it takes the latest workspace then.
+        proactivityWorkspace.workspaceChanged({ id: nextWorkspaceId, kind });
         const nextPartition = browserSidebarPartition({
           id: nextWorkspaceId,
           kind,
@@ -1235,6 +1287,10 @@ export async function createElectronMainContext(
       { topic: "workspaces" },
       (value) => {
         latestWorkspaces = (value as WorkspacesValue | null) ?? undefined;
+        // The server's flag: lanes F, T and R take it with their workspace (also when they are made later).
+        proactivityWorkspace.featureChanged(
+          proactivityFeatureEnabled(latestWorkspaces)
+        );
         const parsed = value as {
           status?: unknown;
           workspaces?: readonly { id?: unknown; kind?: unknown }[];
@@ -1312,6 +1368,12 @@ export async function createElectronMainContext(
     join(dirname(deps.localFileIndexRoot), "synchronicity");
   const connectorsRootDir =
     deps.connectorsRootDir ?? join(dirname(deps.localFileIndexRoot), "connectors");
+  const connectorScopeChanged = (snapshot: WorkspaceConnectorScopeSnapshot) => {
+    nativeEventBus.emit(connectorRuntimeStateChangedEvent, snapshot);
+    chat.setClientDevices(clientDevices(snapshot));
+    // This computer's device in a workspace is the local run's scope: another device is another scope.
+    proactiveProposals?.localRunScopeChanged();
+  };
   const connectorRuntime =
     deps.connectorRuntime ??
     new WorkspaceConnectorRuntimeService({
@@ -1340,10 +1402,7 @@ export async function createElectronMainContext(
       },
       core: () => coreHost?.client(),
       localFileIndexRoot: deps.localFileIndexRoot,
-      onScopeStateChanged: (snapshot) => {
-        nativeEventBus.emit(connectorRuntimeStateChangedEvent, snapshot);
-        chat.setClientDevices(clientDevices(snapshot));
-      },
+      onScopeStateChanged: (snapshot) => connectorScopeChanged(snapshot),
       ...(deps.logger
         ? {
             log: {
@@ -1356,6 +1415,8 @@ export async function createElectronMainContext(
       staticStatusFilePath: deps.connectorStaticStatusFilePath,
     });
   connectorRuntimeRef = connectorRuntime;
+  // A runtime given from outside says itself when its scopes change.
+  deps.connectorRuntime?.onScopeStateChanged?.(connectorScopeChanged);
   const currentSessionSnapshot = session.state();
   if (
     confirmedWorkspacesSnapshot &&
@@ -1690,16 +1751,77 @@ export async function createElectronMainContext(
         send: (request, url) =>
           proxyCommaApiRequest(request, url, session, undefined, undefined, clock),
       }),
-      collapseNotch: () => deps.notch.close(),
       publish: (state) => nativeEventBus.emit(proactivityStateChangedEvent, state),
       labels: () => proactivityLabels(currentMainLocale()),
     });
-    const signedIn = session.state();
-    proactivity.setAuthorization({
-      sessionId:
-        signedIn.phase === "signed_in" ? signedIn.session.sessionId : undefined,
-      workspaceId: undefined,
-    });
+    const proposalsPlatform = proactivityDeps.proposals;
+    if (proposalsPlatform) {
+      const service = proactivity;
+      let previewWindow: { open(): void; close(): void } | undefined;
+      const proposals = new ProactiveProposalsService({
+        clock,
+        api: createProactiveApi({
+          lease: () => sessionProductLease(session.state()),
+          send: (request, url) =>
+            proxyCommaApiRequest(request, url, session, undefined, undefined, clock),
+        }),
+        // Lanes R and T's rows go to lane F's card host, beside the focused window.
+        overlay: {
+          setProposalOverlay: (overlay, options) =>
+            overlay
+              ? service.showProposals({ ...overlay, appearance: "system" })
+              : service.hideProposals(options),
+        },
+        arbiter: proactivity.arbiter,
+        deviceId: (workspaceId) =>
+          clientDevices(connectorRuntime.scopeSnapshot())[workspaceId],
+        userId: () => {
+          const snapshot = session.state();
+          return snapshot.phase === "signed_in" ? snapshot.principal.userId : undefined;
+        },
+        fallbackRect: proposalsPlatform.fallbackRect,
+        publishPreview: (state) =>
+          nativeEventBus.emit(proactivityActivePreviewChangedEvent, state),
+        chooseSavePath: proposalsPlatform.chooseSavePath,
+        openExternal: proposalsPlatform.openExternal,
+        ...(proposalsPlatform.chooseDirectory
+          ? { chooseDirectory: proposalsPlatform.chooseDirectory }
+          : {}),
+        localRunNames: () => {
+          const snapshot = session.state();
+          if (snapshot.phase !== "signed_in") return undefined;
+          return {
+            userDisplay: snapshot.principal.displayName ?? snapshot.principal.email,
+            workspaceName: proposalWorkspaceName,
+            deviceName: hostname().slice(0, 256),
+          };
+        },
+        publishLocalRun: (state) =>
+          nativeEventBus.emit(proactivityLocalRunChangedEvent, state),
+        ...(proposalsPlatform.openTask ? { openTask: proposalsPlatform.openTask } : {}),
+        openPreviewWindow: () => previewWindow?.open(),
+        closePreviewWindow: () => previewWindow?.close(),
+        station: new LocalStationAdmin({
+          data: deps.stationData,
+          clock,
+          ...(deps.connectLocalStation ? { connect: deps.connectLocalStation } : {}),
+        }).proactiveLocalCli(),
+        labels: () => proposalLabels(currentMainLocale()),
+      });
+      previewWindow = proposalsPlatform.createPreviewWindow?.(() =>
+        proposals.previewWindowClosed()
+      );
+      proactivity.setProposalListener({
+        action: (event) => void proposals.onProposalAction(event),
+        closed: (event) => proposals.proposalClosed(event),
+        held: (event) => proposals.proposalsHeld(event),
+        lost: () => proposals.proposalOverlayLost(),
+      });
+      proactivity.setAnchorObserver(proposals);
+      proactiveProposals = proposals;
+    }
+    // The workspace the client core said is active while the session settled (or none yet).
+    proactivityWorkspace.attach({ lane: proactivity, proposals: proactiveProposals });
     void proactivity
       .applySettings(
         (appPreferencesService.state().clientSettings ?? defaultCommaClientSettings)
@@ -2083,9 +2205,7 @@ export async function createElectronMainContext(
   const peers = deps.createPeerMessageChannel
     ? new NativePeerBrokerService({
         createMessageChannel: deps.createPeerMessageChannel,
-        permissionPolicy: createNativePermissionPolicy({
-          isDevelopment: deps.isDevelopment,
-        }),
+        permissionPolicy: createNativePermissionPolicy(),
         registry: webContentsRegistry,
       })
     : unavailablePeersProvider;
@@ -2094,9 +2214,7 @@ export async function createElectronMainContext(
     ipcMain: deps.ipcMain,
     ...(deps.logger ? { logger: deps.logger } : {}),
     ...(deps.observability ? { observability: deps.observability } : {}),
-    permissionPolicy: createNativePermissionPolicy({
-      isDevelopment: deps.isDevelopment,
-    }),
+    permissionPolicy: createNativePermissionPolicy(),
     resolveCallerContext: (event) => webContentsRegistry.resolveCallerContext(event),
     senderPolicy: createSenderPolicy({
       devOrigins: toOriginList(deps.devServerUrl),
@@ -2147,6 +2265,18 @@ export async function createElectronMainContext(
     browserSidebar,
     meetingPresence,
     proactivity,
+    proactiveProposals,
+    e2eProactivePreview: deps.e2eProactivePreview,
+    e2eLocalRun:
+      !proactiveProposals && deps.e2eLocalRun
+        ? createE2eLocalRun({
+            script: deps.e2eLocalRun,
+            clock,
+            preview: deps.e2eProactivePreview,
+            publish: (state) =>
+              nativeEventBus.emit(proactivityLocalRunChangedEvent, state),
+          }).domain
+        : undefined,
     meetingRecorder,
     voiceCall,
     chat,
@@ -2189,6 +2319,8 @@ export async function createElectronMainContext(
       deps.lanNearbyPlatform?.close();
       // A live tap must not outlive Main; drop it before the snapshot store goes.
       await meetingPresence.close();
+      proactivityWorkspace.close();
+      proactiveProposals?.close();
       await proactivity?.close();
       await audioCapture.close();
       stopLocalFileCleanup();
@@ -2278,7 +2410,15 @@ export function registerNativeBridgeHandlersFromContext(context: ElectronMainCon
     audioCapture: context.audioCapture,
     browserSidebar: context.browserSidebar,
     meetingPresence: context.meetingPresence,
-    proactivity: context.proactivity ?? unavailableProactivityProvider,
+    // The server's Proactivity flag gates every app call of lane F and of lanes T and R, each in one place.
+    proactivity: gatedProactivityProvider(context.proactivity),
+    proactiveProposals: context.proactiveProposals
+      ? gatedProactiveProposalsProvider(context.proactiveProposals)
+      : context.e2eLocalRun
+        ? e2eLocalRunProvider(context.e2eLocalRun, context.e2eProactivePreview)
+        : context.e2eProactivePreview
+          ? e2ePreviewProvider(context.e2eProactivePreview)
+          : unavailableProactiveProposalsProvider,
     meetingRecorder: context.meetingRecorder,
     ...(context.voiceCall
       ? {
@@ -2303,6 +2443,9 @@ export function registerNativeBridgeHandlersFromContext(context: ElectronMainCon
     localStation: new LocalStationAdmin({
       data: context.runtimeDeps.stationData,
       clock: context.runtimeDeps.clock,
+      ...(context.runtimeDeps.connectLocalStation
+        ? { connect: context.runtimeDeps.connectLocalStation }
+        : {}),
     }),
     nativeInfo: context.nativeInfo,
     notch: context.runtimeDeps.notch,
@@ -2428,16 +2571,6 @@ const unavailableClientControlBrowser: ClientControlBrowser = {
 };
 
 /** Proactivity where this runtime has none (not macOS, or a test app): off, and every command a no-op. */
-const unavailableProactivityProvider: ProactivityProvider = {
-  state: async () => offProactivityState,
-  unmuteApp: async () => ({ ok: false }),
-  resetCooldowns: async () => ({ ok: false }),
-  openAccessibilityPermission: async () => ({ opened: false }),
-  pickExcludedApp: async () => null,
-  setPaused: async () => ({ ok: false, pausedByUser: false }),
-  previewFileCard: async () => ({ shown: false }),
-};
-
 function asBrowserSidebarOwnerWindow(
   window: unknown
 ): BrowserSidebarOwnerWindowLike | undefined {
@@ -2470,7 +2603,7 @@ function toOriginList(url: string | undefined) {
   }
 }
 
-function grantsByRole({ isDevelopment }: { isDevelopment: boolean }) {
+function grantsByRole() {
   return {
     "main-window": mainWindowNativePermissions,
     "site-permission-menu": ["site-permission-menu.control", "app-preferences.read"],
@@ -2483,13 +2616,14 @@ function grantsByRole({ isDevelopment }: { isDevelopment: boolean }) {
       "app-preferences.read",
     ],
     "onboarding-window": onboardingWindowNativePermissions,
-    ...(isDevelopment ? { "dev-workbench": devWorkbenchNativePermissions } : {}),
+    // The memory-only draft preview reads its draft and acts on it; nothing else of the app.
+    "proactive-preview-window": ["proactivity.proposals", "app-preferences.read"],
   };
 }
 
-function createNativePermissionPolicy({ isDevelopment }: { isDevelopment: boolean }) {
+function createNativePermissionPolicy() {
   return createRolePermissionPolicy({
-    grantsByRole: grantsByRole({ isDevelopment }),
+    grantsByRole: grantsByRole(),
   });
 }
 
@@ -2501,4 +2635,11 @@ function clientDevices(snapshot: {
   for (const scope of snapshot.scopes)
     if (scope.deviceId) devices[scope.workspaceId] = scope.deviceId;
   return devices;
+}
+
+/** Lanes T and R as an e2e shows its draft preview: the active preview is the e2e's, and nothing else runs. */
+function e2ePreviewProvider(
+  state: ProactiveDraftPreviewState
+): ProactiveProposalsProvider {
+  return { ...unavailableProactiveProposalsProvider, activePreview: async () => state };
 }

@@ -14,7 +14,8 @@ defmodule SalixIM.Triage.ClickHousePatrolWorker do
 
   require Logger
 
-  alias SalixIM.Triage.{ClickHousePatrol, ClickHouseReader, Telemetry}
+  alias SalixIM.Triage.{ClickHousePatrol, Telemetry}
+  alias SalixIM.SlackMessageMirror.Reader
   alias SalixIM.ProviderConnects
   alias SalixStore.{SlackTriageChannels, TriagePatrolCursors, TriagePatrolScanState}
 
@@ -300,7 +301,7 @@ defmodule SalixIM.Triage.ClickHousePatrolWorker do
   end
 
   defp normalize_config(opts) do
-    reader = Keyword.get(opts, :reader, ClickHouseReader.impl())
+    reader = Keyword.get(opts, :reader, Reader.impl())
     channel_store = Keyword.get(opts, :channel_store, SlackTriageChannels)
     cursor_store = Keyword.get(opts, :cursor_store, TriagePatrolCursors)
     provider_connects = Keyword.get(opts, :provider_connects, ProviderConnects)

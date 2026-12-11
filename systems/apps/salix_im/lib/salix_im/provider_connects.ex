@@ -15,7 +15,7 @@ defmodule SalixIM.ProviderConnects do
   alias SalixIM.Provider.Slack.API, as: SlackAPI
   alias SalixIM.Provider.Slack.ConversationIngress, as: SlackConversationIngress
   alias SalixIM.Provider.Slack.Permalink, as: SlackPermalink
-  alias SalixIM.Triage.ExpressionContext
+  alias SalixIM.ExpressionContext
 
   alias SalixIM.{
     GroupDirectory,
@@ -286,11 +286,22 @@ defmodule SalixIM.ProviderConnects do
     end
   end
 
-  @doc "Reads the current authority for one exact configured Slack channel."
+  @doc """
+  Reads the current authority for one exact configured Slack channel. A
+  tenant on Slack group triage (`SalixIM.GroupTriage.Slack.rollout_status/1`)
+  has none: the older Slack triage neither takes in, admits nor answers
+  anything for it, so the two engines never both speak in one organization.
+  When that cannot be read, the authority is unavailable. An AI colleague's
+  Group (`operator`) has none either: the older Slack triage knows no
+  probation or pause, so such a Swarm's Slack channels are triaged only once
+  its tenant is on Slack group triage.
+  """
   def get_slack_triage_authority(tenant_id, group_id, connect_id, channel_id) do
     channel_id = trim(channel_id)
 
-    with {:ok, group} <- GroupDirectory.get_group(group_id, tenant_id),
+    with {:ok, false} <- SalixIM.GroupTriage.Slack.rollout_status(tenant_id),
+         {:ok, group} <- GroupDirectory.get_group(group_id, tenant_id),
+         true <- group["operator"] != true,
          {:ok, rec} <- CasRecord.get(Keys.ctl_im_connect(group_id, trim(connect_id))),
          true <- slack_triage_connect_ready?(rec, group, tenant_id),
          true <- rec["triage_enabled"] == true do
@@ -305,6 +316,7 @@ defmodule SalixIM.ProviderConnects do
           {:error, :slack_triage_authority_unavailable}
       end
     else
+      {:ok, true} -> {:error, :slack_triage_authority_ineligible}
       false -> {:error, :slack_triage_authority_ineligible}
       {:error, :not_found} -> {:error, :slack_triage_authority_ineligible}
       {:error, _reason} -> {:error, :slack_triage_authority_unavailable}
@@ -2646,12 +2658,68 @@ defmodule SalixIM.ProviderConnects do
         # not strand the provider reservation permanently.
         {:ok, deleted} ->
           drop_directory_copy(deleted)
-          ProviderIdentity.release(deleted)
+          # Both run on every retry; neither waits for the other.
+          identity = ProviderIdentity.release(deleted)
+          triage = retire_group_triage(deleted)
+          if identity == :ok, do: triage, else: identity
 
         error ->
           error
       end
     end)
+  end
+
+  @doc """
+  Releases the chats a removed connect of `tenant_id` still watches in group
+  triage (`SalixIM.GroupTriage`): `:released` when the connect of `group_id`
+  is deleted or gone, `:held` while it exists. For a chat whose holder was
+  removed before its retirement released it.
+  """
+  @spec release_retired_triage(String.t(), String.t(), String.t(), String.t()) ::
+          :released | :held | {:error, term()}
+  def release_retired_triage(tenant_id, provider, group_id, connect_id)
+      when is_binary(group_id) and is_binary(connect_id) do
+    case CasRecord.get(Keys.ctl_im_connect(group_id, connect_id)) do
+      {:ok,
+       %{"deleted_at" => deleted_at, "tenant_id" => ^tenant_id, "provider" => ^provider} =
+           rec}
+      when not is_nil(deleted_at) ->
+        released(retire_group_triage(rec))
+
+      {:ok, _connect} ->
+        :held
+
+      {:error, :not_found} ->
+        released(
+          retire_group_triage(%{
+            "tenant_id" => tenant_id,
+            "provider" => provider,
+            "connect_id" => connect_id
+          })
+        )
+
+      {:error, _reason} = error ->
+        error
+    end
+  end
+
+  def release_retired_triage(_tenant_id, _provider, _group_id, _connect_id), do: :held
+
+  defp released(:ok), do: :released
+  defp released({:error, _reason} = error), do: error
+
+  # A removed connect no longer watches its chats (`SalixIM.GroupTriage`), so
+  # another connect of the tenant can watch them. A failure fails the
+  # retirement, and the caller's retry runs it again.
+  defp retire_group_triage(%{"provider" => provider} = connect) do
+    if provider in SalixIM.GroupTriage.Adapter.providers(),
+      do:
+        SalixIM.GroupTriage.store(provider).retire_source(
+          connect["tenant_id"],
+          provider,
+          connect["connect_id"]
+        ),
+      else: :ok
   end
 
   defp drop_directory_copy(%{"provider" => "feishu", "connect_id" => connect_id}),
@@ -3807,12 +3875,18 @@ defmodule SalixIM.ProviderConnects do
         source_message_id,
         opts \\ []
       ) do
-    with {:ok, _group} <-
+    with {:ok, group} <-
            SalixIM.QQTiming.measure("group_check", fn -> GroupDirectory.get_group(group_id) end),
          :ok <-
            validate_required_attrs(
              %{"source_message_id" => source_message_id},
              ["source_message_id"]
+           ),
+         :ok <-
+           SalixIM.OperatorAudience.admit_inbound(
+             group,
+             metadata,
+             trim(source_message_id)
            ),
          # A `<salix-command>` block in what the SENDER TYPED is an instruction
          # to Salix, not agent input. Interception is here — the single funnel
@@ -3835,10 +3909,33 @@ defmodule SalixIM.ProviderConnects do
                metadata,
                replayed?: Keyword.get(opts, :command_replayed?, false)
              )
-           end) do
+           end),
+         :ok <- admit_while_paused(group, metadata, source_message_id) do
       deliver_router_provider_message(group_id, content, metadata, source_message_id, opts)
     end
   end
+
+  # A paused AI colleague hears no person: their own message is taken (the
+  # provider is answered, as for any ignored event) and dropped. The
+  # product's own notices (`provider_system`) and provider events in no one's
+  # name (a Slack channel made, the bot added) still reach the Router, and a
+  # `<salix-command>` is still run (it is intercepted before). Only a Group
+  # CFT marked an AI colleague's (`operator`) is asked, so any other Group
+  # reads nothing more here. A pause that cannot be read now asks the
+  # provider to deliver again instead of dropping a person's message.
+  defp admit_while_paused(%{"operator" => true} = group, metadata, source_message_id) do
+    if SalixIM.AgentDeliveryPayload.person_message?(metadata, trim(source_message_id)) do
+      case SalixIM.Ports.CmftVoice.swarm_paused?(group["group_id"]) do
+        {:ok, false} -> :ok
+        {:ok, true} -> {:error, {:ignored, :swarm_paused}}
+        {:error, _reason} -> {:error, :swarm_pause_unavailable}
+      end
+    else
+      :ok
+    end
+  end
+
+  defp admit_while_paused(_group, _metadata, _source_message_id), do: :ok
 
   defp deliver_router_provider_message(
          group_id,

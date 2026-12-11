@@ -17,6 +17,9 @@ extern "C" fn comma_mesh_cancel(id : Int64) -> Unit
 extern "C" fn comma_mesh_next(timeout_ms : Int) -> Ptr
 extern "C" fn comma_mesh_answer_free(a : Ptr) -> Unit
 extern "C" fn comma_mesh_close() -> Unit
+extern "C" fn comma_mesh_wake() -> Unit
+extern "C" fn comma_mesh_test_answer(id : Int64) -> Unit
+extern "C" fn comma_mesh_test_end() -> Unit
 
 ///|
 /// The library's file name on `os` ("macos", "linux", "windows"), as native.ts names the part's file.
@@ -44,6 +47,13 @@ pub fn mesh_load(path : String) -> Bool {
 /// Stops the mesh: every endpoint, connection and stream goes, and what was under way is never answered.
 pub fn mesh_close() -> Unit {
   comma_mesh_close()
+}
+
+///|
+/// Ends the wait of the thread taking the mesh's answers (`MeshCaller::next_or_woken`), or its next one if it is not
+/// waiting yet: that thread has other work. Any thread may call it.
+pub fn mesh_wake() -> Unit {
+  comma_mesh_wake()
 }
 
 ///|
@@ -161,6 +171,49 @@ pub fn MeshCaller::next_for(self : MeshCaller, want : (Int64) -> Bool, timeout_m
       return Some(a)
     }
     self.early.set(a.id, a)
+  }
+  None
+}
+
+///|
+/// The next answer `want` takes, waiting at most `timeout_ms` (-1: with no limit), or none once `mesh_wake` was called
+/// (since the last wait, or during this one): the one wait of a thread that has other work too. Answers for operations
+/// of this caller's that `want` does not take are kept for later, as `next_for` keeps them.
+pub fn MeshCaller::next_or_woken(self : MeshCaller, want : (Int64) -> Bool, timeout_ms : Int) -> Option[MeshAnswer] {
+  for k in self.early.keys() {
+    if want(k) {
+      match self.early.get(k) {
+        Some(a) => {
+          self.early.remove(k)
+          return Some(a)
+        }
+        None => ()
+      }
+    }
+  }
+  let t0 = clock_monotonic_us()
+  while true {
+    let left = if timeout_ms < 0 {
+      -1
+    } else {
+      let l = timeout_ms - ((clock_monotonic_us() - t0) / 1000L).to_int()
+      if l < 0 { 0 } else { l }
+    }
+    let p = comma_mesh_next(left)
+    if ptr_is_null(p) {
+      return None
+    }
+    let a = take_answer(p)
+    if self.pending.get(a.id) is Some(_) {
+      self.pending.remove(a.id)
+      if want(a.id) {
+        return Some(a)
+      }
+      self.early.set(a.id, a)
+    }
+    if left == 0 {
+      return None
+    }
   }
   None
 }

@@ -8,13 +8,8 @@ defmodule SalixSignal.Account.RegistrationRequestsTest do
   #
   # The "check SVR2 credentials" case is not run: registration lock and
   # secure value recovery are deferred (CRS-02, Comma decision 2).
-  use SystemsClock.Case, async: true
-
-  # Upper bounds on a loaded machine, not expectations: a TLS connect and
-  # upgrade (the chat client's own connect timeout is 10 s), and any other
-  # wait for a message or a task.
-  @connect_ms 30_000
-  @wait_ms 30_000
+  use SystemsClock.Case, async: false
+  use SystemsClock.Test, scope: ["Elixir.SalixSignal", "Elixir.ThousandIsland", "Elixir.Bandit"]
 
   alias SalixSignal.Account.{Registration, Verification}
   alias SalixSignal.Service.Chat
@@ -48,8 +43,8 @@ defmodule SalixSignal.Account.RegistrationRequestsTest do
          roots: [chain.root]}
       )
 
-    assert_receive {:signal_chat, ^chat, {:connected, _}}, @connect_ms
-    assert_receive {:fake_chat, :connected, socket}, @connect_ms
+    settle_receive({:signal_chat, ^chat, {:connected, _}})
+    settle_receive({:fake_chat, :connected, socket})
     %{transport: {:chat, chat}, socket: socket}
   end
 
@@ -58,7 +53,7 @@ defmodule SalixSignal.Account.RegistrationRequestsTest do
   defp exchange(%{socket: socket}, vector, fun, check_body) do
     task = SystemsRuntime.Task.async(fun)
     expected = vector["outputs"]["request"]
-    assert_receive {:fake_chat, :frame, ^socket, %Frame.Request{} = request}, @wait_ms
+    settle_receive({:fake_chat, :frame, ^socket, %Frame.Request{} = request})
 
     assert request.verb == expected["verb"]
     assert request.path == expected["path"]

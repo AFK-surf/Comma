@@ -13,12 +13,13 @@ defmodule SalixIM.Triage.Investigation do
   alias SalixIM.Provider.Util
 
   alias SalixIM.Triage.{
-    ClickHouseReader,
     ProductDecision,
     ProductObligation,
     SlackEffectAdapter,
     StillfailCoordination
   }
+
+  alias SalixIM.SlackMessageMirror.Reader
 
   alias SalixStore.{StationTaskIndex, TriageProductRuntime}
 
@@ -171,7 +172,7 @@ defmodule SalixIM.Triage.Investigation do
            "channel_id" => target["channel_id"]
          },
          {:ok, page} <-
-           ClickHouseReader.impl().read_thread(
+           Reader.impl().read_thread(
              channel_scope,
              target["thread_ts"],
              limit: 200,
@@ -264,7 +265,7 @@ defmodule SalixIM.Triage.Investigation do
   defp put_positive_int(map, _key, _value), do: map
 
   defp read_channel_context(channel_scope, thread_ts, connect) do
-    reader = ClickHouseReader.impl()
+    reader = Reader.impl()
 
     if is_atom(reader) and function_exported?(reader, :history, 2) do
       before_msgs =

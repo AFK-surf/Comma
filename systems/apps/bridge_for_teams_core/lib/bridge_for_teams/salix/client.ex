@@ -790,6 +790,21 @@ defmodule BridgeForTeams.Salix.Client do
   # `/.salix/websites/<name>/index.html` publishes/updates a hosted site.
   @callback write_agent_file(agent_id :: String.t(), path :: String.t(), body :: binary()) ::
               result()
+  # Create one file in an agent's VFS only if it does not exist
+  # (`SalixAgent.Workspace.write/4` with `if_none_match: true`, checked in the
+  # same commit). `{:error, :exists}` leaves the file as it is.
+  @callback create_agent_file(agent_id :: String.t(), path :: String.t(), body :: binary()) ::
+              result()
+  # As `create_agent_file/3`, with the write's options: `idempotency_key`
+  # names this attempt, so a create after a delete is not taken for the
+  # earlier one with the same body.
+  @callback create_agent_file(
+              agent_id :: String.t(),
+              path :: String.t(),
+              body :: binary(),
+              opts :: keyword()
+            ) :: result()
+  @optional_callbacks create_agent_file: 4
   # Recursively delete a path from an agent's VFS
   # (`SalixAgent.Workspace.delete/3` with `recursive: true` — a billing-gated
   # storage delete). Returns `{:ok, %{"path" => .., "deleted" => n}}`.
@@ -931,6 +946,12 @@ defmodule BridgeForTeams.Salix.Client do
               {:ok, [map()]} | {:error, term()}
   @callback pause_loop(agent_id :: String.t(), loop_id :: String.t()) ::
               {:ok, map()} | {:error, term()}
+  # Whether the schedule `schedule_id` claimed its occurrence at
+  # `scheduled_for_ms` (`SalixStore.ScheduleRuns.claim_state/2`): the insert-once
+  # run claim, kept 30 days, says that occurrence fired, whatever session it
+  # reached. An unreadable claim answers true.
+  @callback schedule_run_claimed?(schedule_id :: String.t(), scheduled_for_ms :: integer()) ::
+              {:ok, boolean()} | {:error, term()}
   @callback resume_loop(agent_id :: String.t(), loop_id :: String.t()) ::
               {:ok, map()} | {:error, term()}
   @callback end_loop(agent_id :: String.t(), loop_id :: String.t()) ::

@@ -11,3 +11,5 @@ comma_store = { path = "../../comma_store" }
 comma_net = { path = ".." }
 comma_tls = { path = "../../comma_tls" }
 crypto = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "crypto-v0.8.1", subdir = "packages/crypto" }
+# Pion's std/os at the rev comma_desktop takes std/proc from: `SSL_CERT_FILE` set for the web picture checks.
+os = { git = "https://github.com/AFK-surf/pion.git", rev = "5ce344985b67f6bfa312951ac6c9618674e11ed7", subdir = "std/os" }

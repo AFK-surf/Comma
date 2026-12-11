@@ -1189,7 +1189,7 @@ defmodule SalixIM.Provider.Lark do
       sender_type = str(sender["sender_type"])
 
       cond do
-        not (sender_type == "app" and sender_id != "" and sender_id in bot_ids(connect)) ->
+        not (sender_type in ["app", "bot"] and sender_id != "" and sender_id in bot_ids(connect)) ->
           {:error, "Lark message is not authored by this bot"}
 
         is_binary(chat_id) and str(message["chat_id"]) != chat_id ->

@@ -10,7 +10,6 @@ defmodule SalixIM.TriageReadModelTest do
 
   alias SalixIM.Triage.{
     Bucketing,
-    CanonicalJSON,
     Ledger,
     Pipeline,
     ReadModel,
@@ -18,6 +17,8 @@ defmodule SalixIM.TriageReadModelTest do
     RunFence,
     Runtime
   }
+
+  alias SalixIM.CanonicalJSON
 
   alias SalixStore.{
     CasRecord,

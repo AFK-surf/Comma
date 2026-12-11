@@ -361,8 +361,13 @@ fn AppModel::submit_new_task(self : AppModel) -> Array[Effect] {
   if waiting || (words == "" && files.length() == 0) {
     return none
   }
+  // (only a place ready makes the Task, and it goes where it says: `new_task_place_now`)
+  let place = match signals::untracked(fn() { self.new_task_place_now() }) {
+    NewTaskPlaceNow::PlaceReady(t) => t
+    _ => return none
+  }
   let sent = compose_with_attachments(words, files)
-  match d.target {
+  match place {
     NewTaskTarget::TargetRepo(owner, name, _) => {
       if owner.trim(" ").to_string() == "" || name.trim(" ").to_string() == "" {
         return none
@@ -602,26 +607,24 @@ fn AppModel::new_task_act(self : AppModel, a : AppAction) -> Array[Effect] {
       match draft {
         Some(d) =>
           if editing && d.collaborator_id == "" && !d.asking {
-            // (a station of a device no longer listed is not taken: its device's own, or the cloud once listed)
-            let devices = signals::untracked(fn() { self.new_task_devices.get() })
-            let target = match new_task_place_of(place) {
-              Some(NewTaskTarget::TargetStation(dev, st)) => {
-                let mut known = devices.length() == 0
-                for x in devices {
-                  if x.id == dev {
-                    known = true
-                  }
+            // (a computer or a still.fail station is kept, waiting on what it depends on, and so is nothing kept ("": the
+            // host has none for the workspace); Comma's cloud and Code at once: `settle_new_task_place`)
+            let target = new_task_place_of(place)
+            self.new_task_kept.set(match target {
+              Some(t) =>
+                match t {
+                  NewTaskTarget::TargetComputer(_) | NewTaskTarget::TargetStation(_, _) => Some(NewTaskKept::KeptPlace(t))
+                  _ => None
                 }
-                if known { Some(NewTaskTarget::TargetStation(dev, st)) } else { None }
-              }
-              t => t
-            }
+              None => if place == "" { Some(NewTaskKept::KeptNothing) } else { None }
+            })
             let restored_model = new_task_model_of(model)
             let restored_effort = new_task_effort_of(model)
             if restored_effort != "" || model == "" || model == "builtin" {
               self.new_task_cloud_effort.set(restored_effort)
             }
             self.new_task.set(Some(NewTaskDraft::{ ..d, target: target.unwrap_or(d.target), model: restored_model }))
+            self.settle_new_task_place()
             none
           } else {
             none

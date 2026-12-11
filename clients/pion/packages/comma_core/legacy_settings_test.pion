@@ -1,0 +1,190 @@
+// The settings import at start: what the host read from the Electron app's file is added once, in one batch with the
+// record of it, only where this app surely holds nothing yet; the introduction's accounts joined; the language only where none
+// is kept. Nothing is taken or recorded where this core cannot tell what it holds or what it was given, and a batch not
+// kept on the device is done again at the next start, the same.
+
+fn ls_staged(valid : Bool, prefs : String, locale : String) -> String {
+  "{\"valid\":" + (if valid { "true" } else { "false" }) + ",\"prefs\":" + prefs + ",\"locale\":" + locale + "}"
+}
+
+fn ls_pref(h : FakeHost, k : String) -> Option[String] {
+  h.core.extra.prefs.get(k)
+}
+
+test "legacy settings at start: taken once where nothing is kept, with the record, the language where none is named" {
+  let h = FakeHost::new(test_host_info())
+  // (the person already chose analytics on in this app and finished the introduction as u_ada)
+  h.store.set(PREFS_KEY, "[[\"usageAnalyticsEnabled\",\"true\"],[\"onboardingCompletedUserIds\",\"u_ada\"]]")
+  h.store.set(LEGACY_SETTINGS_ENTRY, ls_staged(true, "[[\"usageAnalyticsEnabled\",\"false\"],[\"theme\",\"dark\"],[\"onboardingCompletedUserIds\",\"u_lin\\nu_ada\"]]", "\"zh\""))
+  h.start()
+  debug_assert(ls_pref(h, "usageAnalyticsEnabled") == Some("true"), "this app's own choice stays")
+  debug_assert(ls_pref(h, "theme") == Some("dark"), "a key this app did not hold is taken")
+  debug_assert(ls_pref(h, "onboardingCompletedUserIds") == Some("u_ada\nu_lin"), "the introduction's accounts joined")
+  debug_assert(ls_pref(h, LEGACY_SETTINGS_DONE) == Some("true"), "the import recorded")
+  debug_assert(h.core.settings().locale == LocalePref::Zh, "the language taken: none was kept")
+  // (kept: both the preferences and the language, in the store as one batch wrote them)
+  debug_assert(h.store.get(LEGACY_SETTINGS_DONE_KEY) is Some(_) && h.store.get(PREFS_KEY).unwrap_or("").contains("\"dark\"") && h.store.get(SETTINGS_KEY).unwrap_or("").contains("\"zh\""), "kept together")
+  // (started again with the same staged import, after the person changed the theme: nothing taken again)
+  h.cmd(CoreCmd::Extra(ExtraCmd::SetPref("theme", "light")))
+  let h2 = FakeHost::new(test_host_info())
+  for k in h.store.keys() {
+    h2.store.set(k, h.store.get(k).unwrap_or(""))
+  }
+  h2.start()
+  debug_assert(ls_pref(h2, "theme") == Some("light"), "a later start takes nothing again")
+}
+
+test "legacy settings at start: a kept language stays; a file the old app read as defaults gives only the record" {
+  let h = FakeHost::new(test_host_info())
+  h.store.set(SETTINGS_KEY, "{\"theme\":\"system\",\"hue\":250,\"locale\":\"en\",\"devApi\":\"\"}")
+  h.store.set(LEGACY_SETTINGS_ENTRY, ls_staged(true, "[]", "\"zh\""))
+  h.start()
+  debug_assert(h.core.settings().locale == LocalePref::En, "the language this app keeps stays")
+  // (was: an entry saying the file was read as defaults yet carrying preferences was recorded done with nothing taken;
+  // now it is no entry the host makes, so nothing is recorded and the next start reads the file again: the review found
+  // a broken import recorded as done)
+  let g = FakeHost::new(test_host_info())
+  g.store.set(LEGACY_SETTINGS_ENTRY, ls_staged(false, "[]", "null"))
+  g.start()
+  debug_assert(ls_pref(g, LEGACY_SETTINGS_DONE) == Some("true"), "a file read as defaults: nothing taken, recorded")
+  for bad in [
+    "{oops", ls_staged(false, "[[\"theme\",\"dark\"]]", "null"), ls_staged(true, "[[\"notAKey\",\"x\"]]", "null"),
+    ls_staged(true, "[[\"systemNotifications\",\"maybe\"]]", "null"), ls_staged(true, "[[\"theme\"]]", "null"),
+    ls_staged(true, "[]", "\"fr\""), ls_staged(true, "[[\"computerMesh\",\"on\"]]", "null"),
+    "{\"valid\":true,\"prefs\":[],\"locale\":null,\"more\":1}",
+  ] {
+    let b = FakeHost::new(test_host_info())
+    b.store.set(LEGACY_SETTINGS_ENTRY, bad)
+    b.start()
+    debug_assert(ls_pref(b, LEGACY_SETTINGS_DONE) == None && ls_pref(b, "theme") == None, "not one the host makes: nothing taken or recorded: " + bad)
+  }
+}
+
+test "legacy settings at start: what this app holds not known: nothing taken over it, nothing recorded" {
+  let entry = ls_staged(true, "[[\"theme\",\"dark\"]]", "\"zh\"")
+  // (the cold read did not read the store whole)
+  let h = FakeHost::new(test_host_info())
+  h.store.set(STORE_UNREAD_ENTRY, "")
+  h.store.set(LEGACY_SETTINGS_ENTRY, entry)
+  h.start()
+  debug_assert(ls_pref(h, "theme") == None && ls_pref(h, LEGACY_SETTINGS_DONE) == None, "a store not read whole: nothing")
+  // (this app's preferences kept but not readable: never written over)
+  let p = FakeHost::new(test_host_info())
+  p.store.set(PREFS_KEY, "{not prefs")
+  p.store.set(LEGACY_SETTINGS_ENTRY, entry)
+  p.start()
+  debug_assert(p.store.get(PREFS_KEY) == Some("{not prefs") && ls_pref(p, LEGACY_SETTINGS_DONE) == None, "the kept preferences as they were")
+  // (this app's settings kept but not readable: the language unknown, nothing taken)
+  let s = FakeHost::new(test_host_info())
+  s.store.set(SETTINGS_KEY, "{oops")
+  s.store.set(LEGACY_SETTINGS_ENTRY, entry)
+  s.start()
+  debug_assert(ls_pref(s, LEGACY_SETTINGS_DONE) == None && s.store.get(PREFS_KEY) is None, "nothing written")
+}
+
+test "legacy settings at start: a batch not kept on the device is done again at the next start, the same" {
+  let entry = ls_staged(true, "[[\"theme\",\"dark\"],[\"onboardingCompletedUserIds\",\"u_lin\"]]", "\"zh\"")
+  let h = FakeHost::new(test_host_info())
+  h.store_fails = true
+  h.store.set(LEGACY_SETTINGS_ENTRY, entry)
+  h.start()
+  debug_assert(h.store.get(PREFS_KEY) is None, "nothing on the device")
+  debug_assert(ls_pref(h, LEGACY_SETTINGS_DONE) == None && ls_pref(h, "theme") == Some("dark"), "taken for this run, not recorded")
+  // (a later write of the preferences, once the store writes again, does not say it was done)
+  h.store_fails = false
+  h.cmd(CoreCmd::Extra(ExtraCmd::SetPref("fontSize", "large")))
+  debug_assert(!h.store.get(PREFS_KEY).unwrap_or("").contains(LEGACY_SETTINGS_DONE), "no record on the device")
+  // (the next start, from what the device kept: done again, the same, the person's own choice kept)
+  let n = FakeHost::new(test_host_info())
+  for k in h.store.keys() {
+    n.store.set(k, h.store.get(k).unwrap_or(""))
+  }
+  n.start()
+  debug_assert(ls_pref(n, "theme") == Some("dark") && ls_pref(n, "onboardingCompletedUserIds") == Some("u_lin") && ls_pref(n, "fontSize") == Some("large"), "the same import, the person's own kept")
+  debug_assert(ls_pref(n, LEGACY_SETTINGS_DONE) == Some("true") && n.store.get(LEGACY_SETTINGS_DONE_KEY) is Some(_), "recorded on the device")
+  debug_assert(n.core.settings().locale == LocalePref::Zh && n.store.get(SETTINGS_KEY).unwrap_or("").contains("\"zh\""), "the language, kept this time")
+  // (kept: a later start keeps it done, and takes nothing again)
+  n.cmd(CoreCmd::Extra(ExtraCmd::SetPref("theme", "light")))
+  let again = FakeHost::new(test_host_info())
+  for k in n.store.keys() {
+    again.store.set(k, n.store.get(k).unwrap_or(""))
+  }
+  again.start()
+  debug_assert(ls_pref(again, LEGACY_SETTINGS_DONE) == Some("true") && ls_pref(again, "theme") == Some("light"), "done, nothing taken again")
+}
+
+// (the #7075 seat's probes on d0e1f49db3, kept)
+test "legacy settings at start: a kept row this app does not read stays as it was; a key surely not kept is still taken" {
+  let h = FakeHost::new(test_host_info())
+  h.store.set(PREFS_KEY, "[[\"theme\",\"light\"],[\"fontSize\",42]]")
+  h.store.set(LEGACY_SETTINGS_ENTRY, ls_staged(true, "[[\"fontSize\",\"large\"],[\"usageAnalyticsEnabled\",\"false\"],[\"theme\",\"dark\"]]", "\"zh\""))
+  h.start()
+  let kept = h.store.get(PREFS_KEY).unwrap_or("")
+  debug_assert(kept.contains("[\"fontSize\",42]") && !kept.contains("\"large\"") && kept.contains("[\"theme\",\"light\"]") && kept.contains("[\"usageAnalyticsEnabled\",\"false\"]"), "the row not read kept as it was, the person's own kept, the missing key taken: \{kept}")
+  debug_assert(h.store.get(LEGACY_SETTINGS_DONE_KEY) is Some(_) && ls_pref(h, LEGACY_SETTINGS_DONE) == Some("true"), "recorded")
+}
+
+// (the #7072 seat's sequence: this app's preferences hold only a row naming no key, so whether usage analytics was
+// chosen cannot be known; the old file is whole but says nothing of analytics, so it gives the old app's default on)
+test "legacy settings at start: beside a row naming no key analytics stays unknown after a restart; chosen on, it is on" {
+  let entry = ls_staged(true, "[[\"usageAnalyticsEnabled\",\"true\"],[\"theme\",\"dark\"]]", "null")
+  let a = FakeHost::new(test_host_info())
+  a.store.set(PREFS_KEY, "[[1,42]]")
+  a.store.set(LEGACY_SETTINGS_ENTRY, entry)
+  a.start()
+  debug_assert(a.store.get(LEGACY_SETTINGS_DONE_KEY) is Some(_), "the import done")
+  let b = FakeHost::new(test_host_info())
+  for k in a.store.keys() {
+    b.store.set(k, a.store.get(k).unwrap_or(""))
+  }
+  b.start()
+  debug_assert(b.core.device_pref("usageAnalyticsEnabled") is None && b.core.device_pref_unreadable("usageAnalyticsEnabled"), "after a restart: not on, still unknown (silent)")
+  debug_assert(b.store.get(PREFS_KEY).unwrap_or("").contains("[1,42]"), "the row naming no key kept")
+  // (the same device, the person turns it on in Settings: on after a restart)
+  b.cmd(CoreCmd::Extra(ExtraCmd::SetPref("usageAnalyticsEnabled", "true")))
+  let c = FakeHost::new(test_host_info())
+  for k in b.store.keys() {
+    c.store.set(k, b.store.get(k).unwrap_or(""))
+  }
+  c.start()
+  debug_assert(c.core.device_pref("usageAnalyticsEnabled") == Some("true") && !c.core.device_pref_unreadable("usageAnalyticsEnabled"), "chosen: on after a restart")
+}
+
+test "legacy settings at start: kept settings that are not an object are left as they are; an object keeps its other fields" {
+  let h = FakeHost::new(test_host_info())
+  h.store.set(SETTINGS_KEY, "[]")
+  h.store.set(LEGACY_SETTINGS_ENTRY, ls_staged(true, "[]", "\"zh\""))
+  h.start()
+  debug_assert(h.store.get(SETTINGS_KEY) == Some("[]") && h.store.get(LEGACY_SETTINGS_DONE_KEY) is None, "not an object: as it was, not recorded")
+  let o = FakeHost::new(test_host_info())
+  o.store.set(SETTINGS_KEY, "{\"theme\":\"dark\",\"future\":7}")
+  o.store.set(LEGACY_SETTINGS_ENTRY, ls_staged(true, "[]", "\"zh\""))
+  o.start()
+  let kept = o.store.get(SETTINGS_KEY).unwrap_or("")
+  debug_assert(kept.contains("\"future\":7") && kept.contains("\"theme\":\"dark\"") && kept.contains("\"locale\":\"zh\""), "the language added, the rest kept: " + kept)
+}
+
+test "legacy settings at start: a save made while the import's answer is awaited never says it was done" {
+  let c = Core::new(test_host_info())
+  let _ = c.step(0L, Input::Start([(LEGACY_SETTINGS_ENTRY, ls_staged(true, "[]", "\"zh\""))]))
+  let writes = c.step(1L, Input::Cmd(CoreCmd::Extra(ExtraCmd::SetPref("fontSize", "large"))))
+  for e in writes {
+    match e {
+      Effect::StorePut(k, v) => debug_assert(!v.contains(LEGACY_SETTINGS_DONE) && k != LEGACY_SETTINGS_DONE_KEY, "an ordinary save carried the record")
+      _ => ()
+    }
+  }
+}
+
+test "legacy settings at start: own computers and Salix alone as the Electron app said, own computers followed by default" {
+  let h = FakeHost::new(test_host_info())
+  debug_assert(h.core.own_computers() && !h.core.stations_salix_only(), "nothing said: followed, not Salix alone")
+  let off = FakeHost::new(test_host_info())
+  off.store.set(LEGACY_SETTINGS_ENTRY, ls_staged(true, "[[\"computerMesh\",\"off\"]]", "null"))
+  off.start()
+  debug_assert(!off.core.own_computers() && !off.core.stations_salix_only(), "off: not followed")
+  let sx = FakeHost::new(test_host_info())
+  sx.store.set(LEGACY_SETTINGS_ENTRY, ls_staged(true, "[[\"computerMesh\",\"salix\"]]", "null"))
+  sx.start()
+  debug_assert(sx.core.own_computers() && sx.core.stations_salix_only(), "salix: followed, through Salix alone")
+}

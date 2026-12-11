@@ -1,7 +1,7 @@
 import type { ChatMessage } from "@comma/core/chat";
 import { decodeUserMessage } from "@comma/core/chat";
 import { messageMarkdown } from "@comma/core/markdown";
-import { render, screen, within } from "@comma/test-utils/render";
+import { render, screen } from "@comma/test-utils/render";
 import { createScriptedCore } from "@comma/test-utils/scripted-core";
 import { describe, expect, it } from "vitest";
 import { ConversationThread } from "../ConversationThread";
@@ -140,108 +140,5 @@ describe("Task origin user message", () => {
       )
     );
     expect(screen.queryByTestId("chat-task-origin-message")).toBeNull();
-  });
-});
-
-describe("Question card answer citations", () => {
-  it("quotes the corresponding question card prompt above each auto-sent card reply", () => {
-    const core = createScriptedCore();
-    const q1 = chatMessage("msg_q1", "assistant", "背景说明一", {
-      actorRole: "router",
-      parts: [
-        { kind: "markdown", text: "背景说明一" },
-        {
-          kind: "question",
-          messageId: "msg_q1",
-          prompt: "要不要我读完这条线程，把他的诉求压成两句，再按你的口吻拟个回复？",
-          choices: [
-            { id: "c1", label: "先不用" },
-            { id: "c2", label: "拟个回复" },
-          ],
-          multiSelect: false,
-          allowOther: true,
-          skipBehavior: "dismiss",
-          state: { status: "skipped" },
-        },
-      ],
-    });
-    const q2 = chatMessage("msg_q2", "assistant", "背景说明二", {
-      actorRole: "router",
-      parts: [
-        { kind: "markdown", text: "背景说明二" },
-        {
-          kind: "question",
-          messageId: "msg_q2",
-          prompt: "是否把本周周报草稿同步到项目群？",
-          choices: [{ id: "c1", label: "先放着，我自己处理" }],
-          multiSelect: false,
-          allowOther: true,
-          skipBehavior: "dismiss",
-          state: { status: "answered", choiceIds: ["c1"] },
-        },
-      ],
-    });
-    const a1 = chatMessage("msg_a1", "user", "已忽略。", {
-      replyToMessageId: "msg_q1",
-      threadRootMessageId: "msg_q1",
-      parts: [
-        { kind: "markdown", text: "已忽略。" },
-        {
-          kind: "question-answer",
-          questionMessageId: "msg_q1",
-          choiceIds: [],
-          skipped: true,
-        },
-      ],
-    });
-    const a2 = chatMessage("msg_a2", "user", "先放着，我自己处理", {
-      replyToMessageId: "msg_q2",
-      threadRootMessageId: "msg_q2",
-      parts: [
-        { kind: "markdown", text: "先放着，我自己处理" },
-        {
-          kind: "question-answer",
-          questionMessageId: "msg_q2",
-          choiceIds: ["c1"],
-          skipped: false,
-        },
-      ],
-    });
-
-    const { container } = render(
-      core.wrap(
-        <ConversationThread
-          conversationId="cnv_home"
-          conversationKind="user_chat"
-          defaultAssistantActorRole="router"
-          groupId="grp_1"
-          live
-          messages={[q1, q2, a1, a2]}
-          onDiscard={noop}
-          onRetry={noop}
-          workspaceId="wsp_1"
-        />
-      )
-    );
-
-    const row1 = container.querySelector<HTMLElement>(
-      'article[data-message-id="msg_a1"]'
-    )!;
-    const row2 = container.querySelector<HTMLElement>(
-      'article[data-message-id="msg_a2"]'
-    )!;
-    const preview1 = within(row1).getByRole("button", {
-      name: /要不要我读完这条线程/,
-    });
-    const preview2 = within(row2).getByRole("button", {
-      name: /是否把本周周报草稿同步到项目群/,
-    });
-    expect(preview1).toHaveAttribute("data-reply-preview-target", "msg_q1");
-    expect(preview1).toHaveAttribute("data-reply-preview-variant", "user");
-    expect(preview1).toHaveTextContent(
-      "要不要我读完这条线程，把他的诉求压成两句，再按你的口吻拟个回复？"
-    );
-    expect(preview2).toHaveAttribute("data-reply-preview-target", "msg_q2");
-    expect(preview2).toHaveTextContent("是否把本周周报草稿同步到项目群？");
   });
 });

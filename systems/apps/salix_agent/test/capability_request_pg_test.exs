@@ -10,7 +10,7 @@ defmodule SalixAgent.CapabilityRequestPGTest do
     previous = SystemsRuntime.get_env(:salix_store, :s3_backend)
     SystemsRuntime.put_env(:salix_store, :s3_backend, S3.Fake)
     start_supervised!(S3.Fake)
-    Repo.query!("TRUNCATE salix_capability_requests")
+    Repo.query!("DELETE FROM salix_capability_requests")
     source = TestSupport.create_control_agent!(TestSupport.new_agent_id())
 
     on_exit(fn ->

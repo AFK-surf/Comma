@@ -23,7 +23,7 @@ defmodule SalixAgent.TailnetTestPeer do
   def start!(target \\ nil) do
     exe = Path.join(:code.priv_dir(:salix_agent), "tailnet_testpeer")
     source = Path.expand("../../../../tailnet-gateway", __DIR__)
-    {_, 0} = System.cmd("make", ["-s", "-C", source, "testpeer", "TESTPEER=" <> exe])
+    ensure_testpeer_built!(exe, source)
 
     args = if target, do: ["--target", target], else: []
     port = Port.open({:spawn_executable, exe}, [:binary, {:line, 65_536}, args: args])
@@ -102,6 +102,15 @@ defmodule SalixAgent.TailnetTestPeer do
   def restart_gateway!(opts) do
     :ok = stop_supervised(Gateway)
     start_supervised!({Gateway, opts})
+  end
+
+  defp ensure_testpeer_built!(exe, source) do
+    key = {__MODULE__, :testpeer_built, exe}
+
+    unless SystemsRuntime.PersistentTerm.get(key, false) and File.exists?(exe) do
+      {_, 0} = System.cmd("make", ["-s", "-C", source, "testpeer", "TESTPEER=" <> exe])
+      SystemsRuntime.PersistentTerm.put(key, true)
+    end
   end
 
   # The application's gateway uses Tailscale's coordination server; replace

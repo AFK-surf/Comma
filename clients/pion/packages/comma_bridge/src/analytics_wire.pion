@@ -1,0 +1,816 @@
+// Usage analytics through the bridge (design v3.1 §4.3, §5, §7): the model's consent starts and stops a reporting
+// (`comma_app_state::AnalyticsReporter`), fed the core's session, the place shown, the launch, the first frame and the
+// sends asked; what it makes goes to the host's sender (`set_analytics`), in order, each with the identity and the
+// consent generation it was made under. Without a sender set (the browser, the phone, the tests that do not ask), nothing
+// is made.
+
+import "comma_app_state"
+import "comma_core"
+import "json"
+import "signals"
+
+///|
+/// A send asked and not taken by the core yet: the attempt, the thread it was asked on, the core's count of sends made
+/// when it was asked, and the local-file sends' next number then.
+struct AnalyticsSendWait {
+  attempt : comma_app_state::AnalyticsSendAttempt
+  thread : String
+  made_before : Int
+  local_seq : Int
+  // (for Home: the workspace whose Home it was sent to, when asked)
+  workspace : Option[String]
+}
+
+///|
+/// One shown conversation as experience.ts's observer follows it (one a surface): the conversation and identity it
+/// was opened under, when, whether it was ready, what the last state said (its turn waited on and its participant's
+/// error), and the turn being waited on.
+struct ConvObserver {
+  mut conv : String
+  mut identity : Option[String]
+  mut opened_ms : Int64
+  mut ready : Bool
+  mut has_prev : Bool
+  mut prev_turn : Option[String]
+  mut prev_error : Option[Int64]
+  mut prev_connection : String
+  mut reconnect_ms : Option[Int64]
+  mut awaiting : String
+  mut awaiting_ms : Int64
+  mut first_visible : Bool
+}
+
+fn ConvObserver::new(identity : Option[String], now : Int64) -> ConvObserver {
+  ConvObserver::{ conv: "", identity, opened_ms: now, ready: false, has_prev: false, prev_turn: None, prev_error: None, prev_connection: "", reconnect_ms: None, awaiting: "", awaiting_ms: 0L, first_visible: false }
+}
+
+///|
+/// The bridge's side of usage analytics.
+pub struct BridgeAnalytics {
+  mut on : Bool
+  mut common : comma_app_state::AnalyticsCommon
+  mut since_start : () -> Int64
+  mut sink : (comma_app_state::AnalyticsRecord) -> Unit
+  mut stopped : (Int) -> Unit
+  // Where a line for the log goes (`on_analytics_log`).
+  mut log : (String) -> Unit
+  mut reporter : Option[comma_app_state::AnalyticsReporter]
+  anon_next : signals::Ref[Int]
+  // The person this device last identified (`analytics_identified_pref`): read once from the core's preferences, kept
+  // as the reporter changes it; what was last written.
+  identified : signals::Ref[Option[String]]
+  mut identified_read : Bool
+  mut identified_kept : Option[String]
+  mut next_id : Int
+  mut session_seen : (Int, Int)
+  mut launch : Option[String]
+  mut ui_ms : Option[Int64]
+  // Submissions to Home while its chat is not resolved yet: the core holds them till it is.
+  waits : Array[AnalyticsSendWait]
+  // Submissions whose local files are read first, by their local send's number, bound when it reaches the core.
+  local : Map[Int, AnalyticsSendWait]
+  // The Settings page shown as last told (None: no reporting has taken it in yet), for the pages counted as entered.
+  mut settings_seen : Option[Option[comma_app_state::SettingsTab]]
+  // A checkout asked and not yet opened (its plan, "" none); the core's billing pages opened as last seen; whether this
+  // run opened a checkout not yet returned from (useUsageBillingCategory.tsx `desktopCheckoutOpened`); the returns and
+  // the core's failures as last seen.
+  mut billing_pending : Bool
+  mut checkouts_opened_seen : Int
+  mut checkouts_refused_seen : Int
+  mut checkout_opened : Bool
+  // (what the flag was before the last checkout's session set it: that session's page refused, it is as before)
+  mut checkout_opened_before : Bool
+  mut returns_seen : Int
+  // An IM claim's page: the token and preview status last counted as viewed, the sign-in asked as last seen, the
+  // core's redeems asked and ended as last seen, and how many redeems the token had when its preview was read.
+  mut claim_viewed : (String, String)
+  // The IM claim page's opening last taken in (the model's `route_opens`), and how many previews the core had
+  // answered by then: only this opening's own preview is its view.
+  mut claim_opening : Int
+  mut claim_previews_before : Int
+  mut claim_signing_seen : Bool
+  mut claim_asked_seen : Int
+  mut claim_ended_seen : Int
+  // The shown conversations followed, by surface (home, route, rail), and what they were last looked at under.
+  convs : Map[String, ConvObserver]
+  mut convs_seen : (Int, Int, Int, String, Option[comma_app_state::Route])
+}
+
+///|
+/// Nothing set: nothing made.
+pub fn BridgeAnalytics::new() -> BridgeAnalytics {
+  BridgeAnalytics::{
+    on: false,
+    common: comma_app_state::AnalyticsCommon::{ channel: "", app_version: "unknown", build_sha: "unknown" },
+    since_start: fn() { 0L },
+    sink: fn(_r : comma_app_state::AnalyticsRecord) { () },
+    stopped: fn(_g : Int) { () },
+    log: fn(_s : String) { () },
+    reporter: None,
+    anon_next: signals::ref_new(0),
+    identified: signals::ref_new(None),
+    identified_read: false,
+    identified_kept: None,
+    next_id: 0,
+    session_seen: (-1, -1),
+    launch: None,
+    ui_ms: None,
+    waits: [],
+    local: Map::new(),
+    settings_seen: None,
+    billing_pending: false,
+    checkouts_opened_seen: 0,
+    checkouts_refused_seen: 0,
+    checkout_opened: false,
+    checkout_opened_before: false,
+    returns_seen: 0,
+    claim_viewed: ("", ""),
+    claim_opening: 0,
+    claim_previews_before: 0,
+    claim_signing_seen: false,
+    claim_asked_seen: 0,
+    claim_ended_seen: 0,
+    convs: Map::new(),
+    convs_seen: (-1, -1, -1, "", None),
+  }
+}
+
+///|
+/// The host's sender: the properties every event carries, the milliseconds since the process started, where each
+/// event made goes, and what a stop says (the new consent generation: what was made under an older one is dropped).
+pub fn Bridge::set_analytics(self : Bridge, common : comma_app_state::AnalyticsCommon, since_start : () -> Int64, sink : (comma_app_state::AnalyticsRecord) -> Unit, stopped : (Int) -> Unit) -> Unit {
+  let a = self.analytics
+  a.on = true
+  a.common = common
+  a.since_start = since_start
+  a.sink = sink
+  a.stopped = stopped
+  self.analytics_follow()
+}
+
+///|
+/// Where usage analytics' lines for the log go (never an event's contents).
+pub fn Bridge::on_analytics_log(self : Bridge, f : (String) -> Unit) -> Unit {
+  self.analytics.log = f
+}
+
+///|
+/// This launch as counted (`observe_desktop_launch`): reported once the session is resolved, once in the run.
+pub fn Bridge::analytics_launch(self : Bridge, kind : String) -> Unit {
+  self.analytics.launch = Some(kind)
+  match self.analytics.reporter {
+    Some(r) => {
+      r.launched(kind)
+      self.analytics_flush()
+    }
+    None => ()
+  }
+}
+
+///|
+/// The main window's first frame shown (once).
+pub fn Bridge::analytics_ui_committed(self : Bridge) -> Unit {
+  if self.analytics.ui_ms is Some(_) {
+    return
+  }
+  let ms = (self.analytics.since_start)()
+  self.analytics.ui_ms = Some(ms)
+  match self.analytics.reporter {
+    Some(r) => {
+      r.ui_committed(ms)
+      self.analytics_flush()
+    }
+    None => ()
+  }
+}
+
+fn Bridge::analytics_flush(self : Bridge) -> Unit {
+  match self.analytics.reporter {
+    Some(r) => {
+      for rec in r.take() {
+        (self.analytics.sink)(rec)
+      }
+    }
+    None => ()
+  }
+}
+
+// (the session now as the reporter reads it: its phase, the user when signed in and not a guest)
+fn Bridge::analytics_session_now(self : Bridge) -> (String, Option[String], (Int, Int)) {
+  let s = self.ports.signals.session.get()
+  let user = match s.phase {
+    comma_protocol::SessionPhase::SignedIn(p, _) => if p.guest { None } else { Some(p.user_id) }
+    _ => None
+  }
+  (s.phase_name(), user, (s.generation, s.revision))
+}
+
+///|
+/// Follows the consent, the session and the place shown: a start makes a reporting and gives it all that is known now
+/// (client.ts `report` reads the session at once), a stop drops it and its sends waiting.
+fn Bridge::analytics_follow(self : Bridge) -> Unit {
+  let a = self.analytics
+  if !a.on {
+    return
+  }
+  let m = self.model
+  let consent = signals::untracked(fn() { m.analytics_consent() })
+  match m.analytics_gate.follow(consent) {
+    comma_app_state::AnalyticsTurn::TurnStart(generation, resumed) => {
+      a.next_id = a.next_id + 1
+      self.analytics_identified_read()
+      let r = comma_app_state::AnalyticsReporter::new(a.next_id, generation, resumed, a.common, a.anon_next, identified=a.identified)
+      a.reporter = Some(r)
+      a.session_seen = (-1, -1)
+      match a.launch {
+        Some(k) => r.launched(k)
+        None => ()
+      }
+      match a.ui_ms {
+        Some(ms) => r.ui_committed(ms)
+        None => ()
+      }
+      // (the page shown as it starts is where it stands: entering it is not counted, as a page shown before the
+      // reporting started never is)
+      a.settings_seen = None
+      // (a page entered and waiting belongs to the reporting it was entered under)
+      a.billing_pending = false
+    }
+    comma_app_state::AnalyticsTurn::TurnStop(generation) => {
+      a.reporter = None
+      a.billing_pending = false
+      self.analytics_drop_waits(fn(_w : AnalyticsSendWait) { true })
+      (a.stopped)(generation)
+    }
+    comma_app_state::AnalyticsTurn::TurnNone => ()
+  }
+  match a.reporter {
+    Some(r) => {
+      // (the place first, then the session: a first resolution makes its page view in client.ts's order, after the
+      // launch and before ready)
+      let (nav, route) = signals::untracked(fn() {
+        comma_app_state::analytics_place(m.route.get(), m.settings.get() is Some(_))
+      })
+      r.navigated(nav, route)
+      let (phase, user, seen) = signals::untracked(fn() { self.analytics_session_now() })
+      if seen != a.session_seen {
+        a.session_seen = seen
+        let epoch = r.epoch()
+        r.session(phase, user, (a.since_start)())
+        // (another identity since: the attempts asked under the one before are let go now, never answered)
+        if r.epoch() != epoch {
+          self.analytics_drop_waits(fn(w : AnalyticsSendWait) { !r.owns(w.attempt) })
+        }
+        self.analytics_identified_keep()
+      }
+      self.analytics_sends(r)
+      self.analytics_settings_pages(r)
+      self.analytics_flush()
+    }
+    None => ()
+  }
+  self.analytics_billing()
+  self.analytics_im_claim()
+  self.analytics_conversations()
+}
+
+// (the conversations shown, each as experience.ts's observer of its surface: Home's Router chat on Home, the route's
+// conversation, the Task the Chat Sidebar shows; looked at again only where something they are made of changed)
+fn Bridge::analytics_conversations(self : Bridge) -> Unit {
+  let a = self.analytics
+  let core = self.ports.core
+  let m = self.model
+  let (route, side) = signals::untracked(fn() { (m.route.get(), m.side_task()) })
+  let (_, user, seen_session) = signals::untracked(fn() { self.analytics_session_now() })
+  let gen = seen_session.0
+  let seen = (core.version_chats(), core.version_home(), gen, side, Some(route))
+  if seen == a.convs_seen {
+    return
+  }
+  a.convs_seen = seen
+  let home_view = match route {
+    comma_app_state::Route::Home => core.home_chat().chat
+    _ => None
+  }
+  let route_conv = match route {
+    comma_app_state::Route::Tasks(_, _, Some(id)) | comma_app_state::Route::InboxOpen(id) => id
+    _ => ""
+  }
+  let turn_of = fn(v : Option[comma_core::ChatView]) {
+    match v {
+      Some(cv) => core.reply_turn(cv.conversation_id)
+      None => None
+    }
+  }
+  let link_of = fn(v : Option[comma_core::ChatView]) {
+    match v {
+      Some(cv) => core.chat_connection(cv.conversation_id)
+      None => "idle"
+    }
+  }
+  let route_view = if route_conv != "" { core.chat_view(route_conv) } else { None }
+  let side_view = if side != "" { core.chat_view(side) } else { None }
+  self.analytics_conversation("home", route == comma_app_state::Route::Home, home_view, user, turn_of(home_view), link_of(home_view))
+  self.analytics_conversation("route", route_conv != "", route_view, user, turn_of(route_view), link_of(route_view))
+  self.analytics_conversation("rail", side != "", side_view, user, turn_of(side_view), link_of(side_view))
+}
+
+// (experience.ts `createConversationAnalytics(surface)` for one look at its state)
+fn Bridge::analytics_conversation(self : Bridge, surface : String, visible : Bool, view : Option[comma_core::ChatView], user : Option[String], turn : Option[String], connection : String) -> Unit {
+  let a = self.analytics
+  let now = (a.since_start)()
+  let o = match a.convs.get(surface) {
+    Some(o) => o
+    None => {
+      let o = ConvObserver::new(user, now)
+      a.convs.set(surface, o)
+      o
+    }
+  }
+  let conv = match view {
+    Some(v) => v.conversation_id
+    None => ""
+  }
+  // (out of sight, another identity, or another conversation: from nothing again)
+  if !visible || user != o.identity || (o.has_prev && o.conv != "" && conv != "" && o.conv != conv) {
+    o.has_prev = false
+    o.prev_turn = None
+    o.prev_error = None
+    o.prev_connection = ""
+    o.reconnect_ms = None
+    o.awaiting = ""
+    o.first_visible = false
+    o.ready = false
+    o.opened_ms = now
+    o.identity = user
+    o.conv = ""
+  }
+  let v = match view {
+    Some(v) if visible => v
+    _ => return
+  }
+  let was_ready = o.ready
+  if !o.ready && v.history_known {
+    o.ready = true
+    self.analytics_note("comma_conversation_ready", [("surface", json::Json::Str(surface)), ("duration_ms", json::Json::Int(now - o.opened_ms))])
+  }
+  let error = match v.participant_status {
+    Some(ps) if ps.state == "error" => Some(ps.updated_at)
+    _ => None
+  }
+  // (the first ready state is where it stands: what it already shows is not counted)
+  if o.has_prev && was_ready {
+    // (its connection changed: told with how long a reconnecting took, once it is live again)
+    if connection != o.prev_connection {
+      if connection == "reconnecting" {
+        o.reconnect_ms = Some(now)
+      }
+      let props : Array[(String, json::Json)] = [("surface", json::Json::Str(surface)), ("state", json::Json::Str(connection))]
+      match o.reconnect_ms {
+        Some(at) if connection == "live" => props.push(("duration_ms", json::Json::Int(now - at)))
+        _ => ()
+      }
+      self.analytics_note("comma_connection_state_changed", props)
+      if connection == "live" {
+        o.reconnect_ms = None
+      }
+    }
+    match turn {
+      Some(k) if turn != o.prev_turn => {
+        o.awaiting = k
+        o.awaiting_ms = now
+        o.first_visible = false
+      }
+      _ => ()
+    }
+    if o.awaiting != "" && !o.first_visible {
+      match analytics_first_words(v, o.awaiting) {
+        Some(source) => {
+          o.first_visible = true
+          let props : Array[(String, json::Json)] = [("surface", json::Json::Str(surface))]
+          if analytics_source_id(source) {
+            props.push(("source_message_id", json::Json::Str(source)))
+          }
+          props.push(("duration_ms", json::Json::Int(now - o.awaiting_ms)))
+          self.analytics_note("comma_reply_first_visible", props)
+        }
+        None => ()
+      }
+    }
+    match (error, v.participant_status) {
+      (Some(at), Some(ps)) if o.prev_error != Some(at) =>
+        self.analytics_note("comma_participant_failed", [("surface", json::Json::Str(surface)), ("error_kind", json::Json::Str(if ps.issue == "runtime_failed" { "runtime_failed" } else { "other" }))])
+      _ => ()
+    }
+  }
+  o.prev_turn = turn
+  o.prev_error = error
+  o.prev_connection = connection
+  o.has_prev = true
+  o.conv = conv
+}
+
+// (the reply's first words for the turn `key` (visibleReplyPresentation.ts `sourceOwnerTurnKey`: its sources' last
+// that is a person's message, by its turn key), and the source message id to tell: the sources' last that is a
+// person's message shown; None while its draft has no words for that turn)
+fn analytics_first_words(v : comma_core::ChatView, key : String) -> Option[String] {
+  let users : Map[String, String] = Map::new()
+  let mut draft : Option[comma_protocol::AssistantDraft] = None
+  for row in v.rows {
+    match row {
+      comma_core::ChatRow::Message(m) =>
+        if m.actor_type == "user" {
+          users.set(m.message_id, m.client_request_id.unwrap_or(m.message_id))
+        }
+      comma_core::ChatRow::Draft(d) => draft = Some(d)
+      _ => ()
+    }
+  }
+  let d = match draft {
+    Some(d) if !analytics_blank(d.text) => d
+    _ => return None
+  }
+  let mut i = d.source_message_ids.length() - 1
+  while i >= 0 {
+    match users.get(d.source_message_ids[i]) {
+      Some(owner) => return if owner == key { Some(d.source_message_ids[i]) } else { None }
+      None => ()
+    }
+    i = i - 1
+  }
+  None
+}
+
+// (`msg1_` and 19 digits: the only source message id told, client.ts)
+fn analytics_source_id(id : String) -> Bool {
+  if id.length() != 24 || !id.starts_with("msg1_") {
+    return false
+  }
+  for i in 5..<24 {
+    let c = id.code_unit_at(i)
+    if c < 0x30 || c > 0x39 {
+      return false
+    }
+  }
+  true
+}
+
+// (an IM claim's page as ImClaimRoute.tsx counts it, whether reporting or not (the events gated as they are made):
+// its preview read (not while loading, nor while the session is being decided), once per token and status in a row;
+// sign-in asked on a valid preview; each redeem the person asked; each redeem's end, its outcome and provider the
+// core's (`Core::im_claim_outcomes`))
+fn Bridge::analytics_im_claim(self : Bridge) -> Unit {
+  let a = self.analytics
+  let more = self.model.more
+  let (route, claim, signing) = signals::untracked(fn() { (more.route.get(), more.claim.get(), more.claim_signing.get()) })
+  let token = match route {
+    Some(comma_app_state::WebRoute::ImClaim(t)) => t
+    _ => ""
+  }
+  let (asked, ended) = self.ports.core.im_claim_outcomes()
+  let phase = signals::untracked(fn() { self.ports.signals.session.get().phase_name() })
+  let (previews, p_token, p_status, p_provider) = self.ports.core.im_claim_previews()
+  // (each opening of the page is a page of its own, ImClaimRoute.tsx's mount: nothing viewed or signed in yet, and
+  // only the previews answered after it are its own)
+  if more.route_opens.v != a.claim_opening {
+    a.claim_opening = more.route_opens.v
+    a.claim_viewed = ("", "")
+    a.claim_signing_seen = false
+    a.claim_previews_before = previews
+  }
+  // (viewed: this opening's preview read's own answer, never a redeem's; again only for another token or status)
+  if previews > a.claim_previews_before && p_token == token && phase != "initializing" && phase != "authenticating" && (p_token, p_status) != a.claim_viewed {
+    a.claim_viewed = (p_token, p_status)
+    let props : Array[(String, json::Json)] = []
+    if p_status == "valid" {
+      props.push(("provider", json::Json::Str(p_provider)))
+    }
+    props.push(("claim_outcome", json::Json::Str(p_status)))
+    self.analytics_note("comma_im_claim_viewed", props)
+  }
+  if signing != a.claim_signing_seen {
+    a.claim_signing_seen = signing
+    match claim {
+      comma_app_state::ClaimState::ClaimReady(p) if signing =>
+        self.analytics_note("comma_im_claim_login_started", [("provider", json::Json::Str(p.provider))])
+      _ => ()
+    }
+  }
+  if asked != a.claim_asked_seen {
+    a.claim_asked_seen = asked
+    match claim {
+      comma_app_state::ClaimState::ClaimConnecting(p) | comma_app_state::ClaimState::ClaimReady(p) | comma_app_state::ClaimState::ClaimFailed(p, _) =>
+        self.analytics_note("comma_im_claim_confirmed", [("provider", json::Json::Str(p.provider))])
+      _ => ()
+    }
+  }
+  let (n, outcome, provider) = ended
+  if n != a.claim_ended_seen {
+    a.claim_ended_seen = n
+    // (an end the core cannot name in the desktop app's words is not counted)
+    if outcome != "" {
+      let name = if outcome == "connected" || outcome == "already_redeemed" { "comma_im_claim_succeeded" } else { "comma_im_claim_failed" }
+      self.analytics_note(name, [("provider", json::Json::Str(provider)), ("claim_outcome", json::Json::Str(outcome))])
+    }
+  }
+}
+
+// (the Settings pages counted as entered, once each time they are: Usage & billing once the workspace preference is
+// known and it is still shown (useUsageBillingCategory.tsx:125-137, where it was opened from), and Channels
+// (AppSettingsRoute.tsx:497-507); the page shown as a reporting starts is its baseline)
+fn Bridge::analytics_settings_pages(self : Bridge, r : comma_app_state::AnalyticsReporter) -> Unit {
+  let a = self.analytics
+  let now = signals::untracked(fn() { self.model.settings.get() })
+  match a.settings_seen {
+    None => a.settings_seen = Some(now)
+    Some(was) =>
+      if was != now {
+        a.settings_seen = Some(now)
+        match now {
+          Some(comma_app_state::SettingsTab::UsageBilling) => a.billing_pending = true
+          Some(comma_app_state::SettingsTab::Channels) => r.note("comma_channels_opened", [])
+          _ => ()
+        }
+      }
+  }
+  if a.billing_pending {
+    if now != Some(comma_app_state::SettingsTab::UsageBilling) {
+      a.billing_pending = false
+    } else if self.ports.core.workspaces_answered() {
+      a.billing_pending = false
+      r.note("comma_billing_opened", [("billing_entry", json::Json::Str(self.model.billing_entry.v))])
+    }
+  }
+}
+
+///|
+/// A checkout asked for `plan` (Usage & billing's `startCheckout`): `comma_checkout_requested`, its plan only where it
+/// is a plan key's shape.
+fn Bridge::analytics_checkout(self : Bridge, plan : String) -> Unit {
+  let a = self.analytics
+  match a.reporter {
+    Some(r) => {
+      r.note("comma_checkout_requested", analytics_plan(plan))
+      self.analytics_flush()
+    }
+    None => ()
+  }
+}
+
+// (`plan_key` where it is one: client.ts's `/^[a-z0-9][a-z0-9_.-]{0,63}$/`)
+fn analytics_plan(plan : String) -> Array[(String, json::Json)] {
+  let n = plan.length()
+  if n < 1 || n > 64 {
+    return []
+  }
+  for i in 0..<n {
+    let c = plan.code_unit_at(i)
+    let lower_digit = (c >= 0x61 && c <= 0x7A) || (c >= 0x30 && c <= 0x39)
+    if !(lower_digit || (i > 0 && (c == 0x5F || c == 0x2E || c == 0x2D))) {
+      return []
+    }
+  }
+  [("plan_key", json::Json::Str(plan))]
+}
+
+// (a checkout's way as the desktop app counts it, whether reporting or not (the flag is the page's, the events gated as
+// they are made), each by its own request's answer (`Core::billing_checkouts`): a session opened, this run then holds a
+// checkout opened; refused: `comma_checkout_open_failed` request_failed with its plan; a return (success or cancel)
+// while one is held: `comma_billing_returned`, once, the flag let go (portal and subscription returns leave it))
+fn Bridge::analytics_billing(self : Bridge) -> Unit {
+  let a = self.analytics
+  let (opened, refused) = self.ports.core.billing_checkouts()
+  if opened != a.checkouts_opened_seen {
+    a.checkouts_opened_seen = opened
+    a.checkout_opened_before = a.checkout_opened
+    a.checkout_opened = true
+  }
+  if refused.0 != a.checkouts_refused_seen {
+    a.checkouts_refused_seen = refused.0
+    let ps = analytics_plan(refused.1)
+    ps.push(("error_kind", json::Json::Str("request_failed")))
+    self.analytics_note("comma_checkout_open_failed", ps)
+  }
+  let (n, st) = self.model.billing_returns.v
+  if n != a.returns_seen {
+    a.returns_seen = n
+    if (st == "success" || st == "cancel") && a.checkout_opened {
+      a.checkout_opened = false
+      self.analytics_note("comma_billing_returned", [("state", json::Json::Str(st))])
+    }
+  }
+}
+
+///|
+/// A checkout's session for `plan` the host refused to open (`Bridge::on_open_page` false): `comma_checkout_open_failed`
+/// open_failed, as useUsageBillingCategory.tsx:206-228 counts a checkout that could not open.
+fn Bridge::analytics_checkout_open_failed(self : Bridge, plan : String) -> Unit {
+  // (a checkout that did not open is none this run opened: its return is not counted)
+  self.analytics.checkout_opened = self.analytics.checkout_opened_before
+  let ps = analytics_plan(plan)
+  ps.push(("error_kind", json::Json::Str("open_failed")))
+  self.analytics_note("comma_checkout_open_failed", ps)
+}
+
+// (an event of this run's, made where a reporting is (its session resolved: `AnalyticsReporter::note`), else none)
+fn Bridge::analytics_note(self : Bridge, name : String, props : Array[(String, json::Json)]) -> Unit {
+  match self.analytics.reporter {
+    Some(r) => {
+      r.note(name, props)
+      self.analytics_flush()
+    }
+    None => ()
+  }
+}
+
+///|
+/// A person's submission of a message on `thread` ("home": Home's Router chat; else a conversation), before it is handed
+/// to the core: `comma_message_send_requested` now, and the attempt with the core's count of sends made
+/// (`analytics_send_dispatched` settles it). Every way a message is sent (`SendMessage`, `SendReply`, `SendAfterUploads`,
+/// `SendReplyAfterUploads`) comes through here once.
+fn Bridge::analytics_send_asked(self : Bridge, thread : String) -> Option[AnalyticsSendWait] {
+  match self.analytics.reporter {
+    Some(r) => {
+      let surface = analytics_surface(thread, signals::untracked(fn() { self.model.side_task() }))
+      let attempt = r.send_requested(surface, (self.analytics.since_start)())
+      self.analytics_flush()
+      let made_before = self.ports.core.sends_made()
+      let workspace = if thread == "home" { self.ports.core.home_chat().workspace_id } else { None }
+      Some(AnalyticsSendWait::{ attempt, thread, made_before, local_seq: self.extra.local_models.next_local_send_id, workspace })
+    }
+    None => None
+  }
+}
+
+///|
+/// Where a submission on `thread` was made (client.ts `ChatSurface`): `home` for Home's Router chat; `rail` for the Task
+/// the Chat Sidebar shows (`side_task`, ChatSidebar.tsx's `variant="rail"`); else `route`, the conversation the route
+/// shows.
+pub fn analytics_surface(thread : String, side_task : String) -> String {
+  if thread == "home" {
+    "home"
+  } else if side_task != "" && thread == side_task {
+    "rail"
+  } else {
+    "route"
+  }
+}
+
+///|
+/// The submission handed to the core (taken at once, on this thread). As the desktop app counts it
+/// (CoreConversationChannel.ts `accepted`: "once it is pending (the core owns it from there)"; ConversationView.tsx and
+/// RouteScreens.tsx), its result is the core's taking it: taken into its queue as pending, accepted in the runtime
+/// (what the server does with it after is not this submission's result); not taken, failed in the runtime (the core
+/// names no reason here: `other`). Its local files read first: settled when they reach the core. To Home while its chat
+/// is not resolved: held, settled as the core takes it, or failed at the `server` should Home's chat fail.
+fn Bridge::analytics_send_dispatched(self : Bridge, asked : Option[AnalyticsSendWait]) -> Unit {
+  match asked {
+    Some(w) => {
+      let taken = self.ports.core.sends_made() > w.made_before
+      let home = if w.thread == "home" { self.ports.core.home_chat().status } else { "" }
+      if taken && home != "" && home != "ready" {
+        // (held by the core till Home's chat is resolved: the desktop app sends only once it is)
+        self.analytics.waits.push(w)
+      } else if taken {
+        self.analytics_settled(w, true, "runtime")
+      } else if self.extra.local_models.next_local_send_id != w.local_seq {
+        self.analytics.local.set(w.local_seq, w)
+      } else {
+        self.analytics_settled(w, false, if home == "failed" { "server" } else { "runtime" })
+      }
+    }
+    None => ()
+  }
+}
+
+// (the submissions the core holds for Home's chat: accepted once that workspace's Home is resolved (the core sends what
+// it holds then); failed at the `server` where it failed, as RouteScreens.tsx's resolution; let go once another
+// workspace's Home is shown)
+fn Bridge::analytics_sends(self : Bridge, r : comma_app_state::AnalyticsReporter) -> Unit {
+  let a = self.analytics
+  let core = self.ports.core
+  let left : Array[AnalyticsSendWait] = []
+  for w in a.waits {
+    let home = core.home_chat()
+    let status = home.status
+    if home.workspace_id != w.workspace {
+      // (another workspace's Home shown since: this one's attempt is let go unanswered, as RouteScreens.tsx's attempt
+      // no longer current)
+      ()
+    } else if status == "failed" {
+      r.send_result(w.attempt, false, "server", "", (a.since_start)())
+    } else if status == "ready" {
+      r.send_result(w.attempt, true, "runtime", "", (a.since_start)())
+    } else {
+      left.push(w)
+    }
+  }
+  a.waits.clear()
+  for w in left {
+    a.waits.push(w)
+  }
+}
+
+///|
+/// The local send `req_id` handed to the core (its files read): taken (`made_before`: the core's count of sends made
+/// before it was handed), accepted; not taken, failed in the runtime.
+fn Bridge::analytics_local_dispatched(self : Bridge, req_id : Int, made_before : Int) -> Unit {
+  match self.analytics.local.get(req_id) {
+    Some(w) => {
+      self.analytics.local.remove(req_id)
+      self.analytics_settled(w, self.ports.core.sends_made() > made_before, "runtime")
+    }
+    None => ()
+  }
+}
+
+///|
+/// The local send `req_id` given up before it reached the core (an upload failed): its submission failed in the runtime.
+fn Bridge::analytics_local_failed(self : Bridge, req_id : Int) -> Unit {
+  match self.analytics.local.get(req_id) {
+    Some(w) => {
+      self.analytics.local.remove(req_id)
+      self.analytics_settled(w, false, "runtime")
+    }
+    None => ()
+  }
+}
+
+fn Bridge::analytics_settled(self : Bridge, w : AnalyticsSendWait, accepted : Bool, boundary : String) -> Unit {
+  match self.analytics.reporter {
+    Some(r) => {
+      r.send_result(w.attempt, accepted, boundary, "", (self.analytics.since_start)())
+      self.analytics_flush()
+    }
+    None => ()
+  }
+}
+
+// (the attempts waiting that `drop` says, let go unanswered)
+fn Bridge::analytics_drop_waits(self : Bridge, drop : (AnalyticsSendWait) -> Bool) -> Unit {
+  let a = self.analytics
+  let left : Array[AnalyticsSendWait] = []
+  for w in a.waits {
+    if !drop(w) {
+      left.push(w)
+    }
+  }
+  a.waits.clear()
+  for w in left {
+    a.waits.push(w)
+  }
+  let gone : Array[Int] = []
+  for k in a.local.keys() {
+    match a.local.get(k) {
+      Some(w) => if drop(w) { gone.push(k) }
+      None => ()
+    }
+  }
+  for k in gone {
+    a.local.remove(k)
+  }
+}
+
+///|
+/// How many attempts wait for their outcome (bound to a request, or to a local send not handed to the core yet).
+pub fn Bridge::analytics_waiting(self : Bridge) -> Int {
+  self.analytics.waits.length() + self.analytics.local.length()
+}
+
+// (the person this device last identified, read from the core's preferences once (they are read by the time the
+// consent lets a reporting start); one not readable is none, so the next sign-in identifies again)
+fn Bridge::analytics_identified_read(self : Bridge) -> Unit {
+  let a = self.analytics
+  if a.identified_read {
+    return
+  }
+  a.identified_read = true
+  let core = self.ports.core
+  let key = comma_app_state::analytics_identified_pref
+  let v = if core.device_pref_unreadable(key) {
+    None
+  } else {
+    match core.device_pref(key) {
+      Some(u) if u != "" => Some(u)
+      _ => None
+    }
+  }
+  a.identified.v = v
+  a.identified_kept = v
+}
+
+// (written to this device's preferences as it changes: identified, or let go ("" none))
+fn Bridge::analytics_identified_keep(self : Bridge) -> Unit {
+  let a = self.analytics
+  if a.identified.v == a.identified_kept {
+    return
+  }
+  a.identified_kept = a.identified.v
+  (self.ports.dispatch)(comma_core::CoreCmd::Extra(comma_core::ExtraCmd::SetPref(comma_app_state::analytics_identified_pref, a.identified.v.unwrap_or(""))))
+}
+
+
+// (nothing but white space, as JavaScript's `trim` takes it: comma_app_state `js_trim`)
+fn analytics_blank(t : String) -> Bool {
+  comma_app_state::js_trim(t) == ""
+}

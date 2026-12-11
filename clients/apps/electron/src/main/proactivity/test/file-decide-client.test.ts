@@ -14,13 +14,23 @@ const lease: SessionProductLease = {
 const request: FileDecideRequest = {
   input_text: "send the budget file",
   app_category: "mail",
+  local_date: "2026-05-15",
   candidates: [
     {
       id: "c0",
       name: "budget.xlsx",
       ext: "xlsx",
       age_sec: 12,
+      modified_date: "2026-05-14",
       intent: "download",
+      edge_match: false,
+    },
+    {
+      id: "c1",
+      name: "budget-2025.xlsx",
+      ext: "xlsx",
+      modified_date: "2025-11-02",
+      intent: "saved",
       edge_match: false,
     },
   ],
@@ -62,13 +72,24 @@ describe("createFileDecideClient", () => {
           workspace_id: "w1",
           input_text: "send the budget file",
           app_category: "mail",
+          local_date: "2026-05-15",
           candidates: [
             {
               id: "c0",
               name: "budget.xlsx",
               ext: "xlsx",
               age_sec: 12,
+              modified_date: "2026-05-14",
               intent: "download",
+              edge_match: false,
+            },
+            // A file of unknown age carries no `age_sec`.
+            {
+              id: "c1",
+              name: "budget-2025.xlsx",
+              ext: "xlsx",
+              modified_date: "2025-11-02",
+              intent: "saved",
               edge_match: false,
             },
           ],

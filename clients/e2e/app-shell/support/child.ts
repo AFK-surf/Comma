@@ -13,7 +13,6 @@ import interUrl from "../../../packages/ui/src/fonts/InterVariable.woff2?url";
 import { withGlobal } from "@sinonjs/fake-timers";
 import { testEpoch } from "@comma/test-utils/test-epoch";
 import type { HttpRoute, RealmControl } from "../../ui-runtime/realm";
-import type { Exchanged } from "../../ui-runtime/scripted-peer";
 import {
   driveAnimations,
   installAnimationHold,
@@ -102,18 +101,7 @@ export type TestPage = {
    * starts are realms too, and what it exchanges with them is held for the
    * world to hand over. Returns the page's realm and its workers'.
    */
-  world?(options?: {
-    /** No worker runs: the page's worker is a line to the player of a record (../../ui-runtime/scripted-peer.ts). */
-    replay?: boolean;
-  }): {
-    /** What the page and its first worker exchanged so far and where the page rested, in the page's order. */
-    exchanged(): Exchanged[];
-    /** A step of the test on another realm, noted among what the page exchanged. */
-    step(name: string, args?: readonly unknown[], result?: unknown): void;
-    /** The world's time moved to `at` for a realm a view alone runs without, noted among what the page exchanged. */
-    due(at: number): void;
-    /** A page that replays a record: a message of the record reaches it. */
-    inject(data: unknown): void;
+  world?(): {
     page: RealmControl;
     workers(): string[];
     worker(name: string): RealmControl;

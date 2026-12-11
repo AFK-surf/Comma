@@ -18,7 +18,7 @@ defmodule SalixStore.StationTaskIndexTest do
   @other_group "grp_task_index_b"
 
   setup do
-    Repo.query!("TRUNCATE salix_stations, salix_station_task_index")
+    Repo.query!("WITH _a AS (DELETE FROM salix_station_task_index) DELETE FROM salix_stations")
     {:ok, station, nil} = Stations.admit(@tenant, @group, id(1), %{name: "Mac"})
     {:ok, station: station}
   end
@@ -267,7 +267,7 @@ defmodule SalixStore.StationTaskIndexTest do
   end
 
   test "a Group's Tasks a page at a time, by creator, status, attention, time and source, each page after the last" do
-    Repo.query!("TRUNCATE salix_stillfail_stations")
+    Repo.query!("DELETE FROM salix_stillfail_stations")
 
     {:ok, _} =
       apply_page(
@@ -341,7 +341,7 @@ defmodule SalixStore.StationTaskIndexTest do
   end
 
   test "query matches Monoid (still.fail) chat links across origins, path forms, and session keys" do
-    Repo.query!("TRUNCATE salix_stillfail_stations")
+    Repo.query!("DELETE FROM salix_stillfail_stations")
     {:ok, sf} = SalixStore.StillfailStations.ensure(@tenant, @group, "dev_sf")
 
     ws = "01M3KMWTQNRGFX3QYM1SQ4FD8E"
@@ -396,7 +396,7 @@ defmodule SalixStore.StationTaskIndexTest do
   end
 
   test "members list every Comma station's Task and exclude still.fail chats" do
-    Repo.query!("TRUNCATE salix_stillfail_stations")
+    Repo.query!("DELETE FROM salix_stillfail_stations")
 
     {:ok, _} =
       apply_page(

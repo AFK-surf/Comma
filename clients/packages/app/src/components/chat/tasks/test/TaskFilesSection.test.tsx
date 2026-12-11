@@ -163,16 +163,6 @@ it("shows a short list whole, and hides or shows the list from its heading", asy
   expect(heading).toHaveAttribute("aria-expanded", "true");
 });
 
-it("shows nothing for a Task without files, and says when Comma still indexes them", async () => {
-  await renderPanel(() => ready([]));
-  expect(screen.queryByTestId("task-panel-files")).toBeNull();
-
-  await renderPanel(() => ({ status: "indexing", files: [], nextCursor: null }));
-  expect(screen.getByTestId("task-panel-files-unavailable")).toHaveTextContent(
-    "Files show here once Comma has indexed them."
-  );
-});
-
 /** A file row, by its file's name. */
 const row = (name: string) => screen.getByRole("button", { name: `Open ${name}` });
 

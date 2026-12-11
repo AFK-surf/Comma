@@ -12,6 +12,7 @@ defmodule CommaWeb.ProactiveImplicitWatchTest do
     old =
       for {app, key} <- [
             {:salix_store, :s3_backend},
+            {:salix_agent, :llm},
             {:salix_agent, :loop_authorization_adapter},
             {:salix_agent, :proactive_adapter},
             {:salix_agent, :schedules_mod}
@@ -19,6 +20,8 @@ defmodule CommaWeb.ProactiveImplicitWatchTest do
           do: {app, key, SystemsRuntime.get_env(app, key)}
 
     SystemsRuntime.put_env(:salix_store, :s3_backend, SalixStore.S3.Fake)
+    SystemsRuntime.put_env(:salix_agent, :llm, SalixAgent.LLM.Mock)
+    SalixAgent.LLM.Mock.script([])
     SystemsRuntime.put_env(:salix_agent, :loop_authorization_adapter, ProactiveWatch)
     SystemsRuntime.put_env(:salix_agent, :proactive_adapter, CommaWeb.Proactive)
     SystemsRuntime.put_env(:salix_agent, :schedules_mod, SalixCluster.Schedules)

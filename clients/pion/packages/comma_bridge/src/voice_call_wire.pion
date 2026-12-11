@@ -196,7 +196,7 @@ fn Bridge::sync_voice_call(self : Bridge) -> Unit {
             "",
             said=key,
             tone=comma_app_state::NoticeTone::NoticeFailed,
-            actions=[("chat_add_credits", comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::UsageBilling))],
+            actions=[("chat_add_credits", comma_app_state::AppAction::OpenBilling("out_of_credits"))],
             key="voice-call-billing",
           )
         } else if end.reason == "connection_lost" {
@@ -257,7 +257,7 @@ fn Bridge::voice_call_cmd(self : Bridge, cmd : comma_app_state::DesktopCallCmd) 
       }
     }
     comma_app_state::DesktopCallCmd::OpenAddCredits =>
-      self.model_do(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::UsageBilling))
+      self.model_do(comma_app_state::AppAction::OpenBilling("out_of_credits"))
     comma_app_state::DesktopCallCmd::RefreshCallDevices
     | comma_app_state::DesktopCallCmd::SelectCallMic(_)
     | comma_app_state::DesktopCallCmd::SelectCallSpeaker(_) =>

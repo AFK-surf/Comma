@@ -1,0 +1,221 @@
+// This device's packets carried through Salix to a workspace's stations, the relay of last resort
+// (`clients/packages/core/src/stations/index.ts` `#keepRelayed`): a single-use ticket asked with the session
+// (`POST /v1/comma/workspaces/:id/station-relay`), the socket it opens (`Effect::MeshCarry`), and again after that went,
+// after a pause of 1 s, 5 s, then 30 s (`RETRY_MS`), the pauses started over by a socket that lasted a minute
+// (`RELAY_LASTED_MS`). A control plane without the client relay, or one that no longer counts the account a member of
+// that workspace, answers 404: none is asked for that workspace again until the next sign-in; the others go on.
+//
+// Whether a workspace's socket is kept is one test (`station_relay_kept`), asked wherever its answer may change: a
+// station asked in that workspace this session, while the endpoint is bound, the workspace is listed and no 404 came
+// for it.
+// Bounds: one socket per workspace a station was asked in, one ticket per socket opened.
+
+/// The pauses before the next ticket (`RETRY_MS`), the last one repeated.
+let RELAY_RETRY_MS : Array[Int64] = [1000L, 5000L, 30000L]
+
+/// A socket that lasted this long starts the pauses over (`RELAY_LASTED_MS`).
+let RELAY_LASTED_MS : Int64 = 60000L
+
+/// A workspace's socket through Salix: the ticket asked (its turn, so an answer for an earlier one is dropped), the
+/// socket opened (`MeshCarry` id, -1 none), when Salix registered it (-1 not yet), the pauses so far, the pause's timer.
+struct StationRelay {
+  mut asking : Int
+  mut carry : Int
+  mut since : Int64
+  mut backoff : Int
+  mut timer : Int
+}
+
+/// Whether `ws`'s socket through Salix is kept: the one test every start and stop asks.
+fn Core::station_relay_kept(self : Core, ws : String) -> Bool {
+  let st = self.stations
+  !(st.relay_gone.get(ws) is Some(_)) && st.endpoint != "" && st.relay_asked.get(ws) is Some(_) && self.ws_meta.get(ws) is Some(_)
+}
+
+/// Starts the sockets kept and not running, and stops those running and no longer kept.
+fn Core::station_relays_follow(self : Core) -> Unit {
+  let st = self.stations
+  for ws in st.relays.keys() {
+    if !self.station_relay_kept(ws) {
+      self.station_relay_stop(ws)
+    }
+  }
+  for ws in st.relay_asked.keys() {
+    if self.station_relay_kept(ws) && !(st.relays.get(ws) is Some(_)) {
+      st.relays.set(ws, StationRelay::{ asking: -1, carry: -1, since: -1L, backoff: 0, timer: -1 })
+      self.station_relay_ticket(ws)
+    }
+  }
+}
+
+/// A station is asked in `ws`: its socket through Salix is kept from now on (while the test holds).
+fn Core::station_relay_asked(self : Core, ws : String) -> Unit {
+  if self.stations.relay_asked.get(ws) is Some(_) {
+    return
+  }
+  self.stations.relay_asked.set(ws, true)
+  self.station_relays_follow()
+}
+
+fn Core::station_relay_stop(self : Core, ws : String) -> Unit {
+  let st = self.stations
+  match st.relays.get(ws) {
+    Some(r) => {
+      if r.timer >= 0 {
+        self.cancel_timer(r.timer)
+      }
+      if r.carry >= 0 {
+        st.relay_carries.remove(r.carry)
+        self.emit(Effect::MeshUncarry(r.carry))
+      }
+    }
+    None => ()
+  }
+  st.relays.remove(ws)
+}
+
+/// Every socket stopped and what was asked forgotten (the account changed or signed out): the next sign-in asks again.
+fn Core::station_relays_forget(self : Core) -> Unit {
+  let st = self.stations
+  for ws in st.relays.keys() {
+    self.station_relay_stop(ws)
+  }
+  st.relay_asked.clear()
+  st.relay_gone.clear()
+}
+
+fn Core::station_relay_ticket(self : Core, ws : String) -> Unit {
+  let st = self.stations
+  let r = match st.relays.get(ws) {
+    Some(r) => r
+    None => return
+  }
+  let turn = self.fresh_id()
+  let sent = match self.lease() {
+    Some(lease) => {
+      let mark = self.request_mark(lease)
+      self.api_request("POST", comma_protocol::station_relay_path(ws), Some(json::Json::obj([])), Pending::Stations(mark.gen, StationsReq::Relay(ws, turn, mark)))
+    }
+    None => None
+  }
+  match sent {
+    Some(_) => r.asking = turn
+    // (signed out meanwhile: what that changes stops it)
+    None => self.station_relay_pause(ws)
+  }
+}
+
+fn Core::on_station_relay_ticket(self : Core, ws : String, turn : Int, mark : RequestMark, res : HttpResult, timed_out : Bool) -> Unit {
+  let st = self.stations
+  let r = match st.relays.get(ws) {
+    Some(r) => if r.asking == turn { r } else { return }
+    None => return
+  }
+  r.asking = -1
+  self.on_product_alive(mark, res, timed_out, fn(v : json::Json) {
+    match comma_protocol::decode_station_relay_ticket(v, "$") {
+      Ok(t) => {
+        let id = self.fresh_id()
+        r.carry = id
+        r.since = -1L
+        st.relay_carries.set(id, ws)
+        self.emit(Effect::MeshCarry(id, t.url, t.ticket))
+      }
+      Err(_) => self.station_relay_pause(ws)
+    }
+  }, fn(e : comma_protocol::ApiError) {
+    // (no client relay there, or the account no longer a member of it: none for it until the next sign-in)
+    if e.status == Some(404) {
+      st.relay_gone.set(ws, true)
+      self.station_relay_stop(ws)
+      self.station_relays_follow()
+    } else {
+      self.station_relay_pause(ws)
+    }
+  })
+}
+
+fn Core::on_mesh_carried(self : Core, id : Int, r : Result[Unit, String]) -> Unit {
+  let st = self.stations
+  let ws = match st.relay_carries.get(id) {
+    Some(ws) => ws
+    None => return
+  }
+  match (st.relays.get(ws), r) {
+    (Some(relay), Ok(_)) => relay.since = self.now
+    (Some(relay), Err(_)) => {
+      st.relay_carries.remove(id)
+      relay.carry = -1
+      self.station_relay_pause(ws)
+    }
+    (None, _) => st.relay_carries.remove(id)
+  }
+}
+
+fn Core::on_mesh_carry_ended(self : Core, id : Int) -> Unit {
+  let st = self.stations
+  let ws = match st.relay_carries.get(id) {
+    Some(ws) => ws
+    None => return
+  }
+  st.relay_carries.remove(id)
+  match st.relays.get(ws) {
+    Some(r) => {
+      // (one that lasted starts the pauses over; one Salix closes at once does not)
+      if r.since >= 0L && self.now - r.since >= RELAY_LASTED_MS {
+        r.backoff = 0
+      }
+      r.carry = -1
+      r.since = -1L
+      self.station_relay_pause(ws)
+    }
+    None => ()
+  }
+}
+
+/// The next ticket after the pause due.
+fn Core::station_relay_pause(self : Core, ws : String) -> Unit {
+  match self.stations.relays.get(ws) {
+    Some(r) => {
+      let at = if r.backoff < RELAY_RETRY_MS.length() { r.backoff } else { RELAY_RETRY_MS.length() - 1 }
+      r.backoff = r.backoff + 1
+      r.timer = self.set_timer(Timer::StationRelay(ws), RELAY_RETRY_MS[at])
+    }
+    None => ()
+  }
+}
+
+fn Core::on_station_relay_timer(self : Core, ws : String, id : Int) -> Unit {
+  match self.stations.relays.get(ws) {
+    Some(r) =>
+    if r.timer == id {
+      r.timer = -1
+      if self.station_relay_kept(ws) {
+        self.station_relay_ticket(ws)
+      } else {
+        self.station_relay_stop(ws)
+      }
+    }
+    None => ()
+  }
+}
+
+/// How the workspace's socket through Salix stands, for tests and the drill's checks: "" none, "asking", "carrying"
+/// (opening), "registered", "paused"; and whether a 404 stopped it for the session.
+pub fn Core::station_relay_state(self : Core, ws : String) -> (String, Bool) {
+  let st = self.stations
+  let state = match st.relays.get(ws) {
+    None => ""
+    Some(r) =>
+    if r.asking >= 0 {
+      "asking"
+    } else if r.carry >= 0 {
+      if r.since >= 0L { "registered" } else { "carrying" }
+    } else if r.timer >= 0 {
+      "paused"
+    } else {
+      ""
+    }
+  }
+  (state, st.relay_gone.get(ws) is Some(_))
+}

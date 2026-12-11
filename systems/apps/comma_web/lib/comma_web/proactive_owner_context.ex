@@ -26,6 +26,7 @@ defmodule CommaWeb.ProactiveOwnerContext do
             statements: [],
             notebook: nil,
             worker_anchors: MapSet.new(),
+            recent_consents: [],
             research_snapshot: %{},
             status: %{}
 
@@ -38,6 +39,7 @@ defmodule CommaWeb.ProactiveOwnerContext do
           statements: [map()],
           notebook: String.t() | nil,
           worker_anchors: MapSet.t(),
+          recent_consents: [map()],
           research_snapshot: map(),
           status: %{
             optional(:memory) => source_status(),
@@ -63,8 +65,13 @@ defmodule CommaWeb.ProactiveOwnerContext do
       })
 
     worker_anchors = ProactiveCheck.active_worker_anchors(ctx.group_id)
+    recent_consents = ProactiveCheck.recent_member_consents(workspace["id"], profile.user_id, at)
     research_snapshot = ProactiveResearch.snapshot(workspace, ctx, profile, at)
-    identity = ProactiveCheck.member_identity(profile)
+
+    identity =
+      profile
+      |> ProactiveCheck.member_identity()
+      |> ProactiveCheck.attach_recent_connections(recent_consents)
 
     status = %{
       memory: Map.get(research_snapshot, :memory_docs_status, :skipped),
@@ -90,6 +97,7 @@ defmodule CommaWeb.ProactiveOwnerContext do
       statements: statements,
       notebook: notebook,
       worker_anchors: worker_anchors,
+      recent_consents: recent_consents,
       research_snapshot: research_snapshot,
       status: status
     }
@@ -105,7 +113,8 @@ defmodule CommaWeb.ProactiveOwnerContext do
       known: owner_ctx.known,
       notebook: owner_ctx.notebook,
       identity: owner_ctx.identity,
-      worker_anchors: owner_ctx.worker_anchors
+      worker_anchors: owner_ctx.worker_anchors,
+      recent_consents: owner_ctx.recent_consents
     }
   end
 end

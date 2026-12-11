@@ -9,6 +9,8 @@ defmodule Salix.Control.Groups do
   @generated_id_retries 5
   @writable_fields ~w(
     name
+    description
+    operator
     purpose
     hidden
     router_agent_id
@@ -35,6 +37,7 @@ defmodule Salix.Control.Groups do
   @create_only_fields ~w(project_kind)
 
   @search_group_ids_max 64
+  @description_max 500
 
   # Who may reach the Group's Router through its Feishu and Lark connects
   # (`SalixIM.LarkSuiteInboundGate`): anyone until `restricted` is true, then
@@ -200,6 +203,8 @@ defmodule Salix.Control.Groups do
          :ok <- validate_inbound_sync(attrs),
          :ok <- validate_boolean(attrs, "strict_governance"),
          :ok <- validate_lead_user_ids(attrs),
+         :ok <- validate_description(attrs),
+         :ok <- validate_boolean(attrs, "operator"),
          :ok <- validate_group_agent_refs(attrs, group["tenant_id"], group["group_id"]),
          {:ok, attrs} <-
            normalize_search_group_ids(attrs, group["tenant_id"], group["group_id"]) do
@@ -707,6 +712,8 @@ defmodule Salix.Control.Groups do
          :ok <- validate_memory_writers(attrs),
          :ok <- validate_boolean(attrs, "strict_governance"),
          :ok <- validate_lead_user_ids(attrs),
+         :ok <- validate_description(attrs),
+         :ok <- validate_boolean(attrs, "operator"),
          :ok <- SalixIM.TaskModelSelection.validate(attrs["task_model_selection"]),
          :ok <- validate_group_agent_refs(attrs, tenant_id, group_id),
          {:ok, attrs} <- normalize_search_group_ids(attrs, tenant_id, group_id) do
@@ -942,6 +949,20 @@ defmodule Salix.Control.Groups do
        do: map_size(entry) == 5
 
   defp valid_department_sync?(_entry), do: false
+
+  # What the Group is for, in words group triage reads (`SalixIM.GroupTriage`).
+  defp validate_description(attrs) do
+    case Map.fetch(attrs, "description") do
+      :error ->
+        :ok
+
+      {:ok, text} when is_binary(text) and byte_size(text) <= @description_max ->
+        :ok
+
+      {:ok, _invalid} ->
+        {:error, {:bad_request, "description must be text of at most #{@description_max} bytes"}}
+    end
+  end
 
   defp validate_lead_user_ids(attrs) do
     case Map.fetch(attrs, "lead_user_ids") do

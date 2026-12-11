@@ -10,7 +10,24 @@ defmodule SalixAgent.ArchivedScheduleSweepTest do
     prev = SystemsRuntime.get_env(:salix_store, :s3_backend)
     SystemsRuntime.put_env(:salix_store, :s3_backend, S3.Fake)
     start_supervised!(S3.Fake)
-    SalixStore.Repo.query!("TRUNCATE schedules, schedule_runs, salix_agents CASCADE")
+
+    SalixStore.Repo.query!("""
+    DO $$
+    BEGIN
+      UPDATE salix_sessions SET context_revision = NULL WHERE context_revision IS NOT NULL;
+      DELETE FROM salix_session_archives;
+      DELETE FROM salix_session_contexts;
+      DELETE FROM salix_session_handoffs;
+      DELETE FROM salix_session_input_dedupe;
+      DELETE FROM salix_session_inputs;
+      DELETE FROM salix_session_records;
+      DELETE FROM salix_session_sources;
+      DELETE FROM salix_sessions;
+      DELETE FROM salix_agents;
+      DELETE FROM schedule_runs;
+      DELETE FROM schedules;
+    END $$;
+    """)
 
     on_exit(fn ->
       SalixAgent.TestSupport.stop_all_agents()

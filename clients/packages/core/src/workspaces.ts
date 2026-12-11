@@ -65,6 +65,7 @@ const TERMINAL = new Set([401, 403, 404]);
 
 const workspacesPageSchema = pageSchema(workspaceSchema).extend({
   can_create_team_workspace: z.boolean().optional().catch(undefined),
+  proactivity_enabled: z.boolean().optional().catch(undefined),
 });
 
 /** Whether a workspace can have plugins and the onboarding's calls: ready (or from before workspaces had a status). */
@@ -146,6 +147,12 @@ export class Workspaces {
   #cachedSummaries: WorkspaceSummary[] = [];
   /** When the last read of the list began (`ctx.now()`), null before the first. */
   #lastReadAt: number | null = null;
+  /**
+   * The account whose latest list read, in this run of the core, said `proactivity_enabled: true` (the Proactivity
+   * feature flag). It is kept in memory only, never with the account: after a start or a sign-in Proactivity is off
+   * until the server answers, and a read that fails or answers without it turns it off.
+   */
+  #proactivityFor: Account | null = null;
   /** A switch (`workspace.select`) under way: the workspace it goes to, and what reads that workspace meanwhile. */
   #switching: { workspace: string; watches: Watch[] } | null = null;
 
@@ -466,6 +473,9 @@ export class Workspaces {
       workspaces: this.#cachedSummaries,
       canCreateTeamWorkspace:
         account!.meta<boolean>(CAN_CREATE_TEAM_WORKSPACE_META) === true,
+      ...(this.#proactivityFor === account
+        ? { proactivityEnabled: true as const }
+        : {}),
       ...(lost ? { lost } : {}),
     };
   }
@@ -569,9 +579,15 @@ export class Workspaces {
                     account.meta<boolean>(CAN_CREATE_TEAM_WORKSPACE_META) !== canCreate;
                   if (createChanged)
                     account.setMeta(CAN_CREATE_TEAM_WORKSPACE_META, canCreate);
+                  const proactivity = page.proactivity_enabled === true;
+                  const proactivityChanged =
+                    (this.#proactivityFor === account) !== proactivity;
+                  if (proactivityChanged)
+                    this.#proactivityFor = proactivity ? account : null;
                   if (
                     account.putDoc(WORKSPACES_DOC, page.data, ctx.now()) ||
-                    createChanged
+                    createChanged ||
+                    proactivityChanged
                   ) {
                     this.#listFailure = null;
                     this.#changed();
@@ -580,6 +596,11 @@ export class Workspaces {
               ),
               Effect.tapError((error) =>
                 Effect.sync(() => {
+                  // No answer is no Proactivity: it waits for the next list that says so.
+                  if (this.#proactivityFor === account) {
+                    this.#proactivityFor = null;
+                    this.#changed();
+                  }
                   if (account.closed || account.doc(WORKSPACES_DOC)) return;
                   this.#listFailure = error;
                   this.#changed();

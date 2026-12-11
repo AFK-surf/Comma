@@ -1,0 +1,354 @@
+// One reporting of usage analytics, from its start to its stop (client.ts `report`): it makes the events of phase one
+// (design v3.1 §7: opened, the session's phase changes, `$identify`, the launch, ready, page views and the three of a
+// send), each with the identity it was made under and the consent generation it was made in, so the sender never
+// writes them under a later account or after the person turned analytics off. Nothing here sends.
+
+import "json"
+import "signals"
+
+///|
+/// Who an event was made under: an anonymous id of this run (`Anonymous(n)`: the sender names its n-th anonymous id
+/// with a fresh random id it keeps in memory only), or a signed-in, non-guest person by their user id.
+#[derive(Eq, Debug)]
+pub enum AnalyticsWho {
+  Anonymous(Int)
+  Identified(String)
+}
+
+///|
+/// An event made: the event, who it was made under, and the consent generation it was made in. For `$identify`,
+/// `anon` is the anonymous id it joins (`$anon_distinct_id`).
+pub struct AnalyticsRecord {
+  pub event : AnalyticsEvent
+  pub who : AnalyticsWho
+  pub anon : Int
+  pub generation : Int
+}
+
+///|
+/// The properties every event carries (client.ts `commonProperties`, design v3.1 §6.1 and D3).
+pub struct AnalyticsCommon {
+  pub channel : String
+  pub app_version : String
+  pub build_sha : String
+}
+
+///|
+/// A send asked (`AnalyticsReporter::send_requested`): its surface, when, and who asked it.
+pub struct AnalyticsSendAttempt {
+  surface : String
+  start_ms : Int64
+  reporter : Int
+  // (the identity it was asked under: `AnalyticsReporter::epoch` then)
+  epoch : Int
+}
+
+///|
+/// One reporting's state (client.ts `report`).
+pub struct AnalyticsReporter {
+  id : Int
+  generation : Int
+  resumed : Bool
+  common : AnalyticsCommon
+  // (the anonymous ids of this run: the next to give, shared by the run's reporters)
+  anon_next : signals::Ref[Int]
+  mut anon : Int
+  mut user : Option[String]
+  // (moved on at each change of identity, to none included: an attempt is answered only under the one it was asked in)
+  mut epoch : Int
+  mut resolved : Bool
+  mut previous_phase : Option[String]
+  mut previous_navigation : Option[String]
+  mut pending_navigation : Option[(String, String)]
+  mut resolved_ms : Int64
+  mut launch : Option[String]
+  mut launch_captured : Bool
+  mut ready_captured : Bool
+  mut ui_committed_ms : Option[Int64]
+  out : Array[AnalyticsRecord]
+  // (the person this device last identified, kept across launches by the host (`analytics_identified_pref`): the
+  // SDK's own `distinct_id`; None: none, or not known)
+  identified : signals::Ref[Option[String]]
+}
+
+///|
+/// A reporting started in consent generation `generation`; `resumed` when it reported before in this run (client.ts
+/// `report(start, consent.reported)`): the first-time events are not made again. `anon_next` is the run's counter of
+/// anonymous ids; `id` tells this reporting's send attempts from another's.
+pub fn AnalyticsReporter::new(id : Int, generation : Int, resumed : Bool, common : AnalyticsCommon, anon_next : signals::Ref[Int], identified~ : signals::Ref[Option[String]] = signals::ref_new(None)) -> AnalyticsReporter {
+  let anon = anon_next.v
+  anon_next.v = anon + 1
+  AnalyticsReporter::{
+    id,
+    generation,
+    resumed,
+    common,
+    anon_next,
+    anon,
+    user: None,
+    epoch: 0,
+    resolved: false,
+    previous_phase: None,
+    previous_navigation: None,
+    pending_navigation: None,
+    resolved_ms: 0L,
+    launch: None,
+    launch_captured: resumed,
+    ready_captured: resumed,
+    ui_committed_ms: None,
+    out: [],
+    identified,
+  }
+}
+
+///|
+/// The events made since last taken, in order; taken once.
+pub fn AnalyticsReporter::take(self : AnalyticsReporter) -> Array[AnalyticsRecord] {
+  let got = self.out.copy()
+  self.out.clear()
+  got
+}
+
+fn AnalyticsReporter::capture(self : AnalyticsReporter, name : String, props : Array[(String, json::Json)]) -> Unit {
+  let all : Array[(String, json::Json)] = [
+    ("runtime", json::Json::Str("electron")),
+    ("client_engine", json::Json::Str("pion")),
+    ("channel", json::Json::Str(self.common.channel)),
+    ("window_role", json::Json::Str("main-window")),
+    ("app_version", json::Json::Str(self.common.app_version)),
+    ("build_sha", json::Json::Str(self.common.build_sha)),
+  ]
+  for p in props {
+    all.push(p)
+  }
+  let who = match self.user {
+    Some(u) => AnalyticsWho::Identified(u)
+    None => AnalyticsWho::Anonymous(self.anon)
+  }
+  self.out.push(AnalyticsRecord::{ event: AnalyticsEvent::{ name, props: all }, who, anon: self.anon, generation: self.generation })
+}
+
+// (client.ts `reset(true)`: a fresh anonymous id)
+fn AnalyticsReporter::reset(self : AnalyticsReporter) -> Unit {
+  self.anon = self.anon_next.v
+  self.anon_next.v = self.anon + 1
+}
+
+///|
+/// The session's snapshot (client.ts `updateSession`): its phase (`SessionSnapshot::phase_name`), the user id when
+/// signed in and not a guest, and the milliseconds since the process started. Before the session is first resolved an
+/// initializing or authenticating snapshot is waited past. The first resolved snapshot opens the reporting; any change of
+/// who is signed in (a sign-in, a sign-out, a transient phase between) moves to a fresh anonymous id before identifying.
+pub fn AnalyticsReporter::session(self : AnalyticsReporter, phase : String, user : Option[String], since_start_ms : Int64) -> Unit {
+  if !self.resolved && (phase == "initializing" || phase == "authenticating") {
+    return
+  }
+  let first = !self.resolved
+  self.resolved = true
+  if first {
+    self.resolved_ms = since_start_ms
+  }
+  // (a fresh reporting has no identity of a previous one: nothing is kept, so the first snapshot's reset is this
+  // reporting's own fresh anonymous id, made at its start)
+  let changed = self.user != user
+  if changed {
+    self.epoch = self.epoch + 1
+    if self.user is Some(_) {
+      self.reset()
+    }
+    self.user = user
+    match user {
+      // (the sender writes its distinct id and the anonymous id it joins, `anon`; none for the person this device
+      // identified last, as the SDK's kept `distinct_id` sends none: posthog-js `identify` of the id it has)
+      Some(u) =>
+        if self.identified.v != Some(u) {
+          self.identified.v = Some(u)
+          self.capture("$identify", [])
+        }
+      // (no person: what was identified is let go, as the SDK's `reset`)
+      None => self.identified.v = None
+    }
+  }
+  // (a first snapshot of no person lets it go too: client.ts resets the SDK then, whoever it held)
+  if first && user is None {
+    self.identified.v = None
+  }
+  if first && self.resumed {
+    self.previous_phase = Some(phase)
+  }
+  if self.previous_phase != Some(phase) {
+    self.previous_phase = Some(phase)
+    let props : Array[(String, json::Json)] = [("phase", json::Json::Str(phase))]
+    if first {
+      props.push(("duration_ms", json::Json::Int(since_start_ms)))
+    }
+    self.capture("comma_session_state_changed", props)
+  }
+  if first && !self.resumed {
+    self.capture("comma_client_opened", [])
+    self.capture_launch()
+    self.capture_page()
+    self.capture_ready()
+  }
+}
+
+///|
+/// The launch as counted (`observe_desktop_launch`): reported once the session is resolved, once in the run.
+pub fn AnalyticsReporter::launched(self : AnalyticsReporter, kind : String) -> Unit {
+  self.launch = Some(kind)
+  self.capture_launch()
+}
+
+fn AnalyticsReporter::capture_launch(self : AnalyticsReporter) -> Unit {
+  match self.launch {
+    Some(kind) if self.resolved && !self.launch_captured => {
+      self.launch_captured = true
+      self.capture("comma_desktop_launched", [("launch_kind", json::Json::Str(kind))])
+    }
+    _ => ()
+  }
+}
+
+///|
+/// The main window's first frame shown, `since_start_ms` after the process started (client.ts `uiCommitted`): ready
+/// once the session is resolved too, with the later of the two.
+pub fn AnalyticsReporter::ui_committed(self : AnalyticsReporter, since_start_ms : Int64) -> Unit {
+  if self.ui_committed_ms is None {
+    self.ui_committed_ms = Some(since_start_ms)
+  }
+  self.capture_ready()
+}
+
+// (ready's duration: when the later of its two conditions came, the first frame or the session's resolution)
+fn AnalyticsReporter::capture_ready(self : AnalyticsReporter) -> Unit {
+  match self.ui_committed_ms {
+    Some(ms) if self.resolved && !self.ready_captured => {
+      self.ready_captured = true
+      let at = if ms > self.resolved_ms { ms } else { self.resolved_ms }
+      self.capture("comma_client_ready", [("duration_ms", json::Json::Int(at))])
+    }
+    _ => ()
+  }
+}
+
+///|
+/// The place shown now: its navigation identity (the route with its ids, no query) and the route it reports
+/// (`analytics_route`). A page view once the session is resolved, once per navigation identity in a row; a resumed
+/// reporting takes the first place it is told as where it stands, not a view.
+pub fn AnalyticsReporter::navigated(self : AnalyticsReporter, navigation : String, route : String) -> Unit {
+  // (a resumed reporting has no first page view: the place shown as it resumes is where the next change is told from,
+  // client.ts capturing only on a later `hashchange`)
+  if self.resumed && self.previous_navigation is None {
+    self.previous_navigation = Some(navigation)
+  }
+  self.pending_navigation = Some((navigation, route))
+  self.capture_page()
+}
+
+fn AnalyticsReporter::capture_page(self : AnalyticsReporter) -> Unit {
+  if !self.resolved {
+    return
+  }
+  match self.pending_navigation {
+    Some((nav, route)) if self.previous_navigation != Some(nav) => {
+      self.previous_navigation = Some(nav)
+      self.capture("$pageview", [("route", json::Json::Str(route))])
+    }
+    _ => ()
+  }
+}
+
+///|
+/// Whether its session is resolved: events are made from then on.
+pub fn AnalyticsReporter::resolved(self : AnalyticsReporter) -> Bool {
+  self.resolved
+}
+
+///|
+/// An event of this run's (`name`, its own properties): made once the session is resolved (client.ts's
+/// `active?.sessionResolved`, which stays so for this reporting), never kept to be made later.
+pub fn AnalyticsReporter::note(self : AnalyticsReporter, name : String, props : Array[(String, json::Json)]) -> Unit {
+  if self.resolved {
+    self.capture(name, props)
+  }
+}
+
+///|
+/// A send asked from `surface` (home, route, rail), at `since_start_ms`: `comma_message_send_requested` now, and the
+/// attempt its result is told with.
+pub fn AnalyticsReporter::send_requested(self : AnalyticsReporter, surface : String, since_start_ms : Int64) -> AnalyticsSendAttempt {
+  self.capture("comma_message_send_requested", [("surface", json::Json::Str(surface))])
+  AnalyticsSendAttempt::{ surface, start_ms: since_start_ms, reporter: self.id, epoch: self.epoch }
+}
+
+///|
+/// The identity now as attempts are told apart by (`AnalyticsSendAttempt`): moved on at each change of the signed-in
+/// person, a sign-in again as the same person after a sign-out or a re-authentication included.
+pub fn AnalyticsReporter::epoch(self : AnalyticsReporter) -> Int {
+  self.epoch
+}
+
+///|
+/// Whether `attempt` is still answerable here: asked in this reporting, under the identity it has now.
+pub fn AnalyticsReporter::owns(self : AnalyticsReporter, attempt : AnalyticsSendAttempt) -> Bool {
+  attempt.reporter == self.id && attempt.epoch == self.epoch
+}
+
+///|
+/// The result of `attempt`: accepted, or failed with the core's code (`error`, any other one counted `other`), at
+/// `since_start_ms`, its `boundary` (runtime, server, dispatch). Dropped when it comes to another reporting, or after
+/// any change of identity since it was asked, a return to the same person included (client.ts compares the user id
+/// alone; here a late result never becomes another sign-in's event, the same person's included).
+pub fn AnalyticsReporter::send_result(self : AnalyticsReporter, attempt : AnalyticsSendAttempt, accepted : Bool, boundary : String, error : String, since_start_ms : Int64) -> Unit {
+  if !self.owns(attempt) {
+    return
+  }
+  let props : Array[(String, json::Json)] = [
+    ("surface", json::Json::Str(attempt.surface)),
+    ("boundary", json::Json::Str(boundary)),
+    ("duration_ms", json::Json::Int(since_start_ms - attempt.start_ms)),
+  ]
+  if !accepted {
+    props.push(("error_kind", json::Json::Str(analytics_send_failure_kind(error))))
+  }
+  self.capture(if accepted { "comma_message_send_accepted" } else { "comma_message_send_failed" }, props)
+}
+
+// (client.ts `sendFailureCodes`)
+let analytics_send_failure_codes : Array[String] = [
+  "session_changed", "not_retained", "chat_not_retained", "stale_lease", "send_in_progress", "send_not_reserved",
+  "already_sent", "draft_changed", "attachment_not_ready", "chat_refused", "signed_out", "invalid_params", "internal",
+  "host", "closed", "no_core", "core_restarted", "cancelled",
+]
+
+///|
+/// Why a send failed as a bounded code (client.ts `sendFailureKind`): the core's code, or `other`.
+pub fn analytics_send_failure_kind(code : String) -> String {
+  if analytics_send_failure_codes.contains(code) { code } else { "other" }
+}
+
+///|
+/// The place shown as usage analytics counts it (design v3.1 §6.2, §7.3): its navigation identity (the route with its
+/// ids: a page view once per identity in a row) and the only route template it reports, as the desktop app's hash
+/// would give (`analytics_route`). Settings open over any route is `/settings`; a place the desktop app has no route
+/// of its own for (People, Drive, Apps, a chat of its own, the sign-in) is `/other`.
+pub fn analytics_place(route : Route, settings_open : Bool) -> (String, String) {
+  if settings_open {
+    return ("settings", "/settings")
+  }
+  match route {
+    Route::Home => ("home", "/")
+    Route::Place(Nav::Inbox) => ("inbox", "/inbox")
+    Route::Place(Nav::Plugins) => ("plugins", "/plugins")
+    Route::Place(Nav::Home) => ("home", "/")
+    Route::Place(Nav::Tasks) => ("tasks", "/tasks")
+    Route::Place(Nav::People) => ("people", "/other")
+    Route::Place(Nav::Drive) => ("drive", "/other")
+    Route::Place(Nav::Apps) => ("apps", "/other")
+    Route::Tasks(_, _, Some(id)) => ("tasks:" + id, "/tasks/:workspaceId/:groupId/:conversationId")
+    Route::Tasks(_, _, None) => ("tasks", "/tasks")
+    Route::InboxOpen(id) => ("inbox:" + id, "/inbox/:workspaceId/:groupId/:conversationId")
+    Route::Chat(id) => ("chat:" + id, "/other")
+    Route::Login => ("login", "/other")
+  }
+}

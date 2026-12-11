@@ -20,11 +20,6 @@ defmodule SalixAgent.ToolsMediaTest do
     def transcribe(agent_id, path) do
       owner = SystemsRuntime.fetch_env!(:salix_agent, :tools_media_test_pid)
       SystemsRuntime.Proc.send(owner, {:audio_transcribe, agent_id, path})
-
-      SystemsRuntime.Proc.sleep(
-        SystemsRuntime.get_env(:salix_agent, :tools_media_audio_delay_ms, 0)
-      )
-
       transcribe_result(path)
     end
 
@@ -118,7 +113,10 @@ defmodule SalixAgent.ToolsMediaTest do
       Enum.find_value(1..10, fn _ ->
         p = 40000 + :erlang.phash2(SystemsRuntime.Proc.make_ref(), 20000)
 
-        case start_supervised({Bandit, plug: MockMedia, port: p}, id: {:bandit, p}) do
+        case start_supervised(
+               {Bandit, plug: MockMedia, port: p, thousand_island_options: [num_acceptors: 2]},
+               id: {:bandit, p}
+             ) do
           {:ok, _pid} -> p
           {:error, _} -> nil
         end
@@ -129,13 +127,11 @@ defmodule SalixAgent.ToolsMediaTest do
     prev_resolver = SystemsRuntime.get_env(:salix_agent, :media_resolver)
     prev_audio_transcriber = SystemsRuntime.get_env(:salix_agent, :audio_transcriber_mod)
     prev_test_pid = SystemsRuntime.get_env(:salix_agent, :tools_media_test_pid)
-    prev_audio_delay = SystemsRuntime.get_env(:salix_agent, :tools_media_audio_delay_ms)
     SystemsRuntime.put_env(:salix_media, :base_url, "http://127.0.0.1:#{port}")
     SystemsRuntime.put_env(:salix_media, :api_key, "test-key")
     SystemsRuntime.put_env(:salix_agent, :media_resolver, MockResolver)
     SystemsRuntime.put_env(:salix_agent, :audio_transcriber_mod, MockAudioTranscriber)
     SystemsRuntime.put_env(:salix_agent, :tools_media_test_pid, SystemsRuntime.Proc.self())
-    SystemsRuntime.put_env(:salix_agent, :tools_media_audio_delay_ms, 0)
 
     MockResolver.set(%{
       "image_config" => %{
@@ -157,7 +153,6 @@ defmodule SalixAgent.ToolsMediaTest do
       restore_env(:media_resolver, prev_resolver)
       restore_env(:audio_transcriber_mod, prev_audio_transcriber)
       restore_env(:tools_media_test_pid, prev_test_pid)
-      restore_env(:tools_media_audio_delay_ms, prev_audio_delay)
       SystemsRuntime.PersistentTerm.erase({MockResolver, :config})
     end)
 

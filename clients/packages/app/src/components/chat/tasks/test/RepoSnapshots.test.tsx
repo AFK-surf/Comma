@@ -208,9 +208,3 @@ it("says when a repository's branches could not be read, and reads them again on
   expect(screen.queryByTestId("repo-snapshot-branches-failed")).toBeNull();
   expect(screen.getByRole("button", { name: /Import snapshot/ })).toBeEnabled();
 });
-
-it("offers no import in a Task without snapshots to offer, and shows no empty Files section", async () => {
-  await renderPanel({ status: "ready", files: [], nextCursor: null });
-  expect(screen.queryByTestId("task-panel-files")).toBeNull();
-  expect(screen.queryByTestId("task-panel-snapshot-import")).toBeNull();
-});

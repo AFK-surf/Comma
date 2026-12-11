@@ -66,7 +66,7 @@ test "plugins mac: on a Mac the first category, Mac, until installed; then an in
   t.click(view::Role::Button, label=msg("plugins_add_to_comma_named", args=[("name", msg("plugins_mac_name"))]))
   t.run_for(400.0)
   debug_assert(shows(t, msg("plugins_mac_no_device")), "no device: said")
-  debug_assert(!fx.contains(comma_app_state::Effect::SetPlugin("mac-apps", true)), "nothing asked of the server")
+  debug_assert(!fx.contains(comma_app_state::Effect::InstallPlugin("mac-apps", "plugins", "")), "nothing asked of the server")
   t.click(view::Role::Button, label=msg("plugins_back"))
   t.run_for(400.0)
   pmg_mac(m, comma_app_state::MacAppsAct::MacRow(pmg_row(true)))
@@ -107,7 +107,7 @@ test "plugins mac: installed, each switch asks the host and waits; Denied and So
   debug_assert(t.query(view::Role::Button, label=msg("plugins_try_in_chat_named", args=[("name", msg("plugins_mac_name"))])) is Some(_), "Try in Chat carries named aria label")
   t.click(view::Role::Button, label=msg("plugins_uninstall_named", args=[("name", msg("plugins_mac_name"))]))
   t.run_for(200.0)
-  debug_assert(fx.contains(comma_app_state::Effect::SetPlugin("mac-apps", false)), "uninstalled through the core")
+  debug_assert(fx.contains(comma_app_state::Effect::UninstallPlugin("mac-apps", "")), "uninstalled through the core")
   t.dispose()
 }
 

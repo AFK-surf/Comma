@@ -3,7 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "prepare": "pnpm i18n:compile && (sh ../scripts/git-hooks/install.sh 2>/dev/null || true)",
+    "prepare": "pnpm i18n:compile && node scripts/generate-native-capability-artifacts.mjs && (sh ../scripts/git-hooks/install.sh 2>/dev/null || true)",
     "i18n:compile": "pnpm --filter @comma/i18n compile",
     "i18n:check": "pnpm --filter @comma/i18n check",
     "dev:admin": "pnpm --filter @comma/admin dev",
@@ -42,9 +42,9 @@
     "smoke:electron:built": "COMMA_PLAYWRIGHT_SKIP_WEB_SERVER=1 COMMA_PLAYWRIGHT_REPORT_DIR=playwright-report/electron COMMA_PLAYWRIGHT_JSON_REPORT_FILE=playwright-report/electron/results.json COMMA_PLAYWRIGHT_OUTPUT_DIR=test-results/playwright-electron playwright test --config playwright.config.ts --project=electron",
     "release:prod:prepare": "node scripts/prepare-production-release.ts",
     "generate:native-bridge": "node scripts/generate-native-capability-artifacts.mjs && pnpm --filter @comma/native-bridge generate:partners",
-    "check:foundation": "node --no-warnings --experimental-strip-types scripts/check-foundation-kernel.mjs",
+    "check:foundation": "node scripts/generate-native-capability-artifacts.mjs && node --no-warnings --experimental-strip-types scripts/check-foundation-kernel.mjs",
     "tsgo": "node scripts/tsgo.ts",
-    "typecheck": "pnpm i18n:check && pnpm --filter @comma/session-contract generate:schema:check && node scripts/tsgo.ts -b --builders 1 --checkers 1 && node scripts/check-typecheck-coverage.ts",
+    "typecheck": "pnpm i18n:check && node scripts/generate-native-capability-artifacts.mjs && pnpm --filter @comma/session-contract generate:schema:check && node scripts/tsgo.ts -b --builders 1 --checkers 1 && node scripts/check-typecheck-coverage.ts",
     "lint": "oxlint . && node scripts/check-window-breakpoints.ts",
     "format": "prettier --write . --ignore-unknown",
     "format:check": "prettier --check . --ignore-unknown"

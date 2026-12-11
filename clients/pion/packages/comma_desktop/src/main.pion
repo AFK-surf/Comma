@@ -16,6 +16,7 @@ import "comma_net"
 import "comma_ui"
 import "film"
 import "host"
+import "json"
 import "hostapi"
 import "signals"
 import "ui"
@@ -26,6 +27,14 @@ fn data_dir(w : World, opts : Opts, info : BuildInfo) -> String {
     return opts.data_dir
   }
   data_dir_for(desktop_os(), fn(k : String) { env_get(w, k) }, opts.channel, info)
+}
+
+// The Drive daemon (`synch`) this app runs: where the helpers are found (helpers_host.pion); "" none.
+fn bundled_synch(w : World, res : String) -> String {
+  match probe_helper(Helper::Synch, desktop_os(), helper_candidates(Helper::Synch, desktop_os(), env_get(w, Helper::Synch.env_name()).unwrap_or(""), res, "", env_get(w, "PATH").unwrap_or("")), fn(p : String) { fs_exists(w, p) && !fs_is_dir(w, p) }) {
+    HelperState::Found(p) => p
+    HelperState::Missing(_) => ""
+  }
 }
 
 // The directory the executable is in: what the platform says (Windows: GetModuleFileNameW), Linux's /proc/self/exe,
@@ -141,13 +150,205 @@ pub fn configure_window_backdrop(os : DesktopOs) -> Unit {
   }
 }
 
-fn window(w : World, opts : Opts, info : BuildInfo) -> Int {
+///|
+/// What this process is at start, decided once before anything else of the app: the main instance or not (`main`: only
+/// it updates, takes over the Electron app's data or imports settings, each in that order before the window; one that
+/// is not does none of these and hands over inside `ui::run`), and its updater (`kind`, and for an inheriting Windows
+/// build's Velopack updater its `velo`).
+pub struct StartRole {
+  main : Bool
+  kind : UpdateKind
+  velo : Option[VeloCtx]
+}
+
+///|
+/// Where a start goes: on, with its role; or to an end with this exit code (0: ended for an update; 3: neither the main
+/// instance nor its window within the wait).
+pub enum StartPath {
+  StartRun(StartRole)
+  StartEnd(Int)
+}
+
+// The start, before any window (design: velopack-self-update v5 §4.5): the main instance qualified first (one named mutex
+// for every step after it), then the updater's part: a hand-over under way judged and a ready candidate handed over
+// (None: this process ends for the update). Later steps (the takeover, the settings import) read `main` and add nothing.
+fn start_role(w : World, opts : Opts, info : BuildInfo) -> StartPath {
+  let os = desktop_os()
+  // (on Windows the program says what it was packed as; an inheriting program whose build.json is missing or does not
+  // agree ends here rather than starting as some other build)
+  if os == DesktopOs::Windows {
+    let packed = packed_app_id(packed_identity())
+    if !start_identity_ok(packed, info.identity, app_id(info)) {
+      io_eprintln("comma_desktop: this program is " + packed + " but its build.json is missing or says otherwise; not starting")
+      return StartPath::StartEnd(4)
+    }
+  }
+  // (a build of its own identity, or not on Windows: the main instance as far as this start knows; Invar's updater)
+  if os != DesktopOs::Windows || info.identity != AppIdentity::Inherit {
+    // (an inheriting build off Windows: the main instance by `primary.lock`; one that is not builds nothing and ends)
+    if info.identity == AppIdentity::Inherit && !primary_lock(w, data_dir(w, opts, info)) {
+      io_eprintln("comma_desktop: another Comma is running")
+      return StartPath::StartEnd(3)
+    }
+    return StartPath::StartRun(StartRole::{ main: true, kind: UpdateKind::InvarUpdates, velo: None })
+  }
+  let id = app_id(info)
+  // (the main instance, before anything else of the start: one named mutex for the updater and the Electron data
+  // takeover alike, `Local\comma-main-<app id>` (the id carries the channel), held until this process ends. One that
+  // loses waits for the main one's window, or qualifies itself once the main one has ended, and does none of either)
+  let q = qualify_main_instance(id)
+  if q == 2 {
+    // (neither the main instance nor its window within the wait: start nothing of our own)
+    io_eprintln("comma_desktop: another Comma is starting and has no window yet; not starting a second one")
+    return StartPath::StartEnd(3)
+  }
+  if q == 1 {
+    // (the main instance's window is up: only hand over; nothing of the install or the data folder is read)
+    return StartPath::StartRun(StartRole::{ main: false, kind: UpdateKind::NoUpdates, velo: None })
+  }
+  let main = true
+  let exe = exe_dir(w)
+  let install = velo_find_install(w, exe)
+  let library = match install {
+    Some(_) => velo_load_library(exe + "\\" + velo_library_name)
+    None => false
+  }
+  let kind = update_kind(os, info.identity, install, id, library)
+  match kind {
+    UpdateKind::VelopackUpdates => ()
+    _ => {
+      if kind == UpdateKind::VelopackLibraryMissing {
+        io_eprintln("comma_desktop: velopack: the updater library is missing (" + exe + "\\" + velo_library_name + ")")
+      }
+      return StartPath::StartRun(StartRole::{ main, kind, velo: None })
+    }
+  }
+  let inst = match install {
+    Some(i) => i
+    None => return StartPath::StartRun(StartRole::{ main, kind: UpdateKind::NoUpdates, velo: None })
+  }
+  io_eprintln("comma_desktop: velopack: " + velo_bound_entries().to_string() + "/14 bound")
+  let dir = data_dir(w, opts, info)
+  let drill_text = fs_read(w, dir + "\\velopack-drill.json").unwrap_or("")
+  let same_drill = velo_same_drill_folder(inst.root, dir)
+  let drill = velo_drill_feed(drill_text, same_drill)
+  let ctx = VeloCtx::{
+    install: inst,
+    feed: if drill != "" { drill } else { velo_feed_url(info.feed_base, info.channel.name(), inst.channel) },
+    data: dir,
+    ledger_name: if drill != "" { "velopack-candidate.drill.json" } else { "velopack-candidate.json" },
+    restart_when_ready: velo_drill_restart(drill_text, same_drill),
+  }
+  if !main {
+    return StartPath::StartRun(StartRole::{ main: false, kind, velo: None })
+  }
+  let restarted = env_get(w, "VELOPACK_RESTART").unwrap_or("") != ""
+  match velo_start(w, ctx, restarted, 120000, fn(ms : Int) { ls_sleep_ms(ms) }) {
+    VeloStart::VeloEndForUpdate => StartPath::StartEnd(0)
+    VeloStart::VeloGoOn => StartPath::StartRun(StartRole::{ main: true, kind, velo: Some(ctx) })
+  }
+}
+
+// (the main instance qualified: 0 this process is it; 1 the main one's window is up, so this one only hands over;
+// 2 neither within 60 s, so this one starts nothing. Tried again every 100 ms meanwhile)
+fn qualify_main_instance(id : String) -> Int {
+  let mut waited = 0
+  while true {
+    if velo_main_instance(id) {
+      return 0
+    }
+    if velo_window_up(id) {
+      return 1
+    }
+    if waited >= 60000 {
+      return 2
+    }
+    ls_sleep_ms(100)
+    waited = waited + 100
+  }
+  2
+}
+
+// (the main instance right now, without waiting: on Windows the named mutex `start_role` takes; elsewhere an inheriting
+// build's `<data dir>/primary.lock`, held until this process ends)
+fn main_instance_now(w : World, info : BuildInfo, dir : String) -> Bool {
+  if desktop_os() == DesktopOs::Windows {
+    return velo_main_instance(app_id(info))
+  }
+  primary_lock(w, dir)
+}
+
+// (an inheriting build's main instance off Windows: `<data dir>/primary.lock`, taken once and held until this process
+// ends; LaunchServices opens one app, this is for a second copy of the program run directly)
+fn primary_lock(w : World, dir : String) -> Bool {
+  let _ = fs_mkdir_p(w, dir)
+  match ls_fs_try_lock(dir + "/primary.lock") {
+    Ok(Some(_)) => true
+    _ => false
+  }
+}
+
+fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole) -> Int {
+  // (what is said before the host's log begins with the window, the handoff's steps above all: kept and written, each
+  // with when it was said, once the window is up)
+  let early = EarlyLog::new(handoff_now_ms())
+  let say_early = fn(line : String) { early.say(line, handoff_now_ms()) }
+  if host_data_said.v != "" {
+    say_early(host_data_said.v)
+  }
   let calls : Channel[comma_net::NetEvent] = Channel::new(0)
   let queue : ui::EventQueue[comma_net::NetEvent] = ui::EventQueue::new()
   let place = comma_host::Place::{
     memory: false,
     dir: data_dir(w, opts, info),
     keychain_service: secret_service(opts.channel, info),
+  }
+  // (an inheriting build's first launches: what the Electron app it replaced kept on this computer, taken over before the
+  // net worker opens the vault and the station starts: electron_handoff.pion)
+  // (while the Electron app's station, Drive and connectors folders are not settled here, this launch starts no station
+  // and no Drive node: it never makes its own beside them, so this computer keeps the device it was)
+  // (what the Station and the Drive node are told: "" they run; otherwise why not, for their pages)
+  // (the handoff's one budget, on the monotonic clock: its first try before the window and its tries after, together)
+  let handoff_t0 = handoff_now_ms()
+  // (whether this computer has the Electron app's profile, judged once before the handoff takes anything over: the
+  // settings import and usage analytics' consent both go by it alone (legacy_settings_take.pion); and this launch
+  // counted for usage analytics, the old profile's evidence read only from one that is there)
+  let legacy = if role.main && info.identity == AppIdentity::Inherit {
+    Some(legacy_profile(desktop_os(), fn(k : String) { env_get(w, k) }, info.channel))
+  } else {
+    None
+  }
+  let analytics_launch = if !role.main {
+    None
+  } else {
+    match legacy {
+      Some(LegacyProfile::ProfileThere(d)) => observe_desktop_launch(place.dir, Some(legacy_launch_paths_at(d)), info.version)
+      // (cannot tell whether the old app ran here: not counted this launch)
+      Some(LegacyProfile::ProfileUnknown) => None
+      _ => observe_desktop_launch(place.dir, None, info.version)
+    }
+  }
+  let analytics_legacy = analytics_legacy_profile(legacy)
+  // (the Electron app's own settings, read on each main launch of an inheriting build whatever the takeover came to,
+  // before any window: legacy_settings_take.pion; the core adds them at start, once)
+  let mut legacy_staged : Option[String] = None
+  let (station_hold, drive_hold) = if !role.main {
+    ("loser", "loser")
+  } else if handoff_refusal(info.identity, info.channel, opts.channel, opts.data_dir) == "" {
+    let holds = run_electron_handoff(w, desktop_os(), info.channel, app_id(info), place.dir, comma_host::open_secret_store(place), bundled_synch(w, resources_dir(w)), log=say_early, until_ms=handoff_t0 + HANDOFF_RETRY_WINDOW_MS)
+    legacy_staged = match legacy {
+      Some(p) => legacy_settings_take(p, if desktop_os() == DesktopOs::Windows { "\\" } else { "/" }, log=say_early)
+      None => None
+    }
+    holds
+  } else {
+    ("", "")
+  }
+  // (a wait the handoff may end by itself: tried again within this launch (`follow_electron_handoff`, below), each
+  // service let go as it is settled, through the same start a launch that was never held makes)
+  let handoff_retrying = role.main && handoff_waits((station_hold, drive_hold))
+  if station_hold != "" || drive_hold != "" {
+    say_early("handoff: the station " + (if station_hold == "" { "runs" } else { "waits (" + station_hold + ")" }) + ", the Drive node " + (if drive_hold == "" { "runs" } else { "waits (" + drive_hold + ")" }))
   }
   let app = comma_host::NetApp::new(
     host_info(opts.channel, comma_net::os_random_i64(), version=info.version),
@@ -156,27 +357,67 @@ fn window(w : World, opts : Opts, info : BuildInfo) -> Int {
     fn(u : String) { let _ = hostapi::open_url(u) },
     comma_bridge::apply_settings,
   )
+  match legacy_staged {
+    Some(t) => app.add_start_entry(comma_core::LEGACY_SETTINGS_ENTRY, t)
+    None => ()
+  }
   // (stations are reached where the app carries the clients' iroh: `stationMesh`)
-  app.core.set_station_mesh(mesh_library_path(w, resources_dir(w)) != "")
+  let reaches_stations = mesh_library_path(w, resources_dir(w)) != ""
+  app.core.set_station_mesh(reaches_stations)
+  // (the desktop stays on: the stations hosting its unfinished Tasks are followed whether shown or not, `alwaysLinked`)
+  app.core.set_stations_always(reaches_stations)
   let bridge = comma_bridge::Bridge::new(app.ports(fn(u : String) { let _ = hostapi::open_url(u) }, platform_now(), desktop_os() == DesktopOs::MacOS))
+  // (a plugin's sign-in page refused at once lets its attempt go and says so: `Bridge::on_open_page`)
+  bridge.on_open_page(fn(u : String) { hostapi::open_url(u) })
   // Hold the brand boot state until the net worker finishes reading the vault and confirming the session (P1-178).
   let _ = bridge.model.dispatch(comma_app_state::AppAction::SessionShown(comma_app_state::SessionGate::GateBooting, false))
   // Enable first-login desktop onboarding auto-trigger once device prefs settle (P1-240).
   bridge.enable_auto_onboarding()
   show_build(bridge.model, info)
+  if role.main {
+    let res_dir = resources_dir(w)
+    let build_json = if res_dir == "" { "" } else { fs_read(w, res_dir + "/build.json").unwrap_or("") }
+    install_analytics(w, bridge, calls, build_json, opts.channel.name(), info.version, analytics_launch, analytics_legacy)
+  }
+  if host_data_notice.v {
+    bridge.model.say("Browser sign-ins are not saved this time", title_zh="本次不会保存浏览器的登录", detail="Comma could not use its data folder. Sites you sign in to in the sidebar browser will ask again next time.", tone=comma_app_state::NoticeTone::NoticeFailed, stays=true)
+  }
+  // (this computer's data held this launch: what its pages tell people, comma_app_state local_hold.pion; a code that
+  // notice does not know is told as needing help, and named here for the log)
+  // (the station's and Drive's each: one can run while the other waits)
+  if station_hold != "" || drive_hold != "" {
+    for code in [station_hold, drive_hold] {
+      if code != "" && !comma_app_state::local_hold_kind_of(code).1 {
+        say_early("comma_desktop: this computer's data held with a code the notice does not know: " + code)
+      }
+    }
+    let _ = bridge.model.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::LocalHold(local_hold_shown(station_hold, handoff_retrying), local_hold_shown(drive_hold, handoff_retrying), clock_now_ms(w).to_string())))
+  }
   app.on_step(fn() { bridge.sync() })
   // The worker's results reach the core before each frame, all of one frame's in one batch.
   let _ = ui::on_before_frame(fn() { let _ = queue.drain(fn(ev : comma_net::NetEvent) { app.receive(ev) }) })
   // The shell (links, the tray, the global shortcut, notifications, login items, updates: shell.pion), its update
   // checks on a thread of their own.
   let (updates, update_ctx) : (ui::Worker[UpdateCmd, UpdateEv], ui::WorkerCtx[UpdateCmd, UpdateEv]) = ui::Worker::pair()
-  let feed = resolve_feed(opts.update_feed, env_get(w, "COMMA_UPDATE_FEED").unwrap_or(""), info, desktop_os())
+  // (an inheriting Windows build reads its Velopack install's feed and nothing else: flags and variables do not move it)
+  let feed = match role.kind {
+    UpdateKind::InvarUpdates => resolve_feed(opts.update_feed, env_get(w, "COMMA_UPDATE_FEED").unwrap_or(""), info, desktop_os())
+    UpdateKind::VelopackUpdates =>
+    match role.velo {
+      Some(c) => c.feed
+      None => ""
+    }
+    _ => ""
+  }
   let mini = comma_host::install_mini_app_host(bridge, log=fn(s : String) { hostapi::log(s) })
   // (this device's desktop preferences read before the window: an icon turned off never shows; the desk worker reads and
   // keeps them from then on)
   let dir = data_dir(w, opts, info)
   let prefs = desk_prefs_of(fs_read(w, dir + "/desktop-prefs.json").unwrap_or(""))
-  let shell = install_shell(bridge, opts.channel, feed, updates, mini, prefs~, wall_ms=Some(fn() { clock_now_ms(w) }))
+  // (what wakes the update checks' frames, the window shown or not: its own thread below)
+  let update_clock = UpdateClock::new()
+  let shell = install_shell(bridge, opts.channel, feed, updates, mini, prefs~, wall_ms=Some(fn() { clock_now_ms(w) }), update_clock~)
+  shell.use_velopack(role.velo, role.kind == UpdateKind::VelopackLibraryMissing)
   // The desktop's own parts (desk.pion, audio_host.pion, quick_chat.pion; comma_host's windows, clipboard and drops),
   // their files and programs on two threads of their own.
   let (desk_worker, desk_ctx) : (ui::Worker[DeskCmd, DeskEv], ui::WorkerCtx[DeskCmd, DeskEv]) = ui::Worker::pair()
@@ -192,19 +433,27 @@ fn window(w : World, opts : Opts, info : BuildInfo) -> Int {
   let scripted = env_get(w, "COMMA_AUDIO_FAKE").unwrap_or("").to_int().unwrap_or(0)
   let audio = AudioHost::new(bridge, audio_worker, dir, scripted~, util_worker=audio_util_worker, probe_worker=audio_probe_worker)
   let connector_dirs = electron_user_data_dirs(w, opts.channel, dir)
-  let desk = DeskHost::new(bridge, desk_worker, dir, book, wipe=fn() { app.wipe_store() }, audio~, prefs~, connector_dirs~)
+  let desk = DeskHost::new(bridge, desk_worker, dir, book, wipe=fn() { app.wipe_store() }, audio~, prefs~, connector_dirs~, drive_held=drive_hold != "")
   let (station_worker, station_ctx) : (ui::Worker[StationCmd, StationEv], ui::WorkerCtx[StationCmd, StationEv]) = ui::Worker::pair()
   let (station_aux_worker, station_aux_ctx) : (ui::Worker[StationAuxCmd, StationEv], ui::WorkerCtx[StationAuxCmd, StationEv]) = ui::Worker::pair()
-  let station_host = LocalStationHost::new(bridge, station_worker, station_aux_worker)
-  let last_station_tick : Array[Int64] = [0L]
-  let _ = ui::on_before_frame(fn() {
-    station_host.sync_session()
-    let now_ms = clock_now_ms(w)
-    if now_ms - last_station_tick[0] >= CREDENTIAL_WATCH_MS {
-      last_station_tick[0] = now_ms
-      let _ = station_worker.send(StationCmd::Tick)
-    }
-  })
+  // (the workspaces that may use this computer's Drive: published on this thread, each station write's snapshot taken
+  // from it on the station worker's)
+  let drive_grants : Mutex[Array[String]] = Mutex::new([])
+  let station_host = LocalStationHost::new(bridge, station_worker, station_aux_worker, held=station_hold, drive_grants~)
+  let _ = ui::on_before_frame(fn() { station_host.sync_session() })
+  // (each step of the core: the Drive grants published before the bridge hands over the step's credential)
+  app.on_step(fn() { station_host.core_stepped() })
+  // (the station worker's commands, handed on from its worker so its loop can wait on them with a deadline and tick
+  // between them on its own clock, never on the window's frames: `station_serve`; `None` once the worker is closed)
+  let station_in : Channel[Option[StationCmd]] = Channel::new(0)
+  // (set once the station worker has carried out `Shutdown`: the launcher ended, so a quit can wait for it; set from
+  // the start when the station is held and no worker runs)
+  let station_stopped = AtomicInt::new(if station_hold == "" { 0 } else { 1 })
+  // (the local Drive node's link; `synch_stopped` set once its worker has ended, its daemon stopped if this instance
+  // started it: a quit waits for both)
+  let synch_link = SynchLink::new()
+  let synch_abort = AtomicInt::new(0)
+  let synch_stopped = AtomicInt::new(0)
   // (the Mac apps: a thread of their own, a permission's prompt never holding the desk's work)
   let (mac_worker, mac_ctx) : (ui::Worker[MacCmd, MacEv], ui::WorkerCtx[MacCmd, MacEv]) = ui::Worker::pair()
   let mac_reset_gen = AtomicInt::new(0)
@@ -220,9 +469,18 @@ fn window(w : World, opts : Opts, info : BuildInfo) -> Int {
     let _ = install_mini_calendar(mini, mac_apps, cal_worker)
   }
   let quick = install_quick_chat(bridge, book, parse_quick_chat_shortcut(env_get(w, "COMMA_QUICK_CHAT").unwrap_or(""), mac))
+  // (the meeting recorder's own window, floating over the meeting's app where the host makes a clear panel)
+  if recorder_window_supported(desktop_os()) {
+    let _ = install_recorder_window(bridge)
+  }
   let qc_dict = QuickChatDictation::new(bridge, qc_dict_worker, ws_worker=Some(qc_ws_worker), api_base=opts.api(), scripted~)
   quick.attach_dictation(qc_dict)
   let _ = ui::on_before_frame(fn() { qc_dict.poll() })
+  // (Quick Chat's leaving windows by their time, the clock's thread waking the frame: `QcLeaveClock`)
+  let _ = ui::on_before_frame(fn() { let _ = quick.poll_leave(qc_mono_ms()) })
+  let qc_leave_ch = quick.leave_clock.ch
+  // (the meeting presence probe's next time woken by a clock of its own, whether a window draws or not: WakeClock)
+  let meeting_wake = WakeClock::new()
   desk.on_reset_close(fn() {
     mini.close_all_windows()
     mac_apps.begin_reset()
@@ -236,18 +494,67 @@ fn window(w : World, opts : Opts, info : BuildInfo) -> Int {
   follow_site_permissions(desk.sites)
   let clip = comma_host::install_clipboard(bridge)
   let res = resources_dir(w)
+  // (an inheriting Windows build keeps the station release and Cua Driver where the Electron app did, and looks for them
+  // there alone: `packaged_station_dir`, `inherited_computer_use_path`)
+  let inherited_layout = res != "" && desktop_os() == DesktopOs::Windows && build_info(w).identity == AppIdentity::Inherit
+  if inherited_layout && !fs_exists(w, inherited_computer_use_path(res)) {
+    io_eprintln("comma_desktop: Computer Use (Cua Driver) is not in this inheriting build's place: " + inherited_computer_use_path(res))
+  }
   shell.attach(desk~, quick~, audio~, mac=mac_apps, downloads=downloads_dir(w), sounds=if res == "" { "" } else { res + "/sounds" })
   let voice_audio_core = shell.voice_call.core
   let voice_audio_ch = shell.voice_call.audio_ch
-  shell.set_on_quit(fn() {
+  // The quit, a state entered once (QUIT_LIMIT_MS from it to the process's end): what a person uses stops first
+  // (Quick Chat, a meeting's recording finished to disk within its bound, a voice call), the windows and the tray's
+  // panel go and the tray says the app is quitting, the station and the Drive node are asked to stop, and a thread of
+  // its own (`quit_waiter`) waits for both on the monotonic clock while the window's loop goes on; then the process
+  // ends. The tray's Quit and Velopack's restart (its Update.exe waits for this process) enter it from the loop
+  // (`on_quit`); a window closed enters it after the loop (below). On Windows the built-in updater's "Restart now"
+  // enters it too (`on_update_quit`), its installer run as the quit ends (`UpdateAtQuit`: by the last frame, or after
+  // the loop), so the station and the Drive node are asked to stop before it, within the same bound. (The waiter's
+  // last resort cannot run it, the host's calls being the loop's thread's: it ends the process without the update, left
+  // for the next start, if it claims the end first; when the loop holds it, only after the hand-over returned or
+  // UPDATE_HAND_OVER_LIMIT_MS: 22 + 3 + 60 + 3 s at most from the click, the installer maybe not started past that.)
+  let quit_go : Channel[Int64] = Channel::new(1)
+  let quit_ready = AtomicInt::new(0)
+  // (told to the station worker before its Shutdown is sent: a tick that comes first starts no launcher)
+  let station_quit = AtomicInt::new(0)
+  let quit = QuitFlow::new()
+  let update_at_quit = UpdateAtQuit::new()
+  let apply_at_quit = fn() { update_at_quit.apply_once(fn(v : String) { hostapi::update_apply("Comma " + v) }) }
+  let begin_quit = fn() -> Bool { quit.begin(fn() {
+    let deadline = clock_monotonic_us() / 1000L + QUIT_LIMIT_MS
+    // (usage analytics ends with the quit: nothing waiting, under way or to be tried again is sent while the rest ends)
+    calls.send(comma_net::NetEvent::Call(comma_net::HostCall::AnalyticsStop(comma_net::ANALYTICS_ENDED)))
+    station_quit.store(1)
     station_host.shutdown()
-    let _ = audio.shutdown_and_wait(w, timeout_ms=2000)
-    comma_net::register_voice_audio(None)
+    synch_link.close(synch_abort)
+    hostapi::window_set_visible(0, false)
+    shell.enter_quitting()
+    quick.shutdown()
+    quick.leave_clock.stop()
+    meeting_wake.stop()
     shell.voice_call.stop_session()
     voice_audio_ch.close()
+    comma_net::register_voice_audio(None)
+    let _ = audio.shutdown_and_wait(w, timeout_ms=2000)
     desk.awake.release()
-    app.quit()
+    let _ = quit_go.send(deadline)
+  }) }
+  // (the loop's side of the quit: the window kept hidden, even when a second launch brings it back (the host shows it
+  // before it tells the app, with the keyboard's focus, until this frame); once both have stopped, or the time is up,
+  // the process ended)
+  let _ = ui::on_before_frame(fn() {
+    quit.frame(quit_ready.load() == 1, fn() { hostapi::window_set_visible(0, false) }, fn() {
+      app.quit()
+      apply_at_quit()
+      hostapi::exit(0)
+    })
   })
+  shell.set_on_quit(fn() { let _ = begin_quit() })
+  if desktop_os() == DesktopOs::Windows {
+    // (asked before the quit is entered: a quit already under way ends as it would, its update left for the next start)
+    shell.set_on_update_quit(fn(v : String) { let _ = update_at_quit.quit_for(quit, v, begin_quit) })
+  }
   audio.repair_recordings(notify=false)
   // The OS presence and grants (os_system.pion: the Dock, the privacy grants, before the shell's own effects), the
   // onboarding's sheet over the desktop and its sound (onboarding_window.pion), the sound read on a thread of its own.
@@ -260,18 +567,50 @@ fn window(w : World, opts : Opts, info : BuildInfo) -> Int {
   comma_app::set_onboarding_sound(Some(player.port()))
   let (browser_import_worker, browser_import_ctx) : (ui::Worker[BrowserImportCmd, BrowserImportEv], ui::WorkerCtx[BrowserImportCmd, BrowserImportEv]) = ui::Worker::pair()
   let _browser_import = install_browser_import(bridge, browser_import_worker)
-  let (synch_worker, synch_ctx) : (ui::Worker[SynchCmd, SynchEv], ui::WorkerCtx[SynchCmd, SynchEv]) = ui::Worker::pair()
-  let synch_bin = match probe_helper(Helper::Synch, desktop_os(), helper_candidates(Helper::Synch, desktop_os(), env_get(w, Helper::Synch.env_name()).unwrap_or(""), res, "", env_get(w, "PATH").unwrap_or("")), fn(p : String) { fs_exists(w, p) && !fs_is_dir(w, p) }) {
-    HelperState::Found(p) => p
-    HelperState::Missing(_) => ""
-  }
-  let _synch_host = install_synch_host(bridge, synch_worker, dir + "/synchronicity", "", synch_bin)
+  // (no Drive node while the Electron app's data is not settled here: `drive_hold` says why, and nothing is run)
+  let synch_bin = if drive_hold != "" { "" } else { window_synch_bin(w, res) }
+  let synch_host = install_synch_host(bridge, synch_link, dir + "/synchronicity", "", synch_bin, held=drive_hold)
+  // (the handoff's tries within this launch, as their thread tells them: each service let go once, as it is settled, the
+  // way a launch that was never held starts it; never once the quit has begun)
+  let handoff_news : Channel[((String, String), Bool)] = Channel::new(16)
+  let release = HandoffRelease::new((station_hold, drive_hold))
+  // (set once the host's log has begun and what was said before it is written: the handoff's tries, on their own
+  // thread, start after it and write to the log themselves)
+  let log_begun = AtomicInt::new(0)
+  let _ = ui::on_before_frame(fn() {
+    while true {
+      match handoff_news.recv_timeout(0L) {
+        Ok(Some(news)) => {
+          let (v, settled) = news
+          match release.hear(v, settled, station_quit.load() == 1, fn() {
+            station_stopped.store(0)
+            station_host.release()
+          }, fn() {
+            // (the Drive page shown while it waited: told again, as a launch that was never held hears it)
+            let found_synch = window_synch_bin(w, res)
+            synch_host.release(dir + "/synchronicity", found_synch, seen=bridge.local_drive_seen_now())
+            // (the Agents' `synch` too: the station's connections were given none while the Drive node was held)
+            station_host.synch_found(found_synch)
+            desk.release_drive(resources_dir(w), env_get(w, "PATH").unwrap_or(""), inherit=inherited_layout)
+          }) {
+            Some(shown) => {
+              early.say("handoff: within the launch: the station " + (if shown.0 == "" { "runs" } else { "waits (" + v.0 + ")" }) + ", the Drive node " + (if shown.1 == "" { "runs" } else { "waits (" + v.1 + ")" }), handoff_now_ms())
+              let _ = bridge.model.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::LocalHold(shown.0, shown.1, clock_now_ms(w).to_string())))
+            }
+            None => ()
+          }
+        }
+        _ => break
+      }
+    }
+  })
   let sheet = if sheet_here(desktop_os()) { Some(install_onboarding_sheet(bridge)) } else { None }
   // (the meeting lane from the start: a recording a crash interrupted is queued again at the sign-in)
+  shell.more_host().wake = Some(meeting_wake)
   shell.follow_meetings()
   // (a chat file the cache does not hold is written to Downloads by the net worker as it arrives, whatever its size)
   bridge.on_stream_downloads(downloads_dir(w) != "")
-  desk.probe(resources_dir(w), "", env_get(w, "PATH").unwrap_or(""))
+  desk.probe(resources_dir(w), "", env_get(w, "PATH").unwrap_or(""), inherit=inherited_layout)
   hostapi::window_setup(720.0, 520.0, 1280.0, 820.0, inset=true)
   configure_window_backdrop(desktop_os())
   // (the net worker opens the vault and the cache only once the window is up: on Windows and Linux a second launch
@@ -287,15 +626,69 @@ fn window(w : World, opts : Opts, info : BuildInfo) -> Int {
     })
     spawn(s, fn() -> Unit { voice_audio_core.run_loop(w, s, voice_audio_ch) })
     spawn(s, fn() -> Unit { update_ctx.run_loop(fn(cmd : UpdateCmd, emit : (UpdateEv) -> Unit) { update_step(w, cmd, emit) }) })
+    spawn(s, fn() -> Unit { qc_leave_clock_run(qc_leave_clock_next(qc_leave_ch), fn() { qc_mono_ms() }, fn() { ui::wake_now() }) })
+    spawn(s, fn() -> Unit { meeting_wake.run(fn() { ui::wake_now() }) })
+    spawn(s, fn() -> Unit {
+      update_clock_run(update_clock, fn() { clock_monotonic_us() / 1000L }, fn() { ls_clock_now_ms() }, fn(ms : Int) { ls_sleep_ms(ms) }, fn() { ui::wake_now() })
+    })
     spawn(s, fn() -> Unit { desk_ctx.run_loop(fn(cmd : DeskCmd, emit : (DeskEv) -> Unit) { desk_step(w, cmd, emit) }) })
-    spawn(s, fn() -> Unit {
-      let st_state = StationWorkerState::new(if res != "" { res } else { exe_dir(w) }, dir, desktop_os())
-      station_ctx.run_loop(fn(cmd : StationCmd, emit : (StationEv) -> Unit) { station_step(w, st_state, cmd, emit) })
-    })
-    spawn(s, fn() -> Unit {
-      let aux_state = StationAuxState::new(dir)
-      station_aux_ctx.run_loop(fn(cmd : StationAuxCmd, emit : (StationEv) -> Unit) { station_aux_step(aux_state, cmd, emit) })
-    })
+    // (no station worker while it is held for good: nothing is queued for one, `LocalStationHost::to_worker`; one held
+    // while the handoff is tried again waits, given nothing, until it is let go)
+    if station_hold == "" || handoff_retrying {
+      spawn(s, fn() -> Unit {
+        let st_state = StationWorkerState::new(if res != "" { packaged_station_dir(res, desktop_os(), inherited_layout) } else { exe_dir(w) }, dir, user_home(w), desktop_os(), resources=res, inherit=inherited_layout, synch_bin~, drive_grants~)
+        st_state.station.log = fn(line : String) { hostapi::log(line) }
+        st_state.station.quit_asked = fn() { station_quit.load() == 1 }
+        let emit = fn(ev : StationEv) { station_ctx.emit(ev) }
+        station_serve(fn(ms : Int64) -> StationIn {
+          match station_in.recv_timeout(ms) {
+            Ok(Some(Some(cmd))) => StationIn::Cmd(cmd)
+            Ok(_) => StationIn::Closed
+            Err(_) => StationIn::Idle
+          }
+        }, fn() { clock_monotonic_us() / 1000L }, fn(cmd : StationCmd) {
+          let ends = match cmd {
+            StationCmd::Shutdown => true
+            _ => false
+          }
+          station_step(w, st_state, cmd, emit)
+          if ends {
+            station_stopped.store(1)
+          }
+        })
+      })
+      spawn(s, fn() -> Unit {
+        while true {
+          match station_ctx.recv() {
+            Some(cmd) => { let _ = station_in.send(Some(cmd)) }
+            None => {
+              let _ = station_in.send(None)
+              break
+            }
+          }
+        }
+      })
+    }
+    if station_hold == "" || handoff_retrying {
+      spawn(s, fn() -> Unit {
+        let aux_state = StationAuxState::new(dir)
+        station_aux_ctx.run_loop(fn(cmd : StationAuxCmd, emit : (StationEv) -> Unit) { station_aux_step(aux_state, cmd, emit) })
+      })
+    }
+    if handoff_retrying {
+      spawn(s, fn() -> Unit {
+        // (the first try's lines written first: until the log has begun (the first frame), the quit, or a few seconds,
+        // so a window that draws late never holds the tries; their lines said before the log began are lost)
+        handoff_wait_for(fn() { log_begun.load() == 1 }, fn() { station_quit.load() == 1 }, handoff_log_wait_until(handoff_t0, handoff_now_ms()), handoff_now_ms, fn(ms : Int) { ls_sleep_ms(ms) })
+        let end = follow_electron_handoff(w, desktop_os(), info.channel, app_id(info), place.dir, bundled_synch(w, resources_dir(w)), (station_hold, drive_hold), handoff_t0, fn() { station_quit.load() == 1 }, fn(v : (String, String), settled : Bool) {
+          let _ = handoff_news.send((v, settled))
+          ui::wake_now()
+        }, log=fn(line : String) { hostapi::log(line) })
+        // (no try left: what is still held is told as it is, a refusal of access no longer shown as a wait)
+        let _ = handoff_news.send((end, true))
+        ui::wake_now()
+      })
+    }
     spawn(s, fn() -> Unit { files_ctx.run_loop(fn(cmd : comma_host::FilesCmd, emit : (comma_host::FilesEv) -> Unit) { comma_host::files_step_io(w, cmd, emit) }) })
     spawn(s, fn() -> Unit { mac_ctx.run_loop(fn(cmd : MacCmd, emit : (MacEv) -> Unit) { mac_step(w, cmd, mac_reset_gen, emit) }) })
     nearby_run(w, s, nearby_ctxs)
@@ -312,18 +705,86 @@ fn window(w : World, opts : Opts, info : BuildInfo) -> Int {
       browser_import_ctx.run_loop(fn(cmd : BrowserImportCmd, emit : (BrowserImportEv) -> Unit) { browser_import_step(env, cmd, emit) })
     })
     spawn(s, fn() -> Unit {
-      let synch_state = SynchWorkerState::new()
-      synch_ctx.run_loop(fn(cmd : SynchCmd, emit : (SynchEv) -> Unit) { synch_worker_step(w, synch_state, cmd, emit) })
+      synch_run_loop(w, SynchWorkerState::new(abort=synch_abort), synch_link)
+      synch_stopped.store(1)
+    })
+    // (the quit's waiter: idle until the quit, then the two services waited for to the deadline; the loop told, and if
+    // the process has not ended a little after, it is ended here: no frame is needed for the quit to finish)
+    spawn(s, fn() -> Unit {
+      match quit_go.recv() {
+        Some(deadline) => {
+          quit_waiter(station_stopped, synch_stopped, deadline, say=fn(line : String) { io_eprintln(line) })
+          quit_ready.store(1)
+          ui::wake_now()
+          sleep_ms(w, QUIT_EXIT_GRACE_MS)
+          // (the loop's side handing a "Restart now" update to its installer (the host reads it whole for its SHA-256,
+          // then starts it): not cut inside that before it returned or UPDATE_HAND_OVER_LIMIT_MS is up; past that the
+          // last resort ends the process anyway, the installer maybe not started: a plain quit)
+          if !update_at_quit.force_end_now() {
+            let until = clock_monotonic_us() / 1000L + UPDATE_HAND_OVER_LIMIT_MS
+            while !update_at_quit.handed() && clock_monotonic_us() / 1000L < until {
+              sleep_ms(w, 20)
+            }
+            sleep_ms(w, QUIT_EXIT_GRACE_MS)
+          }
+          quit_force_exit()
+        }
+        None => ()
+      }
     })
     ui::run(
       "Comma",
       fn(root : view::View) {
         if !said_up {
           said_up = true
+          // (what was said before the log began, in order, then the handoff's retry let go. On Windows the host's
+          // log file begins in the host's run, after this tree is built (MBUI_SINGLE_INSTANCE=gui: `mb_host_run`),
+          // and drops what is said before it: there, before the first frame. Elsewhere the host's log is written at
+          // once: here)
+          let begin_log = fn() {
+            if log_begun.load() == 0 {
+              early.begin(fn(line : String) { hostapi::log(line) })
+              log_begun.store(1)
+            }
+          }
+          if desktop_os() == DesktopOs::Windows {
+            let _ = ui::on_before_frame(begin_log)
+          } else {
+            begin_log()
+          }
           window_up.send(true)
+          // (the main window's first frame drawn: usage analytics' ready waits for it)
+          ui::after_drawn_frame(fn() { bridge.analytics_ui_committed() })
+          // (this instance owns the window: it brings up the local Drive node, and only it stops it)
+          synch_link.send(SynchCmd::Start)
           // (the window is up: a build the host's updater just put in place is healthy and kept, where a watchdog
           // waits for that)
           hostapi::update_mark_ready()
+          // (an inheriting Windows build says which version runs in this process, for the update drills: `running.json`)
+          match role.velo {
+            Some(c) => {
+              // (the running program's own marks: its path, its pid, the build it was packed as (build.json beside it) and
+              // the install's version)
+              let exe = match comma_net::exe_path() {
+                Some(p) => p
+                None => ""
+              }
+              let mark = json::JsonObject::from_pairs([
+                ("pid", json::Json::Int(comma_proc_pid().to_int64())),
+                ("exe", json::Json::Str(exe)),
+                ("build", json::Json::Str(info.version)),
+                ("buildCode", json::Json::Int(info.version_code.to_int64())),
+                ("sqVersion", json::Json::Str(c.install.version)),
+              ])
+              match json::stringify(json::Json::Object(mark)) {
+                Ok(t) => {
+                  let _ = fs_write_atomic(c.data + "\\running.json", t, mode_0600=false)
+                }
+                Err(_) => ()
+              }
+            }
+            None => ()
+          }
         }
         comma_bridge::render_app(root, bridge)
         comma_bridge::install_keys(root, bridge)
@@ -343,14 +804,14 @@ fn window(w : World, opts : Opts, info : BuildInfo) -> Int {
       },
       theme=comma_ui::ui_theme,
     )
-    // The window closed: cancel any active dictation, finalize any active meeting recording cleanly to disk.
-    quick.shutdown()
-    station_host.shutdown()
-    let _ = audio.shutdown_and_wait(w, timeout_ms=2000)
-    comma_net::register_voice_audio(None)
-    shell.voice_call.stop_session()
-    voice_audio_ch.close()
-    desk.awake.release()
+    // The window closed, or the loop ended under it: the quit entered here if it was not (no loop now: its waiter's
+    // word waited for here, within its deadline; an update asked by "Restart now" applied then), then the workers closed.
+    let _ = begin_quit()
+    let wait_until = clock_monotonic_us() / 1000L + QUIT_LIMIT_MS + 1000L
+    while quit_ready.load() == 0 && clock_monotonic_us() / 1000L < wait_until {
+      sleep_ms(w, 20)
+    }
+    apply_at_quit()
     station_worker.close()
     station_aux_worker.close()
     desk_worker.close()
@@ -364,8 +825,9 @@ fn window(w : World, opts : Opts, info : BuildInfo) -> Int {
     sound_worker.close()
     loc_worker.close()
     browser_import_worker.close()
-    synch_worker.close()
+    update_clock.stop()
     updates.close()
+    quit_go.close()
     if said_up {
       app.quit()
     } else {
@@ -373,6 +835,52 @@ fn window(w : World, opts : Opts, info : BuildInfo) -> Int {
     }
   })
   0
+}
+
+/// How long the quit waits for the station and the Drive node, from entering it (a meeting's recording finished within
+/// its bound included); the process's end may take QUIT_EXIT_GRACE_MS more if no frame ends it. Velopack's Update.exe
+/// waits 60 s for this process. The station ends at once on Windows; the Drive node's own stop takes 20 s at most; a
+/// station still ending after it is the next start's HELD retry's.
+pub let QUIT_LIMIT_MS : Int64 = 22000L
+/// After the quit's waiter has told the loop: how long the loop has to end the process before the waiter does.
+pub let QUIT_EXIT_GRACE_MS : Int = 3000
+/// How long the quit's waiter lets the loop's hand-over of a "Restart now" update to its installer run (the host reads
+/// the installer whole for its SHA-256, then starts it) before its last resort ends the process.
+pub let UPDATE_HAND_OVER_LIMIT_MS : Int64 = 60000L
+
+extern "C" fn _exit(code : Int) -> Unit
+
+/// The process ended here, without the loop: the quit's last resort when no frame ended it in time.
+fn quit_force_exit() -> Unit {
+  _exit(0)
+}
+
+/// Waits for the station and the Drive node to say they stopped, to `deadline` on the monotonic clock. What did not
+/// stop in time is said in the log (the station: its launcher not yet ended; the Drive node: its daemon's stop not
+/// returned); the quit goes on.
+fn quit_waiter(station_stopped : AtomicInt, synch_stopped : AtomicInt, deadline : Int64, say~ : (String) -> Unit = fn(_ : String) { () }) -> Unit {
+  while station_stopped.load() == 0 || synch_stopped.load() == 0 {
+    if clock_monotonic_us() / 1000L >= deadline {
+      let left : Array[String] = []
+      if station_stopped.load() == 0 {
+        left.push("the station")
+      }
+      if synch_stopped.load() == 0 {
+        left.push("the Drive node")
+      }
+      say("quit: " + left.join(" and ") + " not stopped within " + QUIT_LIMIT_MS.to_string() + " ms; the app ends anyway")
+      return
+    }
+    ls_sleep_ms(20)
+  }
+}
+
+// The Drive daemon a window's launch runs (helpers_host.pion), "" none.
+fn window_synch_bin(w : World, res : String) -> String {
+  match probe_helper(Helper::Synch, desktop_os(), helper_candidates(Helper::Synch, desktop_os(), env_get(w, Helper::Synch.env_name()).unwrap_or(""), res, "", env_get(w, "PATH").unwrap_or("")), fn(p : String) { fs_exists(w, p) && !fs_is_dir(w, p) }) {
+    HelperState::Found(p) => p
+    HelperState::Missing(_) => ""
+  }
 }
 
 // Where the system keeps downloads (`hostapi::save_file`'s folder): ~/Downloads, %USERPROFILE%\Downloads.
@@ -454,6 +962,7 @@ fn demo(w : World, run_app : String) -> Int {
 }
 
 pub fn main(world : World) -> Int {
+  analytics_t0.v = handoff_now_ms()
   let args = args_get(world)
   let rest : Array[String] = []
   for i, a in args {
@@ -463,9 +972,30 @@ pub fn main(world : World) -> Int {
   }
   // (what the program was packed as, for the packaging scripts; and a Velopack lifecycle hook: both answered before
   // build.json is read, a window made or a station started)
+  // (whether this program loads the Velopack library beside it and binds all it needs: the release gate's and the
+  // drills' check, in any user's session; exit 0 only with every entry point bound)
+  if rest.length() == 1 && rest[0] == "--velopack-probe" {
+    let ok = velo_load_library(exe_dir(world) + "\\" + velo_library_name)
+    io_println("velopack: " + velo_bound_entries().to_string() + "/14 bound")
+    return if ok { 0 } else { 1 }
+  }
   if rest.length() == 1 && rest[0] == "--build-identity" {
     io_println(packed_identity().trim("\n").to_string())
     return 0
+  }
+  // (how a launch counts with this app's directory and the Electron app's userData given: the Windows check's
+  // (scripts/launch-check.ps1) way to the real file system; nothing else asked or made)
+  if rest.length() == 4 && rest[0] == "--observe-launch" {
+    let legacy = if rest[2] == "" { None } else { Some(legacy_launch_paths_at(rest[2])) }
+    io_println("launch: " + observe_desktop_launch(rest[1], legacy, rest[3]).unwrap_or("none"))
+    return 0
+  }
+  // (the person's home as the connections' `root` takes it (`user_home`, what the station worker is given): the Windows
+  // job's check that the system answers there; "" when it names none)
+  if rest.length() == 1 && rest[0] == "--user-home" {
+    let home = user_home(world)
+    io_println("home: " + home)
+    return if home == "" { 1 } else { 0 }
   }
   match velopack_hook(rest) {
     Some(_) => return 0
@@ -509,6 +1039,56 @@ pub fn main(world : World) -> Int {
     Mode::Probe(u) => probe(world, if u == "" { opts.api() } else { u })
     Mode::MeshProbe(station) => mesh_probe(world, station, resources_dir(world))
     Mode::Smoke(u) => smoke(world, u)
+    Mode::ElectronHandoff => {
+      // (the window's own check, before anything is read or written)
+      let refused = handoff_refusal(info.identity, info.channel, opts.channel, opts.data_dir)
+      if refused != "" {
+        io_eprintln("comma_desktop: --electron-handoff does not run here: " + refused)
+        return 2
+      }
+      // (on Windows, the program packed as what its build.json says, as `start_role` checks it for the window)
+      if desktop_os() == DesktopOs::Windows && !start_identity_ok(packed_app_id(packed_identity()), info.identity, app_id(info)) {
+        io_eprintln("comma_desktop: --electron-handoff: this program is not what its build.json says")
+        return 4
+      }
+      let place = comma_host::Place::{ memory: false, dir: data_dir(world, opts, info), keychain_service: secret_service(opts.channel, info) }
+      // (the main instance's, as the window's: one that is not opens no store and takes nothing over)
+      if !main_instance_now(world, info, place.dir) {
+        io_eprintln("comma_desktop: --electron-handoff: another Comma is running")
+        return 3
+      }
+      let hooks = HandoffHooks::{
+        pause_dir: env_get(world, "COMMA_HANDOFF_PAUSE_DIR").unwrap_or(""),
+        stop_after: env_get(world, "COMMA_HANDOFF_STOP_AFTER").unwrap_or("").to_int().unwrap_or(-1),
+        rename: ls_fs_rename_dir,
+      }
+      // (tests, a folder of its own, `COMMA_HANDOFF_MAIN_PAUSE_DIR`: the main instance's role held, nothing else done
+      // yet; kept here until `go-main`, up to 120 s, so a second launch meanwhile is seen to wait, then hand over or end,
+      // building nothing)
+      let main_pause = env_get(world, "COMMA_HANDOFF_MAIN_PAUSE_DIR").unwrap_or("")
+      if main_pause != "" {
+        let sep = if desktop_os() == DesktopOs::Windows { "\\" } else { "/" }
+        let _ = fs_write_atomic(main_pause + sep + "main", "1", mode_0600=true)
+        let deadline = ls_clock_now_ms() + 120000L
+        while !ls_fs_exists(main_pause + sep + "go-main") && ls_clock_now_ms() < deadline {
+          ls_sleep_ms(50)
+        }
+      }
+      let secrets = comma_host::open_secret_store(place)
+      let t0 = handoff_now_ms()
+      let first = run_electron_handoff(world, desktop_os(), info.channel, app_id(info), place.dir, secrets, bundled_synch(world, resources_dir(world)), hooks~, log=fn(line : String) { io_eprintln(line) }, until_ms=t0 + HANDOFF_RETRY_WINDOW_MS)
+      // (`COMMA_HANDOFF_FOLLOW=1`: then tried again as the window's launch does, within its time, before saying where it
+      // ended; the tests' power cuts never)
+      let (station, drive) = if env_get(world, "COMMA_HANDOFF_FOLLOW").unwrap_or("") == "1" && hooks.stop_after < 0 && handoff_waits(first) {
+        follow_electron_handoff(world, desktop_os(), info.channel, app_id(info), place.dir, bundled_synch(world, resources_dir(world)), first, t0, fn() { false }, fn(v : (String, String), _ : Bool) {
+          io_eprintln("handoff: told " + v.0 + " / " + v.1 + " at " + (handoff_now_ms() - t0).to_string() + " ms")
+        }, log=fn(line : String) { io_eprintln(line) })
+      } else {
+        first
+      }
+      io_println(handoff_report(fs_read(world, place.dir + "/electron-handoff.json").unwrap_or(""), secrets.get(comma_net::VAULT_KEY), station~, drive~))
+      0
+    }
     Mode::Shots(dir) => {
       host::install()
       let faces = use_fonts(world)
@@ -522,11 +1102,27 @@ pub fn main(world : World) -> Int {
       demo(world, env_get(world, "COMMA_DEMO_APP").unwrap_or(""))
     }
     Mode::Window => {
+      // (the updater first: a ready update is handed over before anything else of the app starts)
+      let role = match start_role(world, opts, info) {
+        StartPath::StartRun(r) => r
+        StartPath::StartEnd(code) => return code
+      }
+      if !role.main {
+        // (not the main instance, its window up: Invar's single-instance hand-over inside `ui::run`, before any window
+        // of this process, with nothing of the app built: no services, workers or writes)
+        host::install()
+        ui::run("Comma", fn(_root : view::View) { () })
+        return 0
+      }
+      // (Windows, an inheriting build: its data folder made and checked before the host is up: host_data.pion)
+      if desktop_os() == DesktopOs::Windows {
+        host_data_begin(world, info)
+      }
       host::install()
       // (the system's language, before the first page: the sign-in page speaks it while the choice is "Follow system")
       comma_app::set_system_locale(comma_app::system_locale_of(system_languages(world)))
       let _ = use_fonts(world)
-      window(world, opts, info)
+      window(world, opts, info, role)
     }
   }
 }

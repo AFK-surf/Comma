@@ -40,7 +40,7 @@ defmodule SalixSignal.Test.FakeCdn do
       scheme: :https,
       ip: :loopback,
       port: 0,
-      thousand_island_options: [transport_options: chain.server]
+      thousand_island_options: [num_acceptors: 2, transport_options: chain.server]
     ]
   end
 

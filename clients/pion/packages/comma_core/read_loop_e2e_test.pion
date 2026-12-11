@@ -1,0 +1,599 @@
+// A conversation's read loop end to end through `FakeHost` (the server's scripted answers and streams on the routes
+// the server allows: Home's chat's `/events`, a joined Task's detail and member stream), as Electron's channel reads
+// (`clients/packages/core/src/chat/model/conversationChannel.ts` `connect`, `pollOnce`, `pollDetail`,
+// `streamTaskInvalidations`, `handlePollError`, `nextStreamDelay`, `applyConversation`, `loadOlder`, `fillGaps`):
+// one phase at a time, each input taken only by the phase that owns it. No network, no sleep.
+
+import "comma_protocol"
+import "json"
+
+// (Task t9's detail read under way now, its request's id; -1 none)
+fn rl_detail_id(h : FakeHost) -> Int {
+  for r in h.waiting() {
+    if r.req.method == "GET" && (r.req.path == NT_TASK_DETAIL || r.req.path.starts_with(NT_TASK_DETAIL + "?")) {
+      return r.id
+    }
+  }
+  -1
+}
+
+fn rl_header(r : SentRequest, name : String) -> String {
+  for x in r.req.headers {
+    if x.0 == name {
+      return x.1
+    }
+  }
+  ""
+}
+
+fn rl_view(h : FakeHost, conv : String) -> ChatView {
+  match h.core.chat_view(conv) {
+    Some(v) => v
+    None => {
+      debug_assert(false, "no chat " + conv)
+      panic()
+    }
+  }
+}
+
+// (the messages the chat shows, by id, in order: not the runtime's own notes)
+fn rl_ids(h : FakeHost, conv : String) -> Array[String] {
+  let out : Array[String] = []
+  for r in rl_view(h, conv).rows {
+    match r {
+      ChatRow::Message(m) => if !m.is_runtime_hidden() { out.push(m.message_id) }
+      _ => ()
+    }
+  }
+  out
+}
+
+// (Task t9 of Mo's that Lin joined, open; its detail answered with `rows` and the etag `etag`; its member stream open)
+fn rl_joined_etag(rows : Array[String], etag : String) -> FakeHost {
+  let h = fu_host()
+  h.cmd(CoreCmd::OpenTaskIn("g_h", "t9"))
+  debug_assert(h.respond("GET", "/v1/comma/collaborations?workspace_id=ws_1", 200, TW_MEMBERSHIPS), "memberships")
+  debug_assert(h.respond_with("GET", NT_TASK_DETAIL, 200, [("ETag", etag)], nt_detail(rows)), "the detail read")
+  debug_assert(h.stream_accept(NT_TASK_EVENTS, 200, ""), "its member stream open")
+  h
+}
+
+test "read loop: a detail's 200 that does not read as this Task is the network's: read again after a backoff, its etag not taken" {
+  let h = rl_joined_etag([nt_router("r1", 1, "Base")], "\"e1\"")
+  nt_task_said(h)
+  let first = rl_detail_id(h)
+  debug_assert(first >= 0, "read again")
+  debug_assert(h.respond_with("GET", NT_TASK_DETAIL + "?after_seq=1", 200, [("ETag", "\"e-bad\"")], "{\"group_id\":\"g_h\",\"id\":\"t_other\",\"kind\":\"agent_task\",\"status\":\"active\",\"title\":\"x\",\"messages\":[]}"), "another conversation's answer")
+  debug_assert(rl_detail_id(h) < 0 && !h.stream_open(NT_TASK_EVENTS), "nothing at once: the loop waits")
+  h.advance(1250L)
+  match h.find("GET", NT_TASK_DETAIL + "?after_seq=1") {
+    Some(r) => debug_assert(rl_header(r, "if-none-match") == "\"e1\"", "the etag held, not the bad answer's: " + rl_header(r, "if-none-match"))
+    None => debug_assert(false, "read again after 1 s")
+  }
+}
+
+test "read loop: a joined Task's member stream opens only once its detail is read" {
+  let h = fu_host()
+  h.cmd(CoreCmd::OpenTaskIn("g_h", "t9"))
+  debug_assert(h.respond("GET", "/v1/comma/collaborations?workspace_id=ws_1", 200, TW_MEMBERSHIPS), "memberships")
+  debug_assert(rl_detail_id(h) >= 0 && !h.stream_open(NT_TASK_EVENTS), "its detail first, no stream")
+  debug_assert(h.respond("GET", NT_TASK_DETAIL, 503, "{}"), "the read fails")
+  debug_assert(!h.stream_open(NT_TASK_EVENTS), "no stream after a failed read")
+  h.advance(1250L)
+  debug_assert(h.respond("GET", NT_TASK_DETAIL, 200, nt_detail([nt_router("r1", 1, "Base")])), "read again")
+  debug_assert(h.stream_open(NT_TASK_EVENTS), "then its stream")
+}
+
+test "read loop: a frame of a stream given up is no one's: a change it says, read late, asks nothing" {
+  let h = nt_joined([nt_router("r1", 1, "Base")])
+  let mut old = -1
+  for r in h.sent {
+    if r.req.path.starts_with(NT_TASK_EVENTS) {
+      old = r.id
+    }
+  }
+  nt_task_said(h)
+  debug_assert(h.respond("GET", NT_TASK_DETAIL + "?after_seq=1", 503, "{}"), "the read fails: the loop waits")
+  h.stream_push_id(old, "event: message\ndata: {\"type\":\"conversation_list_invalidated\",\"group_id\":\"g_h\",\"kind\":\"agent_task\",\"version\":\"v-late\"}\n\n")
+  debug_assert(rl_detail_id(h) < 0, "the old stream's frame wakes nothing")
+}
+
+test "read loop: a refresh while it waits reads now; the wait's own timer then asks nothing" {
+  let h = nt_joined([nt_router("r1", 1, "Base")])
+  nt_task_said(h)
+  debug_assert(h.respond("GET", NT_TASK_DETAIL + "?after_seq=1", 503, "{}"), "the read fails: the loop waits")
+  h.cmd(CoreCmd::RefreshChat("t9"))
+  debug_assert(h.respond("GET", NT_TASK_DETAIL + "?after_seq=1", 200, nt_detail([], after="1")), "read at once")
+  h.advance(2000L)
+  debug_assert(rl_detail_id(h) < 0, "the old wait's timer reads nothing")
+}
+
+test "read loop: refused once where it is held, read again after a breath; refused again in the same run, it stops" {
+  let h = nt_joined([nt_router("r1", 1, "Base")])
+  nt_task_said(h)
+  debug_assert(h.respond("GET", NT_TASK_DETAIL + "?after_seq=1", 403, "{\"error\":{\"code\":\"forbidden\"}}"), "refused")
+  h.advance(1250L)
+  debug_assert(h.respond("GET", NT_TASK_DETAIL + "?after_seq=1", 200, nt_detail([nt_router("r2", 2, "Two")], after="1")), "read once more: answered")
+  debug_assert(h.stream_open(NT_TASK_EVENTS), "followed again")
+  nt_task_said(h)
+  debug_assert(h.respond("GET", NT_TASK_DETAIL + "?after_seq=2", 403, "{\"error\":{\"code\":\"forbidden\"}}"), "refused again")
+  h.advance(30000L)
+  debug_assert(rl_detail_id(h) < 0 && !h.stream_open(NT_TASK_EVENTS), "stopped: nothing read, nothing followed")
+  debug_assert(rl_view(h, "t9").error.is_some(), "the refusal said")
+}
+
+test "read loop: answers of the session before (a detail, a gap's page) land nowhere in the next one" {
+  let h = nt_joined([nt_router("r1", 1, "Base")])
+  // (the detail answers 5 only: 2..4 a gap, its page asked)
+  nt_task_changed(h, [nt_router("r5", 5, "Five")])
+  let _ = nt_batches(h)
+  let mut gap = -1
+  for r in h.waiting() {
+    if r.req.path.starts_with(NT_TASK_PAGE + "?limit=200&after=1") {
+      gap = r.id
+    }
+  }
+  debug_assert(gap >= 0, "the gap's page asked")
+  nt_task_said(h)
+  let old = rl_detail_id(h)
+  debug_assert(old >= 0, "a read under way")
+  nt_session_moves(h)
+  let next = rl_detail_id(h)
+  debug_assert(next >= 0 && next != old, "the next session's own read")
+  h.answer_id(old, 200, [], nt_detail([nt_router("r6", 6, "Late")], after="5").to_bytes())
+  h.answer_id(gap, 200, [], ("{\"data\":[" + nt_router("r2", 2, "Late gap") + "],\"covered\":{\"first\":2,\"last\":4},\"has_older\":false}").to_bytes())
+  h.pump()
+  debug_assert(nt_batches(h).length() == 0, "nothing of them notified")
+  debug_assert(!rl_ids(h, "t9").contains("r6") && !rl_ids(h, "t9").contains("r2"), "nothing of them shown")
+  debug_assert(rl_detail_id(h) == next, "the next session's read still its own")
+  debug_assert(h.respond("GET", NT_TASK_DETAIL + "?after_seq=5", 200, nt_detail([nt_router("r6", 6, "New")], after="5")), "answered")
+  debug_assert(nt_batches(h) == [["r6: New"]], "notified once, in the next session")
+}
+
+test "read loop: a gap's page read before the canonical read that overlaps it: each message once, only the new one notified" {
+  let h = nt_joined([nt_router("r1", 1, "Base")])
+  nt_task_changed(h, [nt_router("r5", 5, "Five"), nt_router("r6", 6, "Six")])
+  debug_assert(nt_batches(h) == [["r5: Five", "r6: Six"]], "the two read")
+  debug_assert(h.respond("GET", NT_TASK_PAGE + "?limit=200&after=1", 200, "{\"data\":[" + nt_router("r2", 2, "Two") + "," + nt_router("r3", 3, "Three") + "," + nt_router("r4", 4, "Four") + "," + nt_router("r5", 5, "Five") + "],\"covered\":{\"first\":2,\"last\":5},\"has_older\":false}"), "the gap read, 5 with it")
+  nt_task_said(h)
+  debug_assert(h.respond("GET", NT_TASK_DETAIL + "?after_seq=6", 200, nt_detail([nt_router("r5", 5, "Five"), nt_router("r6", 6, "Six"), nt_router("r7", 7, "Seven")], after="6")), "the canonical read, overlapping")
+  debug_assert(rl_ids(h, "t9") == ["r1", "r2", "r3", "r4", "r5", "r6", "r7"], "each once, in order: \{rl_ids(h, "t9").join(",")}")
+  debug_assert(nt_batches(h) == [["r7: Seven"]], "only the new one")
+}
+
+test "read loop: Home's empty whole read where messages are held changes nothing and is said in doubt till a read that is one" {
+  let h = nt_home([nt_msg("a1", 1, "agent", "Held")])
+  nt_snapshot(h, [])
+  let v = rl_view(h, "r_1")
+  debug_assert(v.sync_warning == "suspect-empty" && rl_ids(h, "r_1") == ["a1"], "kept, in doubt: \{v.sync_warning}")
+  // (an empty read resumed after a seq is one: nothing new)
+  nt_snapshot(h, [], more=",\"after_seq\":1")
+  debug_assert(rl_view(h, "r_1").sync_warning == "", "a resumed read is a transcript")
+  nt_snapshot(h, [])
+  debug_assert(rl_view(h, "r_1").sync_warning == "suspect-empty", "in doubt again")
+  nt_snapshot(h, [nt_msg("a1", 1, "agent", "Held"), nt_msg("a2", 2, "agent", "New")])
+  debug_assert(rl_view(h, "r_1").sync_warning == "" && rl_ids(h, "r_1") == ["a1", "a2"], "a whole read: the doubt over")
+  debug_assert(nt_batches(h) == [["a2: New"]], "the new reply notified")
+}
+
+test "read loop: Home's stream failing again and again: out of date from an 8 s wait, not once the next round begins" {
+  let h = nt_home([nt_msg("a1", 1, "agent", "Held")])
+  let mut wait = 1000L
+  while wait <= 8000L {
+    debug_assert(h.stream_end(NT_HOME_EVENTS, Some("offline")), "the stream lost")
+    debug_assert(rl_view(h, "r_1").sync_warning == (if wait >= 8000L { "stale" } else { "" }), "after a failure waiting \{wait} ms: \{rl_view(h, "r_1").sync_warning}")
+    h.advance(wait + 250L)
+    debug_assert(h.stream_accept(NT_HOME_EVENTS, 200, ""), "opened again after \{wait} ms")
+    wait = wait * 2L
+  }
+  debug_assert(rl_view(h, "r_1").sync_warning == "", "a round begun: no longer said out of date")
+}
+
+test "read loop: Home's stream ended cleanly opens again in 250 ms while a reply is awaited, in 3 s otherwise, in 3 s past 150 s" {
+  // (its last message asks the Router: a reply is awaited)
+  let h = nt_home([nt_msg("u1", 1, "user", "Report please")])
+  debug_assert(h.stream_end(NT_HOME_EVENTS, None), "ended cleanly")
+  h.advance(249L)
+  debug_assert(!h.stream_open(NT_HOME_EVENTS), "not before 250 ms")
+  h.advance(1L)
+  debug_assert(h.stream_accept(NT_HOME_EVENTS, 200, ""), "250 ms: a reply awaited")
+  // (150 s on, still no reply: no longer awaited)
+  h.advance(150000L)
+  debug_assert(h.stream_end(NT_HOME_EVENTS, None), "ended cleanly")
+  h.advance(2999L)
+  debug_assert(!h.stream_open(NT_HOME_EVENTS), "not before 3 s: awaited no longer")
+  h.advance(1L)
+  debug_assert(h.stream_accept(NT_HOME_EVENTS, 200, ""), "3 s")
+}
+
+test "read loop: a person's message of an older turn read late leaves the reply that came after it last: no reply awaited" {
+  let h = nt_home([nt_msg("u2", 2, "user", "Report please"), nt_msg("a3", 3, "agent", "Report")])
+  nt_snapshot(h, [nt_msg("u1", 1, "user", "Earlier ask"), nt_msg("u2", 2, "user", "Report please"), nt_msg("a3", 3, "agent", "Report")])
+  debug_assert(h.stream_end(NT_HOME_EVENTS, None), "ended cleanly")
+  h.advance(250L)
+  debug_assert(!h.stream_open(NT_HOME_EVENTS), "not at 250 ms")
+  h.advance(2750L)
+  debug_assert(h.stream_open(NT_HOME_EVENTS), "3 s")
+}
+
+test "read loop: a restart while it waits keeps the wait; the round after it opens with no wait" {
+  let h = nt_home([nt_msg("a1", 1, "agent", "Held")])
+  debug_assert(h.stream_end(NT_HOME_EVENTS, None), "ended cleanly: 3 s to wait")
+  h.core.read_wake("r_1", ReadWake::WakeRestart)
+  h.pump()
+  h.advance(2999L)
+  debug_assert(!h.stream_open(NT_HOME_EVENTS), "the wait kept")
+  h.advance(1L)
+  debug_assert(h.stream_accept(NT_HOME_EVENTS, 200, ""), "3 s")
+  debug_assert(h.stream_end(NT_HOME_EVENTS, None), "ended cleanly again")
+  debug_assert(h.stream_open(NT_HOME_EVENTS), "the restart's round: at once")
+}
+
+test "read loop: older pages go on past a page of only hidden messages, never past 10, and notify nothing" {
+  let h = nt_home([nt_msg("a60", 60, "agent", "Newest")])
+  h.cmd(CoreCmd::LoadOlder("r_1"))
+  let hidden : Array[String] = []
+  for i in 50..<60 {
+    hidden.push(nt_msg("sys" + i.to_string(), i, "system", "hidden", more=",\"agent_input\":{}"))
+  }
+  debug_assert(h.respond("GET", NT_HOME_PAGE + "?limit=100&before=60", 200, "{\"data\":[" + hidden.join(",") + "],\"covered\":{\"first\":50,\"last\":59},\"has_older\":true}"), "a page of hidden notes")
+  debug_assert(h.respond("GET", NT_HOME_PAGE + "?limit=100&before=50", 200, "{\"data\":[" + nt_msg("a40", 40, "agent", "Old") + "],\"covered\":{\"first\":40,\"last\":49},\"has_older\":true}"), "the next page asked by itself")
+  debug_assert(!h.has_request("GET", NT_HOME_PAGE), "one shown: no more")
+  debug_assert(rl_ids(h, "r_1") == ["a40", "a60"], "shown: \{rl_ids(h, "r_1").join(",")}")
+  debug_assert(nt_batches(h).length() == 0, "nothing notified")
+  // (pages of hidden notes alone: 10 at most a press)
+  h.cmd(CoreCmd::LoadOlder("r_1"))
+  let mut pages = 0
+  let mut before = 40
+  while h.has_request("GET", NT_HOME_PAGE + "?limit=100&before=" + before.to_string()) {
+    let rows : Array[String] = []
+    rows.push(nt_msg("s" + (before - 1).to_string(), before - 1, "system", "hidden", more=",\"agent_input\":{}"))
+    debug_assert(h.respond("GET", NT_HOME_PAGE + "?limit=100&before=" + before.to_string(), 200, "{\"data\":[" + rows.join(",") + "],\"covered\":{\"first\":" + (before - 1).to_string() + ",\"last\":" + (before - 1).to_string() + "},\"has_older\":true}"), "a hidden page")
+    pages = pages + 1
+    before = before - 1
+  }
+  debug_assert(pages == 10, "10 pages: \{pages}")
+}
+
+// (the review's probes, #7075 on 4451769b21)
+test "independent read: recover after ordinary non-session HTTP conflict" {
+  let h = nt_joined([nt_router("r1", 1, "Base")])
+  nt_task_said(h)
+  debug_assert(h.respond("GET", NT_TASK_DETAIL + "?after_seq=1", 409, "{\"error\":{\"code\":\"conflict\"}}"), "conflict")
+  h.advance(30000L)
+  debug_assert(rl_detail_id(h) >= 0, "ordinary conflict left the conversation stopped")
+}
+test "independent read: a late worker snapshot cannot rewind the participants of an open task" {
+  let h = fu_host()
+  let list = "{\"data\":[" + fu_task("t1", "", "slack", "macos") + "]}"
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations?archive=include", 200, list), "list")
+  h.cmd(CoreCmd::OpenChat("g_1", "t1"))
+  debug_assert(ot_serve(h, [ot_msg("u1", 1, "user", "Hi")]) > 0, "detail")
+  h.cmd(CoreCmd::FollowWorkers([WorkerAsk::{task:"t1", group:"g_1", collaborative:false, while_working:false}].to_imm()))
+  let ids : Array[Int] = []
+  for r in h.sent { if r.req.path == OT_TASK_EVENTS { ids.push(r.id) } }
+  debug_assert(ids.length() == 2, "two streams: " + ids.length().to_string())
+  let frame = fn(ps : String) { "event: task_participant_statuses\ndata: {\"type\":\"task_participant_statuses\",\"group_id\":\"g_1\",\"conversation_id\":\"t1\",\"bound_worker\":null,\"participants\":[" + ps + "]}\n\n" }
+  let one = "{\"conversation_id\":\"t1\",\"participant_id\":\"w1\",\"name\":\"Worker\",\"actor_role\":\"worker\",\"state\":\"active\",\"updated_at\":2}"
+  h.stream_push_id(ids[0], frame(one))
+  debug_assert(h.core.task_participants("t1").length() == 1, "new snapshot")
+  h.stream_push_id(ids[1], frame(""))
+  debug_assert(h.core.task_participants("t1").length() == 1, "late snapshot removed the current participant")
+}
+
+test "review read time: a still unanswered turn already older than 150 seconds is warm on its first EOF" {
+  let user = nt_msg("u1", 1, "user", "Report please")
+  let h = nt_home([user])
+  h.advance(151000L)
+  nt_snapshot(h, [user])
+  debug_assert(h.stream_end(NT_HOME_EVENTS, None), "first EOF")
+  h.advance(250L)
+  debug_assert(!h.stream_open(NT_HOME_EVENTS), "150 seconds counted from EOF instead of the unanswered turn")
+  h.advance(2750L)
+  debug_assert(h.stream_open(NT_HOME_EVENTS), "warm stream reopened")
+}
+
+// (Task t1 of the account's open and read, and the Worker feed of the reply slot's focus following it too: the two
+// streams of one path (conversationChannel.ts `streamTaskInvalidations`, task-workers.ts `#follow`), by request id)
+fn rl_two_streams(h : FakeHost) -> Array[Int] {
+  let list = "{\"data\":[" + fu_task("t1", "", "slack", "macos") + "]}"
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations?archive=include", 200, list), "list")
+  h.cmd(CoreCmd::OpenChat("g_1", "t1"))
+  debug_assert(ot_serve(h, [ot_msg("u1", 1, "user", "Hi")]) > 0, "detail")
+  h.cmd(CoreCmd::FollowWorkers([WorkerAsk::{ task: "t1", group: "g_1", collaborative: false, while_working: false }].to_imm()))
+  let ids : Array[Int] = []
+  for r in h.sent {
+    if r.req.path == OT_TASK_EVENTS {
+      ids.push(r.id)
+    }
+  }
+  ids
+}
+
+test "read loop: one frame on both streams of an open Task: what it shows is its conversation's stream's alone, the feed's word kept apart" {
+  let h = fu_host()
+  let ids = rl_two_streams(h)
+  debug_assert(ids.length() == 2, "two streams: \{ids.length()}")
+  let frame = "event: task_participant_statuses\ndata: {\"type\":\"task_participant_statuses\",\"group_id\":\"g_1\",\"conversation_id\":\"t1\",\"bound_worker\":{\"participant_id\":\"w1\",\"name\":\"Worker\"},\"participants\":[{\"conversation_id\":\"t1\",\"participant_id\":\"w1\",\"name\":\"Worker\",\"actor_role\":\"worker\",\"state\":\"active\",\"updated_at\":2}]}\n\n"
+  debug_assert(tw_line(h, conv="t1") == "", "nothing said yet")
+  h.stream_push_id(ids[0], frame)
+  debug_assert(tw_line(h, conv="t1") == "w1:active" && h.core.task_participants("t1").length() == 1, "its stream's word shown: \{tw_line(h, conv="t1")}")
+  h.stream_push_id(ids[1], "event: task_participant_statuses\ndata: {\"type\":\"task_participant_statuses\",\"group_id\":\"g_1\",\"conversation_id\":\"t1\",\"bound_worker\":null,\"participants\":[]}\n\n")
+  debug_assert(tw_line(h, conv="t1") == "w1:active" && h.core.task_participants("t1").length() == 1 && h.core.task_browser_participant("t1") == Some("w1"), "the feed's word changes nothing it shows")
+  // (closed and let go 30 s on: no conversation holds it, the list's word, the feed's, is read)
+  h.cmd(CoreCmd::CloseChat("t1"))
+  h.advance(30000L)
+  debug_assert(h.core.task_participants("t1").length() == 0, "the feed's word once nothing else holds it")
+}
+
+// (the review's probe, #7075 on 54d7744a6a)
+test "review browser worker: unbinding the task clears the browser target despite a delayed worker report" {
+  let h = fu_host()
+  let ids = rl_two_streams(h)
+  h.stream_push_id(ids[0], "event: task_participant_statuses\ndata: {\"type\":\"task_participant_statuses\",\"group_id\":\"g_1\",\"conversation_id\":\"t1\",\"bound_worker\":null,\"participants\":[]}\n\n")
+  h.stream_push_id(ids[1], tw_statuses_of("g_1", "t1", [("w_1", "active")]))
+  debug_assert(h.core.task_browser_participant("t1") is None, "browser pointed to stale worker after unbinding")
+}
+
+test "read loop: an open Task's bound Worker and participants are its stream's word, none said included, not a Worker feed's or the Tasks stream's from before" {
+  let h = fu_host()
+  let tasks = "/v1/comma/groups/g_1/conversations/events?with="
+  let _ = h.stream_accept(tasks, 200, "")
+  // (the Tasks stream says w_1 works on t1 before t1 is opened)
+  let _ = h.stream_push(tasks, tw_statuses_of("g_1", "t1", [("w_1", "active")]))
+  let ids = rl_two_streams(h)
+  debug_assert(ids.length() == 2, "two streams")
+  debug_assert(h.core.task_browser_participant("t1") is None && h.core.task_participants("t1").length() == 0, "opened: nothing its stream said yet")
+  h.stream_push_id(ids[1], tw_statuses_of("g_1", "t1", [("w_1", "active")]))
+  debug_assert(h.core.task_browser_participant("t1") is None, "the feed's word is the feed's")
+  h.stream_push_id(ids[0], tw_statuses_of("g_1", "t1", [("w_1", "active")]))
+  debug_assert(h.core.task_browser_participant("t1") == Some("w_1") && h.core.task_participants("t1").length() == 1, "its stream's word")
+  h.cmd(CoreCmd::CloseChat("t1"))
+  h.advance(30000L)
+  debug_assert(h.core.task_browser_participant("t1") == Some("w_1"), "let go: the list's word again")
+}
+
+// --- What an open Task's conversation shows (`TaskShown`), its lifecycle as conversationChannel.ts's state's -----------
+
+fn rl_json(s : String) -> json::Json {
+  match json::parse(s) {
+    Ok(v) => v
+    Err(_) => json::Json::Null
+  }
+}
+
+fn rl_run_frame(run : String, parts : String) -> String {
+  "event: task_participant_statuses\ndata: {\"type\":\"task_participant_statuses\",\"group_id\":\"g_1\",\"conversation_id\":\"t1\",\"participants\":[" + parts + "]" + run + "}\n\n"
+}
+
+fn rl_station(id : String) -> String {
+  ",\"run\":{\"place\":{\"kind\":\"station\",\"device_id\":\"" + id + "\",\"name\":\"" + id + "\"},\"model\":{\"kind\":\"platform\"}}"
+}
+
+fn rl_run_of(h : FakeHost) -> String {
+  match h.core.task_edit("t1").run {
+    Some(r) => r.device_id
+    None => ""
+  }
+}
+
+// (own Task t1's detail read under way, its request's id; -1 none)
+fn rl_own_detail_id(h : FakeHost) -> Int {
+  let base = "/v1/comma/groups/g_1/conversations/t1"
+  for r in h.waiting() {
+    if r.req.method == "GET" && (r.req.path == base || r.req.path.starts_with(base + "?after_seq=")) {
+      return r.id
+    }
+  }
+  -1
+}
+
+// (the conversation stream of own Task t1 as it is now)
+fn rl_own_stream(h : FakeHost) -> Int {
+  let mut id = -1
+  for r in h.sent {
+    if r.req.path == OT_TASK_EVENTS {
+      id = r.id
+    }
+  }
+  id
+}
+
+// (own Task t1 listed, opened and read, its stream open)
+fn rl_own_open(h : FakeHost) -> Unit {
+  let list = "{\"data\":[" + fu_task("t1", "", "slack", "macos") + "]}"
+  let _ = h.respond("GET", "/v1/comma/groups/g_1/conversations?archive=include", 200, list)
+  h.cmd(CoreCmd::OpenChat("g_1", "t1"))
+  debug_assert(ot_serve(h, [ot_msg("u1", 1, "user", "Hi")]) > 0, "detail")
+}
+
+// (the review's probes, #7075 on 7fab0cf7a7, the reopen made anew: SurfaceLeases.ts keeps a released conversation
+// 30 s)
+test "review reopen: a former active status is not shown before the reopened task hears its stream" {
+  let h = fu_host()
+  let ids = rl_two_streams(h)
+  h.stream_push_id(ids[0], tw_statuses_of("g_1", "t1", [("w_1", "active")]))
+  debug_assert(tw_line(h, conv="t1") == "w_1:active", "setup")
+  h.cmd(CoreCmd::CloseChat("t1"))
+  h.advance(30000L)
+  h.cmd(CoreCmd::OpenChat("g_1", "t1"))
+  debug_assert(tw_line(h, conv="t1") == "", "reopened task still shows " + tw_line(h, conv="t1"))
+}
+
+test "review reopen: a stream snapshot without run clears a previously shown location" {
+  let h = fu_host()
+  let ids = rl_two_streams(h)
+  h.stream_push_id(ids[0], rl_run_frame(rl_station("dev_studio"), ""))
+  debug_assert(h.core.task_edit("t1").run is Some(_), "location published")
+  h.stream_push_id(ids[0], rl_run_frame("", ""))
+  debug_assert(h.core.task_edit("t1").run is None, "stale location survived the authoritative snapshot")
+}
+
+test "read loop: a list's word while the Task is closed and then reopened is not what its conversation shows" {
+  // (#7075's split case on an instance made anew: the Tasks stream's word is the list's; the conversation shows its
+  // own stream's alone)
+  let h = tw_host()
+  let list = "/v1/comma/groups/g_1/conversations/events?with="
+  debug_assert(h.stream_accept(list, 200, ""), "open list")
+  h.cmd(CoreCmd::OpenTaskIn("g_1", "t1"))
+  h.cmd(CoreCmd::CloseChat("t1"))
+  h.advance(30000L)
+  debug_assert(h.stream_push(list, tw_statuses_of("g_1", "t1", [("w_1", "active")])), "active in background")
+  h.cmd(CoreCmd::OpenTaskIn("g_1", "t1"))
+  debug_assert(tw_line(h, conv="t1") == "", "made anew, its detail pending: nothing said: " + tw_line(h, conv="t1"))
+  debug_assert(h.stream_push(list, tw_statuses_of("g_1", "t1", [])), "everyone stopped")
+  debug_assert(tw_line(h, conv="t1") == "", "still nothing: " + tw_line(h, conv="t1"))
+}
+
+test "read loop: a Task made anew shows the run it confirmed before, its detail's then, none once a snapshot leaves it out" {
+  // (#7075's Electron expectations: remembered `one`, detail `two`, a run-less snapshot clears what shows)
+  let h = fu_host()
+  rl_own_open(h)
+  h.stream_push_id(rl_own_stream(h), rl_run_frame(rl_station("one"), ""))
+  debug_assert(rl_run_of(h) == "one", "shown: \{rl_run_of(h)}")
+  h.cmd(CoreCmd::CloseChat("t1"))
+  h.advance(30000L)
+  h.cmd(CoreCmd::OpenChat("g_1", "t1"))
+  debug_assert(rl_run_of(h) == "one", "made anew: the remembered run at once")
+  debug_assert(tw_line(h, conv="t1") == "" && h.core.task_participants("t1").length() == 0, "its participants and line from none")
+  let detail = rl_own_detail_id(h)
+  debug_assert(detail >= 0, "its detail read")
+  h.answer_id(detail, 200, [], ("{\"group_id\":\"g_1\",\"id\":\"t1\",\"kind\":\"agent_task\",\"status\":\"active\",\"title\":\"T\",\"after_seq\":1,\"messages\":[]" + rl_station("two") + "}").to_bytes())
+  h.pump()
+  debug_assert(rl_run_of(h) == "two", "its detail's run before any frame: \{rl_run_of(h)}")
+  h.stream_push_id(rl_own_stream(h), rl_run_frame("", ""))
+  debug_assert(rl_run_of(h) == "", "a run-less snapshot: none shown")
+  h.cmd(CoreCmd::CloseChat("t1"))
+  h.advance(30000L)
+  h.cmd(CoreCmd::OpenChat("g_1", "t1"))
+  debug_assert(rl_run_of(h) == "two", "the memory kept through the clearing snapshot: \{rl_run_of(h)}")
+}
+
+test "read loop: closed and opened again within 30 s, it is the same conversation: one stream, what it showed kept" {
+  let h = fu_host()
+  rl_own_open(h)
+  let mut streams = 0
+  for r in h.sent {
+    if r.req.path == OT_TASK_EVENTS {
+      streams = streams + 1
+    }
+  }
+  h.stream_push_id(rl_own_stream(h), tw_statuses_of("g_1", "t1", [("w_1", "active")]))
+  h.cmd(CoreCmd::CloseChat("t1"))
+  h.advance(29000L)
+  h.cmd(CoreCmd::OpenChat("g_1", "t1"))
+  h.cmd(CoreCmd::OpenChat("g_1", "t1"))
+  let mut again = 0
+  for r in h.sent {
+    if r.req.path == OT_TASK_EVENTS {
+      again = again + 1
+    }
+  }
+  debug_assert(again == streams && rl_own_detail_id(h) < 0, "no new stream, no new read: \{streams} \{again}")
+  debug_assert(tw_line(h, conv="t1") == "w_1:active", "what it showed kept")
+  // (its release cancelled: 31 s on it is still held)
+  h.advance(31000L)
+  debug_assert(h.stream_open(OT_TASK_EVENTS) && tw_line(h, conv="t1") == "w_1:active", "still held")
+  // (closed for 30 s: let go)
+  h.cmd(CoreCmd::CloseChat("t1"))
+  h.advance(30000L)
+  debug_assert(!h.stream_open(OT_TASK_EVENTS), "let go")
+}
+
+test "read loop: a read refused for good clears what the page shows; it does not fall back to the list's word" {
+  let h = tw_host()
+  let list = "/v1/comma/groups/g_1/conversations/events?with="
+  debug_assert(h.stream_accept(list, 200, ""), "open list")
+  h.cmd(CoreCmd::OpenTaskIn("g_1", "t1"))
+  debug_assert(h.answer_detail("g_1", "t1", "{\"data\":[]}"), "its detail")
+  let own = rl_own_stream(h)
+  h.stream_push_id(own, tw_statuses_of("g_1", "t1", [("w_1", "active")]))
+  debug_assert(h.stream_push(list, tw_statuses_of("g_1", "t1", [("w_9", "active")])), "the list says another")
+  debug_assert(tw_line(h, conv="t1") == "w_1:active", "its stream's word")
+  // (refused, then refused again in the same run: it stands)
+  debug_assert(h.stream_end(OT_TASK_EVENTS, None), "round ends")
+  debug_assert(h.stream_accept(OT_TASK_EVENTS, 403, "{\"error\":{\"code\":\"forbidden\"}}"), "refused")
+  debug_assert(tw_line(h, conv="t1") == "w_1:active", "a first refusal keeps what shows")
+  h.advance(1250L)
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations/t1", 403, "{\"error\":{\"code\":\"forbidden\"}}"), "refused again")
+  debug_assert(tw_line(h, conv="t1") == "" && h.core.task_browser_participant("t1") is None, "cleared, not the list's w_9: \{tw_line(h, conv="t1")}")
+}
+
+test "read loop: a command's answer older than what the conversation said, or one after it was let go, shows no run" {
+  let h = fu_host()
+  rl_own_open(h)
+  h.stream_push_id(rl_own_stream(h), rl_run_frame(rl_station("now"), ""))
+  // (an answer of a run switch older than the conversation's detail: its run not taken)
+  let inst = h.core.chat_instance("t1")
+  h.core.task_command_answered("t1", inst, Some(rl_json("{\"group_id\":\"g_1\",\"id\":\"t1\",\"kind\":\"agent_task\",\"status\":\"active\",\"updated_at\":-1" + rl_station("old") + "}")), true)
+  h.pump()
+  debug_assert(rl_run_of(h) == "now", "an older answer's run not taken: \{rl_run_of(h)}")
+  // (one asked under an instance since let go)
+  h.cmd(CoreCmd::CloseChat("t1"))
+  h.advance(30000L)
+  h.cmd(CoreCmd::OpenChat("g_1", "t1"))
+  h.core.task_command_answered("t1", inst, Some(rl_json("{\"group_id\":\"g_1\",\"id\":\"t1\",\"kind\":\"agent_task\",\"status\":\"active\",\"updated_at\":9999999999" + rl_station("late") + "}")), true)
+  h.pump()
+  debug_assert(rl_run_of(h) == "now", "the instance before's answer not taken: \{rl_run_of(h)}")
+  // (this instance's own, newer: taken)
+  h.core.task_command_answered("t1", h.core.chat_instance("t1"), Some(rl_json("{\"group_id\":\"g_1\",\"id\":\"t1\",\"kind\":\"agent_task\",\"status\":\"active\",\"updated_at\":9999999999" + rl_station("switched") + "}")), true)
+  h.pump()
+  debug_assert(rl_run_of(h) == "switched", "its own answer's run: \{rl_run_of(h)}")
+}
+
+// (the review's probe, #7075 on cd00fd4ab1: the instance before's command answer leaves this one's read on its wire)
+test "review epoch: the former view's run response leaves the current pending detail on its wire" {
+  let h = fu_host()
+  rl_own_open(h)
+  h.cmd(CoreCmd::CloseChat("t1"))
+  h.advance(29000L)
+  h.cmd(CoreCmd::SetTaskRun("t1", comma_protocol::TaskRunChoice::{place: "station", device_id: "demo", model_kind: "", model: "", provider: "", effort: ""}))
+  debug_assert(h.find("PUT", "/v1/comma/groups/g_1/conversations/t1/run").is_some(), "original PUT pending")
+  h.advance(1000L)
+  h.cmd(CoreCmd::OpenChat("g_1","t1"))
+  let current = rl_own_detail_id(h)
+  debug_assert(current >= 0, "new view's request on wire")
+  debug_assert(h.respond("PUT", "/v1/comma/groups/g_1/conversations/t1/run", 200, td_task("t1","active","",rl_station("former"))), "command returns")
+  debug_assert(rl_own_detail_id(h) == current, "old command replaced current detail: " + current.to_string() + " to " + rl_own_detail_id(h).to_string())
+  // (and that read completes as it is)
+  h.answer_id(current, 200, [], "{\"group_id\":\"g_1\",\"id\":\"t1\",\"kind\":\"agent_task\",\"status\":\"active\",\"title\":\"T\",\"after_seq\":1,\"messages\":[]}".to_bytes())
+  h.pump()
+  debug_assert(rl_own_detail_id(h) < 0 && h.stream_open(OT_TASK_EVENTS), "the new view's read completed, its stream followed")
+}
+
+// conversationChannel.ts's `connection` as the core keeps it (`Core::chat_connection`): connecting while a
+// conversation not held is first read, live once read; refused where it is held: reconnecting, read once more, live
+// again; refused again: paused.
+test "read loop: the connection, held and refused once then again" {
+  let h = nt_joined([nt_router("r1", 1, "Base")])
+  debug_assert(h.core.chat_connection("t9") == "live", "read and followed: live: " + h.core.chat_connection("t9"))
+  nt_task_said(h)
+  debug_assert(h.respond("GET", NT_TASK_DETAIL + "?after_seq=1", 403, "{\"error\":{\"code\":\"forbidden\"}}"), "refused")
+  debug_assert(h.core.chat_connection("t9") == "reconnecting", "refused once where it is held: reconnecting")
+  h.advance(1250L)
+  debug_assert(h.respond("GET", NT_TASK_DETAIL + "?after_seq=1", 200, nt_detail([nt_router("r2", 2, "Two")], after="1")), "read once more")
+  debug_assert(h.core.chat_connection("t9") == "live", "live again")
+  nt_task_said(h)
+  debug_assert(h.respond("GET", NT_TASK_DETAIL + "?after_seq=2", 403, "{\"error\":{\"code\":\"forbidden\"}}"), "refused again")
+  debug_assert(h.core.chat_connection("t9") == "paused", "a refusal that stands: paused")
+}
+
+// (the reviewer's) A conversation opened cold and refused before it was ever held: paused at once, never reconnecting.
+test "read loop: the connection, opened cold and refused" {
+  let h = fu_host()
+  h.cmd(CoreCmd::OpenTaskIn("g_h", "t9"))
+  debug_assert(h.respond("GET", "/v1/comma/collaborations?workspace_id=ws_1", 200, TW_MEMBERSHIPS), "memberships")
+  debug_assert(h.core.chat_connection("t9") == "connecting", "first read: connecting: " + h.core.chat_connection("t9"))
+  debug_assert(h.respond("GET", NT_TASK_DETAIL, 403, "{\"error\":{\"code\":\"forbidden\"}}"), "refused")
+  debug_assert(h.core.chat_connection("t9") == "paused", "refused cold: paused: " + h.core.chat_connection("t9"))
+}
+
+// (the reviewer's) A Task's own send waits on its reply: its turn is the send's request id.
+test "read loop: the connection review, a Task local submission provides its reply turn" {
+  let h = fu_host()
+  rl_own_open(h)
+  h.cmd(CoreCmd::SetComposer("t1", "hello"))
+  h.cmd(CoreCmd::Send("t1"))
+  debug_assert(h.find("POST", "/v1/comma/groups/g_1/conversations/t1/messages").is_some(), "actual task POST")
+  debug_assert(h.core.reply_turn("t1").is_some(), "Task pending send has no turn for first visible")
+}

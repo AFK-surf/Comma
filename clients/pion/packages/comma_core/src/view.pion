@@ -109,6 +109,18 @@ pub enum ChatRow {
   Draft(comma_protocol::AssistantDraft)
 }
 
+///|
+/// Whether a chat waits on a reply (conversationChannel.ts `reply`: `awaitingReply`, `thinking`, `timedOut`): not; on
+/// the conversation's own word; for a send begun here (`locallyAwaitingReply`: its line says the Router thinks); or for
+/// 150 s and more, either way (its line says the message went and no reply came).
+#derive(Eq, Debug)
+pub enum ReplyWait {
+  NotAwaited
+  Awaited
+  AwaitedHere
+  AwaitTimedOut
+}
+
 pub struct ChatView {
   pub conversation_id : String
   pub group_id : String
@@ -126,8 +138,13 @@ pub struct ChatView {
   pub reply_to : Option[String]
   // Latest canonical participant status (working / error with issue code / stopped).
   pub participant_status : Option[comma_protocol::ParticipantStatus]
+  // What its sync says: "" fine, "suspect-empty" (a read came back empty where messages are held), "stale" (reads
+  // failing for a while): conversationChannel.ts `syncWarning`.
+  pub sync_warning : String
   // The round's live Activity frame (what the agent does now, for the reader's words).
   pub activity : Option[comma_protocol::ChatActivity]
+  // Whether it waits on a reply now (`Core::reply_wait_of`).
+  pub reply_wait : ReplyWait
 }
 
 // Lightweight O(1) lookup for a conversation's title without allocating ChatView.rows.
@@ -179,8 +196,11 @@ pub fn Core::chat_view(self : Core, conv : String) -> Option[ChatView] {
         error: c.error,
         history_known: c.history_known,
         reply_to: c.reply_to,
-        participant_status: c.participant_status,
+        // (a Task's line is what its conversation shows of it (`TaskShown`); a user chat's, its stream's word)
+        participant_status: if self.shown_task(c.conversation_id) is Some(_) { c.shown.line } else { c.participant_status },
+        sync_warning: c.sync_warning,
         activity: c.activity,
+        reply_wait: self.reply_wait_of(c),
       })
     }
   }
@@ -194,7 +214,7 @@ pub fn Core::history_boundary(self : Core, conv : String) -> String {
   let c = match self.chats.get(conv) { Some(c) => c; None => return "" }
   let mut before = false
   for m in c.context {
-    if !comma_protocol::hidden_runtime_message(m) && !m.is_hidden_in_chat() && !holds_message(c.messages, m.message_id) {
+    if m.shown_in_transcript() && !holds_message(c.messages, m.message_id) {
       before = true
       break
     }
@@ -203,7 +223,7 @@ pub fn Core::history_boundary(self : Core, conv : String) -> String {
     return ""
   }
   for m in c.messages {
-    if !comma_protocol::hidden_runtime_message(m) && !m.is_hidden_in_chat() {
+    if m.shown_in_transcript() {
       return m.message_id
     }
   }

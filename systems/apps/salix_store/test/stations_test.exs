@@ -9,9 +9,15 @@ defmodule SalixStore.StationsTest do
   @other_group "grp_roster_b"
 
   setup do
-    Repo.query!(
-      "TRUNCATE salix_stations, salix_station_signing_keys, salix_station_revocations, salix_station_workspaces"
-    )
+    Repo.query!("""
+    DO $$
+    BEGIN
+      DELETE FROM salix_station_revocations;
+      DELETE FROM salix_station_signing_keys;
+      DELETE FROM salix_station_workspaces;
+      DELETE FROM salix_stations;
+    END $$;
+    """)
 
     :ok
   end

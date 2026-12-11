@@ -26,7 +26,7 @@ defmodule SalixMeet.CommaProvider do
   @default_max_duration_seconds 10_800
   @mandarin "Chinese, Mandarin (Simplified)"
   @english "English"
-  @outcomes ~w(admission_denied meeting_full removed_from_meeting admission_timeout)
+  @outcomes ~w(admission_denied meeting_full removed_from_meeting admission_timeout meet-rejected)
 
   @doc """
   Execute one Router-authorized join of the Google Meet in a person's Comma message
@@ -705,7 +705,9 @@ defmodule SalixMeet.CommaProvider do
           _ = CommaChat.sync_live_status(trim(state["group_id"]), state, live_phase(status))
         end
 
-        with :ok <- post_status(state, "meeting:#{meeting_id}:status:#{status}", text),
+        key = "meeting:#{meeting_id}:status:#{status}"
+
+        with :ok <- post_status(state, key, text, task_status_text(event, language(state), text)),
              do: :ok
     end
   end
@@ -930,7 +932,7 @@ defmodule SalixMeet.CommaProvider do
     result
   end
 
-  defp post_status(state, key, text) do
+  defp post_status(state, key, text, task_text) do
     ref = stringify(state["comma_ref"] || %{})
     origin_id = trim(ref["conversation_id"])
     task_id = trim(ref["task_conversation_id"])
@@ -944,7 +946,9 @@ defmodule SalixMeet.CommaProvider do
       Enum.reduce_while(targets, :ok, fn conv_id, :ok ->
         msg_key = if conv_id == origin_id, do: key, else: key <> ":task"
 
-        case post_to(state, conv_id, msg_key, text) do
+        conv_text = if conv_id == origin_id, do: text, else: task_text
+
+        case post_to(state, conv_id, msg_key, conv_text) do
           {:ok, _message} -> {:cont, :ok}
           {:error, _} = error -> {:halt, error}
         end
@@ -1131,6 +1135,25 @@ defmodule SalixMeet.CommaProvider do
 
   defp status_text(_event, _lang), do: nil
 
+  # The meeting's own Task cannot join a meeting: only Home chat takes the link.
+  defp task_status_text(%{"status" => "error", "reason_code" => code}, _lang, text)
+       when code in @outcomes,
+       do: text
+
+  defp task_status_text(%{"status" => "error"}, "zh-CN", _text),
+    do: "无法加入会议。请在主页聊天重新发送会议链接再试。"
+
+  defp task_status_text(%{"status" => "error"} = event, _lang, _text) do
+    case first_nonblank([event["message"], event["error"]]) do
+      "" -> "Could not join the meeting. Send the link again in Home chat to retry."
+      reason ->
+        reason = String.trim_trailing(reason, ".")
+        "Could not join the meeting: #{reason}. Send the link again in Home chat to retry."
+    end
+  end
+
+  defp task_status_text(_event, _lang, text), do: text
+
   defp text(:joining, "zh-CN"), do: "正在以访客身份加入 Google Meet…"
   defp text(:joining, _), do: "Joining the Google Meet as a guest…"
   defp text(:waiting_room, "zh-CN"), do: "等待主持人批准入会。"
@@ -1155,6 +1178,8 @@ defmodule SalixMeet.CommaProvider do
   defp outcome_text("removed_from_meeting", _), do: "I was removed from the meeting."
   defp outcome_text("admission_timeout", "zh-CN"), do: "等待超时，没有人批准入会。"
   defp outcome_text("admission_timeout", _), do: "Nobody admitted me before the wait ended."
+  defp outcome_text("meet-rejected", "zh-CN"), do: "Google Meet 拒绝访客加入。"
+  defp outcome_text("meet-rejected", _), do: "Google Meet refused the guest join."
   defp outcome_text(_code, _lang), do: nil
 
   defp terminal_text(%{"status" => "failed", "watchdog" => %{"reason" => "runtime_lost"}}, lang),

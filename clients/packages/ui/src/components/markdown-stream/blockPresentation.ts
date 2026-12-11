@@ -1,4 +1,6 @@
-import type { BaseNode } from "stream-markdown-parser";
+import type { MarkdownNode } from "@comma/core/markdown";
+
+type BaseNode = MarkdownNode;
 
 export type MarkdownBlockPresentation = "document" | "bubbles";
 

@@ -1,332 +1,62 @@
 # Lean verified kernel
 
-This package owns the Session event reducers, their activity bookkeeping, and AgentLoop control decisions.
-Elixir calls Lean through one ETF NIF. Elixir executes processes, effects, and the Actor loop.
+Session event reducers, activity bookkeeping, AgentLoop control, provider wire projection, and the VT100 terminal live in Lean; Elixir calls them through one ETF NIF and runs processes, effects, storage, and the Actor loop. Theorem statements live in `proofs/`; this page keeps how to check them and what they do not prove.
 
 ## Source layout
 
-`runtime/VerifiedKernel/` contains executable Lean modules. `runtime/VerifiedKernel.lean` imports the NIF dispatch entry point.
-`proofs/VerifiedKernelProofs/` contains theorems, specification models, and proof-only traces and ghost state.
-`lakefile.toml` selects every module under `runtime/` and `proofs/` with Lake globs. There is no aggregate import list to update.
-Both trees keep the `VerifiedKernel` declaration namespaces. Proof module imports use the `VerifiedKernelProofs` prefix.
-Proofs import runtime modules. Runtime modules do not import proofs.
+```sh
+lake build VerifiedKernel.Native   # runtime entry point
+lake build                         # all proof and runtime modules
+scripts/check.sh                   # proofs, axiom audit, native tests, shared-library checks
+scripts/check-proofs.sh            # CI: complete proof target + axiom audit (never skipped on cache hit)
+```
 
-`lake build VerifiedKernel.Native` builds the runtime entry point. The NIF links only its executable import closure.
-`lake build` builds every runtime and proof module. `scripts/check.sh` also runs the axiom audit, native tests, and shared-library checks.
-
-`scripts/audit-axioms.lean` is the axiom audit. It imports every module from the `runtime/` and `proofs/` source trees.
-It checks the transitive axioms of every declaration in those modules, including private and generated declarations.
-A declaration passes only if it uses no axioms other than `propext`, `Classical.choice`, and `Quot.sound`.
-Thus the audit rejects `sorry` and `admit` (`sorryAx`), the auxiliary axiom that `native_decide` adds, and each `axiom` declaration.
-The audit does not replay declarations through the kernel. It does not check `@[extern]` or `@[implemented_by]` code against the Lean definitions.
-
-CI runs `scripts/check-proofs.sh` for the complete proof target and axiom audit.
-A push to `main` always runs it. A pull request runs it when its diff touches the kernel, the toolchain setup action, or the Systems CI workflow.
-A build cache hit never skips the proof target or the axiom audit.
+`scripts/audit-axioms.lean` admits only `propext`, `Classical.choice`, and `Quot.sound` in every `runtime/` and `proofs/` declaration, so `sorry`, `native_decide`, and `axiom` fail. It does not replay declarations through the kernel or check `@[extern]`/`@[implemented_by]` code against definitions.
 
 ### AgentLoop domain
 
-The `agent_loop` domain has eight stateless operations: `activation`, `call_envelope`, `dependency_step`,
-`retry_admission`, `retry_failure`, `terminal_owner`, `terminal_reply_admission`, and `completion_wake`.
-`call_envelope` decodes the model's `call` envelope into one operation, its params,
-and the reply intent, or returns the guidance for a malformed envelope.
-`terminal_reply_admission` admits one tool call against the scope from the `terminal_reply_context`
-query. `completion_wake` decides whether a settling background result wakes the session, continues it,
-or permits a speculative model call. It holds the notification's wake while a sibling settlement in the
-same Actor is due, except when the session is idle in a wait (`waiting?`, any wait source): no response
-is in flight there, so the first result wakes. Speculation still waits for every due sibling. Direct-poll completions never activate. It rewrites the event before the
-`queue_append` reducer. These two have runtime tests, not proofs.
-The other payloads contain phase atoms, booleans, nonnegative attempt counts, and binary or nil owner identities.
-Retry admission also accepts the actor's explicit `invalid` owner status and ignores that retry.
-Dependency identities are binary ETF encodings of BEAM references, not nested terms that Lean decodes.
-The adapter accepts references only at this named boundary and keeps the actual reference in the actor.
+`call_envelope` and `completion_wake` have runtime tests, not proofs. Dependency identities are binary ETF encodings of BEAM references accepted only at this boundary.
 
 ### Agent loop
 
-The session query `loop_step` (`runtime/VerifiedKernel/Session/Loop.lean`) is the agent loop:
-`(session, machine, event) -> (machine', [effect])`. The host runs effects and returns the next event.
-The host does not select a branch.
-
-| Events | Effects |
-| --- | --- |
-| `model_response`, `model_failure`, `guard_notice`, `commit_results`, `activate`, `wait_timeout` | `commit`, `build_record`, `run_tools`, `store_results`, `commit_planned_results` |
-| `record`, `tools_done`, `results_stored`, `fact`, `continue` | `fact`, `write`, `materialize`, `set_timer`, `cancel_timer`, `notify`, `stop` |
-
-A step emits at most one `commit`, and only `notify` effects come before it.
-The host commits the captured write before it releases later effects.
-Unknown settlement retains the original write and continuation.
-A record carries the message id it was built at. The kernel requests a new record if the session moved.
-
-The loop owns stale-response steering, model failure and context-overflow recovery, final output,
-`end_turn` classification, tool turns, result settlement, continuation, guard parking, and the runtime
-failure notice. It also owns the activation decision: the wait extension and the retry timer. A wait
-never yields to queued input: the input joins the activation and wakes it. Salix schedules durable waits from its PG due fields.
-The tool turn advances the proven `AgentLoop.Round`
-machine, so the intent commits before tools run and results commit before the round continues.
-The host keeps provider formatting, tool contexts, tool execution, the workspace commit, and the
-result projection.
-The host supplies facts it alone observes: the canonical Router session, busy delegates, and the
-completion owners of the Actor's in-flight background calls.
-The Conversation owner chooses delivery targets and `no_wake`.
-Lean owns identity comparison, event admission, and command selection. There is no general opaque-object transport.
-An event out of order fails the step with `loop_order`. A tool turn that the proven round machine rejects fails with `round_order`.
-The loop commits some events that the host builds: tool-turn intent and admission events, final-output
-leading and assistant events, and tool-result events. If one of these events is not a map, or has the
-type `queue_ack`, `queue_consume`, `archive_advance`, or `session_stamp`, the step fails with
-`invalid_host_event`. The check reads each map key that converts to `type`.
-
-The runtime `AgentLoop.Round`, `AgentLoop.Dependency`, and `AgentLoop.Policy` modules contain executable functions.
-Their matching proof modules contain the theorems and trace models.
-The dispatch proof module proves terminal owner equality and accepted-pair uniqueness.
-The AgentLoop proofs cover arbitrary finite traces, phase-qualified commits, at-most-once commands and dependency admission, policy precedence, and retry budgets.
-These claims assume truthful commit observations and faithful reference encoding.
-They do not prove storage commits, BEAM identity allocation, external-effect idempotency, or scheduling progress.
+`loop_step` (`runtime/VerifiedKernel/Session/Loop.lean`) maps `(session, machine, event)` to `(machine', [effect])`; the host runs effects and never selects a branch. A step emits at most one `commit`, preceded only by `notify`; the host commits before releasing later effects. Out-of-order events fail with `loop_order`, rejected tool turns with `round_order`, and host-built events of type `queue_ack`, `queue_consume`, `archive_advance`, or `session_stamp` with `invalid_host_event`.
 
 ### Agent loop proofs
 
-`proofs/VerifiedKernelProofs/Loop/` proves properties of `loop_step` itself, not only of the abstract `Round` machine.
-`Loop.stepWith` takes the query oracle as a parameter, and `Loop.step` is `stepWith queryAsk`.
-`Source.lean` lists every place where the loop emits a commit, a `run_tools` dispatch, or an activation `write`.
-`Shape.lean` proves `step_shape` for any oracle: notifications, at most one commit, then exactly one blocking effect.
-It also proves that each commit, dispatch, and write comes from a listed source (`step_commit_source`, `step_dispatch_source`, `step_write_source`).
+`proofs/VerifiedKernelProofs/Loop/` proves no false completion, durable-intent-before-dispatch with at-most-once dispatch, bounded waits and activation chains, and that loop commits refine `NativeProductRun`. They are conditional on:
 
-| Property | Main theorems | Result |
-| --- | --- | --- |
-| A. No false completion | `DischargeFrame.project_discharge_source`, `Discharge.ack_lands_closed`, `Discharge.loop_chain_discharge_justified` | Only `ack` and `provider_reply_obligation_resolved` events move the ACK or remove an entry of the activation source ledger (`activation_sources`). An ACK moves the watermark only when no open entry is at or below it: every person of the acknowledged activation has an outcome and no Task card is owed. Each such event in a loop commit has a named `Justified` reason: `host`, `closed` (an ACK), or `outcome` (an entry's outcome that the kernel records). |
-| B. Recorded, non-duplicated dispatch | `Dispatch.dispatch_after_durable_intent`, `notice_after_durable_record`, `speculative_dispatch`, `dispatch_at_most_once`, `round_refines`, `dispatch_once_per_round` | Over the host model in `Host.lean`, each non-speculative dispatch follows a durable commit of its record, and dispatch is at most once for each `aid`. The only exception is a speculative dispatch whose durable fence failed. |
-| C. Bounded work | `WaitBudget.wait_extension_budget`, `ActivationChain.activation_chain_bounded`, `RequestBound.requests_le_grants`, `TerminalTail.local_settlement_stops_continuation`, `TerminalTail.failureAck_final`, `RoundBudget.failureAck_keeps_rounds`, `RequestBound.requests_not_bounded` | Wait extensions stay within the ceiling. An activation chain is linear in outside writes. On the host model, each model request needs a granted activation, so requests do not exceed grants. A local settlement (a runaway's too) stops continuation unless an open ledger entry fences its ACK. A retryable failure does not ACK a source that no failure notice reached. The loop's failure ACK keeps the stored round count. The bound on model requests for each credit is false on the host model, because the model leaves some host answers free. `Budget.lean` lists the host contracts that a proof needs. |
-| D. Accepted work | `HostEvents.host_events_raw_ordinary`, `WorkEmbedding.loop_commit_ordinary`, `loop_write_ordinary`, `activation_write_staged`, `loop_commit_run` | Every loop commit is a `RawOrdinaryBatch` (no loop step writes outside a commit). A loop commit extends a `NativeProductRun`, so `NativeProductRun.refinement` applies. |
+- H1: the host applies a commit to the state the step read and runs later effects only after it succeeds; the host returns the loop machine unchanged.
+- H2: host answers match their requests (`LoopHost` queries have runtime tests, no theorem); `Justified.host` trusts host-built ACKs and ledger resolutions.
+- H3: on model failure the ACK watermark `id_snapshot - 1` is the request's view.
+- H4: speculative dispatch only for read-only calls.
 
-These theorems are conditional. Their hypotheses state these external assumptions:
-
-- The host applies a commit to the state that the step read, and runs later effects only after the commit succeeds (H1).
-- The host returns the loop machine unchanged (`LoopChain`). The wait-timeout commit uses the event that the machine carries.
-- Host answers match their requests (H2). A built record has an integer `base ≤ aid` and carries the assistant event for its calls.
-- The kernel does not check an `ack` or a ledger resolution that the host builds in a record or in tool results. `Justified.host` names this trust. The reducer still applies its ledger fence to every ACK.
-- On the model-failure path, the ACK watermark `id_snapshot - 1` is the view of the model request (H3).
-- The host dispatches speculatively only read-only calls (H4).
-
-The host builds its answers with the `LoopHost` queries.
-Production uses `loop_record` for `build_record` and `tool_batch_events` for `store_results`.
-For `run_tools` it uses `notice_reply_scope`, `call_envelopes`, and `terminal_reply_admission`.
-The session driver builds each round with `round_request`, which reads the round with `round_view`.
-The standalone `systems/kernel_agent` uses the same queries.
-The proofs still treat these answers as host data under H2 and `Justified.host`.
-Runtime tests cover the queries. No theorem covers them.
-
-A handover has its own host queries (`Session.HandoverHost`).
-The kernel decides in one step whether a new context generation starts (`Session.HandoverPolicy`), where it starts, and its events. No model call runs.
-Production and `systems/kernel_agent` use the same queries. The host passes its cache facts and commits the events.
-`HandoverPolicy.trigger` is a pure function with theorems ([Handover and prompt cache](#handover-and-prompt-cache)). The decoding of the Session and the facts into its inputs has runtime tests, not theorems.
-
-Other host decisions are kernel queries too: crash repair (`Session.RepairHost`), the activation entry (`activation_plan`), write validation (`Session.WriteValidation`), and the activity revision of a fence (`Session.FenceStamp`).
-A host answers each with I/O and the facts that it owns.
-`session_step` (`Session.Drive`) sequences all of them and `loop_step` for one session, so a host only performs its effects.
-The production session actor (`SalixAgent.InternalSessionActor`) and the standalone `systems/kernel_agent` both run on it.
-The driver decides recovery, crash repair, the activation, the overlapped activation that starts the model call beside its fence, handover, model rounds, and the failure of a model call.
-The actor keeps a waiting driver with its model call, and continues it when the dependency answers.
-The restart, activation, command-driver, and revision-fence proofs do not call these queries, and treat their answers as host data.
-Runtime tests cover the queries. No theorem covers them.
-
-These outcomes let a ledger entry close without a visible reply. The ACK still waits for every entry:
-
-| Outcome | Contract |
-| --- | --- |
-| `declined` | `end_turn` with `no_reply: true` names the requests it leaves without a reply (`declined_source_message_ids`); only those close, and other requests of the same entry stay open. A bare `no_reply` names the only waiting entry. `activation_sources_declined` records the decision. |
-| `notified` | A stopped activation (model failure, guard, runaway, exhausted visible-reply repair, `blocked`) sends each person with a destination one runtime notice (`guardPrepare`, `guardSettlement`). A notice with an unknown delivery still counts: no blind retry of an ambiguous send. |
-| `unreachable` | A person of a stopped activation without a reply destination (`guardLocalSettlement`, `prepareEvents`, `guardSettlement`; after a model failure too). |
-| `external_runtime` | An external runtime's turn took the request (`external_ack_events`, before its ACK); that runtime answers its people. |
-| `abandoned` | An owed Task card of a stopped activation. |
-| `awaiting_person` | A delivered interactive Telegram prompt; the answer reopens the entry (`answers_prompt`). |
-| `handed_off` | A successful `task.create` names the person's source, or the only person when it names none. |
-
-Other ACK paths: a silent `end_turn` in a background-only activation during a repair phase, an exhausted repair with nobody waiting, a scheduled-task failure the repair contained, a recovered pending reply (`abort_pending_reply`), the channel welcome, and host-built `finish_tool_batch` ACKs (`Justified.host`). The ledger fence applies to all of them. An ACK the fence holds back leaves the entry open, which keeps the Session's `provider_reply_obligation` work, so the loop runs again for that person; an exhausted repair with people waiting is a stopped activation (`failureReason` `repair`), so the guard notice reaches each of them.
-
-`runtime_failure_disposed` and `runtime_runaway_retired` set `terminal_reply_ack_hwm`, so the tool-result tail waits for new input or a new result.
-
-`Discharge.blocking_agree` proves that `obligationBlocking` and `blockingObligationCount` agree on every Session: every open ledger entry counts in both.
-
-A speculative dispatch can repeat. If the durable fence of a speculative intent fails, its read-only calls already ran and `next_message_id` did not advance.
-A later round can dispatch at the same `aid`. The calls are read-only, so the repeat is accepted.
-
-The host model gates each model request on a granted activation. This narrows the host runs that A, B, and D quantify over, but their proofs do not use the gate.
-Theorem names in this section are qualified by file, not by Lean namespace.
-B covers the loop's `run_tools` effects and keys them by `aid`. A later model decision can send the same provider calls again under a new `aid`.
-The host model counts the loop's planned-result commits and the lost-call commit of the session driver (`{:model_lost, facts}`) as environment writes. A does not cover the lost-call commit.
-These proofs do not show that the Elixir host implements the model, that external effects run exactly once, or that the loop makes progress.
+The bound on model requests per credit is false on the host model. Nothing here shows that the Elixir host implements the model, that effects run exactly once, or that the loop progresses. The lost-call commit is outside property A.
 
 ### Provider domain
 
-`Provider.Dispatch` owns the agent-loop wire projection for Anthropic Messages, OpenAI Chat, and OpenAI Responses.
-It encodes requests and headers, restores protocol history, places cache breakpoints, classifies errors, and normalizes usage.
-`Provider.Stream` consumes network chunks and returns ordered callback data. Partial Responses arguments can arrive before a complete SSE line.
-It preserves split Unicode characters, verifies the final prefix, and suppresses further fragments for a rejected partial tool event.
-`Provider.Complete` reconstructs the final response and rejects malformed Responses tool arguments before any sibling call can execute.
-
-The ETF NIF carries the provider domain. Its resident-value entry point keeps stream state without exporting it per chunk.
-`new` starts one request-local stream, `feed` returns callback data, and `finish` returns the final result and trailing callbacks.
-`raw` reads an error body for transport decompression. No provider state is persisted or added to the Session snapshot.
-Stateless operations serve request, response, usage, and test projections through `invoke`.
-Chat history assigns deterministic suffixes to repeated tool-call IDs only in the outbound copy.
-It reserves original IDs, including later calls, and rewrites each invocation's tool-result and reasoning-detail references together. Signed payload bytes and stored history stay unchanged.
-This projection also precedes vision annotations and missing-result repair.
-For all three protocols, a request sends a stored call id of more than 64 bytes as a digest of that id. OpenAI Responses refuses a longer `call_id`.
-The digest depends on the id only: a call and its result get the same id, and a later message does not change it. Stored history keeps the original id.
-The call's extras and reasoning details follow the digest. A suffix that makes a repeated Chat id unique also keeps the id within 64 bytes.
-Elixir keeps credential lookup, HTTP and compression I/O, callback execution, process cancellation, and timer execution.
-It uses Req and the stream watchdog. It does not parse or reassemble agent-loop provider responses.
-
-The `VerifiedKernelProofs.Provider.Dispatch` module proves two properties of the runtime retry function.
-It allows no transport retry after successful stream data or after the attempt budget ends.
-The axiom audit includes both proofs and the stateless and resident dispatch functions.
-
-`VerifiedKernelProofs.Provider.RequestPrefix` proves request prefix stability for `Provider.Request.body`.
-Let `H` be a closed history (`ClosedHistory`). It has a user or tool message, and its results match its calls (`Matched`).
-Each tool result answers the newest waiting call with an equivalent id, and no call waits at the end.
-`Matched.answeredEq` gives every call a later result with an equal id.
-`Matched.of_distinct` shows that an answered history with distinct call ids is matched.
-A request for `H ++ X`, for any `X`, has the same head as the request for `H` alone, and its messages start with the messages of that request.
-The head is the system text and tools for Anthropic, the instructions and tools for Responses, and the tools for Chat.
-Each projection decides a message from the earlier messages only, so a later message does not change an earlier one:
-- Chat sends `reasoning_content` on each assistant message, with an empty string when the message has none.
-- Every projection reads the role as `openaiRole`, so an atom role and a text role project the same.
-- Responses marks a call with a provider-unsafe name, and each later output for its id, as a historical record (`historicalTools`).
-- Chat gives a call whose provider id an earlier call uses the first free `id__n` suffix, and binds a result to the newest waiting call of its id (`uniqueChatCallIds`).
-- Chat sends the images of tool results after the last result of their batch (`chatLoop_released`), not before the next message.
-- Anthropic sends a runtime-authored message after the leading run as a mid-conversation `system` message, and a runtime message with external content (`untrusted`) as user text.
-  The `[No new user message.]` turn precedes a `system` message that does not follow a user turn. The `[Noted.]` assistant turn precedes a user turn that follows a `system` message.
-  Both depend only on earlier messages.
-- Chat and Anthropic end a request that has context or a synthetic call but no conversation turn with the `[No new user message.]` turn.
-  Each later request keeps that turn in front of the first reply or tool result (`opensWithoutUser`, `holdsContext`), so the earlier request stays a prefix and each request has a user message.
-  A history without context or a call gets no such turn, since no request sent it; blank system and summary messages are not context.
-Anthropic messages are compared without cache markers, and one text block is equal to its text.
-`Provider.Stateless` proves that the projection reads no host answer, so two runs agree on all journals.
-
-`VerifiedKernelProofs.RequestPrefix.EndToEnd` connects this theorem to `Session.Request.dispatch`.
-`consecutive_requests_share_prefix` compares a dispatch for state `s` with a later dispatch for state `s'`.
-Both bodies start with the projection of one durable history `D`.
-`D` is the stored prompt and the Session context of `s`, with attachments inlined.
-The theorem has these conditions:
-- The states agree on the context prefix (the handover preamble or a legacy summary), the live-window fields, and the stored prompt (`SameWindow`).
-- The transcript of `s'` extends the transcript of `s` (`TranscriptExtends`). `TranscriptRuns.extends` gives this for completed `runTrusted` events other than `archive_advance`.
-- Attachment inlining reads the messages of `s` the same way at the watermark of `s'` (`AckFrame`). An unchanged watermark is sufficient.
-- The host gives the same answer to the same request in both dispatches (`HostAnswers`, `PrefetchSound`).
-`D` must be a closed history (`ClosedHistory`).
-The messages after `D` need no condition: the context that `s'` adds and the delta messages.
-`VerifiedKernelProofs.RequestPrefix.Events` removes the state conditions for runs of events.
-`runs_share_prefix` requires only that `s'` follows `s` by completed `runTrusted` events whose types are not in `prefixEventTypes`.
-This closed list has six event types:
-- `session_system_prompt` writes the stored prompt.
-- `handover`, and the legacy `compaction` and `provider_compaction`, write the context prefix, the generation, and the watermark.
-- `ack` writes the watermark that attachment inlining reads.
-- `archive_advance` removes a transcript prefix.
-Every other reducer keeps the stored prompt, the context-prefix fields, the generation, and the acknowledgment watermark (`inner_prefix_kept`), and appends to the transcript.
-`Keeps` proves that the request builder leaves an answered-ahead journal unchanged.
-The theorem is about the body before UTF-8 scrubbing and JSON encoding. It does not cover the provider cache itself.
+`Provider.Dispatch`, `Provider.Stream`, and `Provider.Complete` own the Anthropic Messages, OpenAI Chat, and Responses wire projection; Elixir keeps credentials, HTTP, compression, callbacks, cancellation, and timers. Proved: no transport retry after stream data or budget exhaustion; request-prefix stability for closed histories (`RequestPrefix`, `RequestPrefix.EndToEnd`, `Events`). Call ids over 64 bytes are sent as a digest; stored history keeps originals. The prefix theorem covers the body before UTF-8 scrubbing and JSON encoding, not the provider cache.
 
 ### Handover and prompt cache
 
-- `RequestPrefix.CacheEpoch`: `SessionEpoch` is the generation, watermark, handover preamble, and stored prompt. `runs_keep_epoch` shows that a `PrefixRuns` run keeps it with `SameWindow`; `same_epoch_share_prefix` closes `dispatch_prefix` for two dispatches of one epoch with one request configuration (`RequestEpoch`). That the runtime writes a `handover` event only when `HandoverPolicy.trigger` answers is a host property with runtime tests.
-- `Provider.AnthropicBreakpoints`: `cacheMarker_cases` (the one-hour or the five-minute marker), `cacheMarker_model` (it reads only the model), `cache_head_breakpoint` (the marked system text and tools do not depend on the messages), `cache_system_breakpoint`, and `cache_breakpoints_durable` (message markers lie below the durable bound and erase to the original messages).
-- `Session.HandoverPolicy`: `trigger_fenced`, `no_call_no_automatic`, and `no_handover_loop` (no automatic reason without a call of the current generation); `cold_override`, `cold_override_ignores_group`, `cold_override_on`, `cold_override_off` (a Session's choice wins); `cold_zero_threshold`; `coldWorth_cost_monotone`, `cold_cost_monotone`, `automatic_cost_monotone`, `trigger_cost_monotone` (a higher reread cost keeps a decision); `manual_first`, `clear_first`, `overflow_first`.
-- `Session.WorkHandover`: `historyHandover_keeps_work` (queue, ids and acknowledgment, transcript, dedupe ledger, reply acknowledgment and obligations, records, running background calls, and the wait are unchanged). Every frame family that covers `historyCompaction` covers `historyHandover` too.
-The time to live, prices, thresholds, and caps are inputs (`CacheFacts`), never constants of a proof.
-Other provider definitions have termination checks and runtime tests, not functional correctness proofs.
-These proofs do not establish provider compliance, callback delivery, network progress, or a fixed runtime bound.
-Site-proxy translation and media APIs are separate from this agent-loop boundary.
+`Session.HandoverPolicy.trigger` is pure with theorems (fencing, no handover loop, Session override, cost monotonicity); `Session.WorkHandover` keeps work across a handover. That the runtime writes `handover` only when `trigger` answers, and the decoding of host facts, have runtime tests only. TTLs, prices, thresholds, and caps are inputs (`CacheFacts`), never proof constants. No proof establishes provider compliance, callback delivery, network progress, or a runtime bound.
 
 ### Session archive domain
 
-The resident `session_archive` domain has `start` and `resume` operations.
-`ArchivePublication` captures the archive window, selects segments, adopts existing objects, and returns one advance event.
-Each storage call transfers one segment.
-The host runs S3 and codec operations outside PostgreSQL locks.
-The Session transaction locks the captured frontier, publishes the directory and watermark, and deletes that PG body range atomically.
-It preserves the business storage identity; ordinary appends do not invalidate the captured immutable prefix.
-
-`WorkArchivePublication`, `WorkArchiveObjects`, `WorkArchiveCommit`, and `WorkArchivePersistence` cover segment selection, object backing, reducer removal, and catalog preservation.
-`WorkArchiveByteStore` and `WorkArchiveByteExecution` relate immutable object bytes to those segment facts.
-The publication projection assumes the `seq > archived_through` physical input built by `PGCodec.archive_window`.
-This premise does not prove RAM cold-context restoration or release.
-These proofs state their codec and storage assumptions. They do not prove refinement of the PostgreSQL implementation.
-Transaction tests and the retained TLA model check publication with deletion.
+Archive proofs assume the `seq > archived_through` input from `PGCodec.archive_window` and stated codec and storage behavior; they do not prove PostgreSQL refinement or RAM cold-context restoration. Transaction tests and the TLA model cover publication with deletion.
 
 ### Session batch and revision domains
 
-The resident `session_batch` domain applies an event list in order.
-Each reducer completes before the next event starts.
-Clock and configuration observations resume the captured reducer.
-`WorkBatchExecution.start_executes_batch` derives the reducer batch from finite native execution.
-`WorkInputTimestamp.input_timestamp_batch_unchanged` proves that later timestamp preparation cannot replace the admitted batch.
-The host repairs command UTF-8 before admission.
-
-The `session_pending` domain retains one baseline, working state, revision, event list, HWM, and touched aliases.
-There is one pending writer.
-It captures accepted aliases after each reducer completes, including inputs consumed within the same pending revision.
-It does not run a reducer again to reconstruct its delta.
-`WorkPendingRevision.history_refines` derives the actual reducer history and preserves the baseline and revision.
-`WorkPendingMaterialize.materialize_write_preserves` connects queue retirement, materialized facts, and the HWM update.
-
-The `session_revision` domain holds a fresh state, a committed state and revision, or the pending cursor.
-`StorageDelta.project` returns changed control and context, new records, exact input changes, new aliases, source changes, and new archive entries.
-The PG `commit_delta` operation keeps only live queue aliases as a positive cache.
-PostgreSQL retains historical dedupe membership.
-A cache miss cannot authorize a new input.
-
-`InternalSessionStore.Revision` exposes the cursor's state and SQL `revision`.
-A reload reads control, context, inputs, sources, hot records, and the archive directory in one `REPEATABLE READ` transaction.
-Cold downloads use that directory after the read transaction ends.
-`archive_refs` is a read-only directory projection.
-It does not enter control, context, or a business delta.
-Salix Store uses no snapshot CAS or native snapshot reader.
+One pending writer; accepted aliases are captured after each reducer, never reconstructed. PostgreSQL keeps historical dedupe membership; a cache miss never authorizes new input.
 
 ### Independent file host
 
-`systems/kernel_agent` stores one full Session snapshot on its local filesystem.
-It uses the native `session_read`, `session_fence`, and `session_commit` protocols.
-The native reader derives the object key, checks its scope, and retains the returned file ETag through load observations.
-The fence prepares and stamps the captured candidate, encodes it once, and retains it through the CAS result.
-A successful CAS returns that candidate and the file ETag.
-The command driver releases the original continuation only after confirmation.
-
-This host shares the pending writer and business reducers with Salix.
-Its revision is an opaque file ETag, not a PG row revision.
-Its full snapshot retains historical dedupe membership.
-It does not use PG `commit_delta`, which trims that membership after PostgreSQL owns it.
-The native snapshot protocol is an active file-host boundary, not a Salix fallback.
+`systems/kernel_agent` stores full snapshots on local files with ETag CAS (`session_read`, `session_fence`, `session_commit`); it is an active host boundary, not a Salix fallback.
 
 ### Command driver domain
 
-The resident `session_command_driver` domain drives input, activation, log, and recovery commands from a Revision.
-It retains the command's events, HWM, and continuation.
-Write validation cannot replace the batch.
-The original command controls envelope dedupe, complete-batch capacity, reply admission, and Conversation source rules.
-The low-level event-group helper only supplies identity keys and typed identity results.
-
-`conversation_input` checks the source generation and position before ordinary input admission.
-It adds the source frontier to the same write, including after workspace effects.
-Duplicate bodies and scans can advance a valid source without adding queued work.
-A duplicate envelope does not parse or execute its attached batch again.
-`WorkConservation.conversation_input_atomic_frontier` proves the atomic batch shape.
-`staged_frontier_write` proves that volatile Conversation staging retains that shape.
-The owner commits the staged input and activation before it acknowledges the source.
-
-The driver resumes a write after the native batch completes.
-The Store freezes the address, expected revision, captured epoch, storage revision, delta, and original command cursor.
-A successful SQL commit produces the committed cursor.
-Only then can `next` release the original continuation.
-Unknown settlement uses the same frozen input and does not run the builder, reducer, workspace, or tool again.
-A conflicting revision rejects the pending candidate.
-A clean command still checks its expected SQL revision and captured epoch.
-
-`WorkCommandDriver` covers captured calls, effects, writes, rejected baselines, and continuation release.
-The `WorkDriver*` and `WorkRevision*` modules connect finite native observations and batches to their captured input, activation, log, recovery, and planning calls.
-These local results do not establish SQL durability.
-Authorization, workspace, entropy, notification, and draft cleanup remain external observations.
+An unknown commit reuses the frozen input and never reruns the builder, reducer, workspace, or tool; a conflicting revision rejects the candidate. These local results do not establish SQL durability.
 
 ### Lean-only refinement
-
-The kernel retains the accepted-work, identity, and archive properties that it owns:
 
 | Property | Retained kernel proof | Storage implementation evidence |
 | --- | --- | --- |
@@ -339,530 +69,79 @@ The kernel retains the accepted-work, identity, and archive properties that it o
 | Owner fencing and atomic SQL mutation | Outside the Lean kernel | `RpcDeliver.PgSpec`, `SessionEpochFence`, and real PostgreSQL tests |
 | Unknown commit retains its original continuation | Driver capture and continuation laws | Real lost-COMMIT-reply transport test |
 
-`WorkCurrentStorage`, `WorkCurrentVersion`, `WorkReadRevision`, `WorkRevisionFence`, and the snapshot-CAS composition modules cover the independent file host.
-They assume its per-key file CAS, ETag-to-bytes association, codecs, and faithful host calls.
-They do not describe Salix online persistence or prove PostgreSQL behavior.
-PostgreSQL row locks, multi-table snapshots, commit results, and transport behavior use the implementation tests above.
-The TLA models cover their bounded protocol abstractions.
-Neither a passing model nor a Lean theorem proves runtime SQL conformance.
-
-Lean proofs state the external codec, storage, FFI, call-association, and host-observation assumptions that they require.
-They cover finite successful kernel executions.
-They do not prove external-effect rollback, provider compliance, delivery progress, or exactly-once external execution.
-The open Actor-to-product composition remains [issue #1799](https://github.com/AFK-surf/Comma/issues/1799).
+Lean proofs cover finite successful kernel executions under stated codec, storage, FFI, and host-observation assumptions. Neither a TLA model nor a theorem proves SQL conformance, rollback, provider compliance, delivery progress, or exactly-once effects. Open Actor-to-product composition: [issue #1799](https://github.com/AFK-surf/Comma/issues/1799).
 
 ## Build and test
 
-The NIF initializes the executable dispatcher, not the proof library.
-`scripts/build.sh` and `mix compile` build the dispatcher and its executable dependencies, not the proof library.
-`scripts/check.sh` builds all runtime and proof modules before the axiom audit and native checks.
-
-Use Linux or macOS, the pinned Lean toolchain, OTP 29, and Elixir 1.20.
-Install CMake 3.24+, a C/C++20 compiler, Python 3, pkg-config, libuv headers, and OpenSSL development packages.
-The first build downloads pinned Lean runtime and mimalloc sources.
-It does not build the Lean compiler.
-
-On macOS, install Xcode Command Line Tools and the native dependencies:
+Needs Linux or macOS, the pinned Lean toolchain, OTP 29, Elixir 1.20 (CI: OTP 29.0.2, Elixir 1.20.1), CMake 3.24+, C/C++20, Python 3, pkg-config, libuv, and OpenSSL headers. Run one package build at a time.
 
 ```sh
-xcode-select --install
-brew install cmake pkg-config libuv openssl@3 elixir python
-```
-
-From this directory, install Lean and run the package checks on either platform:
-
-```sh
+xcode-select --install && brew install cmake pkg-config libuv openssl@3 elixir python   # macOS
 bash scripts/install-toolchain.sh lean-toolchain
 export PATH="${ELAN_HOME:-$HOME/.elan}/bin:$PATH"
 bash scripts/check.sh
+bash scripts/check-runtime.sh   # Linux runtime-only, then:
+docker build -t verified-kernel-runtime -f test/runtime.Dockerfile . && docker run --rm verified-kernel-runtime
+SALIX_TEST_DB=salix_lean_kernel_test mix test apps/salix_agent/test/session_kernel*_test.exs   # from systems/
 ```
-
-The checks compile the NIF, audit proofs, run ExUnit, and inspect native dependencies and exports.
-Homebrew supplies the local macOS BEAM toolchain. Check that it meets the versions above.
-CI pins OTP 29.0.2 and Elixir 1.20.1.
-
-Use Docker for the Linux runtime-only check. It runs the NIF that
-`scripts/check-runtime.sh` built on a Linux host, in an image without Lean:
-
-```sh
-bash scripts/check-runtime.sh
-docker build -t verified-kernel-runtime -f test/runtime.Dockerfile .
-docker run --rm verified-kernel-runtime
-```
-
-Load your shell profile first if it supplies toolchain paths.
-For asdf installations, include the shims directory in `PATH`.
-Run one package build at a time.
-
-`mix compile` builds the NIF and links its `priv` directory into the application.
-The production image, development container, and Systems CI install Lean at build time.
-
-From the systems directory, run the Session regressions:
-
-```sh
-SALIX_TEST_DB=salix_lean_kernel_test mix test apps/salix_agent/test/session_kernel*_test.exs
-```
-
-`systems/kernel_agent` is an agent runtime whose only dependency is this application.
-Its tests run the kernel without `salix_agent`. Its README lists the host logic that the kernel does not own yet.
-The kernel CI job runs them.
 
 ## Activation latency reproduction
 
-The synthetic fixture represents a large Router session: about 4,000 messages,
-600 result references, and 16 MB of session state. It contains no staging content.
-
-The opt-in tests assert a 500 ms activation budget. Use them to compare performance before and after a change. Default test runs exclude `activation_latency`.
-
-Run the kernel-only reproduction from this directory:
+Opt-in (`activation_latency`), 500 ms budget on a synthetic ~4,000-message, 16 MB session; compare before and after on the same host only.
 
 ```sh
 mix test test/activation_latency_test.exs --include activation_latency
-```
-
-It reports materialization, projected event application, commit replay, normalization,
-and snapshot encoding. This is a lower bound, not the complete actor activation.
-
-The dense snapshot benchmark measures encoding cost on a snapshot with many nested
-metadata maps. It reports encoding samples without a hardware-specific assertion.
-
-```sh
 mix test test/snapshot_encoding_test.exs --include activation_latency
-```
-
-Run the actual actor reproduction from `systems`:
-
-```sh
-export SALIX_TEST_DB_PORT=55471 COMMA_TEST_DB_PORT=55471 \
-BILLING_TEST_DB_PORT=55471 BRIDGE_TEST_DB_PORT=55471 \
-ALERT_ROUTER_TEST_DB_PORT=55471
-MIX_ENV=test mix ecto.create --quiet
-MIX_ENV=test mix ecto.migrate --quiet
+# from systems/, against a disposable local PostgreSQL (never a shared database):
+export SALIX_TEST_DB_PORT=55471 COMMA_TEST_DB_PORT=55471 BILLING_TEST_DB_PORT=55471 BRIDGE_TEST_DB_PORT=55471 ALERT_ROUTER_TEST_DB_PORT=55471
+MIX_ENV=test mix ecto.create --quiet && MIX_ENV=test mix ecto.migrate --quiet
 mix test apps/salix_agent/test/activation_latency_test.exs --include activation_latency
 ```
 
-Start a disposable local PostgreSQL server on that port first. Test setup resets test tables.
-Do not point this command at a shared database. The actor test uses fake S3
-and an immediate model response. It measures the runtime activation phase after admission
-has loaded the resident revision. It excludes cold loading, admission, and model latency.
-No cloud access is required. Host speed affects timings. A local pass does not establish
-the staging latency budget.
-
 ## Round kernel profile
-
-The round profile measures the kernel calls of complete Session rounds. Each input runs
-one tool round and one final round through the actor. The report groups the calls by
-kernel operation. It gives the call time, the isolated replay time, and the ETF sizes.
-Use the isolated replay total to compare kernel CPU time.
-
-Run it from `systems` with the database settings of the actor reproduction:
 
 ```sh
 ROUND_KERNEL_PROFILE_MESSAGES=1000 ROUND_KERNEL_PROFILE_INPUTS=5 \
 mix test apps/salix_agent/test/round_kernel_profile_test.exs --include activation_latency
 ```
 
-The module documentation lists the CSV output and the hot-loop settings for a stack
-sampler. Compare results from the same host only. Run the profile several times and
-compare the medians.
+Compare medians of several runs on one host.
 
 ## Interface
 
-The NIF has two kernel functions. `SalixVerifiedKernel.Native.invoke_etf/1` takes and returns ETF binaries.
-`SalixVerifiedKernel.Native.session/2` takes a resident Session state reference (or `nil`) and an ETF request, and returns `{reference | nil, response}`.
-The shared request is `{1, domain, 1, operation, payload}`.
-The response is `{1, :ok, result}` or `{1, :error, domain, binary_code}`.
-
-The Session state is resident in the Lean heap. It crosses the boundary as data only in `open` (host to kernel) and `export` (kernel to host).
-Every transition and every observation passes the state by reference.
-References derived from one admitted state form a lineage that shares Lean objects. The NIF serializes calls and releases on one lineage with a lock, so the objects keep single-threaded reference counts.
-Calls on different lineages run in parallel on the dirty schedulers.
-
-```elixir
-state = %SalixAgent.InternalSession.State{
-  status: :active,
-  activity_status: :thinking,
-  async_tool_calls: %{"a" => %{"status" => "running"}}
-}
-event = %{"type" => "async_tool_call_progress", "tool_call_id" => "a"}
-handle = SalixVerifiedKernel.Session.open(state)
-{:observe_time, token} = SalixVerifiedKernel.Session.step(handle, event)
-{:done, handle} = SalixVerifiedKernel.Session.step(token, {:observed_time, 123})
-next = SalixVerifiedKernel.Session.export(handle)
-```
-
-`SalixVerifiedKernel.Session.step/2` also accepts a state map for one transition and returns the next state as data.
-`SalixAgent.InternalSession.apply_events/2` steps every event by reference and returns the next handle. Nothing is exported.
-A handle is immutable: each step returns a new handle, and an old handle stays valid.
-
-Session wire operations are `:open` with the state, `:step` with `{event, prelude}`, `:resume` with `{token, {:ok, observation}}`,
-`:lifecycle` and `:query` with `{name, args, prelude}`, `:get` with a field, `:new`, `:load`, `:persist`, and `:export`.
-The prelude is the list of answered-ahead observations described under "Observations and continuation data".
-The facade decodes with `[:safe, :used]` and checks full consumption.
-Protocol atoms must exist in the facade before Lean returns them.
-There is no dynamic module/function dispatch.
-
-New domains add Lean dispatch cases and domain-specific data schemas.
-They use the same C entry point, ETF codec, and runtime.
-Do not add domain decisions, field access, or callbacks to C.
+`SalixVerifiedKernel.Native.invoke_etf/1` takes `{1, domain, 1, operation, payload}` and returns `{1, :ok, result}` or `{1, :error, domain, binary_code}`. `session/2` takes a resident state reference (or `nil`) and returns `{reference | nil, response}`. State crosses as data only in `open` and `export`; calls on one lineage are serialized, different lineages run in parallel on dirty schedulers. New domains add Lean dispatch cases only: never domain decisions, field access, or callbacks in C.
 
 ### Terminal emulator
 
-`runtime/VerifiedKernel/Terminal.lean` is a VT100 emulator with common xterm extensions.
-Outbound SSH sessions use it for `ssh.screen`. It is not a kernel domain.
-`SalixVerifiedKernel.Terminal` wraps five NIF functions: `terminal_new/2`, `terminal_feed/2`, `terminal_resize/3`, `terminal_snapshot/1`, and `terminal_app_cursor/1`.
-The terminal state is resident in the Lean heap, in a NIF resource with a lock.
-`feed` runs on a dirty CPU scheduler and returns the replies owed to the remote side, such as a cursor position report.
-`snapshot` returns an ETF map with binary keys `lines`, `cursor`, `title`, and `alternate_screen`.
-The Lean module lists the supported sequences and its bounds.
-A sequence or UTF-8 character split across `feed` calls stays in the parser state.
-C holds only the resource and the calls. The emulator decisions stay in Lean.
-
-`feed` has fast paths that skip the byte state machine `step`.
-`proofs/VerifiedKernelProofs/Terminal/` proves that the fast paths are exact.
-`feed_eq_foldl` states that `feed t bytes = bytes.data.foldl step t` for every state `t` that satisfies `Good`.
-`Host.good` proves `Good` for every state that `exportNew`, `exportFeed`, and `exportResize` produce, so `host_feed_eq_foldl` holds without a hypothesis.
-The proofs relate the two paths only. They do not prove that `step` implements a VT100 correctly.
-`apps/salix_agent/test/ssh_terminal_test.exs` tests that behavior.
+`runtime/VerifiedKernel/Terminal.lean` backs `ssh.screen` through `SalixVerifiedKernel.Terminal` (`terminal_new/2`, `terminal_feed/2`, `terminal_resize/3`, `terminal_snapshot/1`, `terminal_app_cursor/1`). Proofs show the fast paths equal the byte state machine, not that it implements VT100 (`apps/salix_agent/test/ssh_terminal_test.exs` tests that).
 
 ## Session surface
 
-The kernel owns immutable Session values. Elixir holds `SalixAgent.InternalSession.t()`, an opaque handle.
-The Actor and storage CAS select the current committed revision. Old handles stay valid but cannot establish commit authority.
-Field queries return data, but cannot mutate resident state. Prefer complete decisions and consumer projections over host rules assembled from getters.
-The surface has three parts. Everything else in `salix_agent` is derived from these calls.
-
-Lifecycle, where the state crosses as data once at each end:
-
-| Operation | Payload | Result |
-| --- | --- | --- |
-| `new` | `{agent_id, session_id, attrs}` | handle of a normalized fresh session |
-| `open` | state map | handle, exactly as given (tests, imports, migrations) |
-| `load` | snapshot ETF bytes | handle of the normalized stored state, or `invalid_snapshot` |
-| `admit` | snapshot ETF bytes | handle of the stored state exactly as written (repair tools), or `invalid_snapshot` |
-| `persist` | none | snapshot ETF bytes of the persistable state |
-| `prepare_write` | none | handle after normalization and the format-3 migration |
-| `fork` | `{session_id, attrs}` | handle of the fork, or `fork_cutoff_below_compaction` |
-| `export` | none | the state as data, for tests and one-off tools only |
-
-Commands: `step` with one event and `resume` with an observation.
-Host bookkeeping is an event too. `session_stamp` writes `agent_id`, `runtime_epoch`, `runtime_node`,
-`activity_revision`, `storage_revision`, `flush_id`, `work_index_token`, and `work_index_reasons`.
-`bump_hwm` raises `next_message_id` past a materialized high-water mark.
-
-Queries: `query` with `{name, args}` returns data derived from the state.
-`get` reads one field. Prefer derived queries for large transcript fields.
-A query that needs configuration or the clock asks through the same observation continuation as an event.
-The query modules live under `runtime/VerifiedKernel/Session/Query/`, one per Elixir domain. Most queries are not proved.
-`WorkConservation.materialize_batch_has_records` proves coverage of queue retirement by generated records in the materialization query.
-`WorkConservation.materialized_input_fields` connects planned retirement to concrete records after successful canonical batch application.
-It checks delivery and runtime identity and content fields against their generated events.
-
-### Query catalog
-
-Each query is `(state, args) → value`. `args` is `nil` unless a shape is listed.
-Values use plain data: `true`/`false`, `nil`, integers, binaries, lists, maps, and tagged tuples.
-The Lean name is the Elixir name without `?`. The wire name is the Elixir name.
-
-| Query | Args | Value | Source |
-| --- | --- | --- | --- |
-| `derived_state` | | `:active`, `:queued`, `:waiting`, `:paused` | `State.derived_state/1` |
-| `waiting?` | | boolean | `State.waiting?/1` |
-| `llm_retry_at_ms` | | integer or `nil` | `State.llm_retry_at_ms/1` |
-| `recovery_wait` | | map or `nil` | `State.recovery_wait/1` |
-| `activity_status` | | activity atom | `State.activity_status/1` |
-| `activity_issue` | | binary or `nil` | `State.activity_issue/1` |
-| `monitored_activity_signature` | | `:stopped`, `:active`, `{:error, binary}` | `State.monitored_activity_signature/1` |
-| `context_byte_size` | | integer | `State.context_byte_size/1` |
-| `estimated_tokens` | | integer | `State.estimated_tokens/1` |
-| `observed_prompt_tokens` | | integer | `State.observed_prompt_tokens/1` |
-| `work_reasons` | | list of binaries | `State.work_reasons/1` |
-| `has_unacked_wakeable_input?` | | boolean | `State.has_unacked_wakeable_input?/1` |
-| `unacked_queue_items` | | list of maps | `State.unacked_queue_items/1` |
-| `materialize_pending_input_events` | limit or `nil` | `{events, wake?, hwm}` | `State.materialize_pending_input_events/2` |
-| `wait_identity` | | `{:ok, id}`, `{:error, :invalid_wait}`, `nil` when no wait | `Waits.identity/1` on `wait` |
-| `active_human_source_ids` | | sorted list of binaries | private `active_human_source_ids/1` |
-| `needs_transcript_continuation?` | | boolean | `State.needs_transcript_continuation?/1` |
-| `visible_reply_repair_required?` | | boolean | `State.visible_reply_repair_required?/1` |
-| `visible_reply_repair_exhausted?` | | boolean | `State.visible_reply_repair_exhausted?/1` |
-| `pending_visible_reply?` | | boolean | `State.pending_visible_reply?/1` |
-| `current_activation_key` | list of source ids or `nil` | sorted list of binaries | `State.current_activation_key/2` |
-| `consecutive_unsettled_rounds` | | integer | `State.consecutive_unsettled_rounds/1` |
-| `runaway_unsettled_rounds_exhausted?` | | boolean | `State.runaway_unsettled_rounds_exhausted?/1` |
-| `consecutive_repeated_tool_results` | | integer | `State.consecutive_repeated_tool_results/1` |
-| `repeated_tool_results_exhausted?` | | boolean | `State.repeated_tool_results_exhausted?/1` |
-| `repeated_tool_result_tool` | | binary or `nil` | `State.repeated_tool_result_tool/1` |
-| `rounds_since_fresh_input` | | integer | `State.rounds_since_fresh_input/1` |
-| `input_round_budget_exhausted?` | | boolean | `State.input_round_budget_exhausted?/1` |
-| `consecutive_llm_failures` | | integer | `State.consecutive_llm_failures/1` |
-| `llm_failures_exhausted?` | | boolean | `State.llm_failures_exhausted?/1` |
-| `llm_failure_terminal?` | | boolean | `State.llm_failure_terminal?/1` |
-| `has_unprocessed_stable_work?` | | boolean | `State.has_unprocessed_stable_work?/1` |
-| `has_pending_stable_input?` | | boolean | `State.has_pending_stable_input?/1` |
-| `lookup_async_call` | ref binary | `{:ok, record}`, `{:archived, seq}`, `:not_found` | `State.lookup_async_call/2` |
-| `covered_seq` | compacted_through integer | integer | `State.covered_seq/2` |
-| `total_message_count` | | integer | `State.total_message_count/1` |
-| `human_source_origin?` | origin | boolean | `State.human_source_origin?/1` |
-| `origin_thread` | origin | list or `nil` | `StateCore.originThread` |
-| `pending_assistant_id` | | integer or `nil` | `TurnOutcome.pending_assistant_id/1` |
-| `decision_required?` | | boolean | `TurnOutcome.decision_required?/1` |
-| `consecutive_timeouts` | | integer | `Waits.consecutive_timeouts/1` on `messages` |
-| `visible_reply_phase` | | `:clean` or `{:repair_required, attempts}` | `VisibleReplyPolicy.phase/1` |
-| `visible_reply_guard` | | `:clean`, `{:repair_required, a, r, h}`, `{:repair_exhausted, a, r, h}` | `VisibleReplyPolicy.guard/1` |
-| `derive_visible_reply_scope` | list of source ids | `{:ok, scope}` or `:none` | `VisibleReplyScope.derive/2` |
-| `current_source_message_ids` | | list of binaries | `VisibleReplyScope.current_source_message_ids/1` |
-| `valid_activation_scope?` | scope | boolean | `VisibleReplyScope.valid_activation_scope?/1` |
-| `scopes_equivalent?` | `{left, right}` | boolean | `VisibleReplyScope.equivalent?/2` |
-| `pending_obligations` | | list of targets | `ProviderReplyObligation.pending/1` |
-| `pending_obligation_count` | | integer | `ProviderReplyObligation.pending_count/1` |
-| `blocking_obligation_count` | | integer | `ProviderReplyObligation.blocking_count/1` |
-| `obligation_admission_full?` | `{payload, limit}` | boolean | `ProviderReplyObligation.admission_full?/3` |
-| `send_resolves` | `{operation, params}` | entry key or `nil` | `FollowupReplyGuard` (would this send answer a held entry) |
-| `provider_egress_event` | `{session_id, operation, params, result, tool_call_id}` | resolution event with `egress`, or `nil` | `ImRouter` seam and `KernelAgent` after a confirmed send |
-| `external_ack_events` | hwm integer | resolution events | `InternalSessionActor.ack_external_input_in_owner/3` |
-| `normalize_obligation` | raw target | target map or `nil` | `ProviderReplyObligation.normalize/1` |
-| `obligation_key` | target | binary | `ProviderReplyObligation.key/1` |
-| `prepare_prompt_snapshot` | configured prompt or `nil` | `{events, effective_prompt}` | `Round.prepare_prompt_snapshot/2` |
-| `provider_states` | | map | `ContextProviders.provider_states/1` |
-| `fork_inline_result_seqs` | attrs | sorted list of integers | `State.fork_inline_result_seqs/2` |
-| `session_json` | agent id | string-keyed listing map, `nil` values dropped | `InternalAgentRuntime.session_json/2` |
-| `compact_result_for` | source message id | compact-result map or `nil` | `InternalAgentRuntime.compact_result_for/2` |
-| `lineage_source_session_id` | | parent session id, or `nil` for a cross-agent fork | `InternalAgentRuntime.session_trace_lineage/4` |
-| `title_has_assistant?` | | boolean | `Titles.has_assistant?/1` |
-| `title_source_content` | | binary (first user message, blocks flattened, untruncated) | `Titles.first_user_content/1` |
-| `latest_compaction_recovery` | | recovery map or `nil` | `RuntimeFiles.latest_recovery/1` |
-| `internal_session_billing_entries` | `{model, provider_type}` | list of billing entry maps | `Billing.internal_session_billing_entries/3` |
-| `input_dedupe_member?` | source id | boolean | `MeetingRuntime.event_committed?/3` |
-| `session_snapshot_id` | | binary (`storage_revision`, else `"seq:<last_seq>"`) | `MemoryConsultationRuntime.snapshot_id/1` |
-| `fresh_wakeable_input?` | id snapshot integer | boolean | `Round.fresh_wakeable_input?/2` |
-| `current_source_ids` | | list of binaries | `ToolCallProvenance.current_source_ids/1` |
-| `current_turn_trusted_origins` | list of source ids | list of origin maps | `Round.current_turn_trusted_origins/2` |
-| `current_turn_source` | list of source ids | `{source_message_id, trusted_origin}` | none: a call's identity is `ToolCallProvenance.bind_person/2` |
-| `context_only_source_ids` | list of source ids | list of binaries | `Tools.GroupSearch` requesters |
-| `async_result_by_seq` | seq integer | result record or `nil` | `Round.resolve_async_result_for_request/4` |
-| `earliest_delivered_at_ms` | list of source ids | integer or `nil` | `PhaseTelemetry.earliest_delivered_at_ms/2` |
-| `input_queue_length` | | integer | `InternalSessionActor.input_queue_full?/2` |
-| `duplicate_delivery?` | source id binary or `nil` | boolean | `InternalSessionActor.duplicate_delivery?/2` |
-| `wait_expired?` | | boolean (reads `observed_time`) | Expiry projection. Actor event selection uses `wait_timeout_event`. |
-| `completion_target` | tool_call_id binary | `{:running, call}`, `:already_resolved`, `:unknown` | `InternalSessionActor.completion_target/2` |
-| `terminal_reply_context` | role, trusted origin, source ids, assistant id, call count, `router_authority` | scope map or `nil` | `TerminalReply.context/4` |
-| `terminal_reply_matches?` | binding map | boolean | `TerminalReply.matches?/2` |
-| `terminal_reply_running?` | | boolean | `TerminalReply.running?/1` |
-| `onboarding_source_message_id` | source id binary | integer or `nil` | `TerminalReply.settle_onboarding/3` |
-| `onboarding_send_completed?` | last_ack integer | boolean | `TerminalReply.settle_onboarding/3` |
-| `compaction_live_messages` | | list of messages | the live window, with each project knowledge block kept only where its content first appears |
-| `request_live_messages` | | list of messages | the live window for the provider request context |
-| `request_conversation_tail` | non-negative integer limit | list of messages | the newest `limit` user and assistant messages with text from `request_live_messages`. Tool and runtime messages are left out |
-| `compaction_context_prefix` | | list of zero or one message | the context prefix: the handover preamble, or a legacy summary or provider compaction |
-| `provider_compaction_items` | | list of items or `nil` | the items of a legacy provider compaction |
-| `unfinished_activation_start_id` | list of messages | integer or `nil` | the earliest message a new generation must keep |
-| `async_result_record` | seq integer | record map or `nil` | window lookup for a request's stored result |
-| `adopted_llm_context?` | | boolean | `ContextProviders.adopted_llm_context?/1` |
-| `latest_user_input_message` | | message or `nil` | the session read in `TimeContext.prepare/3` |
-| `repair_scan` | | string-keyed map: `"missing_calls"` (list of `%{id, name, args, source_call}`), `"running_async"` (records), `"last_message_role"`, `"last_message_id"`, `"visible_reply_intent?"` | the transcript scan of `Repair.plan_session/2` |
-| `terminal_results_from_backup` | | list of `{tool_call_id, call, expected_seq}` | `SessionFormat1BackupPrune.terminal_results_from_backup/1` |
-| `organization_scopes` | `{source_message_ids, kind}` | list of scope maps | `OrganizationScopes.of/3` |
-| `project_knowledge_question` | | `{:ok, question, activation_ids}` or `:none` | `ProjectKnowledgeContext.fresh_question/1` |
-| `project_knowledge_activation_boundary` | | integer | the `next_message_id` resolution in `ProjectKnowledgeContext.activation_id/2` |
-| `project_knowledge_committed?` | runtime message id | boolean | `ProjectKnowledgeContext.already_committed?/2` |
-| `visible_reply_async_completion_facts` | tool result map | string-keyed map: `"exhausted?"`, `"phase"` (`:clean` or `{:repair_required, n}`), `"scheduled"` (`:not_scheduled` or `{:scheduled, :completed \| :pending \| :failed}`), `"next_hwm"`, `"repair_revision"`, `"repair_diagnostic_hwm"` | the state reads of `VisibleReplyPolicy.async_completion_events/4` |
-
-Queries read these `:salix_agent` configuration keys: `llm_failure_activation_cap`, `runaway_unsettled_round_cap`,
-`repeated_tool_result_cap`, and `input_round_cap`.
+Handles are immutable; the Actor and storage CAS select the committed revision, and an old handle cannot establish commit authority. Lifecycle: `new`, `open`, `load`, `admit`, `persist`, `prepare_write`, `fork`, `export` (tests and tools only); commands `step`, `resume`; queries `query`, `get` (most queries are unproved). Queries read `llm_failure_activation_cap`, `runaway_unsettled_round_cap`, `repeated_tool_result_cap`, `input_round_cap` from `:salix_agent`.
 
 ### Profiling the resident kernel
-
-`profile/Main.lean` is a `lake` executable that decodes a stored snapshot and times the schema check, encoder,
-reducers, and lifecycle steps in-process, without the BEAM. Build the SHA-256 extern it links first:
 
 ```sh
 cc -O2 -c profile/sha256.c -I"$(lean --print-prefix)/include" -o profile/sha256.o
 lake build profile && .lake/build/bin/profile path/to/snapshot.etf
+lake env lean --run scripts/bench-tool-history.lean
 ```
-
-The snapshot is the plain ETF `SalixAgent.InternalSession.persist/1` returns (or its `{:comma_internal_session, 3, state}` envelope).
-
-Run `lake env lean --run scripts/bench-tool-history.lean` to compare Chat Completions projection time for distinct and reused tool-call IDs.
-These are interpreter microbenchmarks, not native NIF or end-to-end latency.
-
-## Session commands and projections
-
-`InternalSession.Command.run/6` drives complete input, activation, and recovery operations.
-The command protocol uses the query transport. It adds no NIF entry point or dynamic callback dispatch.
-
-| Query | Arguments | Result |
-| --- | --- | --- |
-| `command` | `{operation, input, checkpoint}` | `{:perform, request, continuation}` or `{:return, result, checkpoint}` |
-| `resume_command` | `{continuation, observation}` | The next external request or terminal result |
-| `activation_next` / `activation_fast` | External routing fact, when requested | The next activation action |
-| `materialization_plan` | Control prefix and requested mode | Events, high-water mark, and next action |
-| `reconcile` / `recovery_policy` | Opaque recovery checkpoint and observations | Continue, retry, settle, or fail |
-| `prepare_response` | Provider response facts and external restriction | Keep the response or replace its calls |
-| `output_preparation` / `output_committed` | Validated terminal intent or commit observations | Provider result, external actions, and next round action |
-| `finish_output` / `finish_tool_batch` | Provider observations | Complete commit batch and post-commit instructions |
-| `async_completion_events` / `recovered_completion_events` | Tool observations and candidate events | Completion batch with repair and notification rules |
-| `tool_continuation` | Independent runtime observations and opaque checkpoint | AgentLoop's next action |
-| `provider_context` | None | Context prefix (handover preamble or legacy summary) and live messages, with runtime-page sizing, source annotations, and public-summary projection |
-| `provider_dispatch` | Delta, trusted origin, disclosure, protocol, config, tools, mode | Final provider JSON from the resident Session, with external attachment observations |
-| `provider_request_part` | Named projection and its data | Shared prompt, activation-message, or source-annotation projection |
-| `settle_tool_batch` | Events, tool results, guidance candidates, tracking flag, and Router authority | Complete settlement batch |
-| `terminal_settlement` / `onboarding_settlement` / `onboarding_async_settlement` | Tool results, candidate events, and external authority where required | Terminal acknowledgment and idle events |
-| `round_view` / `round_request` | None, or the round's role, Router fact, notice flag, nonce, and request arguments | Activation sources, current source, and visible-reply presentation, or the provider request with its round facts |
-| `loop_record` | A `build_record` spec and the host's trace, model, role, and source facts | The record, and a tool turn's terminal-reply scope |
-| `tool_batch_events` / `result_obligation_events` | Tool results, checkpoint, and trace ids, or one result and its call record | The batch's events and high-water mark, or one result's obligation events |
-| `call_envelopes` / `notice_reply_scope` | A `run_tools` effect's calls and whether the LLM tool envelope is on, or a notice's assistant id | Each call through the envelope, or the notice's scope |
-| `restart_plan` / `resume_restart` | Live dependency ids and recovery mode, then continuation and observation | Closed external request or complete recovery batch |
-| `guard_recovery` | Live dependency ids. Reads `{:archived_record, seq}` and `{:staged_result, attempt}` through the query reader | The settlement batch of a committed runtime failure reply, or a runaway or local guard settlement |
-| `capability_observation` | A `capability` request's record. Reads `{:reconcile_capability, id, result}` through the query reader | `{observation, reason}`: the observation for `resume_restart`, and the failure reason when reconciliation exhausted its retry budget |
-| `restart_encode` | An `encode_missing` or `encode_external` request of `restart_plan` | The request's result events |
-| `session_repair` | `%{"live" => tool_call_ids, "checkpoint" => recovery}`. Reads as `session_step` does | `{:ok, events, next_message_id}`: the crash repair that `session_step` runs, for a host outside a processing entry (`Repair.plan_session/2`), or `{:error, reason}` |
-| `session_step` | `{machine, event, nil}`. Reads `{:held, key}`, `:clock`, `:nonce`, crash-repair reads, `{:restart, request, guard_events}`, and the request reads of `round_request` through the query reader | `{machine, effect}`: the next effect of a whole session (recovery, repair, activation, handover, model rounds, and the agent loop). The machine's `"held"` map holds the held values that the step changed. `SalixVerifiedKernel.SessionStep` keeps them on the host |
-| `activation_plan` | `{prompt, cache_facts}` | Whether the session hands over first, the `activate` arguments, and whether the activation must land before the model call |
-| `activation_facts` / `round_facts` | None, or `{config, snapshot \| :current, guard}` | The wait-extension ceiling, or the facts of a round |
-| `validate_events` | A write's events | `:ok` or `{:error, reason}` |
-| `activity_revision` | The next activity signature and a fresh revision | The activity revision of the write |
-| `wait_timeout_event` | Timer identity and source, or no arguments for expiry reconciliation | Timeout queue event or `nil` |
-| `llm_retry_metadata` | Classified failure metadata and acknowledged high-water mark | Metadata with an eligible retry deadline |
-| `compaction_admission` | `{explicit, last_id}` | Admission result |
-| `compaction_required?` / `handover_reason` / `context_overflow_pending?` | Cache facts, or none | Whether a handover must run before the next round; its reason or `nil`; a pending overflow recovery |
-| `compaction_prepare` | Mode (`:handover`, `:compact`, `:clear`, or `:maybe_compact`) and cache facts with an optional source id | `{:done, result, events}`: a `handover` event first when a generation starts |
-| `last_model_call` | None | The generation, time, and prompt tokens of the newest model call, or `nil` |
-| `compaction_result_events` / `context_overflow_failure` / `compaction_window` | Status, reason, and source id; a reason; a model configuration | A result and its events; the overflow failure metadata; the context window |
-| `archive_window_records` / `archive_window` | None | Ordered records, with sequence-gap rejection for the window |
-| `archive_match_prefix` | `{landed_records, captured_prefix}` | Exact decoded-fact match or divergence/stale-window error, using trusted ETF encoding observations |
-
-Commands accept `input`, `log`, `activate`, and `recover`.
-Their closed I/O requests cover captured writes, durability fences, workspace writes, authority checks, entropy, notifications, and draft cleanup.
-The host never chooses a continuation from Session fields.
-Restart planning requests capability ownership, staged results, and tool-specific result encodings from the host.
-The host answers the capability request with `capability_observation` and the missing and external-callback encodings with `restart_encode` (`Session.RepairHost`).
-It encodes recovered and failed background-tool results and envelope guidance itself, with the code that its live completion paths share.
-Settlement queries own terminal binding checks, onboarding completion, guidance budgets, acknowledgments, and idle transitions.
-The host supplies current Router authority, process liveness, and timer delivery. The provider domain supplies agent-loop provider error classifications.
-Lean selects wait timeout events, activation retries, and handovers.
-After a staged write, the driver resumes against its working revision and must cross the durable fence before confirmation.
-A failed fence restores the baseline and cannot trigger a success notification or draft cleanup.
-
-Lean owns authorization reuse and presentation identity selection.
-An opaque Actor checkpoint keeps a successful authorization across a failed CAS.
-An Actor restart drops that checkpoint and requires fresh authorization.
-The combined activation CAS includes materialization, presentation installation, prompt initialization, and active status.
-No command state or authorization checkpoint enters a durable snapshot.
-
-Presentation operations own public-summary projection, repair transitions, scheduled fallback selection, and live and recovered completion batches.
-The request projection shows a user-reportable failure by its public summary and a model-only diagnostic behind a `[private diagnostic]` header. Every other message is shown as committed. Repair does not change earlier messages.
-One output plan selects settlement, provider rejection, repair continuation, and exhaustion. The host does not select a finalizer from repair phase.
-External tool adapters keep callable-tool and provider-schema validation.
-Tool-result encodings and telemetry observations are host responsibilities.
-Later result reads preserve earlier reader pages. History reduction uses the generation boundary (`compacted_through`).
-Lean fits runtime reader pages and checks attachment provenance and activation scope before it requests external data.
-An inbound attachment is never model input. Lean asks the host for it as a workspace file, whatever type the sender declared, and the host answers with a note that gives its name and VFS path.
-Only a tool read asks for image bytes. The host refuses that read unless the agent template accepts image input.
-Attachment reads use `{:request_batch, requests}` observations. The host returns one result per request, in the same order.
-One batch reads authoritative result records. After validation, another batch reads approved attachments.
-Normal resident dispatch returns final provider JSON, not intermediate message lists.
-Providers with `request_config/1` receive that encoded body. List-based providers use the explicit `neutral` projection from the same query.
-Elixir keeps tool-result publication sizing, live authority, image reads and preprocessing, stored-result reads, and network I/O.
-Transient activation facts enter only the request. The response acceptance path decides whether to persist them.
-Host-only exception and process values in error observations become bounded diagnostic text. They do not widen the Session schema.
-
-Most of these operations have runtime tests, not functional correctness theorems.
-The command-confirmation and materialization exceptions are listed in the [verification contract](../../../docs/verification.md#accepted-work-and-durable-confirmation).
-Lean checks termination of their pure definitions. The axiom audit includes executable command and policy dispatch.
-This does not prove external-call termination, fixed latency, or Actor retry progress.
 
 ## Pure-data schema
 
-Session accepts integers, finite floats, atoms, binaries, bitstrings, tuples, lists, and maps.
-Improper lists can travel as data, but list operations can reject them.
-Map keys keep exact integer/float and atom/binary distinctions.
-Binary content need not be UTF-8.
-
-Only the root State envelope and canonical MapSet data records can carry struct tags.
-A MapSet record has exactly `__struct__` and `map` fields. Each membership marker is `[]`.
-Other structs are rejected, including those in unused nested values.
-The codec rejects PIDs, ports, references, functions, compressed ETF, and unsupported tags.
-It accepts UTF-8 and Latin-1 atoms and both string/list encodings.
-
-No custom Access, Enumerable, String.Chars, Inspect, or Jason protocol runs.
-Lean defines the supported field access, traversal, text conversion, JSON, and fallback display operations.
-Unsupported data operations raise `ArgumentError` with the `invalid Session data:` prefix.
-Arithmetic, missing-field, and malformed-list failures keep their explicit exception categories.
-
-The wire parser permits 64 nested term levels, including the envelope.
-Encoding permits 72 levels for response and continuation envelopes.
-There is no package-specific byte-size or integer-magnitude limit.
-Inputs must fit the caller's request, storage, and memory limits.
-This is an internal BEAM-generated ETF interface, not a general untrusted deserialization service.
+Accepted: integers, finite floats, atoms, binaries, bitstrings, tuples, lists, maps; struct tags only on the root State and canonical MapSet records. Rejected: other structs, PIDs, ports, references, functions, compressed ETF. Nesting limits: 64 levels in, 72 out. This is an internal BEAM-generated interface, not an untrusted deserializer. Unsupported operations raise `ArgumentError` (`invalid Session data:`).
 
 ## Observations and continuation data
 
-The caller supplies only clock and configuration observations.
-The host answers the clock and the known configuration keys ahead of each call with `{:ok_for, key, value}` entries.
-`key` is the exact request, or `{:config, app, name}` for a configuration request with any fallback.
-These entries are consulted for every matching request and never consumed, so a replay reads the same answers.
-A request with no answered-ahead entry follows the continuation protocol below.
-A resident state is checked against the schema once, when it is admitted (`open`, `load`). Reduction trusts it afterwards.
-The adapter does not provide a candidate state or an admission decision.
-
-Clock continuations keep the event inputs and reference the resident state before the event.
-Activity continuations reference the resident reduced state and carry activity input fields, timestamp fields, and recorded configuration values as data.
-Configuration resumes do not repeat the event reducer or decode the full history.
-
-A token holds one resident state reference and otherwise only data. It has no pointers, closures, or host callback names.
-`Session.detach` removes the state from a kernel response and `Session.attach` restores it before `resume`. The `attach_detach_*` theorems state that the pair is lossless.
-Tokens are private to one synchronous invocation, not persisted or authenticated.
-Do not resume a reducer observation token against a newer state.
-Command continuations advance with the working revision after staging and the committed revision after a successful fence.
-Actors, timers, storage CAS, and network calls are outside the kernel.
-Kernel command plans construct input and presentation events. Host adapters encode provider observations.
+The host answers clock and configuration ahead of each call (`{:ok_for, key, value}`, never consumed). A resident state is schema-checked once at `open`/`load`. Tokens are private to one synchronous call, never persisted; never resume a reducer token against a newer state.
 
 ## Proofs and trust
 
-The reducer theorems refer to the functions used by runtime dispatch.
-They cover terminal progress and settlement preservation, terminal start rejection, blocked ACK preservation, stale compaction, and invalid-state rejection.
-Observation laws cover empty and recorded journals.
-
-`WorkConservation`, `WorkFrames`, and `DurableConfirmation` prove executable materialization, queue preservation, and input-confirmation properties.
-`WorkProtocol` states a conditional transaction model. It does not prove the full projection from concrete host states.
-`WorkRefinement` connects the planner to actual record insertion and field preservation through a complete applied batch.
-See [accepted work and durable confirmation](../../../docs/verification.md#accepted-work-and-durable-confirmation) for its host assumptions and runtime conformance limits.
-
-`Session/AppendOnly.lean` and `Session/AppendOnly/*.lean` prove that the transcript only grows.
-`inner_extends`, `prepare_extends`, `run_done_extends`, and `runTrusted_done_extends` state that every event except `archive_advance` keeps the `messages` list as a prefix of the next one.
-Handover and legacy compaction events (`handover`, `compaction`, `provider_compaction`, `session_compact_result`, `compaction_failure`, `compaction_recovery`) are included: they move watermarks and context prefixes and never rewrite messages.
-`archiveAdvance_suffix` covers the excluded archive event: for a transcript of plain messages with nondecreasing integer `seq` stamps, `archive_advance` keeps a suffix, and every removed message has `seq` at or below the event's `archived_through`.
-The `messages` field must already be a list.
-`Session/AppendOnly/Seq*.lean` and `Session/AppendOnly/Sorted.lean` prove that the `seq` stamps stay sorted.
-`SeqSorted` says that `messages` is a list, `last_seq` defaults to an integer, every message carries an integer `seq` at most `last_seq`, and the stamps are nondecreasing along the list.
-`inner_seq`, `prepare_seq`, and `run_done_seq` state that every event, including `archive_advance`, preserves `SeqSorted`. `seq_sorted_empty` establishes it for the empty transcript.
-`archiveAdvance_prefix` combines the two results: from any state that satisfies `SeqSorted`, `archive_advance` on plain messages removes exactly a prefix, with no ordering hypothesis left to the caller.
-The proofs follow the runtime dispatch code rather than a separate model.
-
-This is not a proof of every Session property.
-Codec behavior, text compatibility, snapshot projection, C ownership, and compiled execution also need runtime tests.
-Lean's compiler, runtime, native standard library, C wrapper, OpenSSL's SHA-256, and BEAM are trusted.
-No theorem here proves storage durability, Actor scheduling, external effects, or complete user-task success.
+Reducer theorems refer to the runtime dispatch functions; the transcript is append-only except `archive_advance`, which removes exactly a prefix with sorted `seq`. Trusted: Lean's compiler, runtime and native standard library, the C wrapper, OpenSSL SHA-256, and BEAM. Codec behavior, snapshot projection, C ownership, and compiled execution need runtime tests. Nothing proves storage durability, scheduling, external effects, or task success.
 
 ## Native stack safety
 
-The NIF shares BEAM's process and runs on bounded dirty-scheduler stacks.
-The release gives dirty CPU schedulers an 8 MiB stack (`+sssdcpu 1024` in
-`systems/rel/vm.args.eex`) instead of BEAM's 320 KiB default. That headroom
-does not replace a bound: termination proofs do not establish a native stack
-bound, so use loops or accumulators for byte scans and wide-list folds.
-Core's compiled `List.zip` recurses once per item; `VerifiedKernel.Zip` gives every kernel
-call to it an accumulator loop through a `@[csimp]` lemma.
-
-JSON parsing admits at most 64 value levels (the root counts as one). This bounds
-syntax conversion and destruction before native recursion can exhaust a scheduler
-stack. Tool arguments are rejected when decoding fails. Reference pruning
-distinguishes malformed JSON from a resource rejection: the latter aborts the
-projection rather than silently deleting potentially referenced results. An
-over-depth stored message needs repair. It does not justify discarding result
-references.
-
-The compiled recursion check runs in the existing native compiler check:
+Dirty CPU schedulers get 8 MiB stacks (`+sssdcpu 1024` in `systems/rel/vm.args.eex`); termination proofs give no stack bound, so use loops or accumulators. JSON parsing admits 64 levels. The compiled recursion check:
 
 ```sh
 lake build VerifiedKernel.Native
@@ -870,45 +149,8 @@ python3 scripts/audit-recursion.py
 python3 scripts/test-audit-recursion.py
 ```
 
-The check discovers every export in the `VerifiedKernel.Native` import closure whose module starts with `VerifiedKernel`.
-It reads Lean 4.33.1's final IR, including imported functions and compiler specializations.
-Only an immediate self-call followed by its return counts as a loop, matching the C emitter.
-Closure creation does not add a frame. Closure flow tracks captured arguments, constructor fields, partial applications, and returned functions.
-Unknown callbacks, missing bodies, and exported function values fail the check.
-
-A recursive component passes only when its compiled calls carry a fixed upper bound and a decreasing natural-number rank.
-Every cycle must decrease that rank. Truncated subtraction is strict only on a branch that excludes zero.
-Input-derived fuel and Lean termination proofs alone do not establish a uniform bound.
-The JSON result gives a conservative maximum count of explicit Lean call frames for each export.
-Exit status 0 means every export passed; 1 means a path remains unproved; 2 means the checker could not run.
-There is no list of exempt recursive functions.
-
-The analysis trusts the pinned Lean compiler, its erased type information, and its ownership rules for constructor reuse.
-Unsafe definitions in the inspected project modules fail the check; the pinned standard library remains trusted.
-It uses explicit data-flow summaries for the runtime array primitives and `panicCore`; these operations do not invoke stored function values.
-Other externs that can receive a function or return a function container remain unproved.
-A compiler upgrade must update the IR reader, tail-call rule, and runtime summaries before the check can pass.
-
-Input-dependent tree walks use `Stackless`, which stores continuations on the heap and evaluates them in a tail loop.
-Lean checks the interpreter equivalence and the `@[csimp]` replacements for public logical definitions.
-The fixed 64-level parser limits remain in place.
-
-This check bounds explicit calls in compiled Lean code. It does not bound native stack bytes, heap use, implicit allocation or destruction, module initialization, work inside C externs, or re-entry from arbitrary C code.
-It does not replace native execution tests. Run `test/native_stack_test.exs` with BEAM's default scheduler stack, without an increased `+sssdcpu` setting.
+It reads Lean 4.33.1 final IR; every recursive component needs a fixed bound and decreasing rank, with no exemption list (exit 0 pass, 1 unproved, 2 could not run). A compiler upgrade must update the IR reader first. It bounds explicit Lean calls only, not stack bytes, heap, or C externs; also run `test/native_stack_test.exs` with the default scheduler stack.
 
 ## Static runtime
 
-The shared NIF statically contains Lean `libInit.a`, `libStd.a`, runtime, allocator, and libuv objects.
-It uses Lean's built-in bignum implementation, not a GMP runtime dependency.
-The runtime and allocator use PIC. Linux uses global-dynamic TLS. macOS uses native Mach-O thread-local storage.
-The installed Linux `libleanrt.a` uses local-exec TLS and cannot be loaded as this NIF.
-Both platforms export only `nif_init` and use the `verified_kernel.so` filename that BEAM expects.
-Linux uses an ELF version script. macOS uses a Mach-O export list and resolves NIF API symbols from BEAM.
-The runtime requires no Lean installation or Lean dynamic library.
-Resident Session states live in NIF resources. C marks each stored Lean object multi-threaded, so scheduler threads share it safely, and releases it when the BEAM collects the resource.
-The application bundles third-party license notices in `priv/licenses`.
-
-Operating-system C/C++ libraries stay dynamic. OpenSSL `libcrypto` supplies SHA-256 through the `salix_verified_kernel_sha256` extern. The kernel does not implement cryptographic hashing itself.
-`scripts/check.sh` checks shared dependencies and exports.
-Upgrade by restarting the node. Runtime unloading and hot replacement are unsupported.
-Dirty CPU scheduling does not isolate native crashes or force cancellation.
+The NIF statically links Lean `libInit.a`, `libStd.a`, runtime, allocator, and libuv and exports only `nif_init` (`verified_kernel.so`); OpenSSL `libcrypto` stays dynamic. Upgrade by restarting the node: no unloading or hot replacement. Dirty scheduling does not isolate native crashes. License notices: `priv/licenses`.

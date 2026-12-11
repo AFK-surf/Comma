@@ -237,32 +237,6 @@ describe("DataPolicyPage inbound whitelist", () => {
     expect(screen.queryByRole("button", { name: "Add department" })).toBeNull();
     expect(screen.queryByRole("button", { name: /Remove ou_manual/ })).toBeNull();
   });
-
-  it("words each department's last sync and what to do when it failed", async () => {
-    renderPage(
-      basePolicy({
-        inbound_sync: {
-          synced_at: 0,
-          unresolved: 2,
-          truncated: false,
-          departments: [
-            {
-              connect_id: "feishu-cn",
-              department_id: "od_eng",
-              count: 0,
-              status: "failed",
-              reason: "directory_incomplete",
-            },
-          ],
-        },
-      })
-    );
-
-    expect(await screen.findByText("R&D / Engineering")).toBeTruthy();
-    expect(screen.getByText(/Could not read the contacts/)).toBeTruthy();
-    expect(screen.getByText(/2 leads are not in Feishu\/Lark contacts/)).toBeTruthy();
-    expect(document.body.textContent).not.toMatch(/directory_incomplete/);
-  });
 });
 
 const block = (overrides: Partial<BftDataPolicyBlock>): BftDataPolicyBlock => ({

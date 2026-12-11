@@ -9,7 +9,7 @@ defmodule SalixStore.OAuthAppsCutoverTest do
 
   setup do
     S3.Fake.reset()
-    Repo.query!("TRUNCATE oauth_provider_apps")
+    Repo.query!("DELETE FROM oauth_provider_apps")
     Repo.query!("DELETE FROM salix_cutover_markers WHERE name = 'oauth_apps_v1'")
 
     on_exit(fn ->

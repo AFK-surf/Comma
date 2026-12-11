@@ -493,31 +493,32 @@ defmodule SalixAgent.InternalSessionArchiveTest do
 
   test "message search is a live-window surface that names unsearched archive" do
     agent_id = "agent-#{SystemsRuntime.Proc.unique_integer([:positive])}"
-    seed_session(agent_id, Enum.map(1..300, &deliver/1))
+    SystemsRuntime.put_env(:salix_store, :seal_line_bytes, 400)
+    seed_session(agent_id, Enum.map(1..30, &deliver/1))
 
-    assert {:ok, _} = InternalSessionStore.commit(agent_id, @session, [compaction(280)])
+    assert {:ok, _} = InternalSessionStore.commit(agent_id, @session, [compaction(25)])
 
     assert {:ok, :archived} =
              archive_all(agent_id)
 
     assert {:ok, session} = InternalSessionStore.read(agent_id, @session)
-    assert InternalSession.archived_through(session) == 300
+    assert InternalSession.archived_through(session) == 30
 
-    # Message 42 archived out of the window: search does not fan out into
+    # Message 5 archived out of the window: search does not fan out into
     # the archive (limit must bound work) and SAYS so instead of silently
     # pretending it searched everything (owner 2026-08-07 scope ruling).
     assert {:ok, %{"results" => [], "archived_not_searched" => true, "scope" => "live_window"}} =
-             InternalAgentRuntime.search_messages(agent_id, "input 42")
+             InternalAgentRuntime.search_messages(agent_id, "input 5")
 
     assert {:ok, %{"results" => [hit]}} =
-             InternalAgentRuntime.search_messages(agent_id, "input 290")
+             InternalAgentRuntime.search_messages(agent_id, "input 28")
 
-    assert hit["message_id"] == 290
+    assert hit["message_id"] == 28
 
     # The full transcript still reaches the archived original through the
     # logical view (dashboard scope).
     assert {:ok, transcript} = InternalSessionStore.transcript(agent_id, session, :full)
-    assert Enum.any?(transcript.messages, &((&1["id"] || &1[:id]) == 42))
+    assert Enum.any?(transcript.messages, &((&1["id"] || &1[:id]) == 5))
   end
 
   test "the compaction recovery file completes its body from the archive" do
@@ -637,15 +638,16 @@ defmodule SalixAgent.InternalSessionArchiveTest do
 
   test "a missing archive object is a hard error, not a shortened history" do
     agent_id = "agent-#{SystemsRuntime.Proc.unique_integer([:positive])}"
-    seed_session(agent_id, Enum.map(1..600, &deliver/1))
+    SystemsRuntime.put_env(:salix_store, :seal_line_bytes, 400)
+    seed_session(agent_id, Enum.map(1..30, &deliver/1))
 
-    assert {:ok, _} = InternalSessionStore.commit(agent_id, @session, [compaction(600)])
+    assert {:ok, _} = InternalSessionStore.commit(agent_id, @session, [compaction(30)])
 
     assert {:ok, :archived} =
              archive_all(agent_id)
 
     assert {:ok, session} = InternalSessionStore.read(agent_id, @session)
-    assert InternalSession.archived_through(session) == 600
+    assert InternalSession.archived_through(session) == 30
 
     assert :ok =
              S3.delete(
@@ -719,9 +721,10 @@ defmodule SalixAgent.InternalSessionArchiveTest do
   test "pointer retirement needs compaction AND archival, not an ack" do
     agent_id = SalixAgent.TestSupport.new_agent_id()
     SalixAgent.TestSupport.create_control_agent!(agent_id)
+    SystemsRuntime.put_env(:salix_store, :seal_line_bytes, 400)
 
     events =
-      Enum.map(1..300, &deliver/1) ++
+      Enum.map(1..30, &deliver/1) ++
         [
           %{
             "type" => "async_tool_call_started",
@@ -743,7 +746,7 @@ defmodule SalixAgent.InternalSessionArchiveTest do
 
     # Compaction alone retires the pointer (no window tool_call protects it)
     # but the ladder's window tier still answers.
-    assert {:ok, compacted} = InternalSessionStore.commit(agent_id, @session, [compaction(302)])
+    assert {:ok, compacted} = InternalSessionStore.commit(agent_id, @session, [compaction(32)])
     assert InternalSession.get(compacted, :async_result_refs) == %{}
 
     assert {:ok, record} =

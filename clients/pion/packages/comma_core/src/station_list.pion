@@ -70,6 +70,12 @@ pub fn Core::set_station_mesh(self : Core, on : Bool) -> Unit {
   self.stations.mesh = on
 }
 
+///|
+/// Whether this host reaches stations at all: without it none is reached, whatever the roster says.
+pub fn Core::station_mesh(self : Core) -> Bool {
+  self.stations.mesh
+}
+
 fn station_row_key(ws : String, id : String) -> String {
   "station:" + ws + "/" + id
 }
@@ -344,6 +350,8 @@ fn Core::station_list_read(self : Core, ws : String, id : Int, mark : RequestMar
         l.error = None
         l.loading = false
         self.stations.ver = self.stations.ver + 1
+        // (`onChange`: the stations followed follow the list)
+        self.follow_stations()
         if l.following {
           self.station_events_take(l)
         } else {
@@ -507,6 +515,7 @@ fn Core::station_events_again(self : Core, ws : String, id : Int) -> Unit {
 fn Core::patch_station(self : Core, l : StationList, id : String, change : Array[(String, json::Json)]) -> Unit {
   self.update_station_row(l.ws, id, change)
   self.stations.ver = self.stations.ver + 1
+  self.follow_stations()
 }
 
 /// The account changed: every chain stops and what was kept of the account before is no longer read; each holder is

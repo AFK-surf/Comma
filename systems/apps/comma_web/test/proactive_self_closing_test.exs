@@ -26,10 +26,13 @@ defmodule CommaWeb.ProactiveSelfClosingTest do
 
   setup do
     SalixAgent.TestSupport.stop_all_agents()
-    SalixStore.Repo.query!("TRUNCATE schedules, schedule_runs")
+    SalixStore.Repo.query!("WITH _r AS (DELETE FROM schedule_runs) DELETE FROM schedules")
 
     old_s3 = SystemsRuntime.get_env(:salix_store, :s3_backend)
+    old_llm = SystemsRuntime.get_env(:salix_agent, :llm)
     SystemsRuntime.put_env(:salix_store, :s3_backend, SalixStore.S3.Fake)
+    SystemsRuntime.put_env(:salix_agent, :llm, SalixAgent.LLM.Mock)
+    SalixAgent.LLM.Mock.script([])
 
     if SystemsRuntime.Proc.whereis(SalixStore.S3.Fake),
       do: SalixStore.S3.Fake.reset(),
@@ -43,6 +46,10 @@ defmodule CommaWeb.ProactiveSelfClosingTest do
       if is_nil(old_s3),
         do: SystemsRuntime.delete_env(:salix_store, :s3_backend),
         else: SystemsRuntime.put_env(:salix_store, :s3_backend, old_s3)
+
+      if is_nil(old_llm),
+        do: SystemsRuntime.delete_env(:salix_agent, :llm),
+        else: SystemsRuntime.put_env(:salix_agent, :llm, old_llm)
     end)
 
     tenant = SalixAgent.TestSupport.new_tenant_id()

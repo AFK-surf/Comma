@@ -168,6 +168,8 @@ pub enum NoticeTone {
   NoticeInfo
   NoticeDone
   NoticeFailed
+  // (`toast.warning`: what is shown may be out of date)
+  NoticeWarning
 }
 
 ///|
@@ -187,6 +189,8 @@ pub struct Notice {
   said : String
   said_args : Array[(String, String)]
   actions : Array[(String, AppAction)]
+  // (the indexes of its buttons drawn tertiary: ToastAction `hierarchy: "tertiary-gray"`)
+  tertiary : Array[Int]
   key : String
   stays : Bool
 }
@@ -341,6 +345,8 @@ pub enum SurfaceAct {
   JoinPersonalMeeting(String, String)
   // Ask the personal meeting bot to leave an active meeting (meeting_id).
   LeavePersonalMeeting(String)
+  // The failed meeting the recorder shows put away (meeting_id): `personalMeetings.dismissFailed`.
+  DismissFailedMeeting(String)
   // A card's main action done (its id, what was done, its title): said in the settled note.
   SettleDeck(String, SettleKind, String)
   // A Task's Mark as done (its id): its review accepted on the server; the core's answer (accepted, else refused).
@@ -443,6 +449,8 @@ pub enum SurfaceFx {
   LocalDriveRemoveSpace(String)
   LocalDriveSetView(String, DriveVersionPolicy)
   LocalDriveRestart
+  // This device's node named by the zone its enrollment got (`synchronicity.setDomain`): set, the daemon restarted.
+  LocalDriveSetDomain(String)
 }
 
 ///|
@@ -483,6 +491,11 @@ pub struct SurfaceState {
   // `toast.dismiss(id)`).
   notices_gone : signals::Signal[Array[String]]
   mut sent_backfill_suppressed : Array[String]
+  // The waiting requests the arrivals are judged against (`request_arrivals`): the workspace's, None before its first
+  // read.
+  mut request_arrivals_seen : Option[(String, Array[String])]
+  // The last Requests change's result said (`SettingsFeed.request_results`' id).
+  mut request_seen : Int
   // What the Router chat's composer is to hold (one more `serial` each time), taken once.
   draft : signals::Signal[(Int, String)]
   // The draft's serial whose arrival the composer marks (New app's request): its wave played once, the caret at its end.
@@ -549,6 +562,8 @@ pub fn SurfaceState::new() -> SurfaceState {
     notice_queue: signals::signal([]),
     notices_gone: signals::signal([]),
     sent_backfill_suppressed: [],
+    request_arrivals_seen: None,
+    request_seen: 0,
     draft: signals::signal((0, "")),
     glint: signals::signal(0),
     app_run_link: signals::signal(None),
@@ -665,8 +680,8 @@ pub fn task_link(scheme : String, id : String) -> String {
 
 ///|
 /// A notice said now.
-pub fn AppModel::say(self : AppModel, title : String, detail~ : String = "", tone~ : NoticeTone = NoticeTone::NoticeInfo, title_zh~ : String = "", said~ : String = "", said_args~ : Array[(String, String)] = [], actions~ : Array[(String, AppAction)] = [], key~ : String = "", stays~ : Bool = false) -> Unit {
-  let n = Notice::{ serial: self.ui.next(), title, title_zh, detail, tone, said, said_args, actions, key, stays }
+pub fn AppModel::say(self : AppModel, title : String, detail~ : String = "", tone~ : NoticeTone = NoticeTone::NoticeInfo, title_zh~ : String = "", said~ : String = "", said_args~ : Array[(String, String)] = [], actions~ : Array[(String, AppAction)] = [], tertiary~ : Array[Int] = [], key~ : String = "", stays~ : Bool = false) -> Unit {
+  let n = Notice::{ serial: self.ui.next(), title, title_zh, detail, tone, said, said_args, actions, tertiary, key, stays }
   self.ui.notice.set(Some(n))
   let q = signals::untracked(fn() { self.ui.notice_queue.get() }).copy()
   q.push(n)
@@ -681,6 +696,29 @@ pub fn AppModel::say(self : AppModel, title : String, detail~ : String = "", ton
   } else {
     self.ui.notice_queue.set(q)
   }
+}
+
+///|
+/// The toast key of the shown conversation's sync warning.
+pub let chat_sync_warning_key : String = "chat-sync-warning"
+
+///|
+/// The shown conversation's sync warning (`thread`: "home" or a conversation's id; `kind`: "suspect-empty", "stale",
+/// "" none) as a warning toast that stays with Retry now, said again in place, let go when "" (ConversationView.tsx
+/// `syncWarning`, `chat_suspect_empty`, `chat_stale`, `chat_retry_sync`).
+pub fn AppModel::chat_sync_warning(self : AppModel, thread : String, kind : String) -> Unit {
+  if kind == "" {
+    self.unsay(chat_sync_warning_key)
+    return
+  }
+  self.say(
+    "",
+    said=if kind == "suspect-empty" { "chat_suspect_empty" } else { "chat_stale" },
+    tone=NoticeTone::NoticeWarning,
+    actions=[("chat_retry_sync", AppAction::More(MoreAct::Do(MoreCmd::RetryChatSync(thread))))],
+    key=chat_sync_warning_key,
+    stays=true,
+  )
 }
 
 ///|
@@ -1110,7 +1148,7 @@ pub fn SurfaceAct::local_drive_write(self : SurfaceAct) -> Bool {
 fn AppModel::surface(self : AppModel, a : SurfaceAct) -> Array[Effect] {
   let none : Array[Effect] = []
   let ui = self.ui
-  if a.local_drive_write() && signals::untracked(fn() { self.workspace_team.get() }) {
+  if a.local_drive_write() && !signals::untracked(fn() { self.workspace_local_drive.get() }) {
     return none
   }
   match a {
@@ -1382,6 +1420,7 @@ fn AppModel::surface(self : AppModel, a : SurfaceAct) -> Array[Effect] {
         none
       }
     }
+    SurfaceAct::DismissFailedMeeting(meeting_id) => if meeting_id != "" { [Effect::DismissFailedMeeting(meeting_id)] } else { none }
     SurfaceAct::DismissDeck(id, title) => {
       let (key, src_id, src_url) = match self.find_routine(id) {
         Some(it) => (dismiss_key_of(it), it.source_id, it.source_url)
@@ -1618,14 +1657,14 @@ fn AppModel::surface(self : AppModel, a : SurfaceAct) -> Array[Effect] {
       // (this workspace's snoozes, as this device keeps them)
       self.read_snoozes()
       match self.more.pending_task_link {
-        Some((want_ws, group, task, requested)) =>
+        Some((l, requested)) => {
+          let want_ws = match l {
+            AppLink::LinkTask(w, _, _) | AppLink::LinkInbox(w, _, _) => w
+            _ => current
+          }
           if want_ws == current {
             self.more.pending_task_link = None
-            self.go(Route::Tasks(signals::untracked(fn() { self.tasks_view.get() }), None, Some(task)))
-            if group != "" {
-              return [Effect::More(MoreCmd::OpenTaskIn(group, task))]
-            }
-            none
+            self.open_task_link(l)
           } else {
             let mut has_ws = false
             for item in ws {
@@ -1638,12 +1677,13 @@ fn AppModel::surface(self : AppModel, a : SurfaceAct) -> Array[Effect] {
               self.more.pending_task_link = None
               none
             } else if !requested {
-              self.more.pending_task_link = Some((want_ws, group, task, true))
+              self.more.pending_task_link = Some((l, true))
               [Effect::Surface(SurfaceFx::SelectWorkspace(want_ws))]
             } else {
               none
             }
           }
+        }
         None => none
       }
     }
@@ -1661,8 +1701,8 @@ fn AppModel::surface(self : AppModel, a : SurfaceAct) -> Array[Effect] {
     SurfaceAct::DriveLocalUpdated(state) => {
       let (spaces, files) = match self.local_drive_said.v { Some((_, sp, fl)) => (sp, fl); None => ([], []) }
       self.local_drive_said.v = Some((state, spaces, files))
-      // (a Team Workspace's Drive has no node: drive/index.ts:278-281 `status: "off"`)
-      let shown = if signals::untracked(fn() { self.workspace_team.get() }) { drive_local_off() } else { state }
+      // (a workspace that may not use this computer's Drive has no node: drive/index.ts:278-281 `status: "off"`)
+      let shown = if signals::untracked(fn() { self.workspace_local_drive.get() }) { state } else { drive_local_off() }
       if signals::untracked(fn() { ui.drive_local.get() }) != shown {
         ui.drive_local.set(shown)
       }
@@ -1702,7 +1742,14 @@ fn AppModel::surface(self : AppModel, a : SurfaceAct) -> Array[Effect] {
       ui.drive_local.set(DriveLocalState::{ ..cur, origin_device_id: origin, version_policy: policy })
       [Effect::Surface(SurfaceFx::LocalDriveSetView(origin, policy))]
     }
-    SurfaceAct::DriveLocalRestart => [Effect::Surface(SurfaceFx::LocalDriveRestart)]
+    // (Drive's Try again, the core's `drive.restart`: starting at once, the host bringing the node up)
+    SurfaceAct::DriveLocalRestart => {
+      let cur = signals::untracked(fn() { ui.drive_local.get() })
+      if cur.is_active() {
+        ui.drive_local.set(DriveLocalState::{ ..cur, node: DriveNodeStatus::NodeStarting })
+      }
+      [Effect::Surface(SurfaceFx::LocalDriveRestart)]
+    }
   }
 }
 

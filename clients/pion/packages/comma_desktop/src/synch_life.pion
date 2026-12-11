@@ -1,0 +1,613 @@
+// The local Drive node's life (`SynchLife`), without IO: as Electron's Main runs it
+// (apps/electron/src/main/modules/synchronicity/index.ts `start`, `ensureStarted`, `restart`, `close`, `#start`,
+// `#startDaemon`, `#settleIdentity`, `#finishStart`) and as the core's Drive worker keeps it while Drive is shown
+// (packages/core/src/drive/index.ts `#show`, `#restartAgain`, `#keep`, `#loadNode`).
+//
+// - Started once, by the instance that owns the window (`Start`): `synch init` for a data directory without
+//   `synchronicity.db`, `daemon status` (5 s) and, unless the daemon runs, `daemon start` within 130 s in all, again
+//   100 ms on only while another daemon still holds the data directory; then the node's name, then the default folder
+//   published, then ready. Any failure is `error` with why; nothing throws.
+// - A node its zone has not named yet waits in `starting`: the daemon is asked to look again at once and every 5 s,
+//   Drive shown or not; after 5 minutes it is `error`.
+// - While Drive is shown: the node read at once, every 1.5 s while it starts and every 20 s while it is ready. A node
+//   whose start failed (`error`) is started again (without stopping a live daemon) when Drive is shown or read again
+//   (`drive.refresh`), and again after 5, 10, 20 and 40 s: five times at most each time. Drive not shown, a node that
+//   could not start is started again all the same, on the same backoff and count (`heal`): only what Drive shows
+//   waits for it to be shown.
+// - A daemon `daemon status` said runs, gone at the next ask (`synch id`: nothing listening: the previous app's,
+//   ending as this one starts), is started again at once, once (`SYNCH_GONE_STARTS`), within the start's 130 s.
+// - Closed once: whatever runs given up, then `daemon stop` (20 s), only by the instance that started it.
+//
+// The synch worker (synchronicity_host.pion `synch_run_loop`) gives it its IO as `SynchPorts` and wakes it at
+// `SynchLife::next_due` on its own clock: never on the window's frames.
+
+///|
+pub let SYNCH_STATUS_TIMEOUT_MS : Int64 = 5000L
+
+///|
+/// `synch daemon start` waits up to 120 s for its daemon; Main gives it that and a margin, all its tries together.
+pub let SYNCH_START_TIMEOUT_MS : Int64 = 130000L
+
+///|
+pub let SYNCH_START_RETRY_MS : Int64 = 100L
+
+///|
+pub let SYNCH_STOP_TIMEOUT_MS : Int64 = 20000L
+
+///|
+/// How often a daemon `daemon status` said runs and that was gone at the next ask is started again within one start.
+pub let SYNCH_GONE_STARTS : Int = 1
+
+///|
+/// What `synch` says when no daemon answers on the data directory (`synch id`, `daemon status`): the daemon is not
+/// there now.
+pub fn synch_not_listening(detail : String) -> Bool {
+  detail.contains("no daemon is running") || detail.contains("nothing is listening")
+}
+
+///|
+/// How often a node waiting for its zone to name it is asked again.
+pub let SYNCH_NAME_RECHECK_MS : Int64 = 5000L
+
+///|
+/// How long a node may wait for its zone before it is reported failed.
+pub let SYNCH_NAME_WAIT_MS : Int64 = 300000L
+
+///|
+pub let DRIVE_NODE_POLL_MS : Int64 = 1500L
+
+///|
+pub let DRIVE_NODE_REFRESH_MS : Int64 = 20000L
+
+///|
+/// Restarts of a node that could not start, each time Drive is shown or read again.
+pub let DRIVE_NODE_RESTARTS : Int = 5
+
+///|
+/// The wait before the first restart again; it doubles for each one after.
+pub let DRIVE_NODE_RESTART_BACKOFF_MS : Int64 = 5000L
+
+///|
+/// One `synch` command run to its end: its exit code (-1: it could not run, or was killed), what it printed, and
+/// whether its deadline ended it or the app's close gave it up.
+#derive(Eq, Debug)
+pub struct SynchRun {
+  code : Int
+  out : String
+  err : String
+  timed_out : Bool
+  aborted : Bool
+}
+
+///|
+/// What it said: its standard error, else its standard output (`stderr.trim() || stdout.trim()`).
+pub fn SynchRun::detail(self : SynchRun) -> String {
+  let e = self.err.trim().to_string()
+  if e != "" { e } else { self.out.trim().to_string() }
+}
+
+///|
+/// The node's IO, given by the synch worker (or a test).
+pub struct SynchPorts {
+  // (`synch <args>` with a deadline (0: none); `abortable`: given up as soon as the app closes)
+  run : (Array[String], Int64, Bool) -> SynchRun
+  now : () -> Int64
+  sleep : (Int64) -> Unit
+  // (why there is no `synch` to run; "" when there is one)
+  missing : () -> String
+  // (the data directory made; whether it holds `synchronicity.db`)
+  prepare : () -> Bool
+  // (`synch id`: the origin and the zone it waits to be named by)
+  identity : () -> Result[(String, String), String]
+  // (`synch domain refresh`)
+  domain_refresh : () -> Result[Unit, String]
+  // (the default folder published: `#ensureDefaultSource`)
+  publish_default : () -> Result[Unit, String]
+  // (what Drive shows of the node: its status and why)
+  show : (String, String) -> Unit
+  // (a ready node's spaces and files read; what Drive shows after: "ready", "starting" or "error")
+  list : () -> String
+  // (what Drive shows handed to the window)
+  emit : () -> Unit
+  // (the app is closing)
+  aborted : () -> Bool
+  log : (String) -> Unit
+}
+
+///|
+pub struct SynchLife {
+  // Main's status of the node: "unavailable" | "starting" | "ready" | "error", and why.
+  mut status : String
+  mut reason : String
+  // (this instance started the node: only it stops it)
+  mut started : Bool
+  mut closed : Bool
+  // (waiting for the zone to name the node: since when, and when it is asked again; 0: not)
+  mut waiting_since : Int64
+  mut name_due : Int64
+  // (the core's Drive worker: Drive shown, its restarts, a restart due at the next read, its next read)
+  mut shown : Bool
+  mut restarts : Int
+  mut restart_due : Bool
+  mut keep_due : Int64
+  mut keep_backoff : Bool
+  // (the last name asked found nothing listening: the daemon that answered `daemon status` is gone)
+  mut id_gone : Bool
+}
+
+///|
+pub fn SynchLife::new() -> SynchLife {
+  SynchLife::{
+    status: "unavailable",
+    reason: "",
+    started: false,
+    closed: false,
+    waiting_since: 0L,
+    name_due: 0L,
+    shown: false,
+    restarts: 0,
+    restart_due: false,
+    keep_due: 0L,
+    keep_backoff: false,
+    id_gone: false,
+  }
+}
+
+///|
+/// When the worker must wake for it (0: only for a command).
+pub fn SynchLife::next_due(self : SynchLife) -> Int64 {
+  if self.name_due == 0L {
+    self.keep_due
+  } else if self.keep_due == 0L || self.name_due < self.keep_due {
+    self.name_due
+  } else {
+    self.keep_due
+  }
+}
+
+///|
+/// `Start` from the instance that owns the window: the node brought up, and what Drive shows of it.
+pub fn SynchLife::boot(self : SynchLife, p : SynchPorts) -> Unit {
+  if self.closed || self.started {
+    return
+  }
+  self.started = true
+  self.start(p, false)
+  self.refresh(p)
+}
+
+///|
+/// Brings a failed or exited node up without stopping a live daemon (`ensureStarted`): a ready node whose daemon
+/// answers is left alone, and one whose status probe times out too.
+pub fn SynchLife::ensure_started(self : SynchLife, p : SynchPorts) -> Unit {
+  if self.closed || !self.started {
+    return
+  }
+  if self.status == "ready" {
+    if (p.missing)() != "" {
+      return
+    }
+    let s = (p.run)(["daemon", "status"], SYNCH_STATUS_TIMEOUT_MS, true)
+    if s.aborted || s.timed_out || s.code == 0 {
+      return
+    }
+  }
+  self.stop_waiting()
+  self.status = "unavailable"
+  self.reason = ""
+  self.start(p, false)
+}
+
+///|
+/// Brings the node down and up again (`restart`): the way out of an `error` a person takes.
+pub fn SynchLife::restart(self : SynchLife, p : SynchPorts) -> Unit {
+  if self.closed || !self.started {
+    return
+  }
+  if (p.missing)() == "" {
+    // (a daemon that was never up has nothing to stop)
+    let _ = (p.run)(["daemon", "stop"], SYNCH_STOP_TIMEOUT_MS, true)
+    if (p.aborted)() {
+      return
+    }
+  }
+  self.stop_waiting()
+  self.status = "unavailable"
+  self.reason = ""
+  self.start(p, true)
+}
+
+///|
+/// The node named by `zone` (`setDomain`: its enrollment's answer): the zone set (`synch domain set`, read by the
+/// daemon only as it starts), then the daemon stopped and, once it is (or none was running), started again, the node
+/// waiting for its name as any start does (`#stopDaemon`). A zone that could not be set, or a daemon that would not
+/// stop, leaves the node as it runs, the reason logged.
+pub fn SynchLife::set_domain(self : SynchLife, p : SynchPorts, zone : String) -> Unit {
+  if self.closed || !self.started || zone == "" || (p.missing)() != "" {
+    return
+  }
+  let r = (p.run)(["domain", "set", zone], SYNCH_STATUS_TIMEOUT_MS, true)
+  if r.aborted {
+    return
+  }
+  if r.code != 0 || r.timed_out {
+    (p.log)("synchronicity domain set failed: " + (if r.timed_out { "timed out" } else { r.detail() }))
+    return
+  }
+  let s = (p.run)(["daemon", "stop"], SYNCH_STOP_TIMEOUT_MS, true)
+  if s.aborted || (p.aborted)() {
+    return
+  }
+  if s.timed_out || (s.code != 0 && !s.detail().contains("no daemon is running for")) {
+    (p.log)("synchronicity domain set: " + (if s.timed_out { "synch daemon stop timed out" } else { "synch daemon stop exited with \{s.code}: " + s.detail() }))
+    return
+  }
+  self.stop_waiting()
+  self.status = "unavailable"
+  self.reason = ""
+  self.start(p, true)
+}
+
+///|
+/// The app closes (`close`): nothing more starts, a node waiting for its name stops waiting, and the daemon this
+/// instance started is stopped (20 s at most; one that is not running is fine).
+pub fn SynchLife::close(self : SynchLife, p : SynchPorts) -> Unit {
+  if self.closed {
+    return
+  }
+  self.closed = true
+  self.stop_waiting()
+  self.shown = false
+  self.keep_due = 0L
+  self.status = "unavailable"
+  self.reason = ""
+  if !self.started || (p.missing)() != "" {
+    return
+  }
+  let r = (p.run)(["daemon", "stop"], SYNCH_STOP_TIMEOUT_MS, false)
+  if r.timed_out {
+    (p.log)("synchronicity daemon stop failed: synch daemon stop timed out")
+  } else if r.code != 0 && !r.detail().contains("no daemon is running for") {
+    (p.log)("synchronicity daemon stop failed: synch daemon stop exited with \{r.code}: " + r.detail())
+  }
+}
+
+///|
+/// Drive shown (`#show`: the node read now, five restarts again) or no longer (its reads and restarts stop; a node
+/// waiting for its name goes on waiting).
+pub fn SynchLife::seen(self : SynchLife, p : SynchPorts, on : Bool) -> Unit {
+  if self.closed || on == self.shown {
+    return
+  }
+  self.shown = on
+  self.keep_due = 0L
+  self.keep_backoff = false
+  if on {
+    self.restart_again()
+    self.load(p)
+  } else {
+    self.restart_due = false
+    // (a node that could not start goes on being started again unseen)
+    self.heal_later(p)
+  }
+}
+
+///|
+/// Drive read again (`drive.refresh`: back to the front, or asked): five restarts again, the node read now.
+pub fn SynchLife::front(self : SynchLife, p : SynchPorts) -> Unit {
+  // (Drive not shown: nothing read, and the restarts left unseen are not given more)
+  if self.closed || !self.shown {
+    return
+  }
+  self.restart_again()
+  self.load(p)
+}
+
+///|
+/// The worker woke at `next_due`: the name asked again, Drive's read, or both.
+pub fn SynchLife::tick(self : SynchLife, p : SynchPorts) -> Unit {
+  if self.closed {
+    return
+  }
+  let now = (p.now)()
+  if self.name_due != 0L && now >= self.name_due {
+    self.name_due = 0L
+    // (a restart since this was armed owns the node now)
+    if self.waiting_since != 0L && self.status == "starting" {
+      match self.finish_start(p) {
+        Ok(_) => ()
+        Err(e) => self.fail(p, e)
+      }
+      if !self.shown {
+        self.refresh(p)
+      }
+    }
+  }
+  if self.keep_due != 0L && now >= self.keep_due {
+    if self.keep_backoff {
+      self.restart_due = true
+    }
+    self.load(p)
+  }
+}
+
+// ---- Main's start
+
+fn SynchLife::start(self : SynchLife, p : SynchPorts, force : Bool) -> Unit {
+  if self.closed {
+    return
+  }
+  let missing = (p.missing)()
+  if missing != "" {
+    self.status = "unavailable"
+    self.reason = missing
+    return
+  }
+  self.status = "starting"
+  self.reason = ""
+  match self.start_steps(p, force) {
+    Ok(_) => ()
+    Err(e) => self.fail(p, e)
+  }
+}
+
+fn SynchLife::start_steps(self : SynchLife, p : SynchPorts, force : Bool) -> Result[Unit, String] {
+  if !(p.prepare)() {
+    let init = (p.run)(["init"], 0L, true)
+    if init.aborted {
+      return Err("closed")
+    }
+    if init.code != 0 {
+      return Err("synch init exited with \{init.code}: " + init.detail())
+    }
+  }
+  let mut ran = match self.start_daemon(p, force) {
+    Ok(r) => r
+    Err(e) => return Err(e)
+  }
+  let mut again = 0
+  while true {
+    self.id_gone = false
+    match self.finish_start(p) {
+      Ok(_) => return Ok(())
+      // (`daemon status` said one runs, and the next ask found nothing listening: that daemon is gone (the previous
+      // app's, ending as this one started); this one starts its own, once, the previous one's lock waited out as any)
+      Err(e) if !ran && self.id_gone && again < SYNCH_GONE_STARTS => {
+        again = again + 1
+        (p.log)("synchronicity: the daemon that answered was gone at the next ask; starting one (" + e + ")")
+        ran = match self.start_daemon(p, true) {
+          Ok(r) => r
+          Err(e2) => return Err(e2)
+        }
+      }
+      Err(e) => return Err(e)
+    }
+  }
+  Ok(())
+}
+
+// (`#startDaemon`: a running daemon is used; a launch the previous daemon still blocks is tried again)
+// (Ok(true): this start ran `daemon start` and it answered; Ok(false): `daemon status` said one runs, used as it is)
+fn SynchLife::start_daemon(self : SynchLife, p : SynchPorts, force : Bool) -> Result[Bool, String] {
+  if !force {
+    let s = (p.run)(["daemon", "status"], SYNCH_STATUS_TIMEOUT_MS, true)
+    if s.aborted {
+      return Err("closed")
+    }
+    if s.timed_out {
+      return Err("synch daemon status timed out")
+    }
+    if s.code == 0 {
+      return Ok(false)
+    }
+  }
+  let deadline = (p.now)() + SYNCH_START_TIMEOUT_MS
+  while true {
+    if (p.aborted)() || self.closed {
+      return Err("closed")
+    }
+    let remaining = deadline - (p.now)()
+    if remaining <= 0L {
+      return Err("synch daemon start timed out")
+    }
+    let r = (p.run)(["daemon", "start"], remaining, true)
+    if r.aborted {
+      return Err("closed")
+    }
+    if r.timed_out {
+      return Err("synch daemon start timed out")
+    }
+    if r.code == 0 {
+      return Ok(true)
+    }
+    let detail = r.detail()
+    if !synch_lifecycle_busy(detail) || (p.now)() >= deadline {
+      return Err("synch daemon start exited with \{r.code}: " + detail)
+    }
+    let left = deadline - (p.now)()
+    (p.sleep)(if left < SYNCH_START_RETRY_MS { left } else { SYNCH_START_RETRY_MS })
+  }
+  Err("synch daemon start timed out")
+}
+
+///|
+/// The words `synch` gives while another daemon (or a CAS migration) still holds the data directory
+/// (`/another daemon or CAS migration owns this data directory/i`).
+pub fn synch_lifecycle_busy(detail : String) -> Bool {
+  detail.contains("another daemon or CAS migration owns this data directory") ||
+  detail.contains("another daemon or cas migration owns this data directory") ||
+  detail.contains("Another daemon or CAS migration owns this data directory")
+}
+
+// (`#finishStart`: the default folder is published and the node ready once the node has a name; until then it waits)
+fn SynchLife::finish_start(self : SynchLife, p : SynchPorts) -> Result[Unit, String] {
+  match self.settle_identity(p) {
+    Ok(true) => ()
+    Ok(false) => return Ok(())
+    Err(e) => return Err(e)
+  }
+  match (p.publish_default)() {
+    Ok(_) => ()
+    Err(e) => return Err(e)
+  }
+  if (p.aborted)() || self.closed {
+    return Err("closed")
+  }
+  self.status = "ready"
+  self.reason = ""
+  Ok(())
+}
+
+// (`#settleIdentity`: false while the zone has not named the node)
+fn SynchLife::settle_identity(self : SynchLife, p : SynchPorts) -> Result[Bool, String] {
+  let (origin, waiting_on) = match (p.identity)() {
+    Ok(x) => x
+    Err(e) => {
+      self.id_gone = synch_not_listening(e)
+      return Err(e)
+    }
+  }
+  if (p.aborted)() || self.closed {
+    return Err("closed")
+  }
+  if waiting_on == "" {
+    self.stop_waiting()
+    if origin == "" {
+      return Err("synch id did not report this device's origin")
+    }
+    return Ok(true)
+  }
+  let now = (p.now)()
+  if self.waiting_since == 0L {
+    self.waiting_since = now
+  }
+  if now - self.waiting_since >= SYNCH_NAME_WAIT_MS {
+    self.stop_waiting()
+    return Err(
+      waiting_on + " has not named this device after \{SYNCH_NAME_WAIT_MS / 60000L} minutes. " +
+      "Its enrollment record may be missing; try again, or re-enroll this device.",
+    )
+  }
+  self.status = "starting"
+  self.reason = "Waiting for " + waiting_on + " to name this device."
+  match (p.domain_refresh)() {
+    Ok(_) => ()
+    Err(e) => (p.log)("synchronicity domain refresh failed: " + e)
+  }
+  self.name_due = (p.now)() + SYNCH_NAME_RECHECK_MS
+  Ok(false)
+}
+
+fn SynchLife::stop_waiting(self : SynchLife) -> Unit {
+  self.waiting_since = 0L
+  self.name_due = 0L
+}
+
+// (`#reportFailure`: what could not start says why; nothing after the close)
+fn SynchLife::fail(self : SynchLife, p : SynchPorts, why : String) -> Unit {
+  if self.closed || (p.aborted)() {
+    return
+  }
+  self.status = "error"
+  self.reason = why
+  (p.log)("synchronicity node failed to start: " + why)
+  self.heal_later(p)
+}
+
+// (Drive not shown: a node that could not start started again after the backoff, as Drive shown would, the restarts
+// counted the same; shown, its reads do it (`load`))
+fn SynchLife::heal_later(self : SynchLife, p : SynchPorts) -> Unit {
+  if self.shown || self.closed || !self.started || self.status != "error" || self.restarts >= DRIVE_NODE_RESTARTS {
+    return
+  }
+  let mut wait = DRIVE_NODE_RESTART_BACKOFF_MS
+  for _i in 0..<self.restarts {
+    wait = wait * 2L
+  }
+  self.keep_due = (p.now)() + wait
+  self.keep_backoff = true
+}
+
+// (the backoff come, Drive not shown: started again without stopping a live daemon; nothing shown)
+fn SynchLife::heal(self : SynchLife, p : SynchPorts) -> Unit {
+  self.keep_due = 0L
+  self.keep_backoff = false
+  if self.closed || self.status != "error" || !self.restart_due || self.restarts >= DRIVE_NODE_RESTARTS {
+    return
+  }
+  self.restart_due = false
+  self.restarts = self.restarts + 1
+  (p.log)("synchronicity: starting the node again (Drive not shown; try " + self.restarts.to_string() + " of " + DRIVE_NODE_RESTARTS.to_string() + ")")
+  self.ensure_started(p)
+  // (what Drive will show when it is opened: the node as it is now, the earlier error let go; nothing listed unseen)
+  if !self.closed {
+    (p.show)(self.status, self.reason)
+    (p.emit)()
+  }
+}
+
+// ---- the core's Drive worker
+
+fn SynchLife::restart_again(self : SynchLife) -> Unit {
+  self.restarts = 0
+  self.restart_due = true
+}
+
+// (what Drive shows of the node after a change of Main's status: a ready node's listing read, else its status)
+fn SynchLife::refresh(self : SynchLife, p : SynchPorts) -> Unit {
+  if self.closed {
+    return
+  }
+  if self.status == "ready" {
+    let _ = (p.list)()
+  } else {
+    (p.show)(self.status, self.reason)
+  }
+  (p.emit)()
+}
+
+// (`#loadNode` and the wait after it: a node that could not start is started again; one starting read again in 1.5 s;
+// one ready in 20 s; one still failing after the backoff, five times at most)
+fn SynchLife::load(self : SynchLife, p : SynchPorts) -> Unit {
+  if self.closed {
+    return
+  }
+  if !self.shown {
+    self.heal(p)
+    return
+  }
+  self.keep_due = 0L
+  self.keep_backoff = false
+  let mut shows = ""
+  if self.status == "error" && self.restart_due && self.restarts < DRIVE_NODE_RESTARTS {
+    self.restart_due = false
+    self.restarts = self.restarts + 1
+    (p.show)("starting", "")
+    (p.emit)()
+    self.ensure_started(p)
+    if self.closed {
+      return
+    }
+    shows = "starting"
+  } else if self.status == "ready" {
+    shows = (p.list)()
+    (p.emit)()
+  } else {
+    (p.show)(self.status, self.reason)
+    (p.emit)()
+    shows = self.status
+  }
+  let now = (p.now)()
+  if shows == "starting" {
+    self.keep_due = now + DRIVE_NODE_POLL_MS
+  } else if shows == "ready" {
+    self.keep_due = now + DRIVE_NODE_REFRESH_MS
+  } else if self.status == "error" && self.restarts < DRIVE_NODE_RESTARTS {
+    let mut wait = DRIVE_NODE_RESTART_BACKOFF_MS
+    for _i in 1..<self.restarts {
+      wait = wait * 2L
+    }
+    self.keep_due = now + wait
+    self.keep_backoff = true
+  }
+}

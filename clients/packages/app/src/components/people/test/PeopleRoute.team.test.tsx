@@ -134,9 +134,7 @@ describe("PeopleRoute in team workspace", () => {
     expect(screen.getByTestId("people-route")).toBeInTheDocument();
     expect(screen.getByText("Li Wei")).toBeInTheDocument();
     expect(screen.getByText("Priya Raman")).toBeInTheDocument();
-    expect(screen.queryByTestId("people-team-colleagues")).toBeNull();
     expect(screen.queryByRole("button", { name: "Connect" })).toBeNull();
-    expect(screen.queryByRole("button", { name: "Invite by email" })).toBeNull();
   });
 
   it("blocks a colleague from their menu, and unblocks a blocked one", async () => {

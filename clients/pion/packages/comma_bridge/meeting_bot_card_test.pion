@@ -1,0 +1,202 @@
+// The cloud meeting bot's card in the recorder (MeetingRecorderHost.tsx `showCloudMeeting`, PersonalMeetingBotBar.tsx,
+// personal-meetings.ts `#selectFailedMeeting`, `dismissFailed`): the whole chain from the meetings' list the server
+// answers to what the window shows and what its buttons ask.
+
+let MB_PREFIX : String = "/v1/comma/groups/g_demo/personal-meetings"
+let MB_URL : String = "https://meet.google.com/abc-defg-hij"
+
+fn mb_meeting(id : String, status : String, extra~ : String = "") -> String {
+  "{\"meeting_id\":\"" + id + "\",\"status\":\"" + status + "\",\"meet_url\":\"" + MB_URL + "\",\"title\":\"Design review\"" + extra + "}"
+}
+
+// (signed in, the bot on, the settings read; the list answered with `rows`)
+fn mb_run(rows : Array[String]) -> (Run, ui::Tester) {
+  let hold = NtHold::{ on: false }
+  let r = nt_run(hold, [])
+  let m = r.b.model
+  let (t, _) = nt_window(r)
+  hold.on = true
+  m.more.abilities.set(["meeting"])
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("personalMeetingBotEnabled", "true"))))
+  // (the desktop's recorder follows the bot from sign-in on, more_host.pion `SyncCloudBot`)
+  r.app.host.cmd(comma_core::CoreCmd::Meeting(comma_core::MeetingCmd::SyncCloudBot))
+  let _ = r.app.host.respond("GET", MB_PREFIX + "/settings", 200, "{\"enabled\":true,\"revision\":1}")
+  mb_list(r, t, rows)
+  (r, t)
+}
+
+fn mb_list(r : Run, t : ui::Tester, rows : Array[String]) -> Unit {
+  let _ = r.app.host.respond("GET", MB_PREFIX + "?limit=20", 200, "{\"meetings\":[" + rows.join(",") + "]}")
+  r.b.sync()
+  t.run_shown(400.0)
+}
+
+// (a list read again: the recorder's sync asks it once more (as on a workspace switch))
+fn mb_again(r : Run, t : ui::Tester, rows : Array[String]) -> Unit {
+  r.app.host.cmd(comma_core::CoreCmd::Meeting(comma_core::MeetingCmd::SyncCloudBot))
+  let _ = r.app.host.respond("GET", MB_PREFIX + "/settings", 200, "{\"enabled\":true,\"revision\":1}")
+  r.b.sync()
+  debug_assert(r.app.host.respond("GET", MB_PREFIX + "?limit=20", 200, "{\"meetings\":[" + rows.join(",") + "]}"), "the list read again")
+  r.b.sync()
+  t.run_shown(400.0)
+}
+
+fn mb_secs(r : Run, ago_ms : Int64) -> String {
+  ((r.b.model.clock.get() - ago_ms) / 1000L).to_string()
+}
+
+fn mb_count(t : ui::Tester, label : String) -> Int {
+  t.all(view::Role::Button, label~).length()
+}
+
+test "meeting bot card: a bot in progress with no due meeting of its own shows in the recorder; one the reminder shows is the reminder's alone (showCloudMeeting)" {
+  let (r, t) = mb_run([mb_meeting("m1", "in_meeting")])
+  debug_assert(nt_drawn_has(t, comma_app::msg("personal_meeting_bot_status_in_meeting")) && mb_count(t, comma_app::msg("personal_meeting_bot_leave_action")) == 1, "in the recorder, with Leave")
+  debug_assert(nt_drawn_has(t, "Design review"), "the meeting's title")
+  nt_load_due_meeting(r, "ev", MB_URL)
+  r.b.sync()
+  t.run_shown(400.0)
+  debug_assert(mb_count(t, comma_app::msg("personal_meeting_bot_leave_action")) == 1, "the reminder's card alone: one Leave")
+  t.dispose()
+}
+
+// (a failed meeting as the list says it, ended `ago` ms before now; reason code and words as given)
+fn mb_failed(r : Run, id : String, ago : Int64, code~ : String = "admission_denied", words~ : String = "", task~ : String = "") -> String {
+  let ended = "\"ended_at\":" + mb_secs(r, ago)
+  let reason = ",\"reason_code\":\"" + code + "\"" + (if words != "" { ",\"error_reason\":\"" + words + "\"" } else { "" })
+  mb_meeting(id, "failed", extra="," + ended + reason + (if task != "" { ",\"task_id\":\"" + task + "\"" } else { "" }))
+}
+
+test "meeting bot card: an old failure first seen failed is not shown; one that failed within 10 minutes is, with no due meeting of its own, its reason said" {
+  let (r, t) = mb_run([])
+  mb_again(r, t, [mb_failed(r, "old", 3600000L)])
+  debug_assert(!nt_drawn_has(t, comma_app::msg("personal_meeting_bot_status_failed")), "a cold start's old failure: none")
+  mb_again(r, t, [mb_failed(r, "new", 60000L)])
+  debug_assert(nt_drawn_has(t, comma_app::msg("personal_meeting_bot_status_failed")) && nt_drawn_has(t, comma_app::msg("personal_meeting_bot_failed_admission_denied")), "a fresh failure, no calendar: shown with why")
+  t.dispose()
+}
+
+test "meeting bot card: a meeting seen in progress this run, then failed long ago, is shown; a bot in progress comes first" {
+  let (r, t) = mb_run([mb_meeting("m1", "in_meeting")])
+  mb_again(r, t, [mb_failed(r, "m1", 3600000L)])
+  debug_assert(nt_drawn_has(t, comma_app::msg("personal_meeting_bot_status_failed")), "seen in progress: shown however old")
+  mb_again(r, t, [mb_meeting("m2", "joining"), mb_failed(r, "m1", 3600000L)])
+  debug_assert(!nt_drawn_has(t, comma_app::msg("personal_meeting_bot_status_failed")) && nt_drawn_has(t, comma_app::msg("personal_meeting_bot_status_joining")), "one in progress: it, not the failure")
+  t.dispose()
+}
+
+test "meeting bot card: Retry, Record locally and View task all possible show Retry and Record locally alone; Record locally puts the failure away and starts this device's recording once; the close alone starts nothing, and a read again does not bring it back" {
+  let (r, t) = mb_run([])
+  mb_again(r, t, [mb_failed(r, "f1", 60000L, task="t-1")])
+  let retry = comma_app::msg("personal_meeting_bot_retry_action")
+  let local = comma_app::msg("personal_meeting_bot_record_locally_action")
+  let task = comma_app::msg("personal_meeting_bot_view_task")
+  debug_assert(mb_count(t, retry) == 1 && mb_count(t, local) == 1 && mb_count(t, task) == 0, "Retry + Record locally")
+  // (was: whether the recorder was recording, 1 or 0, which cannot tell one start from two; now each start command
+  // as the host receives it (`MoreCmd::RecordMeetingManual` on the shell, more_wire.pion), and whether the failure was
+  // already put away in the core when it came: the #7072 seat's review asked for the count and the order)
+  let started : Array[Bool] = []
+  r.b.on_shell(fn(e : comma_app_state::Effect) {
+    match e {
+      comma_app_state::Effect::More(comma_app_state::MoreCmd::RecordMeetingManual) => started.push(r.app.host.core.personal_meeting_failed() is None)
+      _ => ()
+    }
+  })
+  let starts = fn() { started.length() }
+  t.click(view::Role::Button, label=comma_app::msg("personal_meeting_bot_dismiss_action"))
+  r.b.sync()
+  t.run_shown(400.0)
+  debug_assert(!nt_drawn_has(t, comma_app::msg("personal_meeting_bot_status_failed")) && starts() == 0, "closed: gone, nothing started")
+  mb_again(r, t, [mb_failed(r, "f1", 60000L, task="t-1")])
+  debug_assert(!nt_drawn_has(t, comma_app::msg("personal_meeting_bot_status_failed")), "read again: still put away")
+  mb_again(r, t, [mb_failed(r, "f2", 30000L, task="t-2")])
+  t.click(view::Role::Button, label=local)
+  r.b.sync()
+  t.run_shown(400.0)
+  debug_assert(starts() == 1 && !nt_drawn_has(t, comma_app::msg("personal_meeting_bot_status_failed")), "Record locally: put away, one recording started")
+  debug_assert(started[0], "put away first, then the recording started")
+  t.dispose()
+}
+
+test "meeting bot card: no recording possible here shows View task beside Retry; no link, View task beside Record locally; Retry asks the bot again with its link and title, Retry held and spinning and Record locally held meanwhile" {
+  let (r, t) = mb_run([])
+  r.b.model.more.abilities.set([])
+  mb_again(r, t, [mb_failed(r, "f1", 60000L, task="t-1")])
+  let retry = comma_app::msg("personal_meeting_bot_retry_action")
+  let task = comma_app::msg("personal_meeting_bot_view_task")
+  debug_assert(mb_count(t, retry) == 1 && mb_count(t, task) == 1, "View task + Retry")
+  t.click(view::Role::Button, label=retry)
+  r.b.sync()
+  // (the bot switched on first where this device never did: `personalMeetings.join` as the reminder's)
+  let _ = r.app.host.respond("PUT", MB_PREFIX + "/settings", 200, "{\"enabled\":true,\"revision\":2}")
+  r.b.sync()
+  t.run_shown(200.0)
+  let mut body = ""
+  for w in r.app.host.waiting() {
+    if w.req.method == "POST" && w.req.path == MB_PREFIX + "/join" {
+      body = w.req.body.unwrap_or("")
+    }
+  }
+  let seen : Array[String] = []
+  for w in r.app.host.sent {
+    seen.push(w.req.method + " " + w.req.path)
+  }
+  debug_assert(body.contains(MB_URL) && body.contains("Design review"), "asked again with its link and title: " + body + " | " + seen.join(", "))
+  debug_assert(t.get(view::Role::Button, label=retry).disabled, "Retry held while it is out")
+  t.dispose()
+}
+
+test "meeting bot card: joining with no start said counts from when the card first saw it, on into the waiting room; 45 s on it says it can take a while; a failed read says it retries first" {
+  let (r, t) = mb_run([mb_meeting("m1", "joining")])
+  debug_assert(nt_drawn_has(t, "0:00"), "0:00")
+  t.run_shown(46000.0)
+  debug_assert(nt_drawn_has(t, comma_app::msg("personal_meeting_bot_joining_slow_hint")), "45 s on: the slow hint (clock \{r.b.model.clock.get()}, 0:4x shown \{nt_drawn_has(t, "0:4")})")
+  mb_again(r, t, [mb_meeting("m1", "waiting_room")])
+  t.run_shown(1200.0)
+  debug_assert(nt_drawn_has(t, comma_app::msg("personal_meeting_bot_status_waiting_room")) && nt_drawn_has(t, "0:4"), "waiting: still counting from the first sight")
+  // (the list not read: it retries, said before anything else)
+  r.app.host.cmd(comma_core::CoreCmd::Meeting(comma_core::MeetingCmd::SyncCloudBot))
+  let _ = r.app.host.respond("GET", MB_PREFIX + "/settings", 200, "{\"enabled\":true,\"revision\":1}")
+  let _ = r.app.host.respond("GET", MB_PREFIX + "?limit=20", 503, "{\"error\":{\"code\":\"unavailable\"}}")
+  r.b.sync()
+  t.run_shown(400.0)
+  debug_assert(nt_drawn_has(t, comma_app::msg("personal_meeting_bot_sync_retrying")), "it retries")
+  t.dispose()
+}
+
+test "meeting bot card: this device recording and a failed bot both shown, one above the other; recording while the reminder shows the bot in progress, the recorder keeps the recording alone (MeetingRecorderHost.tsx:198)" {
+  let (r, t) = mb_run([])
+  let m = r.b.model
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::StartManual(m.clock.get()))))
+  mb_again(r, t, [mb_failed(r, "f1", 60000L)])
+  debug_assert(t.query(view::Role::Button, label=comma_app::msg("ui_meeting_recorder_stop")).is_some() && nt_drawn_has(t, comma_app::msg("personal_meeting_bot_status_failed")), "both: the recording's Stop and the failure")
+  debug_assert(mb_count(t, comma_app::msg("personal_meeting_bot_record_locally_action")) == 0, "recording already: no Record locally")
+  // (a bot in progress the reminder shows, this device still recording another meeting: the recorder holds the
+  // recording alone)
+  nt_load_due_meeting(r, "ev", MB_URL)
+  mb_again(r, t, [mb_meeting("m2", "in_meeting")])
+  debug_assert(t.query(view::Role::Button, label=comma_app::msg("ui_meeting_recorder_stop")).is_some(), "the recording still in the recorder")
+  debug_assert(mb_count(t, comma_app::msg("personal_meeting_bot_leave_action")) == 1, "the bot once: the reminder's")
+  t.dispose()
+}
+
+// (the #7072 seat's probe: `canStart` read as it changes, as MeetingRecorderHost makes the card's actions each render)
+test "meeting bot card: a recording begun elsewhere turns the failure's Record locally into View task and Retry, and back when it ends" {
+  let (r, t) = mb_run([])
+  mb_again(r, t, [mb_failed(r, "f", 1000L, task="t1")])
+  let local = comma_app::msg("personal_meeting_bot_record_locally_action")
+  let task = comma_app::msg("personal_meeting_bot_view_task")
+  let retry = comma_app::msg("personal_meeting_bot_retry_action")
+  debug_assert(mb_count(t, local) == 1 && mb_count(t, task) == 0, "Retry and Record locally")
+  let m = r.b.model
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::StartManual(m.clock.get()))))
+  r.b.sync()
+  t.run_shown(400.0)
+  debug_assert(mb_count(t, local) == 0 && mb_count(t, task) == 1 && mb_count(t, retry) == 1, "recording: View task and Retry")
+  debug_assert(nt_drawn_has(t, comma_app::msg("personal_meeting_bot_status_failed")), "the failure's card stays")
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::Discard)))
+  r.b.sync()
+  t.run_shown(400.0)
+  debug_assert(mb_count(t, local) == 1 && mb_count(t, task) == 0, "ended: Record locally again")
+  t.dispose()
+}

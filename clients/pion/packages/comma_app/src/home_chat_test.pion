@@ -272,3 +272,30 @@ test "Chat cards journey: QuestionCard, OptionsCard, StagesCard, and RequestCard
   debug_assert(fx.contains(comma_app_state::Effect::AnswerCard("opt-1", "")), "options card skip emits empty AnswerCard")
   t.dispose()
 }
+
+// Old: a compose link's words replaced what Home's composer held. New: they go after it, a blank line between
+// (ConversationView.tsx's draft request), whether Home was shown or another page was; nothing is sent.
+test "a compose link's words go after what Home's composer holds, unsent" {
+  let m = comma_app_state::AppModel::new()
+  let fx = effects_of(m)
+  let t = page(m)
+  t.run_shown(300.0)
+  t.click(view::Role::TextField, label=msg("chat_composer_placeholder"))
+  t.type_text("oldnote")
+  t.run_shown(150.0)
+  m.act(comma_app_state::AppAction::OpenLink(comma_app_state::AppLink::LinkCompose("newnote")))
+  t.run_shown(300.0)
+  let shown = match t.query(view::Role::TextField, label=msg("chat_composer_placeholder")) { Some(f) => f.value; None => "" }
+  debug_assert(shown == "oldnote\n\nnewnote", "after what was typed: " + shown)
+  // (from another page: Home made again holds both)
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+  t.run_shown(300.0)
+  m.act(comma_app_state::AppAction::OpenLink(comma_app_state::AppLink::LinkCompose("third")))
+  t.run_shown(300.0)
+  let again = match t.query(view::Role::TextField, label=msg("chat_composer_placeholder")) { Some(f) => f.value; None => "" }
+  debug_assert(again == "oldnote\n\nnewnote\n\nthird", "from another page too: " + again)
+  for e in fx {
+    debug_assert(!(e is comma_app_state::Effect::SendMessage(_, _)), "nothing sent")
+  }
+  t.dispose()
+}

@@ -1,0 +1,78 @@
+// The desktop app's own settings, read for the settings import (the first half; the second: comma_core's
+// `legacy_settings_start`). On each launch of an inheriting build's main instance (main.pion, whatever the takeover
+// of this device's data came to), before any window, the Electron app's `app-preferences.json` is read where that app
+// left it, judged and mapped as the Electron app reads it (comma_app_state `legacy_settings`), and handed to the core as
+// a start entry (`comma_core::LEGACY_SETTINGS_ENTRY`). That file is never copied, changed or deleted: it is the
+// import's only copy, read again each launch until the core keeps its record that the import was done (after which the
+// core takes nothing from it).
+// Every read says one of three: there, surely not there, or cannot tell. The Electron app's directory not there, or
+// anything that cannot be told (a file that does not read, a kind that is neither): nothing handed on this launch, so
+// the core records nothing and the next launch tries again. An Electron app with no preferences file is one with every
+// default: nothing to add, handed on as such, recorded done. Logs say how many were found and which keys were left,
+// never a value. The desktop's own keys (the menu bar, AirDrop, the Notch, the lid) are not taken yet.
+
+import "comma_app_state"
+import "comma_protocol"
+import "hostapi"
+
+///|
+/// What one read found: the text there, surely nothing there, or cannot tell.
+pub enum LegacyRead {
+  There(String)
+  NotThere
+  CannotTell
+}
+
+///|
+/// A file read as one of the three (`ls_fs_kind`: "none" surely not there; a file that reads, there; anything else,
+/// or a file that does not read, cannot tell).
+pub fn legacy_read(path : String) -> LegacyRead {
+  let k = ls_fs_kind(path)
+  if k == "none" {
+    LegacyRead::NotThere
+  } else if k.starts_with("file:") {
+    match ls_fs_read_text(path) {
+      Some(t) => LegacyRead::There(t)
+      None => LegacyRead::CannotTell
+    }
+  } else {
+    LegacyRead::CannotTell
+  }
+}
+
+///|
+/// Whether `p` is an absolute path: `/…`, or on Windows `X:\…` or `\\…`.
+pub fn legacy_absolute(p : String) -> Bool {
+  if p.starts_with("/") || p.starts_with("\\\\") {
+    return true
+  }
+  p.length() > 2 && (p.view(1, 3).to_string() == ":\\" || p.view(1, 3).to_string() == ":/")
+}
+
+///|
+/// The import to hand the core (`Some`), or nothing this launch: only from a profile that is there (`legacy_profile`).
+/// `sep` the path separator; `log` where what it found is said (before the window: the window's early log, main.pion).
+pub fn legacy_settings_take(profile : LegacyProfile, sep : String, log~ : (String) -> Unit = fn(l : String) { hostapi::log(l) }) -> Option[String] {
+  let electron_dir = match profile {
+    LegacyProfile::ProfileThere(d) => d
+    _ => return None
+  }
+  let s = match legacy_read(electron_dir + sep + "app-preferences.json") {
+    LegacyRead::There(t) => comma_app_state::legacy_settings(t)
+    // (an Electron app that never wrote its preferences: every default, nothing to add)
+    LegacyRead::NotThere => comma_app_state::legacy_settings("")
+    LegacyRead::CannotTell => return None
+  }
+  let left : Array[String] = []
+  for k in s.skipped {
+    left.push(k)
+  }
+  for kv in s.desk {
+    left.push(kv.0)
+  }
+  log(
+    "settings import: " + (if s.valid { s.prefs.length().to_string() + " found" } else { "nothing to take" }) +
+    (if left.length() > 0 { ", left: " + left.join(", ") } else { "" }),
+  )
+  Some(comma_app_state::legacy_settings_staged(s))
+}

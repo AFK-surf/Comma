@@ -297,7 +297,7 @@ defmodule CommaWeb.FeishuProjectSignInTest do
     start_supervised!({Server, SystemsRuntime.Proc.self()})
 
     port =
-      SalixIM.TestSupport.BanditServer.start!(fn port -> {Bandit, plug: Plug, port: port} end)
+      SalixIM.TestSupport.BanditServer.start_plug!(Plug)
 
     base = "http://127.0.0.1:#{port}"
     :ok = Server.set(:base, base)

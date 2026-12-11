@@ -264,43 +264,32 @@ fn Core::load_more_inbox(self : Core) -> Unit {
     Some(w) => w
     None => return
   }
-  if self.live_request("GET", comma_protocol::task_list_path(w.group_id, Some(cursor)), None, LiveReq::InboxMore(w.id)) {
+  if self.live_request("GET", comma_protocol::task_list_path(w.group_id, Some(cursor)), None, LiveReq::InboxMore(w.id, cursor)) {
     self.live.inbox_more = true
     self.live.inbox_error = None
     self.bump_inbox()
   }
 }
 
-fn Core::on_inbox_more(self : Core, ws : String, v : json::Json) -> Unit {
+fn Core::on_inbox_more(self : Core, ws : String, cursor : String, v : json::Json) -> Unit {
   self.live.inbox_more = false
-  if self.current_workspace != Some(ws) {
-    return
-  }
-  match comma_protocol::decode_page(v, "$", comma_protocol::decode_task) {
-    Ok(page) => {
-      for t in page.data {
-        let mut known = false
-        for x in self.tasks.items {
-          if x.id == t.id && x.group_id == t.group_id {
-            known = true
-            break
-          }
-        }
-        if !known {
-          self.tasks.items.push(t)
+  if self.next_page_current(ws, cursor) {
+    match comma_protocol::decode_page(v, "$", comma_protocol::decode_task) {
+      Ok(page) => {
+        match self.append_task_page(page) {
+          Some(e) => self.live.inbox_error = Some(e)
+          None => self.ver_tasks = self.ver_tasks + 1
         }
       }
-      self.tasks.next_cursor = if page.has_more { page.next_cursor } else { None }
-      self.ver_tasks = self.ver_tasks + 1
+      Err(e) => self.live.inbox_error = Some("bad_response: " + e.to_string())
     }
-    Err(e) => self.live.inbox_error = Some("bad_response: " + e.to_string())
   }
   self.bump_inbox()
 }
 
-fn Core::on_inbox_more_error(self : Core, ws : String, e : comma_protocol::ApiError) -> Unit {
+fn Core::on_inbox_more_error(self : Core, ws : String, cursor : String, e : comma_protocol::ApiError) -> Unit {
   self.live.inbox_more = false
-  if self.current_workspace == Some(ws) {
+  if self.next_page_current(ws, cursor) {
     self.live.inbox_error = Some(e.code)
   }
   self.bump_inbox()

@@ -1475,6 +1475,45 @@ defmodule SalixIM.ConversationActor do
     {:reply, reply, state}
   end
 
+  # A desktop T/R proposal command (`SalixIM.MailInteraction.tr_apply/5`): one
+  # write of the owner's proposal (`proactive_tr`, never a Home matter), with
+  # no Home message and no Router wake.
+  defp handle_command({:mail_tr, owner_id, command}, _from, state) do
+    reply =
+      with {:ok, group} <- SalixIM.GroupDirectory.get_group(state.group_id),
+           {:ok, home} <- SalixIM.ConversationIds.group_router(group),
+           true <- home == state.conversation_id,
+           {:ok, previous, updated} <-
+             ConversationStore.update_with_previous(state.store_pid, fn current ->
+               SalixIM.MailInteraction.tr_apply(
+                 current,
+                 owner_id,
+                 command,
+                 now(),
+                 next_updated_at(current)
+               )
+             end) do
+        publish_conversation_status(state, updated)
+        key = command["key"]
+        prev_value = SalixIM.MailInteraction.tr_entries(previous)[key]
+        value = SalixIM.MailInteraction.tr_entries(updated)[key]
+
+        {:ok,
+         value
+         |> SalixIM.MailInteraction.public()
+         |> Map.put("key", key)
+         |> Map.put(
+           "transitioned",
+           SalixIM.MailInteraction.tr_command_changed?(prev_value, value, command)
+         )}
+      else
+        false -> {:error, :comma_home_required}
+        error -> error
+      end
+
+    {:reply, reply, state}
+  end
+
   defp handle_command({:desktop_meeting, owner_id, command, message}, _from, state) do
     {reply, state} = apply_desktop_meeting(state, owner_id, command, message)
     state = notify_conversation_change(state, reply, :upsert)
@@ -3582,8 +3621,7 @@ defmodule SalixIM.ConversationActor do
       "Send ONE brief closure update in Comma Home (via im_api.internal.send_message with connect_id \"internal\" and conversation_id set to evidence.home_conversation_id; never post to external source threads such as Slack, Feishu, or email) (1 to 3 short plain sentences, no headings or bullet lists) " <>
       "in the user's language retracting or closing the prior advice with only verified facts from " <>
       "resolution (never over-claim, e.g. TestFlight processing is not an App Store release), " <>
-      "citing verified links when helpful. If proactive.state reports app_active: false, also send " <>
-      "the same closure note to ready personal_targets. " <>
+      "citing verified links when helpful. Keep closure notes in Comma Home only (never forward to external personal IM targets). " <>
       "Do not treat this closure as permission for unrelated actions.\n"
   end
 
@@ -3743,7 +3781,9 @@ defmodule SalixIM.ConversationActor do
                eviction_opts
              )
            end) do
-      value = MailInteraction.entries(reserved)[command["key"]]
+      # `raw_entry/2`: a command a pre-split `proactive_root` row left pending
+      # finishes too.
+      value = MailInteraction.raw_entry(reserved, command["key"])
 
       if value["pending"] == nil do
         {{:ok, MailInteraction.public(value)}, state}
@@ -3813,8 +3853,7 @@ defmodule SalixIM.ConversationActor do
                  ConversationStore.update_with_previous(state.store_pid, fn current ->
                    entry =
                      current
-                     |> MailInteraction.entries()
-                     |> Map.get(command["key"])
+                     |> MailInteraction.raw_entry(command["key"])
                      |> Map.delete("pending")
                      |> then(fn map ->
                        if is_binary(home_message_id),
@@ -3837,7 +3876,7 @@ defmodule SalixIM.ConversationActor do
                    )
                  end) do
             publish_conversation_status(state, updated)
-            {:ok, MailInteraction.public(MailInteraction.entries(updated)[command["key"]])}
+            {:ok, MailInteraction.public(MailInteraction.raw_entry(updated, command["key"]))}
           end
 
         {reply, state}
@@ -5068,6 +5107,13 @@ defmodule SalixIM.ConversationActor do
            end),
          :ok <-
            SalixIM.CrossSwarmAskTask.settle(current, fn ->
+             ConversationStore.recent_hot_messages(
+               state.store_pid,
+               SalixIM.ChildTaskReport.message_window()
+             )
+           end),
+         :ok <-
+           SalixIM.GroupTriageTask.settle(current, fn ->
              ConversationStore.recent_hot_messages(
                state.store_pid,
                SalixIM.ChildTaskReport.message_window()
@@ -10107,6 +10153,13 @@ defmodule SalixIM.ConversationActor do
        do: delegator_opening_only(conversation, attrs, "a Dreaming run's Task")
 
   defp prepare_task_message_facts(
+         %{"kind" => "agent_task", "metadata" => %{"group_triage" => %{}}} = conversation,
+         %{"actor_type" => "agent", "role_label" => "delegator"},
+         attrs
+       ),
+       do: delegator_opening_only(conversation, attrs, "a group triage investigation's Task")
+
+  defp prepare_task_message_facts(
          %{"kind" => "agent_task"} = conversation,
          participant,
          attrs
@@ -10185,13 +10238,14 @@ defmodule SalixIM.ConversationActor do
 
   # A Task whose delegating Router receives nothing of it: a Collaborative
   # Task, the Task of a privacy chat (`SalixIM.PrivacyCftRouter`), a
-  # cross-Swarm ask's Task (`SalixIM.CrossSwarmAskTask`), or a Dreaming run's
-  # Task.
+  # cross-Swarm ask's Task (`SalixIM.CrossSwarmAskTask`), a Dreaming run's
+  # Task, or a group triage investigation's Task (`SalixIM.GroupTriageTask`).
   defp router_isolated_task?(conversation),
     do:
       collaboration_task?(conversation) or SalixIM.Conversations.privacy_task?(conversation) or
         SalixIM.Conversations.cross_swarm_ask_task?(conversation) or
-        SalixIM.Conversations.cxo_dreaming_task?(conversation)
+        SalixIM.Conversations.cxo_dreaming_task?(conversation) or
+        SalixIM.Conversations.group_triage_task?(conversation)
 
   # Once the Task is closed (done, cancelled, or archived), only the host takes
   # it up again: a member naming the Worker then stays context_only and never

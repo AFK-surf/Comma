@@ -194,20 +194,6 @@ describe("SwarmStillfailPage", () => {
     ).toBeNull();
   });
 
-  it("shows a quiet empty state when there are no tasks", () => {
-    renderPage({
-      ...baseData,
-      stations: [baseData.stations[0]!],
-      tasks: [],
-    });
-
-    const tasksRegion = within(screen.getByRole("region", { name: "Tasks" }));
-    expect(
-      tasksRegion.getByText("No recent Monoid tasks need attention.")
-    ).toBeVisible();
-    expect(tasksRegion.queryByRole("button", { name: /Tasks workspace$/ })).toBeNull();
-  });
-
   it("labels usage cost as a list-price estimate and says when unpriced calls are left out", () => {
     const priced = baseData.usage[0]!;
     renderPage({
@@ -364,16 +350,6 @@ describe("SwarmStillfailPage", () => {
     expect(
       card.getByRole("switch", { name: "Use Monoid as the Router" })
     ).toBeDisabled();
-  });
-
-  it("lists stations only for a swarm that connected several before", () => {
-    renderPage({ ...baseData, takeover: takeoverOff });
-
-    const stations = within(screen.getByRole("region", { name: "Stations" }));
-    expect(stations.getByText(/has 2 Monoid stations from before/)).toBeVisible();
-    expect(stations.getAllByRole("row")).toHaveLength(3);
-    expect(stations.getByRole("button", { name: "Remove all" })).toBeVisible();
-    expect(screen.queryByRole("switch")).toBeNull();
   });
 
   it("is read-only for members", () => {

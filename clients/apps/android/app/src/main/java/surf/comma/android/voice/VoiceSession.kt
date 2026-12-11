@@ -197,8 +197,6 @@ class VoiceSession internal constructor(
         }
     }
 
-    fun dismissFailure() = synchronized(lock) { transition(CallSignal.DismissFailure(state.value.generation)) }
-
     /** Immediate teardown when the owner is destroyed; use hangUp for a normal protocol end. */
     override fun close() = synchronized(lock) {
         disposed = true

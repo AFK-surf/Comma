@@ -48,18 +48,38 @@ export function DeviceSettingsSection({
 export function DeviceSettingsRow({
   title,
   description,
+  icon,
   action,
+  settingId,
   children,
 }: {
   title: string;
   description?: string | undefined;
+  icon?: ReactNode;
   action?: ReactNode;
+  settingId?: string | undefined;
   children?: ReactNode;
 }) {
   return (
-    <div className="compute-row">
+    <div
+      className="compute-row"
+      {...(settingId ? { "data-setting-id": settingId } : {})}
+    >
       <div>
-        <p className="compute-row-title">{title}</p>
+        <p
+          className={
+            icon
+              ? "compute-row-title compute-row-title--with-icon"
+              : "compute-row-title"
+          }
+        >
+          {icon ? (
+            <span className="compute-row-icon" aria-hidden="true">
+              {icon}
+            </span>
+          ) : null}
+          {title}
+        </p>
         {description && <p className="compute-row-description">{description}</p>}
         {children}
       </div>

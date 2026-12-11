@@ -129,9 +129,9 @@ test "Plugins & Apps journey: search programmatic sync, Manage/Add/Uninstall, Tr
   m.act(surface(comma_app_state::SurfaceAct::TogglePluginsManage))
   t.run_for(150.0)
   debug_assert(m.ui.plugins_manage.get(), "manage mode on")
-  m.act(comma_app_state::AppAction::SetPlugin("p-linear", false))
+  m.act(comma_app_state::AppAction::SetPlugin("p-linear", false, ""))
   t.run_for(150.0)
-  debug_assert(fx.contains(comma_app_state::Effect::SetPlugin("p-linear", false)), "uninstall plugin emits SetPlugin(false)")
+  debug_assert(fx.contains(comma_app_state::Effect::UninstallPlugin("p-linear", "")), "uninstall plugin emits SetPlugin(false)")
   // Apps: search empty state + Gallery/List toggle + per-app details_open isolation
   m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Apps)))
   t.run_for(250.0)

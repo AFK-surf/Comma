@@ -68,6 +68,8 @@ pub struct Bridge {
   mut gate_seen : (comma_app_state::SessionGate, Bool)
   mut kept_accounts_seen : Array[(String, String)]
   mut login_account_note_seen : Int
+  // The account whose profile was given this device's language once (AuthGate.tsx `localeOffered`: one per account).
+  mut locale_offered : String
   mut user_id_seen : String
   mut guest_state_seen : (Bool, Bool, Bool)
   mut guest_imports_seen : Int
@@ -85,6 +87,8 @@ pub struct Bridge {
   mut trouble_seen : comma_app_state::LoginTrouble
   mut verified : String
   mut open_conv : String
+  // The shown conversation's sync warning as last said (thread and kind, "" none).
+  mut sync_warning_seen : String
   mut filter_seen : Option[comma_app_state::TaskState]
   mut studio_seen : comma_app_state::Studio
   mut busy : Bool
@@ -105,11 +109,6 @@ pub struct Bridge {
   // The host's way to authorize & read location when toggling Settings › Privacy › Share location (`Bridge::on_location_share`).
   mut location_share_ask : Option[(Bool) -> Unit]
   mut location_sharing_seen : Bool
-  // A plugin an Agent request's card asked to add: waiting for the catalog to be read (`ask_install`, "" none), and
-  // followed until its install is over (`ask_watch`), so its sign-in in the browser is checked though no Plugins page
-  // shows.
-  mut ask_install : String
-  mut ask_watch : String
   // The security check's page shown in the app's own web view (the desktop shell), not the browser.
   pub mut captcha_in_view : Bool
   // Home's Router chat: opened this session, the thread and unread count last given, the reply marked read, where
@@ -117,6 +116,10 @@ pub struct Bridge {
   // Retries asked for that were taken.
   mut home_opened : Bool
   mut home_seen : Array[comma_app_state::Message]
+  // The sent rows last given the model for each thread (AppAction::SentRows; sent_rows_to_model).
+  sent_given : Map[String, Array[(String, String, Int)]]
+  // The core's count of this device's sends last given the model (AppAction::SendsMade).
+  mut sends_given : Int
   mut home_unread_seen : Int64
   mut home_read_for : String
   mut home_read_focus_req : Int
@@ -152,6 +155,9 @@ pub struct Bridge {
   mut plugins_opened : Bool
   mut plugins_ver : Int
   mut auth_page_seen : String
+  // The host's way to open a sign-in page that says whether it was refused at once (`Bridge::on_open_page`; none: the
+  // port's `open_url`, taken as opened).
+  mut page_opener : Option[(String) -> Bool]
   // The area shown last (Home, the Inbox, Drive, Plugins: `place_of`), and the workspace they were opened in.
   mut place_seen : String
   mut workspace_seen : String
@@ -165,6 +171,8 @@ pub struct Bridge {
   mini : MiniRuns
   // Settings' categories and People (workspace_extra.pion).
   extra : ExtraBridge
+  // Usage analytics' reporting and the host's sender (analytics_wire.pion).
+  analytics : BridgeAnalytics
   // The follow-ups: suggestions, Routines, Tasks' paging and facets, a thread's loading, a new Task's devices
   // (followups.pion).
   follow : FollowLink
@@ -197,6 +205,7 @@ pub fn Bridge::new(ports : BridgePorts, w~ : Double = 1280.0, h~ : Double = 820.
     apps=[],
     spaces=[],
     people=[],
+    local_drive=false,
   )
   let b = Bridge::{
     model: m,
@@ -211,6 +220,7 @@ pub fn Bridge::new(ports : BridgePorts, w~ : Double = 1280.0, h~ : Double = 820.
     gate_seen: (comma_app_state::SessionGate::GateOpen, false),
     kept_accounts_seen: [],
     login_account_note_seen: 0,
+    locale_offered: "",
     user_id_seen: "",
     guest_state_seen: (false, false, false),
     guest_imports_seen: 0,
@@ -228,6 +238,7 @@ pub fn Bridge::new(ports : BridgePorts, w~ : Double = 1280.0, h~ : Double = 820.
     trouble_seen: comma_app_state::LoginTrouble::NoTrouble,
     verified: "",
     open_conv: "",
+    sync_warning_seen: "",
     filter_seen: None,
     studio_seen: signals::untracked(fn() { m.studio.get() }),
     busy: false,
@@ -242,11 +253,11 @@ pub fn Bridge::new(ports : BridgePorts, w~ : Double = 1280.0, h~ : Double = 820.
     card_location_ts: Map::new(),
     location_share_ask: None,
     location_sharing_seen: false,
-    ask_install: "",
-    ask_watch: "",
     captcha_in_view: false,
     home_opened: false,
     home_seen: [],
+    sent_given: Map::new(),
+    sends_given: 0,
     home_unread_seen: 0L,
     home_read_for: "",
     home_read_focus_req: 0,
@@ -274,6 +285,7 @@ pub fn Bridge::new(ports : BridgePorts, w~ : Double = 1280.0, h~ : Double = 820.
     plugins_opened: false,
     plugins_ver: -1,
     auth_page_seen: "",
+    page_opener: None,
     place_seen: "",
     workspace_seen: "",
     push_device: None,
@@ -281,6 +293,7 @@ pub fn Bridge::new(ports : BridgePorts, w~ : Double = 1280.0, h~ : Double = 820.
     surf: SurfaceLink::new(),
     mini: new_mini_runs(),
     extra: ExtraBridge::new(),
+    analytics: BridgeAnalytics::new(),
     follow: FollowLink::new(),
     more: MoreLink::new(),
     wire: MoreWire::new(),
@@ -370,7 +383,8 @@ pub fn Bridge::effect(self : Bridge, e : comma_app_state::Effect) -> Unit {
         None => self.model_do(comma_app_state::AppAction::LocationSharingLoaded(false, true))
       }
     }
-    comma_app_state::Effect::SendMessage(thread, words) =>
+    comma_app_state::Effect::SendMessage(thread, words) => {
+    let asked = self.analytics_send_asked(thread)
     if self.try_send_staged_local_files(thread, words) {
       ()
     } else if thread == "home" {
@@ -384,15 +398,21 @@ pub fn Bridge::effect(self : Bridge, e : comma_app_state::Effect) -> Unit {
       send(comma_core::CoreCmd::SetComposer(thread, words))
       send(comma_core::CoreCmd::Send(thread))
     }
+    self.analytics_send_dispatched(asked)
+    }
     // (a message sent while its files upload: the core holds it, sending, till they are in: queued_send.pion;
     // when local-staged snapshot files are also present, coordinate both before dispatching SendLocalFiles)
-    comma_app_state::Effect::SendAfterUploads(thread, words, files) =>
+    comma_app_state::Effect::SendAfterUploads(thread, words, files) => {
+    let asked = self.analytics_send_asked(thread)
     if self.try_send_mixed_local_files(thread, words, files, reply_to=None) {
       ()
     } else {
       send(comma_core::CoreCmd::SendAfterUploads(thread, words, files.to_imm()))
     }
-    comma_app_state::Effect::SendReplyAfterUploads(thread, words, files, reply_to) =>
+    self.analytics_send_dispatched(asked)
+    }
+    comma_app_state::Effect::SendReplyAfterUploads(thread, words, files, reply_to) => {
+    let asked = self.analytics_send_asked(thread)
     if self.try_send_mixed_local_files(thread, words, files, reply_to=Some(reply_to)) {
       ()
     } else {
@@ -401,6 +421,8 @@ pub fn Bridge::effect(self : Bridge, e : comma_app_state::Effect) -> Unit {
         send(comma_core::CoreCmd::SetReplyTo(target, Some(reply_to)))
       }
       send(comma_core::CoreCmd::SendAfterUploads(thread, words, files.to_imm()))
+    }
+    self.analytics_send_dispatched(asked)
     }
     comma_app_state::Effect::StopRun(thread) =>
     if thread == "home" {
@@ -437,18 +459,19 @@ pub fn Bridge::effect(self : Bridge, e : comma_app_state::Effect) -> Unit {
       _ => ()
     }
     comma_app_state::Effect::Ask(fx) => self.ask_effect(fx)
-    comma_app_state::Effect::SetPlugin(id, on) => self.set_plugin(id, on)
+    comma_app_state::Effect::InstallPlugin(id, origin, ws) => self.install_plugin(id, origin, ws)
+    comma_app_state::Effect::UninstallPlugin(id, ws) => self.uninstall_plugin(id, ws)
     // (the app the model runs is opened in `from_model`, where every way to it ends: a run, a close, a link)
     comma_app_state::Effect::RunApp(_) => ()
     comma_app_state::Effect::OpenDocument(_) => ()
     comma_app_state::Effect::OpenAppLink(token) => self.mini_open_link(token)
-    comma_app_state::Effect::LaunchAtLogin(_) | comma_app_state::Effect::MenuBarIcon(_) | comma_app_state::Effect::CheckUpdates | comma_app_state::Effect::ApplyUpdate | comma_app_state::Effect::NotifyReview(_, _) | comma_app_state::Effect::NotifyRouter(_) =>
+    comma_app_state::Effect::LaunchAtLogin(_) | comma_app_state::Effect::MenuBarIcon(_) | comma_app_state::Effect::CheckUpdates | comma_app_state::Effect::ApplyUpdate | comma_app_state::Effect::NotifyRouter(_) | comma_app_state::Effect::RequestsArrived(_) =>
     (self.shell)(e)
     comma_app_state::Effect::Surface(fx) => self.surface_effect(fx)
     comma_app_state::Effect::Settings(c) => self.settings_effect(c)
     comma_app_state::Effect::SendReply(_, _, _) | comma_app_state::Effect::StartRecommendations | comma_app_state::Effect::RefreshRecommendations |
     comma_app_state::Effect::HandleRecommendation(_, _) | comma_app_state::Effect::DismissRecommendation(_, _) |
-    comma_app_state::Effect::JoinPersonalMeeting(_, _) | comma_app_state::Effect::LeavePersonalMeeting(_) |
+    comma_app_state::Effect::JoinPersonalMeeting(_, _) | comma_app_state::Effect::LeavePersonalMeeting(_) | comma_app_state::Effect::DismissFailedMeeting(_) |
     comma_app_state::Effect::SetTaskFacets(_) | comma_app_state::Effect::LoadMoreTasks |
     comma_app_state::Effect::StartTaskAt(_, _, _) | comma_app_state::Effect::ListTaskDevices |
     comma_app_state::Effect::OauthResume(_) | comma_app_state::Effect::RevisitRecommendations |
@@ -626,6 +649,7 @@ fn Bridge::model_do(self : Bridge, a : comma_app_state::AppAction) -> Unit {
 // The account changed or signed out: nothing of the areas opened under the one before is kept.
 fn Bridge::forget_session(self : Bridge) -> Unit {
   self.account_seen = ""
+  self.sync_warning_seen = ""
   self.auth_error = None
   self.google_current = false
   self.captcha = ""
@@ -661,8 +685,6 @@ fn Bridge::forget_session(self : Bridge) -> Unit {
   self.drive_text.clear()
   self.preview_seen = None
   self.plugins_opened = false
-  self.ask_install = ""
-  self.ask_watch = ""
   self.plugins_ver = -1
   self.auth_page_seen = ""
   self.place_seen = ""
@@ -690,6 +712,12 @@ fn Bridge::forget_session(self : Bridge) -> Unit {
 fn Bridge::from_core(self : Bridge) -> Unit {
   let s = self.ports.signals
   let m = self.model
+  // (this device's sends so far, before any thread's rows: what a view opened now takes as sent before it)
+  let made = self.ports.core.newest_sent_order()
+  if made != self.sends_given {
+    self.sends_given = made
+    self.model_do(comma_app_state::AppAction::SendsMade(made))
+  }
   let now = self.ports.core.now_ms()
   if now > 0L {
     let cur = signals::untracked(fn() { m.clock.get() })
@@ -947,10 +975,8 @@ fn Bridge::from_core(self : Bridge) -> Unit {
       self.drive_text.clear()
       self.preview_seen = None
       self.plugins_opened = false
-      self.ask_install = ""
-      self.ask_watch = ""
       self.plugins_ver = -1
-      self.auth_page_seen = ""
+      // (the sign-in waited on goes on in its own workspace: its page, opened, is not opened again)
       self.place_seen = ""
       self.surf.saves.clear()
       self.surf.save_asked.clear()
@@ -1020,6 +1046,7 @@ fn Bridge::from_core(self : Bridge) -> Unit {
     let th = self.chat_with_cards(self.open_conv, self.card_refs)
     if th != self.chat_seen {
       self.chat_seen = th
+      self.sent_rows_to_model(self.open_conv, self.open_conv)
       self.model_do(comma_app_state::AppAction::ChatLoaded(self.open_conv, th))
     }
     let title = self.ports.core.chat_title(self.open_conv)
@@ -1041,9 +1068,12 @@ fn Bridge::from_core(self : Bridge) -> Unit {
     self.tasks_moved = true
     self.tasks_ver = self.tasks_ver + 1
   }
+  self.analytics_prefs_from_core()
+  self.analytics_follow()
   if on {
     self.push_from_core()
     self.home_from_core()
+    self.router_notices_from_core()
     self.inbox_from_core()
     self.drive_from_core()
     self.watch_agent_browser()
@@ -1053,6 +1083,10 @@ fn Bridge::from_core(self : Bridge) -> Unit {
     self.new_task_from_core()
     self.people_together_from_core()
     self.surfaces_from_core()
+    // (the account's language first, and spoken at once: what the rest words in this sync, a refusal's toast among
+    // them, is worded in it)
+    self.account_locale_from_core()
+    self.locale_from_core()
     self.extra_from_core()
     self.followups_from_core()
     self.more_from_core()
@@ -1074,6 +1108,12 @@ fn Bridge::from_core(self : Bridge) -> Unit {
       comma_ui::set_dark(Some(false))
     }
   }
+  self.locale_from_core()
+}
+
+// The language the pages speak, as core keeps this device's choice.
+fn Bridge::locale_from_core(self : Bridge) -> Unit {
+  let st = self.ports.signals.settings.get()
   if self.locale_seen != Some(st.locale) {
     self.locale_seen = Some(st.locale)
     comma_app::set_locale(locale_of(st.locale))
@@ -1462,7 +1502,7 @@ fn thread_rows_of(
   for r in rows {
     match r {
       comma_core::ChatRow::Message(msg) => {
-        if msg.is_hidden_in_chat() {
+        if !msg.shown_in_transcript() {
           continue
         }
         let at = ms_of(msg.created_at)
@@ -1746,6 +1786,7 @@ fn Bridge::from_model(self : Bridge) -> Unit {
     }
     _ => ()
   }
+  self.local_drive_seen_from_model(route)
   if self.signed_in {
     self.areas_from_model(route)
     self.inbox_from_model()
@@ -1783,5 +1824,89 @@ pub fn apply_settings(st : comma_core::Settings) -> Unit {
     comma_core::Theme::Light => comma_ui::set_dark(Some(false))
     comma_core::Theme::Dark => comma_ui::set_dark(Some(true))
     comma_core::Theme::System => comma_ui::set_dark(None)
+  }
+}
+
+///|
+/// The app's language is the account's (AuthGate.tsx:170-186). In order: before signing in, this device's own choice
+/// (as kept, or as the takeover brought it from the desktop app before); once the signed-in account's profile is read,
+/// a language of the account's this app has wins; an account without one (or with one this app does not have) is given
+/// this device's choice, once per account (a decision of its own, not the language shown); a choice the person makes
+/// is shown at once while it is saved, the account's saved language again if refused. The writes go one at a time
+/// (core's `profile_write`), so the profile as read is always the latest answered.
+fn Bridge::account_locale_from_core(self : Bridge) -> Unit {
+  let core = self.ports.core
+  // (the person's latest choice while it is being saved: shown at once, the saved one again if refused)
+  match core.profile_locale_choice() {
+    Some(tag) => {
+      let want = if tag == "zh-CN" { comma_core::LocalePref::Zh } else { comma_core::LocalePref::En }
+      if comma_core::locale_name(core.settings().locale) != comma_core::locale_name(want) {
+        (self.ports.dispatch)(comma_core::CoreCmd::SetLocale(want))
+      }
+      return
+    }
+    None => ()
+  }
+  let p = match core.profile() {
+    Some(p) => p
+    None => return
+  }
+  match p.locale {
+    Some(tag) if tag == "en" || tag == "zh-CN" => {
+      let want = if tag == "zh-CN" { comma_core::LocalePref::Zh } else { comma_core::LocalePref::En }
+      if comma_core::locale_name(core.settings().locale) != comma_core::locale_name(want) {
+        (self.ports.dispatch)(comma_core::CoreCmd::SetLocale(want))
+      }
+    }
+    _ =>
+      if self.locale_offered != p.id {
+        self.locale_offered = p.id
+        // (this device's choice as core keeps it, the system's only for "Follow system": the pages may not show it
+        // yet, for the same sync hands it to them after this)
+        let shown = match locale_of(core.settings().locale) {
+          comma_i18n::Locale::ZhCn => "zh-CN"
+          _ => "en"
+        }
+        (self.ports.dispatch)(comma_core::CoreCmd::Extra(comma_core::ExtraCmd::OfferProfileLocale(shown)))
+      }
+  }
+}
+
+///|
+/// Which of conversation `conv`'s rows this device sent, told the model for thread `key` ("home" Home's Router chat):
+/// a pending row (its id the `client_request_id` it goes under), and the server's message carrying one the core sent,
+/// each with where its send is in the order of this device's sends (Core::sent_order; the core pairs the two rows by
+/// the id, chat.pion `merge_canonical`). Told before the thread's messages, so a view reads the fact with the row.
+fn Bridge::sent_rows_to_model(self : Bridge, key : String, conv : String) -> Unit {
+  let core = self.ports.core
+  let out : Array[(String, String, Int)] = []
+  match core.chat_view(conv) {
+    Some(v) => {
+      for r in v.rows {
+        match r {
+          comma_core::ChatRow::Outgoing(p) => {
+            let n = core.sent_order(p.client_request_id)
+            if n > 0 {
+              out.push((p.client_request_id, p.client_request_id, n))
+            }
+          }
+          comma_core::ChatRow::Message(msg) =>
+            match msg.client_request_id {
+              Some(c) if core.sent_order(c) > 0 => out.push((msg.message_id, c, core.sent_order(c)))
+              _ => ()
+            }
+          _ => ()
+        }
+      }
+    }
+    None => ()
+  }
+  let given = match self.sent_given.get(key) {
+    Some(g) => g
+    None => []
+  }
+  if out != given {
+    self.sent_given.set(key, out)
+    self.model_do(comma_app_state::AppAction::SentRows(key, out))
   }
 }

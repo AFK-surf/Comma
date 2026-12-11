@@ -700,29 +700,6 @@ config :comma_web,
   im_guest_entry_origins: comma_im_guest_entry_origins,
   app_url_scheme: comma_app_url_scheme
 
-# Station device tools travel over each station's presence socket by default.
-# COMMA_STATION_TOOLS_TRANSPORT=gateway switches them to the gateway below.
-if System.get_env("COMMA_STATION_TOOLS_TRANSPORT") == "gateway" do
-  config :comma_web, :station_tools_transport, :gateway
-end
-
-# With the gateway transport, station device tools reach stations through the separate station
-# gateway service (systems/gateway/comma-station-gateway). The chart always
-# passes the gateway's in-cluster URL and reads its token from the gateway's
-# Secret when that Secret exists, so deploying the gateway turns the tools on.
-# A URL without a token means the gateway is not deployed: tools stay off.
-case {System.get_env("COMMA_STATION_GATEWAY_URL", ""),
-      System.get_env("COMMA_STATION_GATEWAY_TOKEN", "")} do
-  {_url, ""} ->
-    :ok
-
-  {url, token} when url != "" and byte_size(token) >= 32 ->
-    config :comma_web, :station_gateway, url: String.trim_trailing(url, "/"), token: token
-
-  _ ->
-    raise "COMMA_STATION_GATEWAY_TOKEN needs COMMA_STATION_GATEWAY_URL and at least 32 bytes"
-end
-
 # Comma product Telegram DM ingress is opt-in. Webhook registration remains an
 # explicit release operation (`mix comma.telegram.webhook --apply`); boot and
 # migrations only validate configuration and never mutate Telegram state.
@@ -1098,6 +1075,16 @@ config :comma_core,
        enabled -> enabled
      end)
 
+# Group triage's private investigations (`SalixIM.GroupTriage`, Feishu and
+# Lark): off until every node runs the release that knows them, since a node
+# of the previous release would evaluate their drafts again and post a
+# receipt. Turn `salix_im.group_triage_private_investigation` on in a second
+# step after the rollout. Off, a delegation stays silent. Read on every node.
+config :salix_im,
+  group_triage_private_investigation:
+    SalixStore.ConfigJson.boolean(salix_config, ~w(salix_im group_triage_private_investigation)) ==
+      true
+
 # The Team Workspace feature flag (`Comma.TeamWorkspaces.Availability`): off
 # in prod unless `comma.team_workspaces_enabled` turns it on for every User.
 # `comma.team_workspaces_org_ids` opens the Team Workspaces of these Comma for
@@ -1110,6 +1097,36 @@ config :comma_core,
      end),
   team_workspaces_org_ids:
     SalixStore.ConfigJson.get(salix_config, ~w(comma team_workspaces_org_ids))
+    |> List.wrap()
+    |> Enum.filter(&(is_binary(&1) and &1 != ""))
+
+# The Proactivity feature flag (`Comma.Proactivity.Availability`): off in every
+# environment unless `comma.proactivity_enabled` turns it on for every User or
+# `comma.proactivity_user_ids` names the User.
+config :comma_core,
+  proactivity_enabled:
+    SalixStore.ConfigJson.boolean(salix_config, ~w(comma proactivity_enabled)) == true,
+  proactivity_user_ids:
+    SalixStore.ConfigJson.get(salix_config, ~w(comma proactivity_user_ids))
+    |> List.wrap()
+    |> Enum.filter(&(is_binary(&1) and &1 != "")),
+  proactivity_lane_f_enabled:
+    SalixStore.ConfigJson.boolean(salix_config, ~w(comma proactivity_lane_f_enabled)),
+  proactivity_lane_tr_enabled:
+    SalixStore.ConfigJson.boolean(salix_config, ~w(comma proactivity_lane_tr_enabled)),
+  proactive_image_enabled:
+    SalixStore.ConfigJson.boolean(salix_config, ~w(comma proactive_image_enabled)),
+  proactive_image_user_ids:
+    SalixStore.ConfigJson.get(salix_config, ~w(comma proactive_image_user_ids))
+    |> List.wrap()
+    |> Enum.filter(&(is_binary(&1) and &1 != "")),
+  proactive_image_allow_tenant_pool:
+    SalixStore.ConfigJson.boolean(salix_config, ~w(comma proactive_image_allow_tenant_pool)) ==
+      true,
+  proactive_demo_enabled:
+    SalixStore.ConfigJson.boolean(salix_config, ~w(comma proactive_demo_enabled)),
+  proactive_demo_user_ids:
+    SalixStore.ConfigJson.get(salix_config, ~w(comma proactive_demo_user_ids))
     |> List.wrap()
     |> Enum.filter(&(is_binary(&1) and &1 != ""))
 
@@ -1321,26 +1338,7 @@ station_kek =
       end
   end
 
-# The gateway's own node id, derived from its secret key when the chart mounts
-# it, is admitted without listing it in COMMA_STATION_GATEWAY_KEYS.
-station_gateway_keys =
-  case System.get_env("COMMA_STATION_GATEWAY_SECRET_KEY", "") |> String.trim() do
-    "" ->
-      station_list.("COMMA_STATION_GATEWAY_KEYS")
-
-    secret ->
-      case Base.decode16(secret, case: :mixed) do
-        {:ok, <<seed::binary-size(32)>>} ->
-          {public, _private} = :crypto.generate_key(:eddsa, :ed25519, seed)
-
-          Enum.uniq(
-            station_list.("COMMA_STATION_GATEWAY_KEYS") ++ [Base.encode16(public, case: :lower)]
-          )
-
-        _ ->
-          raise "COMMA_STATION_GATEWAY_SECRET_KEY must be 64 hex characters"
-      end
-  end
+station_gateway_keys = station_list.("COMMA_STATION_GATEWAY_KEYS")
 
 unless Enum.all?(station_gateway_keys, &Regex.match?(~r/\A[0-9a-f]{64}\z/, &1)),
   do: raise("COMMA_STATION_GATEWAY_KEYS must be comma-separated 64-hex iroh node ids")
@@ -1873,9 +1871,9 @@ if :salix in enabled do
           SalixStore.ConfigJson.integer(salix_config, ~w(slack_mirror batch_size)) || 200
       ]
 
-    # Triage already reads ClickHouse independently of the mirror enable gate.
+    # Mirror readers query ClickHouse independently of the mirror write gate.
     config :salix_im,
-      slack_triage_clickhouse_reader_mod: SalixAnalytics.SlackMirror.Reader
+      slack_message_mirror_reader_mod: SalixAnalytics.SlackMirror.Reader
 
     if slack_mirror_enabled? do
       config :salix_im, slack_message_mirror_mod: SalixAnalytics.SlackMirror

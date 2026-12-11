@@ -37,13 +37,7 @@
       "path": "../../packages/i18n"
     },
     {
-      "path": "../../packages/layout-inspector"
-    },
-    {
       "path": "../../packages/i18n/tsconfig.tools.json"
-    },
-    {
-      "path": "../../packages/layout-inspector/tsconfig.tools.json"
     }
   ]
 }

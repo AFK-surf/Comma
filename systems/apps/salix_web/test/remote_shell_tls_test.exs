@@ -107,7 +107,8 @@ defmodule Salix.RemoteShellTLSTest do
          port: 0,
          ip: {127, 0, 0, 1},
          certfile: Path.join(dir, "server.pem"),
-         keyfile: Path.join(dir, "server.key")}
+         keyfile: Path.join(dir, "server.key"),
+         thousand_island_options: [num_acceptors: 2]}
       )
 
     {:ok, {_, port}} = ThousandIsland.listener_info(server)

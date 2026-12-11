@@ -91,7 +91,10 @@ defmodule SalixCluster.LoopTasksTest do
   setup do
     SalixAgent.TestSupport.stop_all_agents()
     SalixIM.TestSupport.Fleet.stop_all!()
-    SalixStore.Repo.query!("TRUNCATE agent_loops, agent_loop_acks, schedules, schedule_runs")
+
+    SalixStore.Repo.query!(
+      "WITH _a AS (DELETE FROM agent_loop_acks), _l AS (DELETE FROM agent_loops), _r AS (DELETE FROM schedule_runs) DELETE FROM schedules"
+    )
 
     keys = [
       {:salix_store, :s3_backend, SalixStore.S3.Fake},

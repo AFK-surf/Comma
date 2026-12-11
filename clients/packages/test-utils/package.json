@@ -42,7 +42,6 @@
     }
   },
   "dependencies": {
-    "@comma/chat-contract": "workspace:*",
     "@comma/core": "workspace:*",
     "@comma/core-client": "workspace:*",
     "@comma/core-kernel": "workspace:*",

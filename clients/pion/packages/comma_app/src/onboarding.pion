@@ -348,10 +348,30 @@ pub fn set_onboarding_windowed(on : Bool) -> Unit {
 }
 
 ///|
+/// Whether the window a tree is in holds the keyboard, given at its root by a window beside the main one (the
+/// onboarding's sheet: `ui::window_focused_of` its id); none given, the reading tree's own (`ui::this_window_focused`,
+/// which in a window beside the main one reads the main window's).
+pub let tree_window_focus : ui::Context[Option[() -> Bool]] = ui::Context::new(fn() { None })
+
+///|
+/// Whether the window the tree of `v` is in holds the keyboard (`tree_window_focus`), to be read in a binding.
+pub fn tree_window_focused(v : view::View) -> () -> Bool {
+  match tree_window_focus.untracked(v) {
+    Some(f) => f
+    None => fn() { ui::this_window_focused() }
+  }
+}
+
+///|
 /// The desktop onboarding's sheet over the desktop (OnboardingWindowApp.tsx): its own layer, the light over the
 /// desktop with the Dock's band (`dock`: `dock_band`), the six steps, while the onboarding runs and as it exits.
-pub fn onboarding_sheet_tree(root : view::View, m : comma_app_state::AppModel, dock~ : () -> (Int, Double) = fn() { (0, 0.0) }) -> Unit {
+pub fn onboarding_sheet_tree(root : view::View, m : comma_app_state::AppModel, dock~ : () -> (Int, Double) = fn() { (0, 0.0) }, focused? : () -> Bool) -> Unit {
   let _ = root.fill()
+  // (the sheet's own window's keyboard, `focused`: what in it reads its focus reads that window's, by its id)
+  match focused {
+    Some(f) => tree_window_focus.provide_is(root, Some(f))
+    None => ()
+  }
   // Mount the full-screen onboarding container FIRST, then the floating `layer` AFTER it (`.stacked(1)`),
   // so dialogs opened in `layer` (e.g. Feishu two-phase QR scan) always composite strictly ON TOP of the
   // onboarding light field, conversation bubbles, and inline Apps card.
@@ -3751,7 +3771,7 @@ fn desktop_card_apps(
                       let _ = comma_ui::button_node(
                         act,
                         fn() { msg("plugins_personal_source_cancel") },
-                        fn() { m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::CancelPluginInstall(pid)))) },
+                        fn() { m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::CancelPluginInstallIn(m.ui.workspace_id.get(), pid)))) },
                         hierarchy=comma_ui::Hierarchy::TertiaryGray,
                         size=comma_ui::Size::Xs,
                       )
@@ -3767,7 +3787,7 @@ fn desktop_card_apps(
                       let _ = comma_ui::button_node(
                         act,
                         fn() { msg("onboarding_apps_connect") },
-                        fn() { m.act(comma_app_state::AppAction::SetPlugin(pid, true)) },
+                        fn() { m.act(comma_app_state::AppAction::InstallPlugin(pid, "onboarding", m.ui.workspace_id.get())) },
                         hierarchy=comma_ui::Hierarchy::SecondaryGray,
                         size=comma_ui::Size::Xs,
                       )
@@ -4540,8 +4560,10 @@ fn desktop_step_shortcut_for(
     }
   }, at_start=false)
 
-  // Window blur (`ui::this_window_focused` / `ui::app_focused`): release all physically pressed keys.
-  body.reacts(fn() { ui::this_window_focused() && ui::app_focused() }, fn(focused : Bool) {
+  // Window blur (this tree's window, by its id where it is a window beside the main one: `tree_window_focused`, and
+  // `ui::app_focused`): release all physically pressed keys.
+  let window_focused = tree_window_focused(body)
+  body.reacts(fn() { window_focused() && ui::app_focused() }, fn(focused : Bool) {
     if !focused {
       let cur = signals::untracked(fn() { pressed.get() })
       let mut any_down = false

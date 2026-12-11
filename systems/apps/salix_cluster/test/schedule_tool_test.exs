@@ -71,7 +71,7 @@ defmodule SalixCluster.ScheduleToolTest do
 
     # Schedules live in the node-global control Postgres now, which no
     # S3.Fake.reset can clear — every file expecting a clean slate truncates.
-    SalixStore.Repo.query!("TRUNCATE schedules, schedule_runs")
+    SalixStore.Repo.query!("WITH _r AS (DELETE FROM schedule_runs) DELETE FROM schedules")
 
     prev_llm = SystemsRuntime.get_env(:salix_agent, :llm)
     prev_im_provider = SystemsRuntime.get_env(:salix_agent, :im_provider_mod)

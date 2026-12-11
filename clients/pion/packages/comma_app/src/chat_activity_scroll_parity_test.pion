@@ -107,7 +107,7 @@ test "Chat Scroll: Back to bottom stands centred over a Task's thread, xl above 
 test "Chat Scroll: near its top a Home chat with older history asks for the page before; the page come in over it moves nothing read" {
   let m = comma_app_state::AppModel::new(tasks=[], chat=cas_messages(50))
   let fx = cas_effects(m)
-  cas_live(m, [comma_app_state::ChatLive::{ thread: "home", status: None, activity: None, older: true }])
+  cas_live(m, [comma_app_state::ChatLive::{ thread: "home", status: None, activity: None, older: true, reply: comma_app_state::ReplyWait::NotAwaited }])
   let (t, made) = cas_tester(m)
   let sc = made[made.length() - 1]
   let asked = fn() { let mut n = 0; for e in fx { if e == comma_app_state::Effect::More(comma_app_state::MoreCmd::LoadOlder("home")) { n += 1 } }; n }
@@ -142,6 +142,8 @@ test "Chat Scroll: a sent message's turn is held at the thread's top inset as it
     words = words + "\n\nLine \{i}: a paragraph of the notes, long enough to wrap onto a second line in the column."
   }
   let reply = comma_app_state::Message::{ id: "a-new", from: "Worker", at_ms: sent.at_ms + 1000L, parts: [comma_app_state::Part::Markdown(words)] }
+  // (sent here: the bridge tells the model the row is this device's, by the client_request_id it went under)
+  m.act(comma_app_state::AppAction::SentRows("home", [("u-new", "cr-new", 1)]))
   m.act(comma_app_state::AppAction::ChatLoaded("home", cas_join(base, [sent])))
   t.run_shown(400.0)
   m.act(comma_app_state::AppAction::ChatLoaded("home", cas_join(base, [sent, reply])))
@@ -198,10 +200,12 @@ test "Chat Scroll: a sent message's turn is held at the thread's top inset as it
 test "Chat Activity: Home shows a 40-high thinking bubble as a message goes; a stop for credits becomes an alert card whose Add credits opens Usage & billing" {
   let sent = comma_app_state::Message::{ id: "u-1", from: "", at_ms: comma_app_state::fixture_now_ms, parts: [comma_app_state::Part::Said("Plan the launch")] }
   let m = comma_app_state::AppModel::new(tasks=[], chat=[sent])
+  // (sent here, its reply awaited: the core's word)
+  cas_live(m, [comma_app_state::ChatLive::{ thread: "home", status: None, activity: None, older: false, reply: comma_app_state::ReplyWait::AwaitedHere }])
   let (t, _) = cas_tester(m)
   let thinking = t.get(view::Role::Status, label=msg("chat_activity_thinking")).rect
   debug_assert(thinking.3 == comma_tokens::space_5xl, "the thinking bubble is 40 high: \{cas_r(thinking)}")
-  cas_live(m, [comma_app_state::ChatLive::{ thread: "home", status: Some(cas_status("home", "error", issue="insufficient_credits")), activity: None, older: false }])
+  cas_live(m, [comma_app_state::ChatLive::{ thread: "home", status: Some(cas_status("home", "error", issue="insufficient_credits")), activity: None, older: false, reply: comma_app_state::ReplyWait::NotAwaited }])
   t.run_for(400.0)
   debug_assert(t.query(view::Role::Status, label=msg("chat_activity_thinking")) is None, "the stop takes the line")
   debug_assert(t.query(view::Role::Alert, label=msg("billing_out_of_credits_title")) is Some(_), "an alert card names the stop")
@@ -214,7 +218,7 @@ test "Chat Activity: Home shows a 40-high thinking bubble as a message goes; a s
 test "Chat Activity: a Task's Worker stopped on its model offers Switch model, which opens the models" {
   let msgs = cas_messages(3)
   let m = cas_task_model("t-run", msgs)
-  cas_live(m, [comma_app_state::ChatLive::{ thread: "t-run", status: Some(cas_status("t-run", "error", issue="model_unavailable")), activity: None, older: false }])
+  cas_live(m, [comma_app_state::ChatLive::{ thread: "t-run", status: Some(cas_status("t-run", "error", issue="model_unavailable")), activity: None, older: false, reply: comma_app_state::ReplyWait::NotAwaited }])
   let (t, _) = cas_tester(m)
   debug_assert(t.query(view::Role::Alert, label=msg("chat_model_unavailable_title")) is Some(_), "the stop's card")
   t.click(view::Role::Button, label=msg("task_run_switch"))
@@ -226,7 +230,7 @@ test "Chat Activity: a Task's Worker stopped on its model offers Switch model, w
 test "Chat Activity: a running tool call reads in the reader's words, a search with its words; past five seconds it counts them, each second" {
   let msgs = cas_messages(3)
   let m = cas_task_model("t-run", msgs)
-  let live = fn(a : comma_app_state::ActivityFeed, ps : comma_app_state::ParticipantStatusFeed) { cas_live(m, [comma_app_state::ChatLive::{ thread: "t-run", status: Some(ps), activity: Some(a), older: false }]) }
+  let live = fn(a : comma_app_state::ActivityFeed, ps : comma_app_state::ParticipantStatusFeed) { cas_live(m, [comma_app_state::ChatLive::{ thread: "t-run", status: Some(ps), activity: Some(a), older: false, reply: comma_app_state::ReplyWait::NotAwaited }]) }
   live(cas_activity("execution", "web.search", target="pion"), cas_status("t-run", "active"))
   let (t, _) = cas_tester(m)
   let search = msg("chat_tool_web_search_target", args=[("target", "pion")])
@@ -245,7 +249,7 @@ test "Chat Activity: a running tool call reads in the reader's words, a search w
 test "Chat Activity: the status line keeps its 40 whether anything shows: working, idle, working again moves nothing in the thread" {
   let msgs = cas_messages(4)
   let m = cas_task_model("t-run", msgs)
-  let set = fn(on : Bool) { cas_live(m, [comma_app_state::ChatLive::{ thread: "t-run", status: if on { Some(cas_status("t-run", "active")) } else { None }, activity: None, older: false }]) }
+  let set = fn(on : Bool) { cas_live(m, [comma_app_state::ChatLive::{ thread: "t-run", status: if on { Some(cas_status("t-run", "active")) } else { None }, activity: None, older: false, reply: comma_app_state::ReplyWait::NotAwaited }]) }
   set(true)
   let (t, made) = cas_tester(m, h=500.0)
   let sc = made[made.length() - 1]
@@ -265,7 +269,7 @@ test "Chat Activity: the status line keeps its 40 whether anything shows: workin
 test "Chat Activity: a Task's working line sits in the agent bubbles' column, 40 high, its avatar 12 into the column; it breathes and shines" {
   let msgs = cas_messages(4)
   let m = cas_task_model("t-run", msgs)
-  cas_live(m, [comma_app_state::ChatLive::{ thread: "t-run", status: Some(cas_status("t-run", "active")), activity: None, older: false }])
+  cas_live(m, [comma_app_state::ChatLive::{ thread: "t-run", status: Some(cas_status("t-run", "active")), activity: None, older: false, reply: comma_app_state::ReplyWait::NotAwaited }])
   let (t, _) = cas_tester(m)
   let line = t.get(view::Role::Status, label=msg("chat_activity_working")).rect
   debug_assert(line.3 == comma_tokens::space_5xl, "40 high: \{cas_r(line)}")
@@ -314,7 +318,7 @@ test "Chat Activity: a new Task's brief shows Working before anyone reports" {
   let m = cas_task_model("t-new", [brief])
   let (t, _) = cas_tester(m)
   debug_assert(t.query(view::Role::Status, label=msg("chat_activity_working")) is Some(_), "Working under the brief")
-  cas_live(m, [comma_app_state::ChatLive::{ thread: "t-new", status: Some(cas_status("t-new", "stopped")), activity: None, older: false }])
+  cas_live(m, [comma_app_state::ChatLive::{ thread: "t-new", status: Some(cas_status("t-new", "stopped")), activity: None, older: false, reply: comma_app_state::ReplyWait::NotAwaited }])
   t.run_for(600.0)
   debug_assert(t.query(view::Role::Status, label=msg("chat_activity_working")) is None, "a reported status takes it")
   cas_done(t)
@@ -323,29 +327,168 @@ test "Chat Activity: a new Task's brief shows Working before anyone reports" {
 test "Chat Activity: the line's words cross-fade as they change, and a band of light moves across them while work runs" {
   let msgs = cas_messages(3)
   let m = cas_task_model("t-run", msgs)
-  let live = fn(a : comma_app_state::ActivityFeed) { cas_live(m, [comma_app_state::ChatLive::{ thread: "t-run", status: Some(cas_status("t-run", "active")), activity: Some(a), older: false }]) }
+  let live = fn(a : comma_app_state::ActivityFeed) { cas_live(m, [comma_app_state::ChatLive::{ thread: "t-run", status: Some(cas_status("t-run", "active")), activity: Some(a), older: false, reply: comma_app_state::ReplyWait::NotAwaited }]) }
   live(comma_app_state::ActivityFeed::{ ..cas_activity("thinking", ""), summary: "Thinking it over" })
   let (t, _) = cas_tester(m)
   let search = msg("chat_tool_web_search")
   live(cas_activity("execution", "web.search"))
   t.run_shown(60.0)
-  let alpha = fn(w : String) { let mut a = -1.0; for d in t.drawn() { if d.words == w && d.ink != comma_tokens::palette_brand_200 { a = d.alpha } }; a }
+  let alpha = fn(w : String) { let mut a = -1.0; for d in t.drawn() { if d.words == w { a = d.alpha } }; a }
   let old_a = alpha("Thinking it over")
   let new_a = alpha(search)
   debug_assert(old_a > 0.0 && old_a < 1.0 && new_a > 0.0 && new_a < 1.0, "both mid-swap: old \{old_a}, new \{new_a}")
   t.run_shown(400.0)
   debug_assert(alpha(search) == 1.0, "the new words at rest")
-  // (the band: the words again in light, in a window that moves across them, the frame drawn anew as it goes)
-  let mut lit = false
-  for d in t.drawn() {
-    if d.words == search && d.ink == comma_tokens::palette_brand_200 {
-      lit = true
+  // (the band (gradientShimmerBand.ts, ai-activity.css): over one sweep and its pause, each glyph of the words takes
+  // the band's brand colours as it passes and its own again after; it reaches the first and the last glyph, and the
+  // words are their own colour alone while it rests)
+  let d = match cas_drawn(t, search) {
+    Some(v) => v
+    None => {
+      debug_assert(false, "activity words drawn")
+      return
     }
   }
-  debug_assert(lit, "the band of light over the words")
-  let f0 = t.frame_hash()
-  t.run_shown(300.0)
-  debug_assert(t.frame_hash() != f0, "the band moves on")
+  let base = comma_ui::colors().text_quaternary
+  let blue = fn(c : Int64) { ((c >> 8) & 0xFFL) - ((c >> 24) & 0xFFL) > 40L }
+  let mut first_lit = false
+  let mut last_lit = false
+  let mut rested = false
+  let mut frames_lit = 0
+  let mut laid_steps = 0
+  for _ in 0..<23 {
+    t.run_shown(100.0)
+    laid_steps += t.frame_perf().tree_laid
+    let gs : Array[(Double, Double, Int64)] = []
+    for g in t.drawn_glyphs() {
+      if g.0 >= d.x - 2.0 && g.0 <= d.x + d.w + 2.0 && g.1 >= d.y - 6.0 && g.1 <= d.y + d.h + 6.0 {
+        gs.push(g)
+      }
+    }
+    debug_assert(gs.length() >= search.length() - 2, "the words' glyphs drawn: \{gs.length()}")
+    let mut lo = 0
+    let mut hi = 0
+    let mut any = false
+    let mut all_base = true
+    for i, g in gs {
+      if g.0 < gs[lo].0 { lo = i }
+      if g.0 > gs[hi].0 { hi = i }
+      any = any || blue(g.2)
+      if (g.2 | 0xFFL) != (base | 0xFFL) { all_base = false }
+    }
+    first_lit = first_lit || blue(gs[lo].2)
+    last_lit = last_lit || blue(gs[hi].2)
+    if any { frames_lit += 1 } else if all_base { rested = true }
+  }
+  debug_assert(first_lit && last_lit, "the band reaches the first glyph (\{first_lit}) and the last (\{last_lit})")
+  debug_assert(frames_lit >= 8 && frames_lit < 23, "lit while it sweeps, not through its pause: \{frames_lit} of 23 frames")
+  debug_assert(rested, "the words their own colour while it rests")
+  debug_assert(laid_steps == 0, "the band paints alone, no relayout across the sweep: \{laid_steps} laid")
+  // (motion reduced: the words still, their own colour)
+  ui::set_reduced_motion(Some(true))
+  t.run_shown(700.0)
+  for g in t.drawn_glyphs() {
+    if g.0 >= d.x - 2.0 && g.0 <= d.x + d.w + 2.0 && g.1 >= d.y - 6.0 && g.1 <= d.y + d.h + 6.0 {
+      debug_assert(!blue(g.2), "no band with motion reduced")
+    }
+  }
+  ui::set_reduced_motion(None)
+  // (when the line is not shown — work stopped, or scrolled above the viewport — the clock stops reading: 0 FPS)
+  let m2 = comma_app_state::AppModel::new(tasks=[], chat=cas_messages(30))
+  let home_live = fn(st : Option[comma_app_state::ParticipantStatusFeed], act : Option[comma_app_state::ActivityFeed]) {
+    cas_live(m2, [comma_app_state::ChatLive::{ thread: "home", status: st, activity: act, older: false, reply: comma_app_state::ReplyWait::NotAwaited }])
+  }
+  home_live(Some(cas_status("home", "active")), Some(cas_activity("thinking", "")))
+  let (t2, sc2) = cas_tester(m2)
+  debug_assert(t2.wanted_after().is_finite(), "while the line is on screen and active, the clock wakes")
+  // (scrolled to the top of 30 messages: the activity line at the bottom is off screen, no clock read)
+  let sc = sc2[sc2.length() - 1]
+  let area = t2.get(view::Role::ScrollArea, label=msg("chat_region")).rect
+  t2.wheel(area.0 + area.2 * 0.5, area.1 + area.3 * 0.5, -sc.most())
+  t2.run_for(2000.0)
+  debug_assert(!t2.wanted_after().is_finite(), "scrolled off screen, no clock read: why=\{t2.wanted_why()}")
+  // (back at bottom, then work stops: after the 180ms continuity hold, no clock read)
+  t2.wheel(area.0 + area.2 * 0.5, area.1 + area.3 * 0.5, sc.most())
+  t2.run_for(600.0)
+  t2.run_shown(200.0)
+  debug_assert(t2.wanted_after().is_finite(), "back on screen, the clock wakes again")
+  home_live(Some(cas_status("home", "stopped")), None)
+  t2.run_for(500.0)
+  debug_assert(!t2.wanted_after().is_finite(), "work stopped, no clock read: why=\{t2.wanted_why()}")
+  cas_done(t2)
+  cas_done(t)
+}
+
+test "Chat Activity: sweep starts at 0 ms on appear, restarts on new key, continues on elapsed tick, and pauses during in-viewport scroll" {
+  let blue = fn(c : Int64) { ((c >> 8) & 0xFFL) - ((c >> 24) & 0xFFL) > 40L }
+  let lit_xs = fn(t : ui::Tester, words : String) -> Array[Double] {
+    let out : Array[Double] = []
+    match cas_drawn(t, words) {
+      Some(d) => {
+        for g in t.drawn_glyphs() {
+          if g.0 >= d.x - 2.0 && g.0 <= d.x + d.w + 2.0 && g.1 >= d.y - 6.0 && g.1 <= d.y + d.h + 6.0 && blue(g.2) {
+            out.push(g.0 - d.x)
+          }
+        }
+      }
+      None => ()
+    }
+    out
+  }
+  // 1. First sweep starts immediately at 0..2000 ms on appear, then pauses at 2000..2300 ms.
+  let m = comma_app_state::AppModel::new(tasks=[], chat=cas_messages(29))
+  let live = fn(st : Option[comma_app_state::ParticipantStatusFeed], act : Option[comma_app_state::ActivityFeed]) {
+    cas_live(m, [comma_app_state::ChatLive::{ thread: "home", status: st, activity: act, older: false, reply: comma_app_state::ReplyWait::NotAwaited }])
+  }
+  let (t, made) = cas_tester(m)
+  let thinking = msg("chat_activity_thinking")
+  live(Some(cas_status("home", "active")), None)
+  t.run_shown(100.0)
+  debug_assert(lit_xs(t, thinking).length() == 0, "at +100 ms of first sweep, cubic-bezier(0.76,0,0.24,1) is still off-left")
+  t.run_shown(900.0)
+  debug_assert(lit_xs(t, thinking).length() >= 3, "at +1000 ms of first sweep, the band is squarely across Thinking: \{lit_xs(t, thinking).length()}")
+  t.run_shown(1100.0)
+  debug_assert(lit_xs(t, thinking).length() == 0, "at +2100 ms (in the 2000..2300 ms pause), Thinking is at rest")
+
+  // 2. Switching to a new activity key restarts the sweep at 0 ms (not carrying over mid-sweep phase).
+  t.run_shown(1200.0)
+  debug_assert(lit_xs(t, thinking).length() >= 3, "mid second sweep before key change")
+  let search = msg("chat_tool_web_search")
+  let started = comma_app_state::fixture_now_ms - 5000L
+  live(Some(cas_status("home", "active", wait_tool="web.search", started=started)), None)
+  t.run_shown(100.0)
+  let search_5s = search + " · 5s"
+  debug_assert(lit_xs(t, search_5s).length() == 0, "new key restarts at 0 ms (+100 ms still off-left): \{lit_xs(t, search_5s).length()}")
+  t.run_shown(900.0)
+  let at_mid = lit_xs(t, search_5s)
+  debug_assert(at_mid.length() >= 3, "new key reaches mid-sweep at +1000 ms: \{at_mid.length()}")
+
+  // 3. Same key with only elapsed-second text updating continues the sweep without restarting.
+  live(Some(cas_status("home", "active", wait_tool="web.search", started=started - 1000L)), None)
+  t.run_shown(100.0)
+  let search_6s = search + " · 6s"
+  debug_assert(lit_xs(t, search_6s).length() >= 3, "elapsed tick under same key continues mid-sweep: \{lit_xs(t, search_6s).length()}")
+
+  // 4. In-viewport small scroll pauses mid-sweep, holds phase for 120 ms, then resumes from the same phase.
+  let fresh = "Checking the build"
+  live(Some(cas_status("home", "active")), Some(comma_app_state::ActivityFeed::{ ..cas_activity("thinking", ""), summary: fresh }))
+  t.run_shown(1000.0)
+  let before_scroll = lit_xs(t, fresh)
+  debug_assert(before_scroll.length() >= 3, "mid-sweep before small scroll: \{before_scroll.length()}")
+  let area = t.get(view::Role::ScrollArea, label=msg("chat_region")).rect
+  // (small upward scroll: keeps the activity line inside the viewport)
+  let _ = made
+  t.wheel(area.0 + area.2 * 0.5, area.1 + area.3 * 0.5, -40.0)
+  t.run_shown(50.0)
+  debug_assert(cas_drawn(t, fresh) is Some(_), "activity line still inside viewport after -40 px scroll")
+  let held_1 = lit_xs(t, fresh)
+  t.run_shown(50.0)
+  let held_2 = lit_xs(t, fresh)
+  debug_assert(held_1.length() >= 3 && held_2 == held_1, "during 120 ms scroll-idle pause, phase stays frozen: \{held_1.length()} vs \{held_2.length()}")
+  // (past 120 ms after last scroll: sweep resumes from the held phase and advances to the right)
+  t.run_shown(400.0)
+  let after_resume = lit_xs(t, fresh)
+  debug_assert(after_resume != held_1, "after 120 ms idle, sweep resumes and moves on from held phase")
   cas_done(t)
 }
 
@@ -356,7 +499,7 @@ test "Chat Activity: Home's thinking bubble becomes the running Task's link as t
     comma_app_state::Message::{ id: "a-1", from: "Comma", at_ms: comma_app_state::fixture_now_ms - 599000L, parts: [comma_app_state::Part::Markdown("Started them."), comma_app_state::Part::TaskCard("t-1"), comma_app_state::Part::TaskCard("t-2")] },
   ]
   let m = comma_app_state::AppModel::new(tasks=[mk("t-1", "Write the report", comma_app_state::TaskState::InProgress), mk("t-2", "Send the summary", comma_app_state::TaskState::Done)], chat~)
-  let home = fn(state : String) { cas_live(m, [comma_app_state::ChatLive::{ thread: "home", status: if state == "" { None } else { Some(cas_status("home", state)) }, activity: None, older: false }]) }
+  let home = fn(state : String) { cas_live(m, [comma_app_state::ChatLive::{ thread: "home", status: if state == "" { None } else { Some(cas_status("home", state)) }, activity: None, older: false, reply: comma_app_state::ReplyWait::NotAwaited }]) }
   home("active")
   let (t, _) = cas_tester(m)
   debug_assert(t.query(view::Role::Status, label=msg("chat_activity_working")) is Some(_), "the Router at work: its line, no link")
@@ -392,7 +535,7 @@ test "Chat Activity: in a Task together a line sent shows no thinking of its own
   m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Together(["t-tog"]))))
   let (t, _) = cas_tester(m)
   debug_assert(t.query(view::Role::Status, label=msg("chat_activity_thinking")) is None, "no thinking while no one works")
-  let set = fn(ps : Option[comma_app_state::ParticipantStatusFeed]) { cas_live(m, [comma_app_state::ChatLive::{ thread: "t-tog", status: ps, activity: None, older: false }]) }
+  let set = fn(ps : Option[comma_app_state::ParticipantStatusFeed]) { cas_live(m, [comma_app_state::ChatLive::{ thread: "t-tog", status: ps, activity: None, older: false, reply: comma_app_state::ReplyWait::NotAwaited }]) }
   set(Some(cas_status("t-tog", "active")))
   t.run_for(600.0)
   debug_assert(t.query(view::Role::Status, label=msg("chat_activity_thinking")) is Some(_), "the Worker at work: thinking")
@@ -405,7 +548,7 @@ test "Chat Activity: in a Task together a line sent shows no thinking of its own
 test "Chat Activity: a Task together's Worker stopped on its model offers no Switch model: the Task runs on Comma's own model" {
   let m = cas_task_model("t-tog", cas_messages(3))
   m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Together(["t-tog"]))))
-  cas_live(m, [comma_app_state::ChatLive::{ thread: "t-tog", status: Some(cas_status("t-tog", "error", issue="model_unavailable")), activity: None, older: false }])
+  cas_live(m, [comma_app_state::ChatLive::{ thread: "t-tog", status: Some(cas_status("t-tog", "error", issue="model_unavailable")), activity: None, older: false, reply: comma_app_state::ReplyWait::NotAwaited }])
   let (t, _) = cas_tester(m)
   debug_assert(t.query(view::Role::Alert, label=msg("chat_model_unavailable_title")) is Some(_), "the stop's card")
   debug_assert(t.query(view::Role::Button, label=msg("task_run_switch")) is None, "no Switch model")

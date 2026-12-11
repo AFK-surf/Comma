@@ -32,6 +32,7 @@ import {
   type HomeReviewItem,
 } from "./home/homeReviewModels";
 import { useWorkspaceTasks, type TaskViewModel } from "./tasks/useWorkspaceTasks";
+import { HomeTaskReviewPreview } from "./home/HomeTaskReviewPreview";
 import { HomeRailFoldProvider, type CommaHomeRailState } from "./home/HomeRailFolds";
 import { commaHomeRailFoldsOpen } from "./shellGeometry";
 import { AppIcon, type AppIconName } from "./icons";
@@ -76,7 +77,6 @@ import {
   useWorkspaceChat,
   type WorkspaceChatState,
 } from "./chat/useWorkspaceChat";
-import { traceCommaNav } from "../devtools/commaNavTrace";
 import { useConversation } from "./chat/conversation/useConversation";
 import { useWorkspaceSkills } from "./chat/useWorkspaceSkills";
 import { CommaAuthContext } from "./auth-context";
@@ -111,14 +111,6 @@ export const HomeRoute = memo(function HomeRoute({
   surfaceActive?: boolean;
   workspaceId?: string | undefined;
 } = {}) {
-  useEffect(() => {
-    if (!import.meta.env.DEV) return undefined;
-    traceCommaNav("home-mount");
-    return () => {
-      traceCommaNav("home-unmount");
-    };
-  }, []);
-
   const locale = useCommaLocale();
   const messages = useCommaMessages();
   const registry = useChatRegistry();
@@ -542,6 +534,24 @@ function HomeConversation({
     },
     [conversationId, groupId, openChat, workspaceId]
   );
+  // A Task card's Reply opens its Task beside Home, the way an inline Task in the chat does: Home stays where it is.
+  const handlePreviewTask = useCallback(
+    (task: TaskViewModel) => {
+      if (!conversationId || !groupId || !workspaceId) return false;
+      openChat(
+        { conversationId, groupId, workspaceId },
+        {
+          conversationId: task.conversationId,
+          groupId: task.groupId,
+          kind: "agent_task",
+          title: task.title,
+          workspaceId: task.workspaceId,
+        }
+      );
+      return true;
+    },
+    [conversationId, groupId, openChat, workspaceId]
+  );
   const handleOpenInCommaBrowser = useCallback(
     (url: string, options?: { sourceId?: string | undefined }) => {
       if (!conversationId || !groupId || !workspaceId) return;
@@ -789,6 +799,7 @@ function HomeConversation({
       >
         <HomeFirstPrinciplesHost
           greetingName={greetingName}
+          onPreviewTask={handlePreviewTask}
           onConnectApps={onConnectApps}
           onOpenInCommaBrowser={handleOpenInCommaBrowser}
           onSendPrompt={handleSendPrompt}
@@ -867,6 +878,7 @@ function HomeDeskRouterChatOutlet() {
 
 const HomeFirstPrinciplesHost = memo(function HomeFirstPrinciplesHost({
   greetingName,
+  onPreviewTask,
   onConnectApps,
   onOpenInCommaBrowser,
   onSendPrompt,
@@ -877,6 +889,8 @@ const HomeFirstPrinciplesHost = memo(function HomeFirstPrinciplesHost({
   stagedPromptTexts,
 }: {
   greetingName?: string | undefined;
+  /** Opens a Task beside Home; false when Home has no conversation to open it from. */
+  onPreviewTask?: ((task: TaskViewModel) => boolean) | undefined;
   onConnectApps?: (() => void) | undefined;
   onOpenInCommaBrowser?:
     | ((url: string, options?: { sourceId?: string | undefined }) => void)
@@ -1003,6 +1017,12 @@ const HomeFirstPrinciplesHost = memo(function HomeFirstPrinciplesHost({
       void navigate(openTaskTarget(task));
     },
     [navigate]
+  );
+  const handlePreviewTask = useCallback(
+    (task: TaskViewModel) => {
+      if (!onPreviewTask?.(task)) handleOpenTaskPage(task);
+    },
+    [handleOpenTaskPage, onPreviewTask]
   );
   const handleOpenCollaboration = useCallback(
     (collaboration: Collaboration) => {
@@ -1227,6 +1247,28 @@ const HomeFirstPrinciplesHost = memo(function HomeFirstPrinciplesHost({
   });
 
   const renderRouterChat = useCallback(() => <HomeDeskRouterChatOutlet />, []);
+  // A Task waiting for review is decided on what its Worker wrote: its card reads it.
+  const renderTaskPreview = useCallback(
+    ({
+      active,
+      eager,
+      openDetail,
+      task,
+    }: {
+      active: boolean;
+      eager: boolean;
+      openDetail: () => void;
+      task: TaskViewModel;
+    }) => (
+      <HomeTaskReviewPreview
+        eager={eager}
+        enabled={active}
+        onOpenDetail={openDetail}
+        task={task}
+      />
+    ),
+    []
+  );
 
   return (
     <HomeFirstPrinciples
@@ -1234,6 +1276,7 @@ const HomeFirstPrinciplesHost = memo(function HomeFirstPrinciplesHost({
       currentUserId={auth?.userId ?? undefined}
       greetingName={greetingName}
       items={items}
+      onAskRouter={onSendPrompt}
       onDiscuss={handleDiscuss}
       onDismiss={handleDismiss}
       onExecute={handleExecute}
@@ -1241,6 +1284,7 @@ const HomeFirstPrinciplesHost = memo(function HomeFirstPrinciplesHost({
       onOpenCollaboration={handleOpenCollaboration}
       onOpenSource={handleOpenSource}
       onOpenTaskPage={handleOpenTaskPage}
+      onPreviewTask={handlePreviewTask}
       onOpenUrl={onOpenInCommaBrowser}
       people={peopleContacts ?? undefined}
       peopleEnabled={peopleEnabled}
@@ -1261,6 +1305,7 @@ const HomeFirstPrinciplesHost = memo(function HomeFirstPrinciplesHost({
           }
         : {})}
       renderRouterChat={renderRouterChat}
+      renderTaskPreview={renderTaskPreview}
       surfaceActive={surfaceActive}
       workspaceId={workspaceId ?? ""}
       stagedPromptTexts={stagedPromptTexts}

@@ -1,5 +1,6 @@
 import { initializeCommaI18n } from "@comma/i18n";
 import { CommaI18nProvider } from "@comma/i18n/react";
+import { uiClock, type CancelUiTimer } from "@comma/ui/clock";
 import { Button } from "@comma/ui/components/Button";
 import type { Meta, StoryObj } from "@storybook/react-vite";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
@@ -101,12 +102,12 @@ function useStoryPlugins(
   initial: Connections
 ): { list: OnboardingPluginList; connect: (pluginId: string) => void } {
   const [connections, setConnections] = useState(initial);
-  const timer = useRef<number>(undefined);
-  useEffect(() => () => window.clearTimeout(timer.current), []);
+  const timer = useRef<CancelUiTimer | undefined>(undefined);
+  useEffect(() => () => timer.current?.(), []);
 
   // Another Connect replaces the sign-in in flight; the browser answers later.
   const connect = useCallback((pluginId: string) => {
-    window.clearTimeout(timer.current);
+    timer.current?.();
     setConnections((current) => ({
       ...Object.fromEntries(
         Object.entries(current).map(([id, connection]) => [
@@ -116,10 +117,10 @@ function useStoryPlugins(
       ),
       [pluginId]: "connecting",
     }));
-    timer.current = window.setTimeout(
-      () => setConnections((current) => ({ ...current, [pluginId]: "connected" })),
-      2400
-    );
+    timer.current = uiClock.after(2400, () => {
+      timer.current = undefined;
+      setConnections((current) => ({ ...current, [pluginId]: "connected" }));
+    });
   }, []);
 
   if (workspace.status === "preparing")
@@ -171,16 +172,26 @@ function StoryPermissions({
   onAdvance,
 }: OnboardingPermissionsSlot & { mac: StoryMac }) {
   const [actions, setActions] = useState(macRows[mac]);
-  const timers = useRef<number[]>([]);
+  const timers = useRef(new Set<CancelUiTimer>());
   useEffect(() => {
     const scheduled = timers.current;
-    return () => scheduled.forEach((timer) => window.clearTimeout(timer));
+    return () => {
+      for (const cancel of scheduled) cancel();
+      scheduled.clear();
+    };
   }, []);
   const set = (id: PermissionId, action: OnboardingPermissionRow["action"]) =>
     setActions((current) => ({ ...current, [id]: action }));
   const allow = (id: PermissionId) => {
     set(id, "pending");
-    timers.current.push(window.setTimeout(() => set(id, "done"), 1800));
+    let fired = false;
+    let cancel: CancelUiTimer | undefined;
+    cancel = uiClock.after(1800, () => {
+      fired = true;
+      if (cancel) timers.current.delete(cancel);
+      set(id, "done");
+    });
+    if (!fired) timers.current.add(cancel);
   };
   return (
     <PermissionsPanel
@@ -257,19 +268,39 @@ function OnboardingStory(args: OnboardingStoryArgs) {
       : { status: args.workspace };
   const plugins = useStoryPlugins(workspace, args.catalog, args.connections);
   const save = args.save;
+  const pendingSaves = useRef(new Set<() => void>());
+  useEffect(() => {
+    const active = pendingSaves.current;
+    return () => {
+      for (const cancel of active) cancel();
+      active.clear();
+    };
+  }, []);
   const saveRouterName = useCallback(
     (name: string) =>
       save === "hang"
         ? new Promise<void>(() => undefined)
         : new Promise<void>((resolve, reject) => {
-            window.setTimeout(() => {
+            let settled = false;
+            let cancelTimer: CancelUiTimer | undefined;
+            const abort = () => {
+              if (settled) return;
+              settled = true;
+              cancelTimer?.();
+              reject(new Error("Onboarding story unmounted."));
+            };
+            cancelTimer = uiClock.after(600, () => {
+              if (settled) return;
+              settled = true;
+              pendingSaves.current.delete(abort);
               if (save === "fail") {
                 reject(new Error("The story's Router does not save names."));
                 return;
               }
               setRouterName(name);
               resolve();
-            }, 600);
+            });
+            if (!settled) pendingSaves.current.add(abort);
           }),
     [save]
   );

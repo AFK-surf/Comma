@@ -64,7 +64,7 @@ defmodule SalixIM.AppAvailabilityTest do
         platform = @platform
         previous = SystemsRuntime.get_env(:salix_im, platform.base_key)
         start_supervised!(FakePlatform)
-        port = BanditServer.start!(fn p -> {Bandit, plug: FakePlatform, port: p} end)
+        port = BanditServer.start_plug!(FakePlatform)
         SystemsRuntime.put_env(:salix_im, platform.base_key, "http://127.0.0.1:#{port}/open-apis")
         platform.api.reset_token_cache()
         platform.module.reset_cache()

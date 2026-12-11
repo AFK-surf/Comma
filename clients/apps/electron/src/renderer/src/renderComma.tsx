@@ -5,6 +5,7 @@ import {
   CommaAppearanceProvider,
   MeetingRecorderWindowApp,
   OnboardingWindowApp,
+  ProactivePreviewWindow,
   SitePermissionMenuApp,
   BrowserInspectionComposer,
   CommaClientSettingsI18nProvider,
@@ -50,6 +51,11 @@ if (isMeetingRecorderWindow) {
   document.documentElement.dataset.commaWindowRole = "meeting-recorder";
   document.body.dataset.commaWindowRole = "meeting-recorder";
 }
+// The memory-only draft preview Main opens for a proactive PRD (its role, on Main's
+// `#/proactive-preview` route): its own bridge, no session.
+const isProactivePreviewWindow =
+  rendererRole === "proactive-preview-window" ||
+  location.hash.startsWith("#/proactive-preview");
 const isOnboardingWindow = rendererRole === "onboarding-window";
 if (isOnboardingWindow) {
   // The onboarding window covers the whole display: its page stays transparent
@@ -75,19 +81,23 @@ const RendererApp = isBrowserInspectionComposer
 // <Toaster />, so a toast raised from a shared chat component here would be
 // retained forever in these long-lived accessory windows.
 setToastsEnabled(
-  !isSitePermissionMenu && !isMeetingRecorderWindow && !isBrowserInspectionComposer
+  !isSitePermissionMenu &&
+    !isMeetingRecorderWindow &&
+    !isBrowserInspectionComposer &&
+    !isProactivePreviewWindow
 );
 
 async function renderComma() {
   const bridge = getNativeBridge();
   // Start opening the utility-process core channel concurrently with reading
   // preferences so main/onboarding/recorder windows do not serialize both IPCs.
-  const core = isSitePermissionMenu
-    ? null
-    : new CoreClient(
-        electronCoreOpener(() => bridge.core.open()),
-        { onFault: (error) => reportCommaClientError(error, "core_fault") }
-      );
+  const core =
+    isSitePermissionMenu || isProactivePreviewWindow
+      ? null
+      : new CoreClient(
+          electronCoreOpener(() => bridge.core.open()),
+          { onFault: (error) => reportCommaClientError(error, "core_fault") }
+        );
   const initialPreferences = await bridge.appPreferences.state
     .get()
     .catch(() => undefined);
@@ -101,7 +111,7 @@ async function renderComma() {
     defaultCommaClientSettings;
   const locale = resolveLocalePreference(initialClientSettings.localePreference);
   initializeCommaI18n([locale]);
-  if (isMeetingRecorderWindow || isSitePermissionMenu) {
+  if (isMeetingRecorderWindow || isSitePermissionMenu || isProactivePreviewWindow) {
     createRoot(root!).render(
       <StrictMode>
         <CommaElectronClientSettingsProvider initialPreferences={initialPreferences}>
@@ -110,6 +120,11 @@ async function renderComma() {
               {isSitePermissionMenu ? (
                 <CommaAppearanceProvider syncNativeAppearance={false}>
                   <SitePermissionMenuApp />
+                </CommaAppearanceProvider>
+              ) : isProactivePreviewWindow ? (
+                // Only the draft Main holds and its actions (`proactivity.proposals`): no core, no session.
+                <CommaAppearanceProvider syncNativeAppearance={false}>
+                  <ProactivePreviewWindow />
                 </CommaAppearanceProvider>
               ) : (
                 // The recorder shows the client core's meeting recorder: a channel of its own, no session calls.

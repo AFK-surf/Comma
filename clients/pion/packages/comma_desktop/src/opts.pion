@@ -10,6 +10,9 @@
 //   comma_desktop --version            this build's version, version code and channel (build.json: release.pion)
 //   comma_desktop --check-feed <file> [--from <code>]
 //                                      a release feed read as build <code> (default this build's) would read it
+//   comma_desktop --electron-handoff   an inheriting build's handoff from the Electron app (electron_handoff.pion), run
+//                                      as its first launch runs it, without the window: its journal and the vault's
+//                                      account counts on stdout, no secret; exit 2 for a build of its own identity
 //   comma_desktop --build-identity     what the program was packed as (release.pion `packed_identity_report`), asked by
 //                                      the packaging scripts before they write build.json's identity
 //   comma_desktop --veloapp-install|--veloapp-updated|--veloapp-obsolete|--veloapp-uninstall <version>
@@ -34,6 +37,8 @@ pub enum Mode {
   CheckFeed(String, Int)
   // A Velopack lifecycle hook (`--veloapp-updated` and the others): nothing to do, exit 0 at once.
   VelopackHook(String)
+  // An inheriting build's handoff run alone, no window (`--electron-handoff`): what it did, no secret in it.
+  ElectronHandoff
   Help
   Bad(String)
 }
@@ -109,6 +114,9 @@ pub fn parse_opts(args : Array[String], default_channel~ : comma_protocol::Comma
       i = i + 2
     } else if a == "--demo" {
       mode = Mode::Demo
+      i = i + 1
+    } else if a == "--electron-handoff" {
+      mode = Mode::ElectronHandoff
       i = i + 1
     } else if a == "--smoke-test" {
       match value(i) {

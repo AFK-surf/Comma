@@ -76,7 +76,7 @@ test "live: a Task's sheet opens its conversation in the core, and a reply from 
   debug_assert(nav.task.get() == Some("t-smoke"), "the sheet")
   // (the phone's sheet is the model's route, so the bridge opened the Task's conversation)
   debug_assert(b.model.route.get() == comma_app_state::Route::Chat("t-smoke"), "the sheet is the Task's route")
-  debug_assert(posted(app, "GET", "/v1/comma/groups/g_demo/conversations/t-smoke/messages") >= 1, "the history asked")
+  debug_assert(posted(app, "GET", "/v1/comma/groups/g_demo/conversations/t-smoke") >= 1, "its conversation read (a Task's detail)")
   debug_assert(drawn_words(t).contains("帮我把冒烟任务的结果整理成一份简报。"), "its conversation from the core")
   // (the Worker's two replies are one run: who wrote them, once over the first)
   let mut workers = 0
@@ -357,7 +357,7 @@ test "live: opened straight on a Task's sheet (the app's start page), its conver
   let t = ui::Tester::tree(fn(root : view::View) { mobile_app(root, b, nav) }, w=402.0, h=874.0, dark=false, theme=comma_ui::ui_theme, platform=1)
   ui::set_system_bars(62.0, 34.0, 0.0, 0.0)
   t.run_shown(800.0)
-  debug_assert(posted(app, "GET", "/v1/comma/groups/g_demo/conversations/t-smoke/messages") >= 1, "the history asked")
+  debug_assert(posted(app, "GET", "/v1/comma/groups/g_demo/conversations/t-smoke") >= 1, "its conversation read (a Task's detail)")
   debug_assert(drawn_words(t).contains("帮我把冒烟任务的结果整理成一份简报。"), "its conversation: " + drawn_words(t).join(" | "))
   t.dispose()
 }

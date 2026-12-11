@@ -1,0 +1,72 @@
+// Settings › Keyboard shortcuts: each shortcut's Clear while its keys are recorded (SettingsShortcut.tsx `showClear`,
+// `clearShortcut`, Backspace or Delete alone; AppSettingsRoute.tsx `onClear`): Quick Chat back to the platform's own,
+// Open Comma and an app shortcut to none. Reset all to defaults puts back the app shortcuts alone
+// (commaAppShortcuts.tsx `isDefault`, `resetAll`): a changed Quick Chat never enables it.
+
+fn sc_label(m : comma_app_state::AppModel, title : String, accel : String) -> String {
+  title + ": " + comma_app_state::accel_caps(accel, m.platform).join(" ")
+}
+
+fn sc_quick(m : comma_app_state::AppModel) -> String {
+  sc_label(m, msg("settings_quick_chat"), signals::untracked(fn() { m.quick_chat_shortcut() }))
+}
+
+fn sc_clear_shown(t : ui::Tester) -> Bool {
+  t.query(view::Role::Button, label="Clear shortcut") is Some(_)
+}
+
+test "Keyboard: Quick Chat changed leaves Reset all disabled; recording it shows Clear, which puts the double tap back" {
+  set_locale(comma_i18n::Locale::En)
+  let (m, t, _) = opened(comma_app_state::SettingsTab::KeyboardShortcuts)
+  let reset_off = fn() { t.query(view::Role::Button, label=msg("settings_reset_shortcuts"), disabled=true) is Some(_) }
+  // (at the platform's own double tap: recording it shows no Clear)
+  t.act(view::Role::Button, view::Action::Activate, label=sc_quick(m))
+  t.run_for(100.0)
+  debug_assert(m.settings_dialog.get() == comma_app_state::SettingsDialog::Recording("quick_chat") && !sc_clear_shown(t), "the default: nothing to clear")
+  m.act(comma_app_state::AppAction::Key(comma_app_state::key("KeyU", mods="ctrl+alt"), 0.0, false))
+  t.run_for(200.0)
+  let changed = signals::untracked(fn() { m.quick_chat_shortcut() })
+  debug_assert(changed != "tap:meta" && reset_off(), "Quick Chat changed (" + changed + "), Reset all still disabled")
+  t.act(view::Role::Button, view::Action::Activate, label=sc_quick(m))
+  t.run_for(100.0)
+  debug_assert(sc_clear_shown(t), "recording a changed Quick Chat: Clear over it")
+  t.act(view::Role::Button, view::Action::Activate, label="Clear shortcut")
+  t.run_for(200.0)
+  debug_assert(signals::untracked(fn() { m.quick_chat_shortcut() }) == "tap:meta" && m.pref(comma_app_state::quick_chat_pref, "x") == "", "the double tap back, kept as the platform's own")
+  debug_assert(m.settings_dialog.get() == comma_app_state::SettingsDialog::NoDialog && !sc_clear_shown(t) && reset_off(), "recording ended, Reset all still disabled")
+  debug_assert(shows(t, "Double-tap ⌘ and speak a message to Comma, from anywhere."), "its words say the double tap again")
+  t.dispose()
+}
+
+test "Keyboard: Backspace or Delete while recording clears Open Comma and an app shortcut to none, kept so" {
+  set_locale(comma_i18n::Locale::En)
+  let (m, t, _) = opened(comma_app_state::SettingsTab::KeyboardShortcuts)
+  // (Open Comma: none)
+  t.act(view::Role::Button, view::Action::Activate, label=sc_label(m, msg("settings_open_comma"), comma_app_state::open_comma_default))
+  t.run_for(100.0)
+  debug_assert(sc_clear_shown(t), "Open Comma has keys: Clear")
+  m.act(comma_app_state::AppAction::Key(comma_app_state::key("Backspace"), 0.0, false))
+  t.run_for(200.0)
+  debug_assert(m.pref(comma_app_state::open_comma_pref, comma_app_state::open_comma_default) == "" && m.settings_dialog.get() == comma_app_state::SettingsDialog::NoDialog, "Open Comma: none")
+  // (New task: none; an app shortcut changed, so Reset all can put it back)
+  t.act(view::Role::Button, view::Action::Activate, label=msg("settings_new_task") + ": ⌘ N")
+  t.run_for(100.0)
+  m.act(comma_app_state::AppAction::Key(comma_app_state::key("Delete"), 0.0, false))
+  t.run_for(200.0)
+  debug_assert(t.query(view::Role::Button, label=msg("settings_new_task") + ": ") is Some(_), "New task: no keys")
+  debug_assert(t.query(view::Role::Button, label=msg("settings_reset_shortcuts"), disabled=false) is Some(_), "an app shortcut changed: Reset all enabled")
+  // (a modifier with Backspace is a chord to record, not a Clear)
+  t.act(view::Role::Button, view::Action::Activate, label=sc_quick(m))
+  t.run_for(100.0)
+  m.act(comma_app_state::AppAction::Key(comma_app_state::key("Backspace", mods="cmd"), 0.0, false))
+  t.run_for(100.0)
+  debug_assert(m.settings_dialog.get() == comma_app_state::SettingsDialog::Recording("quick_chat"), "⌘Backspace: still recording")
+  t.dispose()
+  // (kept on this device: a page made again from the kept preferences shows the same)
+  let kept = signals::untracked(fn() { m.prefs.get() })
+  let (m2, t2, _) = opened(comma_app_state::SettingsTab::KeyboardShortcuts)
+  m2.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::PrefsLoaded(kept)))
+  t2.run_for(200.0)
+  debug_assert(t2.query(view::Role::Button, label=msg("settings_new_task") + ": ") is Some(_) && m2.pref(comma_app_state::open_comma_pref, comma_app_state::open_comma_default) == "", "after a restart: both still none")
+  t2.dispose()
+}

@@ -1,8 +1,9 @@
 defmodule SalixIM.ProviderReceipts do
   @moduledoc false
 
+  alias SalixIM.AddressingEvidence
+  alias SalixIM.CredentialRedaction
   alias SalixIM.Provider.Slack.EndpointRevision
-  alias SalixIM.Triage.AddressingEvidence
   alias SalixStore.{CasRecord, Keys, S3}
 
   @slack_triage_authority_keys ~w(
@@ -369,8 +370,7 @@ defmodule SalixIM.ProviderReceipts do
   # Owner decision: Bearer spans never enter a Triage receipt, so admission
   # checks, sealed events and every later hash see only the withheld form.
   defp withhold_bearer_text(%{"text" => text} = message) when is_binary(text),
-    do:
-      Map.put(message, "text", SalixIM.Triage.IdentityContract.withhold_bearer_credentials(text))
+    do: Map.put(message, "text", CredentialRedaction.withhold_bearer_credentials(text))
 
   defp withhold_bearer_text(message), do: message
 

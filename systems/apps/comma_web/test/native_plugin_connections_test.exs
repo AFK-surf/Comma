@@ -247,8 +247,6 @@ defmodule CommaWeb.NativePluginConnectionsTest do
 
             SystemsRuntime.Proc.receive do
               :release -> :ok
-            after
-              5_000 -> :ok
             end
 
             SystemsRuntime.Proc.send(gate, :slack_mcp_unblocked)
@@ -271,8 +269,6 @@ defmodule CommaWeb.NativePluginConnectionsTest do
 
             SystemsRuntime.Proc.receive do
               :continue -> :ok
-            after
-              5_000 -> raise "OAuth callback probe timed out"
             end
           end
 
@@ -573,7 +569,14 @@ defmodule CommaWeb.NativePluginConnectionsTest do
     SystemsRuntime.put_env(:salix_web, :composio_client_mod, LegacyComposio)
 
     bandit =
-      start_supervised!({Bandit, plug: Provider, port: 0, ip: {127, 0, 0, 1}, startup_log: false})
+      start_supervised!(
+        {Bandit,
+         plug: Provider,
+         port: 0,
+         ip: {127, 0, 0, 1},
+         startup_log: false,
+         thousand_island_options: [num_acceptors: 2]}
+      )
 
     {:ok, {_, port}} = ThousandIsland.listener_info(bandit)
     base = "http://127.0.0.1:#{port}"
@@ -2579,7 +2582,10 @@ defmodule CommaWeb.NativePluginConnectionsTest do
         })
       end)
 
-    assert_receive {:oauth_exchange, exchange}
+    exchange =
+      SystemsRuntime.Proc.receive do
+        {:oauth_exchange, exchange} -> exchange
+      end
 
     assert {:ok, :ok} =
              PluginConnections.cancel_operation(

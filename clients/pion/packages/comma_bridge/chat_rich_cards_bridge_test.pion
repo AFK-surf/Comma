@@ -53,8 +53,9 @@ fn sample_chat_view(conv : String, group : String, title : String, msg : comma_p
     error: None,
     history_known: true,
     reply_to: None,
-    participant_status: None,
+    participant_status: None, sync_warning: "",
     activity: None,
+    reply_wait: comma_core::ReplyWait::NotAwaited,
   }
 }
 

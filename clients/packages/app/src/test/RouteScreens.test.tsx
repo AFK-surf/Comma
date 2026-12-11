@@ -921,27 +921,6 @@ describe("HomeRoute startup draft", () => {
     expect(harness.retryWorkspaceChat).toHaveBeenCalledOnce();
   });
 
-  it("renders the Two-Hemisphere Home composition before the first message", () => {
-    harness.chatState = readyState();
-    harness.conversationState.status = "ready";
-    harness.conversationState.errorKind = undefined;
-    harness.conversationState.messages = [];
-    harness.conversationState.pending = [];
-
-    render(homeUi());
-
-    const homeLayout = screen.getByTestId("home-desk-layout");
-    expect(homeLayout).toContainElement(screen.getByTestId("fp-router-hemisphere"));
-    expect(homeLayout).toContainElement(screen.getByTestId("chat-empty"));
-    expect(homeLayout).toContainElement(screen.getByTestId("fp-greeting-subtitle"));
-    expect(screen.queryByTestId("home-tasks-rail")).toBeNull();
-    expect(screen.queryByRole("button", { name: "Full-access" })).toBeNull();
-    expect(screen.getByRole("button", { name: "Voice input" })).toBeVisible();
-    expect(
-      screen.queryByRole("heading", { name: "What do you want to do" })
-    ).toBeNull();
-  });
-
   it("keeps the two-column Home layout in a Team workspace without personal briefing", () => {
     harness.activeWorkspace = {
       groupId: "grp_team",

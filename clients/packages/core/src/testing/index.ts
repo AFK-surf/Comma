@@ -17,11 +17,9 @@ import { Deferred, Effect, Result, type Scope } from "effect";
 import type { DriveEntry } from "../contract.ts";
 import { Core } from "../core.ts";
 import type { CoreLimits } from "../limits.ts";
-import { base64, fromBase64, Recorder } from "../record.ts";
+import { Recorder } from "../record.ts";
 import { holdToWork, WorkMeter } from "./work.ts";
-import { expect, onTestFailed, onTestFinished } from "vitest";
-import { mkdirSync, writeFileSync } from "node:fs";
-import { basename, dirname, join } from "node:path";
+import { onTestFailed, onTestFinished } from "vitest";
 import {
   authHeaders,
   HostUnsupported,
@@ -662,7 +660,7 @@ export class FakeHost implements Host {
   readonly storageFails = { reads: false, writes: false };
   readonly locks: FakeLocks;
   readonly hints: FakeHints;
-  /** The web session's ports: Web Locks and hints in memory (a replay serves them from its log). */
+  /** The web session's ports: Web Locks and hints in memory. */
   webSession: WebSessionPorts;
   /** Main's session ports (Electron): a test gives them (`FakeMain`) to run the Electron session lifecycle. */
   bearerSession?: BearerSessionPorts;
@@ -933,35 +931,22 @@ export function startTestCore(
   options: {
     coalesceMs?: number;
     limits?: Partial<CoreLimits>;
-    /**
-     * false: a UI test's core, whose inputs come as the page's real timers and renders bring them (the test does not
-     * move time for them): its run is not played again.
-     */
-    replays?: boolean;
   } = {}
 ): Core {
-  // Every test core records what it is told; a failed test shows the log, which `replay` can play again.
   const recorder = new Recorder();
   try {
     onTestFailed(() => {
-      console.error(
-        `The core's log (replay it with testing/replay.ts):\n${recorder.dump()}`
-      );
+      console.error(`The core's log:\n${recorder.dump()}`);
     });
-    if (options.replays !== false) {
-      if (process.env.CORE_GOLDEN_WRITE) keepGolden(recorder, host, options);
-      playsAgain(recorder, host, options);
-    }
   } catch {
-    // Not inside a test (a helper made at load): nothing to show it on.
+    // A helper outside a test has no failure hook.
   }
-  const { replays: _replays, ...coreOptions } = options;
   const meter = new WorkMeter();
   const core = new Core(host, {
     ...(host.time ? { clock: host.time.clock } : {}),
     recorder,
     meter: meter.counting,
-    ...coreOptions,
+    ...options,
   });
   works.set(core, meter);
   let account = core.session.accountKey();
@@ -1344,106 +1329,4 @@ export class FakeLocalDrive implements LocalDrivePorts {
     this.#listeners.add(listener);
     return () => void this.#listeners.delete(listener);
   }
-}
-
-const goldenCounts = new Map<string, number>();
-
-/**
- * With `CORE_GOLDEN_WRITE` set, a passing test's log is kept as a golden run under `test/golden/<file>/`: what the core
- * was told and what it did, which `test/golden.test.ts` plays again on every change to the core. A refactor that keeps
- * the core's behavior plays every golden run to the same outputs at the same times.
- */
-function keepGolden(
-  recorder: Recorder,
-  host: FakeHost,
-  options: { coalesceMs?: number; limits?: Partial<CoreLimits> }
-): void {
-  const state = expect.getState();
-  const file = state.testPath;
-  const name = state.currentTestName;
-  if (!file || !name) return;
-  onTestFinished((context) => {
-    if (context.task.result?.state !== "pass") return;
-    const slug = name
-      .replace(/[^\p{L}\p{N}]+/gu, "-")
-      .replace(/^-|-$/g, "")
-      .slice(0, 120);
-    const key = `${file}\n${slug}`;
-    const n = goldenCounts.get(key) ?? 0;
-    goldenCounts.set(key, n + 1);
-    const dir = join(
-      dirname(file),
-      "golden",
-      basename(file).replace(/\.test\.ts$/, "")
-    );
-    mkdirSync(dir, { recursive: true });
-    writeFileSync(
-      join(dir, `${slug}${n ? `-${n}` : ""}.json`),
-      `${JSON.stringify(
-        {
-          test: name,
-          sessionSource: host.sessionSource,
-          ...(options.coalesceMs !== undefined
-            ? { coalesceMs: options.coalesceMs }
-            : {}),
-          ...(options.limits ? { limits: options.limits } : {}),
-          until: host.time?.now() ?? 0,
-          inputs: recorder.inputs,
-          outputs: recorder.outputs,
-        },
-        goldenBytes
-      )}\n`
-    );
-  });
-}
-
-/** Bytes in a golden run's JSON: `{"$u8": base64}` (a UI's message may carry them). */
-export function goldenBytes(_key: string, value: unknown): unknown {
-  return value instanceof Uint8Array ? { $u8: base64(value) } : value;
-}
-
-export function goldenBytesBack(_key: string, value: unknown): unknown {
-  return value !== null &&
-    typeof value === "object" &&
-    "$u8" in value &&
-    Object.keys(value).length === 1
-    ? fromBase64((value as { $u8: string }).$u8)
-    : value;
-}
-
-/**
- * Test files whose runs do not play again exactly yet: an input reaches their cores unrecorded (each is being fixed).
- * The list only shrinks.
- */
-const REPLAY_GAPS = new Set([
-  // Two tests call TaskSummaries.invalidate/record directly, not through an input the core takes.
-  "task-summaries.test.ts",
-]);
-
-/**
- * After a passing test, its core's log is played again on a new core: the same inputs at the same times must give the
- * same outputs, or the test fails. An input the core takes unrecorded (a direct call, the wall clock, a host answer
- * the recorder misses) shows here, in the test that brought it.
- */
-function playsAgain(
-  recorder: Recorder,
-  host: FakeHost,
-  options: { coalesceMs?: number; limits?: Partial<CoreLimits> }
-): void {
-  const file = expect.getState().testPath;
-  if (!host.time || !file || REPLAY_GAPS.has(basename(file))) return;
-  onTestFinished(async (context) => {
-    if (context.task.result?.state !== "pass") return;
-    const { comparable, replay } = await import("./replay.ts");
-    const log = { inputs: [...recorder.inputs], outputs: [...recorder.outputs] };
-    const again = await replay(log, {
-      sessionSource: host.sessionSource,
-      ...(options.coalesceMs !== undefined ? { coalesceMs: options.coalesceMs } : {}),
-      ...(options.limits ? { limits: options.limits } : {}),
-      until: host.time?.now() ?? 0,
-    });
-    expect(comparable(again.outputs), "the core's run, played again").toEqual(
-      comparable(log.outputs)
-    );
-  });
 }

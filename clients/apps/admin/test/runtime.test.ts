@@ -34,10 +34,10 @@ describe("Comma Admin runtime boundary", () => {
 
     expect(
       createAdminViteConfig({
-        COMMA_API_BASE_URL: "http://127.0.0.1:65535",
+        COMMA_API_BASE_URL: "https://dev-override.example.test",
         COMMA_BUILD_FLAVOR: "dev",
       }).define.COMMA_DEFINED_API_BASE_URL
-    ).toBe(JSON.stringify("http://127.0.0.1:65535"));
+    ).toBe(JSON.stringify("https://dev-override.example.test"));
 
     for (const flavor of ["staging", "prod"] as const) {
       expect(() =>

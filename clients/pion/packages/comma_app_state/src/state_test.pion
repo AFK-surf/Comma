@@ -309,7 +309,7 @@ test "drive, plugins, apps, people: listing, preview, add and take out, run, rol
   let ps = fixture_plugins()
   debug_assert(installed_plugins(ps).length() == 4 && plugin_categories(ps, "").length() == 2, "installed, categories")
   debug_assert(plugin_categories(ps, "linear")[0].1.length() == 1, "search")
-  debug_assert(m.dispatch(AppAction::SetPlugin("github", true)) == [Effect::SetPlugin("github", true)], "added")
+  debug_assert(m.dispatch(AppAction::SetPlugin("github", true, "")) == [Effect::InstallPlugin("github", "plugins", "")], "added")
   debug_assert(match find_plugin(m.plugins.get(), "github") { Some(p) => p.status == PluginStatus::Available; None => false }, "where it was until the host lists it")
   debug_assert(filter_apps(fixture_apps(), "trip").length() == 1, "apps search")
   debug_assert(m.dispatch(AppAction::RunApp(Some("a-standup"))) == [Effect::RunApp("a-standup")] && m.app_running.get() == Some("a-standup"), "an app runs")
@@ -338,12 +338,14 @@ test "links: the Electron app's grammar for home, a task and a Mini App; anythin
   debug_assert(parse_app_link("COMMA://Home/", "comma") == Some(AppLink::LinkHome), "scheme and host in any case, a bare /")
   debug_assert(parse_app_link("comma-staging://task?workspace=w1&group=g.2&task=t:3", "comma-staging") == Some(AppLink::LinkTask("w1", "g.2", "t:3")), "a task")
   debug_assert(parse_app_link("comma://task?task=t&group=g&workspace=w", "comma") == Some(AppLink::LinkTask("w", "g", "t")), "its parameters in any order")
+  debug_assert(parse_app_link("comma://task?workspace=w&group=g&task=t&extra=1", "comma") == Some(AppLink::LinkTask("w", "g", "t")), "other parameters let be, as task-link.ts does")
+  debug_assert(parse_app_link("comma://task?workspace=w&group=g&task=t&task=u&tag=a&tag=b", "comma") == Some(AppLink::LinkTask("w", "g", "t")), "the first of a repeated one, as URLSearchParams.get")
   let token = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJ_-01234"
   debug_assert(parse_app_link("comma://apps/link/" + token, "comma") == Some(AppLink::LinkMiniApp(token)), "a Mini App link")
   for bad in [
     "comma-staging://home", "https://home", "comma:home", "comma://home#x", "comma://home?x=1", "comma://user@home",
-    "comma://home:8080", "comma://task?workspace=w&group=g", "comma://task?workspace=w&group=g&task=t&task=u",
-    "comma://task?workspace=w&group=g&task=t&extra=1", "comma://task?workspace=..&group=g&task=t",
+    "comma://home:8080", "comma://task?workspace=w&group=g",
+    "comma://task?workspace=..&group=g&task=t",
     "comma://task?workspace=w%20x&group=g&task=t", "comma://task/x?workspace=w&group=g&task=t",
     "comma://apps/link/short", "comma://apps/link/" + token + "/more", "comma://apps/link/" + token + "?a=b",
     "comma://settings",
@@ -366,13 +368,78 @@ test "links open their place once signed in; one that comes before waits for sig
   debug_assert(m.route.get() == Route::Home && m.can_back(), "home, with the way back kept")
 }
 
-test "notifications: only a task newly needing review, never on the first load; opening one reads it" {
+// (Old: the Raycast extension's links (launcher-link.ts) were refused, a task by its path and words for Home's composer.
+// New: read as the Electron app reads them; anything else of their shape still refused)
+test "links: the launcher's task by its path and words for Home's composer" {
+  debug_assert(parse_app_link("comma://task/ws_1/g-2/c3", "comma") == Some(AppLink::LinkInbox("ws_1", "g-2", "c3")), "a task by its path")
+  debug_assert(parse_app_link("comma://task/ws_1/g-2/c3/", "comma") == Some(AppLink::LinkInbox("ws_1", "g-2", "c3")), "one / at its end")
+  debug_assert(parse_app_link("comma://home/compose?text=Hello%20world%2B1+ok", "comma") == Some(AppLink::LinkCompose("Hello world+1 ok")), "its text decoded as URLSearchParams does")
+  debug_assert(parse_app_link("comma://home/compose?%74ext=hello&&", "comma") == Some(AppLink::LinkCompose("hello")), "names decoded too, empty pieces skipped")
+  debug_assert(parse_app_link("comma-staging://home/compose/?text=%E4%BD%A0%E5%A5%BD&entry=raycast", "comma-staging") == Some(AppLink::LinkCompose("\u{4F60}\u{597D}")), "UTF-8, with where it was written")
+  let mut most = ""
+  let mut wide = ""
+  for _ in 0..<8000 {
+    most = most + "a"
+    wide = wide + "%F0%9F%98%80"
+  }
+  debug_assert(parse_app_link("comma://home/compose?text=" + most, "comma") is Some(AppLink::LinkCompose(_)), "8000 code points")
+  debug_assert(parse_app_link("comma://home/compose?text=" + wide, "comma") is Some(AppLink::LinkCompose(_)), "8000 code points, each a surrogate pair")
+  let mut id129 = ""
+  for _ in 0..<129 {
+    id129 = id129 + "a"
+  }
+  for bad in [
+    "comma://task/a/b", "comma://task/a/b/c/d", "comma://task/a/b/c?x=1", "comma://task/a.b/g/c", "comma://task/a//c",
+    "comma://task/" + id129 + "/g/c", "comma://home/compose", "comma://home/compose?text=", "comma://home/compose?text=%20%E3%80%80",
+    "comma://home/compose?text=hi&entry=other", "comma://home/compose?text=hi&x=1", "comma://home/compose?text=a&text=b", "comma://home/compose?text=a&%74ext=b",
+    "comma://home/compose?text=" + most + "a", "comma://home/compose#x?text=hi", "comma://home/other?text=hi",
+  ] {
+    debug_assert(parse_app_link(bad, "comma") == None, "refused: " + bad.slice(0, if bad.length() < 80 { bad.length() } else { 80 }))
+  }
+}
+
+test "a task link by its path opens the Inbox with it, in its workspace; words go to Home's composer, unsent" {
+  let ws_list = [
+    WorkspaceRef::{ id: "ws-personal", name: "Personal", kind: "standard", org_name: "", icon_hash: "", status: "", org_status: None },
+    WorkspaceRef::{ id: "ws-team", name: "Acme Team", kind: "standard", org_name: "", icon_hash: "", status: "", org_status: None },
+  ]
+  let m = AppModel::new()
+  let _ = m.dispatch(AppAction::Surface(SurfaceAct::WorkspacesLoaded(ws_list, "ws-personal")))
+  let fx1 = m.dispatch(AppAction::OpenLink(AppLink::LinkInbox("ws-personal", "g-1", "c-1")))
+  debug_assert(m.route.get() == Route::InboxOpen("c-1") && fx1 == [Effect::More(MoreCmd::OpenTaskIn("g-1", "c-1"))], "the Inbox with it open, its Task opened in its group")
+  let fx2 = m.dispatch(AppAction::OpenLink(AppLink::LinkInbox("ws-team", "g-2", "c-2")))
+  debug_assert(fx2 == [Effect::Surface(SurfaceFx::SelectWorkspace("ws-team"))] && m.route.get() == Route::InboxOpen("c-1"), "another workspace: switched to first")
+  let fx3 = m.dispatch(AppAction::Surface(SurfaceAct::WorkspacesLoaded(ws_list, "ws-team")))
+  debug_assert(m.route.get() == Route::InboxOpen("c-2") && fx3 == [Effect::More(MoreCmd::OpenTaskIn("g-2", "c-2"))], "there: opened")
+  let _ = m.dispatch(AppAction::OpenSettings(SettingsTab::General))
+  let fx4 = m.dispatch(AppAction::OpenLink(AppLink::LinkCompose("draft this")))
+  debug_assert(fx4.length() == 0 && m.route.get() == Route::Home && m.settings.get() == None, "Home, Settings closed, nothing sent")
+  debug_assert(m.ui.draft.get().1 == "draft this", "the words in its composer")
+  let _ = m.dispatch(AppAction::Surface(SurfaceAct::TakeDraft))
+  let _ = m.dispatch(AppAction::More(MoreAct::Do(MoreCmd::SetDraft("home", "oldnote"))))
+  let _ = m.dispatch(AppAction::OpenLink(AppLink::LinkCompose("newnote")))
+  debug_assert(m.ui.draft.get().1 == "oldnote\n\nnewnote", "after what the composer held, a blank line between")
+  // (signed in, its workspaces not known yet: a task by its path moves nothing till its workspace is the one shown)
+  let cold = AppModel::new()
+  let fx5 = cold.dispatch(AppAction::OpenLink(AppLink::LinkInbox("ws-team", "g-3", "c-3")))
+  debug_assert(fx5.length() == 0 && cold.route.get() == Route::Home, "held, the page as it was")
+  let fx6 = cold.dispatch(AppAction::Surface(SurfaceAct::WorkspacesLoaded(ws_list, "ws-personal")))
+  debug_assert(fx6 == [Effect::Surface(SurfaceFx::SelectWorkspace("ws-team"))] && cold.route.get() == Route::Home, "switched to its workspace first")
+  let fx7 = cold.dispatch(AppAction::Surface(SurfaceAct::WorkspacesLoaded(ws_list, "ws-team")))
+  debug_assert(cold.route.get() == Route::InboxOpen("c-3") && fx7 == [Effect::More(MoreCmd::OpenTaskIn("g-3", "c-3"))], "there: opened")
+  let gone = AppModel::new()
+  let _ = gone.dispatch(AppAction::OpenLink(AppLink::LinkInbox("ws-gone", "g-4", "c-4")))
+  let fx8 = gone.dispatch(AppAction::Surface(SurfaceAct::WorkspacesLoaded(ws_list, "ws-personal")))
+  debug_assert(fx8.length() == 0 && gone.route.get() == Route::Home, "a workspace the account does not have: the page as it was")
+}
+
+test "a task newly needing review is unread in the Inbox, never on the first load, and no system notification (message-notifications.ts posts none for a Task)" {
   let m = AppModel::new(tasks=[], unread=[])
   let t = fn(id : String, s : TaskState) { TaskItem::{ id, title: "T " + id, state: s, assignee: "", priority: 0, updated_ms: 0L, report: "" } }
   let first = m.dispatch(AppAction::TasksLoaded([t("a", TaskState::NeedsReview), t("b", TaskState::InProgress)]))
   debug_assert(first.length() == 0 && m.inbox_unread.get().length() == 0, "the first load says nothing")
   let again = m.dispatch(AppAction::TasksLoaded([t("a", TaskState::NeedsReview), t("b", TaskState::NeedsReview), t("c", TaskState::NeedsReview), t("d", TaskState::Done)]))
-  debug_assert(again == [Effect::NotifyReview("b", "T b"), Effect::NotifyReview("c", "T c")], "b moved there and c is new: \{again.length()}")
+  debug_assert(again.length() == 0, "no notification for a Task's state: \{again.length()}")
   debug_assert(m.unread("b") && m.unread("c") && !m.unread("a"), "both unread in the Inbox")
   let same = m.dispatch(AppAction::TasksLoaded([t("a", TaskState::NeedsReview), t("b", TaskState::NeedsReview), t("c", TaskState::NeedsReview)]))
   debug_assert(same.length() == 0, "nothing new, nothing said")

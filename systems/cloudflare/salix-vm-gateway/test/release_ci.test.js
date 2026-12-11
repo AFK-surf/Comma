@@ -80,6 +80,7 @@ function imageProbeRollout(blocked) {
 }
 
 describe("release CI helpers", () => {
+  // About 40 git commands in a temporary repository: past vitest's 5 s default on a busy runner.
   test("Worker-only changes reuse the Container image while Connector changes require release", () => {
     const root = mkdtempSync(join(tmpdir(), "comma-image-inputs-"));
     const git = (...args) => execFileSync("git", args, { cwd: root, encoding: "utf8" }).trim();
@@ -141,7 +142,7 @@ describe("release CI helpers", () => {
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
-  });
+  }, 30_000);
 
   test("a same-run deploying fence resumes even after its image fact was recorded", () => {
     const current = {

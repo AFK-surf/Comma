@@ -1,0 +1,100 @@
+// An own Task's chat kept live as the server allows it: `/events` is a user chat's alone (comma/conversations.ex
+// `ensure_events_kind`: `unsupported_for_kind` for an agent_task); a Task changing is said on the Tasks' list stream
+// (`conversation_list_invalidated`), after which Electron reads the conversation again (conversationChannel.ts
+// `pollDetail`: GET the conversation, `after_seq`, its etag) and follows the list stream said for it
+// (`streamTaskInvalidations`). The server here answers whatever the client asks of it, as the server would.
+
+let OT_GROUP_EVENTS : String = "/v1/comma/groups/g_1/conversations/events?with=station_tasks"
+let OT_TASK_EVENTS : String = "/v1/comma/groups/g_1/conversations/events?wait=30000&conversation_id=t1"
+
+fn ot_waiting(h : FakeHost) -> String {
+  let sb = StringBuilder::new()
+  for r in h.waiting() {
+    sb.write_string(r.req.method + " " + r.req.path + "; ")
+  }
+  sb.to_string()
+}
+
+fn ot_msg(id : String, seq : Int, actor : String, text : String, more~ : String = "") -> String {
+  "{\"message_id\":\"" + id + "\",\"kind\":\"message\",\"actor_type\":\"" + actor + "\",\"seq\":" + seq.to_string() +
+  ",\"content\":[{\"type\":\"text\",\"text\":\"" + text + "\"}]" + more + "}"
+}
+
+// (every read of t1 the client makes, answered as the server does: its detail (the conversation, the messages after
+// `after_seq` where asked), its history page; how many there were)
+fn ot_serve(h : FakeHost, rows : Array[String]) -> Int {
+  let mut n = 0
+  for r in h.waiting() {
+    let p = r.req.path
+    if r.req.method != "GET" {
+      continue
+    }
+    if p == "/v1/comma/groups/g_1/conversations/t1" || p.starts_with("/v1/comma/groups/g_1/conversations/t1?") {
+      let after = if p.contains("after_seq=") { p.slice(p.index_of("after_seq=") + 10, p.length()) } else { "" }
+      let shown : Array[String] = []
+      for x in rows {
+        let at = x.index_of("\"seq\":")
+        let seq = x.slice(at + 6, at + 6 + x.slice(at + 6, x.length()).index_of(","))
+        if after == "" || seq > after {
+          shown.push(x)
+        }
+      }
+      let a = if after == "" { "" } else { ",\"after_seq\":" + after }
+      h.answer_id(r.id, 200, [], ("{\"group_id\":\"g_1\",\"id\":\"t1\",\"kind\":\"agent_task\",\"status\":\"active\",\"title\":\"T t1\"" + a + ",\"message_count\":" + rows.length().to_string() + ",\"messages\":[" + shown.join(",") + "]}").to_bytes())
+      n = n + 1
+    } else if p.starts_with("/v1/comma/groups/g_1/conversations/t1/messages") {
+      h.answer_id(r.id, 200, [], ("{\"data\":[" + rows.join(",") + "],\"has_older\":false}").to_bytes())
+      n = n + 1
+    }
+  }
+  n
+}
+
+fn ot_rows_of(h : FakeHost, id : String) -> Int {
+  let mut n = 0
+  match h.core.chat_view("t1") {
+    Some(v) => {
+      for r in v.rows {
+        match r {
+          ChatRow::Message(m) => {
+            if m.message_id == id {
+              n = n + 1
+            }
+          }
+          _ => ()
+        }
+      }
+    }
+    None => ()
+  }
+  n
+}
+
+test "own task live: a Router reply after the Tasks' list is invalidated shows in the open Task once; closed, nothing more is asked" {
+  let h = fu_host()
+  let list = "{\"data\":[" + fu_task("t1", "", "slack", "macos") + "]}"
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations?archive=include", 200, list), "the list read")
+  let _ = h.stream_accept(OT_GROUP_EVENTS, 200, "")
+  h.cmd(CoreCmd::OpenChat("g_1", "t1"))
+  let asked = ot_msg("u1", 1, "user", "Report please")
+  debug_assert(ot_serve(h, [asked]) > 0, "the Task read as it opens: " + ot_waiting(h))
+  // (a Task's /events refused, as comma/conversations.ex does; the list stream said for it taken)
+  let _ = h.stream_accept("/v1/comma/groups/g_1/conversations/t1/events", 422, "{\"error\":{\"code\":\"unsupported_for_kind\",\"message\":\"events is not supported for agent_task\"}}")
+  let _ = h.stream_accept(OT_TASK_EVENTS, 200, "")
+  // (the Router replies: the Tasks' list streams say the Task changed)
+  let said = "data: {\"type\":\"conversation_list_invalidated\",\"group_id\":\"g_1\",\"kind\":\"agent_task\",\"version\":\"v2\"}\n\n"
+  let _ = h.stream_push(OT_GROUP_EVENTS, said)
+  let _ = h.stream_push(OT_TASK_EVENTS, said)
+  let asked_after = ot_waiting(h)
+  let reply = ot_msg("r2", 2, "agent", "Report ready", more=",\"role_label\":\"delegator\"")
+  let _ = ot_serve(h, [asked, reply])
+  let _ = h.respond("GET", "/v1/comma/groups/g_1/conversations?archive=include", 200, list)
+  debug_assert(ot_rows_of(h, "r2") == 1, "the Router's reply in the open Task, once; asked after the invalidation: " + asked_after)
+  // (the same version again: nothing read)
+  let _ = h.stream_push(OT_TASK_EVENTS, said)
+  debug_assert(ot_serve(h, [asked, reply]) == 0, "the same version reads nothing")
+  h.cmd(CoreCmd::CloseChat("t1"))
+  // (closed, it is held 30 s (SurfaceLeases.ts `releaseDelayMs`), then let go)
+  h.advance(30000L)
+  debug_assert(ot_serve(h, [asked, reply]) == 0 && !h.stream_open(OT_TASK_EVENTS), "let go: nothing asked, nothing followed")
+}

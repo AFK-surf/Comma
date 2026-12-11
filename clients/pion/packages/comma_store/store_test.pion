@@ -20,7 +20,7 @@ fn exercise(s : dyn KvStore) -> Unit {
   debug_assert(s.get("acct:u_1:chat:c") == Some("[\"你好\"]"), "UTF-8 kept")
   debug_assert(s.get("missing").is_none(), "absent")
   let _ = apply_writes(s, [StoreWrite::DeletePrefix("acct:u_1:"), StoreWrite::Delete("acct:u_2:workspaces")])
-  let es = s.entries()
+  let es = all_of(s)
   debug_assert(es.length() == 1 && es[0].0 == "comma.client-settings", "a signed-out account's keys are gone; settings stay")
 }
 
@@ -38,7 +38,7 @@ test "store: SQLite store applies the same writes and survives reopening" {
       match SqliteStore::open(path) {
         Ok(s2) => {
           debug_assert(s2.get("acct:u_3:profile") == Some("{\"id\":\"u_3\"}"), "cold start reads what was written")
-          debug_assert(s2.entries().length() == 2, "two entries kept")
+          debug_assert(all_of(s2).length() == 2, "two entries kept")
           s2.close()
           // A closed handle is refused, never a freed database.
           debug_assert(s2.get("acct:u_3:profile").is_none(), "stale handle refused")
@@ -59,6 +59,11 @@ struct FailingStore {
 }
 
 impl KvStore for FailingStore {
+  fn on_device(self : FailingStore) -> Bool {
+    let _ = self
+    true
+  }
+
   fn get(self : FailingStore, _key : String) -> Option[String] {
     None
   }
@@ -92,8 +97,8 @@ impl KvStore for FailingStore {
     Ok(())
   }
 
-  fn entries(self : FailingStore) -> Array[(String, String)] {
-    []
+  fn entries(self : FailingStore) -> Result[Array[(String, String)], String] {
+    Ok([])
   }
 }
 
@@ -188,7 +193,7 @@ test "store: empty values, large values, LIKE wildcards and UTF-8 prefixes in SQ
     debug_assert(s.delete("does-not-exist").is_ok(), "delete missing key ok")
     // Empty prefix deletes everything (app reset semantics).
     debug_assert(s.delete_prefix("").is_ok(), "empty prefix clears all")
-    debug_assert(s.entries().length() == 0, "all entries cleared")
+    debug_assert(all_of(s).length() == 0, "all entries cleared")
   }
   check_edges(MemoryStore::new())
   let path = temp_dir() + "/comma_store_edges_" + clock_monotonic_us().to_string() + ".sqlite"
@@ -219,7 +224,7 @@ test "store: SQLite slot reuse bumps generation so stale handle never touches ne
           debug_assert(s1.put("k", "corrupt").is_err(), "stale put refused")
           debug_assert(s1.delete("k").is_err(), "stale delete refused")
           debug_assert(s1.delete_prefix("").is_err(), "stale delete_prefix refused")
-          debug_assert(s1.entries().length() == 0, "stale entries empty")
+          debug_assert(s1.entries().is_err(), "stale entries refused, never read as empty")
           debug_assert(s2.get("k") == Some("v2"), "s2 untouched by stale handle")
           s2.close()
           cleanup_sqlite(p2)
@@ -239,7 +244,7 @@ test "store: decode_dump_entries rejects 32-bit Int overflow lengths (0x7FFFFFFC
   bad_kn[1] = (0xFF).to_byte()
   bad_kn[2] = (0xFF).to_byte()
   bad_kn[3] = (0x7F).to_byte()
-  debug_assert(decode_dump_entries(bad_kn).length() == 0, "0x7FFFFFFC kn rejected safely")
+  debug_assert(decode_dump_entries(bad_kn).is_err(), "0x7FFFFFFC kn rejected safely")
 
   // Craft a valid first entry ("a" -> "1") followed by a corrupt entry with vn = 0x7FFFFFFC.
   let mixed = Bytes::new(22)
@@ -255,11 +260,63 @@ test "store: decode_dump_entries rejects 32-bit Int overflow lengths (0x7FFFFFFC
   mixed[16] = (0xFF).to_byte()
   mixed[17] = (0xFF).to_byte()
   mixed[18] = (0x7F).to_byte()
-  let got = decode_dump_entries(mixed)
-  debug_assert(got.length() == 1 && got[0].0 == "a" && got[0].1 == "1", "valid prefix kept and 0x7FFFFFFC vn stopped safely")
+  // (Old: the entries before the cut were read as all the store keeps, so a start went on without the rest. New: a dump
+  // cut short is said so, and none of it is taken for the whole)
+  debug_assert(decode_dump_entries(mixed).is_err(), "a dump cut short does not read")
+  debug_assert(decode_dump_entries(mixed.slice(0, 10)) is Ok(_), "the whole first entry alone reads")
 }
 
 test "store: SQLite refuses unwritable path cleanly" {
   let bad_path = temp_dir() + "/nonexistent_dir_w12a_" + clock_monotonic_us().to_string() + "/sub/cache.sqlite"
   debug_assert(SqliteStore::open(bad_path).is_err(), "unwritable path returns Err")
+}
+
+// Old: a cache whose file did not open was replaced by a plain memory store, whose cold read and writes all answered
+// Ok, so an empty memory was taken for the cache and its writes for kept ones. New: it says neither.
+test "store: a cache that does not open says its read is not whole and keeps nothing, launch after launch" {
+  let bad = temp_dir() + "/comma_store_unkept_" + clock_monotonic_us().to_string() + "/missing/cache.sqlite"
+  for _i in 0..<2 {
+    let s = open_cache(bad)
+    debug_assert(s.entries().is_err(), "its cold read is not the cache's whole")
+    debug_assert(s.batch([StoreWrite::Put("review", "1")]).is_err(), "a batch is not kept on the device")
+    debug_assert(s.put("review", "2").is_err() && s.get("review") == Some("2"), "kept in memory for this run only")
+  }
+  let good = temp_dir() + "/comma_store_kept_" + clock_monotonic_us().to_string() + ".sqlite"
+  let first = open_cache(good)
+  debug_assert(first.entries() is Ok(_) && first.batch([StoreWrite::Put("review", "1")]) is Ok(_), "a cache that opens keeps the batch")
+  let second = open_cache(good)
+  debug_assert(all_of(second).contains(("review", "1")), "and has it at the next launch")
+}
+
+fn all_of(s : dyn KvStore) -> Array[(String, String)] {
+  match s.entries() {
+    Ok(es) => es
+    Err(e) => abort("the store does not read: " + e)
+  }
+}
+
+// (the reviewer's) Old: every SQLite handle said it was on the device, so a batch written to an in-memory (`:memory:`)
+// or temporary (empty name) database was answered kept though it was gone on reopening. New: as SQLite says of the
+// database it opened; a file is on the device, the others are not.
+test "store: a SQLite store says it is on the device only for a file, as reopening shows" {
+  let file = temp_dir() + "/comma_store_on_device_" + clock_monotonic_us().to_string() + ".sqlite"
+  for path in [file, ":memory:", ""] {
+    match SqliteStore::open(path) {
+      Ok(s) => {
+        let wrote = s.batch([StoreWrite::Put("review", "1")]) is Ok(_)
+        let on = s.on_device()
+        s.close()
+        let kept = match SqliteStore::open(path) {
+          Ok(s2) => {
+            let v = s2.get("review") == Some("1")
+            s2.close()
+            v
+          }
+          Err(_) => false
+        }
+        debug_assert(wrote && on == kept && on == (path == file), "'" + path + "': on the device " + on.to_string() + ", kept on reopening " + kept.to_string())
+      }
+      Err(e) => debug_assert(false, "'" + path + "' opens: " + e)
+    }
+  }
 }

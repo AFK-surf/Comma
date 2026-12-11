@@ -1,0 +1,88 @@
+// "Restart now" with Windows' built-in updater (main.pion's wiring of `QuitFlow` and `UpdateAtQuit`): the quit is
+// entered as the tray's Quit enters it, so the station and the Drive node are asked to stop first; the installer runs
+// once, as the quit ends, whether the loop's last frame or the code after the loop ends the process.
+
+// (main.pion's quit, recorded: what entering it asks, and the end the last frame makes)
+fn uq_rig() -> (QuitFlow, UpdateAtQuit, Array[String], () -> Bool, () -> Unit) {
+  let quit = QuitFlow::new()
+  let uq = UpdateAtQuit::new()
+  let log : Array[String] = []
+  let begin = fn() -> Bool { quit.begin(fn() {
+    log.push("station shutdown")
+    log.push("node close")
+    log.push("window hidden")
+  }) }
+  let frame = fn(ready : Bool) {
+    quit.frame(ready, fn() { () }, fn() {
+      log.push("app quit")
+      uq.apply_once(fn(v : String) { log.push("apply " + v) })
+      log.push("exit")
+    })
+  }
+  (quit, uq, log, begin, fn() { frame(true) })
+}
+
+test "restart now: the services asked to stop and the window gone first, the installer run once as the quit ends" {
+  let (quit, uq, log, begin, end_frame) = uq_rig()
+  debug_assert(uq.quit_for(quit, "0.1.901", begin), "quit_for")
+  // (the waiter has not said ready: nothing applied yet)
+  quit.frame(false, fn() { () }, fn() { log.push("ended early") })
+  debug_assert(log == ["station shutdown", "node close", "window hidden"], "the order: " + log.join(", "))
+  end_frame()
+  // (the code after the loop, reached after the frame ended it: nothing applied a second time)
+  uq.apply_once(fn(v : String) { log.push("apply again " + v) })
+  end_frame()
+  debug_assert(log == ["station shutdown", "node close", "window hidden", "app quit", "apply 0.1.901", "exit"], "the order: " + log.join(", "))
+}
+
+test "restart now with the loop ended under the quit: the code after it applies the update once" {
+  let (quit, uq, log, begin, end_frame) = uq_rig()
+  debug_assert(uq.quit_for(quit, "0.1.901", begin), "quit_for")
+  // (after the loop, once the waiter said ready)
+  uq.apply_once(fn(v : String) { log.push("after the loop apply " + v) })
+  end_frame()
+  debug_assert(log == ["station shutdown", "node close", "window hidden", "after the loop apply 0.1.901", "app quit", "exit"], "the order: " + log.join(", "))
+}
+
+test "a second click, or restart now while the tray's Quit is under way, enters nothing more and applies nothing" {
+  let (quit, uq, log, begin, end_frame) = uq_rig()
+  debug_assert(uq.quit_for(quit, "0.1.901", begin), "quit_for")
+  debug_assert(!uq.quit_for(quit, "0.1.902", begin), "quit_for")
+  end_frame()
+  debug_assert(log == ["station shutdown", "node close", "window hidden", "app quit", "apply 0.1.901", "exit"], "the order: " + log.join(", "))
+  // (the tray's Quit first: Restart now then asks nothing, and the quit ends without an installer)
+  let (quit2, uq2, log2, begin2, end_frame2) = uq_rig()
+  debug_assert(begin2(), "quit_for")
+  debug_assert(!uq2.quit_for(quit2, "0.1.901", begin2), "quit_for")
+  end_frame2()
+  debug_assert(log2 == ["station shutdown", "node close", "window hidden", "app quit", "exit"], "the order: " + log2.join(", "))
+}
+
+test "the waiter's deadline inside the loop's hand-over: no forced end until the installer's call returned, one start" {
+  let (quit, uq, log, begin, _) = uq_rig()
+  debug_assert(uq.quit_for(quit, "0.1.901", begin), "quit_for")
+  // (the loop's end claims first; the host still reading the installer when the waiter's 3 s are up)
+  uq.apply_once(fn(v : String) {
+    log.push("reading " + v)
+    if uq.force_end_now() {
+      log.push("forced end")
+    }
+    debug_assert(!uq.handed(), "not handed while the call runs")
+    log.push("installer started " + v)
+  })
+  debug_assert(uq.handed(), "handed once the call returned")
+  debug_assert(!uq.force_end_now(), "still the loop's end")
+  uq.apply_once(fn(v : String) { log.push("installer started again " + v) })
+  debug_assert(log == ["station shutdown", "node close", "window hidden", "reading 0.1.901", "installer started 0.1.901"], "the order: " + log.join(", "))
+}
+
+test "the waiter first (the loop stuck): the process ended without the update, the loop's end then starts nothing" {
+  let (quit, uq, log, begin, end_frame) = uq_rig()
+  debug_assert(uq.quit_for(quit, "0.1.901", begin), "quit_for")
+  debug_assert(uq.force_end_now(), "the waiter claims the end")
+  end_frame()
+  debug_assert(log == ["station shutdown", "node close", "window hidden", "app quit", "exit"], "the order: " + log.join(", "))
+  // (a plain quit, no update asked: the waiter's last resort as ever)
+  let plain = UpdateAtQuit::new()
+  debug_assert(plain.force_end_now() && plain.force_end_now(), "no update: the last resort stands")
+}

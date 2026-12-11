@@ -1,0 +1,17 @@
+// The seq ranges read, as Electron's `SeqCoverage` keeps them (`clients/packages/core/src/chat/model/seqCoverage.ts`):
+// where what is new is read on from, and where a gap is filled from.
+
+test "coverage: 1, 3, 4, 5 read: what is new after 5, the gap filled after 1; 2 read joins them" {
+  let r = cov_add_runs([], [1L, 3L, 4L, 5L])
+  debug_assert(cov_tail_end(r) == Some(5L), "the detail's cursor")
+  debug_assert(cov_before_tail_end(r) == Some(1L), "the gap's cursor")
+  let joined = cov_add(r, 2L, 2L)
+  debug_assert(joined.length() == 1 && joined[0] == (1L, 5L) && cov_before_tail_end(joined) == None, "one range")
+}
+
+test "coverage: what a device keeps starts at its oldest kept message; the server's bounds clip what is gone" {
+  let r = cov_add(cov_add([], 1L, 10L), 20L, 30L)
+  let kept = cov_clip(r, 5L, 9223372036854775807L)
+  debug_assert(kept.length() == 2 && kept[0] == (5L, 10L) && kept[1] == (20L, 30L), "clipped at the oldest kept")
+  debug_assert(cov_clip(r, 25L, 9223372036854775807L) == [(25L, 30L)], "one wholly before it goes")
+}

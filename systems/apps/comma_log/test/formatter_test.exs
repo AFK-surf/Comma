@@ -258,7 +258,12 @@ defmodule CommaLog.FormatterTest do
 
     server =
       start_supervised!(
-        {Bandit, plug: FailingHTTPPlug, port: 0, startup_log: false, http_options: http_options}
+        {Bandit,
+         plug: FailingHTTPPlug,
+         port: 0,
+         startup_log: false,
+         http_options: http_options,
+         thousand_island_options: [num_acceptors: 2]}
       )
 
     {:ok, {_ip, port}} = ThousandIsland.listener_info(server)

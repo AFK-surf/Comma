@@ -190,6 +190,8 @@ fn Core::hold_in_home(self : Core, ws_id : String, crid : String, text : String)
           if !found {
             c.sends.push(PendingSend::{ client_request_id: crid, text, status: SendStatus::Sending, created_at: self.now, message_type: Some("quick_chat") })
           }
+          // (a Quick Chat's send into Home: its reply awaited from now, as a send begun in Home's composer)
+          self.await_reply(c, crid)
           self.keep_sends(c)
           self.ver_chats = self.ver_chats + 1
           self.bump_home()
@@ -441,9 +443,11 @@ fn Core::on_quick_chat_send(
               match self.chats.get(conv) {
                 Some(c) => {
                   self.set_send_status(c, crid, SendStatus::Accepted(msg_id))
+                  c.kind = conversation.kind
                   match conversation.messages {
                     Some(ms) => {
-                      merge_messages(c, ms)
+                      self.merge_canonical(c, ms)
+                      self.note_awaiting(c)
                       self.keep_chat(c)
                     }
                     None => ()

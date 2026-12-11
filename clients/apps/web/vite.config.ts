@@ -8,6 +8,7 @@ import tailwindcss from "@tailwindcss/vite";
 import localGroupSelectors from "../../vite/comma-tailwind";
 import { getCommaConfig, parseCommaChannelStrict } from "@comma/config";
 import { commaI18nVitePlugin } from "@comma/i18n/vite";
+import { nativeCapabilityArtifacts } from "../../vite/native-capability-artifacts";
 import {
   htmlPreviewRuntimeCsp,
   htmlPreviewRuntimeDocument,
@@ -19,7 +20,6 @@ import {
   miniAppWebRuntimePath,
 } from "@comma/chat-contract/mini-app-runtime";
 import { commaBrandHtmlPlugin } from "../../vite/comma-brand-html";
-import { layoutInspectorSourcePlugin } from "../../packages/layout-inspector/src/vite";
 
 const commaBuildFlavor = normalizeCommaBuildFlavorStrict(
   process.env.COMMA_BUILD_FLAVOR
@@ -224,9 +224,6 @@ export default defineConfig({
       "@comma/i18n/messages": resolve("../../packages/i18n/src/paraglide/messages.js"),
       "@comma/i18n/react": resolve("../../packages/i18n/src/react.tsx"),
       "@comma/i18n": resolve("../../packages/i18n/src/index.ts"),
-      "@comma/layout-inspector": resolve(
-        "../../packages/layout-inspector/src/index.ts"
-      ),
       "@comma/native-bridge": resolve("../../packages/native-bridge/src/index.ts"),
       "@comma/session-contract": resolve(
         "../../packages/session-contract/src/index.ts"
@@ -236,9 +233,7 @@ export default defineConfig({
     },
   },
   plugins: [
-    layoutInspectorSourcePlugin({
-      root: resolve(import.meta.dirname, "../../.."),
-    }),
+    nativeCapabilityArtifacts(),
     commaI18nVitePlugin(),
     commaBrandHtmlPlugin({
       channel: commaBuildFlavor,

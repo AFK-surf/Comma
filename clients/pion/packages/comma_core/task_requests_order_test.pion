@@ -1,0 +1,400 @@
+// The Requests pages' reads in order (task_requests.pion) over the core and a scripted server. Each expectation is
+// Electron's, run as is: `TaskRequests` (clients/packages/core/src/task-requests.ts) and the kernel's `Store` at Cue
+// f6ea2d0094 under a scripted API (Node 24.22.1), its traces in the scenario named (requests design v3 §8, s8.mjs).
+
+import "comma_protocol"
+
+let TQ_FIRST : String = "/v1/comma/workspaces/ws_1/task-requests?status=all"
+let TQ_FIRST_2 : String = "/v1/comma/workspaces/ws_2/task-requests?status=all"
+
+// (signed in with two workspaces: ws_1 current, ws_2 a Team's or another of the person's)
+fn tq_host(kind~ : String = "") -> FakeHost {
+  let h = FakeHost::new(test_host_info())
+  h.start()
+  h.cmd(CoreCmd::RequestEmailCode("lin@example.com"))
+  debug_assert(h.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_1\"}"), "login asked")
+  h.cmd(CoreCmd::VerifyEmailCode("123456"))
+  debug_assert(h.respond("POST", "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_1\",\"token\":\"bearer-1\",\"user\":{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}}"), "verify asked")
+  debug_assert(h.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\",\"locale\":\"en\"}"), "profile asked")
+  let k = if kind == "" { "" } else { ",\"kind\":\"" + kind + "\"" }
+  debug_assert(h.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Lin's workspace\",\"status\":\"ready\"" + k + "},{\"group_id\":\"g_2\",\"id\":\"ws_2\",\"name\":\"Lab\",\"status\":\"ready\"}]}"), "workspaces asked")
+  debug_assert(h.respond("POST", "/v1/comma/me/bootstrap", 200, "{\"status\":\"ready\",\"workspace\":{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Lin's workspace\"}}"), "bootstrap asked")
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations?archive=include", 200, "{\"data\":[]}"), "task list asked")
+  h
+}
+
+fn tq_row(id : String, status : String) -> String {
+  "{\"id\":\"" + id + "\",\"sender\":{\"id\":\"u2\",\"name\":\"Kai\",\"email\":\"kai@example.com\"},\"title\":\"T " + id + "\",\"content\":\"c\",\"status\":\"" + status + "\",\"decline_reason\":null,\"task\":null,\"created_at\":1719900000,\"expires_at\":null}"
+}
+
+fn tq_list(rows : Array[String], cursor~ : String = "null") -> String {
+  "{\"data\":[" + rows.join(",") + "],\"next_cursor\":" + cursor + "}"
+}
+
+fn tq_seen(h : FakeHost, prefer : String) -> String {
+  match h.core.requests_page_shown(prefer) {
+    None => "none"
+    Some(p) => {
+      let rows : Array[String] = []
+      for r in p.received.unwrap_or([]) {
+        rows.push(r.id + ":" + r.status)
+      }
+      rows.join(",") + (if p.error { " error" } else { "" })
+    }
+  }
+}
+
+test "requests order: a page two views hold reads once; after the last leaves it is live a minute (read by a change, no read when a view comes back), then stops (10-two-holders)" {
+  let h = tq_host()
+  h.cmd(CoreCmd::Extra(ExtraCmd::RequestsWatch("")))
+  debug_assert(rq_page(h, incoming=tq_list([tq_row("r1", "pending")])), "the first view's read")
+  h.cmd(CoreCmd::Extra(ExtraCmd::RequestsWatch("")))
+  debug_assert(lv_count(h, "GET", TQ_FIRST) == 1, "a second view reads nothing")
+  h.cmd(CoreCmd::Extra(ExtraCmd::RequestsUnwatch("")))
+  h.cmd(CoreCmd::Extra(ExtraCmd::RequestsUnwatch("")))
+  debug_assert(tq_seen(h, "") == "r1:pending", "still live after the last left")
+  // (a change's re-read within the grace reads it)
+  h.cmd(CoreCmd::Extra(ExtraCmd::Open("incoming_requests")))
+  debug_assert(rq_page(h, incoming=tq_list([tq_row("r1", "pending")])) && lv_count(h, "GET", TQ_FIRST) == 2, "read by the change")
+  h.advance(2000L)
+  h.cmd(CoreCmd::Extra(ExtraCmd::RequestsWatch("")))
+  debug_assert(lv_count(h, "GET", TQ_FIRST) == 2 && tq_seen(h, "") == "r1:pending", "back within the grace: no read")
+  h.cmd(CoreCmd::Extra(ExtraCmd::RequestsUnwatch("")))
+  h.advance(61000L)
+  debug_assert(tq_seen(h, "") == "none", "stopped a minute after the last left")
+  h.cmd(CoreCmd::Extra(ExtraCmd::RequestsWatch("")))
+  debug_assert(lv_count(h, "GET", TQ_FIRST) == 3, "watched again after the stop: read")
+}
+
+test "requests order: a failed page left by its last view is still read again 5 s later (10b-retry-in-grace)" {
+  let h = tq_host()
+  h.cmd(CoreCmd::Extra(ExtraCmd::RequestsWatch("")))
+  debug_assert(h.respond("GET", TQ_FIRST, 503, "{\"error\":{\"code\":\"unavailable\"}}"), "first page refused")
+  debug_assert(rq_page(h) == false, "the rest of the page")
+  debug_assert(tq_seen(h, "") == " error", "the page says it failed")
+  h.cmd(CoreCmd::Extra(ExtraCmd::RequestsUnwatch("")))
+  h.advance(4900L)
+  debug_assert(lv_count(h, "GET", TQ_FIRST) == 1, "not before 5 s")
+  h.advance(200L)
+  debug_assert(lv_count(h, "GET", TQ_FIRST) == 2, "read again within the grace")
+}
+
+test "requests order: a change reads the watched pages one after another and is done with the last; a page already reading only notes again (multi.jsonl sequential, already-reading)" {
+  let h = tq_host()
+  h.cmd(CoreCmd::Extra(ExtraCmd::RequestsWatch("")))
+  h.cmd(CoreCmd::Extra(ExtraCmd::RequestsWatch("ws_2")))
+  debug_assert(rq_page(h, incoming=tq_list([tq_row("r", "pending")])) && rq_page(h, ws="ws_2"), "both pages read")
+  // (both idle: the current workspace's page first; the other asked only once that one is shown)
+  h.cmd(CoreCmd::Extra(ExtraCmd::AcceptTaskRequest("r", "")))
+  debug_assert(h.respond("POST", "/v1/comma/workspaces/ws_1/task-requests/r/accept", 200, tq_row("r", "accepted")), "POST 200")
+  debug_assert(lv_count(h, "GET", TQ_FIRST) == 2 && lv_count(h, "GET", TQ_FIRST_2) == 1, "the first page's read only")
+  debug_assert(rq_page(h, incoming=tq_list([tq_row("r", "accepted")])), "the first page answered")
+  debug_assert(tq_seen(h, "") == "r:accepted" && lv_count(h, "GET", TQ_FIRST_2) == 2 && h.core.extra().busy.contains("task_request:r"), "shown; the next page asked; the change not done")
+  debug_assert(rq_page(h, ws="ws_2"), "the next page answered")
+  debug_assert(!h.core.extra().busy.contains("task_request:r"), "done with the last")
+  // (the first page already reading: it notes again and the change does not wait for it)
+  h.cmd(CoreCmd::Extra(ExtraCmd::Open("incoming_requests")))
+  h.cmd(CoreCmd::Extra(ExtraCmd::DeclineTaskRequest("r2", "")))
+  debug_assert(h.respond("POST", "/v1/comma/workspaces/ws_1/task-requests/r2/decline", 200, tq_row("r2", "declined")), "POST 200")
+  debug_assert(lv_count(h, "GET", TQ_FIRST_2) == 3 && lv_count(h, "GET", TQ_FIRST) == 3, "the other page read at once; the first's read still the one under way")
+  // (the account's chat links are asked by both pages: the first page's is answered here, then the other's)
+  debug_assert(rq_page(h, ws="ws_2"), "the other page answered")
+  let _ = h.respond("GET", "/v1/comma/provider-links", 200, "{\"data\":[]}")
+  debug_assert(!h.core.extra().busy.contains("task_request:r2") && lv_count(h, "GET", TQ_FIRST) == 3, "done while the first page's old read is held")
+  // (its chat links were answered above)
+  let _ = rq_page(h, incoming=tq_list([tq_row("r", "accepted")]))
+  debug_assert(lv_count(h, "GET", TQ_FIRST) == 4, "read once more (again)")
+}
+
+test "requests order: a change reads the pages live when it began; one opened meanwhile reads itself and is not waited for (3d)" {
+  let h = tq_host()
+  h.cmd(CoreCmd::Extra(ExtraCmd::RequestsWatch("")))
+  debug_assert(rq_page(h), "the page read")
+  h.cmd(CoreCmd::Extra(ExtraCmd::AcceptTaskRequest("r", "")))
+  debug_assert(h.respond("POST", "/v1/comma/workspaces/ws_1/task-requests/r/accept", 200, tq_row("r", "accepted")), "POST 200")
+  // (another page opened while the change reads the first: its own read)
+  h.cmd(CoreCmd::Extra(ExtraCmd::RequestsWatch("ws_2")))
+  debug_assert(lv_count(h, "GET", TQ_FIRST_2) == 1, "the new page reads itself")
+  debug_assert(rq_page(h), "the first page answered")
+  debug_assert(!h.core.extra().busy.contains("task_request:r") && h.has_request("GET", TQ_FIRST_2), "done; the new page's read not waited for")
+}
+
+test "requests order: Settings' Retry before the failed read's timer reads at once; the old timer then reads nothing; Retry counts no view (4a)" {
+  let h = tq_host()
+  // (Settings › Requests shown: the bridge counts it as a view of the page)
+  h.cmd(CoreCmd::Extra(ExtraCmd::RequestsWatch("")))
+  debug_assert(h.respond("GET", TQ_FIRST, 503, "{\"error\":{\"code\":\"unavailable\"}}"), "refused")
+  let _ = rq_page(h)
+  h.advance(1000L)
+  // (its error row's Retry: `SettingsCmd::OpenArea("task_requests")`, `taskRequests.refresh`)
+  h.cmd(CoreCmd::Extra(ExtraCmd::Open("task_requests")))
+  debug_assert(rq_page(h, incoming=tq_list([tq_row("r1", "pending")])) && tq_seen(h, "") == "r1:pending", "read at once")
+  h.advance(5000L)
+  debug_assert(lv_count(h, "GET", TQ_FIRST) == 2, "the old timer read nothing")
+  // (the page left: no view stays counted, it stops after the minute)
+  h.cmd(CoreCmd::Extra(ExtraCmd::RequestsUnwatch("")))
+  h.advance(61000L)
+  debug_assert(!h.core.requests_live(""), "stopped: Retry added no view")
+}
+
+test "requests order: failed, then provisioning, then failed again waits 5 s each time; two provisioning lists wait the longest, at most 10 s (4b, 4c)" {
+  let h = tq_host()
+  h.cmd(CoreCmd::Extra(ExtraCmd::RequestsWatch("")))
+  debug_assert(h.respond("GET", TQ_FIRST, 503, "{\"error\":{\"code\":\"unavailable\"}}"), "failed")
+  let _ = rq_page(h)
+  h.advance(5000L)
+  debug_assert(lv_count(h, "GET", TQ_FIRST) == 2, "read again at 5 s")
+  debug_assert(h.respond("GET", TQ_FIRST, 202, "{\"error\":\"workspace_provisioning\",\"retry_after_seconds\":2}"), "being set up")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/task-request-grants", 202, "{\"error\":\"workspace_provisioning\",\"retry_after_seconds\":30}"), "being set up, 30 s said")
+  let _ = rq_page(h)
+  debug_assert(tq_seen(h, "") == "", "no error said while it is set up")
+  h.advance(9900L)
+  debug_assert(lv_count(h, "GET", TQ_FIRST) == 2, "not before 10 s (the longest, clamped)")
+  h.advance(200L)
+  debug_assert(lv_count(h, "GET", TQ_FIRST) == 3, "read again at 10 s")
+  debug_assert(h.respond("GET", TQ_FIRST, 503, "{\"error\":{\"code\":\"unavailable\"}}"), "failed again")
+  let _ = rq_page(h)
+  h.advance(5100L)
+  debug_assert(lv_count(h, "GET", TQ_FIRST) == 4, "5 s again: provisioning cleared the failures")
+}
+
+test "requests order: a page with an extra keeps it when its first page fails, and after the retry (1a); a refused accept reads nothing (1b)" {
+  let h = tq_host()
+  h.cmd(CoreCmd::Extra(ExtraCmd::RequestsWatch("")))
+  debug_assert(rq_page(h, incoming=tq_list([tq_row("r1", "pending")], cursor="\"c1\"")), "first page")
+  h.cmd(CoreCmd::Extra(ExtraCmd::MoreTaskRequests))
+  debug_assert(h.respond("GET", TQ_FIRST + "&cursor=c1", 200, tq_list([tq_row("r2", "pending")])), "later page")
+  debug_assert(tq_seen(h, "") == "r1:pending,r2:pending", "with its extra")
+  h.cmd(CoreCmd::Extra(ExtraCmd::Open("incoming_requests")))
+  debug_assert(h.respond("GET", TQ_FIRST, 503, "{\"error\":{\"code\":\"unavailable\"}}"), "first page refused")
+  let _ = rq_page(h)
+  debug_assert(tq_seen(h, "") == "r1:pending,r2:pending error" && h.core.extra().incoming_requests_more == false, "kept, said, the cursor as it was")
+  h.advance(5000L)
+  debug_assert(rq_page(h, incoming=tq_list([tq_row("r1", "pending")], cursor="\"c1\"")), "retried")
+  debug_assert(tq_seen(h, "") == "r1:pending,r2:pending" && h.core.extra().incoming_requests_more, "the extra after the first page, the cursor back")
+  h.cmd(CoreCmd::Extra(ExtraCmd::AcceptTaskRequest("r1", "")))
+  let before = lv_count(h, "GET", TQ_FIRST)
+  debug_assert(h.respond("POST", "/v1/comma/workspaces/ws_1/task-requests/r1/accept", 503, "{\"error\":{\"code\":\"unavailable\"}}"), "refused")
+  debug_assert(lv_count(h, "GET", TQ_FIRST) == before && h.core.extra().request_failed("task_request:r1") == Some("unavailable"), "nothing read; the refusal said")
+}
+
+test "requests order: a page of a workspace not known yet waits for the workspaces' list, then shows once what resolves; one not in it shows none (3a)" {
+  let h = tq_host()
+  h.cmd(CoreCmd::Extra(ExtraCmd::RequestsWatch("ws_3")))
+  debug_assert(h.has_request("GET", "/v1/comma/workspaces") && h.core.requests_page_shown("ws_3") is None, "the list asked; nothing shown while it is read")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Lin's workspace\",\"status\":\"ready\"},{\"group_id\":\"g_2\",\"id\":\"ws_2\",\"name\":\"Lab\",\"status\":\"ready\"},{\"group_id\":\"g_3\",\"id\":\"ws_3\",\"name\":\"New\",\"status\":\"ready\"}]}"), "the list with ws_3")
+  debug_assert(h.core.requests_page_shown("ws_3") is None && h.has_request("GET", "/v1/comma/workspaces/ws_3/task-requests?status=all"), "ws_3's lists asked, nothing shown yet")
+  debug_assert(rq_page(h, ws="ws_3"), "answered")
+  match h.core.requests_page_shown("ws_3") {
+    Some(p) => debug_assert(p.workspace == Some("ws_3") && p.people == Some([]), "shown once, resolved")
+    None => debug_assert(false, "shown")
+  }
+  // (a workspace the list does not have: shown as none once the list answered)
+  h.cmd(CoreCmd::Extra(ExtraCmd::RequestsWatch("ws_9")))
+  debug_assert(h.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Lin's workspace\",\"status\":\"ready\"}]}"), "the list without ws_9")
+  match h.core.requests_page_shown("ws_9") {
+    Some(p) => debug_assert(p.workspace is None && p.received is None && p.people is None && !p.error, "none")
+    None => debug_assert(false, "published")
+  }
+}
+
+test "requests order: Swarm targets switched off are not asked for 10 minutes (the Swarm requests are); a plain 403 is no switch (5a, 5c)" {
+  let h = tq_host(kind="standard")
+  h.cmd(CoreCmd::Extra(ExtraCmd::RequestsWatch("")))
+  let _ = rq_page(h)
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/swarm-requests", 200, "{\"data\":[],\"next_cursor\":null}"), "Swarm requests")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/cft-swarm-targets", 503, "{\"error\":{\"code\":\"swarm_task_requests_disabled\"}}"), "switched off")
+  debug_assert(h.respond("GET", "/v1/comma/me/cft-personal-links", 200, "{\"links\":[]}"), "links")
+  match h.core.requests_page_shown("") {
+    Some(p) => debug_assert(p.swarm_sent is Some(_) && p.swarm_targets is None && !p.error, "no targets, no error")
+    None => debug_assert(false, "shown")
+  }
+  h.advance(540000L)
+  h.cmd(CoreCmd::Extra(ExtraCmd::Open("incoming_requests")))
+  debug_assert(h.has_request("GET", "/v1/comma/workspaces/ws_1/swarm-requests") && !h.has_request("GET", "/v1/comma/workspaces/ws_1/cft-swarm-targets"), "9 min later: Swarm requests only")
+  let _ = rq_page(h)
+  let _ = h.respond("GET", "/v1/comma/workspaces/ws_1/swarm-requests", 200, "{\"data\":[],\"next_cursor\":null}")
+  let _ = h.respond("GET", "/v1/comma/me/cft-personal-links", 200, "{\"links\":[]}")
+  h.advance(60000L)
+  h.cmd(CoreCmd::Extra(ExtraCmd::Open("incoming_requests")))
+  debug_assert(h.has_request("GET", "/v1/comma/workspaces/ws_1/cft-swarm-targets"), "10 min later: asked again")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/cft-swarm-targets", 403, "{\"error\":{\"code\":\"forbidden\"}}"), "a plain 403")
+  let _ = rq_page(h)
+  let _ = h.respond("GET", "/v1/comma/workspaces/ws_1/swarm-requests", 200, "{\"data\":[],\"next_cursor\":null}")
+  let _ = h.respond("GET", "/v1/comma/me/cft-personal-links", 200, "{\"links\":[]}")
+  h.cmd(CoreCmd::Extra(ExtraCmd::Open("incoming_requests")))
+  debug_assert(h.has_request("GET", "/v1/comma/workspaces/ws_1/cft-swarm-targets"), "asked at once after a plain 403")
+}
+
+test "requests order: one workspace on two pages: a later page goes only to the page its cursor continues, its rows kept by workspace; a lookup replaces a first-page row, a later page skips it (2)" {
+  let h = tq_host()
+  h.cmd(CoreCmd::Extra(ExtraCmd::RequestsWatch("")))
+  h.cmd(CoreCmd::Extra(ExtraCmd::RequestsWatch("ws_1")))
+  debug_assert(rq_page(h, incoming=tq_list([tq_row("r1", "pending")], cursor="\"c1\"")) && rq_page(h, incoming=tq_list([tq_row("r1", "pending")], cursor="\"c1\"")), "both pages")
+  h.cmd(CoreCmd::Extra(ExtraCmd::MoreTaskRequests))
+  debug_assert(h.respond("GET", TQ_FIRST + "&cursor=c1", 200, tq_list([tq_row("r1", "pending"), tq_row("r4", "pending")])), "a later page repeating r1")
+  debug_assert(tq_seen(h, "") == "r1:pending,r4:pending" && tq_seen(h, "ws_1") == "r1:pending,r4:pending", "r1 skipped, r4 on both")
+  h.cmd(CoreCmd::Extra(ExtraCmd::RequestsUnwatch("")))
+  h.advance(61000L)
+  debug_assert(tq_seen(h, "ws_1") == "r1:pending,r4:pending", "the other page of the workspace keeps its extras")
+}
+
+// (a second account signed in on the same host, its workspace with the same id)
+fn tq_sign_in(h : FakeHost, user : String) -> Unit {
+  h.cmd(CoreCmd::RequestEmailCode(user + "@example.com"))
+  debug_assert(h.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_2\"}"), "login asked")
+  h.cmd(CoreCmd::VerifyEmailCode("123456"))
+  debug_assert(h.respond("POST", "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_" + user + "\",\"token\":\"bearer-" + user + "\",\"user\":{\"id\":\"" + user + "\",\"email\":\"" + user + "@example.com\",\"name\":\"" + user + "\"}}"), "verify asked")
+  let _ = h.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"" + user + "\",\"email\":\"" + user + "@example.com\",\"name\":\"" + user + "\",\"locale\":\"en\"}")
+  // (the list itself: the old account's Requests lists in flight share its prefix)
+  let mut listed = false
+  for r in h.waiting() {
+    if !listed && r.req.method == "GET" && r.req.path == "/v1/comma/workspaces" {
+      h.answer_id(r.id, 200, [], "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Theirs\",\"status\":\"ready\"}]}".to_bytes())
+      listed = true
+    }
+  }
+  debug_assert(listed, "workspaces asked")
+  let _ = h.respond("POST", "/v1/comma/me/bootstrap", 200, "{\"status\":\"ready\",\"workspace\":{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Theirs\"}}")
+  h.cmd(CoreCmd::SelectWorkspace("ws_1"))
+}
+
+test "requests order: another account on the same page: the old read is voided, its call returns when its old answers come (Electron 0 -> 0 -> 1), never shown; the new account reads at once (an intended difference: task-requests.ts :542-555 shows the old answer, s8 6-account-switch)" {
+  let h = tq_host()
+  h.cmd(CoreCmd::Extra(ExtraCmd::RequestsWatch("")))
+  debug_assert(rq_page(h, incoming=tq_list([tq_row("r1", "pending")])), "first page")
+  let ended : Array[String] = []
+  h.core.requests_reread(fn() { ended.push("ended") })
+  // (called outside a step: what it asked is carried out here, as a step's effects are)
+  let asked = h.core.out
+  h.core.out = []
+  for e in asked {
+    h.run(e)
+  }
+  debug_assert(ended.length() == 0 && lv_count(h, "GET", TQ_FIRST) == 2, "before: the old read held: ended \{ended.length()}, GETs \{lv_count(h, "GET", TQ_FIRST)}")
+  h.cmd(CoreCmd::SignOut)
+  tq_sign_in(h, "u_9")
+  debug_assert(ended.length() == 0, "switched: the old call not returned yet: \{ended.length()}")
+  debug_assert(lv_count(h, "GET", TQ_FIRST) == 3, "the new account's read at once (not noted as again on the old one): \{lv_count(h, "GET", TQ_FIRST)}")
+  // (the old read's answers come: it ends then, showing nothing)
+  let _ = rq_page(h, incoming=tq_list([tq_row("old", "pending")]))
+  debug_assert(ended.length() == 1, "released: the old call returned once: \{ended.length()}")
+  debug_assert(!tq_seen(h, "").contains("old"), "the old answer not shown")
+  debug_assert(rq_page(h, incoming=tq_list([tq_row("new", "pending")])) && tq_seen(h, "") == "new:pending", "only the new account's: " + tq_seen(h, ""))
+  debug_assert(ended.length() == 1, "never ended twice")
+}
+
+test "requests order: another account while the old read never answers: its call returns when the old requests time out (30 s), showing nothing" {
+  let h = tq_host()
+  h.cmd(CoreCmd::Extra(ExtraCmd::RequestsWatch("")))
+  debug_assert(rq_page(h), "first page")
+  let ended : Array[String] = []
+  h.core.requests_reread(fn() { ended.push("ended") })
+  let asked = h.core.out
+  h.core.out = []
+  for e in asked {
+    h.run(e)
+  }
+  h.cmd(CoreCmd::SignOut)
+  tq_sign_in(h, "u_9")
+  // (the new account's page answered; the old requests left unanswered)
+  let fresh = h.sent.length()
+  let _ = fresh
+  h.advance(29000L)
+  debug_assert(ended.length() == 0, "not before the requests' time")
+  h.advance(2000L)
+  debug_assert(ended.length() == 1, "returned at their timeout: \{ended.length()}")
+}
+
+test "requests order: a view leaving after the sign-out is counted; the page stops a minute later" {
+  let h = tq_host()
+  h.cmd(CoreCmd::Extra(ExtraCmd::RequestsWatch("ws_2")))
+  h.cmd(CoreCmd::SignOut)
+  h.cmd(CoreCmd::Extra(ExtraCmd::RequestsUnwatch("ws_2")))
+  h.advance(61000L)
+  debug_assert(!h.core.requests_live("ws_2"), "stopped")
+}
+
+test "requests order: a page failing again and again keeps one retry timer" {
+  let h = tq_host()
+  h.cmd(CoreCmd::Extra(ExtraCmd::RequestsWatch("")))
+  for _i in 0..<5 {
+    debug_assert(h.respond("GET", TQ_FIRST, 503, "{\"error\":{\"code\":\"unavailable\"}}"), "failed")
+    let _ = rq_page(h)
+    h.cmd(CoreCmd::Extra(ExtraCmd::Open("incoming_requests")))
+  }
+  debug_assert(h.core.treq.retry.length() <= 1, "one timer at most")
+  h.advance(61000L)
+  debug_assert(h.core.treq.retry.length() <= 1, "still one at most")
+}
+
+test "requests order: a page's people are the latest first: one with a waiting request before one without (contactsOf)" {
+  let h = tq_host()
+  h.cmd(CoreCmd::Extra(ExtraCmd::RequestsWatch("ws_1")))
+  let target = fn(id : String, name : String) {
+    "{\"grant_id\":\"g" + id + "\",\"workspace\":{\"id\":\"w" + id + "\",\"name\":\"W" + id + "\",\"owner\":{\"id\":\"" + id + "\",\"name\":\"" + name + "\",\"email\":\"" + id + "@example.com\"}},\"mode\":\"review\",\"daily_limit\":20,\"pending_limit\":5,\"sent_today\":0,\"pending\":0}"
+  }
+  debug_assert(rq_page(h, targets="{\"data\":[" + target("a", "Alice") + "," + target("u2", "Kai") + "]}", incoming=tq_list([tq_row("r1", "pending")])), "answered")
+  let ps = match h.core.requests_page_shown("ws_1") { Some(p) => p.people.unwrap_or([]); None => [] }
+  debug_assert(ps.length() == 2 && ps[0].id == "u2" && ps[0].waiting == 1 && ps[0].waiting_first == "r1" && ps[0].last_title == "T r1" && ps[1].id == "a", "Kai first, waiting 1")
+}
+
+test "requests order: a change's re-read outlives the page's stop and is shown when a view comes back, before its new read answers (multi.jsonl stop-call-read)" {
+  let h = tq_host()
+  h.cmd(CoreCmd::Extra(ExtraCmd::RequestsWatch("")))
+  debug_assert(rq_page(h, incoming=tq_list([tq_row("r1", "pending")])), "the page read")
+  // (the last view left; near the minute's end a change reads the page, which stops while that read is held)
+  h.cmd(CoreCmd::Extra(ExtraCmd::RequestsUnwatch("")))
+  h.advance(59000L)
+  h.cmd(CoreCmd::Extra(ExtraCmd::AcceptTaskRequest("r1", "")))
+  debug_assert(h.respond("POST", "/v1/comma/workspaces/ws_1/task-requests/r1/accept", 200, tq_row("r1", "accepted")), "POST 200")
+  h.advance(2000L)
+  debug_assert(tq_seen(h, "") == "none" && h.has_request("GET", TQ_FIRST), "stopped, the change's read held")
+  debug_assert(rq_page(h, incoming=tq_list([tq_row("r1", "accepted")])), "the change's read answered after the stop")
+  debug_assert(!h.core.extra().busy.contains("task_request:r1"), "the change done")
+  h.cmd(CoreCmd::Extra(ExtraCmd::RequestsWatch("")))
+  debug_assert(tq_seen(h, "") == "r1:accepted" && h.has_request("GET", TQ_FIRST), "shown at once, its own read asked")
+}
+
+test "requests order: switching the current workspace while a page waits for the workspaces' list neither shows it nor reads it; the list's answer does (Electron: 0 publishes, 0 page GETs, then one)" {
+  let h = tq_host()
+  h.cmd(CoreCmd::Extra(ExtraCmd::RequestsWatch("ws_3")))
+  debug_assert(h.has_request("GET", "/v1/comma/workspaces"), "the list asked")
+  h.cmd(CoreCmd::SelectWorkspace("ws_2"))
+  debug_assert(h.core.requests_page_shown("ws_3") is None && !h.has_request("GET", "/v1/comma/workspaces/ws_3/task-requests?status=all"), "the switch wakes nothing")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Lin's workspace\",\"status\":\"ready\"},{\"group_id\":\"g_2\",\"id\":\"ws_2\",\"name\":\"Lab\",\"status\":\"ready\"},{\"group_id\":\"g_3\",\"id\":\"ws_3\",\"name\":\"New\",\"status\":\"ready\"}]}"), "the list")
+  debug_assert(rq_page(h, ws="ws_3"), "ws_3 read")
+  match h.core.requests_page_shown("ws_3") {
+    Some(p) => debug_assert(p.workspace == Some("ws_3"), "shown with its workspace")
+    None => debug_assert(false, "shown")
+  }
+}
+
+test "requests order: people with the same recency in localeCompare's order: alice before Zoe (contactsOf, s8 review-contacts)" {
+  let h = tq_host()
+  h.cmd(CoreCmd::Extra(ExtraCmd::RequestsWatch("ws_1")))
+  let target = fn(id : String, name : String) {
+    "{\"grant_id\":\"g" + id + "\",\"workspace\":{\"id\":\"w" + id + "\",\"name\":\"W" + id + "\",\"owner\":{\"id\":\"" + id + "\",\"name\":\"" + name + "\",\"email\":\"" + id + "@example.com\"}},\"mode\":\"review\",\"daily_limit\":20,\"pending_limit\":5,\"sent_today\":0,\"pending\":0}"
+  }
+  debug_assert(rq_page(h, targets="{\"data\":[" + target("a", "Zoe") + "," + target("u2", "alice") + "]}"), "answered")
+  let ps = match h.core.requests_page_shown("ws_1") { Some(p) => p.people.unwrap_or([]); None => [] }
+  debug_assert(ps.length() == 2 && ps[0].id == "u2" && ps[1].id == "a", "alice, Zoe")
+}
+
+test "requests order: a page's own read under way when it stops is given up: its requests aborted, so no answer of them reaches anyone (nor a refusal the session)" {
+  let h = tq_host()
+  h.cmd(CoreCmd::Extra(ExtraCmd::RequestsWatch("")))
+  debug_assert(rq_page(h), "first page")
+  h.cmd(CoreCmd::Extra(ExtraCmd::RequestsUnwatch("")))
+  h.advance(58000L)
+  // (the Tasks stream's hint within the grace: the page's own read)
+  h.core.requests_changed()
+  let asked = h.core.out
+  h.core.out = []
+  for e in asked {
+    h.run(e)
+  }
+  debug_assert(h.has_request("GET", TQ_FIRST), "its own read under way")
+  h.advance(3000L)
+  debug_assert(h.core.requests_page_shown("") is None && !h.has_request("GET", TQ_FIRST) && !h.has_request("GET", "/v1/comma/provider-links"), "stopped: its requests aborted")
+}

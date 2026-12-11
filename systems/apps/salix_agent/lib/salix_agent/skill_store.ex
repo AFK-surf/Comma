@@ -438,7 +438,7 @@ defmodule SalixAgent.SkillStore do
 
   @doc "Read a local built-in file or a stored skill blob."
   @spec read_entry(String.t(), map()) :: {:ok, binary()} | {:error, term()}
-  def read_entry(_agent_id, %{"local_path" => path}), do: SystemsRuntime.FS.read(path)
+  def read_entry(_agent_id, %{"local_path" => path}), do: File.read(IO.chardata_to_string(path))
   def read_entry(agent_id, %{"ref" => ref}), do: Blob.get(agent_id, ref)
   def read_entry(agent_id, %{ref: ref}), do: Blob.get(agent_id, ref)
   def read_entry(_agent_id, _entry), do: {:error, :not_found}

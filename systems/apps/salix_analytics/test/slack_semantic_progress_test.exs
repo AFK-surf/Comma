@@ -60,9 +60,17 @@ defmodule SalixAnalytics.SlackSemanticProgressTest do
     SystemsClock.manual(scope: ["Elixir.Salix"])
     on_exit(&SystemsClock.reset/0)
 
-    Repo.query!(
-      "TRUNCATE slack_semantic.search_sources, slack_semantic.search_components, slack_semantic.search_cursors, slack_semantic.search_channels, slack_semantic.search_connects, slack_semantic.search_files"
-    )
+    Repo.query!("""
+    DO $$
+    BEGIN
+      DELETE FROM slack_semantic.search_sources;
+      DELETE FROM slack_semantic.search_components;
+      DELETE FROM slack_semantic.search_cursors;
+      DELETE FROM slack_semantic.search_channels;
+      DELETE FROM slack_semantic.search_connects;
+      DELETE FROM slack_semantic.search_files;
+    END $$;
+    """)
 
     start_supervised!(
       {Oban, Queue.oban_options() |> Keyword.merge(queues: [], plugins: [], testing: :manual)}

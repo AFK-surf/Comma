@@ -1744,12 +1744,14 @@ defmodule SalixIM.ConversationPGStore do
   # A privacy chat's Task (`SalixIM.PrivacyCftRouter`) is never indexed: its
   # words are that chat's alone. Nor is a cross-Swarm ask's Task
   # (`SalixIM.CrossSwarmAskTask`): its drafts leave the Group only once a lead
-  # approves one.
+  # approves one. Nor a group triage investigation's Task
+  # (`SalixIM.GroupTriageTask`): its draft reaches the chat only after a check.
   defp search_target!(scope, record, operation, message \\ nil) do
     operation =
       if not is_nil(record["deleted_at"]) or record["kind"] != "agent_task" or
            SalixIM.Conversations.privacy_task?(record) or
-           SalixIM.Conversations.cross_swarm_ask_task?(record),
+           SalixIM.Conversations.cross_swarm_ask_task?(record) or
+           SalixIM.Conversations.group_triage_task?(record),
          do: :delete,
          else: operation
 

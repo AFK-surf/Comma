@@ -169,7 +169,9 @@ defmodule SalixWeb.RouterInboxTest do
     assert req_as("test-token", :post, inbox_path(ctx.group_id), body).status == 401
     assert req_as("salix_gk_bogus", :post, inbox_path(ctx.group_id), body).status == 401
 
-    assert Req.request!(method: :post, url: base() <> inbox_path(ctx.group_id), json: %{}).status ==
+    assert SalixWeb.TestSupport.EndpointClient.request!(:post, inbox_path(ctx.group_id),
+             json: %{}
+           ).status ==
              401
 
     assert req_as(ctx.key, :get, "/v1/runtime/agent-groups/#{ctx.group_id}").status == 401
@@ -278,10 +280,8 @@ defmodule SalixWeb.RouterInboxTest do
 
   defp req_as(token, method, path, opts \\ []) do
     headers = [{"authorization", "Bearer " <> token}]
-    Req.request!([method: method, url: base() <> path, headers: headers] ++ opts)
+    SalixWeb.TestSupport.EndpointClient.request!(method, path, [headers: headers] ++ opts)
   end
-
-  defp base, do: SalixWeb.Application.base_url()
 
   defp restore_env(app, key, nil), do: SystemsRuntime.delete_env(app, key)
   defp restore_env(app, key, value), do: SystemsRuntime.put_env(app, key, value)

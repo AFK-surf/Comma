@@ -674,7 +674,7 @@ defmodule SalixIM.SlackRouterStatusActor do
 
   defp react(record, target, message_ts, action) do
     result =
-      with_connect(record, fn connect ->
+      with_connect(record, target, fn connect ->
         Slack.react(connect, target["channel_id"], message_ts, @reaction, action)
       end)
 
@@ -781,7 +781,7 @@ defmodule SalixIM.SlackRouterStatusActor do
   end
 
   defp call_slack(record, target, status) do
-    with_connect(record, fn connect ->
+    with_connect(record, target, fn connect ->
       Slack.set_assistant_thread_status(
         connect["tenant_id"],
         connect,
@@ -796,7 +796,7 @@ defmodule SalixIM.SlackRouterStatusActor do
   # retried. Slack's `already_reacted` counts as success.
   defp add_warning_reaction(record, target) do
     result =
-      with_connect(record, fn connect ->
+      with_connect(record, target, fn connect ->
         Slack.call(
           nil,
           connect["tenant_id"],
@@ -822,13 +822,20 @@ defmodule SalixIM.SlackRouterStatusActor do
     end
   end
 
-  defp with_connect(record, fun) do
+  defp with_connect(record, target, fun) do
     with true <- local_owner?(record),
          {:ok, connect} <-
            ProviderConnects.get_active_connect_by_id(
              record["group_id"],
              record["connect_id"],
              "slack"
+           ),
+         :ok <-
+           SalixIM.OperatorAudience.authorize_delivery(
+             record["group_id"],
+             connect,
+             "slack",
+             target
            ) do
       fun.(connect)
     else
@@ -1358,6 +1365,8 @@ defmodule SalixIM.SlackRouterStatusActor do
 
   defp permanent_status_rejection?(%{code: "invalid_arguments"}), do: true
   defp permanent_status_rejection?(%{"code" => "invalid_arguments"}), do: true
+  defp permanent_status_rejection?(:external_chat), do: true
+  defp permanent_status_rejection?(:audience_unknown), do: true
   defp permanent_status_rejection?(_error), do: false
 
   defp error_message(%{message: message}), do: str(message)

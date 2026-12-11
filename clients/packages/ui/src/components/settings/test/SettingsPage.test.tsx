@@ -223,9 +223,6 @@ describe("SettingsPage", () => {
     expect(screen.getByRole("region", { name: "Settings content" })).toHaveClass(
       "comma-settings-content"
     );
-    expect(
-      container.querySelector('[data-slot="settings-content-titlebar-drag"]')
-    ).toBeNull();
 
     await userEvent.click(screen.getByRole("button", { name: "Appearance" }));
     expect(

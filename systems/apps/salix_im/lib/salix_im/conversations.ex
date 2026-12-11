@@ -76,6 +76,9 @@ defmodule SalixIM.Conversations do
     end
   end
 
+  # A group triage investigation's Task is its Worker's alone
+  # (`SalixIM.GroupTriageTask`), and a child Task that reports to its parent
+  # is left out on request: the page reads further until it is full.
   defp list_group_conversation_page(
          group_id,
          cursor,
@@ -84,35 +87,13 @@ defmodule SalixIM.Conversations do
          active_since,
          archive,
          statuses,
-         false
+         exclude_parent_reported?
        ) do
-    with {:ok, records} <-
-           list_conversation_records(
-             group_id,
-             cursor,
-             limit + 1,
-             kind,
-             active_since,
-             archive,
-             statuses
-           ) do
-      {data, rest} = Enum.split(records, limit)
+    hidden? =
+      if exclude_parent_reported?,
+        do: &(group_triage_task?(&1) or SalixIM.ChildTaskReport.reports_to_parent?(&1)),
+        else: &group_triage_task?/1
 
-      {:ok, data, rest != [],
-       if(rest != [], do: encode_conversation_cursor(List.last(data)), else: nil)}
-    end
-  end
-
-  defp list_group_conversation_page(
-         group_id,
-         cursor,
-         limit,
-         kind,
-         active_since,
-         archive,
-         statuses,
-         true
-       ) do
     list_visible_conversation_batches(
       group_id,
       cursor,
@@ -121,6 +102,7 @@ defmodule SalixIM.Conversations do
       active_since,
       archive,
       statuses,
+      hidden?,
       [],
       @parent_reported_filter_max_batches
     )
@@ -134,6 +116,7 @@ defmodule SalixIM.Conversations do
          active_since,
          archive,
          statuses,
+         hidden?,
          acc,
          batches_left
        ) do
@@ -150,7 +133,7 @@ defmodule SalixIM.Conversations do
              archive,
              statuses
            ) do
-      visible = Enum.reject(rows, &SalixIM.ChildTaskReport.reports_to_parent?/1)
+      visible = Enum.reject(rows, hidden?)
       next_acc = acc ++ visible
       exhausted? = length(rows) < batch_limit
 
@@ -179,6 +162,7 @@ defmodule SalixIM.Conversations do
             active_since,
             archive,
             statuses,
+            hidden?,
             next_acc,
             batches_left - 1
           )
@@ -221,8 +205,12 @@ defmodule SalixIM.Conversations do
 
         {:ok,
          %{
+           # The cursor follows the page read; a group triage investigation's
+           # Task is left out of it (`SalixIM.GroupTriageTask`).
            "data" =>
-             Enum.map(data, fn conv ->
+             data
+             |> Enum.reject(&group_triage_task?/1)
+             |> Enum.map(fn conv ->
                conv
                |> project_conversation()
                |> Map.put("group_id", conv["agent_group_id"])
@@ -491,14 +479,28 @@ defmodule SalixIM.Conversations do
 
   def cxo_dreaming_task?(_conversation), do: false
 
+  @doc """
+  Whether `conversation` is the silent investigation Task of one group triage
+  batch (`SalixIM.TaskPlacement.create_group_triage_task_conversation/4`).
+  Its Router is its delegator in name only and receives nothing of it; only
+  its Worker's last result leaves it, to the batch (`SalixIM.GroupTriageTask`).
+  """
+  def group_triage_task?(%{"metadata" => %{"group_triage" => %{"batch_id" => id}}})
+      when is_binary(id),
+      do: id != ""
+
+  def group_triage_task?(_conversation), do: false
+
   # The Group's Agents search the Group's Conversations; a Task together's
   # words are its people's alone, a privacy chat's are that chat's, and a
-  # cross-Swarm ask's Task reaches its Worker alone.
+  # cross-Swarm ask's or group triage investigation's Task reaches its Worker
+  # alone.
   defp searchable(conversations),
     do:
       Enum.reject(
         conversations,
-        &(collaboration_task?(&1) or privacy_task?(&1) or cross_swarm_ask_task?(&1))
+        &(collaboration_task?(&1) or privacy_task?(&1) or cross_swarm_ask_task?(&1) or
+            group_triage_task?(&1))
       )
 
   @doc "Bounded Task-only search DTO used by the Comma public facade."

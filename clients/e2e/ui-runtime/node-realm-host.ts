@@ -31,13 +31,6 @@ export function nodeRealmCommands({
   root: string;
   alias: AliasOptions;
 }) {
-  const recordPath = (file: string) => {
-    const records = path.resolve(root, "e2e/app-shell/records");
-    const resolved = path.resolve(records, file);
-    if (path.relative(records, resolved).startsWith(".."))
-      throw new Error(`A record is a file of e2e/app-shell/records: ${file}`);
-    return resolved;
-  };
   const built = new Map<string, Promise<string>>();
   const realms = new Map<number, Running>();
   let ids = 0;
@@ -152,29 +145,6 @@ export function nodeRealmCommands({
         realm.process.send({ call, ...request } as NodeRealmCall);
       });
     },
-    /** How this run treats the records of the web app's specs: "record" writes them, "check" compares a whole run with them, "" plays them. */
-    worldRecordMode: () => process.env.COMMA_WORLD_RECORDS ?? "",
-    /** The record `file` (a path in e2e/app-shell/records), or null when there is none. */
-    worldRecordRead: async (_ctx, file: string) => {
-      const { readFile } = await import("node:fs/promises");
-      return readFile(recordPath(file), "utf8").then(
-        (text) => JSON.parse(text) as unknown,
-        () => null
-      );
-    },
-    /** Every record, as a path in e2e/app-shell/records. */
-    worldRecordList: async () => {
-      const { readdir } = await import("node:fs/promises");
-      const names = await readdir(recordPath("."), { recursive: true }).catch(
-        () => [] as string[]
-      );
-      return names.filter((name) => name.endsWith(".json")).toSorted();
-    },
-    worldRecordWrite: async (_ctx, file: string, record: unknown) => {
-      const { mkdir, writeFile } = await import("node:fs/promises");
-      await mkdir(path.dirname(recordPath(file)), { recursive: true });
-      await writeFile(recordPath(file), `${JSON.stringify(record, null, 1)}\n`);
-    },
     nodeRealmStop: (_ctx, id: number) => {
       const realm = realms.get(id);
       realms.delete(id);
@@ -193,9 +163,5 @@ declare module "vitest/browser" {
     ) => Promise<Started>;
     nodeRealmCall: (id: number, request: NodeRealmRequest) => Promise<unknown>;
     nodeRealmStop: (id: number) => Promise<void>;
-    worldRecordMode: () => Promise<string>;
-    worldRecordRead: (file: string) => Promise<unknown>;
-    worldRecordList: () => Promise<string[]>;
-    worldRecordWrite: (file: string, record: unknown) => Promise<void>;
   }
 }

@@ -1,5 +1,6 @@
 import type { Meta, StoryObj } from "@storybook/react-vite";
 import { useEffect, useMemo, useState } from "react";
+import { uiClock } from "../../clock";
 import { Button } from "../Button";
 import { MarkdownStream } from "../markdown-stream";
 import { AiActivity, AiWorkerActivity } from "./AiActivity";
@@ -60,11 +61,9 @@ function LifecycleDemo({ scenario }: { scenario: LifecycleScenario }) {
 
   useEffect(() => {
     if (stage >= stages.length - 1) return;
-    const timeout = window.setTimeout(
-      () => setStage((current) => current + 1),
-      scenario.feedbackIntervalMs
+    return uiClock.after(scenario.feedbackIntervalMs, () =>
+      setStage((current) => current + 1)
     );
-    return () => window.clearTimeout(timeout);
   }, [run, scenario.feedbackIntervalMs, stage, stages.length]);
 
   useEffect(() => {

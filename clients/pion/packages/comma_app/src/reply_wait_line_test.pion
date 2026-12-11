@@ -1,0 +1,86 @@
+// The status line while a reply is awaited, as the core says (`ChatLive.reply`; ActivityLine.tsx
+// ParticipantStatusSlot): a send begun here thinks, shining; awaited 150 s and more, it says the message went and no
+// reply came (`chat_timeout`, `reply-wait-expired`), still, no shine; a reply ends it; the next send thinks again. On
+// Home and in a Task alike; a wait on the conversation's own word shows nothing till its 150 s.
+
+import "comma_app_state"
+import "ui"
+import "view"
+
+// (whether a band of light sweeps `words` over one 2.3 s cycle: at least one glyph takes the brand tint)
+fn rwl_shines(t : ui::Tester, words : String) -> Bool {
+  let d = match cas_drawn(t, words) {
+    Some(v) => v
+    None => return false
+  }
+  let mut lit = false
+  for _ in 0..<23 {
+    t.run_shown(100.0)
+    for g in t.drawn_glyphs() {
+      if g.0 >= d.x - 2.0 && g.0 <= d.x + d.w + 2.0 && g.1 >= d.y - 6.0 && g.1 <= d.y + d.h + 6.0 {
+        if ((g.2 >> 8) & 0xFFL) - ((g.2 >> 24) & 0xFFL) > 40L {
+          lit = true
+        }
+      }
+    }
+  }
+  lit
+}
+
+fn rwl_reply(m : comma_app_state::AppModel, thread : String, reply : comma_app_state::ReplyWait) -> Unit {
+  cas_live(m, [comma_app_state::ChatLive::{ thread, status: None, activity: None, older: false, reply }])
+}
+
+fn rwl_said(id : String, words : String, from~ : String = "") -> comma_app_state::Message {
+  comma_app_state::Message::{ id, from, at_ms: comma_app_state::fixture_now_ms, parts: [comma_app_state::Part::Said(words)] }
+}
+
+// (the four steps of a send begun here in `thread`: thinking, timed out, answered, sent again)
+fn rwl_send_steps(label : String, m : comma_app_state::AppModel, t : ui::Tester, thread : String, load : (Array[comma_app_state::Message]) -> Unit) -> Unit {
+  let thinking = msg("chat_activity_thinking")
+  let timeout = msg("chat_timeout")
+  rwl_reply(m, thread, comma_app_state::ReplyWait::AwaitedHere)
+  t.run_for(600.0)
+  debug_assert(t.query(view::Role::Status, label=thinking) is Some(_), "\{label}: sent here, awaited: thinking")
+  debug_assert(rwl_shines(t, thinking), "\{label}: thinking shines")
+  rwl_reply(m, thread, comma_app_state::ReplyWait::AwaitTimedOut)
+  t.run_for(600.0)
+  debug_assert(t.query(view::Role::Status, label=thinking) is None, "\{label}: 150 s: no longer thinking")
+  debug_assert(t.query(view::Role::Status, label=timeout) is Some(_), "\{label}: 150 s: the message went and no reply came")
+  debug_assert(!rwl_shines(t, timeout), "\{label}: still: no band of light")
+  load([rwl_said("u-9", "Plan the launch"), rwl_said("a-9", "Here is the plan.", from="Comma")])
+  rwl_reply(m, thread, comma_app_state::ReplyWait::NotAwaited)
+  t.run_for(600.0)
+  debug_assert(t.query(view::Role::Status, label=timeout) is None && t.query(view::Role::Status, label=thinking) is None, "\{label}: answered: nothing on the line")
+  load([rwl_said("u-9", "Plan the launch"), rwl_said("a-9", "Here is the plan.", from="Comma"), rwl_said("u-10", "And the budget?")])
+  rwl_reply(m, thread, comma_app_state::ReplyWait::AwaitedHere)
+  t.run_for(600.0)
+  debug_assert(t.query(view::Role::Status, label=thinking) is Some(_) && t.query(view::Role::Status, label=timeout) is None, "\{label}: sent again: thinking again")
+}
+
+test "Reply wait: on Home a send thinks, at 150 s says no reply came, still; a reply ends it; the next send thinks again" {
+  let m = comma_app_state::AppModel::new(tasks=[], chat=[rwl_said("u-9", "Plan the launch")])
+  let (t, _) = cas_tester(m)
+  rwl_send_steps("Home", m, t, "home", fn(ms) { m.act(comma_app_state::AppAction::ChatLoaded("home", ms)) })
+  cas_done(t)
+}
+
+test "Reply wait: in a Task a send thinks, at 150 s says no reply came, still; a reply ends it; the next send thinks again" {
+  let m = cas_task_model("t-wait", [rwl_said("u-9", "Plan the launch")])
+  let (t, _) = cas_tester(m)
+  rwl_send_steps("Task", m, t, "t-wait", fn(ms) { m.act(comma_app_state::AppAction::ChatLoaded("t-wait", ms)) })
+  cas_done(t)
+}
+
+test "Reply wait: Home awaiting on the conversation's own word shows nothing till its 150 s, then says no reply came" {
+  let m = comma_app_state::AppModel::new(tasks=[], chat=[rwl_said("u-9", "Report please")])
+  let (t, _) = cas_tester(m)
+  rwl_reply(m, "home", comma_app_state::ReplyWait::Awaited)
+  t.run_for(600.0)
+  debug_assert(t.query(view::Role::Status, label=msg("chat_activity_thinking")) is None, "not sent here: no thinking of its own")
+  debug_assert(t.query(view::Role::Status, label=msg("chat_timeout")) is None, "not yet 150 s")
+  rwl_reply(m, "home", comma_app_state::ReplyWait::AwaitTimedOut)
+  t.run_for(600.0)
+  debug_assert(t.query(view::Role::Status, label=msg("chat_timeout")) is Some(_), "150 s: no reply came")
+  cas_done(t)
+}

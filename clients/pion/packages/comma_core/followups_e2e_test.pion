@@ -67,7 +67,7 @@ fn sug_asks(h : FakeHost) -> Int {
 // (the chat with its history: an assistant's reply m1 last)
 fn fu_chat(h : FakeHost) -> Unit {
   h.cmd(CoreCmd::OpenChat("g_1", "c_1"))
-  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations/c_1/messages", 200, fu_page([fu_msg("u0", 1, "user", ""), fu_msg("m1", 2, "agent", "")])), "history read")
+  debug_assert(h.answer_detail("g_1", "c_1", fu_page([fu_msg("u0", 1, "user", ""), fu_msg("m1", 2, "agent", "")]), kind="user_chat"), "history read")
 }
 
 test "suggestions e2e: asked once per turn; kept while hidden and while busy; a moved tail checked without a model call" {
@@ -94,7 +94,10 @@ test "suggestions e2e: asked once per turn; kept while hidden and while busy; a 
   // (the tail moves: a bookkeeping message lands; checked with the known target, `unchanged` keeps the list)
   h.cmd(CoreCmd::CloseChat("c_1"))
   h.cmd(CoreCmd::OpenChat("g_1", "c_1"))
-  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations/c_1/messages", 200, fu_page([fu_msg("u0", 1, "user", ""), fu_msg("m1", 2, "agent", ""), fu_msg("n3", 3, "system", ",\"metadata\":{\"message_type\":\"task_manual_status\"}")])), "history again")
+  // (opened again it reads on from what it held: its stream after seq 2 brings what came, conversationChannel.ts
+  // `coverage.tail`)
+  debug_assert(h.stream_accept("/v1/comma/groups/g_1/conversations/c_1/events?message_limit=24&after_seq=2", 200, ""), "on from what it held")
+  debug_assert(h.stream_push("/v1/comma/groups/g_1/conversations/c_1/events", "data: {\"type\":\"snapshot\",\"after_seq\":2,\"messages\":[" + fu_msg("n3", 3, "system", ",\"metadata\":{\"message_type\":\"task_manual_status\"}") + "]}\n\n"), "history again")
   debug_assert(sug_items(h) == "hidden", "a moved tail hides at once")
   match h.find("POST", SUG_PATH) {
     Some(r) => debug_assert(r.req.path == SUG_PATH + "?locale=en&message_id=m1&known_target_message_id=m1", "checked with the known target")
@@ -463,7 +466,7 @@ test "chat e2e: a reply's target goes with the send and its retry, once; the run
     Some(v) => debug_assert(!v.history_known && v.rows.length() == 0, "loading, not an empty thread")
     None => debug_assert(false, "no chat")
   }
-  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations/c_1/messages", 200, fu_page([fu_msg("m1", 1, "agent", ""), fu_msg("n2", 2, "system", ",\"metadata\":{\"message_type\":\"task_manual_status\"}")])), "history")
+  debug_assert(h.answer_detail("g_1", "c_1", fu_page([fu_msg("m1", 1, "agent", ""), fu_msg("n2", 2, "system", ",\"metadata\":{\"message_type\":\"task_manual_status\"}")]), kind="user_chat"), "history")
   match h.core.chat_view("c_1") {
     Some(v) => debug_assert(v.history_known && v.rows.length() == 1, "known; the manual status note hidden")
     None => debug_assert(false, "no chat")
@@ -500,16 +503,21 @@ test "chat e2e: a reply's target goes with the send and its retry, once; the run
 }
 
 test "chat e2e: a failed history read keeps its error; the stream's snapshot alone makes the history known" {
+  // (Home's chat: the one conversation `/events` streams, comma/conversations.ex `ensure_events_kind`)
   let h = fu_host()
-  h.cmd(CoreCmd::OpenChat("g_1", "c_1"))
-  debug_assert(h.fail("GET", "/v1/comma/groups/g_1/conversations/c_1/messages", "offline"), "read fails")
-  match h.core.chat_view("c_1") {
-    Some(v) => debug_assert(!v.history_known && v.error == Some("network"), "the error, not loading forever")
+  h.cmd(CoreCmd::OpenHomeChat)
+  debug_assert(h.respond("POST", "/v1/comma/groups/g_1/assistant-chat", 200, LV_ROUTER), "Home resolved")
+  // (a user chat is read by its stream: its first one fails)
+  debug_assert(h.stream_accept("/v1/comma/groups/g_1/conversations/r_1/events", 200, ""), "stream open")
+  debug_assert(h.stream_end("/v1/comma/groups/g_1/conversations/r_1/events", Some("offline")), "read fails")
+  match h.core.chat_view("r_1") {
+    Some(v) => debug_assert(!v.history_known && v.error.is_some(), "the error, not loading forever")
     None => debug_assert(false, "no chat")
   }
-  debug_assert(h.stream_accept("/v1/comma/groups/g_1/conversations/c_1/events", 200, ""), "stream open")
-  debug_assert(h.stream_push("/v1/comma/groups/g_1/conversations/c_1/events", "data: {\"type\":\"snapshot\",\"messages\":[" + fu_msg("m1", 1, "agent", "") + "]}\n\n"), "snapshot")
-  match h.core.chat_view("c_1") {
+  h.advance(1250L)
+  debug_assert(h.stream_accept("/v1/comma/groups/g_1/conversations/r_1/events", 200, ""), "stream open again")
+  debug_assert(h.stream_push("/v1/comma/groups/g_1/conversations/r_1/events", "data: {\"type\":\"snapshot\",\"messages\":[" + fu_msg("m1", 1, "agent", "") + "]}\n\n"), "snapshot")
+  match h.core.chat_view("r_1") {
     Some(v) => debug_assert(v.history_known && v.rows.length() == 1, "known from the snapshot")
     None => debug_assert(false, "no chat")
   }

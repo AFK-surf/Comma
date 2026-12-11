@@ -111,7 +111,10 @@ export const taskBoardColumnScroll =
 export const taskBoardColumnBody =
   "box-border flex w-full min-w-0 max-w-full flex-col gap-lg overflow-x-clip px-lg pb-lg";
 
-export const taskBoardColumnViewport = "min-w-0 overflow-x-hidden overscroll-x-contain";
+/* Leave overscroll-behavior to ScrollArea: the outer board keeps `contain` so
+   edge swipes never trigger history navigation, while nested column viewports
+   stay `auto` so horizontal swipes over cards chain to the board. */
+export const taskBoardColumnViewport = "min-w-0 overflow-x-hidden";
 
 export const taskBoardColumnEmpty =
   "py-lg text-sm font-normal leading-5 text-quaternary";

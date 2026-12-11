@@ -1284,6 +1284,10 @@ msgid ""
 "The message text could not be revealed: the access record failed to write."
 msgstr "消息正文无法显示：访问记录写入失败。"
 
+#: lib/bridge_for_teams_web/controllers/dashboard_triage.ex:298
+msgid "Slack Triage does not watch an AI colleague's channels. They are watched once this organization moves to group triage."
+msgstr "Slack 旁听不服务 AI 同事的频道。本组织切换到群聊旁听后，这些频道才会被旁听。"
+
 #: lib/bridge_for_teams_web/controllers/dashboard_triage.ex:279
 msgid "This organization is not connected to Salix yet."
 msgstr "本组织尚未接入 Salix。"
@@ -3340,3 +3344,47 @@ msgstr "该飞书或 Lark 应用缺少 %{scope} 权限。请前往「Swarm 连�
 #: lib/bridge_for_teams_web/controllers/dashboard_data_policy.ex
 msgid "Departments could not be read from Feishu or Lark right now. Check the app's Contacts permissions and data range in Swarm Connections, then try again."
 msgstr "暂时无法从飞书或 Lark 读取部门列表，请在「Swarm 连接」核对应用的通讯录权限与数据范围后重试。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_operators.ex
+msgid "Only an admin of this Agent Swarm can change this AI colleague."
+msgstr "只有这个班子的管理员可以修改这位 AI 同事。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_operators.ex
+msgid "Ask an organization owner to create an Agent Swarm."
+msgstr "请联系组织所有者创建 Agent Swarm。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_operators.ex
+msgid "You have reached the number of Agent Swarms you can create."
+msgstr "你能创建的 Agent Swarm 数量已达上限。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_operators.ex
+msgid "Check the highlighted field."
+msgstr "请检查标出的字段。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_operators.ex
+msgid "Nothing to change."
+msgstr "没有需要修改的内容。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_operators.ex
+msgid "This Agent Swarm already has a lead. Remove that lead first."
+msgstr "这个班子已有负责人，请先移除原负责人。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_operators.ex
+msgid "Couldn't create the AI colleague."
+msgstr "未能创建 AI 同事。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_operators.ex
+msgid "AI colleague not found."
+msgstr "未找到这位 AI 同事。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_operators.ex
+msgid "The AI colleague could not be reached. Try again later."
+msgstr "暂时无法连接这位 AI 同事，请稍后再试。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_operators.ex
+msgid "Could not save the AI colleague. Please try again."
+msgstr "未能保存 AI 同事，请重试。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_operators.ex
+msgid "Someone else changed this AI colleague. Reload and try again."
+msgstr "其他人刚改了这位 AI 同事，请刷新后重试。"

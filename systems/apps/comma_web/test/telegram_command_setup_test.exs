@@ -56,7 +56,7 @@ defmodule CommaWeb.TelegramCommandSetupTest do
          fn -> %{calls: [], commands: %{}, drift: false, username: "comma_product_bot"} end}
       )
 
-    port = BanditServer.start!(fn port -> {Bandit, plug: {API, state}, port: port} end)
+    port = BanditServer.start_plug!(API, state)
     previous = SystemsRuntime.get_env(:comma_web, :telegram)
 
     SystemsRuntime.put_env(:comma_web, :telegram,

@@ -8,16 +8,12 @@ defmodule Salix.Bindings.ClickHouseTriageThreadReader do
   product authority.
   """
 
+  alias SalixIM.CredentialRedaction
   alias SalixIM.Provider.Slack.{MessageReferences, TableBlocks, TaskCards}
 
-  alias SalixIM.Triage.{
-    CanonicalJSON,
-    ChannelBatch,
-    ClickHouseReader,
-    FileAttachments,
-    IdentityContract,
-    IdentityFence
-  }
+  alias SalixIM.Triage.{ChannelBatch, FileAttachments, IdentityContract, IdentityFence}
+  alias SalixIM.CanonicalJSON
+  alias SalixIM.SlackMessageMirror.Reader
 
   @limit 200
   @max_bytes 1_048_576
@@ -47,7 +43,7 @@ defmodule Salix.Bindings.ClickHouseTriageThreadReader do
   @doc "Stable code identity for the configured CH current-state read boundary."
   @spec observed_read_origin_sha256() :: {:ok, String.t()} | {:error, term()}
   def observed_read_origin_sha256 do
-    reader = ClickHouseReader.impl()
+    reader = Reader.impl()
 
     with true <- is_atom(reader),
          {^reader, object_code, _path} when is_binary(object_code) <-
@@ -66,7 +62,7 @@ defmodule Salix.Bindings.ClickHouseTriageThreadReader do
 
   defp read_unobserved(authority, connect, opts) do
     keys = Keyword.keys(opts)
-    reader = Keyword.get(opts, :reader, ClickHouseReader.impl())
+    reader = Keyword.get(opts, :reader, Reader.impl())
 
     with true <-
            Keyword.keyword?(opts) and length(keys) == length(Enum.uniq(keys)) and
@@ -85,7 +81,7 @@ defmodule Salix.Bindings.ClickHouseTriageThreadReader do
   end
 
   defp read_observed(authority, connect, opts) do
-    reader = ClickHouseReader.impl()
+    reader = Reader.impl()
     handle = opts[:identity_fence_handle]
 
     claim = %{
@@ -302,7 +298,7 @@ defmodule Salix.Bindings.ClickHouseTriageThreadReader do
     raw = %{
       "ts" => slack_string(message, "ts", row["message_ts"]),
       "text" =>
-        IdentityContract.withhold_bearer_credentials(
+        CredentialRedaction.withhold_bearer_credentials(
           slack_string(message, "text", row["text"]) <>
             TableBlocks.content_suffix(message) <>
             MessageReferences.content_suffix(message) <>
@@ -335,7 +331,7 @@ defmodule Salix.Bindings.ClickHouseTriageThreadReader do
           Enum.map(
             items,
             &Map.update!(&1, "name", fn name ->
-              IdentityContract.withhold_bearer_credentials(name)
+              CredentialRedaction.withhold_bearer_credentials(name)
             end)
           )
         end)

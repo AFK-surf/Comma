@@ -1,0 +1,44 @@
+// The Router's messages as notifications in the model (message-notifications.ts `show`, `onAppFocused`;
+// MessageNotificationSync.tsx).
+
+fn rn(id : String, words : String) -> RouterNotice {
+  RouterNotice::{ tag: "reply:" + id, title: "Comma", body: words, opens: router_notice_opens("ws_1") }
+}
+
+test "router notices: Home's unread count growing notifies nothing; the replies' own arrival does" {
+  // (before: a larger unread count notified the newest words held; the count is read only when Home is opened, so a
+  // reply that came while Comma sat in the background notified nothing; now the reply's arrival notifies)
+  let m = AppModel::new(chat=[])
+  debug_assert(m.dispatch(AppAction::RouterUnread(1L)).length() == 0 && m.dispatch(AppAction::RouterUnread(2L)).length() == 0, "the count alone")
+  debug_assert(m.dispatch(AppAction::RouterSaid([])).length() == 0, "nothing arrived")
+  let two = [rn("m1", "First"), rn("m2", "Second")]
+  debug_assert(m.dispatch(AppAction::RouterSaid(two)) == [Effect::NotifyRouter(two)], "both, in order")
+}
+
+test "router notices: of two replies arriving together only the first sounds" {
+  let two = [rn("m1", "First"), rn("m2", "Second")]
+  debug_assert(router_banners(two, true) == [(rn("m1", "First"), true), (rn("m2", "Second"), false)], "the first alone")
+  debug_assert(router_banners(two, false) == [(rn("m1", "First"), false), (rn("m2", "Second"), false)], "sound off")
+}
+
+test "router notices: the banners delivered while away are all taken back on return" {
+  let d = DeliveredNotices::new()
+  d.delivered("reply:m1", true)
+  d.delivered("t_9", false)
+  d.delivered("reply:m2", true)
+  debug_assert(d.count() == 3, "three while away")
+  debug_assert(d.take() == ["reply:m1", "t_9", "reply:m2"], "all of them")
+  debug_assert(d.count() == 0 && d.take().length() == 0, "none left")
+}
+
+test "router notices: a reply's notification opens the Router's chat in its workspace" {
+  debug_assert(router_notice_workspace(router_notice_opens("ws_2")) == Some("ws_2"), "its workspace")
+  debug_assert(router_notice_workspace(ROUTER_NOTICE) == Some(""), "the current one")
+  debug_assert(router_notice_workspace("t_9") == None, "a Task's review is no Router notice")
+  let m = AppModel::new(chat=[])
+  m.ui.workspace_id.set("ws_1")
+  let fx = m.dispatch(AppAction::NoticeOpened(router_notice_opens("ws_2")))
+  debug_assert(fx.contains(Effect::Surface(SurfaceFx::SelectWorkspace("ws_2"))), "to its workspace")
+  let same = m.dispatch(AppAction::NoticeOpened(router_notice_opens("ws_1")))
+  debug_assert(!same.contains(Effect::Surface(SurfaceFx::SelectWorkspace("ws_1"))), "already there")
+}

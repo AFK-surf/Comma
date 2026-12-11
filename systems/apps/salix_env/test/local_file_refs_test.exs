@@ -5,7 +5,7 @@ defmodule SalixEnv.LocalFileRefsTest do
   alias SalixStore.{Ids, Repo, S3}
 
   setup do
-    Repo.query!("TRUNCATE local_file_refs")
+    Repo.query!("DELETE FROM local_file_refs")
 
     previous = SystemsRuntime.get_env(:salix_store, :s3_backend)
     SystemsRuntime.put_env(:salix_store, :s3_backend, SalixStore.S3.Fake)

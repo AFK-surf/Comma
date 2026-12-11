@@ -1857,6 +1857,12 @@ export const modelCatalogSchema = lazySchema(() =>
             z.string(),
             z.object({ model: z.string(), protocol: modelProtocolSchema })
           ),
+          listed_routes: z
+            .record(
+              z.string(),
+              z.object({ model: z.string(), protocol: modelProtocolSchema })
+            )
+            .optional(),
         })
       )
       .max(5000),

@@ -41,6 +41,12 @@ export const sensorVetoSchema = z.enum([
   "blocked_window",
 ]);
 export type SensorVeto = z.infer<typeof sensorVetoSchema>;
+/**
+ * The vetoes that say only "no composer here": the focus may still name its anchor URL (ProactivityAnchorURL) and its
+ * window's local document (any app's: Preview, Keynote, an editor), never a value or a page origin.
+ */
+export const ANCHOR_CARRYING_VETOES: ReadonlySet<SensorVeto | null> =
+  new Set<SensorVeto | null>(["not_allowlisted", "no_focus", "ime_composing"]);
 
 export const sensorFocusSchema = z
   .object({
@@ -64,7 +70,10 @@ export const sensorFocusSchema = z
         windowId: z.number().int().nullable(),
         title: z.string().max(512).nullable(),
         frame: rectSchema.nullable(),
-        /** `AXDocument` as a local path; null when it is absent, not a file URL, or the focus is vetoed. */
+        /**
+         * `AXDocument` as a local path; null when it is absent or not a file URL, and under every privacy veto. A
+         * no-composer veto (`ANCHOR_CARRYING_VETOES`) still carries it.
+         */
         documentPath: z.string().max(1024).nullable(),
         /**
          * A browser page's `scheme://host` only (no path, query or fragment), for the person's own site exclusions.
@@ -76,6 +85,14 @@ export const sensorFocusSchema = z
           .regex(/^https?:\/\/[^/?#\s]+$/)
           .nullable(),
         fullscreen: z.boolean(),
+        /**
+         * The focused browser tab's URL (no fragment), only when its host is one of lanes T and R's six anchor hosts
+         * (Slack, GitHub, Linear, Notion, Google Docs and Drive); null otherwise, and under every privacy veto. A
+         * no-composer veto (`ANCHOR_CARRYING_VETOES`: a page is read, not a draft box) still carries it. Read from the
+         * window's `AXDocument`, never the page's text. Main takes only its strong anchor (anchor-trigger.ts) and never
+         * sends or logs it.
+         */
+        anchorUrl: z.string().max(2_048).nullable().optional(),
       })
       .strict()
       .nullable(),
@@ -89,6 +106,8 @@ export const sensorFocusSchema = z
         frame: rectSchema.nullable(),
         /** Length of `AXMarkedTextRange`; null when the app does not expose it. */
         markedTextLength: z.number().int().nonnegative().nullable(),
+        /** Where a mail body's text is (bounds only, AX screen space); null or absent elsewhere. */
+        textBounds: rectSchema.nullable().optional(),
       })
       .strict()
       .nullable(),
@@ -108,13 +127,35 @@ export const sensorFocusSchema = z
     (focus) =>
       focus.veto === null ||
       (focus.element?.value == null &&
-        focus.window?.documentPath == null &&
-        focus.window?.pageOrigin == null),
-    { message: "A vetoed focus carries no value, document or page origin." }
+        focus.window?.pageOrigin == null &&
+        ((focus.window?.documentPath == null && focus.window?.anchorUrl == null) ||
+          ANCHOR_CARRYING_VETOES.has(focus.veto))),
+    {
+      message:
+        "A vetoed focus carries no value or page origin, and a document or an anchor URL only under a no-composer veto.",
+    }
   );
 export type SensorFocus = z.infer<typeof sensorFocusSchema>;
 
 export const sensorToMainSchema = z.union([
+  z
+    .object({
+      /**
+       * The focus moved to another element (or none), told as soon as the sensor saw it, before it reads the new
+       * element: a card for the old one goes at once. The full `focus` follows.
+       */
+      type: z.literal("focus_moved"),
+      focusChangeEpoch: z.number().int().nonnegative(),
+    })
+    .strict(),
+  z
+    .object({
+      /** The tracked window (`track_window`) moved or was resized, or left the screen (`frame: null`). */
+      type: z.literal("window_geometry"),
+      windowId: z.number().int().positive(),
+      frame: rectSchema.nullable(),
+    })
+    .strict(),
   z
     .object({
       type: z.literal("hello"),
@@ -220,8 +261,9 @@ export type MainToSensor =
    * The sensor reads a field's value only in `allowedBundleIds`, or in `browserBundleIds` when the page's origin host
    * is (a subdomain of) one of `allowedBrowserOriginHosts` and the field is a multiline text area; never in
    * `blockedBundleIds` (on top of its built-in list), never in a window whose title or page origin contains one of
-   * `blockedWindowPatterns` (lower-case), never in a private window. Until the first `configure` it reads no value
-   * at all. Main sends it again whenever these settings change.
+   * `blockedWindowPatterns` (lower-case), never in a private window. In `webAreaComposerBundleIds` (allowlisted mail
+   * apps whose message body is a WebKit `AXWebArea`) it reads that web area's text before the caret, never in a
+   * browser. Until the first `configure` it reads no value at all. Main sends it again whenever these settings change.
    */
   | {
       type: "configure";
@@ -230,7 +272,14 @@ export type MainToSensor =
       browserBundleIds: string[];
       allowedBrowserOriginHosts: string[];
       blockedWindowPatterns: string[];
+      webAreaComposerBundleIds: string[];
     }
+  /**
+   * Follow this window's frame at the display's pace while lanes R and T's rows sit beside it: a `window_geometry` on
+   * each change; `untrack_window` stops it.
+   */
+  | { type: "track_window"; windowId: number }
+  | { type: "untrack_window" }
   | { type: "shutdown" };
 
 /** Parses one line from the sensor; undefined for anything that is not a known message. */

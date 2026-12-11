@@ -23,7 +23,8 @@ defmodule Salix.Control.PluginSetupTest do
           plug: {__MODULE__.Plug, SystemsRuntime.Proc.self()},
           port: 0,
           ip: {127, 0, 0, 1},
-          startup_log: false
+          startup_log: false,
+          thousand_island_options: [num_acceptors: 2]
         )
 
       {:ok, {_ip, port}} = ThousandIsland.listener_info(bandit)
@@ -136,7 +137,13 @@ defmodule Salix.Control.PluginSetupTest do
 
     def start do
       {:ok, bandit} =
-        Bandit.start_link(plug: __MODULE__, port: 0, ip: {127, 0, 0, 1}, startup_log: false)
+        Bandit.start_link(
+          plug: __MODULE__,
+          port: 0,
+          ip: {127, 0, 0, 1},
+          startup_log: false,
+          thousand_island_options: [num_acceptors: 2]
+        )
 
       {:ok, {_ip, port}} = ThousandIsland.listener_info(bandit)
       "http://127.0.0.1:#{port}"

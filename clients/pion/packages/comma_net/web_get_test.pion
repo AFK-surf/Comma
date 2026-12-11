@@ -12,22 +12,42 @@ test "web pictures: the origin and target an address reads, an address with a us
   debug_assert(web_target("https://u:p@images.example.com/a.png") is Err(_) && web_target("https://[::1]/a.png") is Err(_) && web_target("ftp://e.com/a") is Err(_), "refused")
 }
 
-test "web pictures: this machine and private networks are never reached, but the API's own origin is" {
-  let base = "https://salix.example.com"
+test "web pictures: this machine and private networks are never reached by name, the API's own origin no more than any" {
   let refused = fn(u : String) -> Bool {
     match web_target(u) {
-      Ok((o, _)) => web_host_refused(o, base)
+      Ok((o, _)) => web_host_refused(o)
       Err(_) => true
     }
   }
-  for u in ["https://localhost/a.png", "https://x.localhost/a.png", "https://127.0.0.1/a.png", "https://10.1.2.3/a.png", "https://192.168.1.9/a.png", "https://172.20.0.1/a.png", "https://169.254.169.254/latest", "https://100.64.0.1/a.png", "https://2130706433/a.png", "https://0x7f.1/a.png", "https://printer.local/a.png", "http://images.example.com/a.png"] {
+  for u in ["https://home.arpa/a.png", "https://nas.home.arpa/a.png", "https://localhost/a.png", "https://x.localhost/a.png", "https://127.0.0.1/a.png", "https://10.1.2.3/a.png", "https://192.168.1.9/a.png", "https://172.20.0.1/a.png", "https://169.254.169.254/latest", "https://100.64.0.1/a.png", "https://2130706433/a.png", "https://0x7f.1/a.png", "https://printer.local/a.png", "http://images.example.com/a.png"] {
     debug_assert(refused(u), "refused: " + u)
   }
   for u in ["https://images.example.com/a.png", "https://8.8.8.8/a.png", "https://salix.example.com/v1/x.png"] {
     debug_assert(!refused(u), "read: " + u)
   }
-  match web_target("http://127.0.0.1:4200/a.png") {
-    Ok((o, _)) => debug_assert(!web_host_refused(o, "http://127.0.0.1:4200"), "the loopback API stand-in itself")
-    Err(_) => debug_assert(false, "read")
+  // (a loopback API stand-in is no exception: no web picture borrows the API's reach)
+  debug_assert(refused("http://127.0.0.1:4200/a.png") && refused("https://127.0.0.1:4200/a.png"), "the loopback API stand-in too")
+}
+
+// (every expectation is what Electron's `isPublicNetworkAddress` (recommendation-media/index.ts) answers for it, run in
+// Node: IPv4 ranges at their edges, IPv4-mapped IPv6 judged as IPv6, NAT64, 6to4, Teredo, documentation, ULA)
+test "web pictures: an address is public as the Electron app's link previews judge it" {
+  let cases : Array[(String, Bool)] = [("8.8.8.8", true), ("1.1.1.1", true), ("93.184.215.14", true), ("0.0.0.0", false), ("0.255.255.255", false), ("10.0.0.1", false), ("100.63.255.255", true), ("100.64.0.1", false), ("100.127.255.255", false), ("100.128.0.0", true), ("127.0.0.1", false), ("169.254.169.254", false), ("172.15.255.255", true), ("172.16.0.1", false), ("172.31.255.255", false), ("172.32.0.0", true), ("192.0.0.8", false), ("192.0.1.1", true), ("192.0.2.1", false), ("192.88.99.1", false), ("192.168.1.1", false), ("198.17.255.255", true), ("198.18.0.1", false), ("198.19.255.255", false), ("198.20.0.0", true), ("198.51.100.1", false), ("203.0.113.1", false), ("223.255.255.255", true), ("224.0.0.1", false), ("239.255.255.255", false), ("240.0.0.1", false), ("255.255.255.255", false), ("2606:4700:4700::1111", true), ("2001:4860:4860::8888", true), ("2606:2800:21f:cb07:6820:80da:af6b:5b5e", true), ("::", false), ("::1", false), ("::ffff:127.0.0.1", false), ("::ffff:8.8.8.8", false), ("64:ff9b::808:808", false), ("64:ff9b:1::1", false), ("100::1", false), ("2001::1", false), ("2001:1ff:ffff::1", false), ("2001:200::1", true), ("2001:db8::1", false), ("2002:c000:204::1", false), ("3fff::1", false), ("3ffe::1", true), ("fc00::1", false), ("fd12::1", false), ("fe80::1", false), ("fec0::1", false), ("ff02::1", false), ("4000::1", false), ("1fff::1", false), ("::127.0.0.1", false)]
+  for c in cases {
+    debug_assert(web_address_public(c.0) == c.1, "public(" + c.0 + ") should be " + c.1.to_string())
   }
+  debug_assert(!web_address_public("not an address") && !web_address_public(""), "what is no address is not public")
+}
+
+test "web pictures: a hop dials its first address only when every address it resolved to is public" {
+  let ok = fn(addrs : Array[(Int, String)]) -> Result[Array[(Int, String)], String] { Ok(addrs) }
+  debug_assert(web_pin_target(ok([(4, "93.184.215.14"), (6, "2606:2800:21f:cb07:6820:80da:af6b:5b5e")])) == Ok("93.184.215.14"), "the first of all-public addresses")
+  debug_assert(web_pin_target(ok([(4, "10.0.0.5")])) is Err(_), "a private address")
+  debug_assert(web_pin_target(ok([(4, "127.0.0.1")])) is Err(_), "loopback")
+  debug_assert(web_pin_target(ok([(4, "8.8.8.8"), (4, "192.168.1.1")])) is Err(_), "one private address among public ones")
+  debug_assert(web_pin_target(ok([(6, "::ffff:127.0.0.1")])) is Err(_), "IPv4-mapped loopback, judged as IPv6")
+  debug_assert(web_pin_target(ok([(5, "8.8.8.8")])) is Err(_), "an address of another family")
+  debug_assert(web_pin_target(ok([])) is Err(_), "no address")
+  debug_assert(web_pin_target(Err("too many addresses for x.example")) is Err(_), "more addresses than fit: never a part of them")
+  debug_assert(web_pin_target(Err("cannot resolve x.example")) is Err(_), "a resolver that fails or is late")
 }

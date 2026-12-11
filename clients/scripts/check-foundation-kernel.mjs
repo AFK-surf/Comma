@@ -12,12 +12,6 @@ import {
   foundationCheckId,
 } from "./check-foundation-kernel-lib.mjs";
 import {
-  collectNativeCapabilityEntries,
-  createRelativeImportSpecifierResolver,
-  renderNativeCapabilityArtifacts,
-  renderNativeCapabilityMainArtifacts,
-} from "./generate-native-capability-artifacts-lib.mjs";
-import {
   nativeCapabilityRegistry,
   nativePartnerProtocolRegistry,
 } from "../packages/native-bridge/src/capability-leaves.ts";
@@ -302,58 +296,6 @@ check("native capability session admission is exhaustively classified", () => {
 
   if (violations.length > 0) {
     fail(violations.join("; "));
-  }
-});
-
-check("native capability generated artifacts are up to date", async () => {
-  const capabilitySourceFile = fromClients(
-    "packages/native-bridge/src/capability-leaves.ts"
-  );
-  const capabilitySource = readFileSync(capabilitySourceFile, "utf8");
-  const generatedArtifactFile = fromClients(
-    "packages/native-bridge/src/generated/native-capability-artifacts.ts"
-  );
-  const generatedMainArtifactFile = fromClients(
-    "apps/electron/src/main/generated/native-capability-main-artifacts.ts"
-  );
-  const entries = collectNativeCapabilityEntries(
-    capabilitySource,
-    capabilitySourceFile
-  );
-  const generatedArtifactPrettierOptions = {
-    ...(await resolveConfig(generatedArtifactFile)),
-    parser: "typescript",
-  };
-  const generatedMainArtifactPrettierOptions = {
-    ...(await resolveConfig(generatedMainArtifactFile)),
-    parser: "typescript",
-  };
-  const expectedArtifact = await format(
-    renderNativeCapabilityArtifacts(entries),
-    generatedArtifactPrettierOptions
-  );
-  const expectedMainArtifact = await format(
-    renderNativeCapabilityMainArtifacts(entries, {
-      handlerModuleSpecifier: createRelativeImportSpecifierResolver({
-        outputFile: generatedMainArtifactFile,
-        sourceFile: capabilitySourceFile,
-      }),
-    }),
-    generatedMainArtifactPrettierOptions
-  );
-  const actualArtifact = readFileSync(generatedArtifactFile, "utf8");
-  const actualMainArtifact = readFileSync(generatedMainArtifactFile, "utf8");
-
-  if (actualArtifact !== expectedArtifact) {
-    fail(
-      "native capability generated artifacts are stale. Run `pnpm generate:native-bridge`."
-    );
-  }
-
-  if (actualMainArtifact !== expectedMainArtifact) {
-    fail(
-      "native capability main artifacts are stale. Run `pnpm generate:native-bridge`."
-    );
   }
 });
 

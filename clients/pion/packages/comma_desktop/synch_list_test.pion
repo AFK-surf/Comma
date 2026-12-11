@@ -1,0 +1,132 @@
+// The node's listing as Electron's core pages it (drive/index.ts `#listSpace`), over a scripted `synch_list`: what a
+// page gives of each path, the pages followed to the end, a repeated cursor, the node's error, the 50,000-file stop.
+// The `synch mcp` child itself (its end mid-listing, a call past its deadline, the app's close) is in the smoke test
+// (smoke_host.pion `smoke_synch_mcp`).
+
+import "comma_protocol"
+import "json"
+
+fn sl_entry(path : String, kind~ : String = "file", versions~ : Int = 1) -> String {
+  "{\"content_root\":\"c166f8750a82a1937f6353258d7342201454464a741288018629c3ccacbcad5b\",\"kind\":\"" + kind +
+  "\",\"mtime_ns\":1796979675746504900,\"origin\":\"key:dq5i5ib3\",\"path\":" + comma_protocol::encode(comma_protocol::jstr(path)) +
+  ",\"size\":2,\"space\":\"drive\",\"symlink_target\":null,\"versions\":" + versions.to_string() + "}"
+}
+
+fn sl_json(text : String) -> json::Json {
+  match json::parse(text) {
+    Ok(v) => v
+    Err(_) => json::Json::Null
+  }
+}
+
+fn sl_page(entries : Array[String], next : String) -> json::Json {
+  let cursor = if next == "" { "null" } else { "\"" + next + "\"" }
+  sl_json("{\"entries\":[" + entries.join(",") + "],\"next_cursor\":" + cursor + "}")
+}
+
+// (a node answering from `pages` by space and cursor, and every call's arguments kept)
+fn sl_node(pages : Map[String, json::Json], calls : Array[String]) -> (json::Json) -> Result[json::Json, String] {
+  fn(args : json::Json) -> Result[json::Json, String] {
+    let key = args.get_str("space").unwrap_or("") + "|" + args.get_str("cursor").unwrap_or("")
+    calls.push(key + "|" + args.get_str("policy").unwrap_or("") + "|" + args.get_i64("limit").unwrap_or(0L).to_string())
+    match pages.get(key) {
+      Some(p) => Ok(p)
+      None => Err("tool error not-found")
+    }
+  }
+}
+
+test "synch_list: a page gives each path's time, content root and origin; an unsafe path is left out" {
+  let page = sl_page([sl_entry("sub/b.md"), sl_entry(" lead.md"), sl_entry("draft..final.md"), sl_entry("../escape.md"), sl_entry("/abs.md")], "b")
+  match parse_synch_list_page(page) {
+    Ok((entries, next)) => {
+      debug_assert(next == "b", "the next page's cursor")
+      debug_assert(entries.length() == 3, "../ and / left out")
+      debug_assert(entries[0] == SynchListEntry::{
+        kind: "file",
+        size: 2L,
+        versions: 1,
+        rel_path: "sub/b.md",
+        modified_ms: 1796979675746L,
+        root: "c166f8750a82a1937f6353258d7342201454464a741288018629c3ccacbcad5b",
+        origin: "key:dq5i5ib3",
+      }, "every field, the time in milliseconds")
+      debug_assert(entries[1].rel_path == " lead.md" && entries[2].rel_path == "draft..final.md", "a leading space and a double dot in a name kept")
+    }
+    Err(e) => debug_assert(false, "parsed: " + e)
+  }
+  debug_assert(parse_synch_list_page(sl_json("{\"next_cursor\":null}")) == Err("bad_response"), "no entries: not a page")
+}
+
+test "synch_list: every space paged to its end through one node, 500 a page, the policy as given" {
+  let pages : Map[String, json::Json] = Map::new()
+  pages.set("drive|", sl_page([sl_entry("a.md")], "a.md"))
+  pages.set("drive|a.md", sl_page([sl_entry("b.md", kind="tombstone"), sl_entry("c.md", versions=2)], "c.md"))
+  pages.set("drive|c.md", sl_page([], ""))
+  pages.set("local-2|", sl_page([sl_entry("d.md")], ""))
+  let calls : Array[String] = []
+  match synch_list_spaces(["drive", "local-2"], "origin=key:lin-studio", false, sl_node(pages, calls)) {
+    Ok(listed) => {
+      debug_assert(listed.length() == 2 && listed[0].0 == "drive" && listed[1].0 == "local-2", "both spaces, in order")
+      let paths : Array[String] = []
+      for e in listed[0].1 {
+        paths.push(e.rel_path)
+      }
+      debug_assert(paths == ["a.md", "b.md", "c.md"], "all of drive's pages")
+      debug_assert(listed[1].1.length() == 1 && listed[1].1[0].rel_path == "d.md", "local-2's one page")
+    }
+    Err(e) => debug_assert(false, "listed: " + e)
+  }
+  debug_assert(calls == [
+    "drive||origin=key:lin-studio|500",
+    "drive|a.md|origin=key:lin-studio|500",
+    "drive|c.md|origin=key:lin-studio|500",
+    "local-2||origin=key:lin-studio|500",
+  ], "each page asked once, with the cursor the last one gave")
+  // (strict: only the paths whose devices agree)
+  match synch_list_spaces(["drive"], "newest", true, sl_node(pages, [])) {
+    Ok(listed) => debug_assert(listed[0].1.length() == 2 && listed[0].1[1].rel_path == "b.md", "c.md (2 versions) left out")
+    Err(e) => debug_assert(false, "strict listed: " + e)
+  }
+}
+
+test "synch_list: a repeated cursor and the node's error fail the listing, never a shorter list" {
+  let pages : Map[String, json::Json] = Map::new()
+  pages.set("drive|", sl_page([sl_entry("a.md")], "x"))
+  pages.set("drive|x", sl_page([sl_entry("b.md")], "x"))
+  debug_assert(synch_list_spaces(["drive"], "newest", false, sl_node(pages, [])) == Err("list failed for drive: The node repeated a listing cursor."), "a cursor given twice")
+  // (empty pages that go round, x → y → x: the first cursor seen again fails it, the third page never asked)
+  let round : Map[String, json::Json] = Map::new()
+  round.set("drive|", sl_page([], "x"))
+  round.set("drive|x", sl_page([], "y"))
+  round.set("drive|y", sl_page([], "x"))
+  let round_calls : Array[String] = []
+  debug_assert(synch_list_spaces(["drive"], "newest", false, sl_node(round, round_calls)) == Err("list failed for drive: The node repeated a listing cursor."), "a cursor going round")
+  debug_assert(round_calls.length() == 3, "x, then y, then the page that gave x again")
+  let ok : Map[String, json::Json] = Map::new()
+  ok.set("drive|", sl_page([sl_entry("a.md")], ""))
+  debug_assert(synch_list_spaces(["drive", "gone"], "newest", false, sl_node(ok, [])) == Err("list failed for gone: tool error not-found"), "the second space's error fails the whole listing")
+}
+
+test "synch_list: the listing stops at 50,000 files over all spaces, without an error" {
+  // (pages of 500 made up to the stop: 99 full pages in drive, then local-2's 1,000 of which 500 are taken)
+  let full : Array[String] = []
+  for i in 0..<SYNCH_LIST_PAGE {
+    full.push(sl_entry("f" + i.to_string() + ".md"))
+  }
+  let calls : Array[Int] = [0]
+  let call = fn(args : json::Json) -> Result[json::Json, String] {
+    calls[0] = calls[0] + 1
+    let space = args.get_str("space").unwrap_or("")
+    let n = args.get_str("cursor").unwrap_or("0").to_int().unwrap_or(0)
+    let last = if space == "drive" { 98 } else { 1 }
+    Ok(sl_page(full, if n < last { (n + 1).to_string() } else { "" }))
+  }
+  match synch_list_spaces(["drive", "local-2", "local-3"], "newest", false, call) {
+    Ok(listed) => {
+      debug_assert(listed[0].1.length() == 49500 && listed[1].1.length() == 500 && listed[2].1.length() == 0, "49,500 + 500, then none")
+      debug_assert(calls[0] == 100, "no page asked past the stop")
+    }
+    Err(e) => debug_assert(false, "listed: " + e)
+  }
+}

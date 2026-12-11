@@ -107,6 +107,8 @@ test "P2-053: About is Version and the version it runs; a check speaks in one to
   debug_assert(shows(t, "Downloading update… 41%") && spg_toasts(t) == 1, "said in the same toast")
   comes(comma_app_state::UpdateView::UpToDate)
   debug_assert(shows(t, "You’re up to date") && spg_toasts(t) == 1, "up to date")
+  // (each outcome of a check asked for: asked again, this one fails)
+  press()
   comes(comma_app_state::UpdateView::UpdateFailed("timeout"))
   debug_assert(shows(t, "Could not check for updates") && shows(t, "Check your connection and try again.") && !shows(t, "timeout"), "failed: \{joined(drawn_words(t))}")
   comes(comma_app_state::UpdateView::ReadyOnRestart("0.2.0"))
@@ -121,6 +123,51 @@ test "P2-053: About is Version and the version it runs; a check speaks in one to
   // (asked again with it ready: offered again)
   press()
   debug_assert(shows(t, msg("update_ready_title")), "offered again")
+  t.dispose()
+}
+
+test "the app's own update checks say nothing but an update ready: no toast for checking, up to date or failed" {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::About))
+  let t = page(m)
+  t.run_for(800.0)
+  let comes = fn(u : comma_app_state::UpdateView) {
+    m.act(comma_app_state::AppAction::UpdateState(u))
+    t.run_for(500.0)
+  }
+  // (the schedule's checks, at start and each hour, none asked for)
+  comes(comma_app_state::UpdateView::Checking)
+  comes(comma_app_state::UpdateView::UpToDate)
+  comes(comma_app_state::UpdateView::Checking)
+  comes(comma_app_state::UpdateView::UpdateFailed("timeout"))
+  comes(comma_app_state::UpdateView::Checking)
+  comes(comma_app_state::UpdateView::Downloading("0.2.0", 40))
+  debug_assert(spg_toasts(t) == 0, "nothing said of the app's own checks: \{joined(drawn_words(t))}")
+  comes(comma_app_state::UpdateView::ReadyOnRestart("0.2.0"))
+  debug_assert(shows(t, msg("update_ready_title")), "an update it readied offered")
+  t.dispose()
+}
+
+test "Check for Updates asked while the app's own check runs: said at once, the same check, one toast" {
+  let fx : Array[comma_app_state::Effect] = []
+  let m = comma_app_state::AppModel::new(tasks=[])
+  m.on_effect(fn(e : comma_app_state::Effect) { fx.push(e) })
+  m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::About))
+  let t = page(m)
+  t.run_for(800.0)
+  m.act(comma_app_state::AppAction::UpdateState(comma_app_state::UpdateView::Checking))
+  t.run_for(500.0)
+  debug_assert(spg_toasts(t) == 0, "the app's own check, quiet")
+  check_updates(m)
+  t.run_for(500.0)
+  debug_assert(shows(t, "Checking for updates…") && spg_toasts(t) == 1, "joined: checking said at once: \{joined(drawn_words(t))}")
+  debug_assert(!fx.contains(comma_app_state::Effect::CheckUpdates), "no second check asked of the host")
+  m.act(comma_app_state::AppAction::UpdateState(comma_app_state::UpdateView::Downloading("0.2.0", 10)))
+  t.run_for(500.0)
+  debug_assert(shows(t, "Downloading update… 10%") && spg_toasts(t) == 1, "its download said in the same toast")
+  m.act(comma_app_state::AppAction::UpdateState(comma_app_state::UpdateView::UpToDate))
+  t.run_for(500.0)
+  debug_assert(shows(t, "You’re up to date") && spg_toasts(t) == 1, "its outcome said")
   t.dispose()
 }
 

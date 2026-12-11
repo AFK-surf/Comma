@@ -1,0 +1,89 @@
+// A run of one agent's replies in a Task, as the React thread groups it (messageRelationships.ts): one sender's
+// messages under one thread root share a name over the first and a face by the last; a committed message with no
+// thread root roots its own, so a run of plain replies each wears both, whether the bridge has said who sent them
+// (the open Task) or not (a thread no sender word reaches).
+
+import "comma_app_state"
+import "ui"
+
+fn csr_model(senders : Bool, shared_root : Bool) -> comma_app_state::AppModel {
+  let msgs : Array[comma_app_state::Message] = [
+    comma_app_state::Message::{ id: "u0", from: "", at_ms: comma_app_state::fixture_now_ms, parts: [comma_app_state::Part::Said("Please download the video and check it.")] },
+  ]
+  for i in 1..=4 {
+    msgs.push(comma_app_state::Message::{ id: "a" + i.to_string(), from: "worker", at_ms: comma_app_state::fixture_now_ms + 10000L + i.to_int64() * 60000L, parts: [comma_app_state::Part::Markdown("Step " + i.to_string() + ": the download goes on.")] })
+  }
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-csr")), threads=[("t-csr", msgs)])
+  if senders {
+    let ss : Array[comma_app_state::ChatSender] = [comma_app_state::ChatSender::{ message: "u0", role: "self", actor: "me", participant: "", name: "", platform: false, root: "u0" }]
+    for i in 1..=4 {
+      let id = "a" + i.to_string()
+      ss.push(comma_app_state::ChatSender::{ message: id, role: "worker", actor: "ag-w", participant: "", name: "", platform: false, root: if shared_root { "u0" } else { id } })
+    }
+    m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::ChatSenders(ss))))
+  }
+  m
+}
+
+fn csr_count(t : ui::Tester, w : String) -> Int {
+  let mut n = 0
+  for d in t.drawn() {
+    if d.words == w && d.alpha > 0.5 && d.w > 0.0 && d.h > 0.0 {
+      n += 1
+    }
+  }
+  n
+}
+
+// Old: with no sender word, rows joined by their neighbour's `from`: one Worker name over four replies, the raw role
+// label as the name. New: each plain reply roots its own thread, as React's does: four names, each the Worker's.
+test "A Task's plain Worker replies each wear the Worker's name, said who sent them or not" {
+  for senders in [true, false] {
+    let t = page(csr_model(senders, false))
+    t.run_for(600.0)
+    debug_assert(csr_count(t, "Worker") == 4, "four Worker names (senders=" + senders.to_string() + "), got " + csr_count(t, "Worker").to_string())
+    debug_assert(csr_count(t, "worker") == 0, "never the raw role label")
+    t.dispose()
+  }
+}
+
+test "A Task's Worker replies under one thread root share one name, as React's sender groups do" {
+  let t = page(csr_model(true, true))
+  t.run_for(600.0)
+  debug_assert(csr_count(t, "Worker") == 1, "one Worker name over the run, got " + csr_count(t, "Worker").to_string())
+  t.dispose()
+}
+
+// (the sender words reach Home's Router chat and the open Task, one table for both: a thread they say nothing of, beside
+// one they do, is read as a thread with none)
+test "A Task's Worker replies the sender words say nothing of each wear the Worker's name, while other threads have theirs" {
+  let m = csr_model(false, false)
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::ChatSenders([
+    comma_app_state::ChatSender::{ message: "home-1", role: "router", actor: "ag-r", participant: "", name: "", platform: false, root: "home-1" },
+  ]))))
+  let t = page(m)
+  t.run_for(600.0)
+  debug_assert(csr_count(t, "Worker") == 4, "four Worker names, got " + csr_count(t, "Worker").to_string())
+  debug_assert(csr_count(t, "worker") == 0, "never the raw role label")
+  t.dispose()
+}
+
+// Old: the name over a reply sat at its bubble's edge, its padding set on the node that draws the words. New: 13 in, over
+// the reply's words (`.comma-chat-assistant-source-label { padding-inline-start: 13px }`).
+test "A Worker's name over its reply starts where the reply's words do" {
+  let t = page(csr_model(true, false))
+  t.run_for(600.0)
+  let mut name_x = -1.0
+  let mut words_x = -1.0
+  for d in t.drawn() {
+    if d.alpha > 0.5 && d.w > 0.0 && d.words == "Worker" && name_x < 0.0 {
+      name_x = d.x
+    }
+    if d.alpha > 0.5 && d.w > 0.0 && d.words.contains("Step 1: the download goes on.") {
+      words_x = d.x
+    }
+  }
+  debug_assert(name_x > 0.0 && words_x > 0.0, "both drawn")
+  debug_assert((name_x - words_x).abs() <= 1.0, "the name over the words: \{name_x} against \{words_x}")
+  t.dispose()
+}

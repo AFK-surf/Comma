@@ -68,7 +68,7 @@ defmodule SalixIM.DreamingSkillCardsTest do
       SystemsRuntime.get_env(:salix_im, :lark_api_base_url)
     }
 
-    api_base = BanditServer.serve!(API, SystemsRuntime.Proc.self()) <> "/open-apis"
+    api_base = BanditServer.serve_plug!(API, SystemsRuntime.Proc.self()) <> "/open-apis"
     SystemsRuntime.put_env(:salix_im, :feishu_api_base_url, api_base)
     SystemsRuntime.put_env(:salix_im, :lark_api_base_url, api_base)
     SalixIM.Provider.Feishu.API.reset_token_cache()

@@ -8,6 +8,9 @@ defmodule SalixSignal.Account.OperationsTest do
   # service (CRS-09b) and a group call on the fake calling server (CRS-14).
   use SystemsClock.Case, async: false
 
+  use SystemsClock.Test,
+    scope: ["Elixir.SalixStore", "Elixir.SalixSignal", "Elixir.ThousandIsland", "Elixir.Bandit"]
+
   alias SalixSignal.{Account, Accounts, Attachments}
   alias SalixSignal.Messaging.{Inbound, Pipeline}
   alias SalixSignal.Test.{FakeCdn, FakeChat, FakeSfu, FakeStorage, MockService, SignalAccount}
@@ -35,38 +38,14 @@ defmodule SalixSignal.Account.OperationsTest do
   @pni "00000000-0000-4000-8000-0000000000cf"
   @alice_demux 0x20
 
-  # Upper bounds on a loaded machine; each wait ends when its message arrives.
-  @connect_ms 30_000
-  @wait_ms 30_000
-
   defmodule Handler do
     @moduledoc false
-    # Forwards to the test process. Mode `:block` waits for `:release`;
-    # mode `:reply` answers the sender through the same account.
     @behaviour SalixSignal.Account.Handler
 
     def handle_inbound(account_id, seq, inbound) do
       test = SystemsRuntime.PersistentTerm.get({__MODULE__, :test})
       SystemsRuntime.Proc.send(test, {:handler_inbound, account_id, seq, inbound})
-
-      case SystemsRuntime.PersistentTerm.get({__MODULE__, :mode}, :normal) do
-        :block ->
-          SystemsRuntime.Proc.send(test, {:handler_blocked, SystemsRuntime.Proc.self()})
-
-          SystemsRuntime.Proc.receive do
-            :release -> :ok
-          after
-            20_000 -> {:error, :not_released}
-          end
-
-        :reply when inbound.content_kind == :data ->
-          reply = SalixSignal.Account.send_text(account_id, inbound.sender, "echo")
-          SystemsRuntime.Proc.send(test, {:handler_replied, reply})
-          :ok
-
-        _mode ->
-          :ok
-      end
+      :ok
     end
 
     def incoming_call(_account_id, _info), do: :needs_permission
@@ -88,7 +67,6 @@ defmodule SalixSignal.Account.OperationsTest do
 
   setup %{chain: chain, secret: secret, server: server} do
     SystemsRuntime.PersistentTerm.put({Handler, :test}, SystemsRuntime.Proc.self())
-    SystemsRuntime.PersistentTerm.put({Handler, :mode}, :normal)
     {:ok, upgrades} = Agent.start_link(fn -> [] end)
 
     chat_server =
@@ -153,9 +131,9 @@ defmodule SalixSignal.Account.OperationsTest do
   defp start_owner(%{id: id, opts: opts} = ctx, extra \\ []) do
     {:ok, pid} = Accounts.start_local(id, opts ++ extra)
     on_exit(fn -> Accounts.stop_local(id) end)
-    assert_receive {:fake_chat, :connected, socket}, @connect_ms
+    settle_receive({:fake_chat, :connected, socket})
     # The owner has seen its chat socket connect (chat requests need it).
-    assert eventually(fn -> if :sys.get_state(pid).maintained?, do: true end)
+    assert settle_until(fn -> :sys.get_state(pid).maintained? end)
     Map.merge(ctx, %{pid: pid, socket: socket})
   end
 
@@ -199,9 +177,12 @@ defmodule SalixSignal.Account.OperationsTest do
 
   # The next chat request of the owner whose path starts with `prefix`.
   defp receive_request(socket, prefix) do
-    assert_receive {:fake_chat, :frame, ^socket, %Frame.Request{path: path} = request}
-                   when binary_part(path, 0, min(byte_size(path), byte_size(prefix))) == prefix,
-                   @wait_ms
+    n = byte_size(prefix)
+
+    settle_receive(
+      {:fake_chat, :frame, ^socket,
+       %Frame.Request{path: <<^prefix::binary-size(^n), _::binary>>} = request}
+    )
 
     request
   end
@@ -241,9 +222,9 @@ defmodule SalixSignal.Account.OperationsTest do
       end)
 
     # While the upload waits for its form, the owner answers other requests.
-    assert_receive {:fake_chat, :frame, socket,
-                    %Frame.Request{path: "/v4/attachments/" <> _} = request},
-                   @wait_ms
+    settle_receive(
+      {:fake_chat, :frame, socket, %Frame.Request{path: "/v4/attachments/" <> _} = request}
+    )
 
     assert {:ok, _} = Account.send_text(ctx.id, @alice, "while uploading")
     respond(socket, request, 200, form(ctx, "upload-key-1"))
@@ -289,7 +270,7 @@ defmodule SalixSignal.Account.OperationsTest do
 
     _alice = alice_sends(ctx.alice, "hello")
     push_queued(ctx, 30)
-    assert_receive {:handler_event, _id, {:profile_key_changed, @alice}}, @wait_ms
+    settle_receive({:handler_event, _id, {:profile_key_changed, @alice}})
 
     {:ok, uuid} = ServiceId.aci_from_string(@alice)
     version = Profile.version(ctx.alice.profile_key, uuid)
@@ -302,7 +283,12 @@ defmodule SalixSignal.Account.OperationsTest do
       "name" => Base.encode64(name)
     })
 
-    assert eventually(fn -> Account.profile_name(ctx.id, @alice) end) == {:ok, "Alice Liddell"}
+    assert settle_until(fn ->
+             case Account.profile_name(ctx.id, @alice) do
+               {:ok, nil} -> false
+               other -> other
+             end
+           end) == {:ok, "Alice Liddell"}
   end
 
   # CRS-09b section 7, CRS-08: the new member's expiring profile key
@@ -352,7 +338,7 @@ defmodule SalixSignal.Account.OperationsTest do
     # Alice's message gives the account her profile key.
     alice = alice_sends(ctx.alice, "add me")
     push_queued(ctx, 40)
-    assert_receive {:handler_event, _id, {:profile_key_changed, @alice}}, @wait_ms
+    settle_receive({:handler_event, _id, {:profile_key_changed, @alice}})
 
     dave = "00000000-0000-4000-8000-0000000000c4"
 
@@ -472,8 +458,6 @@ defmodule SalixSignal.Account.OperationsTest do
 
       SystemsRuntime.Proc.receive do
         {:admit_result, result} -> result
-      after
-        @wait_ms -> {:error, :timeout}
       end
     end
 
@@ -481,17 +465,17 @@ defmodule SalixSignal.Account.OperationsTest do
     ref = SystemsRuntime.Proc.monitor(session)
     answer_credentials(ctx)
 
-    assert_receive {:admit, admit_task, ^session, %{era_id: era}}, @wait_ms
+    settle_receive({:admit, admit_task, ^session, %{era_id: era}})
     assert is_binary(era)
     assert Account.join_group_call(ctx.id, params.group_id) == {:error, :already_in_call}
     assert SalixSignal.GroupCall.active?(@bob)
 
     # The era reached the group, and the media key reached the one account
     # in the call as a 1:1 call message.
-    assert eventually(fn -> call_arrivals(ctx.alice, params.group_id) end) == {true, true}
+    assert settle_until(fn -> call_arrivals(ctx.alice, params.group_id) end) == {true, true}
 
     SystemsRuntime.Proc.send(admit_task, {:admit_result, {:error, :declined}})
-    assert_receive {:DOWN, ^ref, :process, ^session, _reason}, @wait_ms
+    settle_receive({:DOWN, ^ref, :process, ^session, _reason})
     assert Account.join_group_call(ctx.id, :binary.copy(<<8>>, 32)) == {:error, :unknown_group}
   end
 
@@ -586,7 +570,7 @@ defmodule SalixSignal.Account.OperationsTest do
     push_queued(ctx, 80)
     answer_own_profile_credential(ctx)
     group_id = params.group_id
-    assert_receive {:handler_event, _, {:group_updated, ^group_id, 1}}, @wait_ms
+    settle_receive({:handler_event, _, {:group_updated, ^group_id, 1}})
     assert [%{group_id: ^group_id}] = Account.groups(ctx.id)
     assert [%Wire.Member{user_id: ^bob_uid}] = FakeStorage.group(ctx.storage, params).members
     assert FakeStorage.group(ctx.storage, params).invited_members == []
@@ -612,10 +596,10 @@ defmodule SalixSignal.Account.OperationsTest do
   end
 
   defp answer_credentials(ctx) do
-    assert_receive {:fake_chat, :frame, socket,
-                    %Frame.Request{verb: "GET", path: "/v1/certificate/auth/group?" <> query} =
-                      request},
-                   @wait_ms
+    settle_receive(
+      {:fake_chat, :frame, socket,
+       %Frame.Request{verb: "GET", path: "/v1/certificate/auth/group?" <> query} = request}
+    )
 
     query = URI.decode_query(query)
     first = String.to_integer(query["redemptionStartSeconds"])
@@ -676,16 +660,5 @@ defmodule SalixSignal.Account.OperationsTest do
       end)
 
     if update? and key?, do: {true, true}, else: nil
-  end
-
-  defp eventually(fun, tries \\ 1_500) do
-    case fun.() do
-      result when result in [nil, {:ok, nil}] and tries > 0 ->
-        SystemsRuntime.Proc.sleep(20)
-        eventually(fun, tries - 1)
-
-      result ->
-        result
-    end
   end
 end

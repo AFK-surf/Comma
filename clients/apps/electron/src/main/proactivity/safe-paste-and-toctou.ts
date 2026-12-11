@@ -75,6 +75,10 @@ export const DEFAULT_PASTE_ADAPTERS: readonly PasteAdapter[] = [
     draftConfirmed: attachmentAppeared,
   },
   {
+    // Measured on Mail 16.0 (macOS 27.0.1): ⌘V of a file in the compose body (a WebKit web area, `AXWebArea`) adds it
+    // to the unsent draft as an attachment, sends and uploads nothing, and the body's text gains one U+FFFC. Not
+    // verified for Attach: before it is, the draft rule must not take a typed file name for an attachment, a ⌘V that
+    // was never generated must not be reported as posted, and a ⌘V posted to the app cannot yet be tied to the field.
     bundleId: "com.apple.mail",
     appName: "Mail",
     verified: false,

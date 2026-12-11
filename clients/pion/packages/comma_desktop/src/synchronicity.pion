@@ -5,6 +5,7 @@
 import "comma_app_state"
 import "comma_protocol"
 import "json"
+import "proc"
 
 extern "C" fn comma_fs_write_exclusive_file(path : Ptr, data : Ptr, len : Int64) -> Int
 
@@ -288,64 +289,6 @@ pub fn synch_control_endpoint(data_dir : String, os : DesktopOs) -> String {
 
 // ---- Output parsers (`synchronicity/index.ts`) ----
 
-///|
-/// One parsed entry from `synch ls --all <space>` or `synch ls <origin>:<space>`.
-#derive(Eq, Debug)
-pub struct SynchLsEntry {
-  pub kind : String // "file" | "dir" | "symlink" | "deleted" | "socket"
-  pub size : Int64
-  pub versions : Int
-  pub rel_path : String
-}
-
-fn try_parse_ls_entry_line(line : String) -> Option[(String, Int64, String)] {
-  let n = line.length()
-  let mut i = 0
-  while i < n && line.code_unit_at(i) == 0x20 {
-    i = i + 1
-  }
-  if i >= n {
-    return None
-  }
-  // 1. Leading decimal size token (`{:>12}`)
-  let size_start = i
-  while i < n && line.code_unit_at(i) >= 0x30 && line.code_unit_at(i) <= 0x39 {
-    i = i + 1
-  }
-  if i == size_start {
-    return None
-  }
-  let size = match line.slice(size_start, i).to_int64() {
-    Some(sz) if sz >= 0L => sz
-    _ => return None
-  }
-  // 2. Exact 2-space column separator + kind token (`  {:<8}  `)
-  if i + 2 > n || line.code_unit_at(i) != 0x20 || line.code_unit_at(i + 1) != 0x20 {
-    return None
-  }
-  let kind_start = i + 2
-  let mut j = kind_start
-  while j < n && line.code_unit_at(j) != 0x20 && line.code_unit_at(j) != 0x09 {
-    j = j + 1
-  }
-  let kind = line.slice(kind_start, j)
-  if kind != "file" && kind != "dir" && kind != "symlink" && kind != "deleted" && kind != "socket" {
-    return None
-  }
-  // 3. Exact `render.rs:97-105` column layout `{:<8}  `: path starts at `kind_start + 10`
-  //    (preserves any leading spaces in the filename such as `" report.md"`).
-  let path_start = kind_start + 10
-  if path_start > n {
-    return None
-  }
-  for k in j..<path_start {
-    if line.code_unit_at(k) != 0x20 {
-      return None
-    }
-  }
-  Some((kind, size, line.slice(path_start, n)))
-}
-
 fn validate_ls_rel_path(rest : String) -> Option[String] {
   // Validate per-segment (reject leading `/`, NUL, or `.`/`..` segments; allow valid names like `draft..final.md`).
   if rest == "" || rest.starts_with("/") {
@@ -366,171 +309,6 @@ fn validate_ls_rel_path(rest : String) -> Option[String] {
     }
   }
   Some(rel_path)
-}
-
-fn flush_ls_all_entry(
-  pending : Option[(String, Int64, String)],
-  ver_count : Int,
-  out : Array[SynchLsEntry],
-) -> Unit {
-  match pending {
-    None => ()
-    Some((kind, size, raw_rest)) => {
-      let versions = if ver_count >= 1 { ver_count } else { 1 }
-      let mut path_text = raw_rest
-      // Bijection with `synch v0.1.20` `render.rs:115-125`:
-      // - When K == 1 (`!is_divergent()`), `render.rs` appends NO suffix: keep `raw_rest` verbatim
-      //   even if the literal filename ends with `"  ⑂2"`.
-      // - When K >= 2 (`is_divergent()`), `render.rs` appends exactly one `"  ⑂<K>"` suffix:
-      //   strip that exact suffix once to recover the exact original path.
-      if versions >= 2 {
-        let exact_suffix = "  \u{2442}" + versions.to_string()
-        if path_text.ends_with(exact_suffix) {
-          path_text = path_text.slice(0, path_text.length() - exact_suffix.length())
-        }
-      }
-      match validate_ls_rel_path(path_text) {
-        Some(rel_path) => out.push(SynchLsEntry::{ kind, size, versions, rel_path })
-        None => ()
-      }
-    }
-  }
-}
-
-///|
-/// Parses verbatim `synch v0.1.20` `render.rs:115-125` `synch ls --all <space>` output.
-/// Each entry line (`{:>12}  {:<8}  {}{}`) is followed by `K` 4-space-indented version lines.
-pub fn parse_synch_ls_all(text : String) -> Array[SynchLsEntry] {
-  let out : Array[SynchLsEntry] = []
-  let mut pending : Option[(String, Int64, String)] = None
-  let mut ver_count = 0
-  for raw in text.split("\n") {
-    let line = if raw.ends_with("\r") { raw.slice(0, raw.length() - 1) } else { raw }
-    match try_parse_ls_entry_line(line) {
-      Some(entry) => {
-        flush_ls_all_entry(pending, ver_count, out)
-        pending = Some(entry)
-        ver_count = 0
-      }
-      None => {
-        if pending is Some(_) && line.starts_with("    ") && line.length() > 4 && line.code_unit_at(4) != 0x20 {
-          ver_count = ver_count + 1
-        }
-      }
-    }
-  }
-  flush_ls_all_entry(pending, ver_count, out)
-  out
-}
-
-///|
-/// Parses verbatim `synch v0.1.20` `render.rs:97-105` single-origin `synch ls <origin>:<space>` output.
-/// Single-origin views always pass `mark: None`, so no `  ⑂<N>` suffix is ever stripped.
-pub fn parse_synch_ls_origin(text : String) -> Array[SynchLsEntry] {
-  let out : Array[SynchLsEntry] = []
-  for raw in text.split("\n") {
-    let line = if raw.ends_with("\r") { raw.slice(0, raw.length() - 1) } else { raw }
-    match try_parse_ls_entry_line(line) {
-      Some((kind, size, raw_rest)) => {
-        match validate_ls_rel_path(raw_rest) {
-          Some(rel_path) => out.push(SynchLsEntry::{ kind, size, versions: 1, rel_path })
-          None => ()
-        }
-      }
-      None => ()
-    }
-  }
-  out
-}
-
-///|
-/// Projects daemon `synch ls` entries into `DriveFile` rows for `space_id`, synthesizing parent
-/// folders and reading local preview text only when the file exists locally and is not a symlink.
-pub fn project_synch_ls_files(
-  w : World,
-  space_id : String,
-  root : String,
-  entries : Array[SynchLsEntry],
-) -> Array[comma_app_state::DriveFile] {
-  let out : Array[comma_app_state::DriveFile] = []
-  let seen_dirs : Array[String] = []
-  for e in entries {
-    if e.kind == "deleted" || e.kind == "symlink" || e.kind == "socket" {
-      continue
-    }
-    let parts : Array[String] = []
-    for seg in e.rel_path.split("/") {
-      if seg != "" && seg != "." && seg != ".." {
-        parts.push(seg)
-      }
-    }
-    if parts.length() == 0 {
-      continue
-    }
-    // Synthesize ancestor folder rows so nested peer-only files are browsable.
-    let mut prefix : Array[String] = []
-    for i in 0..<(parts.length() - 1) {
-      let dir_name = parts[i]
-      let dir_rel = comma_app_state::drive_rel_path(prefix, dir_name)
-      if !seen_dirs.contains(dir_rel) {
-        seen_dirs.push(dir_rel)
-        out.push(comma_app_state::DriveFile::{
-          id: "synch:" + space_id + ":" + dir_rel,
-          space: space_id,
-          path: prefix.copy(),
-          name: dir_name,
-          folder: true,
-          size: 0L,
-          modified_ms: 0L,
-          versions: 1,
-          kind: comma_app_state::FileKind::KindOther,
-          body: "",
-        })
-      }
-      prefix.push(dir_name)
-    }
-    let name = parts[parts.length() - 1]
-    let rel_str = comma_app_state::drive_rel_path(prefix, name)
-    if e.kind == "dir" {
-      if !seen_dirs.contains(rel_str) {
-        seen_dirs.push(rel_str)
-        out.push(comma_app_state::DriveFile::{
-          id: "synch:" + space_id + ":" + rel_str,
-          space: space_id,
-          path: prefix,
-          name,
-          folder: true,
-          size: 0L,
-          modified_ms: 0L,
-          versions: 1,
-          kind: comma_app_state::FileKind::KindOther,
-          body: "",
-        })
-      }
-    } else {
-      let kind = comma_app_state::kind_of_name(name)
-      let mut body = ""
-      if root != "" && (kind == comma_app_state::FileKind::KindMarkdown || kind == comma_app_state::FileKind::KindCode) && e.size <= 262144L {
-        let local_abs = root + "/" + rel_str
-        if fs_exists(w, local_abs) && !is_symlink_path(w, local_abs) && !fs_is_dir(w, local_abs) {
-          body = fs_read(w, local_abs).unwrap_or("")
-        }
-      }
-      out.push(comma_app_state::DriveFile::{
-        id: "synch:" + space_id + ":" + rel_str,
-        space: space_id,
-        path: prefix,
-        name,
-        folder: false,
-        size: e.size,
-        modified_ms: 0L,
-        versions: e.versions,
-        kind,
-        body,
-      })
-    }
-  }
-  out
 }
 
 ///|
@@ -895,12 +673,17 @@ pub struct DriveSettingsData {
 }
 
 pub fn load_drive_settings_data(w : World, data_dir : String) -> DriveSettingsData {
+  match fs_read(w, data_dir + "/" + SYNCH_SETTINGS_FILE) {
+    Ok(raw) => decode_drive_settings(raw)
+    Err(_) => DriveSettingsData::{ next_space_seq: 1, spaces: [] }
+  }
+}
+
+///|
+/// The settings document read from its JSON (none where it does not parse).
+pub fn decode_drive_settings(raw : String) -> DriveSettingsData {
   let out : Array[SpaceLocalSetting] = []
   let mut next_seq = 1
-  let raw = match fs_read(w, data_dir + "/" + SYNCH_SETTINGS_FILE) {
-    Ok(s) => s
-    Err(_) => return DriveSettingsData::{ next_space_seq: next_seq, spaces: out }
-  }
   match json::parse(raw) {
     Ok(v) => {
       match v.get_i64("nextSpaceSeq") {
@@ -934,6 +717,16 @@ pub fn load_drive_settings(w : World, data_dir : String) -> Array[SpaceLocalSett
 }
 
 pub fn save_drive_settings_data(w : World, data_dir : String, data : DriveSettingsData) -> Bool {
+  let doc = encode_drive_settings(data)
+  let path = data_dir + "/" + SYNCH_SETTINGS_FILE
+  let tmp = path + ".tmp"
+  let _ = fs_mkdir_p(w, data_dir)
+  fs_write(w, tmp, doc) is Ok(_) && fs_rename(w, tmp, path)
+}
+
+///|
+/// The settings document as written.
+pub fn encode_drive_settings(data : DriveSettingsData) -> String {
   let pairs : Array[(String, json::Json)] = []
   for s in data.spaces {
     let fields : Array[(String, json::Json)] = []
@@ -955,10 +748,7 @@ pub fn save_drive_settings_data(w : World, data_dir : String, data : DriveSettin
     ("nextSpaceSeq", json::Json::Int(data.next_space_seq.to_int64())),
     ("spaces", comma_protocol::jobj(pairs)),
   ])) + "\n"
-  let path = data_dir + "/" + SYNCH_SETTINGS_FILE
-  let tmp = path + ".tmp"
-  let _ = fs_mkdir_p(w, data_dir)
-  fs_write(w, tmp, doc) is Ok(_) && fs_rename(w, tmp, path)
+  doc
 }
 
 pub fn save_drive_settings(w : World, data_dir : String, settings : Array[SpaceLocalSetting]) -> Bool {
@@ -1012,6 +802,106 @@ pub fn synch_cli_exec(w : World, synch_bin : String, data_dir : String, args : A
     full.push(a)
   }
   proc_exec_capture(w, full)
+}
+
+///|
+/// `synch --data-dir <data_dir> <args>` run to its end with a deadline (`timeout_ms`, 0: none) and, given `abort`, given
+/// up the moment it is set: its process tree killed either way and the result marked so (Electron
+/// `synchronicity/index.ts` `#runWithDeadline`: a command past its deadline is killed and fails; one the close aborts
+/// is killed). Its standard output and error are read as it runs, never through a shell; it is done when it exits, so
+/// a daemon it leaves behind never holds it.
+pub fn synch_cli_bounded(
+  w : World,
+  synch_bin : String,
+  data_dir : String,
+  args : Array[String],
+  timeout_ms : Int64,
+  abort : Option[AtomicInt],
+) -> SynchRun {
+  if synch_bin == "" || !fs_exists(w, synch_bin) || fs_is_dir(w, synch_bin) {
+    return SynchRun::{ code: -1, out: "", err: "unavailable: synch binary not found", timed_out: false, aborted: false }
+  }
+  let argv : Array[String] = [synch_bin, "--data-dir", data_dir]
+  for a in args {
+    argv.push(a)
+  }
+  // (`keep_tree_on_close` for `daemon start` alone: on Windows the daemon it leaves running is in this child's Job
+  // Object, which would end it with the launcher's handle; POSIX never ends it. Every other command's tree ends with it.)
+  let launcher = args.length() == 2 && args[0] == "daemon" && args[1] == "start"
+  let opts = proc::SpawnOptions::{ ..proc::spawn_options(), keep_tree_on_close: launcher }
+  let child = match proc::child_spawn(w, argv, opts) {
+    Ok(c) => c
+    Err(e) => return SynchRun::{ code: -1, out: "", err: e.message, timed_out: false, aborted: false }
+  }
+  let began = clock_now_ms(w)
+  let mut out = ""
+  let mut err = ""
+  let mut out_open = true
+  let mut code : Option[Int] = None
+  let mut timed_out = false
+  let mut aborted = false
+  while code.is_none() {
+    let mut read = false
+    if out_open {
+      match proc::child_read_stdout_timeout(w, child, 65536, 20) {
+        Ok(proc::ReadChunk::Data(b)) => {
+          out = out + b.to_string()
+          read = true
+        }
+        Ok(proc::ReadChunk::Timeout) => ()
+        _ => out_open = false
+      }
+    }
+    match proc::child_read_stderr_timeout(w, child, 65536, 0) {
+      Ok(proc::ReadChunk::Data(b)) => {
+        err = err + b.to_string()
+        read = true
+      }
+      _ => ()
+    }
+    match proc::child_try_wait(w, child) {
+      Ok(Some(proc::ExitStatus::Exited(c))) => code = Some(c)
+      Ok(Some(proc::ExitStatus::Signaled(sig))) => code = Some(128 + sig)
+      Ok(None) => {
+        let gone = match abort {
+          Some(a) => a.load() != 0
+          None => false
+        }
+        if gone || (timeout_ms > 0L && clock_now_ms(w) - began >= timeout_ms) {
+          aborted = gone
+          timed_out = !gone
+          let _ = proc::child_kill_tree(w, child)
+          let _ = proc::child_wait(w, child)
+          code = Some(-1)
+        } else if !out_open && !read {
+          sleep_ms(w, 10)
+        }
+      }
+      Err(e) => {
+        // (what it is cannot be told: its tree ended before it is let go, as a launch that failed)
+        err = err + e.message
+        let _ = proc::child_kill_tree(w, child)
+        code = Some(-1)
+      }
+    }
+  }
+  // (what it printed just before it ended)
+  let mut more = true
+  while more {
+    match proc::child_read_stdout_timeout(w, child, 65536, 0) {
+      Ok(proc::ReadChunk::Data(b)) => out = out + b.to_string()
+      _ => more = false
+    }
+  }
+  more = true
+  while more {
+    match proc::child_read_stderr_timeout(w, child, 65536, 0) {
+      Ok(proc::ReadChunk::Data(b)) => err = err + b.to_string()
+      _ => more = false
+    }
+  }
+  proc::child_close(w, child)
+  SynchRun::{ code: code.unwrap_or(-1), out, err, timed_out, aborted }
 }
 
 // ---- OS-level root containment, anti-symlink boundary, and non-overwrite naming ----

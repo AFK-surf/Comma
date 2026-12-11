@@ -19,6 +19,27 @@ export function electronBuildChanged(paths: string[]): boolean;
 export function websiteChanged(paths: string[]): boolean;
 export function storybookChanged(paths: string[]): boolean;
 export function workflowCiChanged(paths: string[]): boolean;
+export function clientCiOutputs(
+  files: string[],
+  options?: {
+    all?: boolean;
+    scope?: string;
+    pullRequest?: boolean;
+    androidFiles?: string[];
+    androidAll?: boolean;
+  }
+): {
+  client: boolean;
+  apple: boolean;
+  android: boolean;
+  electron: boolean;
+  website: boolean;
+  computer_use?: boolean;
+  synch?: boolean;
+  raycast?: boolean;
+  storybook?: boolean;
+  workflows?: boolean;
+};
 export function gitChangedFiles(base: string, head: string, cwd: string): string[];
 export function writeGitHubOutput(
   path: string,

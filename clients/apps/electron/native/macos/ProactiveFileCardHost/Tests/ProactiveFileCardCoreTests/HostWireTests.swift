@@ -71,6 +71,20 @@ struct HostWireTests {
         #expect(!pathless.canDrag)
     }
 
+    @Test func aMailBodysCardIsPlacedInsideItClearOfItsText() throws {
+        let line = show.replacingOccurrences(
+            of: #""targetWindowNumber":4211"#,
+            with: #""placement":{"kind":"inside","avoidRect":{"x":130,"y":650,"width":200,"height":14}},"targetWindowNumber":4211"#
+        )
+        guard case let .show(card) = try decode(line) else { Issue.record(); return }
+        #expect(card.anchoring == .inside(avoid: AnchorRect(x: 130, y: 650, width: 200, height: 14)))
+        guard case let .show(chat) = try decode(show) else { Issue.record(); return }
+        #expect(chat.anchoring == .outside)
+        #expect(try decode(
+            #"{"type":"reposition","cardId":"c1","anchorRect":{"x":1,"y":2,"width":3,"height":4},"placement":{"kind":"inside","avoidRect":null}}"#
+        ) == .reposition(cardId: "c1", anchorRect: AnchorRect(x: 1, y: 2, width: 3, height: 4), anchoring: .inside(avoid: nil)))
+    }
+
     @Test func repositionUpdateModeHideAndQuitDecode() throws {
         #expect(try decode(#"{"type":"reposition","cardId":"c1","anchorRect":{"x":1,"y":2,"width":3,"height":4}}"#)
             == .reposition(cardId: "c1", anchorRect: AnchorRect(x: 1, y: 2, width: 3, height: 4)))

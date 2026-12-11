@@ -60,4 +60,35 @@ struct CardPlacementTests {
         #expect(place(CGRect(x: 10, y: 10, width: 300, height: 0)) == .failure(.noScreen))
         #expect(place(CGRect(x: 10, y: 10, width: 300, height: 30), []) == .failure(.noScreen))
     }
+
+    /// A mail body (AppKit coordinates): its outside is the format bar and the header fields, never the card's.
+    private let body = CGRect(x: 100, y: 200, width: 640, height: 384)
+
+    private func inside(_ text: CGRect?) -> Result<CardPlacement, CardSkipReason> {
+        CardPlacementSolver.placeInside(cardSize: card, box: body, avoid: text, screens: [laptop])
+    }
+
+    @Test func inAMailBodyTheCardSitsInsideItsBottomRightCorner() throws {
+        // One line of text at the top of the body.
+        let placement = try inside(CGRect(x: 124, y: 556, width: 300, height: 14)).get()
+        let inset = CardPlacementSolver.insideInset
+        #expect(placement.cardFrame == CGRect(x: body.maxX - inset - 260, y: body.minY + inset, width: 260, height: 44))
+        #expect(body.contains(placement.cardFrame))
+        // The field's short side faces the text above it.
+        #expect(!placement.opensUpward)
+    }
+
+    @Test func textDownToTheBottomMovesTheCardToTheBodysTopRightAndTextEverywhereHidesIt() throws {
+        // Full-width lines down in the bottom part of the body (blank lines above them).
+        let tall = CGRect(x: 124, y: 220, width: 600, height: 120)
+        let placement = try inside(tall).get()
+        #expect(placement.cardFrame.maxY == body.maxY - CardPlacementSolver.insideInset)
+        #expect(!placement.cardFrame.intersects(tall))
+        // Full lines down the whole body: no corner leaves the text uncovered.
+        #expect(inside(CGRect(x: 124, y: 220, width: 600, height: 350)) == .failure(.noRoom))
+        // A body too small for the card inside it.
+        #expect(CardPlacementSolver.placeInside(
+            cardSize: card, box: CGRect(x: 100, y: 200, width: 640, height: 60), avoid: nil, screens: [laptop]
+        ) == .failure(.noRoom))
+    }
 }

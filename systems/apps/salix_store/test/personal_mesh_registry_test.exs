@@ -16,9 +16,19 @@ defmodule SalixStore.PersonalMeshRegistryTest do
       {"test-receipt-key", :crypto.hash(:sha256, payload)}
     end)
 
-    Repo.query!(
-      "TRUNCATE personal_mesh_registry_audit, personal_mesh_rate_buckets, personal_mesh_endpoints, personal_mesh_operations, personal_mesh_invites, personal_mesh_tombstones, personal_mesh_members, personal_meshes CASCADE"
-    )
+    Repo.query!("""
+    DO $$
+    BEGIN
+      DELETE FROM personal_mesh_endpoints;
+      DELETE FROM personal_mesh_invites;
+      DELETE FROM personal_mesh_members;
+      DELETE FROM personal_mesh_operations;
+      DELETE FROM personal_mesh_rate_buckets;
+      DELETE FROM personal_mesh_registry_audit;
+      DELETE FROM personal_mesh_tombstones;
+      DELETE FROM personal_meshes;
+    END $$;
+    """)
 
     on_exit(fn ->
       if previous_signer,

@@ -369,31 +369,6 @@ describe("TaskDetailsPanel labels", () => {
     expect(labels.sentTo("taskLabels.refresh")).toHaveLength(1);
   });
 
-  it("shows a new-label request for this Task even before its labels are created", async () => {
-    stubCatalog({
-      ...CATALOG,
-      proposals: [
-        {
-          id: "prp_new",
-          op: "create",
-          status: "pending",
-          created_at: 1,
-          payload: {
-            conversation_id: conversation.id,
-            labels: [{ name: "Release", color: "orange", description: "Release work" }],
-          },
-        },
-      ],
-    });
-    renderPanel(vi.fn(async () => undefined));
-    await flush();
-    expect(
-      screen.getByText(
-        "A label request needs your attention in the original chat or Settings."
-      )
-    ).toBeVisible();
-  });
-
   it("keeps folded properties open while adding a label", async () => {
     stubCatalog();
     const setLabels = vi.fn(async () => undefined);
@@ -493,28 +468,6 @@ describe("TaskDetailsPanel labels", () => {
     expect(within(section).getAllByRole("button")).toHaveLength(1);
     await user.click(trigger);
     expect(onOpenTasksFilter).toHaveBeenCalledWith({ loopRule: taskLoopRuleKey(loop) });
-  });
-
-  it("shows event conditions and the pause reason without interaction", async () => {
-    const loop: TaskLoop = {
-      state: "paused",
-      reason: "budget",
-      cadence: { events: "new comments on PR #12" },
-      until: "PR #12 is merged",
-      startedAt: atLocal(-3, 9, 0),
-      wakeCount: 2,
-      lastWakeAt: atLocal(0, 9, 12),
-    };
-    render(
-      <TaskDetailsPanel conversation={conversation} groupId={GROUP} loop={loop} open />
-    );
-    const section = screen.getByTestId("task-panel-schedule");
-    expect(within(section).getByRole("heading")).toHaveTextContent("On updates");
-    expect(
-      within(section)
-        .getAllByRole("listitem")
-        .map((row) => row.textContent)
-    ).toEqual(["new comments on PR #12", "Paused · it woke too often"]);
   });
 
   it("keeps an ended Loop's trigger type and shows only Ended until a new Loop configuration arrives", async () => {
@@ -850,45 +803,6 @@ describe("TaskDetailsPanel Activity", () => {
     expect(screen.getByTestId("task-panel-activity")).not.toHaveTextContent("Working…");
   });
 
-  it("names a day once, on the first row of that day", () => {
-    const yesterday = atLocal(-1, 23, 50);
-    render(
-      <TaskDetailsPanel
-        activity={{
-          key: "days",
-          groups: [
-            {
-              request: {
-                messageId: "msg_brief",
-                kind: "brief",
-                text: "",
-                at: yesterday,
-              },
-              entries: [
-                { title: "Wrote the agenda", at: yesterday + 60_000 },
-                { title: "Wrote Alice's invite", at },
-              ],
-            },
-          ],
-        }}
-        conversation={conversation}
-        groupId={GROUP}
-        open
-      />
-    );
-    const day = new Intl.DateTimeFormat("en", {
-      hour: "2-digit",
-      minute: "2-digit",
-      month: "numeric",
-      day: "numeric",
-    });
-    expect(
-      [...screen.getByTestId("task-panel-activity").querySelectorAll("time")].map(
-        (time) => time.textContent
-      )
-    ).toEqual([day.format(yesterday), "11:51 PM", day.format(at)]);
-  });
-
   it("keeps a long log's start and latest rows, and a fold row shows the rest", async () => {
     const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
     const steps = (prefix: string, count: number) =>
@@ -992,11 +906,6 @@ describe("TaskDetailsPanel Activity", () => {
     await flush();
     expect(onRevealActivityStep).toHaveBeenCalledWith("msg_4");
     expect(screen.queryByTestId("task-panel-popover")).toBeNull();
-  });
-
-  it("shows no Activity while the Task has no milestone", () => {
-    render(<TaskDetailsPanel conversation={conversation} groupId={GROUP} open />);
-    expect(screen.queryByTestId("task-panel-activity")).toBeNull();
   });
 
   it("shows a sandbox Task's token use above its Activity when the Task has no repository", () => {

@@ -7,10 +7,23 @@ use std::path::PathBuf;
 use std::process::Command;
 
 fn main() {
-    let dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap()).join("lan-script");
-    let q = dir.join("mquickjs");
+    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
+    let spec_dir = manifest_dir.join("lan-script");
     let out = PathBuf::from(env::var("OUT_DIR").unwrap());
-    println!("cargo:rerun-if-changed=lan-script");
+    let dir = out.join("lan-script");
+    let q = dir.join("mquickjs");
+    println!("cargo:rerun-if-changed=lan-script/HARDWARE_COMMIT");
+    println!("cargo:rerun-if-changed=lan-script/SHA256SUMS");
+    println!("cargo:rerun-if-changed=lan-script/fetch.sh");
+    println!("cargo:rerun-if-env-changed=LAN_SCRIPT_SRC");
+    println!("cargo:rerun-if-env-changed=COMMA_TOOL_CACHE");
+
+    let fetch_status = Command::new("bash")
+        .arg(spec_dir.join("fetch.sh"))
+        .arg(format!("OUT={}", dir.display()))
+        .status()
+        .expect("bash to run lan-script/fetch.sh");
+    assert!(fetch_status.success(), "fetching pinned lan-script sources failed");
 
     let host = env::var("HOST").unwrap();
     let host_cc = cc::Build::new().target(&host).host(&host).opt_level(2).cargo_metadata(false).get_compiler();

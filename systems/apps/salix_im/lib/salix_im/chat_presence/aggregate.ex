@@ -75,12 +75,7 @@ defmodule SalixIM.ChatPresence.Aggregate do
 
   defp chat({{provider, _key}, rows}) do
     group_ids = rows |> Enum.map(& &1["group_id"]) |> Enum.uniq() |> Enum.sort()
-
-    name =
-      case rows |> Enum.map(& &1["dashboard_name"]) |> Enum.uniq() do
-        [name] -> name
-        _ -> nil
-      end
+    name = chat_name(provider, rows)
 
     boundary =
       if hd(rows)["dedupe_scope"] == "bot" do
@@ -98,6 +93,27 @@ defmodule SalixIM.ChatPresence.Aggregate do
       group_ids: group_ids,
       overlap_count: length(group_ids)
     }
+  end
+
+  defp chat_name(provider, rows) when provider in ["feishu", "lark"] do
+    rows
+    |> Enum.filter(&is_binary(&1["dashboard_name"]))
+    |> case do
+      [] ->
+        nil
+
+      named ->
+        named
+        |> Enum.max_by(&{&1["name_updated_at"] || 0, &1["dashboard_name"]})
+        |> Map.fetch!("dashboard_name")
+    end
+  end
+
+  defp chat_name(_provider, rows) do
+    case rows |> Enum.map(& &1["dashboard_name"]) |> Enum.uniq() do
+      [name] -> name
+      _ -> nil
+    end
   end
 
   defp matches?(chat, filters) do

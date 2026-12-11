@@ -1,0 +1,155 @@
+// This computer's data held this launch, in each place it shows (Drive, Settings › Devices' list and this computer's
+// page, Settings › Models), for each of the three kinds: the kind's own title and words, Copy diagnostic details only
+// where support may be needed, and the host's code never among the words drawn.
+
+import "comma_app_state"
+import "comma_i18n"
+import "ui"
+import "view"
+
+// (one code of each kind)
+let held_codes : Array[(String, String, String, Bool)] = [
+  ("deferred:synch-held", "local_hold_wait_old_title", "local_hold_wait_old_body", false),
+  ("deferred:unreadable", "local_hold_wait_read_title", "local_hold_wait_read_body", true),
+  ("halted:both", "local_hold_needs_help_title", "local_hold_needs_help_body", true),
+]
+
+fn held_says(t : ui::Tester, code : String, title : String, body : String, copies : Bool, place : String) -> Unit {
+  debug_assert(shows(t, msg(title)) && shows(t, msg(body)), place + ": its words, " + code)
+  debug_assert(shows(t, msg("local_hold_copy_diagnostics")) == copies, place + ": Copy diagnostic details " + copies.to_string() + ", " + code)
+  for w in drawn_words(t) {
+    debug_assert(!w.contains(code) && !w.contains("deferred:") && !w.contains("halted:"), place + ": no code among the words: " + w)
+  }
+}
+
+fn held_model(code : String, route~ : comma_app_state::Route = comma_app_state::Route::Home) -> comma_app_state::AppModel {
+  let m = comma_app_state::AppModel::new(tasks=[], route~)
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::LocalHold(code, code, "1796900000000")))
+  m
+}
+
+test "local hold: Drive says why its local sync is off, each kind in its own words, never the code" {
+  for h in held_codes {
+    let (code, title, body, copies) = h
+    let m = held_model(code, route=comma_app_state::Route::Place(comma_app_state::Nav::Drive))
+    let t = page(m)
+    t.run_for(300.0)
+    held_says(t, code, title, body, copies, "Drive")
+    // (no general failure nor Try again in its place: what holds the local sync is said above, and it does not retry)
+    debug_assert(!shows(t, msg("drive_node_retry")) && !shows(t, msg("common_retry")), "Drive: no Try again, " + code)
+    t.dispose()
+  }
+  // (none held: nothing of it)
+  let t = page(comma_app_state::AppModel::new(tasks=[], route=comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+  t.run_for(300.0)
+  debug_assert(!shows(t, msg("local_hold_wait_old_title")) && !shows(t, msg("local_hold_needs_help_title")), "none held")
+  t.dispose()
+}
+
+test "local hold: Settings › Devices says it on the list and this computer's page, its access refused as the hold, not as a code" {
+  for h in held_codes {
+    let (code, title, body, copies) = h
+    let (m, t, _fx) = opened(comma_app_state::SettingsTab::Devices)
+    m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::LocalHold(code, code, "1796900000000")))
+    m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::DevicesLoaded(devices_fixture())))
+    // (the host's answer to an access change while held: its code as the error)
+    m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::LocalDeviceAccessResult("mac-1", "", code)))
+    t.run_for(300.0)
+    held_says(t, code, title, body, copies, "Devices list")
+    t.click(view::Role::Button, label=msg("settings_devices_open", args=[("name", "Lin Mac")]))
+    t.run_for(400.0)
+    held_says(t, code, title, body, copies, "this computer's page")
+    let _ = settings_pop_subpage()
+    t.dispose()
+  }
+}
+
+test "local hold: Settings › Models shows the local model servers' section with the hold's words instead of none" {
+  for h in held_codes {
+    let (code, title, body, copies) = h
+    let (m, t, _fx) = opened(comma_app_state::SettingsTab::Models)
+    m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::LocalHold(code, code, "1796900000000")))
+    t.run_for(300.0)
+    debug_assert(shows(t, msg("settings_providers_local_model")), "the section, " + code)
+    held_says(t, code, title, body, copies, "Models")
+    t.dispose()
+  }
+}
+
+test "local hold: Copy diagnostic details copies the kind, the code, the version and when, and says Copied" {
+  let (m, t, _fx) = opened(comma_app_state::SettingsTab::Models)
+  m.version = "2.0.0-pion.1"
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::LocalHold("halted:both", "halted:both", "1796900000000")))
+  t.run_for(300.0)
+  ui::clipboard_set("")
+  t.click(view::Role::Button, label=msg("local_hold_copy_diagnostics"))
+  t.run_for(200.0)
+  let got = t.clipboard()
+  debug_assert(got.contains("station: needs-help (halted:both)") && got.contains("drive: needs-help (halted:both)") && got.contains("2.0.0-pion.1") && got.contains("1796900000000"), "copied: " + got)
+  debug_assert(shows(t, msg("local_hold_copied")), "Copied")
+  t.dispose()
+}
+
+test "local hold: a local file sent in a chat is told the hold in its words, not the code, and not to try again" {
+  for h in held_codes {
+    let (code, title, _body, _copies) = h
+    match local_hold_failure_said(code, code) {
+      Some((head, said)) => {
+        debug_assert(head == msg("local_hold_local_files_failed") && said.starts_with(msg(title)), "its words, " + code)
+        debug_assert(!head.contains(code) && !said.contains(code) && !said.contains("deferred:") && !said.contains("halted:"), "no code, " + code)
+        debug_assert(said.contains(msg("local_hold_see_devices")) == (code == "halted:both"), "Settings › Devices named only where support is needed")
+      }
+      None => debug_assert(false, "told as the hold: " + code)
+    }
+  }
+  debug_assert(local_hold_failure_said("local_file_snapshot_failed", "halted:both") is None && local_hold_failure_said("halted:both", "") is None, "other failures, or none held: as before")
+}
+
+test "local hold: the station alone held (old connection files not yet out of the way): Drive says nothing of it, the others speak of the Agents alone" {
+  let code = "deferred:quarantine"
+  let only = fn(m : comma_app_state::AppModel) {
+    m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::LocalHold(code, "", "1796900000000")))
+  }
+  // (Drive: its node runs, so no word of the hold, and no hold's block in the way of what its node says itself)
+  let dm = comma_app_state::AppModel::new(tasks=[], route=comma_app_state::Route::Place(comma_app_state::Nav::Drive))
+  only(dm)
+  let dt = page(dm)
+  dt.run_for(300.0)
+  debug_assert(!shows(dt, msg("local_hold_needs_help_title")), "Drive: nothing of the station's hold")
+  dt.dispose()
+  // (this computer's page: needing help, its words of the Agents alone, and it is not said to be connecting)
+  let (m, t, _fx) = opened(comma_app_state::SettingsTab::Devices)
+  only(m)
+  let feed = devices_fixture()
+  let rows : Array[comma_app_state::DeviceRow] = []
+  for r in feed.rows {
+    rows.push(if r.id == "mac-1" { comma_app_state::DeviceRow::{ ..r, connected: false } } else { r })
+  }
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::DevicesLoaded(comma_app_state::DevicesFeed::{ ..feed, rows })))
+  t.run_for(300.0)
+  t.click(view::Role::Button, label=msg("settings_devices_open", args=[("name", "Lin Mac")]))
+  t.run_for(400.0)
+  held_says(t, code, "local_hold_needs_help_title", "local_hold_needs_help_station_body", true, "this computer's page, the station alone")
+  debug_assert(!shows(t, msg("local_hold_needs_help_body")), "not the words of Drive's local sync")
+  debug_assert(shows(t, msg("settings_devices_disconnected")) && !shows(t, msg("settings_devices_connecting")) && !shows(t, msg("settings_devices_online")), "this computer: disconnected, not connecting")
+  debug_assert(shows(t, msg("settings_devices_access_off_description")) && !shows(t, msg("settings_devices_access_full_description")), "its access said as it is now")
+  let _ = settings_pop_subpage()
+  t.dispose()
+  // (a local file sent in a chat: told the station's hold)
+  debug_assert(local_hold_failure_said(code, code) is Some(_), "the chat")
+}
+
+// (the reviewer's probe on `96b95eebbf`: the list's last word of this computer still online while its station is held)
+test "local hold: independent local connected row while the station is held" {
+  let (m, t, _fx) = opened(comma_app_state::SettingsTab::Devices)
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::LocalHold("deferred:quarantine", "", "0")))
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::DevicesLoaded(devices_fixture())))
+  t.run_for(300.0)
+  debug_assert(shows(t, msg("settings_devices_disconnected")) && !shows(t, msg("settings_devices_needs_attention")), "the list: this computer offline, not needing attention")
+  t.click(view::Role::Button, label=msg("settings_devices_open", args=[("name","Lin Mac")]))
+  t.run_for(400.0)
+  debug_assert(!shows(t,msg("settings_devices_online")), "held local device is labelled online")
+  debug_assert(shows(t, msg("settings_devices_disconnected")), "offline instead")
+  let _ = settings_pop_subpage()
+  t.dispose()
+}

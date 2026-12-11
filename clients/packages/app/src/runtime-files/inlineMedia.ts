@@ -44,15 +44,6 @@ const INLINE_MEDIA_TYPE_ALIASES: Readonly<Record<string, InlineMediaType>> = {
 // name then decides. Any other declared type is a claim and is held to it.
 const UNDECLARED_MEDIA_TYPES = new Set(["", "application/octet-stream"]);
 
-export const INLINE_IMAGE_EXTENSIONS = extensionsOf("image");
-export const INLINE_VIDEO_EXTENSIONS = extensionsOf("video");
-
-function extensionsOf(kind: "image" | "video") {
-  return Object.entries(INLINE_MEDIA_TYPE_BY_EXTENSION).flatMap(
-    ([extension, mediaType]) => (mediaType.startsWith(`${kind}/`) ? [extension] : [])
-  );
-}
-
 function inlineMediaName(subject: InlineMediaSubject) {
   const name =
     subject.fileName ?? subject.title ?? subject.workspacePath?.split("/").at(-1) ?? "";

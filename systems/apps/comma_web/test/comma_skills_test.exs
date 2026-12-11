@@ -463,7 +463,7 @@ defmodule CommaWeb.CommaSkillsTest do
 
   defp req(token, method, path, opts) do
     headers = [{"authorization", "Bearer " <> token}]
-    Req.request!([method: method, url: base() <> path, headers: headers, retry: false] ++ opts)
+    CommaWeb.TestSupport.RouterClient.request!(method, path, [headers: headers] ++ opts)
   end
 
   defp expect_status(resp, status) do
@@ -473,7 +473,6 @@ defmodule CommaWeb.CommaSkillsTest do
 
   defp restore_env(app, key, nil), do: SystemsRuntime.delete_env(app, key)
   defp restore_env(app, key, value), do: SystemsRuntime.put_env(app, key, value)
-  defp base, do: CommaWeb.Application.base_url()
 
   defp issue_billing_grant(%{"billing_account_id" => account_id, "id" => workspace_id}) do
     :ok =

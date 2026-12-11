@@ -1488,6 +1488,30 @@ test "browser import R4: whole-profile decrypt failure & truncation ownership, 6
     "R4 P2 #1: confirmed write into existing partition p0 promotes it to MRU tail with 0 evictions",
   )
 
+  // 2d. W24: the app reset stops an import whose first batch is still in flight and lets go of its partition, not yet
+  //     named in `browserPartitions`, with the rest.
+  rig.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-r4-reset"))))
+  let held_reset : Array[(CookieBatchCommitResult) -> Unit] = []
+  let pending_reset : Array[BrowserImportEv] = []
+  let worker_reset : ui::Worker[BrowserImportCmd, BrowserImportEv] = ui::Worker::inline(fn(cmd, _emit) {
+    browser_import_step(env, cmd, fn(ev) { pending_reset.push(ev) })
+  })
+  let host_reset = install_browser_import(rig.b, worker_reset, commit_batch=fn(_part, _batch, cb) {
+    held_reset.push(cb)
+  })
+  let port_reset = match comma_app::browser_import_port() { Some(p) => p; None => abort("port_reset") }
+  let res_reset : Array[comma_app::BrowserImportResult] = []
+  (port_reset.import_cookies)([ref_oldvalid], None, fn(r) { res_reset.push(r) })
+  host_reset.receive(pending_reset[0])
+  pending_reset.clear()
+  let reset_part = "comma-browser.task-t-r4-reset"
+  debug_assert(held_reset.length() == 1 && !partitions_kept(rig.b).contains(reset_part), "batch 1 in flight, its partition not named yet")
+  let (reset_w, _reset_ctx) : (ui::Worker[DeskCmd, DeskEv], ui::WorkerCtx[DeskCmd, DeskEv]) = ui::Worker::pair()
+  let reset_desk = DeskHost::new(rig.b, reset_w, "", script_book([], []), wipe=fn() { () })
+  debug_assert(reset_desk.reset(), "a reset starts")
+  debug_assert(res_reset.length() == 1 && res_reset[0].status == "cancelled", "W24: the reset stops the import")
+  debug_assert(rig.t.browser_drops().contains(reset_part), "W24: the reset lets go of the partition the import was writing")
+
   // 3. P2 #2: POSIX pipe write-end CLOEXEC prevents unrelated live child processes from inheriting pipe write ends.
   if desktop_os() != DesktopOs::Windows {
     let cloexec_rc = comma_browser_test_pipe_cloexec_unrelated_child()

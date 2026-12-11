@@ -26,9 +26,6 @@ fun orderedGroups(tasks: List<TaskSummary>, labelId: String?, sections: List<Tas
     }
 }
 
-/** What the badge on the task entry counts: running tasks among those loaded. */
-fun runningTaskCount(tasks: List<TaskSummary>): Int = tasks.count { it.bucket == TaskStatusBucket.IN_PROGRESS }
-
 /** Null [labelId] means "all". */
 fun filterByLabel(tasks: List<TaskSummary>, labelId: String?): List<TaskSummary> =
     if (labelId == null) tasks else tasks.filter { labelId in it.labelIds }

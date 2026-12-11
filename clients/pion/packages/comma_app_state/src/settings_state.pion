@@ -145,6 +145,13 @@ pub struct EnteredLink {
   pub own : Bool
   pub provider : String
   pub account : String
+  // An invite's way back (useTaskRequestsCategory.tsx `from.back`): the workspace of the person's it names ("" none
+  // named) and whether it takes their requests at once; None one way.
+  pub back : Option[(String, Bool)]
+  // Accepted here: whether the inviter may send back, as the accept's answer said it (None: not accepted).
+  pub reciprocal : Option[Bool]
+  // This opening's read (each link entered, each time, its own): what an accept's result names.
+  pub read : Int
 }
 
 ///|
@@ -482,6 +489,21 @@ pub struct TargetRow {
 }
 
 ///|
+/// A grant this workspace gave (`TaskRequestGrant`): a person's (their User id and name) or an invite link not taken yet
+/// (its link and when it ends, ms; 0 never said), whether it auto-accepts, and how many requests a day it takes.
+#derive(Eq, Debug)
+pub struct GrantRow {
+  pub id : String
+  pub person : String
+  pub name : String
+  pub invited : Bool
+  pub invite_url : String
+  pub invite_expires_ms : Int64
+  pub auto : Bool
+  pub daily_limit : Int
+}
+
+///|
 /// A Task together another person hosts (`Collaboration`): its row, invited or active, title, Task (id, Group,
 /// workspace), host (User id, name, avatar_id), the User ids of its active people, its active/invited member people
 /// `(id, name, avatar_id)`, and when it was offered (ms).
@@ -520,6 +542,15 @@ pub struct ProfileResultRow {
   pub seq : Int
   pub ok : Bool
   pub err : String
+}
+
+///|
+/// A Requests page as the core last published it for a view of its own workspace (task_requests.pion
+/// `RequestsPage`): the workspace it read (None: none resolved) and its people (None: not read yet; empty: nobody).
+#derive(Eq, Debug)
+pub struct RequestsPageView {
+  pub workspace : Option[String]
+  pub people : Option[Array[PersonRow]]
 }
 
 ///|
@@ -579,7 +610,11 @@ pub struct SettingsFeed {
   voice : Option[VoiceView]
   voice_failed : Bool
   people : Option[Array[PersonRow]]
+  // Every Requests page shown now, by its `prefer` (`AppModel::requests_page`).
+  requests_pages : Array[(String, RequestsPageView)]
   people_failed : String
+  // The grants the workspace gave, as Settings › Requests lists them (None: not read).
+  grants : Option[Array[GrantRow]]
   // The targets the person may ask; the Tasks together others host (None: not read).
   targets : Array[TargetRow]
   collabs : Option[Array[CollabRow]]
@@ -612,6 +647,28 @@ pub struct SettingsFeed {
   quota_busy : Array[String]
   failed : Option[(String, String)]
   quota_results : Array[ProfileResultRow]
+  // The Requests changes' results, one per call in the order they came, each with its call's identity (its workspace,
+  // "" one of the account's own, and key) and an id counted up across them, so each is taken once; `failed` "" when it
+  // went through. The core's own, never folded into `failed`.
+  request_results : Array[RequestResultRow]
+  // The views with a Requests change in flight (`SettingsCmd::RequestFrom`): each one's own `busy`
+  // (useTaskRequestsCategory.tsx: each hook instance's).
+  request_busy_origins : Array[String]
+}
+
+///|
+/// A Requests change's result (the hook's `run` resolving or rejecting).
+#derive(Eq)
+pub struct RequestResultRow {
+  pub id : Int
+  pub place : String
+  pub key : String
+  pub failed : String
+  // The views that asked it (`SettingsCmd::RequestFrom`; "" none said).
+  pub origins : Array[String]
+  // An invite accepted: the opening of Enter invite that asked it (`EnteredLink.read`), the inviter, and whether they
+  // may send back, as the answer said.
+  pub invite : Option[(Int, String, Bool)]
 }
 
 ///|
@@ -659,7 +716,9 @@ pub let settings_feed_empty : SettingsFeed = SettingsFeed::{
   voice: None,
   voice_failed: false,
   people: None,
+  requests_pages: [],
   people_failed: "",
+  grants: None,
   targets: [],
   collabs: None,
   joined_grants: None,
@@ -683,6 +742,8 @@ pub let settings_feed_empty : SettingsFeed = SettingsFeed::{
   busy: [],
   quota_busy: [],
   failed: None,
+  request_results: [],
+  request_busy_origins: [],
   quota_results: [],
 }
 
@@ -690,6 +751,8 @@ pub let settings_feed_empty : SettingsFeed = SettingsFeed::{
 /// What the pages ask the host for (one per `CoreCmd::Extra`, plus the language).
 #derive(Eq, Debug)
 pub enum SettingsCmd {
+  // A Requests change asked from one view (its name, the change): its `busy` and its result are that view's.
+  RequestFrom(String, SettingsCmd)
   // An area shown: privacy, profile, usage, models, general, labels, briefing, voice, archived, shared, people.
   OpenArea(String)
   RevokeSession(String)
@@ -772,7 +835,8 @@ pub enum SettingsCmd {
   Unblock(String)
   // (grant, key, words)
   SendRequest(String, String, String)
-  AcceptTaskRequest(String)
+  // A waiting request accepted from its Review (its id, the title as typed: trimmed, none when nothing is left).
+  AcceptTaskRequest(String, String)
   DeclineTaskRequest(String, String)
   // A request accepted as a Task that runs where chosen; the next page of requests; a held reply answered; a sent
   // request withdrawn while it waits, or hidden once decided.
@@ -800,8 +864,15 @@ pub enum SettingsCmd {
   NearbyForget
   Unlink(String)
   SetOwnAuto(Bool)
+  // A Requests page (`prefer`: "" the current workspace, else a workspace's id) shown by one more view, or one less;
+  // each Watch has its Unwatch (`taskRequests` topic's subscribe and unsubscribe).
+  RequestsWatch(String)
+  RequestsUnwatch(String)
   UnlinkCft(String)
   SetPref(String, String)
+  // Usage analytics on or off, from Settings' own toggle: the only way it is written here (a `SetPref` of its key is
+  // refused).
+  SetUsageAnalytics(Bool)
   SetCondensedEnabled(Bool)
   AddCondensed(String)
   ReplaceCondensed(String, String)
@@ -1021,6 +1092,9 @@ pub enum SettingsAction {
   LocalDeviceAccessResult(String, String, String)
   // Settings › Models › Local model servers as local Station IPC read them.
   LocalModelsLoaded(LocalModelsFeed)
+  // This computer's data not yet this app's this launch: the station's code and Drive's (local_hold.pion), "" each that
+  // runs, and when the host said it.
+  LocalHold(String, String, String)
 }
 
 ///|
@@ -1156,6 +1230,32 @@ fn without_id[T](xs : Array[T], keep : (T) -> Bool) -> Array[T] {
 }
 
 ///|
+/// The Requests page of `prefer` as last published (None: none yet; tracked): a view shows it between its
+/// `SettingsCmd::RequestsWatch` and `RequestsUnwatch`.
+pub fn AppModel::requests_page(self : AppModel, prefer : String) -> Option[RequestsPageView] {
+  for p in self.settings_feed.get().requests_pages {
+    if p.0 == prefer {
+      return Some(p.1)
+    }
+  }
+  None
+}
+
+// (the workspace the current Requests page is of, as the core read it, else the one shown: the arrivals' baseline is
+// that workspace's, `createTaskRequestNotificationTracker`'s `value.workspace`)
+fn requests_workspace(f : SettingsFeed, shown : String) -> String {
+  for p in f.requests_pages {
+    if p.0 == "" {
+      match p.1.workspace {
+        Some(w) => return w
+        None => ()
+      }
+    }
+  }
+  shown
+}
+
+///|
 /// Whether the change `key` is in flight.
 pub fn AppModel::settings_busy(self : AppModel, key : String) -> Bool {
   self.settings_feed.get().busy.contains(key)
@@ -1165,18 +1265,50 @@ pub fn AppModel::settings_busy(self : AppModel, key : String) -> Bool {
 /// Whether the change `key` failed last.
 pub fn AppModel::settings_failed(self : AppModel, key : String) -> Bool {
   match self.settings_feed.get().failed {
-    Some((k, _)) => k == key
-    None => false
+    Some((k, _)) if k == key => true
+    _ => self.request_failed(key) != ""
   }
+}
+
+///|
+/// The code the last Requests change of `key` here (the workspace shown, or the account's own) was refused with ("" none,
+/// it went through, or another of it is under way).
+pub fn AppModel::request_failed(self : AppModel, key : String) -> String {
+  let feed = self.settings_feed.get()
+  request_failed_in(feed.request_results, feed.busy, self.ui.workspace_id.get(), key)
+}
+
+///|
+/// The code the last of `results` for `key` in workspace `ws` (or the account's own) was refused with: "" none, it went
+/// through, or one of `key` is under way (`busy`).
+pub fn request_failed_in(results : Array[RequestResultRow], busy : Array[String], ws : String, key : String) -> String {
+  if busy.contains(key) {
+    return ""
+  }
+  let mut out = ""
+  for r in results {
+    if r.key == key && (r.place == ws || r.place == "") {
+      out = r.failed
+    }
+  }
+  out
 }
 
 ///|
 /// Whether a change whose key begins with `prefix` failed last.
 pub fn AppModel::settings_failed_prefix(self : AppModel, prefix : String) -> Bool {
   match self.settings_feed.get().failed {
-    Some((k, _)) => k.starts_with(prefix)
-    None => false
+    Some((k, _)) if k.starts_with(prefix) => return true
+    _ => ()
   }
+  let feed = self.settings_feed.get()
+  let ws = self.ui.workspace_id.get()
+  for r in feed.request_results {
+    if r.key.starts_with(prefix) && request_failed_in(feed.request_results, feed.busy, ws, r.key) != "" {
+      return true
+    }
+  }
+  false
 }
 
 fn AppModel::apply_settings(self : AppModel, a : SettingsAction) -> Array[Effect] {
@@ -1267,22 +1399,38 @@ fn AppModel::apply_settings(self : AppModel, a : SettingsAction) -> Array[Effect
           None => ()
         }
       }
-      // (the own requests' mode refused: the switch went back, and that is said (useTaskRequestsCategory.tsx `run`))
-      if was.failed != f.failed {
-        match f.failed {
-          Some(("own", _)) => self.say("", said="task_requests_failed", tone=NoticeTone::NoticeFailed)
-          _ => ()
+      // (the own requests' mode refused: the switch went back, and that is said once (useTaskRequestsCategory.tsx `run`))
+      let mut seen = self.ui.request_seen
+      for r in f.request_results {
+        if r.id > self.ui.request_seen {
+          if r.key == "own" && r.failed != "" {
+            self.say("", said="task_requests_failed", tone=NoticeTone::NoticeFailed)
+          }
+          if r.id > seen {
+            seen = r.id
+          }
         }
       }
+      self.ui.request_seen = seen
       // (in-app arrival toasts + request sound, TaskRequestInbox.tsx `useRequestArrivalToasts`: incoming requests,
       // sent-request results, and people joined via invite; first read raises nothing; single PlaySound avoids double-play)
-      let arrival = diff_request_arrivals(was, f, self.pref_on("requestSound", true), suppressed=self.ui.sent_backfill_suppressed)
+      // (requests that arrived: one judgment for the toasts here and the system's banners (`request_arrivals`), each a
+      // toast; the host shows the banners and sounds once, as Request sound and the Notifications settings say)
+      let (seen_next, arrived) = request_arrivals(self.ui.request_arrivals_seen, requests_workspace(f, signals::untracked(fn() { self.ui.workspace_id.get() })), f.incoming_requests, paged=f.incoming_page_gen != was.incoming_page_gen)
+      self.ui.request_arrivals_seen = seen_next
+      let arrivals : Array[RequestArrival] = []
+      for r in arrived {
+        let a = request_arrival_of(r)
+        arrivals.push(a)
+        self.say("", detail=truncate_arrival_preview(r.content, 160), tone=NoticeTone::NoticeInfo, said="task_requests_arrived", said_args=[("name", a.name)], actions=[("task_requests_view", AppAction::Navigate(Route::InboxOpen(inbox_request_id(r.id))))], key="task-request:" + r.id)
+      }
+      let arrival = diff_request_arrivals(was, f, suppressed=self.ui.sent_backfill_suppressed)
       self.ui.sent_backfill_suppressed = arrival.suppressed
       for t in arrival.toasts {
         self.say("", detail=t.detail, tone=NoticeTone::NoticeInfo, said=t.said, said_args=t.said_args, actions=t.actions, key=t.key)
       }
-      if arrival.play_sound {
-        return [Effect::Settings(SettingsCmd::PlaySound("request"))]
+      if arrivals.length() > 0 {
+        return [Effect::RequestsArrived(arrivals)]
       }
       none
     }
@@ -1308,6 +1456,10 @@ fn AppModel::apply_settings(self : AppModel, a : SettingsAction) -> Array[Effect
     }
     SettingsAction::LocalModelsLoaded(fed) => {
       self.local_models.set(fed)
+      none
+    }
+    SettingsAction::LocalHold(station, drive, at) => {
+      self.local_hold.set((station, drive, at))
       none
     }
     SettingsAction::Dialog(d) => {
@@ -1352,6 +1504,14 @@ fn AppModel::apply_settings(self : AppModel, a : SettingsAction) -> Array[Effect
         Some(SettingsTab::Devices) => [Effect::Settings(SettingsCmd::RefreshDevices)]
         _ => none
       }
+    // (usage analytics' consent is not a generic preference: only Settings' toggle writes it)
+    SettingsAction::Do(SettingsCmd::SetPref(k, _)) if k == usage_analytics_pref => none
+    SettingsAction::Do(SettingsCmd::SetUsageAnalytics(on)) => {
+      let v = if on { "true" } else { "false" }
+      self.analytics_consent.choose(on)
+      self.set_pref_entry(usage_analytics_pref, v)
+      [Effect::Settings(SettingsCmd::SetPref(usage_analytics_pref, v))]
+    }
     SettingsAction::Do(c) => {
       match self.devices_do(c) {
         Some(fx) => return fx
@@ -2018,6 +2178,10 @@ pub fn AppModel::record_key(self : AppModel, target : String, press : KeyPress) 
     self.settings_dialog.set(SettingsDialog::NoDialog)
     return none
   }
+  // (Backspace or Delete alone clears it, as its Clear shortcut does: SettingsShortcut.tsx `handleKeyDown`)
+  if (press.code == "Backspace" || press.code == "Delete") && !press.meta && !press.control && !press.alt && !press.shift {
+    return self.clear_shortcut(target)
+  }
   if !bindable_code(press.code) || !(press.meta || press.control || press.alt) {
     return none
   }
@@ -2055,6 +2219,49 @@ pub fn AppModel::record_key(self : AppModel, target : String, press : KeyPress) 
   }
   self.settings_dialog.set(SettingsDialog::NoDialog)
   self.apply_settings(SettingsAction::Do(SettingsCmd::SetPref(if target == "open_comma" { open_comma_pref } else { quick_chat_pref }, accel)))
+}
+
+///|
+/// Whether a shortcut being recorded can be cleared (SettingsShortcut.tsx `showClear`: an `onClear` given and keys
+/// there): Quick Chat's only where it is not the platform's own already (AppSettingsRoute.tsx `quickChatShortcut !==
+/// null`); Open Comma's and each app shortcut's where they have keys.
+pub fn AppModel::shortcut_clearable(self : AppModel, target : String) -> Bool {
+  if target == "quick_chat" {
+    return self.pref(quick_chat_pref, "") != ""
+  }
+  if target == "open_comma" {
+    return self.pref(open_comma_pref, open_comma_default) != ""
+  }
+  if target.starts_with("app:") {
+    let slug = target.slice(4, target.length()).to_string()
+    for e in self.shortcut_table() {
+      if e.0.slug() == slug {
+        return e.1 != Binding::Unbound
+      }
+    }
+  }
+  false
+}
+
+///|
+/// A shortcut's Clear (AppSettingsRoute.tsx `onClear`), its recording ended: Quick Chat back to the platform's own (a
+/// double tap of ⌘, of Ctrl on Windows), Open Comma to none, an app shortcut to none. Reset all to defaults is not
+/// this: it puts back the app shortcuts alone.
+pub fn AppModel::clear_shortcut(self : AppModel, target : String) -> Array[Effect] {
+  let none : Array[Effect] = []
+  if !self.shortcut_clearable(target) {
+    return none
+  }
+  self.settings_dialog.set(SettingsDialog::NoDialog)
+  if target == "quick_chat" || target == "open_comma" {
+    return self.apply_settings(SettingsAction::Do(SettingsCmd::SetPref(if target == "open_comma" { open_comma_pref } else { quick_chat_pref }, "")))
+  }
+  let slug = target.slice(4, target.length()).to_string()
+  let next : Array[(Shortcut, Binding)] = []
+  for e in self.shortcut_table() {
+    next.push(if e.0.slug() == slug { (e.0, Binding::Unbound) } else { e })
+  }
+  self.apply_settings(SettingsAction::Do(SettingsCmd::SetPref(shortcuts_pref, shortcuts_saved(next, self.platform))))
 }
 
 ///|

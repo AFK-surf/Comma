@@ -22,9 +22,11 @@ import {
   type BftSwarmsPage,
 } from "./api";
 import { formatInteger, formatRelative } from "./format";
+import { HireOperatorDialog } from "./HireOperatorDialog";
 import { messages } from "./messages";
 import { projectHref } from "./navSpec";
 import { useApi } from "./resource";
+import { presetTemplates, type OperatorTemplate } from "./operatorModel";
 import { navigate, spaLinkClick } from "./router";
 import { formatTargetSummary, SearchTargetPicker } from "./SearchTargetPicker";
 import { FormDialog, TextField, useConfirm, useWrite } from "./settingsForm";
@@ -137,12 +139,17 @@ export function SwarmsPage({
   org,
   orgName,
   role,
+  viewerId,
 }: {
   org: string;
   orgName: string | undefined;
   /** The caller's organization role, once the shell has read it. */
   role: BftOrgRole | undefined;
+  /** The signed-in member, once known: the default lead of a hire. */
+  viewerId?: string | undefined;
 }) {
+  // An open hire dialog, with the role picked on the empty page if any.
+  const [hiring, setHiring] = useState<{ template?: OperatorTemplate } | null>(null);
   const [filter, setFilter] = useState("");
   const [query, setQuery] = useState("");
   const [creating, setCreating] = useState(false);
@@ -200,13 +207,24 @@ export function SwarmsPage({
             </button>
           ) : null}
           {viewer?.can_create ? (
-            <button
-              className="bft-btn bft-btn-primary"
-              onClick={() => setCreating(true)}
-              type="button"
-            >
-              {t.create}
-            </button>
+            <>
+              <button
+                className="bft-btn"
+                onClick={() => setCreating(true)}
+                type="button"
+              >
+                {t.create}
+              </button>
+              {viewerId ? (
+                <button
+                  className="bft-btn bft-btn-primary"
+                  onClick={() => setHiring({})}
+                  type="button"
+                >
+                  {messages.operators.hire}
+                </button>
+              ) : null}
+            </>
           ) : canRequest ? (
             <button
               className="bft-btn bft-btn-primary"
@@ -249,7 +267,11 @@ export function SwarmsPage({
           )
         ) : rows.length === 0 &&
           (query || departments.length === 0 || !canManageDepts) ? (
-          <p className="bft-quiet">{query ? t.noMatches : t.empty}</p>
+          !query && viewer?.can_create && viewerId ? (
+            <OperatorTemplates onPick={(template) => setHiring({ template })} />
+          ) : (
+            <p className="bft-quiet">{query ? t.noMatches : t.empty}</p>
+          )
         ) : (
           <ScrollArea
             className="bft-panel-scroll"
@@ -328,6 +350,14 @@ export function SwarmsPage({
           </ScrollArea>
         )}
       </section>
+      {hiring && viewerId ? (
+        <HireOperatorDialog
+          onClose={() => setHiring(null)}
+          org={org}
+          viewerId={viewerId}
+          {...(hiring.template ? { template: hiring.template } : {})}
+        />
+      ) : null}
       {creating ? (
         <CreateSwarmDialog
           departments={canManageDepts ? departments : []}
@@ -586,6 +616,39 @@ function SwarmRow({
         {swarm.created_at ? (formatRelative(swarm.created_at) ?? "—") : "—"}
       </td>
     </tr>
+  );
+}
+
+/** The empty page's shortcuts: each ready-made role opens the hire with it. */
+function OperatorTemplates({
+  onPick,
+}: {
+  onPick: (template: OperatorTemplate) => void;
+}) {
+  const o = messages.operators;
+  return (
+    <div className="bft-panel-body">
+      <p className="bft-quiet bft-quiet-inline">{o.templatesTitle}</p>
+      <ul className="bft-list">
+        {presetTemplates.map((template) => (
+          <li className="bft-setting-row" key={template}>
+            <span className="bft-setting-row-main">
+              <span className="bft-truncate">{o.templates[template].title}</span>
+              <span className="bft-setting-row-sub">
+                {o.templates[template].description}
+              </span>
+            </span>
+            <button
+              className="bft-btn bft-btn-sm"
+              onClick={() => onPick(template)}
+              type="button"
+            >
+              {o.hireShort}
+            </button>
+          </li>
+        ))}
+      </ul>
+    </div>
   );
 }
 

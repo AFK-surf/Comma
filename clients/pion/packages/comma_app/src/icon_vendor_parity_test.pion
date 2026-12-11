@@ -190,6 +190,8 @@ test "New Task online Mac (TargetComputer) waits for its station's runs and conn
     comma_app_state::NewTaskDevice::{ id: "sf-empty", name: "Plain workspace", own_station: "s0", stations: [("s0", "gt0")], task_models: [] },
     comma_app_state::NewTaskDevice::{ id: "sf-1", name: "Example workspace", own_station: "s1", stations: [("s1", "gt1")], task_models: [("codex", ["gpt-a", "claude-b"])] },
   ]))
+  // (the devices and the machines known: the host tells both, `NewTaskPlacesKnown`)
+  m.act(comma_app_state::AppAction::NewTaskPlacesKnown(Some([("st_mac", true)]), true))
   m.act(comma_app_state::AppAction::OpenNewTask)
   let t = ui::Tester::tree(fn(r : view::View) { app_root(r, m) }, w=1280.0, h=800.0, theme=comma_ui::ui_theme, platform=0, loc="icon_vendor_parity:online_and_stillfail")
   t.run_for(300.0)

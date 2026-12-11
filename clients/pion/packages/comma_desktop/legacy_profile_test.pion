@@ -1,0 +1,117 @@
+// Whether this computer has the Electron app's profile: one judgment of three (there, surely none, cannot tell) that
+// the settings import and usage analytics' consent both read. Surely none has one way only, a whole absolute path with
+// nothing at it; everything else that is not a folder there is cannot tell, a kind not known here included, and with it
+// usage analytics makes nothing.
+
+import "comma_app_state"
+import "comma_bridge"
+import "comma_protocol"
+
+let LP_DIR : String = "/Users/lin/Library/Application Support/@comma-staging"
+
+test "legacy profile: surely none only for a whole absolute path with nothing at it" {
+  debug_assert(legacy_profile_of(LP_DIR, fn(_p : String) { "none" }) == LegacyProfile::ProfileNone, "absolute, nothing there")
+  debug_assert(legacy_profile_of("C:\\Users\\lin\\AppData\\Roaming\\@comma", fn(_p : String) { "none" }) == LegacyProfile::ProfileNone, "absolute on Windows, nothing there")
+  debug_assert(legacy_profile_of(LP_DIR, fn(_p : String) { "dir" }) == LegacyProfile::ProfileThere(LP_DIR), "a folder there")
+  for k in ["other", "unknown", "file:1:2", "eacces-made-up"] {
+    debug_assert(legacy_profile_of(LP_DIR, fn(_p : String) { k }) == LegacyProfile::ProfileUnknown, "cannot tell: " + k)
+  }
+  let missing = electron_user_data_dir(DesktopOs::Windows, fn(_k : String) -> Option[String] { None }, comma_protocol::CommaChannel::Staging)
+  debug_assert(legacy_profile_of(missing, fn(_p : String) { "none" }) == LegacyProfile::ProfileUnknown, "a path made from missing variables (" + missing + "): cannot tell, whatever is at it")
+  debug_assert(legacy_profile_of("", fn(_p : String) { "none" }) == LegacyProfile::ProfileUnknown, "no path: cannot tell")
+}
+
+// (an inheriting build's start with no consent kept: what usage analytics makes, the profile judged as given)
+fn lp_events(profile : LegacyProfile) -> Array[String] {
+  let app = comma_bridge::DemoApp::new(host_info(comma_protocol::CommaChannel::Staging, 7L, version="2.0.0"), fn(_s : comma_core::Settings) { () })
+  match legacy_settings_take(profile, "/") {
+    Some(t) => app.host.store.set(comma_core::LEGACY_SETTINGS_ENTRY, t)
+    None => ()
+  }
+  let b = comma_bridge::Bridge::new(app.ports(fn(_u : String) { () }, comma_app_state::Platform::MacOS, false))
+  app.on_step(fn() { b.sync() })
+  let got : Array[String] = []
+  b.set_analytics(comma_app_state::AnalyticsCommon::{ channel: "staging", app_version: "2.0.0", build_sha: "unknown" }, fn() { 1L }, fn(r : comma_app_state::AnalyticsRecord) { got.push(r.event.name) }, fn(_g : Int) { () })
+  b.act(comma_app_state::AppAction::AnalyticsLegacyProfile(analytics_legacy_profile(Some(profile))))
+  app.start()
+  b.sync()
+  got
+}
+
+// (the reviewer's two, and the default branch) Old: a link, or a path made from a missing variable, was taken for a
+// new install: three events. New: cannot tell, nothing made; and so for any reading not known here.
+test "legacy profile: cannot tell, nothing reported; surely none, a new install's default" {
+  let missing = electron_user_data_dir(DesktopOs::Windows, fn(_k : String) -> Option[String] { None }, comma_protocol::CommaChannel::Staging)
+  for p in [legacy_profile_of(missing, ls_fs_kind), legacy_profile_of(LP_DIR, fn(_p : String) { "other" }), legacy_profile_of(LP_DIR, fn(_p : String) { "eacces-made-up" })] {
+    let got = lp_events(p)
+    debug_assert(got.length() == 0, "cannot tell: nothing made: " + got.join(","))
+  }
+  let fresh = lp_events(legacy_profile_of(LP_DIR + "-not-on-this-machine", ls_fs_kind))
+  debug_assert(fresh.contains("comma_client_opened"), "surely none: a new install, reported: " + fresh.join(","))
+}
+
+// The person's app data folder located from each input, or not at all, by the lead's acceptance: in the target
+// system's own absolute form, not its root, no `.` or `..` part (the reviewer's: an empty HOME made
+// `/Library/Application Support/@comma-staging`, a folder of the system's, and nothing there was taken for no old
+// profile, three events). Every row: cannot tell, nothing made; each platform with its input whole and nothing there:
+// a new install.
+fn lp_env(pairs : Array[(String, String)]) -> (String) -> Option[String] {
+  fn(k : String) -> Option[String] {
+    let mut v : Option[String] = None
+    for p in pairs {
+      if p.0 == k {
+        v = Some(p.1)
+      }
+    }
+    v
+  }
+}
+
+test "legacy profile: located only from whole inputs; otherwise cannot tell, nothing made" {
+  let stg = comma_protocol::CommaChannel::Staging
+  let rows : Array[(DesktopOs, String, Array[(String, String)])] = [
+    (DesktopOs::Windows, "APPDATA unset", [("USERPROFILE", "C:\\Users\\lin")]),
+    (DesktopOs::Windows, "APPDATA empty", [("APPDATA", "")]),
+    (DesktopOs::Windows, "APPDATA relative", [("APPDATA", ".\\AppData\\Roaming")]),
+    (DesktopOs::MacOS, "HOME unset", []),
+    (DesktopOs::MacOS, "HOME empty", [("HOME", "")]),
+    (DesktopOs::MacOS, "HOME relative", [("HOME", "Users/lin")]),
+    (DesktopOs::MacOS, "HOME the root", [("HOME", "/")]),
+    (DesktopOs::MacOS, "HOME the root, twice", [("HOME", "//")]),
+    (DesktopOs::MacOS, "HOME a Windows path (relative here)", [("HOME", "C:\\Users\\lin")]),
+    (DesktopOs::Windows, "APPDATA a drive's root", [("APPDATA", "C:\\")]),
+    (DesktopOs::Windows, "APPDATA a drive alone", [("APPDATA", "C:")]),
+    (DesktopOs::Windows, "APPDATA a POSIX path (not Windows' form)", [("APPDATA", "/home/lin")]),
+    (DesktopOs::Windows, "APPDATA a share's root", [("APPDATA", "\\\\srv\\share")]),
+    (DesktopOs::Linux, "HOME a Windows path", [("HOME", "C:\\Users\\lin")]),
+    (DesktopOs::Linux, "HOME the root", [("HOME", "/")]),
+    (DesktopOs::MacOS, "HOME with a .. part", [("HOME", "/Users/../lin")]),
+    (DesktopOs::Windows, "APPDATA with a . part", [("APPDATA", "C:\\Users\\.\\lin\\AppData\\Roaming")]),
+    (DesktopOs::Linux, "XDG_CONFIG_HOME with a . part", [("XDG_CONFIG_HOME", "/home/lin/./cfg")]),
+    (DesktopOs::Linux, "HOME with a .. part", [("HOME", "/home/lin/..")]),
+    (DesktopOs::Linux, "XDG_CONFIG_HOME relative (no fall back)", [("XDG_CONFIG_HOME", "cfg"), ("HOME", "/home/lin")]),
+    (DesktopOs::Linux, "XDG_CONFIG_HOME unset, HOME unset", []),
+    (DesktopOs::Linux, "XDG_CONFIG_HOME empty, HOME empty", [("XDG_CONFIG_HOME", ""), ("HOME", "")]),
+    (DesktopOs::Linux, "XDG_CONFIG_HOME unset, HOME relative", [("HOME", "home/lin")]),
+  ]
+  for row in rows {
+    let (os, what, env) = row
+    debug_assert(electron_user_data_located(os, lp_env(env), stg) is None, "not located: " + what)
+    let p = legacy_profile(os, lp_env(env), stg, kind=fn(_p : String) { "none" })
+    debug_assert(p == LegacyProfile::ProfileUnknown, "cannot tell: " + what)
+    debug_assert(lp_events(p).length() == 0, "nothing made: " + what)
+  }
+  let fresh : Array[(DesktopOs, Array[(String, String)], String)] = [
+    (DesktopOs::Windows, [("APPDATA", "C:\\Users\\lin\\AppData\\Roaming")], "C:\\Users\\lin\\AppData\\Roaming\\@comma-staging"),
+    (DesktopOs::MacOS, [("HOME", "/Users/lin")], "/Users/lin/Library/Application Support/@comma-staging"),
+    (DesktopOs::Linux, [("XDG_CONFIG_HOME", "/home/lin/cfg")], "/home/lin/cfg/@comma-staging"),
+    (DesktopOs::Linux, [("XDG_CONFIG_HOME", ""), ("HOME", "/home/lin")], "/home/lin/.config/@comma-staging"),
+  ]
+  for f in fresh {
+    let (os, env, dir) = f
+    debug_assert(electron_user_data_located(os, lp_env(env), stg) == Some(dir), "located: " + dir)
+    let p = legacy_profile(os, lp_env(env), stg, kind=fn(_p : String) { "none" })
+    debug_assert(p == LegacyProfile::ProfileNone, "whole input, nothing there: surely none: " + dir)
+    debug_assert(lp_events(p).contains("comma_client_opened"), "a new install, reported: " + dir)
+  }
+}

@@ -336,8 +336,7 @@ defmodule CommaWeb.LinearIntegrationTest do
 
     start_supervised!(CommaWeb.LinearTestActivities)
 
-    port = BanditServer.start!(fn port -> {Bandit, plug: LinearAPI, port: port} end)
-    base = "http://127.0.0.1:#{port}"
+    base = BanditServer.serve_shared!(LinearAPI)
 
     SystemsRuntime.put_env(:salix_store, :oauth_endpoint_overrides, %{
       "linear" => %{

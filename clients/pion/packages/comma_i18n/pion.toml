@@ -2,3 +2,7 @@
 name = "comma_i18n"
 version = "0.1.0"
 license = "UNLICENSED"
+
+[dependencies]
+# (UTF-16 units, as `localeCompare` compares: collate.pion)
+utf16 = { workspace = true }

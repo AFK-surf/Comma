@@ -1,0 +1,214 @@
+// Settings › Requests' changes as the page asks them (useTaskRequestsCategory.tsx): each view's `busy` and result are
+// its own (`ExtraCmd::RequestFrom`); a Review's title; an accept refused for billing; Enter invite's preview, read for
+// the workspace the page is on. Expected values from the Electron hook run as is (reqdesign/d5, PR2-scenarios.md D).
+
+let TP_ACCEPT : String = "/v1/comma/workspaces/ws_1/task-requests/r1/accept"
+
+fn tp_from(h : FakeHost, view : String, c : ExtraCmd) -> Unit {
+  h.cmd(CoreCmd::Extra(ExtraCmd::RequestFrom(view, c)))
+}
+
+fn tp_post_body(h : FakeHost, path : String) -> String {
+  let mut out = ""
+  for r in h.sent {
+    if r.req.method == "POST" && r.req.path == path {
+      out = r.req.body.unwrap_or("")
+    }
+  }
+  out
+}
+
+fn tp_long(n : Int) -> String {
+  let parts : Array[String] = []
+  for _i in 0..<n {
+    parts.push("x")
+  }
+  parts.join("")
+}
+
+fn tp_last(h : FakeHost, key : String) -> Option[ReqResult] {
+  let mut out : Option[ReqResult] = None
+  for r in h.core.extra().request_results {
+    if r.key == key {
+      out = Some(r)
+    }
+  }
+  out
+}
+
+test "requests page: a change is its view's: the page's Accept makes the page busy, not the forward dialog (D5); the dialog asking the same one while it is out waits for it, one POST; its end is both views'" {
+  let h = tq_call_host()
+  tp_from(h, "settings", ExtraCmd::AcceptTaskRequest("r1", ""))
+  debug_assert(h.core.extra().request_busy_origins == ["settings"], "the page busy, no other view")
+  tp_from(h, "forward", ExtraCmd::AcceptTaskRequest("r1", ""))
+  debug_assert(lv_count(h, "POST", TP_ACCEPT) == 1, "asked again while out: nothing sent")
+  debug_assert(h.core.extra().request_busy_origins == ["settings", "forward"], "both wait for it")
+  debug_assert(h.respond("POST", TP_ACCEPT, 200, tq_accepted()), "200")
+  debug_assert(rq_page(h, incoming=tq_list([tq_row("r1", "accepted")])), "read again")
+  debug_assert(h.core.extra().request_busy_origins == [], "no view busy")
+  match tp_last(h, "task_request:r1") {
+    Some(r) => debug_assert(r.failed is None && r.origins == ["settings", "forward"], "one end, both views'")
+    None => debug_assert(false, "a result")
+  }
+}
+
+test "requests page: a change with no view said is no view's: nothing busy by view, its result names none" {
+  let h = tq_call_host()
+  h.cmd(CoreCmd::Extra(ExtraCmd::AcceptTaskRequest("r1", "")))
+  debug_assert(tq_busy(h) && h.core.extra().request_busy_origins == [], "busy by key only")
+  debug_assert(h.respond("POST", TP_ACCEPT, 409, "{\"error\":{\"code\":\"conflict\"}}"), "409")
+  match tp_last(h, "task_request:r1") {
+    Some(r) => debug_assert(r.failed == Some("conflict") && r.origins == [""], "refused, no view's")
+    None => debug_assert(false, "a result")
+  }
+}
+
+test "requests page: Review's title is trimmed as JavaScript trims, left out when nothing is left, and one over 200 bytes refused before anything is asked (task-requests.ts params.optional)" {
+  let h = tq_call_host()
+  tp_from(h, "settings", ExtraCmd::AcceptTaskRequest("r1", " \u{A0}Ship it\t"))
+  debug_assert(tp_post_body(h, TP_ACCEPT).contains("\"title\":\"Ship it\""), "trimmed")
+  debug_assert(h.respond("POST", TP_ACCEPT, 200, tq_accepted()), "200")
+  debug_assert(rq_page(h, incoming=tq_list([tq_row("r1", "pending")])), "read again")
+  tp_from(h, "settings", ExtraCmd::AcceptTaskRequest("r1", "   "))
+  debug_assert(lv_count(h, "POST", TP_ACCEPT) == 2 && !tp_post_body(h, TP_ACCEPT).contains("title"), "blank: none")
+  debug_assert(h.respond("POST", TP_ACCEPT, 200, tq_accepted()), "200")
+  debug_assert(rq_page(h, incoming=tq_list([tq_row("r1", "pending")])), "read again")
+  tp_from(h, "settings", ExtraCmd::AcceptTaskRequest("r1", tp_long(201)))
+  debug_assert(lv_count(h, "POST", TP_ACCEPT) == 2, "too long: nothing asked")
+  match tp_last(h, "task_request:r1") {
+    Some(r) => debug_assert(r.failed == Some("invalid") && r.origins == ["settings"], "refused as the page's")
+    None => debug_assert(false, "a result")
+  }
+}
+
+test "requests page: an accept refused for billing says its reason and scope (billingError.ts billingFailureReason): 402, and budget_exhausted as short of credits" {
+  let h = tq_call_host()
+  tp_from(h, "settings", ExtraCmd::AcceptTaskRequest("r1", ""))
+  debug_assert(h.respond("POST", TP_ACCEPT, 402, "{\"error\":{\"code\":\"billing_unavailable\"},\"reason\":\"insufficient_credits\",\"exhaustion_scope\":\"team_member_cap\"}"), "402")
+  debug_assert(match tp_last(h, "task_request:r1") { Some(r) => r.failed == Some("billing:insufficient_credits:team_member_cap"); None => false }, "the reason and scope")
+  tp_from(h, "settings", ExtraCmd::DeclineTaskRequest("r1", ""))
+  debug_assert(h.respond("POST", "/v1/comma/workspaces/ws_1/task-requests/r1/decline", 400, "{\"error\":{\"code\":\"budget_exhausted\"}}"), "budget_exhausted")
+  debug_assert(match tp_last(h, "task_request:r1") { Some(r) => r.failed == Some("billing:insufficient_credits:"); None => false }, "short of credits")
+}
+
+let TP_INVITE : String = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+
+fn tp_preview(ws_name : String) -> String {
+  "{\"workspace\":{\"id\":\"inv\",\"name\":\"" + ws_name + "\",\"owner\":{\"id\":\"u9\",\"name\":\"Ines\",\"email\":\"ines@example.com\"}},\"own\":false,\"back\":null,\"expires_at\":null}"
+}
+
+fn tp_preview_name(h : FakeHost) -> String {
+  match h.core.extra().invite_preview { Some(p) => p.workspace_name; None => "" }
+}
+
+test "requests page: an invite's preview out while the current workspace switches is read again for the new one, the old answer dropped when it comes later (D4a)" {
+  let h = tq_call_host()
+  h.cmd(CoreCmd::Extra(ExtraCmd::EnterInvite("https://comma.example/i?invite=" + TP_INVITE)))
+  let path = "/v1/comma/task-request-invites/" + TP_INVITE
+  debug_assert(h.has_request("GET", path + "?workspace_id=ws_1"), "read for ws_1")
+  h.cmd(CoreCmd::SelectWorkspace("ws_2"))
+  h.cmd(CoreCmd::Extra(ExtraCmd::Open("task_requests")))
+  debug_assert(h.has_request("GET", path + "?workspace_id=ws_2"), "read again for ws_2")
+  debug_assert(h.respond("GET", path + "?workspace_id=ws_2", 200, tp_preview("Seen from ws_2")), "ws_2's answer")
+  debug_assert(tp_preview_name(h) == "Seen from ws_2", "shown")
+  debug_assert(h.respond("GET", path + "?workspace_id=ws_1", 200, tp_preview("Seen from ws_1")), "ws_1's answer, later")
+  debug_assert(tp_preview_name(h) == "Seen from ws_2", "dropped: still ws_2's")
+}
+
+test "requests page: an invite's preview out while the link changes: the old link's answer dropped, the new one's 404 says it is gone (D4b)" {
+  let h = tq_call_host()
+  let b = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
+  h.cmd(CoreCmd::Extra(ExtraCmd::EnterInvite("https://comma.example/i?invite=" + TP_INVITE)))
+  h.cmd(CoreCmd::Extra(ExtraCmd::EnterInvite("https://comma.example/i?invite=" + b)))
+  debug_assert(h.core.extra().invite_preview is None, "nothing shown while B is read")
+  debug_assert(h.respond("GET", "/v1/comma/task-request-invites/" + TP_INVITE, 200, tp_preview("A")), "A answers")
+  debug_assert(h.core.extra().invite_preview is None, "A dropped")
+  debug_assert(h.respond("GET", "/v1/comma/task-request-invites/" + b, 404, "{\"error\":{\"code\":\"not_found\"}}"), "B 404")
+  debug_assert(h.core.extra().failed == Some(("invite:enter", "not_found")), "gone")
+}
+
+test "requests page: Decline out from one view, the page's Accept of the same request ends at once as refused (in_flight), never with the Decline's success; each view its own result" {
+  let h = tq_call_host()
+  tp_from(h, "forward", ExtraCmd::DeclineTaskRequest("r1", ""))
+  tp_from(h, "settings", ExtraCmd::AcceptTaskRequest("r1", "Reviewed"))
+  debug_assert(lv_count(h, "POST", TP_ACCEPT) == 0, "no Accept asked")
+  debug_assert(match tp_last(h, "task_request:r1") { Some(r) => r.failed == Some("in_flight") && r.origins == ["settings"]; None => false }, "the page's: refused at once")
+  debug_assert(h.respond("POST", "/v1/comma/workspaces/ws_1/task-requests/r1/decline", 200, tq_row("r1", "declined")), "Decline answered")
+  let _ = rq_page(h, incoming=tq_list([tq_row("r1", "declined")]))
+  for r in h.core.extra().request_results {
+    debug_assert(!(r.origins.contains("settings") && r.failed is None), "the page never ends with the Decline's success")
+  }
+  debug_assert(match tp_last(h, "task_request:r1") { Some(r) => r.failed is None && r.origins == ["forward"]; None => false }, "the Decline's end is its view's")
+}
+
+test "requests page: the same request accepted with another title while one is out is another ask: refused at once, not shared" {
+  let h = tq_call_host()
+  tp_from(h, "settings", ExtraCmd::AcceptTaskRequest("r1", "One"))
+  tp_from(h, "forward", ExtraCmd::AcceptTaskRequest("r1", "Two"))
+  debug_assert(lv_count(h, "POST", TP_ACCEPT) == 1 && h.core.extra().request_busy_origins == ["settings"], "one POST, the page's")
+  debug_assert(match tp_last(h, "task_request:r1") { Some(r) => r.failed == Some("in_flight") && r.origins == ["forward"]; None => false }, "the other refused")
+}
+
+test "requests page: invite A, then B, then A again: the first A's answer (or its 404) is that read's, dropped; the last A's shows (useTaskRequestsCategory.tsx `live`)" {
+  let h = tq_call_host()
+  let prefix = "https://comma.example/i?invite="
+  let b = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
+  h.cmd(CoreCmd::Extra(ExtraCmd::EnterInvite(prefix + TP_INVITE)))
+  h.cmd(CoreCmd::Extra(ExtraCmd::EnterInvite(prefix + b)))
+  h.cmd(CoreCmd::Extra(ExtraCmd::EnterInvite(prefix + TP_INVITE)))
+  debug_assert(h.respond("GET", "/v1/comma/task-request-invites/" + TP_INVITE, 404, "{\"error\":{\"code\":\"not_found\"}}"), "the first A: 404")
+  debug_assert(h.core.extra().invite_preview is None && h.core.extra().failed is None, "dropped")
+  debug_assert(h.respond("GET", "/v1/comma/task-request-invites/" + TP_INVITE, 200, tp_preview("Now")), "the last A")
+  debug_assert(tp_preview_name(h) == "Now", "shown")
+}
+
+fn tp_preview_back(back : String) -> String {
+  "{\"workspace\":{\"id\":\"inv\",\"name\":\"Theirs\",\"owner\":{\"id\":\"u9\",\"name\":\"Ines\",\"email\":\"ines@example.com\"}},\"own\":false,\"back\":" + back + ",\"expires_at\":null}"
+}
+
+test "requests page: an invite is accepted as this preview says: one way, no workspace; with a way back, its workspace; the way back said as the answer has it, not as the preview expected" {
+  let h = tq_call_host()
+  let prefix = "https://comma.example/i?invite="
+  let accept = "/v1/comma/task-request-invites/" + TP_INVITE + "/accept"
+  h.cmd(CoreCmd::Extra(ExtraCmd::EnterInvite(prefix + TP_INVITE)))
+  debug_assert(h.respond("GET", "/v1/comma/task-request-invites/" + TP_INVITE, 200, tp_preview_back("null")), "one way")
+  tp_from(h, "settings", ExtraCmd::AcceptEntered)
+  debug_assert(tp_post_body(h, accept) == "{}", "no workspace: " + tp_post_body(h, accept))
+  debug_assert(h.respond("POST", accept, 200, "{\"reciprocal\":false}"), "answered")
+  let _ = rq_page(h)
+  h.cmd(CoreCmd::Extra(ExtraCmd::EnterInvite(prefix + TP_INVITE)))
+  debug_assert(h.respond("GET", "/v1/comma/task-request-invites/" + TP_INVITE, 200, tp_preview_back("{\"workspace\":{\"id\":\"ws_9\",\"name\":\"Mine\"},\"mode\":\"review\"}")), "with a way back")
+  tp_from(h, "settings", ExtraCmd::AcceptEntered)
+  debug_assert(tp_post_body(h, accept).contains("\"workspace_id\":\"ws_9\""), "the preview's workspace: " + tp_post_body(h, accept))
+  debug_assert(h.respond("POST", accept, 200, "{\"reciprocal\":false}"), "answered: no way back after all")
+  let _ = rq_page(h)
+  debug_assert(h.core.extra().entered_reciprocal == Some(false), "as the answer says")
+}
+
+test "requests page: an invite accepted, then Enter invite opened again on the same link: the answer is the first opening's: its result names it, the inviter and the way back; the new opening stays as it is" {
+  let h = tq_call_host()
+  let enter = ExtraCmd::EnterInvite("https://comma.example/i?invite=" + TP_INVITE)
+  let path = "/v1/comma/task-request-invites/" + TP_INVITE
+  h.cmd(CoreCmd::Extra(enter))
+  debug_assert(h.respond("GET", path, 200, tp_preview("First")), "first preview")
+  let first = h.core.extra().entered_read
+  tp_from(h, "settings", ExtraCmd::AcceptEntered)
+  h.cmd(CoreCmd::Extra(ExtraCmd::ClearInvite))
+  h.cmd(CoreCmd::Extra(enter))
+  debug_assert(h.respond("GET", path, 200, tp_preview("Reopened")), "the new opening's preview")
+  debug_assert(h.respond("POST", path + "/accept", 200, "{\"reciprocal\":true}"), "the first opening's POST answered")
+  let _ = rq_page(h)
+  debug_assert(h.core.extra().entered_reciprocal is None && h.core.extra().entered == Some(("invite", TP_INVITE, false)), "the new opening untouched")
+  debug_assert(match tp_last(h, "invite:accept") { Some(r) => r.failed is None && r.invite == Some((first, "Ines", true)); None => false }, "the result names the first opening, Ines, both ways")
+}
+
+test "requests page: a chat account link's read out while the workspace switches stays the one whose answer counts (its read asks no workspace)" {
+  let h = tq_call_host()
+  let path = "/v1/comma/provider-link-requests/" + TP_INVITE
+  h.cmd(CoreCmd::Extra(ExtraCmd::EnterInvite("https://comma.example/i?link=" + TP_INVITE)))
+  debug_assert(h.has_request("GET", path), "read")
+  h.cmd(CoreCmd::SelectWorkspace("ws_2"))
+  h.cmd(CoreCmd::Extra(ExtraCmd::Open("task_requests")))
+  debug_assert(h.respond("GET", path, 200, "{\"provider\":\"slack\",\"name\":\"Test\"}"), "answered after the switch")
+  debug_assert(h.core.extra().link_preview is Some(_), "shown")
+}

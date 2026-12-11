@@ -18,6 +18,24 @@ let pg_grants : String = "/v1/comma/workspaces/ws_1/task-request-grants"
 
 let pg_targets : String = "/v1/comma/task-request-targets?workspace_id=ws_1"
 
+// (the rest of ws_1's Requests page read, each list not answered yet empty: the page shows once all have,
+// task_requests.pion)
+fn page_rest_of(host : comma_core::FakeHost) -> Unit {
+  let parts = [
+    ("/v1/comma/workspaces/ws_1/task-requests?status=all", "{\"data\":[]}"),
+    (pg_grants, "[]"),
+    (pg_targets, "{\"data\":[]}"),
+    ("/v1/comma/sent-task-requests?workspace_id=ws_1", "{\"data\":[]}"),
+    ("/v1/comma/provider-links", "{\"data\":[]}"),
+    ("/v1/comma/workspaces/ws_1/task-request-own", "{\"mode\":\"review\"}"),
+  ]
+  for p in parts {
+    if !p.0.contains("cursor=") {
+      let _ = host.respond("GET", p.0, 200, p.1)
+    }
+  }
+}
+
 // (signed in as Ana in ws_1, People on and opened)
 fn pg_people() -> PgRun {
   let host = comma_core::FakeHost::new(test_info())
@@ -95,6 +113,7 @@ test "people together: People checked and an address go as people and emails; th
   let m = r.b.model
   debug_assert(r.host.respond("GET", pg_grants, 200, "[" + pg_grant("g1", "u_a", "Ann") + "," + pg_grant("g2", "u_b", "Bo") + "]"), "grants read")
   debug_assert(r.host.respond("GET", pg_targets, 200, "{\"data\":[]}"), "targets read")
+  page_rest_of(r.host)
   (r.settle)()
   let people = fn(a : comma_app_state::PeopleAct) {
     r.b.act(comma_app_state::AppAction::People(a))
@@ -129,6 +148,7 @@ test "people request: a person's first workspace that takes no request gives way
   let m = r.b.model
   debug_assert(r.host.respond("GET", pg_grants, 200, "[]"), "grants read")
   debug_assert(r.host.respond("GET", pg_targets, 200, "{\"data\":[" + pg_target("g_full", "u_a", "Ann", "Ann Home", 20, 20) + "," + pg_target("g_open", "u_a", "Ann", "Ann Lab", 3, 20) + "]}"), "targets read")
+  page_rest_of(r.host)
   (r.settle)()
   let ps = comma_app::people_of(m)
   debug_assert(ps.length() == 1 && ps[0].receives == "g_open", "the open one")
@@ -141,6 +161,7 @@ test "people read failed: the grants refused leave no list of targets alone; Ret
   let m = r.b.model
   debug_assert(r.host.respond("GET", pg_targets, 200, "{\"data\":[" + pg_target("g_t", "u_a", "Ann", "Ann Home", 0, 20) + "]}"), "targets read")
   debug_assert(r.host.respond("GET", pg_grants, 500, "{\"error\":\"internal\"}"), "grants refused")
+  page_rest_of(r.host)
   (r.settle)()
   let f = signals::untracked(fn() { m.settings_feed.get() })
   debug_assert(f.people is None && f.people_failed != "", "failed, no partial list")
@@ -148,7 +169,12 @@ test "people read failed: the grants refused leave no list of targets alone; Ret
   let targets_before = pg_asked(r, "GET", pg_targets)
   pg_do(r, comma_app_state::SettingsCmd::OpenArea("people"))
   debug_assert(pg_asked(r, "GET", pg_grants) == grants_before + 1 && pg_asked(r, "GET", pg_targets) == targets_before + 1, "both read again")
-  debug_assert(signals::untracked(fn() { m.settings_feed.get().people_failed }) == "", "reading again, the failure not said meanwhile")
+  // (the page says its failure until a read of it answers, task-requests.ts `error`; before: cleared as Retry asked)
+  debug_assert(signals::untracked(fn() { m.settings_feed.get().people_failed }) != "", "said until the page is read")
+  debug_assert(r.host.respond("GET", pg_grants, 200, "[]"), "grants read")
+  page_rest_of(r.host)
+  (r.settle)()
+  debug_assert(signals::untracked(fn() { m.settings_feed.get().people_failed }) == "", "read, the failure gone")
 }
 
 test "people tasks: the requests either side sent and the Tasks together others host are read with People" {
@@ -157,6 +183,7 @@ test "people tasks: the requests either side sent and the Tasks together others 
   debug_assert(r.host.has_request("GET", "/v1/comma/sent-task-requests?workspace_id=ws_1"), "sent")
   debug_assert(r.host.respond("GET", "/v1/comma/collaborations?workspace_id=ws_1", 200, "{\"data\":[{\"id\":\"c1\",\"status\":\"active\",\"title\":\"Offsite\",\"task\":{\"id\":\"t_c\",\"group_id\":\"g_h\",\"workspace_id\":\"ws_h\"},\"host\":{\"id\":\"u_h\",\"name\":\"Hal\",\"email\":null},\"members\":[{\"person\":{\"id\":\"u_a\",\"name\":\"Ann\",\"email\":null},\"status\":\"active\"},{\"person\":{\"id\":\"u_1\",\"name\":\"Ana\",\"email\":null},\"status\":\"active\"}],\"member_count\":2,\"invited_at\":1719990000}]}"), "collaborations")
   debug_assert(r.host.respond("GET", "/v1/comma/workspaces/ws_1/task-requests?status=all", 200, "{\"data\":[{\"id\":\"rq1\",\"grant_id\":\"g1\",\"sender\":{\"id\":\"u_a\",\"name\":\"Ann\",\"email\":null},\"title\":\"Check the deck\",\"content\":\"Please\",\"status\":\"pending\",\"task\":null,\"created_at\":1719990000,\"decline_reason\":null}],\"next_cursor\":null}"), "received read")
+  page_rest_of(r.host)
   (r.settle)()
   let m = r.b.model
   let sf = signals::untracked(fn() { m.settings_feed.get() })
@@ -175,4 +202,92 @@ test "people tasks: the requests either side sent and the Tasks together others 
     }
   }
   debug_assert(opened_member_route, "opening member collaboration resolves group from collabs and reads its member chat route")
+}
+
+// (a view of another workspace (the forward dialog) holds that workspace's Requests page beside the sidebar's current
+// one: each page read and published on its own, by its `prefer`; a view reads its own; the people None until read)
+test "requests pages: a view of another workspace watches its page; each page shows to its own view; let go, it is still kept a minute" {
+  let host = comma_core::FakeHost::new(test_info())
+  let core_signals = comma_core::CoreSignals::new(host.core)
+  let ports = BridgePorts::{
+    core: host.core,
+    signals: core_signals,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      host.cmd(c)
+      let _ = core_signals.apply(host.core)
+    },
+    open_url: fn(_u : String) { () },
+    platform: comma_app_state::Platform::Linux,
+    traffic_lights: false,
+  }
+  let b = Bridge::new(ports)
+  let settle = fn() {
+    let _ = core_signals.apply(host.core)
+    b.sync()
+  }
+  host.start()
+  settle()
+  b.act(comma_app_state::AppAction::TypeEmail("ana@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  let _ = host.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_1\",\"expires_in\":600}")
+  settle()
+  b.act(comma_app_state::AppAction::TypeCode("123456"))
+  let _ = host.respond("POST", "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_1\",\"token\":\"tok_1\",\"user\":{\"id\":\"u_1\",\"email\":\"ana@example.com\"}}")
+  settle()
+  let _ = host.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u_1\",\"email\":\"ana@example.com\",\"name\":\"Ana\"}")
+  let _ = host.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"id\":\"ws_1\",\"group_id\":\"g_1\",\"name\":\"W\",\"status\":\"ready\"},{\"id\":\"ws_2\",\"group_id\":\"g_2\",\"name\":\"Lab\",\"status\":\"ready\"}]}")
+  let _ = host.respond("POST", "/v1/comma/me/bootstrap", 200, "{\"status\":\"ready\",\"workspace\":{\"id\":\"ws_1\",\"group_id\":\"g_1\",\"name\":\"W\"}}")
+  settle()
+  let m = b.model
+  // (the sidebar's page of the current workspace is read)
+  page_rest_of(host)
+  settle()
+  debug_assert(match signals::untracked(fn() { m.requests_page("") }) { Some(p) => p.workspace == Some("ws_1") && p.people == Some([]); None => false }, "the current workspace's page, read: nobody")
+  // (a view of ws_2 watches its page: None until its read answers)
+  b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::RequestsWatch("ws_2"))))
+  settle()
+  debug_assert(signals::untracked(fn() { m.requests_page("ws_2") }) is None, "not read yet")
+  debug_assert(host.respond("GET", "/v1/comma/workspaces/ws_2/task-request-grants", 200, "[" + pg_grant("g1", "u_a", "Ann") + "]"), "ws_2's grants")
+  let ws2 = [
+    ("/v1/comma/workspaces/ws_2/task-requests?status=all", "{\"data\":[]}"),
+    ("/v1/comma/task-request-targets?workspace_id=ws_2", "{\"data\":[]}"),
+    ("/v1/comma/sent-task-requests?workspace_id=ws_2", "{\"data\":[]}"),
+    ("/v1/comma/provider-links", "{\"data\":[]}"),
+    ("/v1/comma/workspaces/ws_2/task-request-own", "{\"mode\":\"review\"}"),
+  ]
+  for p in ws2 {
+    debug_assert(host.respond("GET", p.0, 200, p.1), p.0)
+  }
+  settle()
+  match signals::untracked(fn() { m.requests_page("ws_2") }) {
+    Some(p) => debug_assert(p.workspace == Some("ws_2") && match p.people { Some(ps) => ps.length() == 1 && ps[0].id == "u_a" && !ps[0].blocked; None => false }, "ws_2's page: Ann")
+    None => debug_assert(false, "ws_2's page shown")
+  }
+  debug_assert(match signals::untracked(fn() { m.requests_page("") }) { Some(p) => p.people == Some([]); None => false } && signals::untracked(fn() { m.settings_feed.get().people }) == Some([]), "the current workspace's page and People unchanged")
+  // (the view gone: its page kept a minute, then let go)
+  b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::RequestsUnwatch("ws_2"))))
+  settle()
+  debug_assert(signals::untracked(fn() { m.requests_page("ws_2") }) is Some(_), "kept within the minute")
+  host.advance(61000L)
+  settle()
+  debug_assert(signals::untracked(fn() { m.requests_page("ws_2") }) is None, "let go")
+}
+
+// (Settings › Requests is one more view of the sidebar's page; its error row's Retry reads at once and counts no view)
+test "requests pages: Settings › Requests counts one view while shown; its Retry reads again at once; leaving it gives the count back" {
+  let r = pg_people()
+  let m = r.b.model
+  debug_assert(r.host.respond("GET", pg_grants, 503, "{\"error\":{\"code\":\"unavailable\"}}"), "the page's grants refused")
+  page_rest_of(r.host)
+  (r.settle)()
+  debug_assert(r.host.core.requests_views("") == 1, "the sidebar's view")
+  r.b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::TaskRequests))
+  (r.settle)()
+  debug_assert(r.host.core.requests_views("") == 2 && signals::untracked(fn() { m.settings_feed.get().people_failed }) != "", "Settings counted; the failure said")
+  let before = pg_asked(r, "GET", pg_grants)
+  pg_do(r, comma_app_state::SettingsCmd::OpenArea("task_requests"))
+  debug_assert(pg_asked(r, "GET", pg_grants) == before + 1 && r.host.core.requests_views("") == 2, "Retry: read at once, no view added")
+  r.b.act(comma_app_state::AppAction::CloseSettings)
+  (r.settle)()
+  debug_assert(r.host.core.requests_views("") == 1, "Settings left: the sidebar's view only")
 }

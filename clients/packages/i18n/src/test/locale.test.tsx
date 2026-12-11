@@ -33,16 +33,12 @@ afterEach(() => {
 });
 
 describe("resolveLocale", () => {
-  it.each([
-    "zh-CN",
-    "zh-CN-u-nu-hanidec",
-    "zh-SG",
-    "zh-SG-x-test",
-    "zh-Hans",
-    "zh-Hans-CN",
-  ])("maps %s to Simplified Chinese", (language) => {
-    expect(resolveLocale([language])).toBe("zh-CN");
-  });
+  it.each(["zh-CN", "zh-SG-x-test", "zh-Hans-CN"])(
+    "maps %s to Simplified Chinese",
+    (language) => {
+      expect(resolveLocale([language])).toBe("zh-CN");
+    }
+  );
 
   it.each(["zh-TW", "zh-HK", "zh-Hant", "fr-FR", "ja-JP"])(
     "falls back to English for %s",

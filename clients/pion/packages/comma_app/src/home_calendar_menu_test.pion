@@ -1,0 +1,82 @@
+// Home's Connect calendar for meetings (HomeDailyReminders.test.tsx "offers the calendars at the connect button, and
+// installs the one picked in the workspace", "writes to support from the mail app, from a template, when the mailbox is
+// not listed"): in a workspace the button opens the calendars today's meetings are read from, each starting its plugin's
+// install as Plugins' Add does, and a mail to support under a separator; with no workspace it opens Plugins.
+
+// (Home with the briefing reading Linear only (no calendar among its apps, no meetings), in workspace `w` or none)
+fn hc_page(m : comma_app_state::AppModel, workspace~ : Bool = true) -> ui::Tester {
+  if workspace {
+    m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded([comma_app_state::WorkspaceRef::{ id: "w", name: "Acme", kind: "standard", org_name: "", icon_hash: "", status: "", org_status: None }], "w")))
+  }
+  let t = fr_page(m)
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(comma_app_state::RoutinesFeed::{ ..fr_feed([]), sources: [comma_app_state::RoutineSource::named("Linear")] }))
+  t.run_for(400.0)
+  t
+}
+
+// (the menu's item holding `label`, pressed where it is)
+fn hc_pick(t : ui::Tester, label : String) -> Unit {
+  let (x, y, w, h) = t.get(view::Role::MenuItem, has=label).rect
+  t.tap(x + w / 2.0, y + h / 2.0)
+}
+
+fn hc_items(t : ui::Tester) -> Array[String] {
+  let out : Array[String] = []
+  for n in t.all(view::Role::MenuItem) {
+    out.push(n.label)
+  }
+  out
+}
+
+test "Home calendar: the connect button offers the calendars, and installs the one picked in the workspace" {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let fx = effects_of(m)
+  let t = hc_page(m)
+  fr_press(t, msg("home_daily_meetings_connect"))
+  debug_assert(t.query(view::Role::Menu, label=msg("home_daily_meetings_connect")) is Some(_), "the menu named as its button")
+  debug_assert(hc_items(t) == [msg("home_daily_calendar_google"), msg("home_daily_calendar_outlook"), msg("home_daily_calendar_other")], "Google Calendar, Outlook, Don't see your mailbox?: " + hc_items(t).join(" | "))
+  hc_pick(t, msg("home_daily_calendar_outlook"))
+  t.run_for(300.0)
+  fr_press(t, msg("home_daily_meetings_connect"))
+  hc_pick(t, msg("home_daily_calendar_google"))
+  t.run_for(300.0)
+  let installs : Array[String] = []
+  for e in fx {
+    match e {
+      comma_app_state::Effect::InstallPlugin(id, _, ws) => installs.push(id + "@" + ws)
+      _ => ()
+    }
+  }
+  debug_assert(installs == ["outlook@w", "google@w"], "installed as picked, in the workspace it was picked in: " + installs.join(","))
+  debug_assert(m.route.get() == comma_app_state::Route::Home, "Plugins not opened")
+  t.dispose()
+}
+
+test "Home calendar: Don't see your mailbox? writes to support from the mail app, from a template" {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let fx = effects_of(m)
+  let t = hc_page(m)
+  fr_press(t, msg("home_daily_meetings_connect"))
+  hc_pick(t, msg("home_daily_calendar_other"))
+  t.run_for(300.0)
+  let opened : Array[String] = []
+  for e in fx {
+    match e {
+      comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::OpenUrl(u)) => opened.push(u)
+      _ => ()
+    }
+  }
+  debug_assert(opened.length() == 1, "one link opened: " + opened.join(" "))
+  let url = opened[0]
+  debug_assert(url.starts_with("mailto:support@cue.surf?subject=" + uri_component("Please support my mailbox in Comma") + "&body="), "to support, the subject: " + url)
+  debug_assert(url.contains(uri_component("Mailbox or calendar I use")), "the body's template: " + url)
+  t.dispose()
+}
+
+test "Home calendar: with no workspace the connect button opens Plugins" {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let t = hc_page(m, workspace=false)
+  fr_press(t, msg("home_daily_meetings_connect"))
+  debug_assert(m.route.get() == comma_app_state::Route::Place(comma_app_state::Nav::Plugins) && t.query(view::Role::Menu) is None, "Plugins, no menu")
+  t.dispose()
+}

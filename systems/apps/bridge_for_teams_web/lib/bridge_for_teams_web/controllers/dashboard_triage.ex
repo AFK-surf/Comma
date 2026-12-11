@@ -291,6 +291,13 @@ defmodule BridgeForTeamsWeb.DashboardTriage do
        gettext("An approved channel is required before Triage authority can be provisioned."),
        %{}}
 
+  defp switch_error(:ai_colleague),
+    do:
+      {:error, 409, "ai_colleague",
+       gettext(
+         "Slack Triage does not watch an AI colleague's channels. They are watched once this organization moves to group triage."
+       ), %{}}
+
   defp switch_error(:tenant_not_ready),
     do:
       {:error, 409, "tenant_not_ready",

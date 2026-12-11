@@ -294,12 +294,9 @@ export function processingDescription(item: {
 
 // ---- Retained context and follow-ups ----
 
+// An entry that was not retained waits for nobody: it is quiet, not a warning.
 export function contextTone(entry: BftTriageContext): Tone {
-  return entry.state === "proposed"
-    ? "warn"
-    : entry.kind === "follow_up"
-      ? undefined
-      : "ok";
+  return entry.state === "proposed" || entry.kind === "follow_up" ? undefined : "ok";
 }
 
 export const contextKindLabel = (entry: { kind: string | null }) =>

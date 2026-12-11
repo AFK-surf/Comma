@@ -5,8 +5,7 @@ defmodule SalixAgent.Stations do
   A station is a user machine that runs the Comma station service and is
   enrolled in a Comma workspace (the Station concept in
   `docs/architecture/DOMAIN_CONCEPTS.md`). Salix reaches its device tools
-  through the Comma station gateway (`systems/gateway/comma-station-gateway`),
-  which speaks the `comma/tools/1` iroh protocol. Agent tools address a station as a device
+  through the station's presence socket. Agent tools address a station as a device
   target with `device_id` `"station:<station id>"`; see
   `SalixAgent.Stations.Env` and `SalixAgent.Tools.Stations`.
 

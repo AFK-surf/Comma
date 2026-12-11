@@ -38,13 +38,16 @@ defmodule SalixIM.PrivacyCftRouterTest do
     """
     import Plug.Conn
 
-    def init(test_pid), do: test_pid
+    def init(opts), do: opts
 
-    def call(conn, test_pid) do
+    def call(conn, _opts) do
       {:ok, raw, conn} = read_body(conn)
       body = if raw == "", do: %{}, else: Jason.decode!(raw)
       ["open-apis" | path] = conn.path_info
-      SystemsRuntime.Proc.send(test_pid, {:open_api, conn.method, path, body})
+
+      if test_pid = SystemsRuntime.PersistentTerm.get({__MODULE__, :test_pid}, nil) do
+        SystemsRuntime.Proc.send(test_pid, {:open_api, conn.method, path, body})
+      end
 
       {status, data} =
         case {conn.method, path} do
@@ -53,7 +56,7 @@ defmodule SalixIM.PrivacyCftRouterTest do
 
           {"GET", ["im", "v1", "chats", "oc_privacy_a"]} ->
             # A test may turn chat A external, or make it unreadable, later.
-            case SystemsRuntime.get_env(:salix_im, :privacy_test_chat_a, :internal) do
+            case SystemsRuntime.PersistentTerm.get({__MODULE__, :chat_a}, :internal) do
               :internal ->
                 {200,
                  %{"code" => 0, "data" => %{"chat_id" => "oc_privacy_a", "external" => false}}}
@@ -138,7 +141,15 @@ defmodule SalixIM.PrivacyCftRouterTest do
       SystemsRuntime.get_env(:salix_im, :lark_api_base_url)
     }
 
-    api_base = BanditServer.serve!(API, SystemsRuntime.Proc.self()) <> "/open-apis"
+    SystemsRuntime.PersistentTerm.put({API, :test_pid}, SystemsRuntime.Proc.self())
+    SystemsRuntime.PersistentTerm.put({API, :chat_a}, :internal)
+
+    on_exit(fn ->
+      SystemsRuntime.PersistentTerm.erase({API, :test_pid})
+      SystemsRuntime.PersistentTerm.erase({API, :chat_a})
+    end)
+
+    api_base = BanditServer.serve_shared_plug!(API) <> "/open-apis"
     SystemsRuntime.put_env(:salix_im, :feishu_api_base_url, api_base)
     SystemsRuntime.put_env(:salix_im, :lark_api_base_url, api_base)
     SalixIM.Provider.Feishu.API.reset_token_cache()
@@ -157,7 +168,7 @@ defmodule SalixIM.PrivacyCftRouterTest do
         do: SystemsRuntime.Test.put_env(:salix_im, key, value)
 
     Repo.query!(
-      "TRUNCATE lark_suite_triage_sources, lark_suite_triage_chats, lark_suite_triage_batches"
+      "WITH _b AS (DELETE FROM lark_suite_triage_batches), _c AS (DELETE FROM lark_suite_triage_chats) DELETE FROM lark_suite_triage_sources"
     )
 
     on_exit(fn ->
@@ -749,12 +760,12 @@ defmodule SalixIM.PrivacyCftRouterTest do
       assert {:ok, %{"external" => false} = internal} = binding(connect, @chat_a)
 
       # A failed read keeps the last answer.
-      SystemsRuntime.Test.put_env(:salix_im, :privacy_test_chat_a, :unreadable)
+      SystemsRuntime.PersistentTerm.put({API, :chat_a}, :unreadable)
       assert {:ok, _} = socket(provider, connect, mention("om_e2", @chat_a, "still internal"))
       assert {:ok, %{"external" => false, "nonce" => nonce}} = binding(connect, @chat_a)
       assert nonce == internal["nonce"]
 
-      SystemsRuntime.Test.put_env(:salix_im, :privacy_test_chat_a, :external)
+      SystemsRuntime.PersistentTerm.put({API, :chat_a}, :external)
       assert {:ok, _} = socket(provider, connect, mention("om_e3", @chat_a, "now external"))
       assert {:ok, %{"external" => true} = external} = binding(connect, @chat_a)
       assert external["worker_agent_id"] != internal["worker_agent_id"]

@@ -2957,7 +2957,7 @@ defmodule SalixIM.ProviderTest do
              })
 
     start_supervised!(MockProviderRuntime)
-    base_url = BanditServer.serve!(MockProviderRuntime)
+    base_url = BanditServer.serve_shared!(MockProviderRuntime)
     prev = SystemsRuntime.get_env(:salix_im, :feishu_api_base_url)
     SystemsRuntime.put_env(:salix_im, :feishu_api_base_url, "#{base_url}/open-apis")
     on_exit(fn -> restore(:salix_im, :feishu_api_base_url, prev) end)
@@ -7681,7 +7681,7 @@ defmodule SalixIM.ProviderTest do
     setup %{tenant: tenant, group_id: group_id} do
       SalixIM.Provider.Feishu.API.reset_token_cache()
       start_supervised!(MockProviderRuntime)
-      base_url = BanditServer.serve!(MockProviderRuntime)
+      base_url = BanditServer.serve_shared!(MockProviderRuntime)
       prev = SystemsRuntime.get_env(:salix_im, :telegram_api_base_url)
       SystemsRuntime.put_env(:salix_im, :telegram_api_base_url, "#{base_url}")
       on_exit(fn -> restore(:salix_im, :telegram_api_base_url, prev) end)
@@ -7850,7 +7850,7 @@ defmodule SalixIM.ProviderTest do
     setup %{tenant: tenant, group_id: group_id} do
       SalixIM.Provider.Feishu.API.reset_token_cache()
       start_supervised!(MockProviderRuntime)
-      base_url = BanditServer.serve!(MockProviderRuntime)
+      base_url = BanditServer.serve_shared!(MockProviderRuntime)
       prev = SystemsRuntime.get_env(:salix_im, :telegram_api_base_url)
       SystemsRuntime.put_env(:salix_im, :telegram_api_base_url, "#{base_url}")
       on_exit(fn -> restore(:salix_im, :telegram_api_base_url, prev) end)
@@ -7974,7 +7974,7 @@ defmodule SalixIM.ProviderTest do
   describe "call_api/4 feishu media" do
     setup %{tenant: tenant, group_id: group_id} do
       start_supervised!(MockProviderRuntime)
-      base_url = BanditServer.serve!(MockProviderRuntime)
+      base_url = BanditServer.serve_shared!(MockProviderRuntime)
       prev = SystemsRuntime.get_env(:salix_im, :feishu_api_base_url)
 
       SystemsRuntime.put_env(
@@ -8002,7 +8002,9 @@ defmodule SalixIM.ProviderTest do
       SystemsRuntime.put_env(:salix_im, :feishu_message_mirror_mod, FeishuMirrorFake)
       on_exit(fn -> restore(:salix_im, :feishu_message_mirror_mod, previous) end)
 
-      SalixStore.Repo.query!("TRUNCATE feishu_mirror_outbox, feishu_mirror_containers")
+      SalixStore.Repo.query!(
+        "WITH _o AS (DELETE FROM feishu_mirror_outbox) DELETE FROM feishu_mirror_containers"
+      )
 
       {:ok, connect} =
         SalixIM.ProviderConnects.get_active_connect_by_id(group_id, connect_id, "feishu")
@@ -8094,7 +8096,9 @@ defmodule SalixIM.ProviderTest do
       group_id: group_id,
       feishu_connect_id: connect_id
     } do
-      SalixStore.Repo.query!("TRUNCATE feishu_mirror_outbox, feishu_mirror_containers")
+      SalixStore.Repo.query!(
+        "WITH _o AS (DELETE FROM feishu_mirror_outbox) DELETE FROM feishu_mirror_containers"
+      )
 
       {:ok, connect} =
         SalixIM.ProviderConnects.get_active_connect_by_id(group_id, connect_id, "feishu")
@@ -8173,7 +8177,9 @@ defmodule SalixIM.ProviderTest do
 
     test "a compact Feishu read gives metadata only, at most 30 a page, and claims no edits from the mirror",
          %{agent_id: agent_id, group_id: group_id, feishu_connect_id: connect_id} do
-      SalixStore.Repo.query!("TRUNCATE feishu_mirror_outbox, feishu_mirror_containers")
+      SalixStore.Repo.query!(
+        "WITH _o AS (DELETE FROM feishu_mirror_outbox) DELETE FROM feishu_mirror_containers"
+      )
 
       {:ok, connect} =
         SalixIM.ProviderConnects.get_active_connect_by_id(group_id, connect_id, "feishu")
@@ -8318,7 +8324,9 @@ defmodule SalixIM.ProviderTest do
       group_id: group_id,
       feishu_connect_id: connect_id
     } do
-      SalixStore.Repo.query!("TRUNCATE feishu_mirror_outbox, feishu_mirror_containers")
+      SalixStore.Repo.query!(
+        "WITH _o AS (DELETE FROM feishu_mirror_outbox) DELETE FROM feishu_mirror_containers"
+      )
 
       {:ok, connect} =
         SalixIM.ProviderConnects.get_active_connect_by_id(group_id, connect_id, "feishu")
@@ -15047,7 +15055,7 @@ defmodule SalixIM.ProviderTest do
     test "sends adapted Markdown through the selected WeChat connect and stored context",
          %{tenant: tenant, group_id: group_id, agent_id: agent_id} do
       start_supervised!(MockProviderRuntime)
-      base_url = BanditServer.serve!(MockProviderRuntime)
+      base_url = BanditServer.serve_shared!(MockProviderRuntime)
 
       seed_connect(group_id, "wx1", "wechat", %{
         "tenant_id" => tenant,
@@ -15102,7 +15110,7 @@ defmodule SalixIM.ProviderTest do
     test "reply media only reads agent VFS paths and sends through ClawBot media upload",
          %{tenant: tenant, group_id: group_id, agent_id: agent_id} do
       start_supervised!(MockProviderRuntime)
-      base_url = BanditServer.serve!(MockProviderRuntime)
+      base_url = BanditServer.serve_shared!(MockProviderRuntime)
 
       seed_connect(group_id, "wx-media", "wechat", %{
         "tenant_id" => tenant,
@@ -15967,7 +15975,7 @@ defmodule SalixIM.ProviderTest do
     end)
 
     start_supervised!(MockProviderRuntime)
-    base_url = BanditServer.serve!(MockProviderRuntime)
+    base_url = BanditServer.serve_shared!(MockProviderRuntime)
     SystemsRuntime.put_env(:salix_im, :feishu_api_base_url, "#{base_url}/open-apis")
 
     {:ok, worker} =
@@ -16701,9 +16709,15 @@ defmodule SalixIM.ProviderTest do
 
     raw = Jason.encode!(envelope)
 
+    {:ok, _} =
+      SalixStore.CasRecord.update(
+        SalixStore.Keys.ctl_group(group_id),
+        &Map.delete(&1, "router_agent_id")
+      )
+
     assert {:error, _} =
              SalixIM.ProviderHTTP.handle_feishu_event(
-               Map.put(connect, "group_id", "grp_does_not_exist"),
+               connect,
                envelope,
                [],
                raw
@@ -19099,7 +19113,7 @@ defmodule SalixIM.ProviderTest do
     SalixAgent.LLM.Mock.script([{:final, "ack"}])
 
     start_supervised!(MockProviderRuntime)
-    base_url = BanditServer.serve!(MockProviderRuntime)
+    base_url = BanditServer.serve_shared!(MockProviderRuntime)
     previous_base = SystemsRuntime.get_env(:salix_im, :feishu_api_base_url)
     SystemsRuntime.put_env(:salix_im, :feishu_api_base_url, "#{base_url}/open-apis")
     on_exit(fn -> restore(:salix_im, :feishu_api_base_url, previous_base) end)
@@ -19240,7 +19254,7 @@ defmodule SalixIM.ProviderTest do
 
     start_supervised!(MockProviderRuntime)
     enable_lark_suite_progress_card()
-    base_url = BanditServer.serve!(MockProviderRuntime)
+    base_url = BanditServer.serve_shared!(MockProviderRuntime)
     previous_base = SystemsRuntime.get_env(:salix_im, :feishu_api_base_url)
     SystemsRuntime.put_env(:salix_im, :feishu_api_base_url, "#{base_url}/open-apis")
     on_exit(fn -> restore(:salix_im, :feishu_api_base_url, previous_base) end)
@@ -19339,7 +19353,7 @@ defmodule SalixIM.ProviderTest do
     SalixAgent.LLM.Mock.script([{:final, "ack"}])
 
     start_supervised!(MockProviderRuntime)
-    base_url = BanditServer.serve!(MockProviderRuntime)
+    base_url = BanditServer.serve_shared!(MockProviderRuntime)
     previous_base = SystemsRuntime.get_env(:salix_im, :feishu_api_base_url)
     SystemsRuntime.put_env(:salix_im, :feishu_api_base_url, "#{base_url}/open-apis")
     on_exit(fn -> restore(:salix_im, :feishu_api_base_url, previous_base) end)
@@ -19518,7 +19532,7 @@ defmodule SalixIM.ProviderTest do
          agent_id: agent_id
        } do
     start_supervised!(MockProviderRuntime)
-    base_url = BanditServer.serve!(MockProviderRuntime)
+    base_url = BanditServer.serve_shared!(MockProviderRuntime)
     previous_base = SystemsRuntime.get_env(:salix_im, :feishu_api_base_url)
     SystemsRuntime.put_env(:salix_im, :feishu_api_base_url, "#{base_url}/open-apis")
     on_exit(fn -> restore(:salix_im, :feishu_api_base_url, previous_base) end)
@@ -19616,7 +19630,7 @@ defmodule SalixIM.ProviderTest do
     agent_id: old_router_id
   } do
     start_supervised!(MockProviderRuntime)
-    base_url = BanditServer.serve!(MockProviderRuntime)
+    base_url = BanditServer.serve_shared!(MockProviderRuntime)
     previous_base = SystemsRuntime.get_env(:salix_im, :feishu_api_base_url)
     SystemsRuntime.put_env(:salix_im, :feishu_api_base_url, "#{base_url}/open-apis")
     on_exit(fn -> restore(:salix_im, :feishu_api_base_url, previous_base) end)
@@ -19701,7 +19715,7 @@ defmodule SalixIM.ProviderTest do
     agent_id: agent_id
   } do
     start_supervised!(MockProviderRuntime)
-    base_url = BanditServer.serve!(MockProviderRuntime)
+    base_url = BanditServer.serve_shared!(MockProviderRuntime)
     previous_base = SystemsRuntime.get_env(:salix_im, :feishu_api_base_url)
     SystemsRuntime.put_env(:salix_im, :feishu_api_base_url, "#{base_url}/open-apis")
     on_exit(fn -> restore(:salix_im, :feishu_api_base_url, previous_base) end)
@@ -19843,7 +19857,7 @@ defmodule SalixIM.ProviderTest do
     start_supervised!(MockProviderRuntime)
     start_supervised!(MockComposioClient)
 
-    base_url = BanditServer.serve!(MockProviderRuntime)
+    base_url = BanditServer.serve_shared!(MockProviderRuntime)
     previous_base = SystemsRuntime.get_env(:salix_im, :feishu_api_base_url)
     previous_store = SystemsRuntime.get_env(:salix_agent, :composio_store_mod)
     previous_client = SystemsRuntime.get_env(:salix_agent, :composio_client_mod)
@@ -20016,7 +20030,7 @@ defmodule SalixIM.ProviderTest do
        } do
     SalixAgent.LLM.Mock.script([{:final, "ack"}])
     start_supervised!(MockProviderRuntime)
-    base_url = BanditServer.serve!(MockProviderRuntime)
+    base_url = BanditServer.serve_shared!(MockProviderRuntime)
     previous_base = SystemsRuntime.get_env(:salix_im, :feishu_api_base_url)
     SystemsRuntime.put_env(:salix_im, :feishu_api_base_url, "#{base_url}/open-apis")
     on_exit(fn -> restore(:salix_im, :feishu_api_base_url, previous_base) end)
@@ -20088,7 +20102,7 @@ defmodule SalixIM.ProviderTest do
     SalixAgent.LLM.Mock.script([{:final, "ack"}])
 
     start_supervised!(MockProviderRuntime)
-    base_url = BanditServer.serve!(MockProviderRuntime)
+    base_url = BanditServer.serve_shared!(MockProviderRuntime)
     previous_base = SystemsRuntime.get_env(:salix_im, :feishu_api_base_url)
     SystemsRuntime.put_env(:salix_im, :feishu_api_base_url, "#{base_url}/open-apis")
     on_exit(fn -> restore(:salix_im, :feishu_api_base_url, previous_base) end)
@@ -20198,7 +20212,7 @@ defmodule SalixIM.ProviderTest do
 
     start_supervised!(MockProviderRuntime)
     enable_lark_suite_progress_card()
-    base_url = BanditServer.serve!(MockProviderRuntime)
+    base_url = BanditServer.serve_shared!(MockProviderRuntime)
     previous_base = SystemsRuntime.get_env(:salix_im, :feishu_api_base_url)
     SystemsRuntime.put_env(:salix_im, :feishu_api_base_url, "#{base_url}/open-apis")
     on_exit(fn -> restore(:salix_im, :feishu_api_base_url, previous_base) end)
@@ -20530,7 +20544,7 @@ defmodule SalixIM.ProviderTest do
   describe "Telegram allowed chats" do
     setup do
       start_supervised!(MockProviderRuntime)
-      base_url = BanditServer.serve!(MockProviderRuntime)
+      base_url = BanditServer.serve_shared!(MockProviderRuntime)
       prev = SystemsRuntime.get_env(:salix_im, :telegram_api_base_url)
       SystemsRuntime.put_env(:salix_im, :telegram_api_base_url, "#{base_url}")
       on_exit(fn -> restore(:salix_im, :telegram_api_base_url, prev) end)
@@ -20996,7 +21010,7 @@ defmodule SalixIM.ProviderTest do
        %{tenant: tenant, group_id: group_id, agent_id: agent_id} do
     SalixAgent.LLM.Mock.script([{:final, "ack"}])
     start_supervised!(MockProviderRuntime)
-    base_url = BanditServer.serve!(MockProviderRuntime)
+    base_url = BanditServer.serve_shared!(MockProviderRuntime)
     prev = SystemsRuntime.get_env(:salix_im, :telegram_api_base_url)
     SystemsRuntime.put_env(:salix_im, :telegram_api_base_url, "#{base_url}")
     on_exit(fn -> restore(:salix_im, :telegram_api_base_url, prev) end)
@@ -21082,7 +21096,7 @@ defmodule SalixIM.ProviderTest do
 
   test "Telegram runtime leaves a bot to the Pod already polling it", %{group_id: group_id} do
     start_supervised!(MockProviderRuntime)
-    base_url = BanditServer.serve!(MockProviderRuntime)
+    base_url = BanditServer.serve_shared!(MockProviderRuntime)
     prev = SystemsRuntime.get_env(:salix_im, :telegram_api_base_url)
     SystemsRuntime.put_env(:salix_im, :telegram_api_base_url, "#{base_url}")
     on_exit(fn -> restore(:salix_im, :telegram_api_base_url, prev) end)
@@ -21201,7 +21215,7 @@ defmodule SalixIM.ProviderTest do
 
   test "WeChat runtime does not advance cursor when message handling fails", %{tenant: tenant} do
     start_supervised!(MockProviderRuntime)
-    base_url = BanditServer.serve!(MockProviderRuntime)
+    base_url = BanditServer.serve_shared!(MockProviderRuntime)
 
     group_id = SalixStore.Ids.new_group_id(tenant)
     SalixAgent.TestSupport.create_control_group!(group_id, %{"name" => "No Router"})

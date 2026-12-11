@@ -13,9 +13,6 @@ defmodule CommaWeb.StationTools do
   (`station_unreachable`); a lost socket or the deadline after sending means
   the op may have run (`station_disconnected`, `timeout`). A call is never
   retried.
-
-  The gateway transport (`CommaWeb.Stations.Gateway`) remains for a later
-  switch back (`COMMA_STATION_TOOLS_TRANSPORT=gateway`).
   """
 
   alias SalixStore.Stations.Events

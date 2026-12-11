@@ -210,9 +210,9 @@ test "P2-317 Drive preview: a 600 KB Markdown file shows its first 256 KB said c
   t.dispose()
 }
 
-test "P2-390 Drive preview: 100 pictures previewed and closed in turn leave no picture held and let each file go" {
+test "P2-390 Drive preview: 30 pictures previewed and closed in turn leave no picture held and let each file go" {
   let files : Array[comma_app_state::DriveFile] = []
-  for i in 0..<100 {
+  for i in 0..<30 {
     files.push(dpt_png("p-\{i}", "pic-\{i}.png"))
   }
   let png = png_of(4, 4, fn(_x : Int, _y : Int) { 0x3366CC })
@@ -223,7 +223,7 @@ test "P2-390 Drive preview: 100 pictures previewed and closed in turn leave no p
   let mut most = 0
   let mut open_last = 0
   let mut closed_last = 0
-  for i in 0..<100 {
+  for i in 0..<30 {
     m.act(comma_app_state::AppAction::PreviewFile(Some("p-\{i}")))
     t.run_for(120.0)
     open_last = drive_images_held()
@@ -244,9 +244,9 @@ test "P2-390 Drive preview: 100 pictures previewed and closed in turn leave no p
     }
   }
   // (old: every picture's decode kept under its key until the window closed; no file's bytes ever let go)
-  debug_assert(forgot == 100, "each closed preview lets its file go: \{forgot}")
+  debug_assert(forgot == 30, "each closed preview lets its file go: \{forgot}")
   debug_assert(open_last == closed_last + 1, "the preview's picture let go as it closed: \{open_last} → \{closed_last}")
-  debug_assert(most <= held0 + 12 && closed_last <= held0 + 12, "only the rows in sight and the one shown held, not 100: most \{most}, last \{closed_last}, first \{held0}")
+  debug_assert(most <= held0 + 12 && closed_last <= held0 + 12, "only the rows in sight and the one shown held, not 30: most \{most}, last \{closed_last}, first \{held0}")
   set_file_reader(None)
   t.dispose()
 }

@@ -295,7 +295,11 @@ function buildQuickChatHost() {
 }
 
 function buildProactiveFileCardHost() {
-  run("swift", ["build", "-c", configuration], proactiveFileCardPackageDir);
+  run(
+    "swift",
+    ["build", "-c", configuration, "--product", proactiveFileCardBinaryName],
+    proactiveFileCardPackageDir
+  );
   mkdirSync(outputDir, { recursive: true });
   copyNativeFile(
     resolve(
@@ -509,7 +513,6 @@ function buildComputerUseHelper() {
           ...[
             "ComputerUseHost_CommaComputerUseDaemon.bundle",
             "ComputerUseHost_CUShared.bundle",
-            "ComputerUseHost_CUForeground.bundle",
             "PermissionFlow_PermissionFlow.bundle",
           ].map((name) => resolve(binDir, name)),
           resolve(

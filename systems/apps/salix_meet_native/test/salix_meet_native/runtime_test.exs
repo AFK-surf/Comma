@@ -18,12 +18,14 @@ defmodule SalixMeetNative.RuntimeTest do
 
     {:ok, runtime} =
       Runtime.start_link(
-        request: Map.merge(@request, Keyword.get(opts, :request, %{})),
-        deliver: deliver,
-        session_module: FakeSession,
-        empty_grace_ms: Keyword.get(opts, :grace, 60_000),
-        session: [test_pid: test],
-        fallback: Keyword.get(opts, :fallback)
+        [
+          request: Map.merge(@request, Keyword.get(opts, :request, %{})),
+          deliver: deliver,
+          session_module: FakeSession,
+          empty_grace_ms: Keyword.get(opts, :grace, 60_000),
+          session: [test_pid: test],
+          fallback: Keyword.get(opts, :fallback)
+        ] ++ Keyword.take(opts, [:alone_timeout_ms])
       )
 
     settle_receive({:fake_session, session, session_opts})
@@ -273,6 +275,42 @@ defmodule SalixMeetNative.RuntimeTest do
            } = delivered()
   end
 
+  test "giving up before admission reports a failed connection, not a lost one" do
+    {_runtime, session, _} = start()
+    FakeSession.emit(session, {:ended, {:gave_up, {:connection_failed, :ice}}})
+
+    assert %{"joiner_event" => %{"status" => "error"}} = delivered()
+
+    assert %{"status" => "failed", "error" => "The assistant could not connect to the meeting"} =
+             delivered()
+  end
+
+  test "giving up on Meet's refusal to register the device says Meet did not accept it" do
+    {_runtime, session, _} = start()
+    FakeSession.emit(session, {:ended, {:gave_up, {:device_register, 403, "denied"}}})
+
+    assert %{"joiner_event" => %{"status" => "error"}} = delivered()
+
+    assert %{
+             "status" => "failed",
+             "error" => "Google Meet did not accept the assistant's connection"
+           } = delivered()
+  end
+
+  test "giving up while the join service is unreachable says so" do
+    {_runtime, session, _} = start()
+
+    FakeSession.emit(
+      session,
+      {:ended, {:gave_up, {:native, {:token_factory_unreachable, :econnrefused}}}}
+    )
+
+    assert %{"joiner_event" => %{"status" => "error"}} = delivered()
+
+    assert %{"status" => "failed", "error" => "Could not reach the meeting join service"} =
+             delivered()
+  end
+
   test "a recording that cannot be stored is dropped so the transcript and status still land" do
     test = self()
 
@@ -320,9 +358,13 @@ defmodule SalixMeetNative.RuntimeTest do
       {:ended, {:token_factory, {:http, 502, "handoff", "meet-rejected", nil}}}
     )
 
-    assert %{"joiner_event" => %{"message" => message}} = delivered()
+    assert %{"joiner_event" => %{"message" => message, "reason_code" => "meet-rejected"}} =
+             delivered()
+
     assert message == "Google Meet refused to let the assistant join."
-    assert %{"status" => "failed", "error" => ^message} = delivered()
+
+    assert %{"status" => "failed", "error" => ^message, "reason_code" => "meet-rejected"} =
+             delivered()
   end
 
   test "a native join whose Google account cannot sign in joins once as a guest" do
@@ -420,13 +462,13 @@ defmodule SalixMeetNative.RuntimeTest do
   end
 
   test "a participant who joins before the alone timeout keeps the bot in the meeting" do
-    {_runtime, session, _} = start(grace: 200)
+    {_runtime, session, _} = start(grace: 200, alone_timeout_ms: 1_000)
     FakeSession.emit(session, {:status, {:self_device, "me"}})
     FakeSession.emit(session, {:status, %{self: "joined"}})
     assert %{"joiner_event" => %{"status" => "in_meeting"}} = delivered()
 
     FakeSession.emit(session, participant("a", "A", "joined"))
-    SystemsClock.run_for(700_000)
+    SystemsClock.run_for(1_500)
     refute_received {:fake_call, :leave}
   end
 

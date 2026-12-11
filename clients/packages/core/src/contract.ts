@@ -3569,6 +3569,12 @@ export interface WorkspacesValue {
    * list was read; a server that does not say lets it not.
    */
   canCreateTeamWorkspace?: boolean;
+  /**
+   * Whether the server offers this account Proactivity (the Proactivity feature flag): Settings › Proactivity and the
+   * desktop app's sensor, card and proposals. Present (true) only once a list this run of the core read says so, never
+   * from a stored copy; absent is off.
+   */
+  proactivityEnabled?: true;
 }
 
 export interface TeamWorkspaceInvitation {
@@ -4003,6 +4009,10 @@ export interface CatalogModel {
   context_tokens?: number | undefined;
   max_tokens?: number | undefined;
   routes: Record<string, { model: string; protocol: ModelProtocol }>;
+  /** Per plan, a route only a subscription account that lists the model among its `models` serves. */
+  listed_routes?:
+    | Record<string, { model: string; protocol: ModelProtocol }>
+    | undefined;
 }
 
 export interface ModelCatalog {
@@ -4300,7 +4310,10 @@ export interface ModelProfile {
   disabled: boolean;
   status: string;
   version: string;
-  /** Model ids a Custom endpoint serves, as it listed them when connected. */
+  /**
+   * Model ids the profile serves, as its source spells them: those a Custom endpoint listed when connected, or those
+   * a ChatGPT/Claude subscription last listed (hourly) for additive `listed_routes` discovery.
+   */
   models?: string[] | null | undefined;
   /** Model ids turned off for this profile; it serves none of them. */
   disabled_models?: string[] | undefined;

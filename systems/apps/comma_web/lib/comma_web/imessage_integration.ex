@@ -565,6 +565,10 @@ defmodule CommaWeb.IMessageIntegration do
           {:error, reason} when reason in [:not_found, :imessage_link_inconsistent] ->
             reply(message, "Reconnect iMessage in Comma Settings → Channels.")
 
+          # Taken and dropped on purpose (a paused AI colleague's intake).
+          {:error, {:ignored, _reason}} ->
+            :ok
+
           other ->
             other
         end

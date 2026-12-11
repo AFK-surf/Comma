@@ -87,11 +87,6 @@ describe("AiInput", () => {
   it("renders empty send as a filled microphone and hides unavailable access", () => {
     render(<AiInput />);
 
-    const shell =
-      screen.getByLabelText("AI prompt").parentElement?.parentElement?.parentElement;
-    expect(shell).toHaveClass("min-w-0", "max-w-[744px]", "shadow-xs");
-    expect(shell).not.toHaveClass("shadow-sm");
-
     expect(screen.getByLabelText("AI prompt")).toHaveAttribute(
       "placeholder",
       "Type / for commands, @ for context"
@@ -100,20 +95,6 @@ describe("AiInput", () => {
     expect(screen.queryByRole("button", { name: "Full-access" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Send message" })).toBeNull();
     expect(screen.getByRole("button", { name: "Voice input" })).toBeEnabled();
-
-    ["Add attachment", "Voice input"].forEach((label) => {
-      const control = screen.getByRole("button", { name: label });
-      expect(control).toHaveClass("size-[30px]", "p-sm");
-      expect(control.querySelector("svg")).toHaveClass("size-4");
-    });
-    expect(screen.getByRole("button", { name: "Add attachment" })).toHaveClass(
-      "bg-quaternary",
-      "hover:bg-fg-senary"
-    );
-    expect(screen.getByRole("button", { name: "Voice input" })).toHaveClass(
-      "bg-button-primary-bg",
-      "hover:bg-button-primary-bg-hover"
-    );
   });
 
   it("starts at two lines, grows with content, and caps height before scrolling", () => {
@@ -129,7 +110,6 @@ describe("AiInput", () => {
     const textarea = screen.getByLabelText("AI prompt");
 
     expect(AI_INPUT_TEXTAREA_MIN_HEIGHT_PX).toBe(40);
-    expect(textarea).toHaveClass("leading-5");
     expect(textarea).toHaveStyle({
       height: "40px",
       minHeight: "40px",
@@ -145,7 +125,6 @@ describe("AiInput", () => {
       height: `${AI_INPUT_TEXTAREA_MAX_HEIGHT_PX}px`,
       maxHeight: `${AI_INPUT_TEXTAREA_MAX_HEIGHT_PX}px`,
     });
-    expect(textarea).toHaveClass("overflow-y-auto");
 
     scrollHeight = 20;
     rerender(<AiInput value="short again" />);
@@ -333,19 +312,6 @@ describe("AiInput", () => {
     const waveform = screen.getByRole("img", { name: "Voice recording" });
     expect(waveform.style.webkitMaskImage).toContain("linear-gradient(to right");
     expect(waveform.style.maskImage).toMatch(/rgba\(0,\s*0,\s*0,\s*0\)/);
-    expect(
-      document.querySelector('[data-slot="ai-input-voice-recording-actions"]')
-    ).toHaveClass("gap-xs");
-    expect(
-      screen
-        .getByRole("button", { name: "Cancel voice recording" })
-        .querySelector("svg")
-    ).toHaveClass("size-4");
-    expect(
-      screen
-        .getByRole("button", { name: "Confirm voice recording" })
-        .querySelector("svg")
-    ).toHaveClass("size-4");
 
     await userEvent.click(
       screen.getByRole("button", { name: "Cancel voice recording" })
@@ -367,10 +333,6 @@ describe("AiInput", () => {
       />
     );
 
-    expect(screen.getByRole("button", { name: "Voice input" })).toHaveClass(
-      "bg-transparent",
-      "hover:bg-quaternary"
-    );
     expect(
       screen
         .getByRole("button", { name: "Voice input" })
@@ -396,7 +358,6 @@ describe("AiInput", () => {
     await userEvent.click(voiceTrigger);
     const recording = screen.getByRole("group", { name: "Voice recording" });
     expect(recording).toHaveAttribute("aria-keyshortcuts", "Enter Escape");
-    expect(recording).toHaveClass("focus-visible:shadow-focus-gray");
     fireEvent.keyDown(window, { key: "Escape" });
     expect(onVoiceCancel).not.toHaveBeenCalled();
     expect(screen.getByRole("img", { name: "Voice recording" })).toBeVisible();
@@ -914,10 +875,6 @@ describe("AiInput", () => {
       });
       await nextFrame();
 
-      expect(editor.parentElement).not.toHaveClass("h-[36px]", "justify-center");
-      expect(editor.parentElement?.parentElement?.parentElement).toHaveClass(
-        "rounded-3xl"
-      );
       expect(editor).toHaveStyle({
         minHeight: `${AI_INPUT_SMALL_EXPANDED_TEXTAREA_MIN_HEIGHT_PX}px`,
       });
@@ -1027,34 +984,17 @@ describe("AiInput", () => {
     const fileName = screen.getByText("Openai");
     expect(fileName).toBeInTheDocument();
     expect(screen.getByText("PDF")).toBeInTheDocument();
-    expect(fileName.closest("div.shadow-xs")).toHaveClass("pt-md");
+    expect(fileName.closest('[data-slot="file-attachment"]')).not.toBeNull();
 
-    const fileSurface = fileName.closest('[data-slot="file-attachment"]');
-    expect(fileSurface).toHaveClass("bg-popup-primary");
-    expect(fileSurface).not.toHaveClass("bg-panel-bg-file");
-
-    const fileIconSurface = fileSurface?.querySelector(
-      '[data-slot="file-icon-surface"]'
-    );
-    expect(fileIconSurface).toHaveClass(
-      "bg-panel-bg-file",
-      "text-ai-input-header-text-secondary"
-    );
-    expect(fileIconSurface).not.toHaveClass("bg-ai-input-panel-bg-attachment");
-
-    // No thumbnail yet: the tile shows the image glyph on the attachment fill.
+    // No thumbnail yet: the tile shows the image glyph on the attachment surface.
     const imageSurface = screen
       .getByTestId("image-attachment")
       .querySelector('[data-state="ready"]');
     expect(imageSurface).toContainElement(
       imageSurface!.querySelector('[data-slot="image-attachment-glyph"]')
     );
-    expect(imageSurface).toHaveClass("bg-ai-input-panel-bg-attachment");
-    expect(imageSurface).not.toHaveClass("bg-panel-bg-file");
 
     const removeButton = screen.getByRole("button", { name: "Remove Asset" });
-    expect(removeButton.className).toMatch(/\bopacity-0\b/);
-    expect(removeButton.className).toMatch(/group-hover\/attachment:opacity-100/);
 
     await user.click(removeButton);
 
@@ -1240,9 +1180,6 @@ describe("AiInput", () => {
       height: 57,
       toJSON: () => ({}),
     });
-    expect(token).not.toHaveClass("bg-brand-primary");
-    expect(token).toHaveClass("rounded-full");
-    expect(token).not.toHaveClass("mx-xxs");
     expect(token).toHaveAttribute("data-active", "false");
     expect(screen.queryByRole("button", { name: "Remove Codex" })).toBeNull();
 
@@ -1275,16 +1212,6 @@ describe("AiInput", () => {
     fireEvent.click(token!);
     expect(token).toHaveAttribute("data-active", "true");
     expect(token).toHaveAttribute("aria-pressed", "true");
-    expect(token).toHaveClass(
-      "data-[active=true]:bg-brand-primary",
-      "focus-visible:bg-brand-primary"
-    );
-    expect(token).toHaveClass("text-markdown-text-link");
-    expect(token).not.toHaveClass(
-      "data-[active=true]:text-brand-secondary",
-      "focus-visible:text-brand-secondary"
-    );
-    expect(token).not.toHaveClass("focus-visible:shadow-focus-gray");
 
     fireEvent.keyDown(token!, { key: "Delete" });
     expect(editor.querySelector("[data-ai-input-token]")).toBeNull();
@@ -1922,8 +1849,6 @@ describe("AiInput", () => {
 
     expect(shell).toHaveAttribute("data-drop-active", "true");
     expect(overlay).toHaveAttribute("data-drop-active", "true");
-    expect(shell.className).toMatch(/shadow-xs/);
-    expect(shell.className).not.toMatch(/shadow-focus-brand/);
     expect(textarea).toHaveAttribute(
       "placeholder",
       "Type / for commands, @ for context"

@@ -15,20 +15,6 @@ import surf.comma.android.tasks.ui.TaskInfoCardRenderer
 internal const val CARD_SIDE_INSET_DP = 40f
 
 /**
- * 卡片的比例：宽 4 高 2。
- *
- * 以前每张卡各写一个高度常量，都是照着「最满的时候」定的，于是常态下就是一张
- * 半空的卡——一屏放不下两张。改成按宽度算，卡片在任何屏宽上都是同一个横向的形
- * 状，行数少的时候还能更矮（见各 Cell 的 bodyHeightDp）。
- *
- * 例外是要给内容留地方的那两类：照片格子和地图，它们的高度由内容本身决定，不
- * 是排版留白。
- */
-internal const val CARD_ASPECT_RATIO = 2f
-
-internal fun cardHeightDp(cardWidthDp: Float): Float = cardWidthDp / CARD_ASPECT_RATIO
-
-/**
  * Renderer boundary for structured timeline cards.
  *
  * Markdown, photos and status blocks use [ChatMessageCell]. A renderer is registered only when a

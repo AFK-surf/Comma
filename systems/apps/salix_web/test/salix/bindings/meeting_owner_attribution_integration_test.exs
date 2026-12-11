@@ -191,7 +191,10 @@ defmodule Salix.Bindings.MeetingOwnerAttributionIntegrationTest do
        plug: Provider,
        port: 0,
        startup_log: false,
-       thousand_island_options: [supervisor_options: [name: __MODULE__.ProviderServer]]}
+       thousand_island_options: [
+         num_acceptors: 2,
+         supervisor_options: [name: __MODULE__.ProviderServer]
+       ]}
     )
 
     {:ok, {_address, port}} = ThousandIsland.listener_info(__MODULE__.ProviderServer)

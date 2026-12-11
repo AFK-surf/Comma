@@ -375,8 +375,77 @@ defmodule EvalensCftTriageRunner do
 
   defp run_group_triage(scenario, base_url, model) do
     t0 = System.monotonic_time(:millisecond)
+
+    case group_coordination(scenario) do
+      {:silence, reason} ->
+        %{
+          "itemId" => scenario["itemId"],
+          "layer" => "group_triage",
+          "communicationKind" => "silence",
+          "silenceReason" => reason,
+          "delegationCount" => 0,
+          "delegationTasks" => [],
+          "contextCandidates" => [],
+          "validationPassed" => true,
+          "promptBytes" => 0,
+          "llmCalls" => 0,
+          "latencyMs" => max(System.monotonic_time(:millisecond) - t0, 0)
+        }
+
+      {:ok, session} ->
+        evaluate_group_triage(scenario, session, base_url, model, t0)
+    end
+  end
+
+  # A Slack batch consults the still.fail sessions on its thread before
+  # evaluation (`SalixIM.GroupTriage.Slack.coordination/3`): the scenario's
+  # `stillfailCoordination` stands for the session it found, and the
+  # production function decides whether the batch stays silent or which
+  # state the evaluator hears. Other providers have no such step.
+  defp group_coordination(%{"provider" => "slack"} = scenario) do
+    batch = %{
+      group_id: "evalens",
+      chat_id: scenario["chatId"] || scenario["chatName"],
+      thread_key: scenario["threadKey"] || "",
+      target_message_id: List.last(scenario["messages"])["messageId"],
+      messages_json: Enum.map(scenario["messages"], &%{"text" => &1["text"]})
+    }
+
+    root = if batch.thread_key == "", do: batch.target_message_id, else: batch.thread_key
+    thread = "SLACK/#{batch.chat_id}/#{root}"
+
+    rows =
+      case scenario["stillfailCoordination"] do
+        %{"disposition" => "defer_silence_already_handled"} ->
+          [%{thread: thread, status: "in_progress", attention: nil, labels: []}]
+
+        %{"disposition" => "surface_blocker_with_follow_up"} = coordination ->
+          [
+            %{
+              thread: thread,
+              status: "in_progress",
+              attention: "need",
+              labels: List.wrap(coordination["cardKind"] && "card:" <> coordination["cardKind"])
+            }
+          ]
+
+        _none_on_this_thread ->
+          []
+      end
+
+    SalixIM.GroupTriage.Slack.coordination(batch, %{}, station_tasks: fn _group -> rows end)
+  end
+
+  defp group_coordination(_scenario), do: {:ok, nil}
+
+  defp evaluate_group_triage(scenario, session, base_url, model, t0) do
     item_id = scenario["itemId"]
-    request = group_triage_request(scenario)
+
+    request =
+      scenario
+      |> group_triage_request()
+      |> put_present("stillfail_session", session)
+
     system_prompt = GroupTriageEvaluator.system_prompt(request)
     user_prompt = Jason.encode!(request)
 
@@ -483,11 +552,8 @@ defmodule EvalensCftTriageRunner do
   end
 
   # An omitted context is the production adapter's default for a chat with no
-  # observations (Slack has no adapter and allows no emoji). An explicit
-  # `allowedEmojis: []` allows no emoji.
-  defp group_expression_context(%{"expressionContext" => nil, "provider" => "slack"}),
-    do: %{"allowed_emojis" => []}
-
+  # observations (Slack: the standard palette, as with an unreadable emoji
+  # catalog). An explicit `allowedEmojis: []` allows no emoji.
   defp group_expression_context(%{"expressionContext" => nil} = scenario) do
     batch = %{
       provider: scenario["provider"],
@@ -526,10 +592,7 @@ defmodule EvalensCftTriageRunner do
     }
   end
 
-  # Feishu, Lark, and Telegram validate emojis with their production adapter. Slack
-  # has no Group Triage adapter: its listed emojis use the generic exact or
-  # case-insensitive list match of the LarkSuite adapter.
-  defp group_triage_adapter("slack"), do: SalixIM.GroupTriage.LarkSuite
+  # Every provider validates emojis with its production adapter.
   defp group_triage_adapter(provider), do: SalixIM.GroupTriage.Adapter.for(provider)
 
   defp project_worker_to_group_triage(worker) do
@@ -579,6 +642,7 @@ defmodule EvalensCftTriageRunner do
     |> put_present("chatId", worker["channelId"])
     |> put_present("threadKey", thread_ts)
     |> put_present("expressionContext", worker["expressionContext"])
+    |> put_present("stillfailCoordination", worker["stillfailCoordination"])
   end
 
   defp slack_ts_ms(ts) do

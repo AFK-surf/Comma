@@ -176,7 +176,7 @@ defmodule BridgeForTeams.DailyBriefAcceptanceTest do
     previous =
       for {app, key} <- [
             {:salix_im, :slack_api_base_url},
-            {:salix_im, :slack_triage_clickhouse_reader_mod},
+            {:salix_im, :slack_message_mirror_reader_mod},
             {:salix_im, :slack_message_mirror_mod}
           ],
           do: {app, key, SystemsRuntime.get_env(app, key)}
@@ -195,14 +195,20 @@ defmodule BridgeForTeams.DailyBriefAcceptanceTest do
 
     bandit =
       start_supervised!(
-        {Bandit, plug: Slack, scheme: :http, ip: {127, 0, 0, 1}, port: 0, startup_log: false}
+        {Bandit,
+         plug: Slack,
+         scheme: :http,
+         ip: {127, 0, 0, 1},
+         port: 0,
+         startup_log: false,
+         thousand_island_options: [num_acceptors: 2]}
       )
 
     {:ok, {_ip, port}} = ThousandIsland.listener_info(bandit)
     base = "http://127.0.0.1:#{port}"
 
     SystemsRuntime.put_env(:salix_im, :slack_api_base_url, base <> "/api")
-    SystemsRuntime.put_env(:salix_im, :slack_triage_clickhouse_reader_mod, Mirror)
+    SystemsRuntime.put_env(:salix_im, :slack_message_mirror_reader_mod, Mirror)
     SystemsRuntime.put_env(:salix_im, :slack_message_mirror_mod, Mirror)
 
     SystemsRuntime.put_env(:bridge_for_teams_core, :acceptance_owner, SystemsRuntime.Proc.self())
@@ -321,7 +327,12 @@ defmodule BridgeForTeams.DailyBriefAcceptanceTest do
     gh_bandit =
       start_supervised!(
         {Bandit,
-         plug: GitHubStub, scheme: :http, ip: {127, 0, 0, 1}, port: 0, startup_log: false},
+         plug: GitHubStub,
+         scheme: :http,
+         ip: {127, 0, 0, 1},
+         port: 0,
+         startup_log: false,
+         thousand_island_options: [num_acceptors: 2]},
         id: :gh_stub
       )
 

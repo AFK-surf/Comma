@@ -42,6 +42,38 @@ fn new_chat(group : String, conv : String) -> ChatState {
     activity_earlier: "",
     context: [],
     context_req: -1,
+    kind: "",
+    canonical: false,
+    phase: ReadPhase::Stopped,
+    detail_req: -1,
+    wait_timer: -1,
+    detail_round: 0,
+    etag: "",
+    list_version: "",
+    refresh_needed: true,
+    refresh_after: false,
+    restart_after: false,
+    refused_once: false,
+    backoff_ms: 0L,
+    live: false,
+    connection: "idle",
+    sync_warning: "",
+    shown: task_shown_none,
+    instance: 0,
+    release_timer: -1,
+    conv_updated: 0.0,
+    conv_status: "",
+    activity_status: "",
+    awaited_crid: "",
+    awaited_since: 0L,
+    awaiting_since: 0L,
+    reply_timer: -1,
+    reply_due: 0L,
+    coverage: [],
+    filling: false,
+    gap_req: -1,
+    older_req: -1,
+    history_head: None,
   }
 }
 
@@ -68,8 +100,32 @@ fn Core::restore_chat(self : Core, c : ChatState) -> Unit {
         }
       }
       c.messages = ms
-      // (what this device kept shows at once: the thread is not loading from nothing)
+      // (what this device kept shows at once: the thread is not loading from nothing; and it is the history a later
+      // read adds to, as a channel opened with what was kept: conversationChannel.ts `initialState`)
       c.history_known = ms.length() > 0
+      c.canonical = ms.length() > 0
+      // (the ranges read, as kept with it; none kept (an earlier core's), none known: persist.ts `keptHistory`)
+      match self.kept_json("chat_ranges:" + c.conversation_id) {
+        Some(json::Json::Array(rs)) => {
+          let ranges : Array[(Int64, Int64)] = []
+          for r in rs {
+            match r {
+              json::Json::Array(pair) =>
+                if pair.length() == 2 {
+                  match (pair[0], pair[1]) {
+                    (json::Json::Int(x), json::Json::Int(y)) => ranges.push((x, y))
+                    _ => ()
+                  }
+                }
+              _ => ()
+            }
+          }
+          c.coverage = ranges
+        }
+        _ => ()
+      }
+      // (a kept transcript still asking the Router waits on a reply from now: `initialState` then `rebuildState`)
+      self.note_awaiting(c)
     }
     _ => ()
   }
@@ -370,6 +426,20 @@ fn Core::keep_chat(self : Core, c : ChatState) -> Unit {
     i = i + 1
   }
   self.put_kept("chat:" + c.conversation_id, json::Json::Array(rows))
+  // (the ranges read among what is kept: one reaching before the oldest kept starts at it, one wholly before it goes;
+  // none where the oldest kept has no seq: persist.ts `keptHistory`)
+  let kept_ranges : Array[json::Json] = []
+  if start < c.messages.length() {
+    match c.messages[start].seq {
+      Some(first) => {
+        for r in cov_clip(c.coverage, first, 9223372036854775807L) {
+          kept_ranges.push(json::Json::Array([json::Json::Int(r.0), json::Json::Int(r.1)]))
+        }
+      }
+      None => ()
+    }
+  }
+  self.put_kept("chat_ranges:" + c.conversation_id, json::Json::Array(kept_ranges))
 }
 
 fn Core::open_chat(self : Core, group : String, conv : String) -> Unit {
@@ -381,6 +451,17 @@ fn Core::open_chat(self : Core, group : String, conv : String) -> Unit {
 
 fn Core::open_chat_now(self : Core, group : String, conv : String) -> Unit {
   let c = self.chat(group, conv)
+  // (held still, its release not yet due: the same conversation, its read going on (SurfaceLeases.ts `retain`); else
+  // made anew: what it shows of its Task starts from none, its run the one remembered for it)
+  let held = chat_held(c)
+  if c.release_timer >= 0 {
+    self.cancel_timer(c.release_timer)
+    c.release_timer = -1
+  }
+  if !held {
+    c.instance = c.instance + 1
+    self.set_shown(c, TaskShown::{ ..task_shown_none, run: self.remembered_run(c) })
+  }
   c.open = true
   c.stopped = false
   // Station-hosted Tasks (`station:<id>:<thread>`) have no Salix conversation on the server: never a Salix messages
@@ -390,10 +471,9 @@ fn Core::open_chat_now(self : Core, group : String, conv : String) -> Unit {
     return
   }
   self.ver_chats = self.ver_chats + 1
-  if !c.loading {
-    self.request_history(c, false)
-  }
-  self.open_chat_stream(c)
+  // (its read (read_loop.pion): a user chat's stream, a Task's or an unknown conversation's detail first, each on from
+  // the ranges held; no newest page read first, which would move where that goes on from past a gap)
+  self.read_open(c)
   self.advance_restored_sends(c)
 }
 
@@ -424,8 +504,15 @@ fn Core::close_chat(self : Core, conv : String) -> Unit {
   self.close_station_chat(conv)
   match self.chats.get(conv) {
     Some(c) => {
+      let was_open = c.open
       c.open = false
-      self.stop_chat_stream(c)
+      // (released: its read goes on for 30 s, so a view that comes back finds it as it was; then it is let go
+      // (SurfaceLeases.ts `release`, `releaseDelayMs`). A station's conversation is its station's: let go now.)
+      if comma_protocol::is_station_hosted_task_id(conv) {
+        self.read_close(c)
+      } else if was_open && c.release_timer < 0 {
+        c.release_timer = self.set_timer(Timer::ChatRelease(conv, c.instance), CHAT_RELEASE_MS)
+      }
       // (the messages around a message were the thread's, read for it alone: gone with it (useReplyHistory.ts))
       c.context = []
       c.context_req = -1
@@ -433,6 +520,48 @@ fn Core::close_chat(self : Core, conv : String) -> Unit {
     }
     None => ()
   }
+}
+
+// (how long a closed conversation is kept, its read going on: SurfaceLeases.ts `DEFAULT_RELEASE_DELAY_MS`)
+let CHAT_RELEASE_MS : Int64 = 30000L
+
+// A closed conversation's release came due: let go, its read, its chains and what it showed of its Task with it.
+fn Core::on_chat_release(self : Core, conv : String, inst : Int, timer : Int) -> Unit {
+  match self.chats.get(conv) {
+    Some(c) =>
+      if !c.open && c.release_timer == timer && c.instance == inst {
+        c.release_timer = -1
+        self.read_close(c)
+        self.ver_chats = self.ver_chats + 1
+      }
+    None => ()
+  }
+}
+
+///|
+/// Conversation `conv` closed and let go at once (its route no longer the account's).
+fn Core::let_go_chat(self : Core, conv : String) -> Unit {
+  self.close_chat(conv)
+  match self.chats.get(conv) {
+    Some(c) => self.read_close(c)
+    None => ()
+  }
+}
+
+///|
+/// Every conversation closed and not yet let go is let go now (the workspace changed).
+fn Core::dispose_released_chats(self : Core) -> Unit {
+  for conv in self.chats.keys() {
+    match self.chats.get(conv) {
+      Some(c) =>
+        if !c.open && c.release_timer >= 0 {
+          c.release_timer = -1
+          self.read_close(c)
+        }
+      None => ()
+    }
+  }
+  self.ver_chats = self.ver_chats + 1
 }
 
 fn oldest_seq(c : ChatState) -> Option[Int64] {
@@ -491,10 +620,107 @@ fn Core::request_history(self : Core, c : ChatState, older : Bool) -> Unit {
   }
 }
 
+///|
+/// The most pages one read of older messages goes back, and how many messages each (conversationChannel.ts
+/// `MAX_OLDER_PAGES`, `OLDER_PAGE`).
+pub let MAX_OLDER_PAGES : Int = 10
+pub let OLDER_PAGE : Int = 100
+
+// Older messages read (conversationChannel.ts `loadOlder`): pages before the oldest range read, one at a time, of the
+// round; on while a page shows nothing new (all of it hidden) and reaches further back, at most 10; what it reads
+// joins the ranges and raises nothing.
 fn Core::load_older(self : Core, conv : String) -> Unit {
   match self.chats.get(conv) {
-    Some(c) => if c.has_older && !c.loading_older { self.request_history(c, true) }
+    Some(c) =>
+      if c.has_older && !c.loading_older {
+        if comma_protocol::is_station_hosted_task_id(c.conversation_id) {
+          self.request_history(c, true)
+        } else {
+          let first = if c.coverage.length() > 0 { Some(c.coverage[0].0) } else { oldest_seq(c) }
+          match first {
+            Some(before) =>
+              if self.older_page(c, before, 0) {
+                c.loading_older = true
+                self.ver_chats = self.ver_chats + 1
+              }
+            None => ()
+          }
+        }
+      }
     None => ()
+  }
+}
+
+fn Core::older_page(self : Core, c : ChatState, before : Int64, pages : Int) -> Bool {
+  let path = self.chat_path(c.group_id, c.conversation_id, comma_protocol::messages_path(c.group_id, c.conversation_id, OLDER_PAGE, Some(before), None))
+  match self.api_request("GET", path, None, Pending::OlderPage(self.lease_gen(), c.conversation_id, c.detail_round, pages, before)) {
+    Some(id) => {
+      c.older_req = id
+      true
+    }
+    None => false
+  }
+}
+
+fn Core::on_older_page(self : Core, gen : Int, conv : String, round : Int, req : Int, pages : Int, before : Int64, r : HttpResult, timed_out : Bool) -> Unit {
+  let c = match self.chats.get(conv) {
+    Some(c) => c
+    None => return
+  }
+  if gen != self.lease_gen() || round != c.detail_round || c.older_req != req {
+    return
+  }
+  c.older_req = -1
+  c.loading_older = false
+  self.on_product(gen, r, timed_out, fn(v : json::Json) {
+    match comma_protocol::decode_message_page(v, "$") {
+      Ok(page) => {
+        // (an empty page: nothing precedes the oldest held)
+        if page.covered.is_none() && !page.has_older && page.bounds.is_none() {
+          c.history_head = Some(before)
+        }
+        let shown = visible_count(c)
+        merge_messages(c, page.messages)
+        page_coverage(c, page)
+        self.update_has_older(c)
+        self.keep_chat(c)
+        if visible_count(c) > shown || !c.has_older || pages + 1 >= MAX_OLDER_PAGES {
+          return
+        }
+        match page.covered {
+          // (a page that reaches no further back would read the same page forever)
+          Some(r) if r.first < before =>
+            if self.older_page(c, r.first, pages + 1) {
+              c.loading_older = true
+            }
+          _ => ()
+        }
+      }
+      Err(e) => c.error = Some("bad_response: " + e.to_string())
+    }
+  }, fn(e : comma_protocol::ApiError) { c.error = Some(e.code) })
+  self.ver_chats = self.ver_chats + 1
+}
+
+fn visible_count(c : ChatState) -> Int {
+  let mut n = 0
+  for m in c.messages {
+    if !m.is_hidden_in_chat() {
+      n = n + 1
+    }
+  }
+  n
+}
+
+// (older messages than those read where the first range read starts after the server's first, `hasOlder`)
+fn Core::update_has_older(_self : Core, c : ChatState) -> Unit {
+  if c.coverage.length() == 0 {
+    return
+  }
+  let first = c.coverage[0].0
+  c.has_older = match c.history_head {
+    Some(h) => first > h
+    None => first > 1L
   }
 }
 
@@ -721,6 +947,241 @@ fn merge_messages(c : ChatState, incoming : Array[comma_protocol::SalixMessage])
   c.sends = keep
 }
 
+// A reply to the send awaited came (`settleLocallyAwaitedReplyFromTranscript`): the transcript holds the person's
+// message of that send (by its client request id, or the id the server accepted it as) and, after it, an assistant's
+// message the transcript shows (`shown_in_transcript`, the transcript's own rule: a message that only records
+// milestones is shown in the Task's Activity alone), not one relayed from a platform. An assistant's message before it (the
+// history a send's answer carries) answers nothing.
+fn settle_awaited_reply(c : ChatState) -> Unit {
+  let crid = c.awaited_crid
+  if crid == "" {
+    return
+  }
+  let mut accepted = ""
+  for s in c.sends {
+    if s.client_request_id == crid {
+      match s.status {
+        SendStatus::Accepted(id) => accepted = id
+        _ => ()
+      }
+    }
+  }
+  let mut asked = -1
+  for i, m in c.messages {
+    if m.client_request_id == Some(crid) || (accepted != "" && m.message_id == accepted) {
+      asked = i
+    }
+  }
+  if asked < 0 {
+    return
+  }
+  for i in (asked + 1)..<c.messages.length() {
+    let m = c.messages[i]
+    if !m.is_user() && !m.from_platform() && m.shown_in_transcript() {
+      c.awaited_crid = ""
+      c.awaited_since = 0L
+      return
+    }
+  }
+}
+
+// A canonical read of the transcript (conversationChannel.ts `applyConversation`): Home's stream's snapshot, the
+// newest page read again (a joined Task changed, the streams opened again: Electron's exact read of a Task,
+// `pollDetail`), a send's answer, Home's chat resolved. Merged as any read; the first one is the history, and once there
+// is one, each message it adds that the transcript did not show and that is newer than the newest it showed arrived,
+// in the transcript's order (by seq where all have one, else as they came), and a Router's with words is notified, all of one read together (index.ts
+// `onCanonicalMessagesAppended`, `noticesFor`). What the transcript shows is what it holds but the runtime's own
+// notes (`normalizeServerMessages` drops them before the newest is taken), so a note newer than a reply read late
+// hides nothing. A message older than the newest shown is history the transcript did not reach (the device keeps
+// 500), not one the conversation gained. An empty read that is not one resumed after a seq, where messages are held,
+// is no transcript: it changes nothing. A page before what is held, or one filling a gap, is no canonical read
+// (`applyPage`).
+fn Core::merge_canonical(self : Core, c : ChatState, incoming : Array[comma_protocol::SalixMessage], resumed~ : Bool = false) -> Unit {
+  // (an empty whole read where messages are held is no transcript: nothing of it is taken, and the sync is said to
+  // be in doubt until a read that is one: `suspiciousEmpty`, `syncWarning: "suspect-empty"`)
+  if !resumed && incoming.length() == 0 && c.messages.length() > 0 {
+    c.sync_warning = "suspect-empty"
+    return
+  }
+  if c.sync_warning == "suspect-empty" {
+    c.sync_warning = ""
+  }
+  let shown : Map[String, Bool] = Map::new()
+  let mut newest : Option[Int64] = None
+  for m in c.messages {
+    if !m.is_runtime_hidden() {
+      shown.set(m.message_id, true)
+      match m.seq {
+        Some(s) =>
+          match newest {
+            Some(n) => if s > n { newest = Some(s) }
+            None => newest = Some(s)
+          }
+        None => ()
+      }
+    }
+  }
+  let arrived : Map[String, Bool] = Map::new()
+  if c.canonical {
+    for m in incoming {
+      let newer = match (newest, m.seq) {
+        (Some(n), Some(s)) => s > n
+        _ => true
+      }
+      if newer && !m.is_runtime_hidden() && !shown.contains(m.message_id) {
+        arrived.set(m.message_id, true)
+      }
+    }
+  }
+  merge_messages(c, incoming)
+  c.canonical = true
+  settle_awaited_reply(c)
+  // (the raw seqs read, hidden ones too; a gap it leaves below is filled, raising nothing)
+  let seqs : Array[Int64] = []
+  for m in incoming {
+    match m.seq {
+      Some(s) => seqs.push(s)
+      None => ()
+    }
+  }
+  c.coverage = cov_add_runs(c.coverage, seqs)
+  self.update_has_older(c)
+  self.fill_gaps(c)
+  if arrived.keys().length() == 0 {
+    return
+  }
+  // (in the transcript's order: by seq when every message has one, else as they came, `bySeq`)
+  let mut all_seq = true
+  for m in c.messages {
+    if m.seq.is_none() {
+      all_seq = false
+    }
+  }
+  let notices : Array[ChatNotice] = []
+  for m in (if all_seq { c.messages } else { incoming }) {
+    if arrived.contains(m.message_id) {
+      arrived.remove(m.message_id)
+      match self.notice_of(c, m) {
+        Some(n) => notices.push(n)
+        None => ()
+      }
+    }
+  }
+  if notices.length() == 0 {
+    return
+  }
+  // (the newest 50 reads' should nobody take them, index.ts `RING`)
+  let l = self.live
+  let batches : Array[Array[ChatNotice]] = []
+  for i, x in l.chat_notices {
+    if i + 50 > l.chat_notices.length() {
+      batches.push(x)
+    }
+  }
+  batches.push(notices)
+  l.chat_notices = batches
+}
+
+// (conversationChannel.ts `noticeOf`, `messageActorRole`, `contentBlocksToText`; index.ts `noticesFor`: an assistant's
+// message, no platform's nor the system's, the Router's (Home's chat, or a Task's `delegator`), with words to show: a
+// notice for it)
+fn Core::notice_of(self : Core, c : ChatState, m : comma_protocol::SalixMessage) -> Option[ChatNotice] {
+  if m.actor_type != "agent" || m.from_platform() {
+    return None
+  }
+  let home = self.chat_kind(c) == "user_chat"
+  if !home && m.role_label != Some("delegator") {
+    return None
+  }
+  // (files alone give no banner)
+  let preview = comma_protocol::notice_preview(comma_protocol::strip_comma_protocol_markers(blocks_text(m)))
+  if preview == "" {
+    return None
+  }
+  Some(ChatNotice::{
+    workspace_id: self.chat_workspace(c),
+    group_id: c.group_id,
+    conversation_id: c.conversation_id,
+    home,
+    title: if home { "" } else { self.task_title(c) },
+    message_id: m.message_id,
+    preview,
+  })
+}
+
+// (`contentBlocksToText`: every block's `text` that is a string, a line each, fallbacks and all)
+fn blocks_text(m : comma_protocol::SalixMessage) -> String {
+  let sb = StringBuilder::new()
+  let mut first = true
+  match m.raw.get("content") {
+    Some(json::Json::Array(blocks)) => {
+      for b in blocks {
+        match b.get("text") {
+          Some(json::Json::Str(t)) => {
+            if !first {
+              sb.write_string("\n")
+            }
+            sb.write_string(t)
+            first = false
+          }
+          _ => ()
+        }
+      }
+    }
+    _ => ()
+  }
+  sb.to_string()
+}
+
+// (the workspace a chat is in, as its target says it: its Group's, a joined Task's the one it was joined from, else
+// the one in front)
+fn Core::chat_workspace(self : Core, c : ChatState) -> String {
+  for w in self.workspaces {
+    if w.group_id == c.group_id {
+      return w.id
+    }
+  }
+  if self.joined_task(c.group_id, c.conversation_id) {
+    return self.work.workspace
+  }
+  self.current_workspace.unwrap_or("")
+}
+
+// (a Task's name as the conversation said it last, else as the list or a joined Task's membership has it)
+fn Core::task_title(self : Core, c : ChatState) -> String {
+  if c.title.trim() != "" {
+    return c.title
+  }
+  for t in self.tasks.items {
+    if t.id == c.conversation_id {
+      return t.title
+    }
+  }
+  match self.membership_of(c.conversation_id) {
+    Some(m) => m.title
+    None => ""
+  }
+}
+
+// (Home's chat is "user_chat", a Task "agent_task", as the server said or, before it did, as Home's chat is known)
+fn Core::chat_kind(self : Core, c : ChatState) -> String {
+  if c.kind != "" {
+    return c.kind
+  }
+  match self.live.home.status {
+    HomeStatus::Ready(id) if id == c.conversation_id => "user_chat"
+    _ => "agent_task"
+  }
+}
+
+///|
+/// The Router's messages that arrived since this was last asked, each read's together, oldest first, each once.
+pub fn Core::take_chat_notices(self : Core) -> Array[Array[ChatNotice]] {
+  let out = self.live.chat_notices
+  self.live.chat_notices = []
+  out
+}
+
 fn Core::on_messages(self : Core, conv : String, older : Bool, v : json::Json) -> Unit {
   let c = match self.chats.get(conv) {
     Some(c) => c
@@ -733,7 +1194,15 @@ fn Core::on_messages(self : Core, conv : String, older : Bool, v : json::Json) -
   }
   match comma_protocol::decode_message_page(v, "$") {
     Ok(page) => {
-      merge_messages(c, page.messages)
+      // (the newest page is the transcript read; a page before it is history (`applyPage`): what it proves read
+      // joins the ranges, within the server's bounds)
+      if older {
+        merge_messages(c, page.messages)
+      } else {
+        self.merge_canonical(c, page.messages)
+        self.note_awaiting(c)
+      }
+      page_coverage(c, page)
       c.has_older = page.has_older
       c.error = None
       c.history_known = true
@@ -745,7 +1214,6 @@ fn Core::on_messages(self : Core, conv : String, older : Bool, v : json::Json) -
     Err(e) => c.error = Some("bad_response: " + e.to_string())
   }
   self.ver_chats = self.ver_chats + 1
-  self.member_read(c)
 }
 
 fn Core::on_messages_error(self : Core, conv : String, older : Bool, e : comma_protocol::ApiError) -> Unit {
@@ -855,8 +1323,10 @@ fn Core::send(self : Core, conv : String) -> Unit {
   if text == "" {
     return
   }
-  let crid = self.random_id("cr")
+  let crid = self.send_id()
+  self.note_send_made()
   c.sends.push(PendingSend::{ client_request_id: crid, text, status: SendStatus::Sending, created_at: self.now, message_type: None })
+  self.await_reply(c, crid)
   // Sending new input clears non-active participant error/stopped banners (`conversationChannel.ts`).
   match c.participant_status {
     Some(ps) if ps.state != "active" => c.participant_status = None
@@ -942,6 +1412,11 @@ fn Core::set_send_status(self : Core, c : ChatState, crid : String, status : Sen
     }
   }
   self.keep_sends(c)
+  // (a send failed is no longer awaited: `transmit`'s `tapError`, `failHeld`)
+  if status is SendStatus::Failed(_) {
+    self.let_go_reply(c, crid)
+  }
+  self.note_awaiting(c)
   self.ver_chats = self.ver_chats + 1
 }
 
@@ -986,6 +1461,7 @@ fn Core::retry_send(self : Core, conv : String, crid : String) -> Unit {
                     return
                   }
                   self.set_send_status(c, crid, SendStatus::Sending)
+                  self.await_reply(c, crid)
                   self.insert_held_in_send_order(c, HeldSend::{ thread: target, conv: target, crid, text: s.text, files: files.copy(), reply_to: c.reply_for.get(crid), created_at: s.created_at, quick_chat_ws: "" })
                   for k in to_retry {
                     let _ = self.retry_failed_group_upload(k, c.group_id)
@@ -994,6 +1470,7 @@ fn Core::retry_send(self : Core, conv : String, crid : String) -> Unit {
                 }
                 None => {
                   self.set_send_status(c, crid, SendStatus::Sending)
+                  self.await_reply(c, crid)
                   if self.live.inflight_sends.get(target).is_some() || self.has_earlier_pending_send(c, crid) {
                     self.insert_held_in_send_order(c, HeldSend::{ thread: target, conv: target, crid, text: s.text, files: [], reply_to: c.reply_for.get(crid), created_at: s.created_at, quick_chat_ws: "" })
                     self.release_held()
@@ -1055,17 +1532,29 @@ fn Core::on_sent(self : Core, conv : String, crid : String, v : json::Json) -> U
       }
       self.prune_migrated_home_send(crid)
       c.title = conversation.title
+      c.kind = conversation.kind
+      c.conv_status = conversation.status
+      // (the send taken confirms its own send only: the wait began as the send did, and the newest send's stands
+      // (`beginLocalReplyWait` only at a send))
       match conversation.messages {
         Some(ms) => {
-          merge_messages(c, ms)
+          self.merge_canonical(c, ms)
+          self.note_awaiting(c)
           self.keep_chat(c)
         }
         None => ()
       }
-      // The reply comes on the stream; a stopped stream opens again for it.
-      if c.open && c.stream_id.is_none() {
-        c.stopped = false
-        self.open_chat_stream(c)
+      // The reply comes on the stream (a stopped one opens again for it); a Task's detail is read again
+      // (conversationChannel.ts `sendMessage`: `restartCurrentStream`, else `wake("now")`).
+      c.stopped = false
+      if chat_held(c) {
+        if self.read_mode(c) == "task" {
+          self.task_changed_here(conv, true)
+        } else if c.phase == ReadPhase::Stopped {
+          self.read_open(c)
+        } else {
+          self.read_wake_chat(c, ReadWake::WakeNow)
+        }
       }
     }
     Err(_) => self.set_send_status(c, crid, SendStatus::Failed("bad_response"))
@@ -1079,6 +1568,10 @@ fn Core::on_sent(self : Core, conv : String, crid : String, v : json::Json) -> U
 // does not show as words).
 fn Core::on_send_error(self : Core, conv : String, crid : String, e : comma_protocol::ApiError, refusal : String) -> Unit {
   self.clear_inflight_send(conv, crid)
+  // (a card's answer the server no longer waits for (409): the Task read again, the send kept failed)
+  if e.status == Some(409) && self.live.card_answers.contains(crid) {
+    self.task_changed_here(conv, false)
+  }
   let why = if refusal != "" { refusal } else { e.code }
   match self.chats.get(conv) {
     Some(c) => {
@@ -1155,45 +1648,111 @@ fn Core::discard_send(self : Core, conv : String, crid : String) -> Unit {
 
 // --- The event stream ----------------------------------------------------------------------------------------------
 
-fn Core::open_chat_stream(self : Core, c : ChatState) -> Unit {
-  if c.stream_id.is_some() || c.stopped || !c.open || comma_protocol::is_station_hosted_task_id(c.conversation_id) {
+// What a page proves read joins the ranges, within the server's bounds (conversationChannel.ts `applyPage`).
+fn page_coverage(c : ChatState, page : comma_protocol::MessagePage) -> Unit {
+  let mut ranges = c.coverage
+  match page.bounds {
+    Some(b) => {
+      // (history before the server's first message is gone: no range claims it)
+      let mut before = false
+      for r in ranges {
+        if r.0 < b.first {
+          before = true
+        }
+      }
+      if before {
+        ranges = cov_clip(ranges, b.first, 9223372036854775807L)
+      }
+    }
+    None => ()
+  }
+  match page.covered {
+    Some(r) => ranges = cov_add(ranges, r.first, r.last)
+    None => ()
+  }
+  c.coverage = ranges
+}
+
+///|
+/// The most pages one fill of the gaps reads, and how many messages each (conversationChannel.ts `MAX_GAP_PAGES`,
+/// `GAP_PAGE`).
+pub let MAX_GAP_PAGES : Int = 100
+pub let GAP_PAGE : Int = 200
+
+// The gaps between the ranges read closed, newest first, paging on from the end of the range below the newest
+// (conversationChannel.ts `fillGaps`): one fill at a time, of the chat's detail round; it stops at a page that proves
+// nothing read or reads no further; what it reads raises nothing.
+fn Core::fill_gaps(self : Core, c : ChatState) -> Unit {
+  if c.filling || comma_protocol::is_station_hosted_task_id(c.conversation_id) {
     return
   }
-  let path = self.chat_path(c.group_id, c.conversation_id, comma_protocol::conversation_events_path(c.group_id, c.conversation_id, newest_seq(c)))
-  match self.open_stream(path) {
-    Some(id) => {
-      c.incarnation = c.incarnation + 1
-      c.presentation = comma_protocol::begin_draft_stream(c.presentation, c.incarnation)
-      c.stream_id = Some(id)
-      c.stream_reader = comma_protocol::SseReader::new()
-      c.stream_status = 0
-      self.chat_streams.set(id, c.conversation_id)
-    }
+  match cov_before_tail_end(c.coverage) {
+    Some(after) =>
+      if self.gap_page(c, after, 0) {
+        c.filling = true
+      }
     None => ()
   }
 }
 
-fn Core::stop_chat_stream(self : Core, c : ChatState) -> Unit {
-  match c.stream_id {
+fn Core::gap_page(self : Core, c : ChatState, after : Int64, pages : Int) -> Bool {
+  let path = self.chat_path(c.group_id, c.conversation_id, comma_protocol::messages_path(c.group_id, c.conversation_id, GAP_PAGE, None, Some(after)))
+  match self.api_request("GET", path, None, Pending::GapPage(self.lease_gen(), c.conversation_id, c.detail_round, pages)) {
     Some(id) => {
-      self.emit(Effect::CloseStream(id))
-      self.chat_streams.remove(id)
+      c.gap_req = id
+      true
     }
-    None => ()
+    None => false
   }
-  c.stream_id = None
 }
 
+fn Core::on_gap_page(self : Core, gen : Int, conv : String, round : Int, req : Int, pages : Int, r : HttpResult, timed_out : Bool) -> Unit {
+  let c = match self.chats.get(conv) {
+    Some(c) => c
+    None => return
+  }
+  if gen != self.lease_gen() || round != c.detail_round || c.gap_req != req {
+    return
+  }
+  c.filling = false
+  c.gap_req = -1
+  self.on_product(gen, r, timed_out, fn(v : json::Json) {
+    match comma_protocol::decode_message_page(v, "$") {
+      Ok(page) => {
+        let before = c.coverage
+        merge_messages(c, page.messages)
+        page_coverage(c, page)
+        self.keep_chat(c)
+        self.ver_chats = self.ver_chats + 1
+        if page.covered.is_none() || cov_same(before, c.coverage) || pages + 1 >= MAX_GAP_PAGES {
+          return
+        }
+        match cov_before_tail_end(c.coverage) {
+          Some(after) => if self.gap_page(c, after, pages + 1) { c.filling = true }
+          None => ()
+        }
+      }
+      Err(_) => ()
+    }
+  }, fn(e : comma_protocol::ApiError) {
+    // (what the ranges below reach is outside what the server still has: only the newest is kept as read)
+    if e.status == Some(404) {
+      let n = c.coverage.length()
+      c.coverage = if n == 0 { [] } else { [c.coverage[n - 1]] }
+    }
+  })
+}
+
+// (a restart of its stream: the read under way ends and another starts, or after the wait under way)
 fn Core::restart_chat_stream(self : Core, c : ChatState) -> Unit {
-  self.stop_chat_stream(c)
-  self.open_chat_stream(c)
+  self.read_wake_chat(c, ReadWake::WakeRestart)
 }
 
 fn Core::stop_reply(self : Core, conv : String) -> Unit {
   match self.chats.get(conv) {
     Some(c) => {
       c.stopped = true
-      self.stop_chat_stream(c)
+      self.read_leave(c)
       c.presentation = comma_protocol::DraftPresentation::{ ..c.presentation, active: None, active_incarnation: None }
       self.ver_chats = self.ver_chats + 1
     }
@@ -1211,24 +1770,7 @@ fn Core::on_stream_opened(self : Core, id : Int, status : Int, body : Bytes) -> 
   match self.chat_streams.get(id) {
     Some(conv) =>
     match self.chats.get(conv) {
-      Some(c) => {
-        c.stream_status = status
-        if status < 200 || status >= 300 {
-          let parsed = comma_protocol::parse_body(body)
-          self.stop_chat_stream(c)
-          match comma_protocol::session_refusal(status, parsed) {
-            comma_protocol::SessionRefusal::Unauthorized => self.product_unauthorized()
-            comma_protocol::SessionRefusal::SessionChanged => self.product_session_changed()
-            comma_protocol::SessionRefusal::NotSession => {
-              c.error = Some(comma_protocol::api_refusal("GET", "", status, parsed).code)
-              self.schedule_chat_reconnect(c)
-            }
-          }
-          self.ver_chats = self.ver_chats + 1
-        } else {
-          c.retry = 0
-        }
-      }
+      Some(c) => self.read_stream_opened(c, id, status, body)
       None => ()
     }
     None =>
@@ -1301,23 +1843,7 @@ fn Core::on_stream_ended(self : Core, id : Int, reason : Option[String]) -> Unit
   match self.chat_streams.get(id) {
     Some(conv) =>
     match self.chats.get(conv) {
-      Some(c) => {
-        self.chat_streams.remove(id)
-        c.stream_id = None
-        c.stream_reader.finish()
-        match reason {
-          Some(r) => c.error = Some("network: " + r)
-          None => ()
-        }
-        // The server ends a stream after its window: it opens again, at once after a clean end.
-        if reason.is_none() {
-          c.retry = 0
-          self.open_chat_stream(c)
-        } else {
-          self.schedule_chat_reconnect(c)
-        }
-        self.ver_chats = self.ver_chats + 1
-      }
+      Some(c) => self.read_stream_ended(c, id, reason)
       None => ()
     }
     None =>
@@ -1342,30 +1868,14 @@ fn Core::on_stream_ended(self : Core, id : Int, reason : Option[String]) -> Unit
   }
 }
 
-fn Core::schedule_chat_reconnect(self : Core, c : ChatState) -> Unit {
-  if !c.open || c.stopped {
-    return
-  }
-  let idx = if c.retry < RECONNECT_MS.length() { c.retry } else { RECONNECT_MS.length() - 1 }
-  c.retry = c.retry + 1
-  let _ = self.set_timer(Timer::ChatReconnect(c.conversation_id, c.incarnation), RECONNECT_MS[idx])
-}
-
-fn Core::on_chat_reconnect(self : Core, conv : String, inc : Int) -> Unit {
-  match self.chats.get(conv) {
-    Some(c) => if c.incarnation == inc && c.stream_id.is_none() && self.lease().is_some() { self.open_chat_stream(c) }
-    None => ()
-  }
-}
-
 fn Core::reopen_streams(self : Core) -> Unit {
   self.reopen_live()
   for conv in self.chats.keys() {
     match self.chats.get(conv) {
       Some(c) =>
       if c.open {
-        self.request_history(c, false)
-        self.open_chat_stream(c)
+        // (a new session's read, as the chat opens)
+        self.read_open(c)
       }
       None => ()
     }
@@ -1377,34 +1887,30 @@ fn Core::on_chat_chunk(self : Core, c : ChatState, id : Int, bytes : Bytes) -> U
   let r = c.stream_reader.feed(bytes, fn(e : comma_protocol::SseEvent) { events.push(e) }, fn(_i : String) { () })
   let inc = c.incarnation
   for e in events {
-    // A restart inside this batch makes the rest of it an old incarnation's.
-    if c.incarnation != inc || c.stream_id != Some(id) {
+    // A restart inside this batch makes the rest of it an old incarnation's (its stream fenced: read_leave).
+    if c.incarnation != inc || c.stream_id != Some(id) || c.phase != ReadPhase::Following {
       break
     }
-    // (a member's stream is the Task's list events: its participants' statuses are the line's, as the Tasks stream's are
-    // the host's (conversationChannel.ts `onParticipantStatuses`); anything else says the Task changed: what is new of it
-    // is read)
-    if self.joined_task(c.group_id, c.conversation_id) {
-      if e.event == Some("task_participant_statuses") {
-        self.member_statuses(c, e.value)
-      } else {
-        self.member_changed(c)
-      }
+    // (a Task's stream is its list events: its participants' statuses are the line's; a new version reads its detail)
+    if self.read_mode(c) == "task" {
+      self.read_task_event(c, e)
       continue
     }
     match comma_protocol::decode_conversation_event(e.value, "$") {
-      Ok(ev) => self.handle_chat_event(c, ev, e.event.unwrap_or("message"))
+      Ok(ev) => {
+        self.read_frame_taken(c)
+        self.handle_chat_event(c, ev, e.event.unwrap_or("message"))
+      }
       Err(_) => ()
     }
   }
   match r {
     Ok(_) => ()
-    Err(_) => {
-      // A frame that is not JSON fails the stream (`bad_response`): it opens again after a backoff.
-      self.stop_chat_stream(c)
-      c.error = Some("bad_response")
-      self.schedule_chat_reconnect(c)
-    }
+    Err(_) =>
+      // A frame that is not JSON fails the stream (`bad_response`): as the network, after a backoff.
+      if c.stream_id == Some(id) && c.phase == ReadPhase::Following {
+        self.read_failed(c, comma_protocol::ApiError::{ code: "bad_response", message: "a frame not JSON", status: None })
+      }
   }
   self.ver_chats = self.ver_chats + 1
 }
@@ -1484,9 +1990,24 @@ fn Core::handle_chat_event(self : Core, c : ChatState, ev : comma_protocol::Conv
   if !is_ev("snapshot") {
     return
   }
+  // (the name this snapshot says is the one its notices take; what it says of the conversation's state)
+  match ev.title {
+    Some(t) => c.title = t
+    None => ()
+  }
+  match ev.status {
+    Some(st) => c.conv_status = st
+    None => ()
+  }
+  match ev.raw.get_str("activity_status") {
+    Some(st) => c.activity_status = st
+    None => ()
+  }
+  self.note_awaiting(c)
   match ev.messages {
     Some(ms) => {
-      merge_messages(c, ms)
+      self.merge_canonical(c, ms, resumed=ev.after_seq.is_some())
+      self.note_awaiting(c)
       self.keep_chat(c)
       self.keep_sends(c)
       self.release_held()

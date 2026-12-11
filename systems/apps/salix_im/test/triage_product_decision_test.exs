@@ -1,7 +1,8 @@
 defmodule SalixIM.TriageProductDecisionTest do
   use SystemsClock.Case, async: true
 
-  alias SalixIM.Triage.{ExpressionContext, ProductDecision}
+  alias SalixIM.Triage.ProductDecision
+  alias SalixIM.ExpressionContext
 
   @source_refs ["source://run/s001", "source://run/s002"]
   @principal_refs ["principal://run/self", "principal://run/p001"]

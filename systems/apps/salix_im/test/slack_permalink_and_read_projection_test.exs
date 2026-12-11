@@ -125,7 +125,7 @@ defmodule SalixIM.SlackPermalinkAndReadProjectionTest do
     Permalink.clear_cache()
 
     previous_mirror = SystemsRuntime.get_env(:salix_im, :slack_message_mirror_mod)
-    previous_reader = SystemsRuntime.get_env(:salix_im, :slack_triage_clickhouse_reader_mod)
+    previous_reader = SystemsRuntime.get_env(:salix_im, :slack_message_mirror_reader_mod)
     previous_api_base = SystemsRuntime.get_env(:salix_im, :slack_api_base_url)
     previous_owner = SystemsRuntime.get_env(:salix_im, :slack_permalink_test_owner)
     previous_handler = SystemsRuntime.get_env(:salix_im, :slack_permalink_test_handler)
@@ -133,13 +133,13 @@ defmodule SalixIM.SlackPermalinkAndReadProjectionTest do
     on_exit(fn ->
       Permalink.clear_cache()
       restore_env(:salix_im, :slack_message_mirror_mod, previous_mirror)
-      restore_env(:salix_im, :slack_triage_clickhouse_reader_mod, previous_reader)
+      restore_env(:salix_im, :slack_message_mirror_reader_mod, previous_reader)
       restore_env(:salix_im, :slack_api_base_url, previous_api_base)
       restore_env(:salix_im, :slack_permalink_test_owner, previous_owner)
       restore_env(:salix_im, :slack_permalink_test_handler, previous_handler)
     end)
 
-    Repo.query!("TRUNCATE slack_mirror_outbox")
+    Repo.query!("DELETE FROM slack_mirror_outbox")
     :ok
   end
 
@@ -265,7 +265,7 @@ defmodule SalixIM.SlackPermalinkAndReadProjectionTest do
   describe "Slack read tools projection" do
     test "slack.search strips raw blocks/thumbs/private URLs, keeps channel/permalink/reactions/files/stale, and makes zero HTTP calls" do
       SystemsRuntime.put_env(:salix_im, :slack_message_mirror_mod, Mirror)
-      SystemsRuntime.put_env(:salix_im, :slack_triage_clickhouse_reader_mod, Reader)
+      SystemsRuntime.put_env(:salix_im, :slack_message_mirror_reader_mod, Reader)
       SystemsRuntime.put_env(:salix_im, :slack_api_base_url, "http://127.0.0.1:1/api")
 
       Permalink.cache_workspace_url("T_PROJ", "https://acme.slack.com")
@@ -308,7 +308,7 @@ defmodule SalixIM.SlackPermalinkAndReadProjectionTest do
 
     test "slack.get_thread_replies and slack.get_channel_history return exact permalinks and compact reactions" do
       SystemsRuntime.put_env(:salix_im, :slack_message_mirror_mod, Mirror)
-      SystemsRuntime.put_env(:salix_im, :slack_triage_clickhouse_reader_mod, Reader)
+      SystemsRuntime.put_env(:salix_im, :slack_message_mirror_reader_mod, Reader)
       SystemsRuntime.put_env(:salix_im, :slack_api_base_url, "http://127.0.0.1:1/api")
 
       Permalink.cache_workspace_url("T_PROJ", "https://acme.slack.com")
@@ -341,7 +341,7 @@ defmodule SalixIM.SlackPermalinkAndReadProjectionTest do
     test "cold cache on legacy connect resolves workspace URL once via auth.test and caches it" do
       {:ok, _} = Application.ensure_all_started(:req)
       SystemsRuntime.put_env(:salix_im, :slack_message_mirror_mod, Mirror)
-      SystemsRuntime.put_env(:salix_im, :slack_triage_clickhouse_reader_mod, Reader)
+      SystemsRuntime.put_env(:salix_im, :slack_message_mirror_reader_mod, Reader)
       SystemsRuntime.put_env(:salix_im, :slack_permalink_test_owner, SystemsRuntime.Proc.self())
 
       SystemsRuntime.put_env(:salix_im, :slack_permalink_test_handler, fn "/api/auth.test" ->
@@ -349,7 +349,7 @@ defmodule SalixIM.SlackPermalinkAndReadProjectionTest do
          %{"ok" => true, "team_id" => "T_LEGACY", "url" => "https://example-team.slack.com/"}}
       end)
 
-      port = BanditServer.start!(fn port -> {Bandit, plug: SlackAuthLoopback, port: port} end)
+      port = BanditServer.start_plug!(SlackAuthLoopback)
       SystemsRuntime.put_env(:salix_im, :slack_api_base_url, "http://127.0.0.1:#{port}/api")
 
       legacy_connect =
@@ -378,7 +378,7 @@ defmodule SalixIM.SlackPermalinkAndReadProjectionTest do
 
     test "persisted connect workspace_url resolves with zero HTTP calls on cold cache" do
       SystemsRuntime.put_env(:salix_im, :slack_message_mirror_mod, Mirror)
-      SystemsRuntime.put_env(:salix_im, :slack_triage_clickhouse_reader_mod, Reader)
+      SystemsRuntime.put_env(:salix_im, :slack_message_mirror_reader_mod, Reader)
       SystemsRuntime.put_env(:salix_im, :slack_api_base_url, "http://127.0.0.1:1/api")
 
       persisted_connect =
@@ -396,14 +396,14 @@ defmodule SalixIM.SlackPermalinkAndReadProjectionTest do
     test "cold-cache auth.test rate limit does not fail read and omits broken bare slack.com permalink" do
       {:ok, _} = Application.ensure_all_started(:req)
       SystemsRuntime.put_env(:salix_im, :slack_message_mirror_mod, Mirror)
-      SystemsRuntime.put_env(:salix_im, :slack_triage_clickhouse_reader_mod, Reader)
+      SystemsRuntime.put_env(:salix_im, :slack_message_mirror_reader_mod, Reader)
       SystemsRuntime.put_env(:salix_im, :slack_permalink_test_owner, SystemsRuntime.Proc.self())
 
       SystemsRuntime.put_env(:salix_im, :slack_permalink_test_handler, fn "/api/auth.test" ->
         {429, [{"retry-after", "30"}], %{"ok" => false, "error" => "ratelimited"}}
       end)
 
-      port = BanditServer.start!(fn port -> {Bandit, plug: SlackAuthLoopback, port: port} end)
+      port = BanditServer.start_plug!(SlackAuthLoopback)
       SystemsRuntime.put_env(:salix_im, :slack_api_base_url, "http://127.0.0.1:#{port}/api")
 
       legacy_connect =

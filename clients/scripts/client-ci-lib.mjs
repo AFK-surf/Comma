@@ -270,6 +270,41 @@ export function workflowCiChanged(paths) {
   );
 }
 
+export function clientCiOutputs(
+  files,
+  {
+    all = false,
+    scope,
+    pullRequest = false,
+    androidFiles = files,
+    androidAll = false,
+  } = {}
+) {
+  const changed =
+    all || (scope === "build" ? clientBuildChanged(files) : clientCiChanged(files));
+  const outputs = {
+    client: changed,
+    apple: all || appleCiChanged(files, { pullRequest }),
+    android: all || androidAll || androidCiChanged(androidFiles, { pullRequest }),
+  };
+  if (scope === "build") {
+    outputs.electron = all || electronBuildChanged(files);
+  } else {
+    // Pull requests run the mac and cross-platform jobs only for their inputs;
+    // main runs them for every client change.
+    const full = !pullRequest && changed;
+    outputs.computer_use = all || full || computerUseCiChanged(files);
+    outputs.electron = all || full || electronCiChanged(files);
+    outputs.synch = all || full || synchCiChanged(files);
+    // The extension builds apart from the clients: only its own inputs run its job, on main too.
+    outputs.raycast = all || raycastCiChanged(files);
+    outputs.storybook = all || full || storybookChanged(files);
+    outputs.workflows = all || workflowCiChanged(files);
+  }
+  outputs.website = all || websiteChanged(files);
+  return outputs;
+}
+
 export function gitChangedFiles(base, head, cwd) {
   const output = execFileSync("git", ["diff", "--name-only", `${base}...${head}`], {
     cwd,

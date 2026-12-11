@@ -1,0 +1,58 @@
+// The shown conversation's sync warning, end to end over the demo core: Electron shows the channel's `syncWarning`
+// (an empty read where messages were held: "suspect-empty"; a read failing long: "stale") as a warning toast that
+// stays, with Retry now, for the active surface's conversation alone, and lets it go once the read recovers
+// (`packages/app/src/components/chat/conversation/ConversationView.tsx` `syncWarning`, `createSyncWarningRetry`).
+
+import "comma_app_state"
+
+fn sync_notice(m : comma_app_state::AppModel) -> Option[comma_app_state::Notice] {
+  let mut out : Option[comma_app_state::Notice] = None
+  for n in m.ui.notice_queue.get() {
+    if n.key == "chat-sync-warning" {
+      out = Some(n)
+    }
+  }
+  out
+}
+
+fn sync_gone(m : comma_app_state::AppModel) -> Bool {
+  m.ui.notices_gone.get().contains("chat-sync-warning")
+}
+
+test "sync warning: Home's chat read empty where it held messages warns in a toast that stays; Retry now reads again; a whole read lets it go" {
+  let r = signed_in()
+  let m = r.b.model
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+  let held = demo_msg("a-1", 1, "agent", "Held", "")
+  reply_snapshot(r, [held])
+  debug_assert(sync_notice(m) is None, "no warning while the reads are whole")
+  reply_snapshot(r, [])
+  r.b.sync()
+  match sync_notice(m) {
+    Some(n) => {
+      debug_assert(n.said == "chat_suspect_empty" && n.tone == comma_app_state::NoticeTone::NoticeWarning && n.stays, "the suspect-empty warning, staying: \{n.said}")
+      debug_assert(n.actions.length() == 1 && n.actions[0].0 == "chat_retry_sync", "with Retry now")
+      m.act(n.actions[0].1)
+      r.b.sync()
+      debug_assert(sent(r, "RefreshChat:r-demo") == 1, "Retry now reads Home's chat again")
+    }
+    None => debug_assert(false, "the warning")
+  }
+  debug_assert(!sync_gone(m), "kept while in doubt")
+  reply_snapshot(r, [held, demo_msg("a-2", 2, "agent", "New", "")])
+  r.b.sync()
+  debug_assert(sync_gone(m), "a whole read lets it go")
+}
+
+test "sync warning: only the shown conversation's: leaving Home's chat lets its warning go" {
+  let r = signed_in()
+  let m = r.b.model
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+  reply_snapshot(r, [demo_msg("a-1", 1, "agent", "Held", "")])
+  reply_snapshot(r, [])
+  r.b.sync()
+  debug_assert(sync_notice(m) is Some(_) && !sync_gone(m), "warned at Home")
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None)))
+  r.b.sync()
+  debug_assert(sync_gone(m), "no conversation of it shown: let go")
+}

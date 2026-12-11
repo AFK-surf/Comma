@@ -986,6 +986,26 @@ defmodule SalixWeb.VoiceSocketTest do
     end
   end
 
+  test "VoiceSocket refuses an operator Group before starting CallActor or realtime model", ctx do
+    {:ok, _group} =
+      SalixStore.CasRecord.update(
+        SalixStore.Keys.ctl_group(ctx.group_id),
+        &Map.put(&1, "operator", true)
+      )
+
+    {:ok, ws} = open(ctx)
+
+    VoiceWsClient.send_json(ws, %{
+      "type" => "session.start",
+      "audio_format" => "pcmu_8k",
+      "client" => "comma-voice/test"
+    })
+
+    settle_receive({:ws, ^ws, {:json, %{"type" => "error", "code" => 4503}}})
+    assert :pg.get_local_members(SalixVoice.PG, :calls) == []
+    refute_received {:fake_model, _, _}
+  end
+
   defp req(method, path, opts), do: req_as("test-token", method, path, opts)
 
   defp req_as(token, method, path, opts \\ []) do

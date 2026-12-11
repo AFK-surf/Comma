@@ -12,6 +12,7 @@ extern "C" fn comma_sock_shutdown(fd : Int) -> Int
 extern "C" fn comma_sock_set_timeout(fd : Int, timeout_ms : Int) -> Int
 extern "C" fn comma_sock_connect(host : Ptr, port : Int) -> Int
 extern "C" fn comma_sock_connect_timeout(host : Ptr, port : Int, timeout_ms : Int) -> Int
+extern "C" fn comma_sock_resolve(host : Ptr, timeout_ms : Int, out : Ptr, cap : Int) -> Int
 extern "C" fn comma_sock_readable(fd : Int, timeout_ms : Int) -> Int
 extern "C" fn comma_sock_set_write_timeout(fd : Int, timeout_ms : Int) -> Int
 extern "C" fn comma_sock_set_read_timeout(fd : Int, timeout_ms : Int) -> Int
@@ -135,6 +136,42 @@ pub fn plain_connect_timeout(w : World, host : String, port : Int, timeout_ms : 
     return Err("cancelled")
   }
   Ok(fd)
+}
+
+///|
+/// Every address `host` resolves to (the system resolver, as `plain_connect` asks it), each its family (4 or 6) and
+/// its number, within `timeout_ms`: for a caller that checks them all before it connects to one by its number. Why
+/// not, when it does not resolve in time (an answer that comes later is dropped), resolves to more than fit in 4 KiB
+/// (never a part of them), or to an address of another family.
+pub fn resolve_all(w : World, host : String, timeout_ms : Int) -> Result[Array[(Int, String)], String] {
+  let _ = w
+  let cap = 4096
+  let buf = ptr_alloc(cap.to_int64())
+  let n = comma_sock_resolve(host.as_cstr(), timeout_ms, buf, cap)
+  let _ = host.length()
+  let len = comma_cstr_len(buf, cap)
+  let text = if len > 0 { bytes_from_ptr(buf, len).to_string() } else { "" }
+  ptr_free(buf)
+  if n == -2 {
+    return Err("cannot resolve " + host)
+  }
+  if n == -3 {
+    return Err("too many addresses for " + host)
+  }
+  if n < 0 {
+    return Err("an address of another family for " + host)
+  }
+  let out : Array[(Int, String)] = []
+  for line in text.split("\n") {
+    let l = line.to_string()
+    if l.length() > 2 && (l.starts_with("4 ") || l.starts_with("6 ")) {
+      out.push((if l.starts_with("4 ") { 4 } else { 6 }, l.slice(2, l.length())))
+    }
+  }
+  if out.length() != n {
+    return Err("unreadable addresses for " + host)
+  }
+  Ok(out)
 }
 
 pub fn plain_close(w : World, fd : Int, intr : Interrupt) -> Unit {

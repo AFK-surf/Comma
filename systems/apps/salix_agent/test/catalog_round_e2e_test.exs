@@ -44,6 +44,18 @@ defmodule SalixAgent.CatalogRoundE2ETest do
     end
   end
 
+  defmodule ModelLog do
+    @moduledoc false
+    def log(%{meta: %{event: "llm_model_not_found"} = meta}, %{config: %{owner: owner}}),
+      do:
+        SystemsRuntime.Proc.send(
+          owner,
+          {:model_not_found, Map.take(meta, [:model, :provider, :funding])}
+        )
+
+    def log(_event, _config), do: :ok
+  end
+
   defmodule Resolver do
     @moduledoc false
     def resolve(_agent_id), do: {:ok, SystemsRuntime.PersistentTerm.get({__MODULE__, :route})}
@@ -191,6 +203,121 @@ defmodule SalixAgent.CatalogRoundE2ETest do
     assert openrouter.body["model"] == "openai/gpt-5.5"
   end
 
+  # A provider that answers 404 for a catalog model has stopped serving it on
+  # that Profile (production 2026-12-01..07: the Gemini subscription route).
+  # The operator alert `llm_model_not_found` reads this log event. A model only
+  # the member's own endpoint lists is the member's to fix.
+  test "a catalog model the provider answers 404 for is logged for the operator alert", %{
+    tenant: tenant
+  } do
+    :ok =
+      :logger.add_handler(:catalog_model_not_found_test, ModelLog, %{
+        config: %{owner: SystemsRuntime.Proc.self()}
+      })
+
+    on_exit(fn -> :logger.remove_handler(:catalog_model_not_found_test) end)
+
+    {:ok, _} = key(tenant, "openrouter", "sk-or-v1-e2e-0123456789abcdef")
+
+    {:ok, _} =
+      AccountPool.create(tenant, %{
+        "credential_kind" => "provider_api_key",
+        "source" => "custom",
+        "api_key" => "",
+        "base_url" => "https://relay.example.test/v1",
+        "protocol" => "chat_completions",
+        "models" => ["relay-ultra"]
+      })
+
+    providers = capture(:not_found)
+    messages = [%{"role" => "user", "content" => "hi"}]
+
+    for model <- ["gpt-5.5", "relay-ultra"] do
+      {:ok, route} =
+        AccountPool.resolve_config(
+          %{"catalog_model" => model, "allow_paid" => true, "credential_scope" => "tenant"},
+          tenant
+        )
+
+      assert {:error, %{"status" => 404}} =
+               SalixAgent.LLM.complete(messages, [], Map.put(route, "metering_disabled", true))
+    end
+
+    assert sent(providers) |> Enum.map(& &1.host) |> Enum.uniq() == [
+             "openrouter.ai",
+             "relay.example.test"
+           ]
+
+    assert_received {:model_not_found,
+                     %{model: "gpt-5.5", provider: "openrouter", funding: "tenant"}}
+
+    refute_received {:model_not_found, _}
+  end
+
+  # A retired route stays hidden if only the final answer counts: another
+  # Profile serves the request and the round succeeds. Each attempt the
+  # provider answers 404 is logged, with the route that answered it.
+  test "a 404 from one Profile is logged even when another Profile then serves", %{
+    tenant: tenant
+  } do
+    :ok =
+      :logger.add_handler(:catalog_model_not_found_fallback_test, ModelLog, %{
+        config: %{owner: SystemsRuntime.Proc.self()}
+      })
+
+    on_exit(fn -> :logger.remove_handler(:catalog_model_not_found_fallback_test) end)
+
+    {:ok, _} = key(tenant, "openrouter", "sk-or-v1-e2e-0123456789abcdef")
+    {:ok, _} = key(tenant, "openrouter", "sk-or-v1-e2e-fedcba9876543210")
+    providers = capture(:first_key_gone)
+
+    {:ok, route} =
+      AccountPool.resolve_config(
+        %{"catalog_model" => "gpt-5.5", "allow_paid" => true, "credential_scope" => "tenant"},
+        tenant
+      )
+
+    route = Map.put(route, "metering_disabled", true)
+
+    assert {:final, "hello", _} =
+             SalixAgent.LLM.complete([%{"role" => "user", "content" => "hi"}], [], route)
+
+    assert [gone, served] = Enum.map(sent(providers), & &1.headers["authorization"])
+    refute gone == served
+
+    assert_received {:model_not_found,
+                     %{model: "gpt-5.5", provider: "openrouter", funding: "tenant"}}
+
+    refute_received {:model_not_found, _}
+  end
+
+  # The site LLM proxy calls dispatch itself, and its errors have another shape.
+  test "a 404 through the site proxy is logged for the operator alert", %{tenant: tenant} do
+    :ok =
+      :logger.add_handler(:site_proxy_model_not_found_test, ModelLog, %{
+        config: %{owner: SystemsRuntime.Proc.self()}
+      })
+
+    on_exit(fn -> :logger.remove_handler(:site_proxy_model_not_found_test) end)
+
+    {:ok, _} = key(tenant, "openrouter", "sk-or-v1-e2e-0123456789abcdef")
+    _providers = capture(:not_found)
+
+    {:ok, route} =
+      AccountPool.resolve_config(
+        %{"catalog_model" => "gpt-5.5", "allow_paid" => true, "credential_scope" => "tenant"},
+        tenant
+      )
+
+    assert {:error, {:http, 404, _}} =
+             SalixLlm.SiteProxy.complete(route, %{
+               messages: [%{"role" => "user", "content" => "hi"}]
+             })
+
+    assert_received {:model_not_found,
+                     %{model: "gpt-5.5", provider: "openrouter", funding: "tenant"}}
+  end
+
   describe "a platform Router" do
     setup %{tenant: tenant} do
       platform = AccountPool.platform_tenant()
@@ -287,20 +414,30 @@ defmodule SalixAgent.CatalogRoundE2ETest do
 
   # Answer every provider request in place of the network with a 400 that no
   # other Profile can fix. `:first_host_busy` answers 429 at the first host
-  # until a request reaches another one.
+  # until a request reaches another one. `:first_key_gone` answers 404 to the
+  # first key and serves any other.
   defp capture(mode) do
     {:ok, log} = Agent.start_link(fn -> [] end)
 
     adapter = fn request ->
       body = request.body |> IO.iodata_to_binary() |> Jason.decode!()
 
-      if mode == {:answer, request.url.host},
-        do: answer(log, request, body),
-        else: refuse(log, mode, request, body)
+      if mode == {:answer, request.url.host} or
+           (mode == :first_key_gone and another_key?(log, request.headers["authorization"])),
+         do: answer(log, request, body),
+         else: refuse(log, mode, request, body)
     end
 
     Req.default_options(adapter: adapter, retry: false)
     log
+  end
+
+  # A credential other than the first one the requests carried.
+  defp another_key?(log, authorization) do
+    case log |> Agent.get(& &1) |> List.last() do
+      %{headers: %{"authorization" => first}} -> first != authorization
+      _ -> false
+    end
   end
 
   # A streamed Chat Completions reply with its usage.
@@ -332,10 +469,30 @@ defmodule SalixAgent.CatalogRoundE2ETest do
     response =
       Req.Response.new(status: 200, body: "", headers: %{"content-type" => ["text/event-stream"]})
 
-    Enum.reduce(chunks, {request, response}, fn chunk, acc ->
-      {_, acc} = request.into.({:data, chunk}, acc)
-      acc
-    end)
+    if is_function(request.into, 2) do
+      Enum.reduce(chunks, {request, response}, fn chunk, acc ->
+        {_, acc} = request.into.({:data, chunk}, acc)
+        acc
+      end)
+    else
+      reply = %{
+        "choices" => [
+          %{
+            "index" => 0,
+            "message" => %{"role" => "assistant", "content" => "hello"},
+            "finish_reason" => "stop"
+          }
+        ],
+        "usage" => %{"prompt_tokens" => 12, "completion_tokens" => 2, "total_tokens" => 14}
+      }
+
+      {request,
+       %{
+         response
+         | body: Jason.encode!(reply),
+           headers: %{"content-type" => ["application/json"]}
+       }}
+    end
   end
 
   defp refuse(log, mode, request, body) do
@@ -344,7 +501,11 @@ defmodule SalixAgent.CatalogRoundE2ETest do
         hosts = sent |> Enum.map(& &1.host) |> Enum.uniq()
 
         status =
-          if mode == :first_host_busy and hosts in [[], [request.url.host]], do: 429, else: 400
+          cond do
+            mode in [:not_found, :first_key_gone] -> 404
+            mode == :first_host_busy and hosts in [[], [request.url.host]] -> 429
+            true -> 400
+          end
 
         entry = %{
           host: request.url.host,

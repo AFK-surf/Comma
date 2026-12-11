@@ -1,0 +1,89 @@
+// The desktop's usage analytics sender (design v3.1 §3, §6): the project from build.json, each event's body as PostHog's
+// single event capture takes it, an anonymous id of this run per number, and a stop handed on.
+
+import "comma_app_state"
+import "json"
+
+test "analytics host: no key or host in build.json, nothing is reported" {
+  debug_assert(analytics_build_of("{\"version\":\"1\"}") is None, "none given")
+  debug_assert(analytics_build_of("{\"posthogKey\":\"\",\"posthogHost\":\"https://ph.example.test\"}") is None, "an empty key")
+  debug_assert(analytics_build_of("{\"posthogKey\":\"phc_x\",\"posthogHost\":\"http://ph.example.test\"}") is None, "not https")
+  match analytics_build_of("{\"posthogKey\":\"phc_x\",\"posthogHost\":\"https://ph.example.test\",\"buildSha\":\"nope\"}") {
+    Some(b) => debug_assert(b.key == "phc_x" && b.host == "https://ph.example.test" && b.build_sha == "unknown", "given: kept, a commit not 40 hex unknown")
+    None => debug_assert(false, "given: kept")
+  }
+}
+
+fn host_rec(name : String, who : comma_app_state::AnalyticsWho, props : Array[(String, json::Json)]) -> comma_app_state::AnalyticsRecord {
+  comma_app_state::AnalyticsRecord::{ event: comma_app_state::AnalyticsEvent::{ name, props }, who, anon: 3, generation: 2 }
+}
+
+test "analytics host: a body carries only listed fields, the anonymous id, a person profile only when signed in" {
+  let anon = fn(n : Int) { "anon-" + n.to_string() }
+  let body = analytics_envelope(host_rec("$pageview", comma_app_state::AnalyticsWho::Anonymous(3), [("route", json::Json::Str("/inbox")), ("email", json::Json::Str("lin@example.com"))]), "phc_x", anon, "u-1", "2026-12-11T00:00:00.000Z").unwrap_or("")
+  let v = match json::parse(body) {
+    Ok(v) => v
+    Err(_) => json::Json::Null
+  }
+  debug_assert(v.get_str("api_key") == Some("phc_x") && v.get_str("event") == Some("$pageview") && v.get_str("distinct_id") == Some("anon-3") && v.get_str("uuid") == Some("u-1"), body)
+  debug_assert(!body.contains("lin@example.com"), "an unlisted property never leaves: " + body)
+  debug_assert(body.contains("\"$process_person_profile\":false") && body.contains("\"$lib\":\"web\""), body)
+  let id = analytics_envelope(host_rec("$identify", comma_app_state::AnalyticsWho::Identified("u_a"), []), "phc_x", anon, "u-2", "t").unwrap_or("")
+  debug_assert(id.contains("\"distinct_id\":\"u_a\"") && id.contains("\"$anon_distinct_id\":\"anon-3\"") && id.contains("\"$process_person_profile\":true"), id)
+  debug_assert(analytics_envelope(host_rec("not_listed", comma_app_state::AnalyticsWho::Anonymous(0), []), "phc_x", anon, "u", "t") is None, "an event not listed: none")
+}
+
+test "analytics host: one anonymous id per number for the run, sent under its generation; a stop handed on" {
+  let sent : Array[(Int, String, String)] = []
+  let stops : Array[Int] = []
+  let mut n = 0
+  let h = AnalyticsHost::new(
+    AnalyticsBuild::{ key: "phc_x", host: "https://ph.example.test", build_sha: "unknown" },
+    fn() {
+      n = n + 1
+      let digit = (n % 10).to_string()
+      let out = StringBuilder::new()
+      for _ in 0..<32 {
+        out.write_string(digit)
+      }
+      out.to_string()
+    },
+    fn() { 1765411200123L },
+    fn(g : Int, host : String, body : String) { sent.push((g, host, body)) },
+    fn(g : Int) { stops.push(g) },
+  )
+  h.sink(host_rec("$pageview", comma_app_state::AnalyticsWho::Anonymous(3), [("route", json::Json::Str("/"))]))
+  h.sink(host_rec("$pageview", comma_app_state::AnalyticsWho::Anonymous(3), [("route", json::Json::Str("/inbox"))]))
+  let id0 = match json::parse(sent[0].2) { Ok(v) => v.get_str("distinct_id").unwrap_or(""); Err(_) => "" }
+  let id1 = match json::parse(sent[1].2) { Ok(v) => v.get_str("distinct_id").unwrap_or(""); Err(_) => "" }
+  debug_assert(sent.length() == 2 && id0 != "" && id0 == id1 && sent[0].0 == 2 && sent[0].1 == "https://ph.example.test", "the same anonymous id, its generation, the host")
+  h.stopped(3)
+  debug_assert(stops == [3], "a stop handed on")
+}
+
+// (the reviewer's) Old: the version written as 4, no variant. New: a UUIDv7 (RFC 9562) of the time and the random bytes.
+test "analytics host: event and anonymous ids are UUIDv7 of the time, the variant set" {
+  let id = analytics_uuid(1765411200123L, "ffffffffffffffffffffffff")
+  debug_assert(id.length() == 36 && id.slice(14, 15).to_string() == "7", "version 7: " + id)
+  let v = id.slice(19, 20).to_string()
+  debug_assert(v == "8" || v == "9" || v == "a" || v == "b", "variant 10: " + id)
+  debug_assert(id.starts_with("019b0ab5-1c7b-7"), "the time first: " + id)
+  debug_assert(analytics_uuid(1765411200123L, "zz") == "" && analytics_uuid(1765411200123L, "zzzzzzzzzzzzzzzzzzzz") == "", "not hex: none")
+  let a = analytics_uuid(1L, "00000000000000000000")
+  debug_assert(a == "00000000-0001-7000-8000-000000000000", "the parts in place: " + a)
+}
+
+test "analytics host: each event tells the system as the Electron app's PostHog did, so a filter by $os counts it" {
+  let anon = fn(n : Int) { "anon-" + n.to_string() }
+  let on = fn(platform : Int) {
+    let body = analytics_envelope(host_rec("comma_desktop_launched", comma_app_state::AnalyticsWho::Anonymous(3), []), "phc_x", anon, "u-1", "t", device=analytics_device_props(platform)).unwrap_or("")
+    match json::parse(body) {
+      Ok(v) => match v.get("properties") { Some(p) => (p.get_str("$os"), p.get_str("$os_version"), p.get_str("$device_type")); None => (None, None, None) }
+      Err(_) => (None, None, None)
+    }
+  }
+  debug_assert(on(3) == (Some("Windows"), Some("10"), Some("Desktop")), "Windows: as posthog-js reads Electron's Windows NT 10.0")
+  debug_assert(on(0) == (Some("Mac OS X"), Some("10.15.7"), Some("Desktop")), "macOS: as posthog-js reads Chromium's frozen Mac OS X 10_15_7")
+  debug_assert(on(5) == (Some("Linux"), None, Some("Desktop")), "Linux: no version, as posthog-js gives none")
+  debug_assert(on(4) == (None, None, None), "another system: nothing")
+}

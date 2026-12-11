@@ -28,6 +28,8 @@ struct DevicesState {
   mut devices : Array[comma_protocol::TaskDevice]
   mut loading : Bool
   mut error : Option[String]
+  // (an answer came for the workspace's devices, empty, refused or not: they are known)
+  mut answered : Bool
   mut stillfail_catalog_gen : Int
   mut ver : Int
   // The cloud Task models' read: its workspace, its three answers as they come (a refused one `Some` empty, or None
@@ -76,6 +78,7 @@ fn new_devices_state() -> DevicesState {
     devices: [],
     loading: false,
     error: None,
+    answered: false,
     stillfail_catalog_gen: 0,
     ver: 0,
     models_ws: "",
@@ -111,10 +114,13 @@ pub struct TaskDevicesView {
   pub devices : Array[comma_protocol::TaskDevice]
   pub loading : Bool
   pub error : Option[String]
+  // Whether the current workspace's devices are known: an answer came for it (empty or refused alike).
+  pub known : Bool
 }
 
 pub fn Core::task_devices(self : Core) -> TaskDevicesView {
-  TaskDevicesView::{ devices: self.devices.devices, loading: self.devices.loading, error: self.devices.error }
+  let known = self.devices.answered && self.devices.workspace == self.current_workspace.unwrap_or("")
+  TaskDevicesView::{ devices: self.devices.devices, loading: self.devices.loading, error: self.devices.error, known }
 }
 
 pub fn Core::version_task_devices(self : Core) -> Int {
@@ -131,6 +137,7 @@ fn Core::list_task_devices(self : Core, plugin : String) -> Unit {
   }
   if self.devices.workspace != ws {
     self.devices.devices = []
+    self.devices.answered = false
   }
   self.devices.workspace = ws
   self.devices.stillfail_catalog_gen = self.devices.stillfail_catalog_gen + 1
@@ -147,6 +154,7 @@ fn Core::on_task_devices(self : Core, gen : Int, ws : String, catalog_gen : Int,
     return
   }
   self.devices.loading = false
+  self.devices.answered = true
   self.on_product(gen, r, timed_out, fn(v : json::Json) {
     match comma_protocol::decode_task_devices(v, "$") {
       Ok(ds) => {
@@ -603,31 +611,16 @@ fn Core::on_tasks_more(self : Core, gen : Int, ws : String, cursor : String, r :
   self.tasks.loading_more = false
   self.ver_tasks = self.ver_tasks + 1
   // (the list moved on meanwhile, read again from its start: this page is not its next one any more)
-  if self.current_workspace != Some(ws) || self.tasks.next_cursor != Some(cursor) {
+  if !self.next_page_current(ws, cursor) {
     return
   }
   self.on_product(gen, r, timed_out, fn(v : json::Json) {
     match comma_protocol::decode_page(v, "$", comma_protocol::decode_task) {
       Ok(page) => {
-        if page.has_more && page.next_cursor.is_none() {
-          self.tasks.error = Some("bad_response: a next page without its cursor")
-          return
+        match self.append_task_page(page) {
+          Some(e) => self.tasks.error = Some(e)
+          None => ()
         }
-        for t in page.data {
-          let mut replaced = false
-          for i, x in self.tasks.items {
-            if x.id == t.id {
-              self.tasks.items[i] = t
-              replaced = true
-              break
-            }
-          }
-          if !replaced {
-            self.tasks.items.push(t)
-          }
-        }
-        self.tasks.next_cursor = if page.has_more { page.next_cursor } else { None }
-        self.tasks.paged = true
       }
       Err(e) => self.tasks.error = Some("bad_response: " + e.to_string())
     }
@@ -1046,7 +1039,12 @@ pub let task_edit_none : TaskEdit = TaskEdit::{ status: "", labels_busy: false, 
 ///|
 /// What `conv`'s details show (`task_edit_none` while nothing is known).
 pub fn Core::task_edit(self : Core, conv : String) -> TaskEdit {
-  self.task_edits.by.get(conv).unwrap_or(task_edit_none)
+  let e = self.task_edits.by.get(conv).unwrap_or(task_edit_none)
+  // (a held conversation's Task: where it runs and its Worker sessions are what the conversation shows of it)
+  match self.shown_task(conv) {
+    Some(c) => TaskEdit::{ ..e, run: c.shown.run, workers: c.shown.workers }
+    None => e
+  }
 }
 
 ///|
@@ -1056,7 +1054,8 @@ pub fn Core::version_task_edits(self : Core) -> Int {
 }
 
 fn Core::edit_task(self : Core, conv : String, f : (TaskEdit) -> TaskEdit) -> Unit {
-  let before = self.task_edit(conv)
+  // (the list's own store: what a held conversation shows over it is never written back here)
+  let before = self.task_edits.by.get(conv).unwrap_or(task_edit_none)
   let next = f(before)
   if next != before {
     self.task_edits.by.set(conv, next)
@@ -1143,16 +1142,20 @@ fn Core::set_task_status(self : Core, conv : String, status : String) -> Unit {
     self.edit_task(conv, fn(e) { TaskEdit::{ ..e, status: "failed" } })
     return
   }
-  if self.live_request("POST", comma_protocol::task_status_path(t.group_id, conv), Some(comma_protocol::task_status_body(status, version)), LiveReq::TaskStatusSet(conv)) {
+  if self.live_request("POST", comma_protocol::task_status_path(t.group_id, conv), Some(comma_protocol::task_status_body(status, version)), LiveReq::TaskStatusSet(conv, self.chat_instance(conv))) {
     self.edit_task(conv, fn(e) { TaskEdit::{ ..e, status: "pending" } })
   }
 }
 
-fn Core::on_task_status_set(self : Core, gen : Int, conv : String, r : HttpResult, timed_out : Bool) -> Unit {
+fn Core::on_task_status_set(self : Core, gen : Int, conv : String, inst : Int, r : HttpResult, timed_out : Bool) -> Unit {
   self.on_product(gen, r, timed_out, fn(v : json::Json) {
     self.took_task_answer(conv, v)
     self.edit_task(conv, fn(e) { TaskEdit::{ ..e, status: "" } })
-  }, fn(_e : comma_protocol::ApiError) { self.edit_task(conv, fn(e) { TaskEdit::{ ..e, status: "failed" } }) })
+    self.task_command_answered(conv, inst, Some(v), true)
+  }, fn(_e : comma_protocol::ApiError) {
+    self.edit_task(conv, fn(e) { TaskEdit::{ ..e, status: "failed" } })
+    self.task_command_answered(conv, inst, None, false)
+  })
 }
 
 fn Core::set_task_labels(self : Core, conv : String, labels : Array[String]) -> Unit {
@@ -1206,12 +1209,12 @@ fn Core::set_task_run(self : Core, conv : String, choice : comma_protocol::TaskR
     return
   }
   let t = match self.listed_task(conv) { Some(t) => t; None => return }
-  if self.live_request("PUT", comma_protocol::task_run_path(t.group_id, conv), Some(comma_protocol::task_run_body(choice)), LiveReq::TaskRunSet(conv)) {
+  if self.live_request("PUT", comma_protocol::task_run_path(t.group_id, conv), Some(comma_protocol::task_run_body(choice)), LiveReq::TaskRunSet(conv, self.chat_instance(conv))) {
     self.edit_task(conv, fn(e) { TaskEdit::{ ..e, switching: true, refusal: "", refusal_words: "" } })
   }
 }
 
-fn Core::on_task_run_set(self : Core, gen : Int, conv : String, r : HttpResult, timed_out : Bool) -> Unit {
+fn Core::on_task_run_set(self : Core, gen : Int, conv : String, inst : Int, r : HttpResult, timed_out : Bool) -> Unit {
   // (a refusal's reason, from its body: the product answer keeps only its code)
   let refused = match r {
     HttpResult::Answered(status, _, body) => if status == 422 { comma_protocol::task_run_refusal(comma_protocol::parse_body(body)) } else { None }
@@ -1220,7 +1223,9 @@ fn Core::on_task_run_set(self : Core, gen : Int, conv : String, r : HttpResult, 
   self.on_product(gen, r, timed_out, fn(v : json::Json) {
     self.took_task_answer(conv, v)
     self.edit_task(conv, fn(e) { TaskEdit::{ ..e, switching: false, switched: e.switched + 1 } })
+    self.task_command_answered(conv, inst, Some(v), true)
   }, fn(_e : comma_protocol::ApiError) {
+    self.task_command_answered(conv, inst, None, false)
     let (reason, words) = match refused { Some(x) => x; None => ("failed", "") }
     self.edit_task(conv, fn(e) { TaskEdit::{ ..e, switching: false, refusal: if reason == "" { "failed" } else { reason }, refusal_words: words } })
   })

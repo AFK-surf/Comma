@@ -12,8 +12,8 @@ defmodule SalixIM.SlackHistoryReader do
   alias SalixIM.Provider.Slack.API, as: SlackAPI
   alias SalixIM.ProviderConnects
   alias SalixIM.SlackMessageMirror
-  alias SalixIM.Triage.CanonicalJSON
-  alias SalixIM.Triage.ClickHouseReader
+  alias SalixIM.CanonicalJSON
+  alias SalixIM.SlackMessageMirror.Reader
   alias SalixStore.SlackMirrorBackfillLedger
 
   @page_limit 15
@@ -292,7 +292,7 @@ defmodule SalixIM.SlackHistoryReader do
   end
 
   defp archive_page(scope, request) do
-    reader = ClickHouseReader.impl()
+    reader = Reader.impl()
     kind = if request.stream_kind == "history", do: :history, else: :replies
     arity = if kind == :history, do: 2, else: 3
 

@@ -215,6 +215,28 @@ pub fn send_message_path(group : String, conversation : String) -> String {
   conversation_path(group, conversation) + "/messages?message_limit=" + STREAM_MESSAGE_LIMIT.to_string()
 }
 
+// `pollConversation` (chat/http.ts:427): a conversation with its messages, only those after `after_seq` when given
+// (a member's through its own route, `as_member_path`).
+pub fn conversation_detail_path(group : String, conversation : String, after_seq : Option[Int64]) -> String {
+  match after_seq {
+    Some(s) => conversation_path(group, conversation) + "?after_seq=" + s.to_string()
+    None => conversation_path(group, conversation)
+  }
+}
+
+// `streamConversationListEvents` for one Task (chat/http.ts:610): its Group's list stream said for it alone, a
+// member's on the Task's own route, held open by the server for `TASK_EVENT_WAIT_MS` (conversationChannel.ts
+// `streamTaskInvalidations`).
+pub let TASK_EVENT_WAIT_MS : Int = 30000
+
+pub fn task_events_path(group : String, conversation : String) -> String {
+  "/v1/comma/groups/" + enc(group) + "/conversations/events?wait=" + TASK_EVENT_WAIT_MS.to_string() + "&conversation_id=" + enc(conversation)
+}
+
+pub fn task_member_events_path(group : String, conversation : String) -> String {
+  "/v1/comma/collaborations/" + enc(group) + "/" + enc(conversation) + "/events?wait=" + TASK_EVENT_WAIT_MS.to_string() + "&conversation_id=" + enc(conversation)
+}
+
 // `streamConversationEvents` (chat/http.ts:505).
 pub fn conversation_events_path(group : String, conversation : String, after_seq : Option[Int64]) -> String {
   let base = conversation_path(group, conversation) + "/events?message_limit=" + STREAM_MESSAGE_LIMIT.to_string()

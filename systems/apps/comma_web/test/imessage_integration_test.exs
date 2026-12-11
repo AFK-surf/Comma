@@ -1,6 +1,6 @@
 defmodule CommaWeb.IMessageIntegrationTest do
   use SystemsClock.Case, async: false
-  import SystemsClock.Assertions
+  use SalixAgent.TestSupport.Settle, scope: ["Elixir.Comma"]
   import Comma.WorkspaceTestSupport
   import Plug.Conn
   import Plug.Test
@@ -265,7 +265,7 @@ defmodule CommaWeb.IMessageIntegrationTest do
       )
 
     assert :ok = IMessageIntegration.handle_event(event("2", "hello Comma"))
-    assert_receive {:router_input, router, payload, opts}
+    settle_receive({:router_input, router, payload, opts})
     assert router == workspace["router_agent_id"]
     assert inspect(payload) =~ "hello Comma"
     assert inspect(payload) =~ "imessage"
@@ -280,9 +280,9 @@ defmodule CommaWeb.IMessageIntegrationTest do
     assert :ok = IMessageIntegration.handle_event(foreign_chat)
     assert_received {:relay, "POST", "/v1/messages/text", repair}
     assert Jason.decode!(repair)["text"] =~ "Reconnect"
-    refute_receive {:router_input, _, _, _}
+    settle_refute_receive({:router_input, _, _, _})
     assert :ok = IMessageIntegration.handle_event(event("2", "hello Comma"))
-    refute_receive {:router_input, ^router, _payload, _opts}, 100
+    settle_refute_receive({:router_input, ^router, _payload, _opts}, 100)
 
     assert {:ok, %{"message_id" => "sent-1"}} =
              SalixIM.Provider.call_api(router, "imessage", "imessage.send_message", %{
@@ -353,9 +353,9 @@ defmodule CommaWeb.IMessageIntegrationTest do
       refute_received {:relay, "POST", _, _}
     end
 
-    # The relay client's 15s bound and the stalled relay run on a clock this
-    # test drives; the relay is called in-process, so the clock sees it wait.
-    drive_relay_clock()
+    # Call the relay in-process so the module's driven clock sees the 15s
+    # receive-timeout wait.
+    use_relay_plug()
     SystemsRuntime.put_env(:comma_web, :imessage_test_send_response, :timeout)
 
     assert {:error, %{"code" => "imessage_delivery_unknown", "retryable" => false}} =
@@ -463,7 +463,7 @@ defmodule CommaWeb.IMessageIntegrationTest do
     unblock_router_log = block_router_log(workspace)
     assert {:error, _} = CommaWeb.IMessageRuntime.run_once()
     assert_received {:stream_query, "after_event_id=1"}
-    refute_receive {:router_input, _, _, _}
+    settle_refute_receive({:router_input, _, _, _})
     assert cursor() == "1"
 
     :ok = unblock_router_log.()
@@ -499,7 +499,7 @@ defmodule CommaWeb.IMessageIntegrationTest do
     assert path =~ "photo.png"
     refute path =~ ".."
     assert {:ok, "test image bytes"} = SalixStore.Blob.get(agent, ref)
-    assert_receive {:router_input, ^agent, payload, _}
+    settle_receive({:router_input, ^agent, payload, _})
     assert inspect(payload) =~ path
     refute inspect(payload) =~ "test-relay-secret"
 
@@ -598,13 +598,11 @@ defmodule CommaWeb.IMessageIntegrationTest do
     Jason.decode!(conn.resp_body)
   end
 
-  defp drive_relay_clock do
-    SystemsClock.manual(drive: true, scope: ["Elixir.Comma", "Elixir.SalixIM"])
+  defp use_relay_plug do
     config = SystemsRuntime.get_env(:salix_im, :imessage)
     SystemsRuntime.put_env(:salix_im, :imessage, Keyword.put(config, :req_options, plug: Relay))
 
     on_exit(fn ->
-      SystemsClock.reset()
       SystemsRuntime.put_env(:salix_im, :imessage, config)
     end)
   end

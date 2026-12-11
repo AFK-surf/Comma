@@ -1,6 +1,5 @@
 @import "./components/compute-disk/ComputeDiskUsage.css";
 @import "tailwindcss";
-@import "markstream-react/index.css";
 @import "katex/dist/katex.min.css";
 @plugin "tailwindcss-animate";
 @import "./styles/theme.css";
@@ -30,6 +29,8 @@
 @import "./components/settings/DeviceSetupContent.css";
 @import "./components/settings/NotchWidthSetting.css";
 @import "./components/settings/ProactiveFileCardPreview.css";
+@import "./components/proactivity/ProactiveDraftPreview.css";
+@import "./components/proactivity/LocalCliConsentDialog.css";
 @import "./components/settings/SettingsSliderField.css";
 @import "./components/settings/CreatedSecretPanel.css";
 @import "./components/home-tasks/home-tasks.css";
@@ -1248,8 +1249,12 @@
     overflow: auto;
   }
 
-  .comma-scroll-area[data-orientation="horizontal"] .comma-scroll-area__content,
-  .comma-scroll-area[data-orientation="both"] .comma-scroll-area__content {
+  .comma-scroll-area[data-orientation="horizontal"]
+    > .comma-scroll-area__viewport
+    > .comma-scroll-area__content,
+  .comma-scroll-area[data-orientation="both"]
+    > .comma-scroll-area__viewport
+    > .comma-scroll-area__content {
     min-width: max-content;
   }
 
@@ -2203,6 +2208,48 @@
     margin: 0;
   }
 
+  .markdown-stream .math-inline-wrapper {
+    position: relative;
+    display: inline-block;
+  }
+
+  .markdown-stream .math-inline {
+    display: inline-block;
+    vertical-align: middle;
+  }
+
+  .markdown-stream .math-block {
+    position: relative;
+    text-align: center;
+    overflow-x: auto;
+    min-height: 40px;
+    padding: 0.5rem;
+  }
+
+  .markdown-stream .code-block-content {
+    display: grid;
+    max-height: min(70vh, 500px);
+    overflow: auto;
+    font-family: var(--font-mono);
+    line-height: 1.5;
+  }
+
+  .markdown-stream .code-block-render,
+  .markdown-stream .code-fallback-plain {
+    grid-area: 1 / 1;
+    min-width: 0;
+  }
+
+  .markdown-stream .code-block-render {
+    min-height: 1px;
+  }
+
+  .markdown-stream .unknown-node {
+    color: #6a737d;
+    font-style: italic;
+    margin: 1rem 0;
+  }
+
   .markdown-stream del {
     text-decoration-line: line-through;
   }
@@ -2544,35 +2591,6 @@
     border-radius: var(--radius-2xl);
     box-shadow: var(--shadow-lg);
   }
-}
-
-/*
- * markstream-react ships every `.markdown-renderer` as `content-visibility:
- * auto` with a flat `contain-intrinsic-size: 800px 600px`. A Comma message is
- * nothing like 600px tall, so each one off the viewport claims ~500px it does
- * not have: a Task transcript reports three to four times its real height, and
- * the reservation swaps for the true size as the reader scrolls, which moves
- * the scroll height by tens of thousands of pixels mid-gesture. The transcript
- * collapses out from under the reader, so scrolling up reads as flying: 4,000px
- * of wheel carried the reader 11,500px, back toward the Router-authored opening
- * of the Task.
- *
- * A transcript is the one place a wrong reservation compounds, because the
- * scrollport sums every message at once, and it is also where Comma least needs
- * the library's skipping: the thread windows its turns wherever a conversation
- * has them, and already defers its own expensive subtrees (code highlighting,
- * image previews). Measured on a 400-message Task: three long tasks per scroll
- * gesture before, none after, against a one-time 112ms layout for the whole
- * transcript. Markdown outside a thread keeps the library's behaviour — a
- * standalone document is read on its own, so its reservation never adds up.
- *
- * Unlayered on purpose. The library's stylesheet is imported unlayered at the
- * top of this file, so no rule inside `@layer components` can reach it however
- * specific it is.
- */
-:is(.comma-chat-thread, .comma-chat-reply-thread) .markdown-stream .markdown-renderer {
-  content-visibility: visible;
-  contain-intrinsic-size: none;
 }
 
 /* Sonner sets its own system-ui stack on the toaster. Toasts use Comma's

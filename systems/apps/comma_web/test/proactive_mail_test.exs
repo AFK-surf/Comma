@@ -166,7 +166,7 @@ defmodule CommaWeb.ProactiveMailTest do
     SalixAgent.TestSupport.stop_all_agents()
     # Schedules live in node-global SalixStore.Repo, so S3.Fake.reset/0 and
     # Comma.Repo's sandbox do not clear rows left by earlier tests in this VM.
-    SalixStore.Repo.query!("TRUNCATE schedules, schedule_runs")
+    SalixStore.Repo.query!("WITH _r AS (DELETE FROM schedule_runs) DELETE FROM schedules")
 
     old =
       for {app, key} <- [
@@ -179,7 +179,8 @@ defmodule CommaWeb.ProactiveMailTest do
             {:salix_agent, :composio_store_mod},
             {:salix_agent, :composio_client_mod},
             {:salix_agent, :schedules_mod},
-            {:salix_agent, :decide}
+            {:salix_agent, :decide},
+            {:salix_agent, :llm}
           ],
           do: {app, key, SystemsRuntime.get_env(app, key)}
 
@@ -192,6 +193,9 @@ defmodule CommaWeb.ProactiveMailTest do
     SystemsRuntime.put_env(:salix_agent, :composio_store_mod, Provider)
     SystemsRuntime.put_env(:salix_agent, :composio_client_mod, Provider)
     SystemsRuntime.put_env(:salix_agent, :schedules_mod, SalixCluster.Schedules)
+    start_supervised!(SalixAgent.LLM.Mock)
+    SalixAgent.LLM.Mock.script([])
+    SystemsRuntime.put_env(:salix_agent, :llm, SalixAgent.LLM.Mock)
 
     if SystemsRuntime.Proc.whereis(SalixStore.S3.Fake),
       do: SalixStore.S3.Fake.reset(),
@@ -969,8 +973,6 @@ defmodule CommaWeb.ProactiveMailTest do
       if mode == :hold do
         SystemsRuntime.Proc.receive do
           :continue -> :ok
-        after
-          5_000 -> raise "decision was not released"
         end
       end
 
@@ -1017,7 +1019,8 @@ defmodule CommaWeb.ProactiveMailTest do
          plug: {MailDecision, {SystemsRuntime.Proc.self(), mode}},
          ip: {127, 0, 0, 1},
          port: 0,
-         startup_log: false}
+         startup_log: false,
+         thousand_island_options: [num_acceptors: 2]}
       )
 
     {:ok, {_, port}} = ThousandIsland.listener_info(server)
@@ -1733,19 +1736,25 @@ defmodule CommaWeb.ProactiveMailTest do
     # reusable active threads so Home conversation metadata stays bounded.
     send_rows.(for i <- 1..5, do: {"burst-#{i}", "in_progress", f.user["email"], 2_000 + i})
 
-    for i <- 1..117 do
-      thread = "exhaust-#{rem(i - 1, 4) + 1}"
+    # Spend the remaining 117 agent slots in 39 batches of 3 (the per-reconcile
+    # burst cap verified above) across reusable active threads.
+    for batch <- 0..38 do
+      rows =
+        for j <- 1..3 do
+          i = batch * 3 + j
+          thread = "exhaust-#{j}"
 
-      send_rows.([
-        {thread, "needs_review", f.user["email"], 2_100 + i,
-         %{
-           "attention" => "need",
-           "waits_for" => [f.user["email"]],
-           "labels" => ["card:approval"],
-           "note" => "Ordinary approval #{i}",
-           "url" => "https://still.fail/c/#{thread}"
-         }}
-      ])
+          {thread, "needs_review", f.user["email"], 2_100 + i,
+           %{
+             "attention" => "need",
+             "waits_for" => [f.user["email"]],
+             "labels" => ["card:approval"],
+             "note" => "Ordinary approval #{i}",
+             "url" => "https://still.fail/c/#{thread}"
+           }}
+        end
+
+      send_rows.(rows)
     end
 
     {:ok, exhausted_status} = CommaWeb.HomeMail.status(f.user, %{}, f.ctx.group_id)

@@ -1,22 +1,23 @@
 // Drive's spaces rail and toolbar as DriveSpaceRail.tsx and DriveToolbar.tsx have them: a space this device serves has
 // its "…" menu (Sync to this device, Rename, Delete; the install's own folder only the switch), its Delete armed only
 // once the name is typed back; System Files a folder between the spaces and Task Files; the listing's filter an icon
-// whose menu names Device and Conflicts, and no filter in a Team Workspace.
+// whose menu names Device and Conflicts, and no filter in a Team Workspace; a sheet for a space of this computer goes
+// with a workspace that may not use it.
 
 import "comma_app_state"
 import "ui"
 import "view"
 
-fn sm_drive(team~ : Bool = false) -> (comma_app_state::AppModel, Array[comma_app_state::Effect], ui::Tester) {
-  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Drive))
+fn sm_drive(team~ : Bool = false, local_drive~ : Bool = true) -> (comma_app_state::AppModel, Array[comma_app_state::Effect], ui::Tester) {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Drive), local_drive~)
   if team {
-    m.act(comma_app_state::AppAction::WorkspaceKind(true))
+    m.act(comma_app_state::AppAction::WorkspaceKind(true, false))
   }
   m.act(comma_app_state::AppAction::DriveLoaded([comma_app_state::DriveSpace::{ id: "comma-task-files", name: "Task Files", remote: true, synced: true, writable: false }], []))
   m.act(comma_app_state::AppAction::DriveLocalSpacesLoaded([
     comma_app_state::DriveSpace::{ id: "s-smoke", name: "Comma Drive", remote: false, synced: true, writable: true },
     comma_app_state::DriveSpace::{ id: "s-docs", name: "Documents", remote: false, synced: false, writable: true },
-  ], []))
+  ], [], []))
   m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DriveLocalUpdated(comma_app_state::fixture_drive_local())))
   let fx = effects_of(m)
   let t = page(m)
@@ -66,7 +67,7 @@ test "drive rail: the spaces, then System Files, then Task Files, each a folder;
   t.dispose()
 }
 
-test "drive toolbar: the filter is an icon whose menu names Device and Conflicts; a Team Workspace has no node, so neither filter nor sync" {
+test "drive toolbar: the filter is an icon whose menu names Device and Conflicts; a Team Workspace, or one not listed yet, has no node, so neither filter nor sync" {
   let (_m, _fx, t) = sm_drive()
   t.click(view::Role::Button, label=msg("drive_filters"))
   t.run_for(400.0)
@@ -75,4 +76,22 @@ test "drive toolbar: the filter is an icon whose menu names Device and Conflicts
   let (_m2, _fx2, t2) = sm_drive(team=true)
   debug_assert(t2.query(view::Role::Button, label=msg("drive_filters")) is None && !shows(t2, msg("drive_sync_on")) && !shows(t2, "Documents"), "no node in a Team Workspace")
   t2.dispose()
+  // (as the app starts: no workspace listed yet, so no grant, whatever the host says of its node)
+  let (_m3, _fx3, t3) = sm_drive(local_drive=false)
+  debug_assert(t3.query(view::Role::Button, label=msg("drive_filters")) is None && !shows(t3, msg("drive_sync_on")) && !shows(t3, "Documents"), "no node before the workspace is listed")
+  t3.dispose()
+}
+
+test "drive rail: a sheet for one of this computer's spaces goes when the workspace worked in becomes one that may not use it (a guest's)" {
+  let (m, fx, t) = sm_drive()
+  sm_more(t, "Documents")
+  t.click(view::Role::MenuItem, label=msg("drive_space_menu_delete"))
+  t.run_for(400.0)
+  debug_assert(shows(t, msg("drive_delete_space_title", args=[("name", "Documents")])), "the stop-sharing sheet")
+  // (a guest's workspace worked in: not a Team Workspace, no grant of this computer's Drive)
+  m.act(comma_app_state::AppAction::WorkspaceKind(false, false))
+  t.run_for(400.0)
+  debug_assert(!shows(t, msg("drive_delete_space_title", args=[("name", "Documents")])), "the sheet gone")
+  debug_assert(!fx.contains(comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::LocalDriveRemoveSpace("s-docs"))), "nothing removed")
+  t.dispose()
 }

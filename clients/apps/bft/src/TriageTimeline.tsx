@@ -558,9 +558,10 @@ function OutcomeDialog({
   onClose: () => void;
 }) {
   const evidence = (key: string) => item.evidence[key] ?? 0;
+  // Only retained context takes effect; nothing promotes a candidate that was not.
   const contextEffect =
-    (item.context.candidates ?? 0) > 0
-      ? tl.contextEffect(item.context.active ?? 0, item.context.proposed ?? 0)
+    (item.context.active ?? 0) > 0
+      ? tl.contextEffect(item.context.active ?? 0)
       : undefined;
   const settled = outcomeSettled(item);
   const elapsed =

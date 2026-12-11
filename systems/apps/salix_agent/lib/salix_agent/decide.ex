@@ -163,13 +163,18 @@ defmodule SalixAgent.Decide do
   metering entrypoint, and takes `:admission_deadline` (monotonic ms). The
   result is `{:ok, answer}` or `{:error, code}` with the codes of `call/3`.
   `:actor_type` defaults to `"system"`. A user request can set it to `"user"`.
+  `settlement: "record"` keeps a platform-borne call attributed in metering
+  without charging the Group's credits.
   """
   def system_call(args, ctx, opts) do
     entrypoint = Keyword.fetch!(opts, :entrypoint)
 
-    run(args, ctx, opts[:admission_deadline],
-      entrypoint: entrypoint,
-      actor_type: Keyword.get(opts, :actor_type, "system")
+    run(
+      args,
+      ctx,
+      opts[:admission_deadline],
+      [entrypoint: entrypoint, actor_type: Keyword.get(opts, :actor_type, "system")] ++
+        if(opts[:settlement] == "record", do: [settlement: "record"], else: [])
     )
   end
 

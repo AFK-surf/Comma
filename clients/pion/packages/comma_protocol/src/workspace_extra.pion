@@ -1451,8 +1451,9 @@ pub fn task_request_grant_path(workspace : String, grant : String) -> String {
   task_request_grants_path(workspace) + "/" + enc(grant)
 }
 
+// (no workspace: the targets of the account's own, task-requests.ts :1262 `wsQuery`)
 pub fn task_request_targets_path(workspace : String) -> String {
-  "/v1/comma/task-request-targets?workspace_id=" + enc(workspace)
+  if workspace == "" { "/v1/comma/task-request-targets" } else { "/v1/comma/task-request-targets?workspace_id=" + enc(workspace) }
 }
 
 pub fn task_request_blocks_path(workspace : String) -> String {
@@ -1483,8 +1484,29 @@ pub fn incoming_task_request_decline_path(workspace : String, request : String) 
   "/v1/comma/workspaces/" + enc(workspace) + "/task-requests/" + enc(request) + "/decline"
 }
 
-pub fn accept_task_request_body() -> json::Json {
-  jobj([("to", jstr("task"))])
+// (JavaScript's `String.prototype.trim` white space: the Electron core trims a title with it)
+let JS_SPACE : String = " \t\n\u{B}\u{C}\r\u{A0}\u{1680}\u{2000}\u{2001}\u{2002}\u{2003}\u{2004}\u{2005}\u{2006}\u{2007}\u{2008}\u{2009}\u{200A}\u{2028}\u{2029}\u{202F}\u{205F}\u{3000}\u{FEFF}"
+
+///|
+/// The title a reviewed request's Task takes (task-requests.ts `params.optional(p, "title", 200)`): trimmed, ""
+/// when nothing is left (the request's own title is kept), an error when it is longer than 200 bytes, before anything
+/// is asked.
+pub fn task_request_title(raw : String) -> Result[String, String] {
+  if raw.length() > 800 {
+    return Err("invalid")
+  }
+  let t = raw.trim(JS_SPACE).to_string()
+  if t.to_bytes().length() > 200 { Err("invalid") } else { Ok(t) }
+}
+
+///|
+/// The accept's body, its title as `task_request_title` makes it (none when nothing is left of it; the core never asks
+/// with one it refuses).
+pub fn accept_task_request_body(title~ : String = "") -> json::Json {
+  match task_request_title(title) {
+    Ok(t) if t != "" => jobj([("to", jstr("task")), ("title", jstr(t))])
+    _ => jobj([("to", jstr("task"))])
+  }
 }
 
 pub fn decline_task_request_body(reason : String) -> json::Json {
@@ -1823,9 +1845,17 @@ fn opt_person(v : json::Json, key : String, path : String) -> Result[Option[Requ
 pub struct RequestGrant {
   pub id : String
   pub active : Bool
+  // An invite link not taken yet (`status: "invited"`): its link and when it ends (seconds; None no end).
+  pub invited : Bool
+  pub invite_url : String
+  pub invite_expires_at : Option[Double]
+  // How many requests a day it takes (`daily_limit`).
+  pub daily_limit : Int
   pub auto : Bool
   pub from_invite : Bool
   pub accepted_at : Option[Double]
+  // When it was made (`created_at`, seconds): People's order (`contactsOf`'s `lastAt`).
+  pub created_at : Option[Double]
   pub grantee : Option[RequestPerson]
 }
 
@@ -1839,12 +1869,18 @@ pub fn decode_request_grants(v : json::Json, path : String) -> Result[Array[Requ
   for i, r in rows {
     let p = path + "[" + i.to_string() + "]"
     let _ = obj_of(r, p)?
+    let status = req_enum(r, "status", p, ["invited", "active", "revoked"])?
     out.push(RequestGrant::{
       id: req_str(r, "id", p)?,
-      active: req_enum(r, "status", p, ["invited", "active", "revoked"])? == "active",
+      active: status == "active",
+      invited: status == "invited",
+      invite_url: opt_str(r, "invite_url", p)?.unwrap_or(""),
+      invite_expires_at: nullish_num(r, "invite_expires_at", p)?,
+      daily_limit: opt_int(r, "daily_limit", p)?.unwrap_or(0L).to_int(),
       auto: req_enum(r, "mode", p, ["review", "auto_accept"])? == "auto_accept",
       from_invite: opt_bool(r, "from_invite", p)?.unwrap_or(false),
       accepted_at: nullish_num(r, "accepted_at", p)?,
+      created_at: nullish_num(r, "created_at", p)?,
       grantee: opt_person(r, "grantee", p)?,
     })
   }
@@ -1924,6 +1960,12 @@ pub struct Contact {
   // The grant a request goes through: the first of theirs that takes one now, else their first (PeopleRoute.tsx:477).
   pub receives : Option[String]
   pub blocked : Bool
+  // Their requests to this workspace that wait (how many, the latest one), when the two last had to do with each other
+  // (seconds) and that request's title (`waiting`, `lastAt`, `lastTitle`; None/"" none).
+  pub waiting : Int
+  pub waiting_first : String
+  pub last_at : Option[Double]
+  pub last_title : String
   // Their avatar (`TaskRequestContact.avatar`): read through the first of their targets that names one
   // (`target-avatar`), else through the grant they hold from `workspace` (`grant-avatar`); None: their initials.
   pub avatar : Option[FileSource]
@@ -1945,7 +1987,7 @@ pub fn contacts_of(workspace : String, grants : Array[RequestGrant], targets : A
         return i
       }
     }
-    out.push(Contact::{ id: p.id, name: p.name.unwrap_or(""), email: p.email.unwrap_or(""), sends: None, receives: None, blocked: false, avatar: None })
+    out.push(Contact::{ id: p.id, name: p.name.unwrap_or(""), email: p.email.unwrap_or(""), sends: None, receives: None, blocked: false, waiting: 0, waiting_first: "", last_at: None, last_title: "", avatar: None })
     out.length() - 1
   }
   for t in targets {
@@ -2051,9 +2093,24 @@ pub fn decode_person_collabs(v : json::Json, path : String) -> Result[Array[Pers
         for j, mm in ms {
           let mp = p + ".members[" + j.to_string() + "]"
           let _ = obj_of(mm, mp)?
+          let status = req_str(mm, "status", mp)?
           match opt_person(mm, "person", mp)? {
-            Some(who) => members.push((who, req_str(mm, "status", mp)?))
-            None => ()
+            Some(who) => members.push((who, status))
+            None => {
+              let guest_name = nullish_str(mm, "guest_name", mp)?
+              let invited_email = nullish_str(mm, "invited_email", mp)?
+              let has_name = match guest_name {
+                Some(n) => n.trim(" \t\r\n").to_string() != ""
+                None => false
+              }
+              let has_email = match invited_email {
+                Some(e) => e.trim(" \t\r\n").to_string() != ""
+                None => false
+              }
+              if has_name || has_email {
+                members.push((RequestPerson::{ id: "", name: guest_name, email: invited_email, avatar_id: None }, status))
+              }
+            }
           }
         }
       }
@@ -2288,6 +2345,9 @@ pub struct CatalogModel {
   pub listed : Bool
   pub efforts : Array[String]
   pub routes : Array[(String, String)]
+  // (`listed_routes`: per plan source, the request id and protocol of a route only a subscription that lists the model
+  // among its `models` serves)
+  pub listed_routes : Array[(String, String, String)]
 }
 
 // Every model Comma can route, each source's name and the sources that need an endpoint of their own.
@@ -2318,13 +2378,33 @@ pub fn decode_model_catalog(v : json::Json, path : String) -> Result[ModelCatalo
     let mp = path + ".models[" + i.to_string() + "]"
     let routes : Array[(String, String)] = []
     match m.get("routes") {
-      Some(json::Json::Object(o)) => { for e in o.entries() { routes.push((e.0, req_str(e.1, "protocol", mp + ".routes." + e.0)?)) } }
+      Some(json::Json::Object(o)) => { for e in o.entries() { routes.push((e.0, catalog_protocol(e.1, mp + ".routes." + e.0)?)) } }
       _ => return Err(DecodeError::new(mp + ".routes", "expected object"))
     }
+    let listed_routes : Array[(String, String, String)] = []
+    match m.get("listed_routes") {
+      None => ()
+      Some(json::Json::Object(o)) => {
+        for e in o.entries() {
+          let rp = mp + ".listed_routes." + e.0
+          listed_routes.push((e.0, req_str(e.1, "model", rp)?, catalog_protocol(e.1, rp)?))
+        }
+      }
+      _ => return Err(DecodeError::new(mp + ".listed_routes", "expected object"))
+    }
     let listed = m.get_bool("listed").unwrap_or(true)
-    models.push(CatalogModel::{ id: req_str(m, "id", mp)?, name: req_str(m, "name", mp)?, family: opt_str(m, "family", mp)?.unwrap_or(""), vendor: req_str(m, "vendor", mp)?, listed, efforts: opt_str_array(m, "efforts", mp)?.unwrap_or([]), routes })
+    models.push(CatalogModel::{ id: req_str(m, "id", mp)?, name: req_str(m, "name", mp)?, family: opt_str(m, "family", mp)?.unwrap_or(""), vendor: req_str(m, "vendor", mp)?, listed, efforts: opt_str_array(m, "efforts", mp)?.unwrap_or([]), routes, listed_routes })
   }
   Ok(ModelCatalog::{ models, names, endpoint_required: required })
+}
+
+// (a route's protocol, one of schemas.ts's `modelProtocolSchema`)
+fn catalog_protocol(v : json::Json, path : String) -> Result[String, DecodeError] {
+  let protocol = req_str(v, "protocol", path)?
+  if protocol != "anthropic" && protocol != "chat_completions" && protocol != "responses" {
+    return Err(DecodeError::new(path + ".protocol", "unknown protocol"))
+  }
+  Ok(protocol)
 }
 
 fn wire_protocol(p : String) -> String {
@@ -2336,22 +2416,128 @@ fn wire_protocol(p : String) -> String {
   }
 }
 
-// Whether `p` can serve `m`, on or off (model-view.ts `servableRoute`): a source's route, kept to the one protocol a
-// plan or an own endpoint speaks; a Custom endpoint serves the catalog ids it listed.
+// Whether `p` can serve `m`, on or off (model-view.ts `servableRoute`): a source's route, else its listed-only route,
+// kept to the one protocol a plan or an own endpoint speaks; a listed-only route only for a plan whose own listing
+// (`models`) has the model, however spelled (`model_key`); a Custom endpoint serves the catalog ids it listed.
 pub fn servable(m : CatalogModel, p : ModelProfile, c : ModelCatalog) -> Bool {
   let own = wire_protocol(p.protocol)
   if p.source == "custom" {
     return own != "" && p.models.contains(m.id)
   }
+  let mut protocol = ""
+  // (whether the route is a listed-only one, and its request id)
+  let mut listed = false
+  let mut listed_as = ""
   for r in m.routes {
-    if r.0 == p.source {
-      if p.subscription && r.1 == "responses" && p.source != "codex" && p.source != "grok" {
-        return false
+    if protocol == "" && r.0 == p.source {
+      protocol = r.1
+    }
+  }
+  if protocol == "" {
+    for r in m.listed_routes {
+      if protocol == "" && r.0 == p.source {
+        protocol = r.2
+        listed = true
+        listed_as = r.1
       }
-      return !(c.endpoint_required.contains(p.source) && own != "" && own != r.1)
+    }
+  }
+  if protocol == "" {
+    return false
+  }
+  if p.subscription && protocol == "responses" && p.source != "codex" && p.source != "grok" {
+    return false
+  }
+  if c.endpoint_required.contains(p.source) && own != "" && own != protocol {
+    return false
+  }
+  if !listed {
+    return true
+  }
+  if !p.subscription {
+    return false
+  }
+  let key = model_key(listed_as)
+  for id in p.models {
+    if id == listed_as || model_key(id) == key {
+      return true
     }
   }
   false
+}
+
+///|
+/// What a model is, however a source spells it (model-view.ts `modelKey`, the server's systems/profiles `model_key`):
+/// lower case, no router `vendor/` prefix, no Vertex `@date`, no Bedrock region or `-v1:0`, no release date; its
+/// `[context]` kept.
+pub fn model_key(spelled : String) -> String {
+  let id = unicode_lower(js_trim(spelled))
+  let at = id.index_of("[")
+  let context = if at >= 0 { id.slice(at, id.length()).to_string() } else { "" }
+  let base = if at >= 0 { id.slice(0, at).to_string() } else { id }
+  let slashed = base.split("/")
+  let mut m = slashed[slashed.length() - 1].to_string()
+  let version = m.index_of("@")
+  if version >= 0 {
+    m = m.slice(0, version).to_string()
+  }
+  while true {
+    let dot = m.index_of(".")
+    if dot < 0 {
+      break
+    }
+    let head = m.slice(0, dot).to_string()
+    let rest = m.slice(dot + 1, m.length()).to_string()
+    if head == "" || rest == "" || !model_key_all(head, fn(c : Int) -> Bool { c >= 97 && c <= 122 }) {
+      break
+    }
+    m = rest
+  }
+  let v = station_last_index(m, "-v")
+  if v >= 0 {
+    let tail = m.slice(v + 2, m.length()).to_string()
+    let colon = tail.index_of(":")
+    if colon > 0 && colon < tail.length() - 1 && model_key_all(tail.slice(0, colon).to_string(), model_key_digit) &&
+      model_key_all(tail.slice(colon + 1, tail.length()).to_string(), model_key_digit) {
+      m = m.slice(0, v).to_string()
+    }
+  }
+  let parts = m.split("-")
+  let n = parts.length()
+  let is_digits = fn(i : Int, len : Int) -> Bool {
+    let s = parts[i].to_string()
+    s.length() == len && model_key_all(s, model_key_digit)
+  }
+  if n > 1 && is_digits(n - 1, 8) {
+    m = model_key_join(parts, n - 1)
+  } else if n > 3 && is_digits(n - 3, 4) && is_digits(n - 2, 2) && is_digits(n - 1, 2) {
+    m = model_key_join(parts, n - 3)
+  }
+  m + context
+}
+
+fn model_key_digit(c : Int) -> Bool {
+  c >= 48 && c <= 57
+}
+
+fn model_key_all(s : String, ok : (Int) -> Bool) -> Bool {
+  for i in 0..<s.length() {
+    if !ok(s.code_unit_at(i).to_int()) {
+      return false
+    }
+  }
+  true
+}
+
+fn model_key_join(parts : Array[String], n : Int) -> String {
+  let sb = StringBuilder::new()
+  for i in 0..<n {
+    if i > 0 {
+      sb.write_string("-")
+    }
+    sb.write_string(parts[i].to_string())
+  }
+  sb.to_string()
 }
 
 // Whether an Agent's requests can run on `p` (model-view.ts `usable`): on and, for a plan, signed in.
@@ -2372,7 +2558,7 @@ pub fn choosable(c : ModelCatalog, profiles : Array[ModelProfile]) -> Array[Cata
       for id in p.models {
         if !known.contains(id) {
           known.push(id)
-          out.push(CatalogModel::{ id, name: id, family: "", vendor: "custom", listed: true, efforts: [], routes: [] })
+          out.push(CatalogModel::{ id, name: id, family: "", vendor: "custom", listed: true, efforts: [], routes: [], listed_routes: [] })
         }
       }
     }
@@ -2843,4 +3029,193 @@ pub fn decode_subscription_sign_in_poll(v : json::Json, path : String) -> Result
       Ok(SubscriptionSignInPoll::PollPending(if interval > 0 { interval } else { 5 }))
     }
   }
+}
+
+///|
+/// A workspace still being set up (a new member's Team Workspace) answers a Requests read with 202
+/// `{error: "workspace_provisioning", retry_after_seconds}` (task-requests.ts `provisioningSchema` :198-204): how long
+/// until it is asked again (ms), its seconds clamped to 1-10 (none named: 1). None for any other answer.
+pub fn provisioning_wait_ms(v : json::Json) -> Option[Int] {
+  match v {
+    json::Json::Object(_) =>
+      if v.get_str("error") == Some("workspace_provisioning") {
+        let s = match v.get("retry_after_seconds") {
+          Some(json::Json::Int(n)) => n.to_double()
+          Some(json::Json::Float(n)) => n
+          _ => 1.0
+        }
+        let c = if s < 1.0 { 1.0 } else if s > 10.0 { 10.0 } else { s }
+        Some((c * 1000.0).to_int())
+      } else {
+        None
+      }
+    _ => None
+  }
+}
+
+///|
+/// A request sent to an organization's Swarm (task-requests.ts `swarmRequestSchema` :221-243).
+#derive(Eq, Debug)
+pub struct SwarmRequest {
+  pub id : String
+  pub title : String
+  pub content : String
+  pub status : String
+  pub report : Option[String]
+  pub created_at : Double
+  pub org_name : String
+  pub swarm_name : String
+  pub dashboard_url : Option[String]
+}
+
+///|
+/// A page of the Swarm requests the workspace sent (`swarmSentSchema`): its rows and the cursor of the next ("" none).
+#derive(Eq, Debug)
+pub struct SwarmSentPage {
+  pub data : Array[SwarmRequest]
+  pub next_cursor : String
+}
+
+///|
+/// An organization whose Swarms the workspace may ask (`swarmTargetsSchema`): its id, name and Swarms (id, name).
+#derive(Eq, Debug)
+pub struct SwarmTargetOrg {
+  pub org_id : String
+  pub org_name : String
+  pub swarms : Array[(String, String)]
+}
+
+pub fn swarm_requests_path(workspace : String) -> String {
+  "/v1/comma/workspaces/" + enc(workspace) + "/swarm-requests"
+}
+
+pub fn cft_swarm_targets_path(workspace : String) -> String {
+  "/v1/comma/workspaces/" + enc(workspace) + "/cft-swarm-targets"
+}
+
+///|
+/// The code the server answers while Swarm requests are switched off for the deployment (task-requests.ts `SWARM_OFF`).
+pub let SWARM_OFF : String = "swarm_task_requests_disabled"
+
+fn decode_swarm_request(v : json::Json, path : String) -> Result[SwarmRequest, DecodeError] {
+  let _ = obj_of(v, path)?
+  let who = match v.get("recipient") {
+    Some(r) => r
+    None => return Err(DecodeError::new(path + ".recipient", "required"))
+  }
+  let _ = obj_of(who, path + ".recipient")?
+  Ok(SwarmRequest::{
+    id: req_str(v, "id", path)?,
+    title: req_str(v, "title", path)?,
+    content: req_str(v, "content", path)?,
+    status: req_enum(v, "status", path, ["pending", "queued", "running", "completed", "failed", "cancelled", "dispatch_uncertain"])?,
+    report: nullish_str(v, "report_content", path)?,
+    created_at: req_num(v, "created_at", path)?,
+    org_name: req_str(who, "org_name", path + ".recipient")?,
+    swarm_name: req_str(who, "swarm_name", path + ".recipient")?,
+    dashboard_url: nullish_str(who, "dashboard_url", path + ".recipient")?,
+  })
+}
+
+pub fn decode_swarm_sent(v : json::Json, path : String) -> Result[SwarmSentPage, DecodeError] {
+  let _ = obj_of(v, path)?
+  let rows : Array[SwarmRequest] = []
+  for i, r in req_array(v, "data", path)? {
+    rows.push(decode_swarm_request(r, path + ".data[" + i.to_string() + "]")?)
+  }
+  Ok(SwarmSentPage::{ data: rows, next_cursor: nullish_str(v, "next_cursor", path)?.unwrap_or("") })
+}
+
+pub fn decode_swarm_targets(v : json::Json, path : String) -> Result[Array[SwarmTargetOrg], DecodeError] {
+  let _ = obj_of(v, path)?
+  let out : Array[SwarmTargetOrg] = []
+  for i, r in req_array(v, "data", path)? {
+    let p = path + ".data[" + i.to_string() + "]"
+    let _ = obj_of(r, p)?
+    let swarms : Array[(String, String)] = []
+    for j, s in req_array(r, "swarms", p)? {
+      let q = p + ".swarms[" + j.to_string() + "]"
+      let _ = obj_of(s, q)?
+      swarms.push((req_str(s, "swarm_id", q)?, req_str(s, "name", q)?))
+    }
+    out.push(SwarmTargetOrg::{ org_id: req_str(r, "org_id", p)?, org_name: req_str(r, "org_name", p)?, swarms })
+  }
+  Ok(out)
+}
+
+fn later_at(a : Option[Double], b : Option[Double]) -> Option[Double] {
+  match (a, b) {
+    (_, None) => a
+    (None, Some(_)) => b
+    (Some(x), Some(y)) => if y > x { b } else { a }
+  }
+}
+
+///|
+/// A Requests page's people (task-requests.ts `contactsOf` :391-493): `contacts_of`'s, then the requests either way
+/// (of people already listed) say what waits and when the two last had to do with each other. In the order they were
+/// listed: the core orders them (the latest first, then by name, `comma_i18n::name_after`).
+pub fn contacts_of_page(
+  workspace : String,
+  grants : Array[RequestGrant],
+  targets : Array[RequestTarget],
+  incoming : Array[IncomingTaskRequest],
+  sent : Array[SentTaskRequest],
+  blocked : Array[RequestPerson],
+) -> Array[Contact] {
+  let out = contacts_of(workspace, grants, targets, blocked)
+  let at_of = fn(id : String) -> Int {
+    for i, c in out {
+      if c.id == id {
+        return i
+      }
+    }
+    -1
+  }
+  for g in grants {
+    match (g.active, g.grantee) {
+      (true, Some(p)) => {
+        let i = at_of(p.id)
+        if i >= 0 {
+          out[i] = Contact::{ ..out[i], last_at: later_at(out[i].last_at, g.created_at) }
+        }
+      }
+      _ => ()
+    }
+  }
+  let noted : Map[String, Double] = Map::new()
+  let note = fn(i : Int, at : Option[Double], title : String) {
+    match at {
+      Some(t) =>
+        if noted.get(out[i].id).unwrap_or(-1.0) < t {
+          noted.set(out[i].id, t)
+          out[i] = Contact::{ ..out[i], last_title: title }
+        }
+      None => ()
+    }
+  }
+  for r in incoming {
+    let i = if r.sender_id == "" { -1 } else { at_of(r.sender_id) }
+    if i < 0 {
+      continue
+    }
+    if r.status == "pending" {
+      out[i] = Contact::{ ..out[i], waiting: out[i].waiting + 1, waiting_first: r.id }
+    }
+    out[i] = Contact::{ ..out[i], last_at: later_at(out[i].last_at, r.created_at) }
+    note(i, r.created_at, r.title)
+    if out[i].avatar.is_none() && workspace != "" && r.sender_avatar != "" {
+      out[i] = Contact::{ ..out[i], avatar: Some(FileSource::SenderAvatar(workspace, r.id, r.sender_avatar)) }
+    }
+  }
+  for r in sent {
+    let i = if r.owner_id == "" { -1 } else { at_of(r.owner_id) }
+    if i < 0 {
+      continue
+    }
+    let at = match r.task_updated_at { Some(_) => r.task_updated_at; None => match r.decided_at { Some(_) => r.decided_at; None => r.created_at } }
+    out[i] = Contact::{ ..out[i], last_at: later_at(out[i].last_at, at) }
+    note(i, at, r.title)
+  }
+  out
 }

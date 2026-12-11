@@ -279,6 +279,7 @@ defmodule SalixAgent.ToolDisclosure do
       |> Enum.filter(&SalixAgent.PrivacyCftPolicy.allowed_disclosure?(ctx, &1))
       |> Enum.filter(&SalixAgent.CrossSwarmAskPolicy.allowed_disclosure?(ctx, &1))
       |> Enum.filter(&SalixAgent.CxoDreamingPolicy.allowed_disclosure?(ctx, &1))
+      |> Enum.filter(&SalixAgent.GroupTriagePolicy.allowed_disclosure?(ctx, &1))
       |> Enum.filter(&SalixAgent.InspectorPolicy.allowed_disclosure?(ctx, &1))
       |> Enum.map(&SalixAgent.InspectorPolicy.describe(&1, ctx))
       |> reject_unconfigured_capabilities(ctx)

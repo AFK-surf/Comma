@@ -676,7 +676,12 @@ defmodule SalixAgent.Loops.LoopTasksReferenceTest do
       role: "router"
     }
 
-    server = start_supervised!({Bandit, plug: SourceAPI, port: 0, startup_log: false})
+    server =
+      start_supervised!(
+        {Bandit,
+         plug: SourceAPI, port: 0, startup_log: false, thousand_island_options: [num_acceptors: 2]}
+      )
+
     assert {:ok, {_address, port}} = ThousandIsland.listener_info(server)
     base = "http://127.0.0.1:#{port}"
 

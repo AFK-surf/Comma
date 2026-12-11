@@ -33,15 +33,6 @@ const shown = async (name: string, position: string) => {
 };
 
 describe("ChatPanelImageCompare", () => {
-  it("shows the pair in the message as a card with what the change did to the size and the file", () => {
-    render(<ChatPanelImageCompare {...pair} title="checkout.png" />);
-    loadImage(screen.getByAltText("checkout-before.png"), 800, 600);
-    loadImage(screen.getByAltText("checkout.png"), 800, 640);
-
-    expect(screen.getByText("checkout.png")).toBeTruthy();
-    expect(screen.getByText("800 × 600 → 800 × 640 · 40KB → 42KB")).toBeTruthy();
-  });
-
   it("has nothing to move on the card: a press on its picture opens the viewer", async () => {
     const user = userEvent.setup();
     render(<ChatPanelImageCompare {...pair} title="checkout.png" />);

@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { resolveElectronE2eHooks } from "../e2e-hooks";
 
+const createUserDataPath = () => "/tmp/comma-e2e-user-data";
+
 describe("Electron e2e hooks", () => {
   it("stays disabled outside Playwright test launches", () => {
     expect(
@@ -63,5 +65,108 @@ describe("Electron e2e hooks", () => {
         isPackaged: true,
       })
     ).toEqual({});
+  });
+
+  it("runs an e2e's local run only in an unpackaged test launch, and only a valid one", () => {
+    const localRun = {
+      scope: {
+        workspaceId: "ws-1",
+        deviceId: "dev-1",
+        userId: "user-1",
+        userDisplay: "Lin",
+        workspaceName: "Acme",
+        deviceName: "Lin's Mac",
+      },
+      // As the window e2e writes it: no times, no folder.
+      preferences: [
+        {
+          runtime: "claude",
+          enabled: true,
+          available: true,
+          accountSource: "local_cli",
+        },
+      ],
+      choice: null,
+    };
+    const env = {
+      COMMA_ELECTRON_E2E_LOCAL_RUN: JSON.stringify(localRun),
+      NODE_ENV: "test",
+    };
+    expect(
+      resolveElectronE2eHooks({ env, isPackaged: false, createUserDataPath }).localRun
+    ).toEqual(localRun);
+    // Not set, a release, or a launch that is no test: none of it.
+    expect(
+      resolveElectronE2eHooks({
+        env: { NODE_ENV: "test" },
+        isPackaged: false,
+        createUserDataPath,
+      }).localRun
+    ).toBeUndefined();
+    expect(
+      resolveElectronE2eHooks({ env, isPackaged: true, createUserDataPath }).localRun
+    ).toBeUndefined();
+    expect(
+      resolveElectronE2eHooks({
+        env: { ...env, NODE_ENV: "production" },
+        isPackaged: false,
+        createUserDataPath,
+      }).localRun
+    ).toBeUndefined();
+    // A script the snapshot would refuse refuses the launch.
+    expect(() =>
+      resolveElectronE2eHooks({
+        env: {
+          ...env,
+          COMMA_ELECTRON_E2E_LOCAL_RUN: JSON.stringify({ ...localRun, sheet: {} }),
+        },
+        isPackaged: false,
+        createUserDataPath,
+      })
+    ).toThrow();
+  });
+
+  it("shows an e2e's draft preview only in an unpackaged test launch, and only a valid one", () => {
+    const preview = {
+      status: "error",
+      workspaceId: "ws-1",
+      draftId: "draft-1",
+      errorCode: "permission_unverifiable",
+      retryable: true,
+    };
+    const env = {
+      COMMA_ELECTRON_E2E_PROACTIVE_PREVIEW: JSON.stringify(preview),
+      NODE_ENV: "test",
+    };
+    expect(
+      resolveElectronE2eHooks({ env, isPackaged: false, createUserDataPath })
+        .proactivePreview
+    ).toEqual(preview);
+    // A release, or a launch that is no test, has none of it.
+    expect(
+      resolveElectronE2eHooks({ env, isPackaged: true, createUserDataPath })
+        .proactivePreview
+    ).toBeUndefined();
+    expect(
+      resolveElectronE2eHooks({
+        env: { ...env, NODE_ENV: "production" },
+        isPackaged: false,
+        createUserDataPath,
+      }).proactivePreview
+    ).toBeUndefined();
+    // A state the bridge would refuse (text where none may be) refuses the launch.
+    expect(() =>
+      resolveElectronE2eHooks({
+        env: {
+          ...env,
+          COMMA_ELECTRON_E2E_PROACTIVE_PREVIEW: JSON.stringify({
+            ...preview,
+            undoBanner: {},
+          }),
+        },
+        isPackaged: false,
+        createUserDataPath,
+      })
+    ).toThrow();
   });
 });

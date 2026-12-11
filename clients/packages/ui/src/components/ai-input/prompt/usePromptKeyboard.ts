@@ -20,8 +20,6 @@ export interface PromptKeyboardOptions extends ForwardedAiInputProps<
   >;
 }
 
-export type PromptKeyboard = ReturnType<typeof usePromptKeyboard>;
-
 /**
  * The prompt's own keys: Ctrl+D starts dictation in either prompt; the plain
  * prompt also opens its edit menu from the keyboard and submits on Enter,

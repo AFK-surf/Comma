@@ -11,6 +11,7 @@ import "comma_i18n"
 import "comma_icons"
 import "comma_tokens"
 import "comma_ui"
+import "color"
 import "headless"
 import "markdown"
 import "paint"
@@ -137,6 +138,11 @@ fn runs_have_links(runs : Array[text::Run]) -> Bool {
   false
 }
 
+fn link_scheme_ok(href : String) -> Bool {
+  let lower = ascii_lower(href.slice(0, if href.length() < 8 { href.length() } else { 8 }).to_string())
+  lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("mailto:")
+}
+
 fn open_link_url(model : Option[comma_app_state::AppModel], href : String) -> Unit {
   if href.starts_with("comma:task/") {
     let tid = href.slice(11, href.length()).to_string()
@@ -152,7 +158,8 @@ fn open_link_url(model : Option[comma_app_state::AppModel], href : String) -> Un
     }
     None => ()
   }
-  if !(href.starts_with("http://") || href.starts_with("https://") || href.starts_with("mailto:")) {
+  // (HTTP(S) and `mailto:` in any case, as MarkdownStream.tsx `safeHref` reads the scheme; the href as written)
+  if !link_scheme_ok(href) {
     return
   }
   match model {
@@ -1474,45 +1481,26 @@ pub fn open_task_in(model : Option[comma_app_state::AppModel], id : String) -> U
 ///|
 // Split plain user text into runs, linkifying http:// and https:// URLs so they are clickable with Hand cursor.
 fn plain_url_runs(words : String) -> Array[text::Run] {
-  if !words.contains("http://") && !words.contains("https://") {
+  // (plainTextLinks.tsx `plainTextWithLinks`: bare HTTP(S) addresses only, every other character as written, code left
+  // alone)
+  let found = comma_ui::plain_http_urls(words)
+  if found.length() == 0 {
     return [text::plain(words)]
   }
   let out : Array[text::Run] = []
-  let n = words.length()
-  let mut i = 0
-  let mut seg_start = 0
-  let is_url_end = fn(c : Int) -> Bool {
-    c == 0x20 || c == 0x09 || c == 0x0A || c == 0x0D || c == 0x3C || c == 0x3E || c == 0x22
-  }
-  while i < n {
-    let rest = words.slice(i, n)
-    if rest.starts_with("https://") || rest.starts_with("http://") {
-      if i > seg_start {
-        out.push(text::plain(words.slice(seg_start, i)))
-      }
-      let mut j = i
-      while j < n && !is_url_end(words.code_unit_at(j)) {
-        j += 1
-      }
-      // Trim common trailing sentence punctuation from autolinked URL.
-      while j > i {
-        let last = words.code_unit_at(j - 1)
-        if last == 0x2E || last == 0x2C || last == 0x3B || last == 0x3A || last == 0x21 || last == 0x3F || last == 0x29 || last == 0x5D {
-          j -= 1
-        } else {
-          break
-        }
-      }
-      let url = words.slice(i, j)
-      out.push(text::link(url, url))
-      i = j
-      seg_start = j
-    } else {
-      i += 1
+  let mut at = 0
+  for f in found {
+    if f.0 > at {
+      out.push(text::plain(words.slice(at, f.0)))
     }
+    let url = words.slice(f.0, f.1).to_string()
+    // (plainTextLinks.tsx's anchor `font-medium`; chat-messages.css `.comma-chat-user-bubble .markdown-stream-link`
+    // underlined in the bubble's own ink)
+    out.push(text::Run::{ ..text::link(url, url), weight: comma_tokens::weight_medium, underline: true })
+    at = f.1
   }
-  if seg_start < n || out.length() == 0 {
-    out.push(text::plain(words.slice(seg_start, n)))
+  if at < words.length() {
+    out.push(text::plain(words.slice(at, words.length())))
   }
   out
 }
@@ -2573,6 +2561,25 @@ pub fn reply_bar(parent : view::View, m : comma_app_state::AppModel, thread : St
 }
 
 // (the person's own message: empty `from` and only user parts, including user TaskMention and attachment-only messages)
+// (who sent a message the bridge said nothing of (a thread its sender words do not reach, a message not in them yet):
+// the person's own, or an agent's by the name the bridge gave it (the Router's, Comma's; any other a Worker's). A
+// committed agent message roots its own thread (messageRelationships.ts `messageThreadRoots`), so it joins no run.
+// Where the bridge said who sent the others, a send not yet taken and a reply still streaming go with the one before
+// them; where it said nothing at all, only the person's own messages run together)
+fn guessed_sender(msg_ : comma_app_state::Message) -> comma_app_state::ChatSender {
+  let own = mine(msg_)
+  let streaming = msg_.id.starts_with("draft:")
+  comma_app_state::ChatSender::{
+    message: msg_.id,
+    role: if own { "self" } else if msg_.from == comma_app_state::ASSISTANT_BRAND_NAME { "router" } else { "worker" },
+    actor: msg_.from,
+    participant: "",
+    name: "",
+    platform: false,
+    root: if own || streaming { "" } else { msg_.id },
+  }
+}
+
 fn mine(msg_ : comma_app_state::Message) -> Bool {
   if msg_.from != "" {
     return false
@@ -2679,10 +2686,12 @@ pub fn followed_thread_node(parent : view::View, messages : () -> Array[comma_ap
   let _ = live_thread_node(parent, messages, signals::untracked(fn() { m.tasks.get() }), sender~, tails~, model=m, scroll=sc, place=ts.place, follows=true, thread~)
   let _ = parent.box(fn(b : view::View) -> Unit {
     let _ = b.over(view::Live::Is(true), edges=(Some(0.0), None, Some(0.0), Some(comma_tokens::space_xl))).lines_up(view::Live::Is(Some(view::Along::Middle))).points(view::Live::Is(false))
+    // (there or gone at once: `.comma-chat-new-pill` has no transition, mounted only while `showScrollToBottom`
+    // (ThreadScrollViewport.tsx:165-175))
     b.show(fn() { !chat_in_motion.get(b) && sc.reach() - sc.drawn(b.tree) > comma_tokens::space_3xl }, fn(p : view::View) -> Unit {
       let _ = p.points(view::Live::Is(true))
       let _ = back_to_bottom(p, fn() { follow_foot(ts) })
-    })
+    }, at_once=true)
   })
 }
 
@@ -3997,34 +4006,120 @@ fn thread_scroller(parent : view::View, messages : () -> Array[comma_app_state::
         None => 0.0
       }
     }
-    // (opened following the newest turn (the person's last message and all after it: conversationLayout.ts), as
-    // useStickToBottom's `newest-turn` rule does from its first layout: no further than its top at the thread's top inset (useStickToBottom's
-    // `newest-turn`: the reply streams in under it, read from its start). Back to bottom, or the hand carried to the
-    // foot, follows the foot again till the next turn)
+    // (the history there as the thread is made opens at its foot: useStickToBottom's first layout is `forceFollow()`,
+    // `syncBottom()` to the end (useStickToBottom.ts:1069-1078, :297-304). A turn this device sends while the thread is
+    // open is followed as the `newest-turn` rule says (`anchorTurn`, :1095-1102): no further than its top at the
+    // thread's top inset, the reply streaming in under it read from its start. The turn is known by the fact of its
+    // sending, never by which row is newest: the `client_request_id` it was sent under and that send's order among this
+    // device's sends (AppModel::sent_rows_of, the bridge's from the core's pending row and the server's message carrying
+    // it), sent after the thread was made (AppModel::sends_made then); its own row followed as its pending row gives way
+    // to the server's. Whatever else comes (history read, a page before, a send made before it opened first shown by a
+    // reread, a sync, another device's turn) moves nothing: at its foot it follows its foot, else it stays where it is
+    // read. Unlike the Electron app, a turn another device sends while it is open is not anchored (it keys the anchor by
+    // the newest turn). The followed turn's rows all gone (the thread read anew without it, a send taken back), it follows
+    // its foot again, and no send before it is followed again: only one made after. Back to bottom, or the hand carried
+    // to the foot, follows the foot again till the next turn)
     if follows {
       let floating = signals::untracked(fn() { chat_floating.get(frame) })
-      let had_rows = signals::ref_new(false)
-      frame.reacts(fn() -> Option[String] {
-        let ix = indexed()
-        let mut i = ix.rows.length() - 1
-        while i >= 0 {
-          if mine(ix.rows[i].1) {
-            return Some(ix.rows[i].0)
-          }
-          i = i - 1
+      let margin = if floating { comma_tokens::space_xl } else { chat_thread_inset }
+      let sent_now = fn() -> Array[(String, String, Int)] {
+        match model {
+          Some(mdl) => mdl.sent_rows_of(thread)
+          None => []
         }
-        None
-      }, fn(newest : Option[String]) {
-        if floating && !had_rows.v {
-          let rows = signals::untracked(indexed).rows
-          if rows.length() > 0 {
-            had_rows.v = true
-            if !mine(rows[rows.length() - 1].1) {
-              return
+      }
+      // (only a send made after this order is followed: this device's sends when the thread was made; in the floating
+      // Router, when the window was last opened, so the send that opens it (RouterChatFloatingContext.tsx `sendPrompt`)
+      // is followed and a send made before it never is)
+      let opened_at = fn() -> Int {
+        match model {
+          Some(mdl) => if floating { mdl.router_opened_at.get() } else { mdl.sends_made.get() }
+          None => 0
+        }
+      }
+      let after : signals::Ref[Int] = signals::ref_new(signals::untracked(opened_at))
+      // (the turn followed: its send's `client_request_id`, its order and its row's key as last told)
+      let followed : signals::Ref[Option[(String, Int, String)]] = signals::ref_new(None)
+      // (the turn whose row the list is held by (ListPlace::follow_from), "" for none)
+      let held : signals::Ref[String] = signals::ref_new("")
+      // (held by its row's top from here on; another turn's said while the list is held by the one before goes back to
+      // its foot first and lands held by this one, wherever the reader had it (useStickToBottom.ts:1095-1102: a sent
+      // turn anchors whatever the follow mode). ListPlace::follow_from: "said while it glides back to its foot
+      // (`to_end`), that glide ends where this one holds it". WORKAROUND for AFK-surf/invar: a limit said anew where
+      // the one before holds it is not taken back to the foot when the list has a margin, an end_room or a row under
+      // the new one (the tail); drop the to_end once the pin carries the fix, the tests of two turns sent here passing
+      // as they are)
+      let hold = fn(c : String, k : String) {
+        if held.v != "" && held.v != c {
+          place.to_end(glide=true)
+        }
+        place.follow_from(Some(k), margin~)
+        held.v = c
+      }
+      // (the floating Router opened again: what it followed let go, its foot followed, only a send after followed)
+      if floating {
+        frame.reacts(opened_at, fn(n : Int) {
+          after.v = n
+          if followed.v is Some(_) {
+            followed.v = None
+            held.v = ""
+            place.to_end(glide=false)
+          }
+        }, at_start=false)
+      }
+      frame.reacts(fn() -> Option[(String, Int, String)] {
+        // (the newest send made after `after` the core still holds, by its order, with its row's key ("" while its row is
+        // not yet in the thread: the core's fact told before the thread's rows, or its pending row given way to the
+        // server's message told before that message comes))
+        let ix = indexed()
+        let mut best : Option[(String, Int, String)] = None
+        for r in sent_now() {
+          let (id, crid, n) = r
+          let k = match ix.at.get("id:" + id) {
+            Some(i) => ix.rows[i].0
+            None => ""
+          }
+          match best {
+            Some((c, b, bk)) if c == crid => if bk == "" && k != "" { best = Some((c, b, k)) }
+            Some((_, b, _)) if n <= b => ()
+            _ => if n > after.v { best = Some((crid, n, k)) }
+          }
+        }
+        best
+      }, fn(now : Option[(String, Int, String)]) {
+        match (now, followed.v) {
+          // (the same turn: followed from its row as it comes, or as its pending row gives way to the server's)
+          (Some((c, n, k)), Some((c0, _, k0))) if c == c0 => {
+            if k != "" && k != k0 {
+              hold(c, k)
+              followed.v = now
+            } else if k != "" {
+              followed.v = Some((c, n, k))
             }
           }
+          // (a turn sent here since the one followed, or the first: followed from its row once it is there)
+          (Some((c, n, k)), Some((_, n0, _))) if n > n0 => {
+            if k != "" {
+              hold(c, k)
+            }
+            followed.v = Some((c, n, k))
+          }
+          // (the turn followed sent no more (taken back, the thread read anew without it): its foot again, none sent
+          // before it followed again)
+          (_, Some((_, n0, _))) => {
+            after.v = n0
+            followed.v = None
+            held.v = ""
+            place.to_end(glide=false)
+          }
+          (Some((c, n, k)), None) => {
+            if k != "" {
+              hold(c, k)
+            }
+            followed.v = Some((c, n, k))
+          }
+          (None, None) => ()
         }
-        place.follow_from(newest, margin=if floating { comma_tokens::space_xl } else { chat_thread_inset })
       })
       // (off its foot, the first block in sight and how far into it, as last seen at the width it is laid out at: a
       // width change brings it back there (useStickToBottom's `awayAnchor`), what wraps anew over it moving nothing read)
@@ -4135,7 +4230,7 @@ fn thread_scroller(parent : view::View, messages : () -> Array[comma_app_state::
         let (key, msg_) = r
         let who = match by.get(msg_.id) {
           Some(x) => x
-          None => comma_app_state::ChatSender::{ message: msg_.id, role: if mine(msg_) { "self" } else { "agent" }, actor: msg_.from, participant: "", name: "", platform: false, root: "" }
+          None => guessed_sender(msg_)
         }
         let root = if who.root != "" { who.root } else if prev_root != "" { prev_root } else { key }
         let opens = stamped_has_at(st_flags, idx) || cites_in(questions, msg_.id)
@@ -4208,19 +4303,22 @@ fn thread_scroller(parent : view::View, messages : () -> Array[comma_app_state::
           if stamped_has_at(st_flags, j) || cites_in(questions, mj.id) {
             return false
           }
+          // (with no word of who sent them, an agent's message roots its own thread, as a committed message does
+          // (messageRelationships.ts `messageThreadRoots`), so no two of them join: each wears its name and face; the
+          // person's own still run together for their bubbles' tails)
           let (_, mp) = ix.rows[j - 1]
-          mine(mp) == mine(mj) && mp.from == mj.from
+          mine(mp) && mine(mj)
         }
         let last = i + 1 >= ix.rows.length() || !joins_prev(i + 1)
         if is_self || !sender {
           return (RowIdent::none(), last)
         }
         let first = i == 0 || !joins_prev(i)
-        return (ident_of(i, msg_, first, last, None), last)
+        return (ident_of(i, msg_, first, last, Some(guessed_sender(msg_))), last)
       }
       let all = runs_with_by()
       let (first, last) = if i < all.length() { all[i] } else { (true, true) }
-      (ident_of(i, msg_, first, last, by.get(msg_.id)), last)
+      (ident_of(i, msg_, first, last, Some(match by.get(msg_.id) { Some(w) => w; None => guessed_sender(msg_) })), last)
     }
     let ident_at_key_untracked = fn(key : String) -> Option[(RowIdent, Bool)] {
       signals::untracked(fn() {
@@ -4522,15 +4620,18 @@ fn thread_scroller(parent : view::View, messages : () -> Array[comma_app_state::
           }
           // (`.comma-chat-assistant-source-label`: `13px` in, text-xs text-tertiary, `xxs` over the message; a guest's
           // name followed by ` · Guest` in text-quaternary)
+          // (the words in a box of their own: a node's own words are drawn from its edge, past its padding)
           let _ = slot.padding(view::Live::Is((user_bubble_pad_x, 0.0, 0.0, comma_tokens::space_xxs)))
-          let _ = slot.words_runs(view::Live::By(fn() {
-            let c = comma_ui::colors()
-            let runs = [text::plain(label)]
-            if guest {
-              runs.push(text::Run::{ ..text::plain(" · " + msg("people_member_guest_tag")), color: c.text_quaternary })
-            }
-            runs
-          }), look=comma_ui::words_in(comma_tokens::type_mini, wrap=true)).ink(view::Live::By(fn() { comma_ui::colors().text_tertiary }))
+          let _ = slot.box(fn(w : view::View) -> Unit {
+            let _ = w.words_runs(view::Live::By(fn() {
+              let c = comma_ui::colors()
+              let runs = [text::plain(label)]
+              if guest {
+                runs.push(text::Run::{ ..text::plain(" · " + msg("people_member_guest_tag")), color: c.text_quaternary })
+              }
+              runs
+            }), look=comma_ui::words_in(comma_tokens::type_mini, wrap=true)).ink(view::Live::By(fn() { comma_ui::colors().text_tertiary }))
+          })
         })
       }
       let body = row_box.box(fn(b : view::View) -> Unit { let _ = b.min_width(view::Live::Is(Some(0.0))) })
@@ -5117,7 +5218,7 @@ fn thread_scroller(parent : view::View, messages : () -> Array[comma_app_state::
           match model {
             Some(mdl) => column(row, fn() { 0.0 }, fn(col : view::View) {
               let _ = col.gap(view::Live::Is(comma_tokens::space_md))
-              activity_slot(col, mdl, thread, messages)
+              activity_slot(col, mdl, thread, messages, sc)
               suggestion_chips(col, mdl, thread)
             })
             None => ()
@@ -7331,7 +7432,8 @@ pub fn credit_warning_bar(parent : view::View, m : comma_app_state::AppModel) ->
       let _ = bar.box(fn(btn_wrap : view::View) -> Unit {
         let _ = btn_wrap.height(view::Live::Is(Some(28.0))).shrink(view::Live::Is(0.0))
         let _ = comma_ui::button_node(btn_wrap, fn() { msg("chat_view_usage") }, fn() {
-          m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::UsageBilling))
+          // (CreditWarningToast.tsx:47: credit_warning)
+          m.act(comma_app_state::AppAction::OpenBilling("credit_warning"))
         }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm)
       })
     })
@@ -7500,8 +7602,10 @@ fn mem_key(key : String) -> String {
 ///|
 /// Pictures in `parent`, each (media key or None, words): comma_ui's image group, opening the lightbox in the chat's
 /// layer; while a picture is not here (being read, refused, an address of the web) its words show under the group.
-/// `start` lines it up at the start (an agent's message).
-pub fn chat_pictures_node(parent : view::View, pics : Array[(Option[String], String)], model? : comma_app_state::AppModel, start~ : Bool = true) -> view::View {
+/// `start` lines it up at the start (an agent's message). A message's attached pictures are `copyable` (useImagePreviews
+/// `onCopy`): a lone one has its Copy toolbar and the preview its Copy, each putting the whole picture on the clipboard
+/// and saying so (`copyWithFeedback`: "Copied", or "Couldn’t copy").
+pub fn chat_pictures_node(parent : view::View, pics : Array[(Option[String], String)], model? : comma_app_state::AppModel, start~ : Bool = true, copyable~ : Bool = false) -> view::View {
   // (the bridge reads each picture the open thread shows: `Bridge::wire_reads`)
   let state_of = fn(k : Option[String]) -> Option[comma_app_state::MediaState] {
     match (k, model) {
@@ -7527,6 +7631,30 @@ pub fn chat_pictures_node(parent : view::View, pics : Array[(Option[String], Str
   }
   let open = signals::signal(false)
   let index = signals::signal(0)
+  // (Copy: the bytes of the picture shown as `src`, told as the clipboard takes them or not)
+  let copy = match model {
+    Some(m) if copyable =>
+      Some(comma_ui::image_copy(parent, fn(src : String, done : (Bool) -> Unit) {
+        let mut bytes : Option[Bytes] = None
+        for p in pics {
+          match p.0 {
+            Some(key) if mem_key(key) == src =>
+              match m.media_of(key) {
+                Some(comma_app_state::MediaState::MediaHere(b, _)) => bytes = Some(b)
+                _ => ()
+              }
+            _ => ()
+          }
+        }
+        match bytes {
+          Some(b) => ui::clipboard_set_image_then(b, done)
+          None => done(false)
+        }
+      }, said=fn(ok : Bool) {
+        m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(msg(if ok { "common_copied" } else { "copy_failed_title" }), if ok { "" } else { msg("copy_failed_detail") }, if ok { comma_app_state::NoticeTone::NoticeDone } else { comma_app_state::NoticeTone::NoticeFailed })))
+      }))
+    _ => None
+  }
   parent.box(fn(fig : view::View) -> Unit {
     let _ = fig.gap(view::Live::Is(comma_tokens::space_xs)).min_width(view::Live::Is(Some(0.0)))
     // (a picture of the web is read once it is drawn, each address once: `MoreCmd::LoadMedia` of its key)
@@ -7548,10 +7676,17 @@ pub fn chat_pictures_node(parent : view::View, pics : Array[(Option[String], Str
     }
     fig.switch_by(images, fn(g : view::View, ims : Array[comma_ui::GroupImage]) -> Unit {
       let _ = comma_ui::image_group_node(g, ims, open=fn(i : Int) {
+        // (the preview shows only the pictures here: the pressed one's place among them)
         if i < ims.length() && !ims[i].failed && !ims[i].uploading {
-          comma_ui::cause(fn() { index.set(i); open.set(true) })
+          let mut at = 0
+          for j in 0..<i {
+            if !ims[j].failed && !ims[j].uploading {
+              at = at + 1
+            }
+          }
+          comma_ui::cause(fn() { index.set(at); open.set(true) })
         }
-      }, start~)
+      }, start~, copy?=copy, layer?=chat_layer())
       // (what stands in for a picture not here: its words)
       for i, im in ims {
         if im.failed || im.uploading {
@@ -7567,7 +7702,7 @@ pub fn chat_pictures_node(parent : view::View, pics : Array[(Option[String], Str
       }
     })
     match chat_layer() {
-      Some(layer) => comma_ui::lightbox_node(layer, fn() { let out : Array[comma_ui::GroupImage] = []; for im in images() { if !im.failed && !im.uploading { out.push(im) } }; out }, open, index, title=msg("chat_image_group_preview"), owner=fig)
+      Some(layer) => comma_ui::lightbox_node(layer, fn() { let out : Array[comma_ui::GroupImage] = []; for im in images() { if !im.failed && !im.uploading { out.push(im) } }; out }, open, index, title=msg("chat_image_group_preview"), copy?=copy, owner=fig)
       None => ()
     }
   })
@@ -7829,7 +7964,7 @@ pub fn message_files_node(parent : view::View, m : comma_app_state::AppModel, id
       let (pics, gone) = k
       let _ = g.gap(view::Live::Is(comma_tokens::space_md)).lines_up(view::Live::Is(Some(if end { view::Along::End } else { view::Along::Start })))
       if pics.length() > 0 {
-        let _ = chat_pictures_node(g, pics, model=m, start=!end)
+        let _ = chat_pictures_node(g, pics, model=m, start=!end, copyable=true)
       }
       for f in gone {
         let key = comma_app_state::chat_file_key(f)
@@ -8473,7 +8608,8 @@ fn stop_notice(m : comma_app_state::AppModel, ps : comma_app_state::ParticipantS
     "model_unavailable" =>
       Some(StopNotice::{ title: msg("chat_model_unavailable_title"), detail: msg("chat_model_unavailable_detail"), actions: with_switch([models(msg("settings_models_title"))]) })
     "insufficient_credits" => {
-      let usage = settings(comma_app_state::SettingsTab::UsageBilling)
+      // (a stop for want of credits: client.ts `billingEntry` funding_stop, fundingStops.ts:132)
+      let usage = fn() { m.act(comma_app_state::AppAction::OpenBilling("funding_stop")) }
       let (title, detail, action) = match ps.exhaustion_scope {
         "team_member_cap" => (msg("billing_team_member_cap_title"), msg("billing_team_member_cap_detail"), msg("chat_view_usage"))
         "team_pool_exhausted" => (msg("billing_team_pool_exhausted_title"), msg("billing_team_pool_exhausted_detail"), msg("chat_view_usage"))
@@ -8515,12 +8651,11 @@ fn stop_notice(m : comma_app_state::AppModel, ps : comma_app_state::ParticipantS
 #derive(Eq, Debug)
 enum SlotLine {
   SlotNone
-  SlotActive(String, String)
+  SlotActive(String, String, String)
+  // (a reply awaited 150 s and more: ActivityLine.tsx `reply-wait-expired`, its state `waiting`)
+  SlotWaiting(String)
   SlotError(String, Bool)
 }
-
-// (how long a send waits for its reply before the line lets it go (conversationChannel.ts `AWAITING_TIMEOUT_MS`))
-let reply_wait_ms : Int64 = 150000L
 
 ///|
 /// What `thread`'s status line says now (ActivityLine.tsx ParticipantStatusSlot's presentations): a stop the
@@ -8532,6 +8667,7 @@ fn slot_line(m : comma_app_state::AppModel, thread : String, messages : Array[co
   let live = chat_live_of(m, thread)
   let ps = match live { Some(l) => l.status; None => None }
   let act = match live { Some(l) => l.activity; None => None }
+  let reply = match live { Some(l) => l.reply; None => comma_app_state::ReplyWait::NotAwaited }
   let now = m.clock.get()
   // (the newest turn: the person's last message and what came after it)
   let mut last_mine = -1
@@ -8545,8 +8681,8 @@ fn slot_line(m : comma_app_state::AppModel, thread : String, messages : Array[co
   if ended_failed {
     return SlotLine::SlotNone
   }
-  // (a send that failed waits for nothing: conversationChannel.ts clears its local wait as it fails)
-  let awaiting = last_mine >= 0 && !has_response && messages[last_mine].at_ms > 0L && now - messages[last_mine].at_ms < reply_wait_ms && m.send_failed(messages[last_mine].id) is None
+  // (a send begun here waits on its reply as the core says: `locallyAwaitingReply`, let go as it fails or at 150 s)
+  let awaiting = !has_response && reply == comma_app_state::ReplyWait::AwaitedHere
   let (state, loop_wake) = match ps { Some(p) => (p.state, p.loop_wake); None => ("", false) }
   let router_active = state == "active" && !loop_wake
   let answers_other = router_active && (match ps { Some(p) => p.working.length() > 0; None => false })
@@ -8560,7 +8696,17 @@ fn slot_line(m : comma_app_state::AppModel, thread : String, messages : Array[co
       if a.goal.trim(" ").to_string() != "" { Some(a.goal) } else { tool_label(a.tool, false, target=a.target) }
     _ => if !answers_other && !waiting && router_active { tool_label(wait_tool, false) } else { None }
   }
+  let fallback_key = if waiting { msg("chat_tool_wait") } else if has_response { msg("chat_activity_working") } else { msg("chat_activity_thinking") }
   let fallback = if waiting { with_elapsed(msg("chat_tool_wait"), seconds, true) } else if has_response { msg("chat_activity_working") } else { msg("chat_activity_thinking") }
+  let active_key = match act {
+    Some(a) if !has_response && live_activity && a.phase == "messaging" => msg("chat_activity_typing")
+    Some(a) =>
+      match exec_summary {
+        Some(s) => s
+        None => if live_activity && a.public && a.phase == "thinking" && a.summary.trim(" ").to_string() != "" { a.summary } else { fallback_key }
+      }
+    None => match exec_summary { Some(s) => s; None => fallback_key }
+  }
   let active_summary = match act {
     Some(a) if !has_response && live_activity && a.phase == "messaging" => msg("chat_activity_typing")
     Some(a) =>
@@ -8574,7 +8720,8 @@ fn slot_line(m : comma_app_state::AppModel, thread : String, messages : Array[co
   // together's line follows its Worker alone, as a Task's participants' statuses take ActivityLine.tsx's line: a line
   // that does not call Comma most often wakes no one)
   if awaiting && state == "" && act.is_none() && !m.is_together(thread) {
-    return SlotLine::SlotActive(msg("chat_activity_thinking"), "")
+    let w = msg("chat_activity_thinking")
+    return SlotLine::SlotActive(w, "", w)
   }
   match ps {
     Some(p) if p.state == "error" => {
@@ -8594,19 +8741,27 @@ fn slot_line(m : comma_app_state::AppModel, thread : String, messages : Array[co
   }
   let ongoing = has_response && router_active
   if ongoing || (!has_response && (live_activity || router_active)) {
-    return SlotLine::SlotActive(active_summary, "")
+    return SlotLine::SlotActive(active_summary, "", active_key)
+  }
+  // (awaited 150 s and more, nothing at work: ActivityLine.tsx:206-211 `replyTimedOut`)
+  if reply == comma_app_state::ReplyWait::AwaitTimedOut {
+    return SlotLine::SlotWaiting(msg("chat_timeout"))
   }
   if thread == "home" && state != "error" {
     // (useActivityFocus `working`: the Router idle, a Task this chat made run by its Worker)
     for t in home_dock_tasks(m.tasks.get(), messages) {
       if t.state == comma_app_state::TaskState::InProgress && t.title != "" {
-        return SlotLine::SlotActive(msg("chat_activity_worker_task", args=[("title", cut_words(t.title, 36))]), t.id)
+        let w = msg("chat_activity_worker_task", args=[("title", cut_words(t.title, 36))])
+        return SlotLine::SlotActive(w, t.id, w)
       }
     }
   } else if ps.is_none() && messages.length() == 1 && !mine(messages[0]) {
     // (workerStarting.ts: a Task in progress whose newest message is still its brief, before anyone reports)
     match comma_app_state::find_task(m.tasks.get(), thread) {
-      Some(t) if t.state == comma_app_state::TaskState::InProgress => return SlotLine::SlotActive(msg("chat_activity_working"), "")
+      Some(t) if t.state == comma_app_state::TaskState::InProgress => {
+        let w = msg("chat_activity_working")
+        return SlotLine::SlotActive(w, "", w)
+      }
       _ => ()
     }
   }
@@ -8615,10 +8770,9 @@ fn slot_line(m : comma_app_state::AppModel, thread : String, messages : Array[co
 
 // (the line's words changing: the old ones leave `md` up as the new rise `md` from below, both at once (one layer
 // readable through the swap: ai-activity.css `.comma-ai-activity-text-layer`, enter over state-change, exit over
-// reveal-item, on smooth-out); while work runs a band of light sweeps them (gradientShimmerBand.ts: 2s on light-sweep,
-// then a 300ms pause; its spread five pixels a character up to 48, across the words and back out), on the resident
-// clock; still with motion reduced)
-fn slot_words(parent : view::View, words : () -> String, shimmer : () -> Bool) -> Unit {
+// reveal-item, on smooth-out); while work runs a band of light sweeps the new ones (shine_band, shine_glyph), on the
+// resident clock; still with motion reduced)
+fn slot_words(parent : view::View, words : () -> String, key : () -> String, shimmer : () -> Bool, scroll : view::Scroll) -> Unit {
   let _ = parent.box(fn(cell : view::View) -> Unit {
     let _ = cell.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
     let now = signals::signal(signals::untracked(words))
@@ -8626,6 +8780,43 @@ fn slot_words(parent : view::View, words : () -> String, shimmer : () -> Bool) -
     let turn = signals::signal(0)
     let come : signals::Ref[comma_ui::Eased] = signals::ref_new(comma_ui::Eased::new(1.0))
     let gone : signals::Ref[comma_ui::Eased] = signals::ref_new(comma_ui::Eased::new(0.0))
+    // (the sweep's origin on the 2300 ms resident cycle, last active phase, resume phase, and scroll-pause state:
+    // useGradientShimmer.ts:54-115, AiActivity.tsx:139-144 `contentIdentity: snapshot.key`; only `cycle_resident` is
+    // read, never `drawn_at`, so Invar's clock-read gate holds)
+    let origin : signals::Ref[Double] = signals::ref_new(-1.0)
+    let last_elapsed : signals::Ref[Double] = signals::ref_new(0.0)
+    let resume_from : signals::Ref[Double] = signals::ref_new(0.0)
+    let scroll_paused = signals::signal(false)
+    let scroll_timer : signals::Ref[() -> Unit] = signals::ref_new(fn() { () })
+    let _ = cell.owns(fn() { (scroll_timer.v)() })
+    cell.reacts(key, fn(_) -> Unit {
+      // (a new activity restarts the sweep from 0 ms; elapsed-second ticks under the same key keep the phase)
+      (scroll_timer.v)()
+      scroll_timer.v = fn() { () }
+      origin.v = -1.0
+      last_elapsed.v = 0.0
+      resume_from.v = 0.0
+      if signals::untracked(fn() { scroll_paused.get() }) {
+        scroll_paused.set(false)
+      }
+    }, at_start=false)
+    cell.reacts(fn() { scroll.drawn(cell.tree) }, fn(_) -> Unit {
+      if origin.v < 0.0 || !signals::untracked(shimmer) || ui::reduced_motion() {
+        return
+      }
+      (scroll_timer.v)()
+      if !signals::untracked(fn() { scroll_paused.get() }) {
+        resume_from.v = last_elapsed.v
+        scroll_paused.set(true)
+      }
+      // (gradientShimmerBand.ts:14 `scrollIdleMs: 120`: resume from the held phase 120 ms after the last scroll)
+      scroll_timer.v = ui::after(cell, 120.0, fn() {
+        if signals::untracked(fn() { scroll_paused.get() }) {
+          origin.v = -1.0
+          scroll_paused.set(false)
+        }
+      })
+    }, at_start=false)
     cell.reacts(words, fn(next : String) -> Unit {
       let cur = signals::untracked(fn() { now.get() })
       if next == cur {
@@ -8652,45 +8843,99 @@ fn slot_words(parent : view::View, words : () -> String, shimmer : () -> Bool) -
       .alpha(view::Live::By(share))
       .offset(view::Live::By(fn() { (0.0, if ui::reduced_motion() { 0.0 } else { -rise * (1.0 - share()) }) }))
     })
-    let line = cell.box(fn(line : view::View) -> Unit {
+    let _ = cell.box(fn(line : view::View) -> Unit {
       let share = fn() { let _ = turn.get(); come.v.shown(line) }
       let _ = line
       .words(view::Live::By(fn() { now.get() }), look=look)
       .ink(view::Live::By(quaternary))
       .alpha(view::Live::By(share))
       .offset(view::Live::By(fn() { (0.0, if ui::reduced_motion() { 0.0 } else { rise * (1.0 - share()) }) }))
-    })
-    // (the band: a window `2 × spread` wide, its ends faded, over the words, holding them again in light)
-    cell.show(fn() { shimmer() && !ui::reduced_motion() }, fn(b : view::View) -> Unit {
-      let spread = fn() { let n = now.get().length().to_double() * 5.0; if n > 48.0 { 48.0 } else { n } }
-      let sweep = 2000.0
-      let period = sweep + 300.0
-      let along = comma_ui::curve(comma_tokens::ease_light_sweep)
-      // (where the band's start is: from `2 × spread` before the words to past their end)
-      let at = fn() {
-        let (_x, _y, w, _h) = cell.rect()
-        let t = b.cycle_resident(period) * period
-        let k = if t >= sweep { 1.0 } else { along(t / sweep) }
-        -2.0 * spread() + k * (w + 2.0 * spread())
-      }
-      let _ = b
-      .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, Some(0.0)))
-      .points(view::Live::Is(false))
-      .clips(view::Live::Is(true))
-      .width(view::Live::By(fn() { Some(2.0 * spread()) }))
-      .fades(view::Live::By(fn() { (spread(), 0.0, spread(), 0.0) }))
-      .offset(view::Live::By(fn() { (at(), 0.0) }))
-      let _ = b.box(fn(lit : view::View) -> Unit {
-        let _ = lit
-        .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None))
-        .width(view::Live::By(fn() { let (_x, _y, w, _h) = cell.rect(); Some(w) }))
-        .words(view::Live::By(fn() { now.get() }), look=look)
-        .ink(view::Live::Is(comma_tokens::palette_brand_200))
-        .alpha(view::Live::By(fn() { let _ = turn.get(); come.v.shown(line) }))
-        .offset(view::Live::By(fn() { (-at(), 0.0) }))
-      })
+      .glyphs_by(view::Live::By(fn() { let _ = key(); shine_band(line, now.get(), shimmer(), scroll_paused.get(), origin, last_elapsed, resume_from) }), shine_glyph)
     })
   })
+}
+
+// (where the band of light over a working line is (gradientShimmerBand.ts measureShimmerBand): its spread five
+// pixels a character up to 48, both at the words' size over 14 (:39-42); its middle from `spread` before the words to
+// `spread` past their end (:49, :55), sweeping immediately from 0..2000 ms on cubic-bezier(0.76, 0, 0.24, 1) (:10,
+// :17), then still 300 ms (:12, useGradientShimmer.ts:73), read on the line itself so no step is woken where it is not
+// drawn (View::cycle_resident); frozen at `resume_from` while scrolling and resumed 120 ms after the last scroll. Its
+// middle, spread and the words' own colour, (0, 0, 0) where there is none: not working, paused in the 300 ms idle
+// interval, or motion reduced (useGradientShimmer.ts:50))
+fn shine_band(line : view::View, words : String, on : Bool, scroll_paused : Bool, origin : signals::Ref[Double], last_elapsed : signals::Ref[Double], resume_from : signals::Ref[Double]) -> (Double, Double, Int64) {
+  if !on || ui::reduced_motion() {
+    return (0.0, 0.0, 0L)
+  }
+  let sweep = 2000.0
+  let pause = 300.0
+  let period = sweep + pause
+  let elapsed = if scroll_paused {
+    resume_from.v
+  } else {
+    let cyc = line.cycle_resident(period) * period
+    if origin.v < 0.0 {
+      let o = cyc - resume_from.v
+      origin.v = o - (o / period).floor() * period
+    }
+    let raw = cyc - origin.v
+    let e = raw - (raw / period).floor() * period
+    last_elapsed.v = e
+    e
+  }
+  if elapsed >= sweep {
+    return (0.0, 0.0, 0L)
+  }
+  let mut n = 0
+  for i in 0..<words.length() {
+    // (a character's first byte: not a continuation `10xxxxxx`)
+    if (words.code_unit_at(i) & 0xC0) != 0x80 {
+      n += 1
+    }
+  }
+  let scale = comma_tokens::type_small.size / 14.0
+  let spread = if n.to_double() * 5.0 < 48.0 { n.to_double() * 5.0 * scale } else { 48.0 * scale }
+  let k = comma_ui::curve(comma_tokens::Bezier::{ x1: 0.76, y1: 0.0, x2: 0.24, y2: 1.0 })(elapsed / sweep)
+  let (_x, _y, w, _h) = line.rect()
+  (-spread + k * (w + 2.0 * spread), spread, comma_ui::colors().text_quaternary)
+}
+
+// (a glyph's colour under the band (ai-activity.css `.comma-ai-activity-text-summary[data-shimmer-ready]::after`): the
+// words' colour, under a gradient at 105deg, transparent `spread` out from its middle, then the words' colour 42% in
+// the brand-300 (brand-50 after the middle) at 0.72 of it, brand-300 and brand-50 at 0.44 of that, brand-200 and
+// brand-100 a third of that in; taken where the glyph's middle is, along the gradient's line at the line's middle
+// (its x by sin 105deg))
+fn shine_glyph(band : (Double, Double, Int64), at : view::GlyphAt) -> view::GlyphLook {
+  let (middle, spread, base) = band
+  if spread <= 0.0 || at.line < 0 {
+    return view::GlyphLook::still()
+  }
+  let d = (at.cx - middle) * 0.9659258262890683
+  if d <= -spread || d >= spread {
+    return view::GlyphLook::still()
+  }
+  let mid = spread * 0.72
+  let core = mid * 0.44
+  let inner = core / 3.0
+  let stops : Array[(Double, Int64)] = [
+    (-spread, 0L),
+    (-mid, color::mix_rgba_oklab(base, 0.42, comma_tokens::palette_brand_300)),
+    (-core, comma_tokens::palette_brand_300),
+    (-inner, comma_tokens::palette_brand_200),
+    (inner, comma_tokens::palette_brand_100),
+    (core, comma_tokens::palette_brand_50),
+    (mid, color::mix_rgba_oklab(base, 0.42, comma_tokens::palette_brand_50)),
+    (spread, 0L),
+  ]
+  let mut i = 1
+  while i < stops.length() - 1 && d > stops[i].0 {
+    i += 1
+  }
+  let (x0, c0) = stops[i - 1]
+  let (x1, c1) = stops[i]
+  // (premultiplied between stops, as a gradient through transparent is; then over the words' colour)
+  let c = comma_ui::mix(c1, (d - x0) / (x1 - x0), c0)
+  let a = (c & 0xFFL).to_double() / 255.0
+  view::GlyphLook::of(color=comma_ui::mix(c | 0xFFL, a, base))
 }
 
 // (the Comma mark on its disc, a status line's avatar: `.comma-chat-assistant-source-avatar.comma-chat-assistant-router-mark`)
@@ -8912,7 +9157,7 @@ fn stop_card(parent : view::View, label : String, notice : Option[StopNotice]) -
 /// before the bubble); on Home a Task its Worker runs makes the bubble its link, its card over it after 300ms (the Task's
 /// title and its Worker's latest step); a stop, its notice card, as tall as it is. A line that stops working is held
 /// 180ms (useThinkingContinuity), so a brief gap between two reports shows nothing new.
-fn activity_slot(parent : view::View, m : comma_app_state::AppModel, thread : String, messages : () -> Array[comma_app_state::Message]) -> Unit {
+fn activity_slot(parent : view::View, m : comma_app_state::AppModel, thread : String, messages : () -> Array[comma_app_state::Message], scroll : view::Scroll) -> Unit {
   let in_task = thread != "home"
   let wanted = parent.memo_by(fn() { slot_line(m, thread, messages()) }, fn(a, b) { a == b })
   // (what shows: what is wanted, a working line held 180ms past its end)
@@ -8922,7 +9167,7 @@ fn activity_slot(parent : view::View, m : comma_app_state::AppModel, thread : St
     (hold.v)()
     hold.v = fn() { () }
     match (signals::untracked(fn() { shown.get() }), next) {
-      (SlotLine::SlotActive(_, _), SlotLine::SlotNone) => hold.v = ui::after(parent, 180.0, fn() { shown.set(SlotLine::SlotNone) })
+      (SlotLine::SlotActive(_, _, _), SlotLine::SlotNone) => hold.v = ui::after(parent, 180.0, fn() { shown.set(SlotLine::SlotNone) })
       _ => shown.set(next)
     }
   }, at_start=false)
@@ -8933,8 +9178,9 @@ fn activity_slot(parent : view::View, m : comma_app_state::AppModel, thread : St
     slot.switch_by(fn() {
       match shown.get() {
         SlotLine::SlotNone => (0, "")
-        SlotLine::SlotActive(_, t) => (1, t)
+        SlotLine::SlotActive(_, t, _) => (1, t)
         SlotLine::SlotError(_, _) => (2, "")
+        SlotLine::SlotWaiting(_) => (3, "")
       }
     }, fn(v : view::View, key : (Int, String)) -> Unit {
       let (kind, link) = key
@@ -8955,10 +9201,14 @@ fn activity_slot(parent : view::View, m : comma_app_state::AppModel, thread : St
         })
         return
       }
-      let words = fn() { match shown.get() { SlotLine::SlotActive(w, _) => w; _ => "" } }
+      let words = fn() { match shown.get() { SlotLine::SlotActive(w, _, _) | SlotLine::SlotWaiting(w) => w; _ => "" } }
+      let activity_key = fn() { match shown.get() { SlotLine::SlotActive(_, _, k) => k; _ => "" } }
+      // (at work: its avatars and its words' sweep; waiting past 150 s: the bubble and its mark still there, no avatars,
+      // no sweep (ActivityLine.tsx: avatars and `shimmer` only while `active`))
+      let working = kind == 1
       let _ = v.box(fn(row : view::View) -> Unit {
         let _ = row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).min_height(view::Live::Is(Some(comma_tokens::space_4xl))).min_width(view::Live::Is(Some(0.0)))
-        if in_task {
+        if in_task && working {
           // (`.comma-chat-activity-row:has(> .comma-chat-activity-avatars)`: into the avatar gutter)
           let _ = row.margin(view::Live::By(fn() { (-chat_gutter(row), 0.0, 0.0, 0.0) }))
           router_disc(row)
@@ -8975,7 +9225,7 @@ fn activity_slot(parent : view::View, m : comma_app_state::AppModel, thread : St
           if !in_task {
             let _ = comma_ui::product_mark_node(b, side=comma_tokens::space_xl, ink=fn() { comma_ui::colors().text_primary })
           }
-          slot_words(b, words, fn() { true })
+          slot_words(b, words, activity_key, fn() { working }, scroll)
         }
         if link == "" {
           let _ = row.box(fn(b : view::View) -> Unit {
@@ -9067,7 +9317,7 @@ pub fn send_failed_node(parent : view::View, m : comma_app_state::AppModel, thre
             let _ = lead.row(view::Live::Is(true)).wraps(view::Live::Is(Some(comma_tokens::space_md))).gap(view::Live::Is(comma_tokens::space_md))
             if out_of_credits {
               let team = signals::untracked(fn() { m.settings_feed.get().team })
-              notice_action(lead, StopAction::{ label: if team { msg("chat_view_usage") } else { msg("chat_add_credits") }, run: fn() { m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::UsageBilling)) } }, false)
+              notice_action(lead, StopAction::{ label: if team { msg("chat_view_usage") } else { msg("chat_add_credits") }, run: fn() { m.act(comma_app_state::AppAction::OpenBilling("failed_delivery")) } }, false)
             }
             for ma in missing {
               let att_id = ma.0

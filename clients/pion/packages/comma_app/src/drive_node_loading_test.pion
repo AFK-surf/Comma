@@ -1,0 +1,64 @@
+// The node's space is listed by the node alone (DriveFileList.tsx shows it by the node's state, never by what the core
+// still reads): Task Files pages being read neither hide its file nor hold its pane on "Loading Drive…".
+
+import "comma_app_state"
+import "ui"
+import "view"
+
+fn nl_model() -> comma_app_state::AppModel {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Drive), w=1440.0, h=900.0, clock=comma_app_state::fixture_now_ms)
+  let loc = comma_app_state::DriveLocalState::{ ..comma_app_state::fixture_drive_local(), local_sync_enabled: true, node: comma_app_state::DriveNodeStatus::NodeReady }
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DriveLocalUpdated(loc)))
+  m
+}
+
+fn nl_core_spaces() -> Array[comma_app_state::DriveSpace] {
+  [
+    comma_app_state::DriveSpace::{ id: "comma-drive", name: "Lin", remote: true, synced: true, writable: true },
+    comma_app_state::DriveSpace::{ id: "comma-task-files", name: "Task Files", remote: true, synced: true, writable: false },
+  ]
+}
+
+fn nl_node_space() -> comma_app_state::DriveSpace {
+  comma_app_state::DriveSpace::{ id: "comma-drive", name: "Lin's Comma Drive", remote: false, synced: true, writable: true }
+}
+
+fn nl_loading(t : ui::Tester) -> Bool {
+  t.query(view::Role::Status, label=en_zh("Loading Drive…", "正在载入 Drive…")) is Some(_)
+}
+
+fn nl_still_loading() -> comma_app_state::AppAction {
+  comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DriveStatus(comma_app_state::DriveLoad::{ loading: true, error: "", truncated: false }))
+}
+
+test "drive: the node's file stays listed while the core reads Task Files page by page" {
+  let m = nl_model()
+  m.act(comma_app_state::AppAction::DriveLoaded(nl_core_spaces(), []))
+  m.act(nl_still_loading())
+  let f = comma_app_state::DriveFile::{ id: "synch:comma-drive:notes.md", space: "comma-drive", path: [], name: "notes.md", folder: false, size: 5L, modified_ms: comma_app_state::fixture_now_ms, versions: 1, kind: comma_app_state::FileKind::KindMarkdown, body: "" }
+  m.act(comma_app_state::AppAction::DriveLocalSpacesLoaded([nl_node_space()], [f], []))
+  let t = page(m)
+  t.run_for(400.0)
+  debug_assert(shows(t, "notes.md") && !nl_loading(t), "the node's file after its snapshot")
+  // (a Task Files page read: the core lists again, still loading)
+  m.act(comma_app_state::AppAction::DriveLoaded(nl_core_spaces(), []))
+  m.act(nl_still_loading())
+  t.run_for(400.0)
+  debug_assert(shows(t, "notes.md") && !nl_loading(t), "still listed after the core's next page")
+  t.dispose()
+}
+
+test "drive: the node's empty space is an empty folder, not \"Loading Drive…\", while the core still reads" {
+  let m = nl_model()
+  m.act(comma_app_state::AppAction::DriveLoaded(nl_core_spaces(), []))
+  m.act(comma_app_state::AppAction::DriveLocalSpacesLoaded([nl_node_space()], [], []))
+  m.act(nl_still_loading())
+  let t = page(m)
+  t.run_for(400.0)
+  debug_assert(!nl_loading(t) && shows(t, msg("drive_empty_folder_title")), "the node's empty space: an empty folder")
+  // (Task Files, the core's: still loading there)
+  m.act(comma_app_state::AppAction::OpenDriveSpace("comma-task-files"))
+  t.run_for(400.0)
+  debug_assert(nl_loading(t), "Task Files while read: loading")
+  t.dispose()
+}

@@ -1,0 +1,39 @@
+{
+  "type": "configure",
+  "blockedBundleIds": [],
+  "allowedBundleIds": [
+    "com.apple.MobileSMS",
+    "com.tinyspeck.slackmacgap",
+    "com.hnc.Discord",
+    "ru.keepcoder.Telegram",
+    "net.whatsapp.WhatsApp",
+    "com.electron.lark",
+    "com.larksuite.larkApp",
+    "com.bytedance.macos.feishu",
+    "com.larksuite.macos.lark",
+    "com.tencent.xinWeChat",
+    "com.apple.mail",
+    "com.readdle.SparkDesktop",
+    "com.microsoft.Outlook",
+    "com.linear"
+  ],
+  "browserBundleIds": [
+    "com.apple.Safari",
+    "com.apple.SafariTechnologyPreview",
+    "com.google.Chrome",
+    "com.google.Chrome.canary",
+    "company.thebrowser.Browser",
+    "com.microsoft.edgemac",
+    "com.brave.Browser",
+    "org.mozilla.firefox",
+    "com.vivaldi.Vivaldi",
+    "com.operasoftware.Opera"
+  ],
+  "allowedBrowserOriginHosts": [],
+  "blockedWindowPatterns": [],
+  "webAreaComposerBundleIds": [
+    "com.apple.mail",
+    "com.readdle.SparkDesktop",
+    "com.microsoft.Outlook"
+  ]
+}

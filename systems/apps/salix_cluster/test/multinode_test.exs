@@ -56,7 +56,7 @@ defmodule SalixCluster.MultinodeTest do
       SystemsRuntime.put_env(:salix_store, :s3_bucket, "salix-test")
       # The schedules table is shared with the peer through the same control
       # Postgres; truncate so a sweep only sees this test's definitions.
-      SalixStore.Repo.query!("TRUNCATE schedules, schedule_runs")
+      SalixStore.Repo.query!("WITH _r AS (DELETE FROM schedule_runs) DELETE FROM schedules")
 
       {:ok,
        agent: "mn-#{Base.url_encode64(SystemsRuntime.Proc.random_bytes(12), padding: false)}"}

@@ -147,7 +147,7 @@ defmodule SalixIM.LarkSuiteMemberConnectTest do
 
     SalixAgent.TestSupport.configure_control_fixtures!()
     start_supervised!(FakeOpenApi)
-    port = BanditServer.start!(fn p -> {Bandit, plug: FakeOpenApi, port: p} end)
+    port = BanditServer.start_plug!(FakeOpenApi)
     base = "http://127.0.0.1:#{port}/open-apis"
 
     SystemsRuntime.put_env(:salix_im, :feishu_api_base_url, base)

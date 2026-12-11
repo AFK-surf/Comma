@@ -75,6 +75,8 @@ fn Core::close_streams(self : Core) -> Unit {
         c.stream_id = None
         c.loading = false
         c.loading_older = false
+        // (its read ends with the lease it went out under: the next lease's is its own)
+        self.read_close(c)
         // (the reads under way end with the lease they went out under, as conversationChannel.ts `readActivityHistory`
         // lets `readingActivity` go in its `ensuring` and a channel's stop aborts its reads: their answers are dropped
         // (`on_product`), so none of them speaks for a read made after)
@@ -105,6 +107,10 @@ fn Core::forget_account_state(self : Core) -> Unit {
   // (the Account instance closes: what was asked in it is no one's any more)
   self.account_open = self.account_open + 1
   self.profile = None
+  self.profile_writing = false
+  self.profile_writes.clear()
+  self.locale_choice = None
+  self.locale_saves = 0
   self.workspaces = []
   self.workspaces_error = None
   self.current_workspace = None
@@ -204,6 +210,13 @@ fn Core::on_profile(self : Core, v : json::Json) -> Unit {
   }
 }
 
+///|
+/// Whether the workspace list was answered under this account's session (its lease generation; an empty one
+/// included): the workspace preference is known (useUsageBillingCategory.tsx's `prefer`, read again for each account).
+pub fn Core::workspaces_answered(self : Core) -> Bool {
+  self.workspaces_answered >= 0 && self.workspaces_answered == self.lease_gen()
+}
+
 fn Core::request_workspaces(self : Core) -> Unit {
   let gen = self.lease_gen()
   let _ = self.api_request("GET", comma_protocol::WORKSPACES_PATH, None, Pending::Workspaces(gen))
@@ -215,15 +228,24 @@ fn Core::on_workspaces(self : Core, v : json::Json) -> Unit {
       self.note_lost(v, page.data)
       self.workspaces = page.data
       self.workspaces_error = None
+      self.workspaces_answered = self.lease_gen()
       self.put_kept("workspaces", v)
       self.pick_default_workspace()
       self.ver_account = self.ver_account + 1
+      // (the Requests pages follow the list: `workspaces.onChange`, task-requests.ts :560-575; the reads that waited
+      // for this list go on (`resolveOrRefresh` answered), and only the list's answer wakes them)
+      self.requests_workspaces_changed()
+      self.requests_resume_waiting()
+      // (a workspace left takes its socket through Salix with it)
+      self.station_relays_follow()
     }
     Err(e) => self.on_workspaces_error(comma_protocol::ApiError::{ code: "bad_response", message: e.to_string(), status: Some(200) })
   }
 }
 
 fn Core::on_workspaces_error(self : Core, e : comma_protocol::ApiError) -> Unit {
+  // (the Requests reads waiting for the list go on with what resolves now, task_requests.pion)
+  self.requests_resume_waiting()
   // A failed read shows only when nothing was ever read (`listFailure`).
   if self.workspaces.length() == 0 {
     self.workspaces_error = Some(e.code)
@@ -337,11 +359,15 @@ fn Core::select_workspace(self : Core, id : String) -> Unit {
   }
   self.ver_account = self.ver_account + 1
   if !same {
+    self.requests_workspaces_changed()
     self.ver_settings = self.ver_settings + 1
     match self.live.home.status {
       HomeStatus::Ready(c) => self.close_chat(c)
       _ => ()
     }
+    // (the conversations closed and not yet let go are the workspace before's: let go now, SurfaceLeases.ts
+    // `disposeWorkspaceIdle`)
+    self.dispose_released_chats()
     self.live.home = new_home()
     self.bump_home()
     self.forget_recommendations()
@@ -533,6 +559,45 @@ fn Core::on_task_list(self : Core, ws : String, v : json::Json) -> Unit {
   self.ver_tasks = self.ver_tasks + 1
 }
 
+// Whether the page read at `cursor` is still the list's next one: the list moved on meanwhile (another workspace, or
+// read again from its start) and it is not (`#more`, tasks.ts).
+fn Core::next_page_current(self : Core, ws : String, cursor : String) -> Bool {
+  self.current_workspace == Some(ws) && self.tasks.next_cursor == Some(cursor)
+}
+
+// A next page of the list, from the board or the Inbox (`appended`, tasks.ts): what it has leaves the earlier pages
+// (the first page's included, so a first page read again keeps it) and it goes last; its cursor is the list's next.
+// A page saying there is more without its cursor changes nothing: its error is returned.
+fn Core::append_task_page(self : Core, page : comma_protocol::Page[comma_protocol::TaskConversation]) -> Option[String] {
+  if page.has_more && page.next_cursor.is_none() {
+    return Some("bad_response: a next page without its cursor")
+  }
+  let ids : Map[String, Bool] = Map::new()
+  for t in page.data {
+    ids.set(t.id, true)
+  }
+  let items : Array[comma_protocol::TaskConversation] = Array::with_capacity(self.tasks.items.length() + page.data.length())
+  for t in self.tasks.items {
+    if !ids.contains(t.id) {
+      items.push(t)
+    }
+  }
+  for t in page.data {
+    items.push(t)
+  }
+  self.tasks.items = items
+  let first : Array[String] = []
+  for id in self.tasks.first_ids {
+    if !ids.contains(id) {
+      first.push(id)
+    }
+  }
+  self.tasks.first_ids = first
+  self.tasks.next_cursor = if page.has_more { page.next_cursor } else { None }
+  self.tasks.paged = true
+  None
+}
+
 fn Core::on_task_list_error(self : Core, ws : String, e : comma_protocol::ApiError) -> Unit {
   self.tasks.loading = false
   if self.current_workspace == Some(ws) {
@@ -566,7 +631,23 @@ fn Core::on_tasks_stream_chunk(self : Core, bytes : Bytes) -> Unit {
     }
     match comma_protocol::decode_list_event(e.value, "$") {
       Ok(comma_protocol::ConversationListEvent::Invalidated(_, version)) => self.tasks_changed(version)
-      Ok(comma_protocol::ConversationListEvent::ResyncRequired(_, version)) => self.tasks_changed(version)
+      // (a resync loses the hints sent while the stream was down: the requests are read again too, tasks.ts :914-921)
+      Ok(comma_protocol::ConversationListEvent::ResyncRequired(_, version)) => {
+        self.tasks_changed(version)
+        self.requests_changed()
+      }
+      // (a request came or was withdrawn, a member joined or left: `onTaskRequestsChanged`, `onTeamColleaguesChanged`)
+      Ok(comma_protocol::ConversationListEvent::TaskRequestsInvalidated(_)) => self.requests_changed()
+      Ok(comma_protocol::ConversationListEvent::TeamColleaguesInvalidated(_)) => self.requests_changed()
+      // (only where the workspace has Swarm requests, tasks.ts :880-887)
+      Ok(comma_protocol::ConversationListEvent::SwarmRequestsInvalidated) =>
+        match self.current_ws() {
+          Some(w) =>
+            if swarm_kind(match self.ws_meta.get(w.id) { Some((k, _, _)) => k; None => "" }) {
+              self.requests_changed()
+            }
+          None => ()
+        }
       Ok(comma_protocol::ConversationListEvent::StationTasksInvalidated(_)) =>
         if self.tasks.station_loading {
           self.tasks.station_dirty = true

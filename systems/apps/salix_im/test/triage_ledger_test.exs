@@ -1,7 +1,8 @@
 defmodule SalixIM.Triage.LedgerTest do
   use SystemsClock.Case, async: false
 
-  alias SalixIM.Triage.{CanonicalJSON, Ledger}
+  alias SalixIM.Triage.Ledger
+  alias SalixIM.CanonicalJSON
   alias SalixIM.Triage.Ledger.IdentityActivity
   alias SalixStore.{CasRecord, S3, ULID}
 

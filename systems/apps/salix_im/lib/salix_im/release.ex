@@ -15,6 +15,7 @@ defmodule SalixIM.Release do
       bin/comma eval 'SalixIM.Release.migrate_conversation_pins(confirm_no_writers: true)'
       bin/comma eval 'SalixIM.Release.migrate_task_statuses(confirm_no_writers: true)'
       bin/comma eval 'SalixIM.Release.migrate_participant_notification_filters(confirm_no_writers: true)'
+      bin/comma rpc 'IO.inspect(SalixIM.Release.slack_group_triage("<tenant_id>", :status), limit: :infinity)'
 
   `eval` runs the release config providers (runtime.exs → config.json)
   before this code, so the S3 backend is fully configured. Failures
@@ -22,6 +23,10 @@ defmodule SalixIM.Release do
   runbook's gate steps — `assert_clean: true` makes a read-only audit
   itself a GATE: any deprecated key (or unsettled duplicate group)
   raises, so "re-audit clean" is an enforced exit status, not prose.
+  Run `slack_group_triage/3` on a running Salix serving node via
+  `bin/comma rpc` with explicit `IO.inspect(..., limit: :infinity)` so
+  the returned map prints and no cold-start node env or extra sweepers
+  are started.
   """
 
   alias SalixIM.Migrations.{
@@ -175,6 +180,188 @@ defmodule SalixIM.Release do
       {:error, reason} -> raise "legacy app_name replacement refused: #{inspect(reason)}"
     end
   end
+
+  @doc """
+  Moves one tenant on or off Slack group triage (`SalixIM.GroupTriage.Slack`;
+  no tenant is on by default), or shows where it is. `<tenant_id>` is the
+  organization's `salix_tenant_id` (`""` and `"*"` are refused on both preview
+  and apply). `:enable` and `:disable` are dry runs unless `apply: true`; a
+  dry run writes no triage state. Any refusal or failed read raises, so a
+  runbook step exits nonzero. It needs no writer quiesce: every node reads
+  the rollout on each use.
+
+  Run on a running Salix serving node via `bin/comma rpc` with explicit
+  `IO.inspect(..., limit: :infinity)` (cold-start `bin/comma eval` lacks
+  `SALIX_SNOWFLAKE_WORKER_ID`, starts extra `:salix_store` sweepers, and
+  prints nothing for the returned map):
+
+      bin/comma rpc 'IO.inspect(SalixIM.Release.slack_group_triage("<tenant_id>", :status), limit: :infinity)'
+      bin/comma rpc 'IO.inspect(SalixIM.Release.slack_group_triage("<tenant_id>", :enable), limit: :infinity)'
+      bin/comma rpc 'IO.inspect(SalixIM.Release.slack_group_triage("<tenant_id>", :enable, apply: true, updated_by: "<who>"), limit: :infinity)'
+      bin/comma rpc 'IO.inspect(SalixIM.Release.slack_group_triage("<tenant_id>", :disable), limit: :infinity)'
+      bin/comma rpc 'IO.inspect(SalixIM.Release.slack_group_triage("<tenant_id>", :disable, apply: true), limit: :infinity)'
+
+  Move a tenant on only when every node runs the release, the private
+  investigations switch (`salix_im.group_triage_private_investigation`) is
+  on, and the organization passed the comparison with its older Slack triage
+  or is our own trial.
+
+  `:status` gives `slack_group_triage` (on or off), each source of the tenant
+  with its switch and chats, whether it is an AI colleague's
+  (`ai_colleague`), and the unsettled batches. The `:enable` dry run lists
+  the sources and channels, with their switches, that the move copies from
+  the older Slack triage in the same transaction; records that exist are
+  kept, and a read before the switch fails moves nothing. If the post-commit
+  status read fails after `apply: true` commits the switch, the raised error
+  states that the switch already committed; run `:status` to verify before
+  retrying. The copy reads each connect
+  with a channel in `slack_triage_channels`. After the channel authority
+  cutover (release migration `20260824000101`) that table is the older
+  triage's only authority, so the copy is all it serves. `:groups` also
+  reads every active Slack connect of the Groups named, which matters only
+  where that cutover has not run. The `:disable` dry run gives the unsettled
+  batches it ends and the AI colleagues' Slack sources
+  (`ai_colleague_sources`).
+
+  After a move off, the older Slack triage serves the tenant at once with its
+  own channels, and Slack group triage keeps its sources and channels,
+  inactive, for a later move on. Then:
+
+    * A channel added only in Slack group triage is not in the older triage:
+      add it there again if it should be watched.
+    * An AI colleague's Slack channels have no unmentioned triage (the older
+      triage does not serve its Group); direct messages, @-mentions, and
+      existing participated or bound Task threads continue to route as before.
+    * A private investigation that was running ends unanswered; its Task
+      finishes by itself.
+    * A wake already handed to an AI colleague's Router, such as a draft
+      that waits for its lead's yes, may still be answered after the move
+      off. The older triage does not serve that Group, so only the Router
+      answers it.
+  """
+  def slack_group_triage(tenant_id, action, opts \\ [])
+      when is_binary(tenant_id) and action in [:status, :enable, :disable] do
+    unless SalixStore.SlackGroupTriage.valid_tenant?(tenant_id) do
+      raise "Slack group triage refused: :invalid_tenant"
+    end
+
+    ensure_started = Keyword.get(opts, :ensure_started, &Application.ensure_all_started/1)
+    {:ok, _} = ensure_started.(:salix_store)
+    apply? = Keyword.get(opts, :apply, false) == true
+
+    case {action, apply?} do
+      {:status, _apply?} ->
+        slack_group_triage_status!(tenant_id)
+
+      {:enable, false} ->
+        config =
+          slack_group_triage!(
+            SalixIM.GroupTriage.Slack.older_triage_config(
+              tenant_id,
+              Keyword.get(opts, :groups, [])
+            ),
+            "Slack group triage move preview"
+          )
+
+        %{
+          tenant_id: tenant_id,
+          slack_group_triage: slack_group_triage_on!(tenant_id),
+          copies_sources:
+            for(
+              source <- config.sources,
+              do: %{
+                group_id: source.group_id,
+                connect_id: source.connect_id,
+                enabled: source.enabled,
+                ai_colleague: ai_colleague!(tenant_id, source.group_id)
+              }
+            ),
+          copies_chats:
+            for(
+              chat <- config.chats,
+              do: %{connect_id: chat.connect_id, chat_id: chat.chat_id, enabled: chat.enabled}
+            )
+        }
+
+      {:enable, true} ->
+        slack_group_triage!(
+          SalixIM.GroupTriage.Slack.enable_tenant(
+            tenant_id,
+            Keyword.take(opts, [:groups, :updated_by])
+          ),
+          "Slack group triage move"
+        )
+
+        post_commit_status!(tenant_id, :enable)
+
+      {:disable, false} ->
+        status = slack_group_triage_status!(tenant_id)
+
+        Map.put(
+          status,
+          :ai_colleague_sources,
+          Enum.count(status.sources, &(&1.ai_colleague and &1.enabled))
+        )
+
+      {:disable, true} ->
+        slack_group_triage!(
+          SalixIM.GroupTriage.Slack.disable_tenant(tenant_id),
+          "Slack group triage move off"
+        )
+
+        post_commit_status!(tenant_id, :disable)
+    end
+  end
+
+  defp post_commit_status!(tenant_id, action) do
+    slack_group_triage_status!(tenant_id)
+  rescue
+    exception ->
+      raise "Slack group triage #{action} already committed for #{tenant_id}, " <>
+              "but post-commit status read failed (#{Exception.message(exception)}); " <>
+              "run :status to verify before retrying"
+  end
+
+  defp slack_group_triage_status!(tenant_id) do
+    summary =
+      slack_group_triage!(
+        SalixStore.SlackGroupTriage.tenant_summary(tenant_id),
+        "Slack group triage read"
+      )
+
+    %{
+      tenant_id: tenant_id,
+      slack_group_triage: slack_group_triage_on!(tenant_id),
+      sources:
+        Enum.map(
+          summary.sources,
+          &Map.put(&1, :ai_colleague, ai_colleague!(tenant_id, &1.group_id))
+        ),
+      unsettled_batches: summary.unsettled_batches
+    }
+  end
+
+  defp slack_group_triage_on!(tenant_id),
+    do:
+      slack_group_triage!(
+        SalixIM.GroupTriage.Slack.rollout_status(tenant_id),
+        "Slack group triage rollout read"
+      )
+
+  # A Group CFT marked an AI colleague's (`operator`); a Group that is gone is not.
+  defp ai_colleague!(tenant_id, group_id) do
+    case SalixIM.GroupDirectory.get_group(group_id, tenant_id) do
+      {:ok, group} -> group["operator"] == true
+      {:error, :not_found} -> false
+      {:error, reason} -> raise "Slack group triage Group read failed: #{inspect(reason)}"
+    end
+  end
+
+  defp slack_group_triage!(:ok, _operation), do: :ok
+  defp slack_group_triage!({:ok, value}, _operation), do: value
+
+  defp slack_group_triage!({:error, reason}, operation),
+    do: raise("#{operation} refused: #{inspect(reason)}")
 
   defp require_no_writers!(opts, operation) do
     unless Keyword.get(opts, :confirm_no_writers, false) do

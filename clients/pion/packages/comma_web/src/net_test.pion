@@ -319,3 +319,15 @@ test "WebApp + real Bridge auto-fetches personal-meetings list when signed into 
   t.dispose()
   debug_assert(leave_shown && !send_shown && status_shown, "WebApp reminder immediately renders Leave and status text from auto-fetched list")
 }
+
+// (the reviewer's) Old: a batch asked to be kept was answered kept, though the page's store is its memory and a new
+// page of the same origin starts without it. New: written for the page, answered not kept on the device.
+test "the browser host: a batch asked to be kept is written for the page and answered not kept" {
+  let app = WebApp::new("https://salix-staging.comma.surf", 13L, fn(_s : comma_core::Settings) { () })
+  app.start()
+  let id = app.core.keep_batch([comma_core::StoreOp::Put("acct:u_1:review", "1")])
+  // (asked between steps: it goes out with the next one)
+  app.input(comma_core::Input::StoreKept(0, true))
+  debug_assert(app.store.get("acct:u_1:review") == Some("1"), "written for the page")
+  debug_assert(app.core.take_kept(id) == Some(false), "not kept on the device")
+}

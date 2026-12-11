@@ -22,6 +22,8 @@ test "R4 E2E: still.fail cold-start task_models projects from /stillfail-station
   // Open New Task directly (cold start: never visited Settings > Devices!)
   r.b.act(comma_app_state::AppAction::OpenNewTask)
   pdt_frame(r, t)
+  r4_machines(r.h, "ws_1")
+  pdt_frame(r, t)
   let sf_path = "/v1/comma/workspaces/ws_1/plugins/stillfail/stillfail-stations"
   debug_assert(r.asks("GET", sf_path) == 1, "opening New Task fetches /stillfail-stations")
   pdt_answer(
@@ -105,8 +107,13 @@ test "R4 E2E: empty cloud model list disables both Model and Create and emits 0 
   pdt_frame(r, t)
   // Respond with an online Mac station and leave cloud models empty
   pdt_answer(r, t, "GET", "/v1/comma/workspaces/ws_1/stations", 200, "{\"stations\":[{\"id\":\"st_mac\",\"name\":\"MacBook Pro\",\"online\":true}]}")
+  pdt_answer(r, t, "GET", "/v1/comma/workspaces/ws_1/devices?limit=50", 200, "{\"devices\":[],\"next_cursor\":null}")
   r.b.model.act(comma_app_state::AppAction::NewTaskModelsLoaded([]))
   pdt_frame(r, t)
+  // (nothing kept: the Mac, the first station reached, is chosen once the machines are known; the cloud chosen here)
+  debug_assert(t.query(view::Role::Button, label="MacBook Pro") is Some(_), "the first station reached chosen")
+  pdt_click(r, t, view::Role::Button, "MacBook Pro")
+  pdt_click(r, t, view::Role::MenuItem, comma_app::msg("station_task_cloud"))
   t.click(view::Role::TextField, label=comma_app::msg("station_task_first_message"))
   t.type_text("Non-empty prompt")
   pdt_frame(r, t)
@@ -214,6 +221,8 @@ test "R5 E2E (P1 #2): Settings Devices stale codex/gpt-a is ignored when /stillf
   // 2. Open New Task where fresh /stillfail-stations explicitly returns task_models: {}
   r.b.act(comma_app_state::AppAction::OpenNewTask)
   pdt_frame(r, t)
+  r4_machines(r.h, "ws_1")
+  pdt_frame(r, t)
   pdt_answer(
     r,
     t,
@@ -246,6 +255,8 @@ test "R5 E2E (P2 #3): Cloud model effort submenu (high) in both New Task and Inb
   let t = ui::Tester::tree(fn(root : view::View) { render_app(root, r.b) }, w=1440.0, h=900.0, dark=false, theme=comma_ui::ui_theme, platform=0)
   pdt_frame(r, t)
   r.b.act(comma_app_state::AppAction::OpenNewTask)
+  pdt_frame(r, t)
+  r4_machines(r.h, "ws_1")
   pdt_frame(r, t)
   let catalog_json = "{\"sources\":{\"anthropic\":{\"name\":\"Anthropic\"}},\"models\":[{\"id\":\"claude-b\",\"name\":\"Claude B\",\"family\":\"Claude\",\"vendor\":\"anthropic\",\"efforts\":[\"high\"],\"routes\":{\"anthropic\":{\"protocol\":\"anthropic\"}}}]}"
   let agents_json = "{\"agents\":{\"router\":{\"agent_id\":\"ag_r\",\"selection\":{\"kind\":\"builtin\"}}},\"task_model\":{\"selection\":{\"kind\":\"catalog\",\"model\":\"claude-b\",\"reasoning_effort\":null,\"allow_paid\":false}},\"cloud_task_model_ids\":[\"claude-b\"]}"
@@ -355,6 +366,8 @@ test "R6 E2E (P2): Reopening New Task preserves cloud effort (Claude B / high) a
   let agents_json = "{\"agents\":{\"router\":{\"agent_id\":\"ag_r\",\"selection\":{\"kind\":\"builtin\"}}},\"task_model\":{\"selection\":{\"kind\":\"catalog\",\"model\":\"claude-b\",\"reasoning_effort\":null,\"allow_paid\":false}},\"cloud_task_model_ids\":[\"claude-b\"]}"
   r.b.act(comma_app_state::AppAction::OpenNewTask)
   pdt_frame(r, t)
+  r4_machines(r.h, "ws_1")
+  pdt_frame(r, t)
   pdt_answer(r, t, "GET", "/v1/comma/model-catalog", 200, catalog_json)
   pdt_answer(r, t, "GET", "/v1/comma/workspaces/ws_1/subscription-accounts?view=profiles&after=", 200, "{\"accounts\":[],\"next\":\"\"}")
   pdt_answer(r, t, "GET", "/v1/comma/workspaces/ws_1/agent-models", 200, agents_json)
@@ -368,6 +381,8 @@ test "R6 E2E (P2): Reopening New Task preserves cloud effort (Claude B / high) a
   r.b.act(comma_app_state::AppAction::CloseNewTask)
   pdt_frame(r, t)
   r.b.act(comma_app_state::AppAction::OpenNewTask)
+  pdt_frame(r, t)
+  r4_machines(r.h, "ws_1")
   pdt_frame(r, t)
   pdt_answer(r, t, "GET", "/v1/comma/model-catalog", 200, catalog_json)
   pdt_answer(r, t, "GET", "/v1/comma/workspaces/ws_1/subscription-accounts?view=profiles&after=", 200, "{\"accounts\":[],\"next\":\"\"}")
@@ -391,6 +406,8 @@ test "R6 E2E (P2): Reopening New Task preserves cloud effort (Claude B / high) a
   let sf_json = "{\"stations\":[{\"id\":\"sf-1\",\"name\":\"Example workspace\",\"connected\":true,\"task_models\":{\"codex\":[\"gpt-a\",\"claude-b\"]},\"workspace\":{\"name\":\"Example workspace\",\"station\":\"s1\",\"stations\":[{\"id\":\"s1\",\"name\":\"gt1\"}]}}]}"
   r2.b.act(comma_app_state::AppAction::OpenNewTask)
   pdt_frame(r2, t2)
+  r4_machines(r2.h, "ws_1")
+  pdt_frame(r2, t2)
   pdt_answer(r2, t2, "GET", sf_path, 200, sf_json)
   pdt_click(r2, t2, view::Role::Button, comma_app::msg("station_task_cloud"))
   pdt_click(r2, t2, view::Role::MenuItem, "Example workspace")
@@ -405,6 +422,8 @@ test "R6 E2E (P2): Reopening New Task preserves cloud effort (Claude B / high) a
   pdt_frame(r2, t2)
   r2.b.act(comma_app_state::AppAction::OpenNewTask)
   pdt_frame(r2, t2)
+  r4_machines(r2.h, "ws_1")
+  pdt_frame(r2, t2)
   pdt_answer(r2, t2, "GET", sf_path, 200, sf_json)
   debug_assert(t2.query(view::Role::Button, label="claude-b") is Some(_), "reopened New Task restores claude-b on sf-1")
   t2.click(view::Role::TextField, label=comma_app::msg("station_task_first_message"))
@@ -416,6 +435,12 @@ test "R6 E2E (P2): Reopening New Task preserves cloud effort (Claude B / high) a
   debug_assert(sf_body.contains("\"runs_on\":{\"kind\":\"station\",\"device_id\":\"sf-1\",\"station\":\"s1\"}"), "reopened stillfail runs_on: \{sf_body}")
   debug_assert(sf_body.contains("\"model\":{\"kind\":\"runtime\",\"provider\":\"codex\",\"model\":\"claude-b\"}"), "reopened stillfail POST preserves codex/claude-b: \{sf_body}")
   t2.dispose()
+}
+
+// (the account's machines read: no station, no computer; a place put back waits for them, NewStationTaskDialog.tsx:1393)
+fn r4_machines(h : comma_core::FakeHost, ws : String) -> Unit {
+  let _ = h.respond("GET", "/v1/comma/workspaces/" + ws + "/stations", 200, "{\"stations\":[]}")
+  let _ = h.respond("GET", "/v1/comma/workspaces/" + ws + "/devices?limit=50", 200, "{\"devices\":[],\"next_cursor\":null}")
 }
 
 fn r7_sf_boot(saved : Map[String, String]) -> (comma_core::FakeHost, Bridge, () -> Unit) {
@@ -456,6 +481,8 @@ test "R7 E2E (P2): still.fail runtime+model persists across workspace A->B->A sw
   r7_frame(host1, b1, settle1, t1)
   b1.act(comma_app_state::AppAction::OpenNewTask)
   r7_frame(host1, b1, settle1, t1)
+  r4_machines(host1, "ws_1")
+  r7_frame(host1, b1, settle1, t1)
   r7_answer(host1, b1, settle1, t1, "GET", sf_ws1_path, 200, sf_both_json)
   r7_click(host1, b1, settle1, t1, view::Role::Button, comma_app::msg("station_task_cloud"))
   r7_click(host1, b1, settle1, t1, view::Role::MenuItem, "Example workspace")
@@ -475,6 +502,8 @@ test "R7 E2E (P2): still.fail runtime+model persists across workspace A->B->A sw
   r7_frame(host1, b1, settle1, t1)
   b1.act(comma_app_state::AppAction::OpenNewTask)
   r7_frame(host1, b1, settle1, t1)
+  r4_machines(host1, "ws_2")
+  r7_frame(host1, b1, settle1, t1)
   r7_answer(host1, b1, settle1, t1, "GET", sf_ws2_path, 200, sf_both_json)
   r7_click(host1, b1, settle1, t1, view::Role::Button, comma_app::msg("station_task_cloud"))
   r7_click(host1, b1, settle1, t1, view::Role::MenuItem, "Example workspace")
@@ -485,6 +514,8 @@ test "R7 E2E (P2): still.fail runtime+model persists across workspace A->B->A sw
   b1.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::SelectWorkspace("ws_1")))
   r7_frame(host1, b1, settle1, t1)
   b1.act(comma_app_state::AppAction::OpenNewTask)
+  r7_frame(host1, b1, settle1, t1)
+  r4_machines(host1, "ws_1")
   r7_frame(host1, b1, settle1, t1)
   r7_answer(host1, b1, settle1, t1, "GET", sf_ws1_path, 200, sf_both_json)
   debug_assert(t1.query(view::Role::Button, label="claude-b") is Some(_), "returning to ws_1 restores claude-b button")
@@ -506,6 +537,8 @@ test "R7 E2E (P2): still.fail runtime+model persists across workspace A->B->A sw
   r7_frame(host2, b2, settle2, t2)
   b2.act(comma_app_state::AppAction::OpenNewTask)
   r7_frame(host2, b2, settle2, t2)
+  r4_machines(host2, "ws_1")
+  r7_frame(host2, b2, settle2, t2)
   r7_answer(host2, b2, settle2, t2, "GET", sf_ws1_path, 200, sf_both_json)
   debug_assert(t2.query(view::Role::Button, label="claude-b") is Some(_), "cold restart restores claude-b button on sf-1")
   t2.click(view::Role::TextField, label=comma_app::msg("station_task_first_message"))
@@ -525,6 +558,8 @@ test "R7 E2E (P2): still.fail runtime+model persists across workspace A->B->A sw
   r7_frame(host3, b3, settle3, t3)
   b3.act(comma_app_state::AppAction::OpenNewTask)
   r7_frame(host3, b3, settle3, t3)
+  r4_machines(host3, "ws_1")
+  r7_frame(host3, b3, settle3, t3)
   r7_answer(host3, b3, settle3, t3, "GET", sf_ws1_path, 200, sf_only_gpt_json)
   debug_assert(t3.query(view::Role::Button, label="gpt-a") is Some(_), "withdrawn claude-b falls back cleanly to catalog first item gpt-a")
   t3.dispose()
@@ -538,6 +573,8 @@ test "New Task model chip E2E: opened, it spins while the cloud models are read,
   let t = ui::Tester::tree(fn(root : view::View) { render_app(root, r.b) }, w=1440.0, h=900.0, dark=false, theme=comma_ui::ui_theme, platform=0)
   pdt_frame(r, t)
   r.b.act(comma_app_state::AppAction::OpenNewTask)
+  pdt_frame(r, t)
+  r4_machines(r.h, "ws_1")
   pdt_frame(r, t)
   // (NewStationTaskDialog.tsx PropertyChip `loading={!shownModels?.catalog && !shownModels?.error}`)
   debug_assert(r.asks("GET", "/v1/comma/model-catalog") == 1 && r.b.model.new_task_models_loading.get(), "asked: the chip spins")

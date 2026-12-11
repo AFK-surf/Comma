@@ -94,7 +94,7 @@ defmodule SalixIM.TelegramTaskStatusCardsTest do
     SystemsRuntime.put_env(:salix_im, :task_status_personal_adapter, Adapter)
     SystemsRuntime.put_env(:salix_im, :status_card_test_pid, SystemsRuntime.Proc.self())
     start_supervised!(S3.Fake)
-    port = BanditServer.start!(fn port -> {Bandit, plug: API, port: port} end)
+    port = BanditServer.start_plug!(API)
     SystemsRuntime.put_env(:salix_im, :telegram_api_base_url, "http://127.0.0.1:#{port}")
 
     on_exit(fn ->

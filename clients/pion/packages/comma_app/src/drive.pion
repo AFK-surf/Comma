@@ -392,9 +392,10 @@ fn space_rail(parent : view::View, f : Frame, writable : () -> Bool, system : si
   let folder_name = ui::Field::new(text=msg("drive_new_folder_default_name"))
   // (a space's own menu (its "…" or a right press on it): the space it is for; the rename and stop-sharing dialogs)
   let space_menu = SpaceMenu::{ space: signals::signal(None), renaming: signals::signal(false), stopping: signals::signal(false) }
-  // (a Team Workspace has no node: a sheet for one of the node's spaces opened before the switch goes with it)
-  let _ = parent.reacts(fn() { m.workspace_team.get() }, fn(team : Bool) -> Unit {
-    if team {
+  // (a workspace that may not use this computer's Drive has no node: a sheet for one of the node's spaces opened before
+  // the switch goes with it)
+  let _ = parent.reacts(fn() { m.workspace_local_drive.get() }, fn(node : Bool) -> Unit {
+    if !node {
       space_menu.renaming.set(false)
       space_menu.stopping.set(false)
     }
@@ -1203,13 +1204,41 @@ struct PaneSource {
   writable : () -> Bool
   load : () -> comma_app_state::DriveLoad
   retry : () -> Unit
+  // (this device's node as Drive shows it (`DriveFileList.tsx` `node`): 0 ready or none, 1 starting, 2 could not start
+  // and why, said for a person (`drive_node_reason_words`); and its Try again, the core's `drive.restart`)
+  node : () -> (Int, String)
+  retry_node : () -> Unit
+}
+
+// (whether the pane's space has any file, wherever it lies: what `DriveFileList` gets as `files`, its space's
+// (DriveRoute.tsx:193-196 `spaceFiles`), and decides the node's bar or page by (DriveFileList.tsx:918, 956))
+fn pane_space_has_files(src : PaneSource) -> Bool {
+  let space = src.space()
+  for f in src.files() {
+    if f.space == space {
+      return true
+    }
+  }
+  false
 }
 
 // (what a pane shows now: 0 its list, 1 its listing being read, 2 why it could not be read, 3 an empty folder, 4 a
-// folder that holds files, none of the kind the filter keeps)
+// folder that holds files, none of the kind the filter keeps, 5 this device's node starting, 6 its node that could not
+// start: `DriveFileList.tsx`, the node's state over an empty list)
 fn pane_state(src : PaneSource, filter : comma_app_state::DriveFilter) -> Int {
   let space = src.space()
   let path = src.path()
+  // (the node's state stands for a space with no file at all, as `DriveFileList` decides on its space's files; a
+  // space with files keeps its list, the bar over it: `pane_space_has_files`)
+  if !pane_space_has_files(src) {
+    let (node, _) = (src.node)()
+    if node == 1 {
+      return 5
+    }
+    if node == 2 {
+      return 6
+    }
+  }
   let mut any = false
   let mut kept = filter == comma_app_state::DriveFilter::FilterAll
   for f in src.files() {
@@ -1259,6 +1288,26 @@ fn pane_middle(v : view::View, body : (view::View) -> Unit) -> Unit {
   })
 }
 
+///|
+/// Why this device's node could not start, said for a person: the reason the desktop gives names a binary's path, a
+/// command or its exit, never shown as it is (`DriveNodeState` shows Main's `reason`; these are its kinds, in words).
+pub fn drive_node_reason_words(reason : String) -> String {
+  // (`synch ls` failing, whatever its cause: the files here could not be read)
+  if reason.starts_with("ls failed") {
+    return msg("drive_node_reason_unreadable")
+  }
+  if reason.contains("synch binary") {
+    return msg("drive_node_reason_missing")
+  }
+  if reason.contains("timed out") {
+    return msg("drive_node_reason_timeout")
+  }
+  if reason.contains("has not named this device") {
+    return msg("drive_node_reason_not_admitted")
+  }
+  msg("drive_node_reason_other")
+}
+
 // (a line of words centred in the column, `max-w-[277px] text-sm`)
 fn middle_words(col : view::View, words : () -> String, ink : () -> Int64) -> Unit {
   let _ = col.box(fn(w : view::View) -> Unit {
@@ -1287,6 +1336,23 @@ fn pane_note(v : view::View, m : comma_app_state::AppModel, src : PaneSource, st
         middle_words(col, fn() { if src.system { en_zh("System Files couldn't be loaded", "无法载入系统文件") } else { en_zh("Drive couldn't be loaded", "无法载入 Drive") } }, fn() { comma_ui::colors().text_primary })
         middle_words(col, fn() { drive_load_words(src.load().error) }, fn() { comma_ui::colors().text_quaternary })
         let _ = drive_button(col, msg("drive_node_retry"), true, src.retry, role=comma_tokens::type_small)
+      }
+      // (`DriveNodeState` starting: PageLoading (the Comma mark `size-8 text-disabled` in `p-xl`, said as the title),
+      // then `drive_node_starting_description` `text-quaternary`)
+      5 => {
+        let _ = col.box(fn(room : view::View) -> Unit {
+          let _ = room.lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl))).says(view::Live::Is(Some(view::said(view::Role::Status, label=msg("drive_node_starting_title")))))
+          let _ = comma_logo_animation_node(room, comma_ui::tw(8.0), fn() { comma_ui::colors().text_disabled })
+        })
+        middle_words(col, fn() { msg("drive_node_starting_description") }, fn() { comma_ui::colors().text_quaternary })
+      }
+      // (`DriveNodeState` error: ExclamationTriangle `size-5 text-fg-error-primary`, `drive_node_error_title`
+      // `text-primary`, why `text-quaternary`, Try again as the primary button `text-sm`)
+      6 => {
+        let _ = comma_ui::icon_node(col, ic("ExclamationTriangleIcon"), comma_ui::tw(5.0), fn() { comma_ui::colors().fg_error_primary })
+        middle_words(col, fn() { msg("drive_node_error_title") }, fn() { comma_ui::colors().text_primary })
+        middle_words(col, fn() { (src.node)().1 }, fn() { comma_ui::colors().text_quaternary })
+        let _ = drive_button(col, msg("drive_node_retry"), true, src.retry_node, role=comma_tokens::type_small)
       }
       3 => {
         let _ = comma_ui::icon_node(col, ic("FolderOpenIcon"), comma_ui::tw(5.0), fn() { comma_ui::colors().text_quaternary })
@@ -1331,6 +1397,38 @@ fn file_pane(parent : view::View, f : Frame, checked : signals::Signal[Array[Str
       let _ = comma_ui::icon_node(bar, ic("ExclamationTriangleIcon"), comma_ui::tw(3.5), fn() { comma_ui::colors().fg_quaternary })
       let _ = bar.box(fn(lbl : view::View) -> Unit {
         let _ = lbl.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).words(view::Live::By(fn() { drive_truncated_words(count=src.files().length()) }), look=comma_ui::words_in(comma_tokens::type_scale_text_xs, wrap=true)).ink(view::Live::By(fn() { comma_ui::colors().text_tertiary }))
+      })
+      let _ = bar.box(fn(rule : view::View) -> Unit {
+        let _ = rule.over(view::Live::Is(true), edges=(Some(0.0), None, Some(0.0), Some(0.0))).height(view::Live::Is(Some(comma_tokens::border_width_default))).points(view::Live::Is(false)).ground(view::Live::By(fn() { comma_ui::colors().border_secondary }))
+      })
+    })
+    // (`DriveFileList.tsx`: the node starting or failed over a list that shows files, a bar above it: the Comma mark
+    // (PageLoading) or ExclamationTriangle `size-3.5 text-fg-error-primary`, the words `truncate` (the title and why as
+    // two sentences, `drive_node_error_banner`: the Electron app ran the title into Main's lower-case words), Try again on failure;
+    // `border-b border-secondary bg-secondary px-lg py-xs text-xs text-tertiary`)
+    v.show(fn() { (src.node)().0 != 0 && pane_space_has_files(src) }, fn(bar : view::View) -> Unit {
+      let _ = bar.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_xs, comma_tokens::space_lg, comma_tokens::space_xs))).ground(view::Live::By(fn() { comma_ui::colors().bg_secondary })).shrink(view::Live::Is(0.0)).says(view::Live::Is(Some(view::said(view::Role::Status, label="drive-node-state"))))
+      let _ = bar.box(fn(lead : view::View) -> Unit {
+        let _ = lead.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+        lead.switch_by(fn() { (src.node)().0 }, fn(slot : view::View, n : Int) -> Unit {
+          if n == 1 {
+            let _ = slot.box(fn(room : view::View) -> Unit {
+              let _ = room.padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl))).says(view::Live::Is(Some(view::said(view::Role::Status, label=msg("drive_node_starting_title")))))
+              let _ = comma_logo_animation_node(room, comma_ui::tw(8.0), fn() { comma_ui::colors().text_disabled })
+            })
+          } else {
+            let _ = comma_ui::icon_node(slot, ic("ExclamationTriangleIcon"), comma_ui::tw(3.5), fn() { comma_ui::colors().fg_error_primary })
+          }
+        })
+        let _ = lead.box(fn(lbl : view::View) -> Unit {
+          let _ = lbl.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).words(view::Live::By(fn() {
+            let (n, why) = (src.node)()
+            if n == 1 { msg("drive_node_starting_description") } else if why != "" { msg("drive_node_error_banner", args=[("title", msg("drive_node_error_title")), ("reason", why)]) } else { msg("drive_node_error_title") }
+          }), look=comma_ui::words_in(comma_tokens::type_scale_text_xs, max_lines=1)).ink(view::Live::By(fn() { comma_ui::colors().text_tertiary }))
+        })
+      })
+      bar.show(fn() { (src.node)().0 == 2 }, fn(b : view::View) -> Unit {
+        let _ = drive_button(b, msg("drive_node_retry"), true, src.retry_node, role=comma_tokens::type_scale_text_xs)
       })
       let _ = bar.box(fn(rule : view::View) -> Unit {
         let _ = rule.over(view::Live::Is(true), edges=(Some(0.0), None, Some(0.0), Some(0.0))).height(view::Live::Is(Some(comma_tokens::border_width_default))).points(view::Live::Is(false)).ground(view::Live::By(fn() { comma_ui::colors().border_secondary }))
@@ -2137,12 +2235,14 @@ pub fn drive_preview_tab(parent : view::View, m : comma_app_state::AppModel, id 
           meta_row_by(dl, msg("drive_preview_meta_space"), fn() { space_label(m, space_id) })
           meta_row(dl, msg("drive_preview_meta_path"), drive_preview_path(fl))
           meta_row(dl, msg("drive_preview_meta_size"), comma_app_state::drive_size_label(fl.size))
-          meta_row(dl, msg("drive_preview_meta_modified"), comma_app_state::drive_stamp(fl.modified_ms, zh_now()))
+          // (a time not known (a node file listed without one, a System File) is left blank, as the list's column leaves
+          // it, never the epoch's date)
+          meta_row(dl, msg("drive_preview_meta_modified"), if fl.modified_ms > 0L { comma_app_state::drive_stamp(fl.modified_ms, zh_now()) } else { "" })
           // (DrivePreviewPanel.tsx:379-390: the device the copy shown came from and its contents' hash, for a file that is
           // no System entry: a Task File is one (`system.kind === "task_file"`, task-files.ts))
           if fl.space != drive_task_files_space {
-            meta_row_by(dl, msg("drive_preview_meta_device"), fn() { drive_preview_device(m.ui.drive_local.get(), fl) })
-            meta_row(dl, msg("drive_preview_meta_contents"), drive_contents_hash(fl))
+            meta_row_by(dl, msg("drive_preview_meta_device"), fn() { drive_preview_device(m, m.ui.drive_local.get(), fl) })
+            meta_row_by(dl, msg("drive_preview_meta_contents"), fn() { drive_contents_hash(m, fl) })
           }
         })
         drive_versions_panel(s, m, fl)
@@ -2538,6 +2638,22 @@ pub fn drive_page(parent : view::View, f : Frame) -> Unit {
   let deleting_etags : signals::Signal[Array[(String, String)]] = signals::signal([])
   let delete_open = signals::signal(false)
   let sync_open = signals::signal(false)
+  // (this device's node as Drive shows it, one for every pane (`DriveFileList.tsx` `node`): 0 ready, none or held, 1
+  // starting, 2 could not start and why in words; Try again is the core's `drive.restart`)
+  let node_now = fn() -> (Int, String) {
+    // (this launch's node held while this computer's data is not this app's yet (the desktop's `drive_hold`): not a node
+    // that could not start; the hold is told by its own notice (local_hold.pion), so Drive says nothing of the node and
+    // offers no Try again. A hold of the station alone leaves the node running, and its failures said)
+    if m.drive_held() {
+      return (0, "")
+    }
+    match m.ui.drive_local.get().node {
+      comma_app_state::DriveNodeStatus::NodeStarting => (1, "")
+      comma_app_state::DriveNodeStatus::NodeError(why) | comma_app_state::DriveNodeStatus::NodeUnavailable(why) => (2, drive_node_reason_words(why))
+      _ => (0, "")
+    }
+  }
+  let retry_node_now = fn() { m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DriveLocalRestart)) }
   let sync_picker_open = signals::signal(false)
   let sync_history_open = signals::signal(false)
   let new_file_open = signals::signal(false)
@@ -2703,9 +2819,17 @@ pub fn drive_page(parent : view::View, f : Frame) -> Unit {
     load: fn() {
       let dl = m.ui.drive_load.get()
       let sp_id = m.drive.get().space
-      comma_app_state::DriveLoad::{ loading: dl.loading, error: dl.error, truncated: dl.truncated && sp_id != "comma-task-files" }
+      // (the node's space is listed by the node alone: what the core still reads (Task Files, the hosted tree) neither
+      // holds it as loading nor fails it, as `DriveFileList` shows a node space by the node's state only)
+      if m.drive_node_space(sp_id) {
+        comma_app_state::DriveLoad::{ loading: false, error: "", truncated: false }
+      } else {
+        comma_app_state::DriveLoad::{ loading: dl.loading, error: dl.error, truncated: dl.truncated && sp_id != "comma-task-files" }
+      }
     },
     retry: fn() { m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::RefreshDrive)) },
+    node: node_now,
+    retry_node: retry_node_now,
   }
   let sys_src = PaneSource::{
     system: true,
@@ -2726,13 +2850,25 @@ pub fn drive_page(parent : view::View, f : Frame) -> Unit {
       comma_app_state::DriveLoad::{ loading: x.loading, error: x.load_failed, truncated: false }
     },
     retry: fn() { m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::ListSystemFiles("/")))) },
+    // (System Files is one more space of the same list: the node's state and Try again as for any other)
+    node: node_now,
+    retry_node: retry_node_now,
   }
   let _ = parent.box(fn(page : view::View) -> Unit {
     let _ = page.fill().row(view::Live::Is(true)).ground(view::Live::By(fn() { comma_ui::colors().main_panel_bg })).says(view::Live::Is(Some(view::said(view::Role::Group, label=msg("drive_region")))))
+    // (the sync panel is the pill's while the node is ready (`DriveToolbar.tsx:276`, its open state `DriveSyncPanel`'s
+    // own): a node that stops being ready takes it away closed, and it comes back as the pill alone)
+    page.reacts(fn() { m.ui.drive_local.get().is_ready() }, fn(ready : Bool) {
+      if !ready {
+        sync_open.set(false)
+      }
+    })
     let _ = page.box(fn(main : view::View) -> Unit {
       let _ = main.fill()
       // (System Files take no file from Add files (the space is not writable: drive/index.ts SYSTEM_SPACE_ROW))
       drive_toolbar(main, f, fn() { writable() && !system.get() }, sync_open, sync_picker_open, sync_history_open)
+      // (this computer's data held this launch: why its local sync is off, over the list; the files in the cloud stay)
+      local_hold_notice(main, m, drive=true, inset=(comma_tokens::space_md, comma_tokens::space_md, comma_tokens::space_md, 0.0))
       let _ = main.box(fn(body : view::View) -> Unit {
         let _ = body.fill().row(view::Live::Is(true))
         space_rail(body, f, writable, system, fold, new_file_open)
@@ -3614,9 +3750,9 @@ pub fn drive_preview_path(fl : comma_app_state::DriveFile) -> String {
 /// Which copy the preview shows, as its contents name it (DriveFile `contentsHash`): an Organization Drive file's ETag
 /// (else its size and time, drive/index.ts:1211), a node file's
 /// content root's first 19 characters (node-files.ts:90) where the host said it, else "".
-pub fn drive_contents_hash(fl : comma_app_state::DriveFile) -> String {
+pub fn drive_contents_hash(m : comma_app_state::AppModel, fl : comma_app_state::DriveFile) -> String {
   if fl.id.starts_with("synch:") {
-    return match drive_node_meta.v.get(fl.id) { Some((_, root)) => if root.length() > 19 { root.view(0, 19).to_string() } else { root }; None => "" }
+    return match m.local_node_said.get().get(fl.id) { Some((_, root)) => if root.length() > 19 { root.view(0, 19).to_string() } else { root }; None => "" }
   }
   match drive_etags.v.get(fl.id) {
     Some(e) if e != "" => e
@@ -3627,18 +3763,9 @@ pub fn drive_contents_hash(fl : comma_app_state::DriveFile) -> String {
 ///|
 /// The device the preview's copy came from, by its label (DrivePreviewPanel.tsx `deviceLabel`): a node file's origin
 /// where the host said it; none for an Organization Drive or Task File (`deviceId: ""`).
-pub fn drive_preview_device(loc : comma_app_state::DriveLocalState, fl : comma_app_state::DriveFile) -> String {
-  match drive_node_meta.v.get(fl.id) {
+pub fn drive_preview_device(m : comma_app_state::AppModel, loc : comma_app_state::DriveLocalState, fl : comma_app_state::DriveFile) -> String {
+  match m.local_node_said.get().get(fl.id) {
     Some((origin, _)) if origin != "" => loc.device_label(origin)
     _ => ""
   }
-}
-
-// (what the host said of each local node file it listed: its origin and content root, by id)
-let drive_node_meta : signals::Ref[Map[String, (String, String)]] = signals::ref_new(Map::new())
-
-///|
-/// The local node's files' origins and content roots (file id -> (origin, root)), as the host lists them.
-pub fn set_drive_node_meta(m : Map[String, (String, String)]) -> Unit {
-  drive_node_meta.v = m
 }

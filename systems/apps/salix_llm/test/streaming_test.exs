@@ -14,7 +14,10 @@ defmodule SalixLlm.StreamingTest do
   setup do
     start_supervised!(MockSSEServer)
     # Randomized port avoids collisions with stray listeners across runs.
-    port = start_bandit_retry!(fn p -> {Bandit, plug: MockSSEServer, port: p} end)
+    port =
+      start_bandit_retry!(fn p ->
+        {Bandit, plug: MockSSEServer, port: p, thousand_island_options: [num_acceptors: 2]}
+      end)
 
     llm_opts = %{
       "protocol" => "anthropic",

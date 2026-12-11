@@ -116,7 +116,8 @@ defmodule Comma.Auth.GoogleAdapter.OidccIntegrationTest do
          scheme: :http,
          ip: {127, 0, 0, 1},
          port: 0,
-         startup_log: false}
+         startup_log: false,
+         thousand_island_options: [num_acceptors: 2]}
       )
 
     {:ok, {_ip, port}} = ThousandIsland.listener_info(bandit)

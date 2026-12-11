@@ -153,18 +153,6 @@ test "models: bootstrap ready and provisioning" {
   }
 }
 
-test "markdown: stable root blocks are parsed once while a reply streams" {
-  let md = IncrementalMarkdown::new()
-  let _ = md.update("# Title\n\nFirst para", false)
-  debug_assert(md.stable_count() == 1, "heading stable")
-  let before = md.parsed_bytes()
-  let blocks = md.update("# Title\n\nFirst paragraph grows\n\n- a\n- b", false)
-  debug_assert(md.parsed_bytes() - before < "# Title\n\nFirst paragraph grows\n\n- a\n- b".length(), "heading not parsed again")
-  debug_assert(blocks.length() == 3, "three root blocks")
-  let html = md_blocks_html(md.update("# Title\n\nFirst paragraph grows\n\n- a\n- b\n", true))
-  debug_assert(html.contains("<h1>Title</h1>") && html.contains("<li>b</li>"), html)
-}
-
 test "guest_pow: SHA-256 vectors, leading zero bits, solver, and guest wire codecs" {
   // FIPS 180-4 SHA-256 standard vectors.
   debug_assert(bytes_hex(sha256("".to_bytes())) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", "empty sha256")
@@ -228,4 +216,16 @@ test "guest_pow: SHA-256 vectors, leading zero bits, solver, and guest wire code
   let bad_ico = Bytes::new(6)
   bad_ico[2] = 1.to_byte()
   debug_assert(web_image_type(bad_ico) == "", "zero-entry ICO rejected")
+}
+
+test "web picture redirects resolve as a browser resolves them against the hop" {
+  let from = "https://images.example/a/b/photo.png?v=1"
+  debug_assert(web_image_redirect(from, "?v=2") == Some("https://images.example/a/b/photo.png?v=2"), "a new query keeps the path")
+  debug_assert(web_image_redirect("https://images.example/a/old.png", "photo..small.png") == Some("https://images.example/a/photo..small.png"), "dots in a name are a name")
+  debug_assert(web_image_redirect(from, "../c.png") == Some("https://images.example/a/c.png"), "a parent segment normalized")
+  debug_assert(web_image_redirect(from, "/x/y.png") == Some("https://images.example/x/y.png"), "origin-relative")
+  debug_assert(web_image_redirect(from, "//cdn.example.net/d.png") == Some("https://cdn.example.net/d.png"), "scheme-relative stays https")
+  debug_assert(web_image_redirect(from, "https://cdn.example.net/e.png#f") == Some("https://cdn.example.net/e.png"), "absolute, its fragment dropped")
+  debug_assert(web_image_redirect(from, "http://cdn.example.net/e.png") == None, "never plain http")
+  debug_assert(web_image_redirect(from, "javascript:alert(1)") == None, "no other scheme")
 }

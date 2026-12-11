@@ -113,7 +113,11 @@ defmodule CommaWeb.CollaborationRepoSnapshotTest do
     def session_status(_group_id, _conversation_id), do: :unknown
   end
 
-  setup do
+  setup_all do
+    {:ok, tarball_body: build_tarball_body(), base_tarball: gzip_tar(base_entries())}
+  end
+
+  setup %{tarball_body: tarball_body, base_tarball: base_tarball} do
     unless SystemsRuntime.Proc.whereis(BillingCore.Repo), do: start_supervised!(BillingCore.Repo)
     billing_owner = Ecto.Adapters.SQL.Sandbox.start_owner!(BillingCore.Repo, shared: true)
     on_exit(fn -> Ecto.Adapters.SQL.Sandbox.stop_owner(billing_owner) end)
@@ -149,7 +153,7 @@ defmodule CommaWeb.CollaborationRepoSnapshotTest do
     SystemsRuntime.put_env(:salix_im, :task_create_mod, Places)
     SystemsRuntime.put_env(:salix_im, :task_stations_mod, Stations)
     SalixAgent.TestSupport.configure_platform_models!()
-    github_stub!()
+    github_stub!(tarball_body, base_tarball)
 
     on_exit(fn ->
       SalixAgent.TestSupport.stop_all_agents()
@@ -164,7 +168,8 @@ defmodule CommaWeb.CollaborationRepoSnapshotTest do
     :ok
   end
 
-  test "a member imports a repository with their own GitHub account; its Worker only reads it and hands it to a sandbox with no GitHub" do
+  test "a member imports a repository with their own GitHub account; its Worker only reads it and hands it to a sandbox with no GitHub",
+       %{tarball_body: tarball_body} do
     %{host: host, member: member, task_id: task_id, group_id: group_id} = team_task!("ok")
     GitHub.connect(member.group_id)
     snapshots = "/v1/comma/collaborations/#{group_id}/#{task_id}/repo-snapshots"
@@ -201,8 +206,9 @@ defmodule CommaWeb.CollaborationRepoSnapshotTest do
     {:ok, task} = SalixIM.Conversations.get_group_conversation_record(group_id, task_id)
     worker = task["task_worker_agent_id"]
     assert {:ok, stream, @tarball_bytes} = SalixAgent.AgentWorkspace.stream(worker, tarball)
-    assert sha256(stream) == sha256([tarball_body()])
-    assert meta["sha256"] == sha256([tarball_body()])
+    expected_sha = sha256([tarball_body])
+    assert sha256(stream) == expected_sha
+    assert meta["sha256"] == expected_sha
     assert {:ok, saved} = SalixAgent.Workspace.read(worker, details)
     assert Jason.decode!(saved)["base_sha"] == @sha
 
@@ -258,7 +264,7 @@ defmodule CommaWeb.CollaborationRepoSnapshotTest do
     part = 256 * 1024
     offset = 15 * 1024 * 1024
     assert {:ok, data} = Blob.read_range(opening["agent_id"], ref, offset, part)
-    assert data == binary_part(tarball_body(), offset, part)
+    assert data == binary_part(tarball_body, offset, part)
 
     {:ok, subtask} = SalixIM.Conversations.get_group_conversation_record(group_id, subtask_id)
     assert is_nil(subtask["repo"])
@@ -271,7 +277,7 @@ defmodule CommaWeb.CollaborationRepoSnapshotTest do
       team_task!("auth")
 
     snapshots = "/v1/comma/collaborations/#{group_id}/#{task_id}/repo-snapshots"
-    params = %{"owner" => "acme", "repo" => "site", "ref" => "main"}
+    params = %{"owner" => "acme", "repo" => "app", "ref" => "main"}
 
     # The host's connection is no one else's: a member without their own is refused.
     GitHub.connect(host.group_id)
@@ -284,7 +290,7 @@ defmodule CommaWeb.CollaborationRepoSnapshotTest do
     # Nor does anyone outside the Task reach it.
     stranger = colleague!("stranger", host.org_id, host)
     call(stranger, :post, snapshots, params) |> json(404)
-    call(stranger, :delete, snapshots <> "/acme__site") |> json(404)
+    call(stranger, :delete, snapshots <> "/acme__app") |> json(404)
 
     # A repository past 50 MiB stops at the cap and leaves nothing.
     assert %{"error" => "repository_too_large"} =
@@ -299,13 +305,13 @@ defmodule CommaWeb.CollaborationRepoSnapshotTest do
     call(host, :post, snapshots, params) |> json(201)
     GitHub.connect(member.group_id)
     call(member, :post, snapshots, params) |> json(201)
-    call(other, :delete, snapshots <> "/acme__site") |> json(403)
-    call(member, :delete, snapshots <> "/acme__site") |> json(200)
+    call(other, :delete, snapshots <> "/acme__app") |> json(403)
+    call(member, :delete, snapshots <> "/acme__app") |> json(200)
     assert SalixAgent.AgentWorkspace.list(worker, imports) == []
 
     call(member, :post, snapshots, params) |> json(201)
-    call(host, :delete, snapshots <> "/acme__site") |> json(200)
-    call(host, :delete, snapshots <> "/acme__site") |> json(404)
+    call(host, :delete, snapshots <> "/acme__app") |> json(200)
+    call(host, :delete, snapshots <> "/acme__app") |> json(404)
 
     # A closed Task takes no import, and what it holds is still taken back.
     call(member, :post, snapshots, params) |> json(201)
@@ -319,7 +325,7 @@ defmodule CommaWeb.CollaborationRepoSnapshotTest do
     |> json(200)
 
     assert %{"error" => "task_closed"} = call(member, :post, snapshots, params) |> json(409)
-    call(member, :delete, snapshots <> "/acme__site") |> json(200)
+    call(member, :delete, snapshots <> "/acme__app") |> json(200)
     assert SalixAgent.AgentWorkspace.list(worker, imports) == []
 
     # A member who left reaches it no more.
@@ -880,9 +886,8 @@ defmodule CommaWeb.CollaborationRepoSnapshotTest do
 
   # --- GitHub
 
-  defp github_stub! do
+  defp github_stub!(tarball_body, base_tarball) do
     test = self()
-    huge = :binary.copy(<<0>>, CommaWeb.CollaborationRepoSnapshots.max_bytes() + 1)
 
     SystemsRuntime.put_env(:salix_web, :github_http_options,
       plug: fn conn ->
@@ -949,7 +954,7 @@ defmodule CommaWeb.CollaborationRepoSnapshotTest do
 
           [_owner, repo, "legacy.tar.gz", @sha] when repo in ["app", "private"] ->
             GitHub.downloading()
-            send_resp(conn, 200, gzip_tar(base_entries()))
+            send_resp(conn, 200, base_tarball)
 
           ["repos", owner, repo, "tarball", @sha] ->
             conn
@@ -960,10 +965,14 @@ defmodule CommaWeb.CollaborationRepoSnapshotTest do
             |> send_resp(302, "")
 
           [_owner, "site", "legacy.tar.gz", @sha] ->
-            send_resp(conn, 200, tarball_body())
+            send_resp(conn, 200, tarball_body)
 
           [_owner, "huge", "legacy.tar.gz", @sha] ->
-            send_resp(conn, 200, huge)
+            send_resp(
+              conn,
+              200,
+              :binary.copy(<<0>>, CommaWeb.CollaborationRepoSnapshots.max_bytes() + 1)
+            )
 
           _other ->
             send_resp(conn, 404, ~s({"message":"Not Found"}))
@@ -978,7 +987,7 @@ defmodule CommaWeb.CollaborationRepoSnapshotTest do
     |> send_resp(status, Jason.encode!(body))
   end
 
-  defp tarball_body do
+  defp build_tarball_body do
     for(i <- 0..(div(@tarball_bytes, 32) - 1), into: <<>>, do: :crypto.hash(:sha256, <<i::32>>))
   end
 

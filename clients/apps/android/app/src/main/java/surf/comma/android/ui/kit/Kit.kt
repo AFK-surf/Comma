@@ -158,7 +158,6 @@ private fun View.fillPress(@ColorRes pressed: Int, radius: Float): (View, Motion
 }
 
 fun View.selectionTick() = performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-fun View.confirmTick() = performHapticFeedback(HapticFeedbackConstants.CONFIRM)
 
 /**
  * The capsule the empty states and footers offer their way out with (iOS compact button): grey, or white on the brand

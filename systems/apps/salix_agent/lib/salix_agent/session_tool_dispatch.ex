@@ -128,7 +128,8 @@ defmodule SalixAgent.SessionToolDispatch do
          :ok <- SalixAgent.CollaborationPolicy.authorize_call(ctx, name, args),
          :ok <- SalixAgent.PrivacyCftPolicy.authorize_call(ctx, name, args),
          :ok <- SalixAgent.CrossSwarmAskPolicy.authorize_call(ctx, name, args),
-         :ok <- SalixAgent.CxoDreamingPolicy.authorize_call(ctx, name, args) do
+         :ok <- SalixAgent.CxoDreamingPolicy.authorize_call(ctx, name, args),
+         :ok <- SalixAgent.GroupTriagePolicy.authorize_call(ctx, name, args) do
       case SalixAgent.TerminalReply.authorize(call, ctx) do
         {:ok, call} ->
           {:execute, call}

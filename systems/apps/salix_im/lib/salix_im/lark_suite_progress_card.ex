@@ -135,7 +135,7 @@ defmodule SalixIM.LarkSuiteProgressCard do
     request? =
       if is_boolean(assigned),
         do: assigned,
-        else: str(metadata["sender_type"]) |> String.trim() != "app"
+        else: String.trim(str(metadata["sender_type"])) not in ["app", "bot"]
 
     request? and str(metadata["chat_id"]) != "" and str(metadata["message_id"]) != "" and
       str(metadata["connect_id"]) != ""

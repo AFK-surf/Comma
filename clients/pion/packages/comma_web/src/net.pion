@@ -390,6 +390,12 @@ fn WebApp::run(self : WebApp, e : comma_core::Effect) -> Unit {
         let _ = ui::env("__guest_marker_del:" + k)
       }
     }
+    // (the page's store is its memory, by design all it keeps: a batch is written there for the page, but nothing of it
+    // is on the device past the page, so it is answered not kept)
+    comma_core::Effect::StoreKeep(id, ops) => {
+      self.run(comma_core::Effect::StoreBatch(ops))
+      self.inputs.push(comma_core::Input::StoreKept(id, false))
+    }
     comma_core::Effect::StoreDeletePrefix(p) => {
       let gone : Array[String] = []
       for k in self.store.keys() {
@@ -439,8 +445,11 @@ fn WebApp::run(self : WebApp, e : comma_core::Effect) -> Unit {
     comma_core::Effect::VoiceCallSend(_, _) | comma_core::Effect::VoiceCallClose(_, _) => ()
     // (the browser's mesh is the web app's own worker's, not this app's yet: a station is not reached from here)
     comma_core::Effect::MeshOpen(id, _, _, _) => self.inputs.push(comma_core::Input::MeshOpened(id, Err("unsupported")))
-    comma_core::Effect::MeshAsk(id, _, _) => self.inputs.push(comma_core::Input::MeshDone(id, comma_core::MeshResult::MeshFailed("unavailable", "unsupported")))
-    comma_core::Effect::MeshCancel(_) | comma_core::Effect::MeshReset => ()
+    comma_core::Effect::MeshAsk(id, _, _) | comma_core::Effect::MeshStream(id, _, _) =>
+    self.inputs.push(comma_core::Input::MeshDone(id, comma_core::MeshResult::MeshFailed("unavailable", "unsupported")))
+    comma_core::Effect::MeshCancel(_) | comma_core::Effect::MeshReset | comma_core::Effect::MeshUncarry(_) => ()
+    // (no mesh in the browser: no socket through Salix either)
+    comma_core::Effect::MeshCarry(id, _, _) => self.inputs.push(comma_core::Input::MeshCarried(id, Err("unsupported")))
   }
 }
 

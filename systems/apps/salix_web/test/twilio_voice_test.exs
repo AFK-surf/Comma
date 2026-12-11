@@ -66,7 +66,15 @@ defmodule SalixWeb.TwilioVoiceTest do
     # across repeated runs.
     SystemsRuntime.put_env(:salix_web, :voice_verify_rate_limits, number_per_hour: 1_000_000)
 
-    stub = start_supervised!({Bandit, plug: TwilioStub, port: 0, ip: {127, 0, 0, 1}})
+    stub =
+      start_supervised!(
+        {Bandit,
+         plug: TwilioStub,
+         port: 0,
+         ip: {127, 0, 0, 1},
+         thousand_island_options: [num_acceptors: 2]}
+      )
+
     {:ok, {_, port}} = ThousandIsland.listener_info(stub)
     SystemsRuntime.put_env(:salix_web, :twilio_api_base_url, "http://127.0.0.1:#{port}")
     SystemsRuntime.put_env(:salix_web, :twilio_verify_base_url, "http://127.0.0.1:#{port}")
@@ -153,7 +161,9 @@ defmodule SalixWeb.TwilioVoiceTest do
         Twilio.signature(@public <> path, params, @token)
       end)
 
-    Req.post!(SalixWeb.Application.base_url() <> path,
+    SalixWeb.TestSupport.EndpointClient.request!(
+      :post,
+      path,
       form: Enum.to_list(params),
       headers: [{"x-twilio-signature", signature}],
       retry: false
@@ -632,16 +642,67 @@ defmodule SalixWeb.TwilioVoiceTest do
     assert req(:put, "/v1/admin/voice/settings", json: %{max_call_seconds: 1}).status == 400
   end
 
+  describe "operator Group voice fail-closed gate" do
+    test "SalixVoice.admit and TwilioWebhook refuse operator Groups and missing Groups without starting CallActor or realtime model",
+         ctx do
+      bind_caller(ctx)
+
+      {:ok, _group} =
+        SalixStore.CasRecord.update(
+          SalixStore.Keys.ctl_group(ctx.group_id),
+          &Map.put(&1, "operator", true)
+        )
+
+      assert {:error, :audience_unknown} =
+               SalixVoice.admit(%{
+                 carrier: :twilio,
+                 tenant_id: ctx.tenant_id,
+                 group_id: ctx.group_id,
+                 connect_id: "imc_voice_op",
+                 caller: %{"kind" => "e164", "value" => @caller},
+                 carrier_call_id: "CA_OP_001",
+                 audio_format: :pcmu_8k
+               })
+
+      assert :pg.get_local_members(SalixVoice.PG, :calls) == []
+      refute_received {:fake_model, _, _}
+
+      resp =
+        twilio_post(
+          "/v1/voice/twilio/incoming",
+          call_params(%{"StirVerstat" => "TN-Validation-Passed-A", "CallSid" => "CA_OP_002"})
+        )
+
+      assert resp.status == 200
+      assert resp.body =~ "<Hangup"
+      refute resp.body =~ "<Stream"
+      assert :pg.get_local_members(SalixVoice.PG, :calls) == []
+      refute_received {:fake_model, _, _}
+
+      missing_group_id = SalixStore.Ids.new_group_id(ctx.tenant_id)
+
+      assert {:error, :audience_unknown} =
+               SalixVoice.admit(%{
+                 carrier: :twilio,
+                 tenant_id: ctx.tenant_id,
+                 group_id: missing_group_id,
+                 connect_id: "imc_voice_missing",
+                 caller: %{"kind" => "e164", "value" => @caller},
+                 carrier_call_id: "CA_MISSING_001",
+                 audio_format: :pcmu_8k
+               })
+
+      assert :pg.get_local_members(SalixVoice.PG, :calls) == []
+    end
+  end
+
   defp req(method, path, opts), do: req_as("test-token", method, path, opts)
 
   defp req_as(token, method, path, opts \\ []) do
-    Req.request!(
-      [
-        method: method,
-        url: SalixWeb.Application.base_url() <> path,
-        headers: [{"authorization", "Bearer " <> token}],
-        retry: false
-      ] ++ opts
+    SalixWeb.TestSupport.EndpointClient.request!(
+      method,
+      path,
+      [headers: [{"authorization", "Bearer " <> token}], retry: false] ++ opts
     )
   end
 end

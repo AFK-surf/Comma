@@ -201,8 +201,8 @@ defmodule CommaWeb.CollaborationNotice do
   defp home(:host, row) do
     case Comma.Workspaces.collaboration_host(row.workspace_id) do
       {:ok, %{"default_group_id" => group}} when is_binary(group) ->
-        {:ok, group, Comma.Accounts.agent_context(row.host_user_id, row.workspace_id)["locale"],
-         true}
+        {:ok, row.workspace_id, row.host_user_id, group,
+         Comma.Accounts.agent_context(row.host_user_id, row.workspace_id)["locale"], true}
 
       _ ->
         :none
@@ -227,7 +227,8 @@ defmodule CommaWeb.CollaborationNotice do
                )
              ) do
           %Comma.Data.Workspace{id: ws_id, salix_group_id: group} when is_binary(group) ->
-            {:ok, group, Comma.Accounts.agent_context(user_id, ws_id)["locale"], false}
+            {:ok, ws_id, user_id, group, Comma.Accounts.agent_context(user_id, ws_id)["locale"],
+             false}
 
           _ ->
             :none
@@ -237,7 +238,8 @@ defmodule CommaWeb.CollaborationNotice do
         case Comma.Workspaces.list_for_user(user_id) do
           {:ok, [%{"kind" => "standard", "default_group_id" => group} = workspace | _]}
           when is_binary(group) ->
-            {:ok, group, Comma.Accounts.agent_context(user_id, workspace["id"])["locale"], false}
+            {:ok, workspace["id"], user_id, group,
+             Comma.Accounts.agent_context(user_id, workspace["id"])["locale"], false}
 
           _ ->
             :none
@@ -249,54 +251,68 @@ defmodule CommaWeb.CollaborationNotice do
     title = title(row, task)
     role = if audience == :host, do: :host, else: :member
 
-    with {:ok, group, locale, ref?} <- home(audience, row),
-         {:ok, home} <- RouterConversationInput.ensure(group),
-         {:ok, _message} <-
-           ConversationServer.append_group_conversation_agent_message(
-             group,
-             home["conversation_id"],
-             home["router_agent_id"],
-             %{
-               "content" =>
-                 [%{"type" => "text", "text" => text(role, status, title, member, locale)}] ++
-                   if(ref?,
-                     do: [
-                       %{
-                         "type" => "conversation_ref",
-                         "conversation_id" => row.conversation_id,
-                         "group_id" => row.group_id,
-                         "kind" => "agent_task",
-                         "presentation" => "inline"
-                       }
-                     ],
-                     else: []
-                   ),
-               "client_request_id" => key,
-               "metadata" => %{
-                 "message_type" => "collaboration_status",
-                 "task_id" => row.conversation_id,
-                 "group_id" => row.group_id,
-                 "status" => status
-               }
-             }
-           ),
-         {:ok, _} <-
-           RouterConversationInput.append_provider_input(
-             group,
-             key,
-             %{
-               content: router_context(role, status, title, member, row.conversation_id),
-               name: "Comma",
-               role: "user",
-               no_wake: true
-             },
-             %{"provider" => "comma", "event_type" => "collaboration_status"}
+    with {:ok, workspace_id, recipient_user_id, group, locale, ref?} <- home(audience, row) do
+      now_ms = SystemsClock.system_time(:millisecond)
+
+      case CommaWeb.ProactiveCheck.owner_quiet_hours_until_ms(
+             workspace_id,
+             recipient_user_id,
+             %{},
+             "ordinary",
+             now_ms
            ) do
-      :ok
+        quiet_until_ms when is_integer(quiet_until_ms) ->
+          {:snooze, max(div(quiet_until_ms - now_ms, 1000) + 2, 60)}
+
+        nil ->
+          with {:ok, home} <- RouterConversationInput.ensure(group),
+               {:ok, _message} <-
+                 ConversationServer.append_group_conversation_agent_message(
+                   group,
+                   home["conversation_id"],
+                   home["router_agent_id"],
+                   %{
+                     "content" =>
+                       [%{"type" => "text", "text" => text(role, status, title, member, locale)}] ++
+                         if(ref?,
+                           do: [
+                             %{
+                               "type" => "conversation_ref",
+                               "conversation_id" => row.conversation_id,
+                               "group_id" => row.group_id,
+                               "kind" => "agent_task",
+                               "presentation" => "inline"
+                             }
+                           ],
+                           else: []
+                         ),
+                     "client_request_id" => key,
+                     "metadata" => %{
+                       "message_type" => "collaboration_status",
+                       "task_id" => row.conversation_id,
+                       "group_id" => row.group_id,
+                       "status" => status
+                     }
+                   }
+                 ),
+               {:ok, _} <-
+                 RouterConversationInput.append_provider_input(
+                   group,
+                   key,
+                   %{
+                     content: router_context(role, status, title, member, row.conversation_id),
+                     name: "Comma",
+                     role: "user",
+                     no_wake: true
+                   },
+                   %{"provider" => "comma", "event_type" => "collaboration_status"}
+                 ) do
+            :ok
+          end
+      end
     else
       # No Home to tell (a member without a Workspace of their own yet).
       :none -> :ok
-      {:error, _} = error -> error
     end
   end
 

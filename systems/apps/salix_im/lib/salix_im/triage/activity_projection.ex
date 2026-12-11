@@ -13,7 +13,8 @@ defmodule SalixIM.Triage.ActivityProjection do
   Triage effect source.
   """
 
-  alias SalixIM.Triage.{CanonicalJSON, Ledger}
+  alias SalixIM.Triage.Ledger
+  alias SalixIM.CanonicalJSON
   alias SalixIM.Triage.Ledger.IdentityActivity
   alias SalixStore.{CasRecord, ULID}
 

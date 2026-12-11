@@ -4,20 +4,34 @@
 // own (`Exchange`), all at once. A request that brings the link another credential renews it on the connection first
 // (`renew`); a station that refuses it is told to the asker (`Refused`), and the connection is closed. A station that
 // says the credential expired is told to the asker (`credential_expired`), which asks again with a fresh one. A
-// request whose connection went before its stream opened is asked once more on a new connection. Nothing here waits:
-// `step` takes the mesh's answers as they come, and says which requests ended.
+// request whose connection went before its stream opened is asked once more on a new connection. A stream (`stream`,
+// `stations.stream`) says its head and each piece of its body as they come, then how it ended; its time runs only
+// until its head. A socket through Salix (`carry`: Comma's client relay, opened with a single-use ticket) is said once
+// Salix registered it (`Carried`) or it failed, then once it closed (`Uncarried`), however it closed. Each socket the
+// library makes has, from then on, one wait for its close (`mesh.carried`, as `mobile-mesh.ts`'s `closed`), which is
+// what lets the library's handle go: `uncarry`, a late success and `reset` only close it, and that wait, never cancelled
+// or forgotten, says `Uncarried`. One given up while it opens still owns what it opens: its result is waited for, a late
+// success closed at once, a late failure dropped (the library may have registered it before the result was taken, and
+// an abort cannot close it then). Every dial is reachable through Salix as well (`salix`): its packets are dropped
+// while no socket carries them. Nothing here waits: `step` takes the mesh's answers as they come, and says what each request said.
 
 import "json"
 
 ///|
 /// How a request to a station ended.
 pub enum MeshOutcome {
-  // status, headers, body
+  // status, headers, body (a stream's: empty, it ended cleanly)
   Answered(Int, Array[(String, String)], Bytes)
+  // A stream's head (status, headers) and each piece of its body, before it ends.
+  Head(Int, Array[(String, String)])
+  Chunk(Bytes)
   // The station refused the credential (at hello, or a renewal): code, message.
   Refused(String, String)
   // No answer: code (`unreachable`, `disconnected`, `timeout`, `protocol`, …), message.
   Failed(String, String)
+  // A socket through Salix: registered, then closed (`carry`; it failing before is `Failed`).
+  Carried
+  Uncarried
 }
 
 ///|
@@ -60,7 +74,8 @@ struct AskState {
   ask : MeshAsk
   mut x : Option[Exchange]
   mut redialed : Bool
-  deadline : Int64
+  mut deadline : Int64
+  streaming : Bool
 }
 
 enum LinkStep {
@@ -73,6 +88,8 @@ enum LinkStep {
 enum Op {
   OnLink(String, LinkStep)
   OnAsk(Int, ExSlot)
+  // A socket through Salix: its opening (`mesh.carry`), then its close (`mesh.carried`).
+  OnCarry(Int, Bool)
 }
 
 pub struct MeshHub {
@@ -82,10 +99,81 @@ pub struct MeshHub {
   asks : Map[Int, AskState]
   owner : Map[Int64, Op]
   done : Array[(Int, MeshOutcome)]
+  // How many of the mesh's answers `step` took so far.
+  mut taken : Int
+  // The sockets through Salix: each one's socket handle (-1 while it opens); those given up while they opened, whose
+  // result is still waited for, to close what it opened.
+  carries : Map[Int, Int64]
+  dropped : Map[Int, Bool]
 }
 
 pub fn MeshHub::new(c : MeshCaller, endpoint : MeshEndpoint) -> MeshHub {
-  MeshHub::{ c, endpoint, links: Map::new(), asks: Map::new(), owner: Map::new(), done: [] }
+  MeshHub::{ c, endpoint, links: Map::new(), asks: Map::new(), owner: Map::new(), done: [], taken: 0, carries: Map::new(), dropped: Map::new() }
+}
+
+///|
+/// Opens socket `id` through Salix at `url` with the single-use `ticket`: said `Carried` once Salix registered this
+/// endpoint on it, or `Failed`; then `Uncarried` once it closed.
+pub fn MeshHub::carry(self : MeshHub, id : Int, url : String, ticket : String) -> Unit {
+  self.carries.set(id, -1L)
+  self.start(Op::OnCarry(id, false), "mesh.carry", json::Json::obj([("id", json::Json::Int(self.endpoint.handle)), ("url", json::Json::Str(url)), ("ticket", json::Json::Str(ticket))]), None)
+}
+
+///|
+/// Closes socket `id` through Salix, or gives up its opening (what that opens is closed once it is said): `Uncarried`
+/// is said once what was opened closed (nothing when its opening failed).
+pub fn MeshHub::uncarry(self : MeshHub, id : Int) -> Unit {
+  let socket = match self.carries.get(id) {
+    Some(s) => s
+    None => return
+  }
+  self.carries.remove(id)
+  if socket < 0L {
+    // (its opening's result is still taken: a socket it registered is closed then)
+    self.dropped.set(id, true)
+    return
+  }
+  self.close_carry(socket)
+}
+
+/// Closes a socket the library made: its wait for its close (started with it) lets the handle go and says it.
+fn MeshHub::close_carry(self : MeshHub, socket : Int64) -> Unit {
+  self.c.forget(self.c.start("mesh.uncarry", link_id(socket), None))
+}
+
+fn MeshHub::on_carry(self : MeshHub, id : Int, opened : Bool, a : MeshAnswer) -> Unit {
+  if opened {
+    // (its close, however it came: the library let its handle go)
+    self.carries.remove(id)
+    self.done.push((id, MeshOutcome::Uncarried))
+    return
+  }
+  let given_up = self.dropped.get(id) is Some(_)
+  self.dropped.remove(id)
+  if a.error != "" {
+    // (a failure given up is dropped: nothing was made)
+    if !given_up {
+      self.carries.remove(id)
+      self.done.push((id, MeshOutcome::Failed("unreachable", a.error)))
+    }
+    return
+  }
+  // (a socket made: its wait for its close starts with it, whatever comes next)
+  let socket = answer_id(a)
+  self.start(Op::OnCarry(id, true), "mesh.carried", link_id(socket), None)
+  if given_up {
+    self.close_carry(socket)
+  } else {
+    self.carries.set(id, socket)
+    self.done.push((id, MeshOutcome::Carried))
+  }
+}
+
+///|
+/// How many of the mesh's answers `step` took so far: what a wait of the mesh's thread ended for, when not a job or a
+/// deadline.
+pub fn MeshHub::taken(self : MeshHub) -> Int {
+  self.taken
 }
 
 ///|
@@ -102,11 +190,27 @@ pub fn MeshHub::reset(self : MeshHub) -> Unit {
       None => ()
     }
   }
+  // (the sockets through Salix go too, the next account asks for its own: each keeps its waits, its opening's so that
+  // what it opens is closed once it is said, its close's so that the library lets it go and it is said)
+  let opening : Array[(Int64, Op)] = []
   for k in self.owner.keys() {
-    self.c.cancel(k)
+    match self.owner.get(k) {
+      Some(Op::OnCarry(id, o)) => opening.push((k, Op::OnCarry(id, o)))
+      _ => self.c.cancel(k)
+    }
   }
   self.owner.clear()
+  for o in opening {
+    self.owner.set(o.0, o.1)
+  }
   self.asks.clear()
+  for id in self.carries.keys() {
+    match self.carries.get(id) {
+      Some(socket) => if socket >= 0L { self.close_carry(socket) } else { self.dropped.set(id, true) }
+      None => ()
+    }
+  }
+  self.carries.clear()
   for key in self.links.keys() {
     match self.links.get(key) {
       Some(l) =>
@@ -132,6 +236,32 @@ pub fn MeshHub::link_count(self : MeshHub) -> Int {
 pub fn MeshHub::busy(self : MeshHub) -> Bool {
   self.asks.length() > 0 || self.owner.length() > 0
 }
+
+///|
+/// How long the hub may wait for the mesh before a request of its is due to time out, in ms: 0 when one is due or ended
+/// already, -1 when none has a deadline (nothing but the mesh's answers can move it then).
+pub fn MeshHub::wait_ms(self : MeshHub) -> Int {
+  if self.done.length() > 0 {
+    return 0
+  }
+  let mut due = -1L
+  for id in self.asks.keys() {
+    match self.asks.get(id) {
+      // (a stream past its head has none: it lasts as long as the station keeps it)
+      Some(st) => if st.deadline != NO_DEADLINE && (due < 0L || st.deadline < due) { due = st.deadline }
+      None => ()
+    }
+  }
+  if due < 0L {
+    return -1
+  }
+  let left = due - hub_now()
+  // (one past it, so the clock has reached the deadline when the wait ends)
+  if left < 0L { 0 } else { (left + 1L).to_int() }
+}
+
+// The deadline of a request that has none (a stream past its head).
+let NO_DEADLINE : Int64 = 9223372036854775807L
 
 fn hub_now() -> Int64 {
   clock_monotonic_us() / 1000L
@@ -170,7 +300,14 @@ fn MeshHub::finish(self : MeshHub, id : Int, outcome : MeshOutcome) -> Unit {
 ///|
 /// Starts request `id`.
 pub fn MeshHub::ask(self : MeshHub, id : Int, a : MeshAsk) -> Unit {
-  self.asks.set(id, AskState::{ ask: a, x: None, redialed: false, deadline: hub_now() + a.timeout_ms.to_int64() })
+  self.asks.set(id, AskState::{ ask: a, x: None, redialed: false, deadline: hub_now() + a.timeout_ms.to_int64(), streaming: false })
+  self.route(id)
+}
+
+///|
+/// Starts stream `id`: its head and body said as they come (`Head`, `Chunk`), then how it ended; `cancel` ends it.
+pub fn MeshHub::stream(self : MeshHub, id : Int, a : MeshAsk) -> Unit {
+  self.asks.set(id, AskState::{ ask: a, x: None, redialed: false, deadline: hub_now() + a.timeout_ms.to_int64(), streaming: true })
   self.route(id)
 }
 
@@ -237,7 +374,8 @@ fn MeshHub::route(self : MeshHub, id : Int) -> Unit {
     None => {
       let l = Link::{ key: a.link, phase: LinkPhase::Connecting, conn: -1L, control: -1L, reader: MeshFrameReader::new(), credential: a.credential, waiting: [id] }
       self.links.set(a.link, l)
-      let addr = MeshAddr::{ id: a.station, relays: a.relays, ips: a.ips, salix: false }
+      // (through Salix as well: its packets are dropped while no socket carries them)
+      let addr = MeshAddr::{ id: a.station, relays: a.relays, ips: a.ips, salix: true }
       self.start(Op::OnLink(a.link, LinkStep::Connect), "mesh.connect", json::Json::obj([("id", json::Json::Int(self.endpoint.handle)), ("addr", addr_json(addr))]), Some(MESH_ALPN.to_bytes()))
     }
   }
@@ -249,7 +387,7 @@ fn MeshHub::send(self : MeshHub, id : Int, l : Link) -> Unit {
     None => return
   }
   let a = st.ask
-  let x = Exchange::new(l.conn, MeshRequest::{ method: a.method, path: a.path, headers: a.headers }, a.body)
+  let x = Exchange::new(l.conn, MeshRequest::{ method: a.method, path: a.path, headers: a.headers }, a.body, stream=st.streaming)
   st.x = Some(x)
   self.asked(id, x.begin())
   self.check(id)
@@ -275,6 +413,20 @@ fn MeshHub::check(self : MeshHub, id : Int) -> Unit {
   let x = match st.x {
     Some(x) => x
     None => return
+  }
+  if st.streaming {
+    // (a stream's head and body as they came; from its head on, it is open as long as the station keeps it)
+    let (head, pieces) = x.take()
+    match head {
+      Some((status, headers)) => {
+        st.deadline = NO_DEADLINE
+        self.done.push((id, MeshOutcome::Head(status, headers)))
+      }
+      None => ()
+    }
+    for p in pieces {
+      self.done.push((id, MeshOutcome::Chunk(p)))
+    }
   }
   match x.result {
     None => ()
@@ -416,16 +568,22 @@ fn MeshHub::on_link(self : MeshHub, key : String, step : LinkStep, a : MeshAnswe
 }
 
 ///|
-/// Takes the mesh's answers for at most `timeout_ms`, and gives the requests that ended since the last step.
+/// Takes one of the mesh's answers, waiting at most `timeout_ms` (-1: with no limit) or until `mesh_wake`, and gives the
+/// requests that ended since the last step (an answer, or a deadline passed).
 pub fn MeshHub::step(self : MeshHub, timeout_ms : Int) -> Array[(Int, MeshOutcome)] {
   let owner = self.owner
-  match self.c.next_for(fn(k : Int64) { owner.get(k) is Some(_) }, timeout_ms) {
+  let got = self.c.next_or_woken(fn(k : Int64) { owner.get(k) is Some(_) }, timeout_ms)
+  if got is Some(_) {
+    self.taken = self.taken + 1
+  }
+  match got {
     Some(a) =>
     match self.owner.get(a.id) {
       Some(op) => {
         self.owner.remove(a.id)
         match op {
           Op::OnLink(key, step) => self.on_link(key, step, a)
+          Op::OnCarry(id, opened) => self.on_carry(id, opened, a)
           Op::OnAsk(id, slot) =>
           match self.asks.get(id) {
             Some(st) =>

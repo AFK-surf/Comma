@@ -277,8 +277,12 @@ defmodule CommaWeb.TelegramIntegrationTest do
       start_supervised!(SalixStore.S3.Fake)
     end
 
-    port = BanditServer.start!(fn port -> {Bandit, plug: TelegramAPI, port: port} end)
-    SystemsRuntime.put_env(:salix_im, :telegram_api_base_url, "http://127.0.0.1:#{port}")
+    SystemsRuntime.put_env(
+      :salix_im,
+      :telegram_api_base_url,
+      BanditServer.serve_shared_plug!(TelegramAPI)
+    )
+
     SystemsRuntime.put_env(:comma_web, :telegram_test_pid, SystemsRuntime.Proc.self())
 
     SystemsRuntime.put_env(:comma_web, :telegram,

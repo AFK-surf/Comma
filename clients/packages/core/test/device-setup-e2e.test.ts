@@ -63,7 +63,7 @@ class SetupHost extends FakeHost {
 }
 function setup() {
   const host = new SetupHost();
-  const core = startTestCore(host, { replays: false });
+  const core = startTestCore(host);
   const client = new CoreClient(inProcessOpener(core, host), {
     schedule: () => undefined,
   });

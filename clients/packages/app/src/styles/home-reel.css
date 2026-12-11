@@ -1,0 +1,812 @@
+/* ==========================================================================
+   The decisions reel: what waits on the person, one card at a time, the way
+   Stories shows one. The page goes behind the dark, one card stands in the
+   middle, the cards before and after it wait at its sides, grey, a little
+   smaller and cut by the window's edge.
+   Opened from the greeting's "N to decide" (HomeFirstPrinciples, HomeReel).
+   ========================================================================== */
+
+.comma-ig-reel-overlay {
+  /* Emil Kowalski's curves: a strong ease-out for what enters and leaves, the
+     iOS drawer curve for what moves on screen. */
+  --reel-ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --reel-ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  background: rgb(8 8 10 / 0.86);
+  backdrop-filter: blur(24px) saturate(0.6);
+  outline: none;
+}
+
+.comma-ig-reel-overlay[data-entering] {
+  animation: comma-ig-reel-fade 150ms var(--reel-ease-out) both;
+}
+
+.comma-ig-reel-overlay[data-exiting] {
+  animation: comma-ig-reel-fade 150ms var(--reel-ease-out) reverse both;
+}
+
+.comma-ig-reel-modal {
+  position: absolute;
+  inset: 0;
+  outline: none;
+}
+
+/* The sheet lets clicks through to the scrim (a click there closes the reel);
+   what is drawn on it takes them. */
+.comma-ig-reel
+  :is(
+    .comma-ig-reel-card,
+    .comma-ig-reel-peer,
+    .comma-ig-reel-arrow,
+    .comma-ig-reel-close,
+    .comma-ig-reel-tools
+  ) {
+  pointer-events: auto;
+}
+
+/* The deck sheet's class carries the card surface tokens; its sheet chrome goes. */
+.comma-fp-deck-sheet.comma-ig-reel {
+  position: absolute;
+  inset: 0;
+  display: block;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: none;
+  box-shadow: none;
+  overflow: visible;
+}
+
+/* One row: the card in the middle, a side card a gap away on each side. A
+   step moves a card by one place (homeDeckMotion.ts reads the same gap). */
+.comma-ig-reel-stage {
+  --reel-card-w: clamp(360px, 36vw, 560px);
+  --reel-card-h: min(80dvh, 880px);
+  --reel-gap: 64px;
+  --reel-peer-scale: 0.9;
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+}
+
+.comma-ig-reel-column {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  width: var(--reel-card-w);
+  max-width: calc(100% - 2 * var(--spacing-2xl));
+  height: var(--reel-card-h);
+  flex-direction: column;
+  gap: var(--spacing-md);
+}
+
+/* Where the clip sits in the queue, as a story's bars do. */
+.comma-ig-reel-progress {
+  position: absolute;
+  right: 0;
+  bottom: calc(100% + var(--spacing-md));
+  left: 0;
+  display: flex;
+  height: 3px;
+  gap: var(--spacing-xs);
+}
+
+.comma-ig-reel-progress span {
+  position: relative;
+  height: 3px;
+  flex: 1;
+  overflow: hidden;
+  border-radius: var(--radius-full);
+  background: rgb(255 255 255 / 0.22);
+}
+
+.comma-ig-reel-progress span[data-state="seen"] {
+  background: rgb(255 255 255 / 0.6);
+}
+
+/* The bar of the card on screen fills as it arrives. */
+.comma-ig-reel-progress span[data-state="current"]::after {
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background: #fff;
+  content: "";
+  transform-origin: left center;
+  animation: comma-ig-reel-bar 300ms var(--reel-ease-drawer) both;
+}
+
+.comma-ig-reel-frame {
+  position: relative;
+  display: flex;
+  min-height: 0;
+  flex: 1;
+}
+
+/* A tall frame like a clip: the card's words in its middle, large. */
+.comma-ig-reel-card {
+  display: flex;
+  min-height: 0;
+  flex: 1;
+  flex-direction: column;
+}
+
+.comma-ig-reel-card > .comma-fp-feed-card {
+  min-height: 0;
+  flex: 1;
+  border-radius: 20px;
+  background: var(--color-main-panel-bg);
+  box-shadow: 0 32px 80px rgb(0 0 0 / 0.5);
+}
+
+/* The head reads like a clip's author line: who it comes from and when, on
+   one row over the title. The reel has its own close, at the window's corner. */
+.comma-ig-reel-card .comma-fp-feed-card-head {
+  gap: var(--spacing-xl);
+  padding: var(--spacing-2xl) var(--spacing-2xl) 0;
+}
+
+.comma-ig-reel-card .comma-fp-deck-close {
+  display: none;
+}
+
+.comma-ig-reel-card .comma-fp-card-provenance {
+  height: auto;
+  gap: var(--spacing-md);
+}
+
+.comma-ig-reel-card .comma-fp-card-glyph {
+  width: 32px;
+  height: 32px;
+  border-radius: var(--radius-full);
+  background: var(--color-bg-quaternary);
+}
+
+.comma-ig-reel-card .comma-fp-card-glyph :is(svg, img) {
+  width: 16px;
+  height: 16px;
+}
+
+.comma-ig-reel-card :is(.comma-fp-card-source-name, .comma-fp-card-source-btn) {
+  color: var(--color-text-primary);
+  font-size: var(--text-sm);
+  font-weight: var(--font-weight-semibold);
+}
+
+.comma-ig-reel-card .comma-fp-card-time {
+  font-size: var(--text-sm);
+}
+
+.comma-ig-reel-card .comma-fp-card-time::before {
+  margin-inline-end: var(--spacing-md);
+  content: "·";
+}
+
+.comma-ig-reel-card .comma-fp-feed-card-title {
+  font-size: var(--text-md);
+  line-height: var(--text-md--line-height);
+  -webkit-line-clamp: 4;
+}
+
+/* The body takes the rest of the frame and scrolls there, read whole and a
+   size up from the side card. */
+.comma-ig-reel-card .comma-fp-card-scroll {
+  min-height: 0;
+  flex: 1;
+}
+
+.comma-ig-reel-card .comma-fp-feed-card-sections {
+  padding: var(--spacing-xl) var(--spacing-2xl) var(--spacing-2xl);
+  font-size: var(--text-sm);
+  line-height: 1.65;
+}
+
+.comma-ig-reel-card .comma-fp-feed-card-sections :is(p, li) {
+  font-size: inherit;
+  line-height: inherit;
+}
+
+/* Two halves: what happened at the top, what you decide at the foot, next
+   to the buttons that carry it out. The frame's spare height falls between
+   them, never under the decision. */
+.comma-ig-reel-card .comma-fp-card-scroll [data-slot="scroll-area-content"] {
+  display: flex;
+  min-height: 100%;
+  flex-direction: column;
+}
+
+.comma-ig-reel-card .comma-fp-feed-card-sections {
+  flex: 1;
+}
+
+.comma-ig-reel-card .comma-fp-brief-action {
+  margin-top: auto;
+  gap: var(--spacing-2xl);
+}
+
+/* Comma's reading leads the page in the text's own colour; the source's
+   words under it are the evidence, a step quieter. */
+.comma-ig-reel-card .comma-fp-brief-context {
+  gap: var(--spacing-xl);
+}
+
+.comma-ig-reel-card .comma-fp-brief-understanding {
+  color: var(--color-text-primary);
+}
+
+/* Who wrote it and when sit together on the line over their words. */
+.comma-ig-reel-card .comma-fp-brief-original-meta {
+  gap: var(--spacing-sm);
+}
+
+.comma-ig-reel-card .comma-fp-brief-original-author {
+  color: var(--color-text-primary);
+}
+
+.comma-ig-reel-card .comma-fp-brief-original-time {
+  margin-inline-start: 0;
+  color: var(--color-text-tertiary);
+}
+
+.comma-ig-reel-card .comma-fp-brief-original-time::before {
+  margin-inline-end: var(--spacing-sm);
+  content: "·";
+}
+
+.comma-ig-reel-card .comma-fp-brief-original-quote {
+  color: var(--color-text-secondary);
+}
+
+/* The choices are one control: a track with the chosen one raised in it. */
+.comma-ig-reel-card .comma-fp-brief-options {
+  align-self: flex-start;
+  flex-wrap: nowrap;
+  gap: 2px;
+  max-width: 100%;
+  padding: 2px;
+  overflow-x: auto;
+  border-radius: var(--radius-full);
+  background: var(--color-bg-quaternary);
+  scrollbar-width: none;
+}
+
+.comma-ig-reel-card .comma-fp-brief-option-chip {
+  height: var(--spacing-4xl);
+  padding: 0 var(--spacing-xl);
+  border-radius: var(--radius-full);
+  box-shadow: none;
+}
+
+.comma-ig-reel-card .comma-fp-brief-option-radio {
+  display: none;
+}
+
+.comma-ig-reel-card .comma-fp-brief-option-chip[data-selected="true"] {
+  background: var(--color-main-panel-bg);
+  box-shadow:
+    0 0 0 0.5px var(--color-border-primary),
+    0 1px 2px rgb(0 0 0 / 0.08);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .comma-ig-reel-card .comma-fp-brief-option-chip:hover:not([data-selected="true"]) {
+    background: transparent;
+  }
+}
+
+.comma-ig-reel-card .comma-fp-brief-option-chip:focus-visible {
+  box-shadow: var(--shadow-focus-gray-shadow-xs);
+}
+
+/* A clip is read whole: no fold inside the frame, which scrolls instead. */
+.comma-ig-reel-card .comma-fp-card-markdown[data-folded="true"],
+.comma-ig-reel-card [data-clamped="true"] {
+  max-height: none;
+  overflow: visible;
+  mask-image: none;
+  -webkit-line-clamp: unset;
+}
+
+/* The card is read whole in the frame, so its fold button goes; its own
+   buttons stay at its foot. */
+.comma-ig-reel-card .comma-fp-expand-prose-btn {
+  display: none;
+}
+
+/* The card's foot is one line of one height: Leave it, the field to Comma and
+   the main action all stand 40px tall and round at the ends, so the field and
+   the button beside it read as a pair. */
+.comma-ig-reel-card .comma-fp-card-footer {
+  --reel-foot-h: var(--spacing-5xl);
+}
+
+.comma-ig-reel-card
+  .comma-fp-card-footer
+  :is(.comma-fp-deck-action, .comma-fp-quiet-primary-btn, .comma-fp-card-reset-btn) {
+  height: var(--reel-foot-h);
+  border-radius: var(--radius-full);
+}
+
+/* The reel's foot keeps Leave it and the line to Comma at every width and
+   has no More menu: what it held (Leave it, and staging the card's words in
+   the composer, which the line to Comma replaces) would only repeat it. */
+.comma-ig-reel-card
+  .comma-fp-card-footer
+  .comma-fp-card-secondary-actions[data-foldable] {
+  display: inline-flex;
+}
+
+.comma-ig-reel-card .comma-fp-card-footer .comma-fp-deck-action.comma-fp-card-more {
+  display: none;
+}
+
+/* A line at the card's foot to tell Comma something about it, as a story's
+   reply field: it takes the room the quieter buttons leave. */
+.comma-fp-card-secondary-actions:has(.comma-fp-card-ask) {
+  min-width: 0;
+  flex: 1;
+}
+
+.comma-fp-card-ask {
+  display: flex;
+  height: var(--reel-foot-h, var(--spacing-5xl));
+  min-width: 0;
+  flex: 1;
+  align-items: center;
+  gap: var(--spacing-xs);
+  padding: 0 var(--spacing-xs) 0 var(--spacing-lg);
+  border: var(--border-width-0-5, 0.5px) solid var(--color-border-primary);
+  border-radius: var(--radius-full);
+  background: var(--color-bg-primary);
+  transition: border-color 150ms ease;
+}
+
+.comma-fp-card-ask:focus-within {
+  border-color: var(--color-border-brand, var(--color-bg-brand-solid));
+}
+
+.comma-fp-card-ask-field {
+  min-width: 0;
+  flex: 1;
+  border: 0;
+  background: none;
+  color: var(--color-text-primary);
+  font-size: var(--text-sm);
+  outline: none;
+}
+
+.comma-fp-card-ask-field::placeholder {
+  color: var(--color-text-tertiary);
+}
+
+.comma-fp-card-ask-send {
+  display: flex;
+  width: var(--spacing-4xl);
+  height: var(--spacing-4xl);
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  border-radius: var(--radius-full);
+  background: var(--color-bg-brand-solid);
+  color: #fff;
+  cursor: pointer;
+  transition:
+    opacity 150ms ease,
+    transform 160ms var(--reel-ease-out);
+}
+
+.comma-fp-card-ask-send:disabled {
+  opacity: 0;
+  pointer-events: none;
+  transform: scale(0.9);
+}
+
+.comma-fp-card-ask-send:active {
+  transform: scale(0.95);
+}
+
+.comma-fp-card-ask-send svg {
+  width: 16px;
+  height: 16px;
+}
+
+/* ---- Reel: closing, and stepping through the queue ------------------------------ */
+
+.comma-ig-reel-close {
+  position: absolute;
+  top: var(--spacing-xl);
+  right: var(--spacing-xl);
+  z-index: 1;
+  display: flex;
+  width: 40px;
+  height: 40px;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  border-radius: var(--radius-full);
+  background: none;
+  color: rgb(255 255 255 / 0.9);
+  cursor: pointer;
+}
+
+.comma-ig-reel-close:hover {
+  background: rgb(255 255 255 / 0.1);
+}
+
+.comma-ig-reel-close svg {
+  width: 24px;
+  height: 24px;
+}
+
+/* The queue's own controls (a refresh) sit at the corner, left of the close. */
+.comma-ig-reel-tools {
+  position: absolute;
+  top: var(--spacing-xl);
+  right: calc(var(--spacing-xl) + 40px + var(--spacing-xs));
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  gap: var(--spacing-xs);
+}
+
+.comma-ig-reel-tools .comma-fp-refresh-btn {
+  display: flex;
+  width: 40px;
+  height: 40px;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  border-radius: var(--radius-full);
+  background: none;
+  color: rgb(255 255 255 / 0.9);
+  cursor: pointer;
+}
+
+.comma-ig-reel-tools .comma-fp-refresh-btn:hover {
+  background: rgb(255 255 255 / 0.1);
+}
+
+.comma-ig-reel-tools .comma-fp-refresh-btn[data-disabled] {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.comma-ig-reel-tools .comma-fp-refresh-btn svg {
+  width: 20px;
+  height: 20px;
+}
+
+/* ---- Reel: the cards at the sides, and the arrows between ---------------------- */
+
+/* A side card stands where a step would bring it: one card width less what
+   its scale takes off, plus the gap, from the middle. It is the same white
+   card, read the same way, only fainter. */
+.comma-ig-reel-peer {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  display: flex;
+  width: var(--reel-card-w);
+  height: var(--reel-card-h);
+  flex-direction: column;
+  gap: var(--spacing-md);
+  padding: var(--spacing-2xl);
+  border: 0;
+  overflow: hidden;
+  border-radius: 20px;
+  background: var(--color-main-panel-bg);
+  color: var(--color-text-primary);
+  text-align: start;
+  cursor: pointer;
+  opacity: 0;
+  transform: translate(-50%, -50%)
+    translateX(
+      calc(
+        var(--reel-offset) *
+          (var(--reel-card-w) * (1 + var(--reel-peer-scale)) / 2 + var(--reel-gap))
+      )
+    )
+    scale(var(--reel-peer-scale));
+  /* After a card is lifted off the row, the row waits for it to be mostly
+     gone before it closes the gap (homeDeckMotion.ts sets the delay). A side
+     card that turns up on a step comes out of the middle with the card it
+     glances at (homeDeckMotion.ts), not from here. */
+  transition:
+    transform 300ms var(--reel-ease-drawer) var(--reel-row-delay, 0ms),
+    opacity 200ms var(--reel-ease-out) var(--reel-row-delay, 0ms);
+}
+
+.comma-ig-reel-peer[data-near="true"] {
+  opacity: 0.4;
+}
+
+/* A side card drawn as the card's own top (HomeFirstPrinciples.tsx): the
+   card brings its own frame, padding and shadow, as the one in the middle. */
+.comma-ig-reel-peer[data-card] {
+  padding: 0;
+  overflow: visible;
+  background: transparent;
+}
+
+.comma-ig-reel-peer-card {
+  pointer-events: none;
+}
+
+.comma-ig-reel-peer-card .comma-fp-card-scroll {
+  overflow: hidden;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .comma-ig-reel-peer[data-near="true"]:hover {
+    opacity: 0.55;
+  }
+}
+
+.comma-ig-reel-peer-source {
+  display: flex;
+  align-items: center;
+  gap: var(--spacing-md);
+  font-size: var(--text-sm);
+  font-weight: var(--font-weight-semibold);
+}
+
+.comma-ig-reel-peer-glyph {
+  display: flex;
+  width: 32px;
+  height: 32px;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  border-radius: var(--radius-full);
+  background: var(--color-bg-quaternary);
+}
+
+.comma-ig-reel-peer-glyph :is(svg, img) {
+  width: 16px;
+  height: 16px;
+}
+
+.comma-ig-reel-peer-title {
+  display: -webkit-box;
+  overflow: hidden;
+  font-size: var(--text-md);
+  font-weight: var(--font-weight-semibold);
+  line-height: var(--text-md--line-height);
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+}
+
+.comma-ig-reel-peer-summary {
+  color: var(--color-text-secondary);
+  font-size: var(--text-sm);
+  line-height: 1.65;
+}
+
+/* Small round arrows in the gaps beside the card, quiet on the dark. */
+.comma-ig-reel-arrow {
+  position: absolute;
+  top: 50%;
+  display: flex;
+  width: 32px;
+  height: 32px;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  border-radius: var(--radius-full);
+  background: rgb(255 255 255 / 0.18);
+  color: #fff;
+  cursor: pointer;
+  transform: translateY(-50%);
+  transition:
+    background-color 150ms ease,
+    opacity 150ms ease;
+}
+
+.comma-ig-reel-arrow[data-side="before"] {
+  right: calc(100% + (var(--reel-gap) - 32px) / 2);
+}
+
+.comma-ig-reel-arrow[data-side="after"] {
+  left: calc(100% + (var(--reel-gap) - 32px) / 2);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .comma-ig-reel-arrow:hover:not([aria-disabled="true"]) {
+    background: rgb(255 255 255 / 0.3);
+  }
+}
+
+.comma-ig-reel-arrow:active:not([aria-disabled="true"]) {
+  transform: translateY(-50%) scale(0.95);
+}
+
+.comma-ig-reel-arrow[aria-disabled="true"] {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.comma-ig-reel-arrow svg {
+  width: 18px;
+  height: 18px;
+}
+
+/* ---- The decisions deck framed by the reel ------------------------------------ */
+
+/* The deck keeps its card, its Undo note, its later list and its empty notes;
+   the reel gives it the dark, the height, the rail and the close. */
+.comma-ig-reel-deck {
+  position: relative;
+}
+
+.comma-ig-reel-deck .comma-fp-deck-hemisphere,
+.comma-ig-reel-deck .comma-fp-deck-view,
+.comma-ig-reel-deck .comma-fp-deck-stage {
+  display: flex;
+  min-height: 0;
+  flex: 1;
+  flex-direction: column;
+}
+
+.comma-ig-reel-deck
+  .comma-fp-deck-stage
+  > :is(.comma-fp-feed, .comma-fp-deck-empty-card) {
+  min-height: 0;
+  flex: 1;
+}
+
+/* The note of what was just settled (with its Undo) sits under the card on
+   the scrim, near the buttons that settled it, clear of the bars over it. */
+.comma-ig-reel-deck .comma-fp-deck-note-slot {
+  top: calc(100% + var(--spacing-xl));
+  bottom: auto;
+}
+
+/* No fanned layers in the reel, so no room kept above the card for them: the
+   card's top meets the bars as the rings' reel does. */
+.comma-ig-reel-deck .comma-fp-stack {
+  padding-top: 0;
+}
+
+.comma-ig-reel-deck .comma-fp-stack-layer,
+.comma-ig-reel-deck .comma-fp-deck-pager,
+.comma-ig-reel-deck .comma-fp-deck-title,
+.comma-ig-reel-deck .comma-fp-empty-close {
+  display: none;
+}
+
+/* The deck's own cap (78dvh) would leave the card short of the frame and the
+   rail hanging below it: the frame sets the height here. */
+.comma-ig-reel-deck :is(.comma-fp-feed-card, .comma-fp-deck-empty-card) {
+  min-height: 0;
+  max-height: none;
+  flex: 1;
+  border-radius: 20px;
+  background: var(--color-main-panel-bg);
+  box-shadow: 0 32px 80px rgb(0 0 0 / 0.5);
+}
+
+/* A stepped card's copy leaves toward a side card's place: let it out of
+   the deck's boxes. */
+.comma-ig-reel-deck :is(.comma-fp-deck-stage, .comma-fp-feed, .comma-fp-stack) {
+  overflow: visible;
+}
+
+/* ==========================================================================
+   Motion. Opening is rare and spatial: the card comes from the button that
+   opened it. Stepping (↑↓, the wheel) is done many times in a row, so it is
+   short (homeDeckMotion.ts). Nothing starts from nothing (no scale below
+   0.92) and nothing drifts once it lands.
+   ========================================================================== */
+
+/* Opening: the card, with its bars and arrows, travels a quarter of the way
+   from the button that opened it, a touch small, and settles in the middle
+   in 240ms. It is whole within its first 100ms, so the page under the scrim
+   does not read through its words; the side cards fade in once it is nearly
+   there and are whole at 300ms, which ends the opening (HomeReel.tsx). */
+.comma-ig-reel-stage[data-opening="true"] .comma-ig-reel-column {
+  animation: comma-ig-reel-grow 240ms var(--reel-ease-out) both;
+}
+
+.comma-ig-reel-stage[data-opening="true"] .comma-ig-reel-peer {
+  animation: comma-ig-reel-peer-in 180ms 120ms var(--reel-ease-out) backwards;
+}
+
+.comma-ig-reel-stage[data-opening="true"]
+  .comma-ig-reel-progress
+  span[data-state="current"]::after {
+  animation-duration: 240ms;
+}
+
+/* A step: the card that left the middle travels to its side place as a copy
+   (homeDeckMotion.ts), under the card coming in, and fades into its glance
+   as it lands. */
+.comma-ig-reel-deck .comma-fp-feed-ghost {
+  z-index: 1;
+  transform-origin: center;
+}
+
+/* Closing is quicker than opening and goes nowhere: it only lets go. */
+.comma-ig-reel-overlay[data-exiting] .comma-ig-reel-column {
+  animation: comma-ig-reel-out 150ms var(--reel-ease-out) both;
+}
+
+.comma-ig-reel-overlay[data-exiting] .comma-ig-reel-peer {
+  opacity: 0;
+  transition: opacity 100ms var(--reel-ease-out);
+}
+
+@keyframes comma-ig-reel-fade {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes comma-ig-reel-grow {
+  from {
+    opacity: 0;
+    transform: translate(
+        calc(var(--reel-from-x, 0px) * 0.25),
+        calc(var(--reel-from-y, 0px) * 0.25)
+      )
+      scale(0.96);
+  }
+  40% {
+    opacity: 1;
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes comma-ig-reel-out {
+  to {
+    opacity: 0;
+    transform: scale(0.97);
+  }
+}
+
+@keyframes comma-ig-reel-bar {
+  from {
+    transform: scaleX(0);
+  }
+  to {
+    transform: scaleX(1);
+  }
+}
+
+/* The side cards fade in where they stand (their place is their transform). */
+@keyframes comma-ig-reel-peer-in {
+  from {
+    opacity: 0;
+  }
+}
+
+/* Reduced motion keeps the fades, which say what happened, and drops every
+   move. */
+@media (prefers-reduced-motion: reduce) {
+  .comma-ig-reel-stage[data-opening="true"] .comma-ig-reel-column,
+  .comma-ig-reel-overlay[data-exiting] .comma-ig-reel-column {
+    animation-name: comma-ig-reel-fade;
+  }
+
+  .comma-ig-reel-peer {
+    transition: opacity 200ms var(--reel-ease-out);
+  }
+
+  .comma-ig-reel-overlay[data-exiting] .comma-ig-reel-column {
+    animation-direction: reverse;
+  }
+
+  .comma-ig-reel-progress span::after {
+    animation: none;
+  }
+}

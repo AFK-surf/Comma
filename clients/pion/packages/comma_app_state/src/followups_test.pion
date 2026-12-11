@@ -105,6 +105,7 @@ test "new task: a station remembered per device, its own when gone; a repository
   let _ = m.dispatch(AppAction::NewTaskType("Fix the build"))
   let dev = NewTaskDevice::{ id: "dev_1", name: "Lab", own_station: "st_1", stations: [("st_1", "gt"), ("st_2", "pvg")], task_models: [] }
   let _ = m.dispatch(AppAction::NewTaskDevicesLoaded([dev]))
+  let _ = m.dispatch(AppAction::NewTaskPlacesKnown(None, true))
   let _ = m.dispatch(AppAction::NewTaskSetTarget(NewTaskTarget::TargetStation("dev_1", "st_2")))
   debug_assert(m.station_for(dev) == "st_2", "remembered")
   let key = match m.new_task.get() {
@@ -113,12 +114,11 @@ test "new task: a station remembered per device, its own when gone; a repository
   }
   debug_assert(m.dispatch(AppAction::NewTaskSubmit) == [Effect::StartTaskAt(key, "Fix the build", NewTaskTarget::TargetStation("dev_1", "st_2"))], "station start")
   let _ = m.dispatch(AppAction::NewTaskFailed(key, "no"))
-  // (the device no longer lists st_2: back to its own)
+  // (the device no longer lists st_2: the person's choice stays as chosen, and the Task goes to its own station, as
+  // `chosenStillfailStation` does)
   let _ = m.dispatch(AppAction::NewTaskDevicesLoaded([NewTaskDevice::{ ..dev, stations: [("st_1", "gt")] }]))
-  match m.new_task.get() {
-    Some(d) => debug_assert(d.target == NewTaskTarget::TargetStation("dev_1", "st_1"), "fell back to the own station")
-    None => debug_assert(false, "panel closed")
-  }
+  debug_assert(m.dispatch(AppAction::NewTaskSubmit) == [Effect::StartTaskAt(key, "Fix the build", NewTaskTarget::TargetStation("dev_1", "st_1"))], "goes to the own station")
+  let _ = m.dispatch(AppAction::NewTaskFailed(key, "no"))
   let _ = m.dispatch(AppAction::NewTaskSetTarget(NewTaskTarget::TargetRepo("acme", "app", "")))
   debug_assert(m.dispatch(AppAction::NewTaskSubmit) == [Effect::StartTaskAt(key, "Fix the build", NewTaskTarget::TargetRepo("acme", "app", ""))], "repo start")
   let _ = m.dispatch(AppAction::CloseNewTask)

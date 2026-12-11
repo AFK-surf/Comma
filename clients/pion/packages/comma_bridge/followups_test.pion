@@ -83,8 +83,9 @@ test "follow-ups: task_turn_failed and legacy station warning notices are exclud
     error: None,
     history_known: true,
     reply_to: None,
-    participant_status: None,
+    participant_status: None, sync_warning: "",
     activity: None,
+    reply_wait: comma_core::ReplyWait::NotAwaited,
   }
   let empty_cards = comma_core::ChatCards::{
     questions: [],
@@ -187,7 +188,7 @@ test "follow-ups: a task switched to loads until its history comes; a failed rea
   let r = fu_cold_run()
   r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-cold"))))
   debug_assert(r.b.model.chat_loading.get(), "loading, not an empty thread")
-  debug_assert(r.app.host.fail("GET", "/v1/comma/groups/g_demo/conversations/t-cold/messages", "offline"), "the read fails")
+  debug_assert(r.app.host.fail("GET", "/v1/comma/groups/g_demo/conversations/t-cold", "offline"), "the read fails")
   r.app.settle()
   debug_assert(!r.b.model.chat_loading.get(), "a failed read is no longer loading")
   match r.app.host.core.chat_view("t-cold") {
@@ -221,8 +222,9 @@ test "follow-ups: no suggestions under an unanswered question or a request the R
     error: None,
     history_known: true,
     reply_to: None,
-    participant_status: None,
+    participant_status: None, sync_warning: "",
     activity: None,
+    reply_wait: comma_core::ReplyWait::NotAwaited,
   }
   let cards = comma_core::ChatCards::{
     questions: [],

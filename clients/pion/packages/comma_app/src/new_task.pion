@@ -170,7 +170,8 @@ pub fn new_task_dialog(f : Frame) -> Unit {
           let _ = head.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).height(view::Live::Is(Some(comma_tokens::space_3xl + comma_tokens::space_xs))).padding(view::Live::Is((0.0, 0.0, comma_tokens::space_4xl, 0.0)))
           // (where it runs leads the title; a request's whom it goes to; a Task together's whom it is with)
           head.switch_by(fn() { if together() { 2 } else if asking() { 1 } else { 0 } }, fn(slot : view::View, kind : Int) -> Unit {
-            let _ = slot.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs))
+            // (the place's chip gives way to the row before Close: `truncate`)
+            let _ = slot.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
             if kind == 0 {
               machine_chip(slot, mf, starting)
             } else if kind == 1 {
@@ -206,6 +207,8 @@ pub fn new_task_dialog(f : Frame) -> Unit {
             m.act(comma_app_state::AppAction::NewTaskType(s))
           }, size_by=fn() { comma_tokens::type_small.size }, line=comma_tokens::type_small.line, colors_by=fn() { let c = comma_ui::colors(); (c.text_primary, c.text_placeholder, c.fg_brand_primary) })
           register_composer_field(nf, comma_app_state::new_task_thread, field)
+          // (the message is where the person starts: NewStationTaskDialog.tsx focuses it as the window opens)
+          let _ = nf.ask_focus()
         })
         // (its files (AiInputAttachmentRow): a Task's own; a request and a Task together take none)
         let _ = p.box(fn(row : view::View) -> Unit {
@@ -963,7 +966,7 @@ fn chip_menu(layer : comma_ui::Layer, chip : view::View, open : signals::Signal[
 
 // (PropertyChip's trigger: a secondary-gray xs Button `h-[3xl+xs] gap-xs rounded-full px-md py-0 text-xs`; raised
 // `border-primary bg-fg-button`, else a 0.5px border and no shadow; its leading glyph, words, and optional grey note)
-fn property_chip(parent : view::View, words : () -> String, label : String, press : () -> Unit, raised~ : Bool = false, disabled~ : () -> Bool = fn() { false }, note~ : () -> String = fn() { "" }, lead~ : (view::View) -> Unit = fn(_l : view::View) { () }) -> view::View {
+fn property_chip(parent : view::View, words : () -> String, label : String, press : () -> Unit, raised~ : Bool = false, truncate~ : Bool = false, disabled~ : () -> Bool = fn() { false }, note~ : () -> String = fn() { "" }, lead~ : (view::View) -> Unit = fn(_l : view::View) { () }) -> view::View {
   let _ = label
   let a11y_words = fn() {
     let n = note()
@@ -971,11 +974,22 @@ fn property_chip(parent : view::View, words : () -> String, label : String, pres
   }
   plain_button(parent, a11y_words, press, fn(b : view::View) {
     let hand = comma_ui::eased_by(b, fn() { comma_ui::lit(b, fn() { !disabled() }) }, comma_tokens::css_button_state_duration, comma_tokens::css_button_state_easing)
-    let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).height(view::Live::Is(Some(comma_tokens::space_3xl + comma_tokens::space_xs))).padding(view::Live::Is((comma_tokens::space_md, 0.0, comma_tokens::space_md, 0.0))).shrink(view::Live::Is(0.0))
+    let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).height(view::Live::Is(Some(comma_tokens::space_3xl + comma_tokens::space_xs))).padding(view::Live::Is((comma_tokens::space_md, 0.0, comma_tokens::space_md, 0.0))).shrink(view::Live::Is(if truncate { 1.0 } else { 0.0 }))
+    // (`truncate`: the chip gives way to its row, `max-w-full min-w-0 shrink`, its words cut short with "…")
+    if truncate {
+      let _ = b.min_width(view::Live::Is(Some(0.0)))
+    }
     comma_ui::face(b, fn() { comma_tokens::radius_full }, fn() { let c = comma_ui::colors(); comma_ui::mix(c.bg_secondary, hand.shown(b), if raised { c.fg_button } else { c.button_secondary_bg }) }, edge=fn() { (if raised { comma_tokens::border_width_default } else { comma_tokens::border_width_0_5 }, comma_ui::colors().border_primary) }, shadow=fn() { if raised { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) } else { [] } })
     lead(b)
     // (disabled: Button's `text-disabled`)
-    let _ = words_node(b, words, comma_tokens::type_mini, fn() { let c = comma_ui::colors(); if disabled() { c.text_disabled } else { c.button_secondary_fg } }, weight=comma_tokens::weight_medium, max_lines=1)
+    let ink = fn() { let c = comma_ui::colors(); if disabled() { c.text_disabled } else { c.button_secondary_fg } }
+    let _ = if truncate {
+      b.box(fn(w : view::View) -> Unit {
+        let _ = w.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).words(view::Live::By(words), look=comma_ui::words_in(comma_tokens::type_mini, weight=comma_tokens::weight_medium, max_lines=1)).ink(view::Live::By(ink))
+      })
+    } else {
+      words_node(b, words, comma_tokens::type_mini, ink, weight=comma_tokens::weight_medium, max_lines=1)
+    }
     b.show(fn() { note() != "" }, fn(nt : view::View) -> Unit {
       let _ = words_node(nt, note, comma_tokens::type_mini, fn() { comma_ui::colors().text_quaternary }, weight=comma_tokens::weight_medium, max_lines=1)
     })
@@ -989,17 +1003,32 @@ fn property_chip(parent : view::View, words : () -> String, label : String, pres
 fn machine_chip(parent : view::View, f : Frame, starting : () -> Bool) -> Unit {
   let m = f.model
   let open = signals::signal(false)
+  // (`new_task_place_now`: waiting, "Machine" and a spinner, as PropertyChip's `loading` with nothing `shown`; ready, the
+  // place's row's words; no longer listed, "Machine" (nothing `shown`); never the place's id)
   let now_words = fn() {
-    let rows = place_rows(m)
-    match chosen_place(rows, target_now(m), m.new_task_devices.get()) {
-      Some(r) => r.chip
-      None => match target_now(m) { comma_app_state::NewTaskTarget::TargetComputer(id) => id; _ => msg("station_task_machine") }
+    match m.new_task_place_now() {
+      comma_app_state::NewTaskPlaceNow::PlaceReady(t) =>
+        match chosen_place(place_rows(m), t, m.new_task_devices.get()) {
+          Some(r) => r.chip
+          None => msg("station_task_machine")
+        }
+      _ => msg("station_task_machine")
     }
   }
-  let icon = fn() { place_icon(target_now(m)) }
-  let chip = property_chip(parent, now_words, msg("station_task_machine"), fn() { if !starting() { comma_ui::cause(fn() { open.set(!signals::untracked(fn() { open.get() })) }) } }, lead=fn(l : view::View) {
+  let icon = fn() {
+    match m.new_task_place_now() {
+      comma_app_state::NewTaskPlaceNow::PlaceWaiting => "LoadingCircleIcon"
+      comma_app_state::NewTaskPlaceNow::PlaceReady(t) => place_icon(t)
+      comma_app_state::NewTaskPlaceNow::PlaceUnavailable(t) => place_icon(t)
+    }
+  }
+  let chip = property_chip(parent, now_words, msg("station_task_machine"), fn() { if !starting() { comma_ui::cause(fn() { open.set(!signals::untracked(fn() { open.get() })) }) } }, truncate=true, lead=fn(l : view::View) {
     l.switch_by(icon, fn(g : view::View, name : String) -> Unit {
-      place_glyph(g, name, fn() { comma_ui::colors().button_secondary_fg })
+      if name == "LoadingCircleIcon" {
+        spins(comma_ui::icon_node(g, ic(name), comma_tokens::space_xl, fn() { comma_ui::colors().button_secondary_fg }))
+      } else {
+        place_glyph(g, name, fn() { comma_ui::colors().button_secondary_fg })
+      }
     })
   })
   let made = signals::ref_new(false)
@@ -1246,16 +1275,21 @@ fn target_now(m : comma_app_state::AppModel) -> comma_app_state::NewTaskTarget {
   }
 }
 
-// (whether the draft's place can take a Task: Comma's cloud once a cloud model is available (`chosenCloudModel`);
-// a coding session once its repository is named and something can run it (`ready`); one of the account's computers
-// once its station said what runs a Task there (`chosenRun`); a connected still.fail workspace always)
+// (whether the draft's place can take a Task: only a place ready (`new_task_place_now`), and then Comma's cloud once a
+// cloud model is available (`chosenCloudModel`); a coding session once its repository is named and something can run
+// it (`ready`); one of the account's computers once its station said what runs a Task there (`chosenRun`); a listed
+// still.fail workspace)
 fn place_ready(m : comma_app_state::AppModel) -> Bool {
-  match target_now(m) {
-    comma_app_state::NewTaskTarget::TargetCloud => m.new_task_model_now() is Some(_)
-    comma_app_state::NewTaskTarget::TargetRepo(o, n, _) => o != "" && n != "" && run_now() is Some(_)
-    comma_app_state::NewTaskTarget::TargetComputer(id) if m.workspace_team.get() => m.new_task_model_now() is Some(_) && m.new_task_work_device(id) is Some(_)
-    comma_app_state::NewTaskTarget::TargetComputer(station) => m.new_task_computer_run_now(station) is Some(_)
-    comma_app_state::NewTaskTarget::TargetStation(_, _) => true
+  match m.new_task_place_now() {
+    comma_app_state::NewTaskPlaceNow::PlaceReady(t) =>
+      match t {
+        comma_app_state::NewTaskTarget::TargetCloud => m.new_task_model_now() is Some(_)
+        comma_app_state::NewTaskTarget::TargetRepo(o, n, _) => o != "" && n != "" && run_now() is Some(_)
+        comma_app_state::NewTaskTarget::TargetComputer(id) if m.workspace_team.get() => m.new_task_model_now() is Some(_) && m.new_task_work_device(id) is Some(_)
+        comma_app_state::NewTaskTarget::TargetComputer(station) => m.new_task_computer_run_now(station) is Some(_)
+        comma_app_state::NewTaskTarget::TargetStation(_, _) => true
+      }
+    _ => false
   }
 }
 

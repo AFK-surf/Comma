@@ -13,7 +13,7 @@ defmodule Salix.App do
     register_notifier(SalixWeb.PubSubNotifier)
 
     SystemsRuntime.put_env(:salix_agent, :llm_resolver, Salix.Bindings.AgentLlmResolver)
-    SystemsRuntime.put_env(:salix_agent, :media_resolver, Salix.Bindings.AgentMediaResolver)
+    SystemsRuntime.put_env(:salix_agent, :media_resolver, SalixWeb.MediaResolver)
 
     SystemsRuntime.put_env(
       :salix_agent,
@@ -159,7 +159,7 @@ defmodule Salix.App do
 
     SystemsRuntime.put_env(:salix_env, :group_directory_mod, Salix.Bindings.EnvGroupDirectory)
     SystemsRuntime.put_env(:salix_env, :public_url_mod, Salix.Bindings.EnvPublicURL)
-    SystemsRuntime.put_env(:salix_env, :runtime_proxy_handler, Salix.Bindings.EnvRuntimeProxy)
+    SystemsRuntime.put_env(:salix_env, :runtime_proxy_handler, SalixWeb.RuntimeProxy)
     SystemsRuntime.put_env(:salix_meet, :agent_runtime_mod, Salix.Bindings.MeetingAgentRuntime)
     SystemsRuntime.put_env(:salix_meet, :public_url_mod, Salix.Bindings.MeetingPublicURL)
 

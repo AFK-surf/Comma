@@ -890,9 +890,9 @@ export const nativeCorePortMessageSchema = z.discriminatedUnion("kind", [
 export type NativeRendererWindowRole =
   | "site-permission-menu"
   | "meeting-recorder-window"
-  | "dev-workbench"
   | "main-window"
   | "onboarding-window"
+  | "proactive-preview-window"
   | "unknown";
 
 export interface NativeRendererIdentity {
@@ -1943,7 +1943,6 @@ export const nativeRendererIdentitySchema = z.object({
   role: z.enum([
     "site-permission-menu",
     "meeting-recorder-window",
-    "dev-workbench",
     "main-window",
     "onboarding-window",
     "unknown",
@@ -1954,7 +1953,7 @@ export const nativeRendererIdentitySchema = z.object({
 export const nativePeerConnectInputSchema = z.object({
   target: z.union([
     z.object({
-      role: z.enum(["dev-workbench", "main-window"]),
+      role: z.enum(["main-window"]),
     }),
     z.object({
       windowId: z.string().min(1),
@@ -7053,6 +7052,736 @@ export const proactivitySetPausedCapability = defineNativeCapability({
     "Pauses or resumes this device's sensor until changed again or Comma restarts; no Session state.",
   webFallback: { ok: false, pausedByUser: false },
 });
+// -- proactive proposals (lanes T and R) ------------------------------------------
+//
+// Lanes T (ask to open a Task) and R (a silent PRD draft) in Main (REQ-TR-01..06, REQ-R-02..04, REQ-GOV-05). Main
+// owns the anchor triggers, the Notch proposal slot, the memory-only draft preview and its lease, and every call to
+// `/v1/comma/proactive/...`, made with Main's own credential and fenced by its authorization epoch. A draft's text
+// lives only in Main's memory and the preview window's renderer: no command here writes it anywhere but the file the
+// person picks in `saveDraftLocal`.
+export const proactiveLaneSchema = z.enum(["R", "T"]);
+export type ProactiveLane = z.infer<typeof proactiveLaneSchema>;
+/**
+ * A CLI a proactive Task may run on this computer, by the name this computer's station gives it (`claude`, `agy`):
+ * the station is the one list of them, and what it names is shown and passed on as it is.
+ */
+export const localCliRuntimeSchema = z
+  .string()
+  .min(1)
+  .max(64)
+  .regex(/^[a-z0-9_-]+$/);
+export type LocalCliRuntime = string;
+export const PROACTIVE_CLIENT_CAPABILITIES = [
+  "proactive-image",
+  "proactive-demo",
+] as const;
+export const PROACTIVE_DRAFT_MAX_BYTES = 65_536;
+export const PROACTIVE_IMAGE_CAPTION_MAX_BYTES = 4_096;
+export const PROACTIVE_IMAGE_MAX_BYTES = 2_097_152;
+export const PROACTIVE_IMAGE_BASE64_MAX_CHARS = 2_796_204;
+export const PROACTIVE_DEMO_HTML_MAX_BYTES = 131_072;
+const LONE_SURROGATE_RE =
+  /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+const TextEncoderCtor = (
+  globalThis as { TextEncoder?: new () => { encode(v: string): Uint8Array } }
+).TextEncoder;
+const DEMO_HTML_ENCODER = TextEncoderCtor ? new TextEncoderCtor() : undefined;
+export function isValidDemoHtml(value: string): boolean {
+  if (!value || value.length > PROACTIVE_DEMO_HTML_MAX_BYTES) return false;
+  const wellFormed =
+    typeof (value as { isWellFormed?: () => boolean }).isWellFormed === "function"
+      ? (value as { isWellFormed: () => boolean }).isWellFormed()
+      : !LONE_SURROGATE_RE.test(value);
+  if (!wellFormed) return false;
+  const bytes = DEMO_HTML_ENCODER
+    ? DEMO_HTML_ENCODER.encode(value).byteLength
+    : value.length * 3;
+  return bytes >= 1 && bytes <= PROACTIVE_DEMO_HTML_MAX_BYTES;
+}
+export const proactiveImageMimeSchema = z.enum([
+  "image/png",
+  "image/jpeg",
+  "image/webp",
+]);
+export type ProactiveImageMime = z.infer<typeof proactiveImageMimeSchema>;
+export const PROACTIVE_IMAGE_EXTENSIONS: Record<ProactiveImageMime, string> = {
+  "image/png": ".png",
+  "image/jpeg": ".jpg",
+  "image/webp": ".webp",
+};
+const CANONICAL_BASE64_RE =
+  /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/][AQgw]==|[A-Za-z0-9+/]{2}[AEIMQUYcgkosw048]=)?$/;
+export function decodeValidatedImage(
+  b64: string,
+  mime: ProactiveImageMime
+): Uint8Array | null {
+  const decode = (globalThis as { atob?: (data: string) => string }).atob;
+  if (!decode || !b64 || b64.length > PROACTIVE_IMAGE_BASE64_MAX_CHARS) return null;
+  if (!CANONICAL_BASE64_RE.test(b64)) return null;
+  const bin = decode(b64);
+  if (bin.length < 1 || bin.length > PROACTIVE_IMAGE_MAX_BYTES) return null;
+  const ok =
+    mime === "image/png"
+      ? bin.startsWith("\x89PNG\r\n\x1a\n")
+      : mime === "image/jpeg"
+        ? bin.startsWith("\xff\xd8\xff")
+        : bin.length >= 12 && bin.startsWith("RIFF") && bin.slice(8, 12) === "WEBP";
+  return ok ? Uint8Array.from(bin, (c) => c.charCodeAt(0)) : null;
+}
+const proactiveIdSchema = z.string().min(1).max(256);
+const proactiveErrorCodeSchema = z.string().min(1).max(64);
+const proactiveWorkspaceIdSchema = z.string().min(1).max(256);
+export const proactiveContributingSourceSchema = z
+  .object({
+    sourceId: z.string().max(256),
+    toolkit: z.string().max(128),
+    label: z.string().max(256),
+    url: z.string().max(2_048),
+    readStatus: z.enum(["verified", "unread"]),
+  })
+  .strict();
+const proactiveDraftPreviewCommonFields = {
+  draftId: proactiveIdSchema,
+  draftRev: z.number().int().positive(),
+  rowGeneration: z.number().int().positive(),
+  rootKey: z.string().min(1).max(160),
+  mailKey: proactiveIdSchema,
+  intentEpoch: z.string().min(1).max(128),
+  title: z.string().max(160),
+  evidenceRev: z.string().max(128),
+  validUntilMs: z.number().int().nonnegative(),
+  expiresAtMs: z.number().int().nonnegative(),
+  snapshotAtMs: z.number().int().nonnegative(),
+  staleUnverified: z.boolean(),
+  discussionUpdated: z.boolean(),
+  contributingSources: z.array(proactiveContributingSourceSchema).max(16),
+};
+export const proactiveDraftPreviewSchema = z.discriminatedUnion("artifactKind", [
+  z
+    .object({
+      ...proactiveDraftPreviewCommonFields,
+      artifactKind: z.literal("prd"),
+      bodyMarkdown: z.string().max(PROACTIVE_DRAFT_MAX_BYTES),
+    })
+    .strict(),
+  z
+    .object({
+      ...proactiveDraftPreviewCommonFields,
+      artifactKind: z.literal("image"),
+      bodyMarkdown: z.string().max(PROACTIVE_IMAGE_CAPTION_MAX_BYTES),
+      artifactMime: proactiveImageMimeSchema,
+      imageBase64: z.string().min(1).max(PROACTIVE_IMAGE_BASE64_MAX_CHARS),
+    })
+    .strict(),
+  z
+    .object({
+      ...proactiveDraftPreviewCommonFields,
+      artifactKind: z.literal("demo"),
+      bodyMarkdown: z.string().max(PROACTIVE_IMAGE_CAPTION_MAX_BYTES),
+      artifactMime: z.literal("text/html"),
+      demoHtml: z.string().refine(isValidDemoHtml),
+    })
+    .strict(),
+]);
+export type ProactiveDraftPreview = z.infer<typeof proactiveDraftPreviewSchema>;
+/**
+ * Where an Apply from a row or the preview window makes its Task: the cloud sandbox. A Task on this computer is
+ * Main's own step after a local run confirmation (`runOnThisMac`): its one-time action
+ * generation never passes the renderer.
+ */
+export const proactiveApplyTargetSchema = z
+  .object({ kind: z.literal("sandbox") })
+  .strict();
+export type ProactiveApplyTarget = z.infer<typeof proactiveApplyTargetSchema>;
+/**
+ * Whose account a local launch of a runtime runs on, as this computer's station sees it: a profile the workspace lent
+ * it (`workspace`, the workspace's quota), this computer's own sign-in of the CLI (`local_cli`, the person's), a model
+ * server set up on this computer (`local_model`), or one of several (`mixed`).
+ */
+export const localCliAccountSourceSchema = z.enum([
+  "workspace",
+  "local_cli",
+  "local_model",
+  "mixed",
+]);
+export type LocalCliAccountSource = z.infer<typeof localCliAccountSourceSchema>;
+/**
+ * A runtime's switch on this computer, whether a launch of it could run here now (`available`: false greys it out;
+ * the CLI is not installed, or no account here runs it), and on whose account (absent when it could not, or when the
+ * station does not say).
+ */
+export const localCliPreferenceSchema = z
+  .object({
+    runtime: localCliRuntimeSchema,
+    enabled: z.boolean(),
+    available: z.boolean(),
+    accountSource: localCliAccountSourceSchema.optional(),
+    updatedAtMs: z.number().int().nonnegative(),
+  })
+  .strict();
+export type LocalCliPreference = z.infer<typeof localCliPreferenceSchema>;
+
+/**
+ * What the memory-only preview window shows: the one draft it opened, as last verified (never swapped while it is
+ * read: a newer discussion only sets `discussionUpdated`), and its lease. The draft's identity (`workspaceId`,
+ * `draftId`, `draftRev` when known) names everything the window shows, loading and errors too: another draft is
+ * another window's content. A discard's undo is not here: it stays in the proposal rows.
+ */
+export const proactiveDraftPreviewStateSchema = z
+  .object({
+    status: z.enum(["none", "loading", "open", "error"]),
+    workspaceId: proactiveWorkspaceIdSchema.optional(),
+    draftId: proactiveIdSchema.optional(),
+    draftRev: z.number().int().positive().optional(),
+    preview: proactiveDraftPreviewSchema.optional(),
+    lease: z
+      .object({
+        validUntilMs: z.number().int().nonnegative(),
+        renewing: z.boolean(),
+      })
+      .strict()
+      .optional(),
+    errorCode: proactiveErrorCodeSchema.optional(),
+    retryable: z.boolean().optional(),
+  })
+  .strict();
+export type ProactiveDraftPreviewState = z.infer<
+  typeof proactiveDraftPreviewStateSchema
+>;
+export const noProactiveDraftPreviewState: ProactiveDraftPreviewState = {
+  status: "none",
+};
+
+export const proactivityPreviewDraftCapability = defineNativeCapability({
+  bridge: { method: "previewDraft", namespace: "proactivity" },
+  channel: "comma:proactivity:preview-draft",
+  handler: {
+    exportName: "ProactiveProposalsProvider",
+    member: "previewDraft",
+    module: "../../../apps/electron/src/main/proactivity/tr-orchestrator",
+    provider: "proactiveProposals",
+  },
+  id: "proactivity.previewDraft",
+  input: z
+    .object({
+      workspaceId: proactiveWorkspaceIdSchema,
+      draftId: proactiveIdSchema,
+      draftRev: z.number().int().positive().optional(),
+    })
+    .strict(),
+  mock: { ok: false, errorCode: "unavailable" },
+  output: z
+    .object({
+      ok: z.boolean(),
+      preview: proactiveDraftPreviewSchema.optional(),
+      errorCode: proactiveErrorCodeSchema.optional(),
+      retryable: z.boolean().optional(),
+    })
+    .strict(),
+  permission: "proactivity.proposals",
+  sessionAdmission: "local_only",
+  sessionAdmissionRationale:
+    "Main calls /v1/comma/proactive with its own current-session credential under its authorization epoch; the renderer sends no credential and Main checks the workspace and device are its current ones.",
+  webFallback: { ok: false, errorCode: "unavailable" },
+});
+export const proactivitySaveDraftLocalCapability = defineNativeCapability({
+  bridge: { method: "saveDraftLocal", namespace: "proactivity" },
+  channel: "comma:proactivity:save-draft-local",
+  handler: {
+    exportName: "ProactiveProposalsProvider",
+    member: "saveDraftLocal",
+    module: "../../../apps/electron/src/main/proactivity/tr-orchestrator",
+    provider: "proactiveProposals",
+  },
+  id: "proactivity.saveDraftLocal",
+  input: z
+    .object({
+      workspaceId: proactiveWorkspaceIdSchema,
+      draftId: proactiveIdSchema,
+      draftRev: z.number().int().positive(),
+      suggestedFileName: z.string().min(1).max(255),
+      burnAfterSave: z.boolean(),
+    })
+    .strict(),
+  mock: { ok: false, errorCode: "unavailable" },
+  output: z
+    .object({
+      ok: z.boolean(),
+      savedPath: z.string().max(4_096).optional(),
+      canceled: z.boolean().optional(),
+      errorCode: proactiveErrorCodeSchema.optional(),
+    })
+    .strict(),
+  permission: "proactivity.proposals",
+  sessionAdmission: "local_only",
+  sessionAdmissionRationale:
+    "Writes the draft revision Main holds in memory to the file the person picks in the native save dialog (temporary file, fsync, atomic rename); Main then acknowledges with its own credential.",
+  webFallback: { ok: false, errorCode: "unavailable" },
+});
+export const proactivityDiscardDraftCapability = defineNativeCapability({
+  bridge: { method: "discardDraft", namespace: "proactivity" },
+  channel: "comma:proactivity:discard-draft",
+  handler: {
+    exportName: "ProactiveProposalsProvider",
+    member: "discardDraft",
+    module: "../../../apps/electron/src/main/proactivity/tr-orchestrator",
+    provider: "proactiveProposals",
+  },
+  id: "proactivity.discardDraft",
+  input: z
+    .object({
+      workspaceId: proactiveWorkspaceIdSchema,
+      draftId: proactiveIdSchema,
+      draftRev: z.number().int().positive(),
+    })
+    .strict(),
+  mock: { ok: false },
+  output: z
+    .object({
+      ok: z.boolean(),
+      rowGeneration: z.number().int().positive().optional(),
+      burnAtMs: z.number().int().nonnegative().optional(),
+      undoWindowMs: z.number().int().nonnegative().optional(),
+    })
+    .strict(),
+  permission: "proactivity.proposals",
+  sessionAdmission: "local_only",
+  sessionAdmissionRationale:
+    "Main calls /v1/comma/proactive with its own current-session credential under its authorization epoch; the renderer sends no credential and Main checks the workspace and device are its current ones.",
+  webFallback: { ok: false },
+});
+export const proactivityUndoDiscardDraftCapability = defineNativeCapability({
+  bridge: { method: "undoDiscardDraft", namespace: "proactivity" },
+  channel: "comma:proactivity:undo-discard-draft",
+  handler: {
+    exportName: "ProactiveProposalsProvider",
+    member: "undoDiscardDraft",
+    module: "../../../apps/electron/src/main/proactivity/tr-orchestrator",
+    provider: "proactiveProposals",
+  },
+  id: "proactivity.undoDiscardDraft",
+  input: z
+    .object({
+      workspaceId: proactiveWorkspaceIdSchema,
+      draftId: proactiveIdSchema,
+      rowGeneration: z.number().int().positive(),
+    })
+    .strict(),
+  mock: { ok: false, errorCode: "unavailable" },
+  output: z
+    .object({ ok: z.boolean(), errorCode: proactiveErrorCodeSchema.optional() })
+    .strict(),
+  permission: "proactivity.proposals",
+  sessionAdmission: "local_only",
+  sessionAdmissionRationale:
+    "Main calls /v1/comma/proactive with its own current-session credential under its authorization epoch; the renderer sends no credential and Main checks the workspace and device are its current ones.",
+  webFallback: { ok: false, errorCode: "unavailable" },
+});
+export const proactivityApplyProposalCapability = defineNativeCapability({
+  bridge: { method: "applyProposal", namespace: "proactivity" },
+  channel: "comma:proactivity:apply-proposal",
+  handler: {
+    exportName: "ProactiveProposalsProvider",
+    member: "applyProposal",
+    module: "../../../apps/electron/src/main/proactivity/tr-orchestrator",
+    provider: "proactiveProposals",
+  },
+  id: "proactivity.applyProposal",
+  input: z
+    .object({
+      workspaceId: proactiveWorkspaceIdSchema,
+      mailKey: proactiveIdSchema,
+      lane: proactiveLaneSchema,
+      draftId: proactiveIdSchema.optional(),
+      draftRev: z.number().int().positive().optional(),
+      intentEpoch: z.string().min(1).max(128),
+      target: proactiveApplyTargetSchema,
+    })
+    .strict(),
+  mock: { ok: false, errorCode: "unavailable" },
+  output: z
+    .object({
+      ok: z.boolean(),
+      taskId: z.string().max(256).optional(),
+      conversationId: z.string().max(256).optional(),
+      recovered: z.boolean().optional(),
+      errorCode: proactiveErrorCodeSchema.optional(),
+    })
+    .strict(),
+  permission: "proactivity.proposals",
+  sessionAdmission: "local_only",
+  sessionAdmissionRationale:
+    "Main calls /v1/comma/proactive with its own current-session credential under its authorization epoch; the renderer sends no credential and Main checks the workspace and device are its current ones.",
+  webFallback: { ok: false, errorCode: "unavailable" },
+});
+export const proactivityDismissProposalCapability = defineNativeCapability({
+  bridge: { method: "dismissProposal", namespace: "proactivity" },
+  channel: "comma:proactivity:dismiss-proposal",
+  handler: {
+    exportName: "ProactiveProposalsProvider",
+    member: "dismissProposal",
+    module: "../../../apps/electron/src/main/proactivity/tr-orchestrator",
+    provider: "proactiveProposals",
+  },
+  id: "proactivity.dismissProposal",
+  input: z
+    .object({
+      workspaceId: proactiveWorkspaceIdSchema,
+      mailKey: proactiveIdSchema,
+      intentEpoch: z.string().min(1).max(128),
+      draftId: proactiveIdSchema.optional(),
+    })
+    .strict(),
+  mock: { ok: false },
+  output: proactivityOkSchema,
+  permission: "proactivity.proposals",
+  sessionAdmission: "local_only",
+  sessionAdmissionRationale:
+    "Main calls /v1/comma/proactive with its own current-session credential under its authorization epoch; the renderer sends no credential and Main checks the workspace and device are its current ones.",
+  webFallback: { ok: false },
+});
+export const proactivityOpenExternalSourceCapability = defineNativeCapability({
+  bridge: { method: "openExternalSource", namespace: "proactivity" },
+  channel: "comma:proactivity:open-external-source",
+  handler: {
+    exportName: "ProactiveProposalsProvider",
+    member: "openExternalSource",
+    module: "../../../apps/electron/src/main/proactivity/tr-orchestrator",
+    provider: "proactiveProposals",
+  },
+  id: "proactivity.openExternalSource",
+  input: z.object({ url: z.string().min(1).max(2_048) }).strict(),
+  mock: { ok: false },
+  output: proactivityOkSchema,
+  permission: "proactivity.proposals",
+  sessionAdmission: "local_only",
+  sessionAdmissionRationale:
+    "Opens one https:// source link of the open preview in the default browser on an explicit click; nothing is fetched by Comma.",
+  webFallback: { ok: false },
+});
+/** The owner's active drafts, as handles without their text: to open one after its proposal left. */
+export const proactivityListDraftsCapability = defineNativeCapability({
+  bridge: { method: "listDrafts", namespace: "proactivity" },
+  channel: "comma:proactivity:list-drafts",
+  handler: {
+    exportName: "ProactiveProposalsProvider",
+    member: "listDrafts",
+    module: "../../../apps/electron/src/main/proactivity/tr-orchestrator",
+    provider: "proactiveProposals",
+  },
+  id: "proactivity.listDrafts",
+  input: z.object({ workspaceId: proactiveWorkspaceIdSchema }).strict(),
+  mock: { ok: false, drafts: [], errorCode: "unavailable" },
+  output: z
+    .object({
+      ok: z.boolean(),
+      drafts: z
+        .array(
+          z
+            .object({
+              draftId: proactiveIdSchema,
+              draftRev: z.number().int().positive(),
+              rootKey: z.string().min(1).max(160),
+              mailKey: proactiveIdSchema,
+              title: z.string().max(160),
+              expiresAtMs: z.number().int().nonnegative(),
+            })
+            .strict()
+        )
+        .max(64),
+      errorCode: proactiveErrorCodeSchema.optional(),
+    })
+    .strict(),
+  permission: "proactivity.proposals",
+  sessionAdmission: "local_only",
+  sessionAdmissionRationale:
+    "Main calls /v1/comma/proactive with its own current-session credential under its authorization epoch; the renderer sends no credential and Main checks the workspace and device are its current ones.",
+  webFallback: { ok: false, drafts: [], errorCode: "unavailable" },
+});
+/**
+ * The local run domain's current scope (REQ-GOV-05): the signed-in account, the workspace the app is in and this
+ * computer's device in it, as Main alone knows them. `localRun` is Main's snapshot of it; every local run command
+ * names the scope (and the draft) it was drawn from (`origin`), and Main refuses one that is not the current one,
+ * before and after each step. An answer carries `ok` and why not, nothing else: what came of a command shows in the
+ * snapshot alone, so an answer that comes late can rebuild nothing. A dialog and its form are the window's own.
+ */
+const localRunOriginShape = {
+  workspaceId: proactiveWorkspaceIdSchema,
+  deviceId: proactiveIdSchema,
+  /** The account the window drew the scope for. */
+  userId: z.string().min(1).max(256),
+  /** The scope's entry it was drawn from (`scope.scopeEpoch`): leaving and coming back is another one. */
+  scopeEpoch: z.number().int().nonnegative(),
+};
+const localRunTargetDirSchema = z.string().min(1).max(4_096);
+/** The station's revision a grant was drawn against (`localRun.revision`). */
+const localRunRevisionSchema = z.number().int().nonnegative();
+export const localCliChoiceSchema = z
+  .object({ runtime: localCliRuntimeSchema, targetDir: localRunTargetDirSchema })
+  .strict();
+export type LocalCliChoice = z.infer<typeof localCliChoiceSchema>;
+export const proactiveLocalRunStateSchema = z
+  .object({
+    /** Null: no local run here (signed out, no device of this computer in the workspace, or Proactivity off). */
+    scope: z
+      .object({
+        workspaceId: proactiveWorkspaceIdSchema,
+        deviceId: proactiveIdSchema,
+        userId: z.string().max(256),
+        /** Moves each time the scope is entered, also when the same one is entered again: every command names it. */
+        scopeEpoch: z.number().int().nonnegative(),
+        userDisplay: z.string().max(512),
+        workspaceName: z.string().max(256),
+        deviceName: z.string().max(256),
+      })
+      .strict()
+      .nullable(),
+    /** The station's switches and remembered choice: being read, read (`ready`), or not readable now. */
+    status: z.enum(["reading", "ready", "failed"]).optional(),
+    /** The station's switches, while `ready`: every runtime it knows, in its order. */
+    preferences: z.array(localCliPreferenceSchema).max(16).optional(),
+    /** The remembered choice while it holds, while `ready`; null: none (the first run asks). */
+    choice: localCliChoiceSchema.nullable().optional(),
+    /**
+     * The station's revision of the scope, while `ready`, from the same answer as `preferences` and `choice`: a grant
+     * drawn from this snapshot names it.
+     */
+    revision: localRunRevisionSchema.optional(),
+  })
+  .strict();
+export type ProactiveLocalRunState = z.infer<typeof proactiveLocalRunStateSchema>;
+export const noProactiveLocalRunState: ProactiveLocalRunState = { scope: null };
+const localRunAnswerSchema = z
+  .object({ ok: z.boolean(), errorCode: proactiveErrorCodeSchema.optional() })
+  .strict();
+export const proactivityRefreshLocalRunCapability = defineNativeCapability({
+  bridge: { method: "refreshLocalRun", namespace: "proactivity" },
+  channel: "comma:proactivity:refresh-local-run",
+  handler: {
+    exportName: "ProactiveProposalsProvider",
+    member: "refreshLocalRun",
+    module: "../../../apps/electron/src/main/proactivity/tr-orchestrator",
+    provider: "proactiveProposals",
+  },
+  id: "proactivity.refreshLocalRun",
+  input: z.object(localRunOriginShape).strict(),
+  mock: { ok: false, errorCode: "unavailable" },
+  output: localRunAnswerSchema,
+  permission: "proactivity.proposals",
+  sessionAdmission: "local_only",
+  sessionAdmissionRationale:
+    "A local run command (REQ-GOV-05): Main checks the workspace, device and draft it names are its current ones before and after every step with this computer's station, and answers only whether it went through.",
+  webFallback: { ok: false, errorCode: "unavailable" },
+});
+export const proactivitySetLocalCliPreferenceCapability = defineNativeCapability({
+  bridge: { method: "setLocalCliPreference", namespace: "proactivity" },
+  channel: "comma:proactivity:set-local-cli-preference",
+  handler: {
+    exportName: "ProactiveProposalsProvider",
+    member: "setLocalCliPreference",
+    module: "../../../apps/electron/src/main/proactivity/tr-orchestrator",
+    provider: "proactiveProposals",
+  },
+  id: "proactivity.setLocalCliPreference",
+  /** Turning on is a grant: it names the `revision` of the snapshot that drew the switch. Turning off names none. */
+  input: z
+    .object({
+      ...localRunOriginShape,
+      runtime: localCliRuntimeSchema,
+      enabled: z.boolean(),
+      revision: localRunRevisionSchema.optional(),
+    })
+    .strict()
+    .refine((input) => input.enabled === (input.revision !== undefined), {
+      message: "turning on names the drawn revision; turning off names none",
+      path: ["revision"],
+    }),
+  mock: { ok: false, errorCode: "unavailable" },
+  output: localRunAnswerSchema,
+  permission: "proactivity.proposals",
+  sessionAdmission: "local_only",
+  sessionAdmissionRationale:
+    "Sets the person's per-(device, runtime) local CLI switch on this computer's station for Main's current scope; turning it on starts nothing.",
+  webFallback: { ok: false, errorCode: "unavailable" },
+});
+export const proactivityPickTargetDirectoryCapability = defineNativeCapability({
+  bridge: { method: "pickTargetDirectory", namespace: "proactivity" },
+  channel: "comma:proactivity:pick-target-directory",
+  handler: {
+    exportName: "ProactiveProposalsProvider",
+    member: "pickTargetDirectory",
+    module: "../../../apps/electron/src/main/proactivity/tr-orchestrator",
+    provider: "proactiveProposals",
+  },
+  id: "proactivity.pickTargetDirectory",
+  /** The folder chooser: the chosen folder goes back to the window's own form, and nothing is kept or sent. */
+  input: z.object(localRunOriginShape).strict(),
+  mock: { ok: false, errorCode: "unavailable" },
+  output: z.union([
+    z.object({ ok: z.literal(true), targetDir: localRunTargetDirSchema }).strict(),
+    z.object({ ok: z.literal(false), errorCode: proactiveErrorCodeSchema }).strict(),
+  ]),
+  permission: "proactivity.proposals",
+  sessionAdmission: "local_only",
+  sessionAdmissionRationale:
+    "Opens the macOS folder chooser for Main's current scope and answers the chosen folder to the window that asked; it starts and grants nothing.",
+  webFallback: { ok: false, errorCode: "unavailable" },
+});
+export const proactivitySaveLocalCliChoiceCapability = defineNativeCapability({
+  bridge: { method: "saveLocalCliChoice", namespace: "proactivity" },
+  channel: "comma:proactivity:save-local-cli-choice",
+  handler: {
+    exportName: "ProactiveProposalsProvider",
+    member: "saveLocalCliChoice",
+    module: "../../../apps/electron/src/main/proactivity/tr-orchestrator",
+    provider: "proactiveProposals",
+  },
+  id: "proactivity.saveLocalCliChoice",
+  /** Settings' Save: a grant, naming the `revision` of the snapshot that drew the form. */
+  input: z
+    .object({
+      ...localRunOriginShape,
+      runtime: localCliRuntimeSchema,
+      targetDir: localRunTargetDirSchema,
+      revision: localRunRevisionSchema,
+    })
+    .strict(),
+  mock: { ok: false, errorCode: "unavailable" },
+  output: localRunAnswerSchema,
+  permission: "proactivity.proposals",
+  sessionAdmission: "local_only",
+  sessionAdmissionRationale:
+    "Remembers the person's runtime and folder on this computer's station for Main's current scope, refused there if a grant or revoke came after the revision it names; it starts nothing.",
+  webFallback: { ok: false, errorCode: "unavailable" },
+});
+export const proactivityClearLocalCliChoiceCapability = defineNativeCapability({
+  bridge: { method: "clearLocalCliChoice", namespace: "proactivity" },
+  channel: "comma:proactivity:clear-local-cli-choice",
+  handler: {
+    exportName: "ProactiveProposalsProvider",
+    member: "clearLocalCliChoice",
+    module: "../../../apps/electron/src/main/proactivity/tr-orchestrator",
+    provider: "proactiveProposals",
+  },
+  id: "proactivity.clearLocalCliChoice",
+  /** Settings' Forget: every later run asks again. */
+  input: z.object(localRunOriginShape).strict(),
+  mock: { ok: false, errorCode: "unavailable" },
+  output: localRunAnswerSchema,
+  permission: "proactivity.proposals",
+  sessionAdmission: "local_only",
+  sessionAdmissionRationale:
+    "A local run command (REQ-GOV-05): Main checks the workspace, device and draft it names are its current ones before and after every step with this computer's station, and answers only whether it went through.",
+  webFallback: { ok: false, errorCode: "unavailable" },
+});
+export const proactivityRunOnThisMacCapability = defineNativeCapability({
+  bridge: { method: "runOnThisMac", namespace: "proactivity" },
+  channel: "comma:proactivity:run-on-this-mac",
+  handler: {
+    exportName: "ProactiveProposalsProvider",
+    member: "runOnThisMac",
+    module: "../../../apps/electron/src/main/proactivity/tr-orchestrator",
+    provider: "proactiveProposals",
+  },
+  id: "proactivity.runOnThisMac",
+  /**
+   * Runs the shown draft's Task on this computer. `remembered`: with the remembered choice the window showed, which
+   * this computer's station must hold now (else `confirmation_required`: the window asks with its dialog).
+   * `confirmed`: the dialog's Run, a grant naming `revision`; Main remembers the choice, then confirms the run.
+   */
+  input: z
+    .object({
+      ...localRunOriginShape,
+      draftId: proactiveIdSchema,
+      draftRev: z.number().int().positive(),
+      runtime: localCliRuntimeSchema,
+      targetDir: localRunTargetDirSchema,
+      mode: z.enum(["remembered", "confirmed"]),
+      revision: localRunRevisionSchema.optional(),
+    })
+    .strict()
+    .refine(
+      (input) => (input.mode === "confirmed") === (input.revision !== undefined),
+      {
+        message:
+          "the dialog's Run names the drawn revision; a run with the remembered choice names none",
+        path: ["revision"],
+      }
+    ),
+  mock: { ok: false, errorCode: "unavailable" },
+  output: localRunAnswerSchema,
+  permission: "proactivity.proposals",
+  sessionAdmission: "local_only",
+  sessionAdmissionRationale:
+    "Runs the shown draft's Task on this computer: Main records a one-time action generation, which never leaves Main, bound to its current account, workspace, device, runtime and folder with this computer's station (with the remembered choice only when the station holds that same one), and never starts anything itself.",
+  webFallback: { ok: false, errorCode: "unavailable" },
+});
+export const proactivityLocalRunCapability = defineNativeCapability({
+  bridge: { method: "localRun", namespace: "proactivity" },
+  channel: "comma:proactivity:local-run",
+  handler: {
+    exportName: "ProactiveProposalsProvider",
+    member: "localRun",
+    module: "../../../apps/electron/src/main/proactivity/tr-orchestrator",
+    provider: "proactiveProposals",
+  },
+  id: "proactivity.localRun",
+  input: z.void(),
+  mock: noProactiveLocalRunState,
+  output: proactiveLocalRunStateSchema,
+  permission: "proactivity.proposals",
+  sessionAdmission: "local_only",
+  sessionAdmissionRationale:
+    "Reads Main's in-memory snapshot of the current local run scope (switches, remembered choice); nothing is read from disk or the session store.",
+  webFallback: noProactiveLocalRunState,
+});
+export const proactivityLocalRunChangedEvent = defineNativeEvent({
+  channel: "comma:proactivity:local-run-changed",
+  id: "proactivity.localRun.changed",
+  mock: noProactiveLocalRunState,
+  payload: proactiveLocalRunStateSchema,
+  permission: proactivityLocalRunCapability.permission,
+  target: { type: "all" },
+});
+export const proactivityLocalRunLeaf = defineNativeState({
+  bridge: { method: "localRun", namespace: "proactivity" },
+  get: proactivityLocalRunCapability,
+  id: "proactivity.localRun",
+  subscribe: proactivityLocalRunChangedEvent,
+});
+export const proactivityActivePreviewCapability = defineNativeCapability({
+  bridge: { method: "activePreview", namespace: "proactivity" },
+  channel: "comma:proactivity:active-preview",
+  handler: {
+    exportName: "ProactiveProposalsProvider",
+    member: "activePreview",
+    module: "../../../apps/electron/src/main/proactivity/tr-orchestrator",
+    provider: "proactiveProposals",
+  },
+  id: "proactivity.activePreview",
+  input: z.void(),
+  mock: noProactiveDraftPreviewState,
+  output: proactiveDraftPreviewStateSchema,
+  permission: "proactivity.proposals",
+  sessionAdmission: "local_only",
+  sessionAdmissionRationale:
+    "Reads the draft preview Main holds in memory for the preview window; nothing is read from disk or the session store.",
+  webFallback: noProactiveDraftPreviewState,
+});
+export const proactivityActivePreviewChangedEvent = defineNativeEvent({
+  channel: "comma:proactivity:active-preview-changed",
+  id: "proactivity.activePreview.changed",
+  mock: noProactiveDraftPreviewState,
+  payload: proactiveDraftPreviewStateSchema,
+  permission: proactivityActivePreviewCapability.permission,
+  target: { type: "all" },
+});
+export const proactivityActivePreviewLeaf = defineNativeState({
+  bridge: { method: "activePreview", namespace: "proactivity" },
+  get: proactivityActivePreviewCapability,
+  id: "proactivity.activePreview",
+  subscribe: proactivityActivePreviewChangedEvent,
+});
 // The recorder window's geometry and pointer handling: Main owns the accessory window. What the recorder shows and
 // does is the client core's (its `meetingRecorder` topic and calls).
 export const meetingRecorderSetInteractiveCapability = defineNativeCapability({
@@ -8711,6 +9440,22 @@ export const nativeCapabilityRegistry = [
   proactivityPreviewFileCardCapability,
   proactivityPickExcludedAppCapability,
   proactivitySetPausedCapability,
+  proactivityPreviewDraftCapability,
+  proactivitySaveDraftLocalCapability,
+  proactivityDiscardDraftCapability,
+  proactivityUndoDiscardDraftCapability,
+  proactivityApplyProposalCapability,
+  proactivityDismissProposalCapability,
+  proactivityOpenExternalSourceCapability,
+  proactivityListDraftsCapability,
+  proactivityRefreshLocalRunCapability,
+  proactivitySetLocalCliPreferenceCapability,
+  proactivityPickTargetDirectoryCapability,
+  proactivitySaveLocalCliChoiceCapability,
+  proactivityClearLocalCliChoiceCapability,
+  proactivityRunOnThisMacCapability,
+  proactivityLocalRunCapability,
+  proactivityActivePreviewCapability,
   meetingRecorderSetInteractiveCapability,
   meetingRecorderLayoutWindowCapability,
   meetingRecorderDragWindowCapability,
@@ -8769,6 +9514,8 @@ export const nativeEventRegistry = [
   voiceCallAudioEvent,
   meetingPresenceStateChangedEvent,
   proactivityStateChangedEvent,
+  proactivityActivePreviewChangedEvent,
+  proactivityLocalRunChangedEvent,
   surfacesWindowResizeSettledEvent,
   airDropStateChangedEvent,
   nearbyStateChangedEvent,
@@ -8789,6 +9536,8 @@ export const nativeStateRegistry = [
   audioCaptureStateLeaf,
   meetingPresenceStateLeaf,
   proactivityStateLeaf,
+  proactivityActivePreviewLeaf,
+  proactivityLocalRunLeaf,
   airDropStateLeaf,
   nearbyStateLeaf,
 ] as const;

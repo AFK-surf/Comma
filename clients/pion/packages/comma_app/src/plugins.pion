@@ -181,7 +181,7 @@ fn list_item(parent : view::View, m : comma_app_state::AppModel, p : comma_app_s
     let waits = signals::untracked(fn() { plugin_waits(m, id) })
     if p.status == comma_app_state::PluginStatus::Available || waits {
       // (Add: secondary-gray sm `h-7 px-lg py-xs`)
-      rest.push(plugin_row_button(row, msg("plugins_add"), comma_ui::Hierarchy::SecondaryGray, fn() { m.act(comma_app_state::AppAction::SetPlugin(id, true)) }, pending=fn() { pending.has(id) }))
+      rest.push(plugin_row_button(row, msg("plugins_add"), comma_ui::Hierarchy::SecondaryGray, fn() { m.act(comma_app_state::AppAction::SetPlugin(id, true, m.ui.workspace_id.get())) }, pending=fn() { pending.has(id) }))
     }
     match (reveal, art.v) {
       (Some(rv), Some(a)) => reveal_row(row, a, rest, rv)
@@ -1081,7 +1081,7 @@ fn plugin_stations_section(body : view::View, m : comma_app_state::AppModel, p :
       detail_output(sec, msg("plugins_station_offline_banner", args=[("workspaces", offline.join(", "))]))
     }
   }, action=fn(a : view::View) {
-    let _ = square_button(a, msg("plugins_station_connect_another"), "PlusIcon", fn() { m.act(comma_app_state::AppAction::SetPlugin(pid, true)) }, disabled=fn() { plugin_pending(m, pid) })
+    let _ = square_button(a, msg("plugins_station_connect_another"), "PlusIcon", fn() { m.act(comma_app_state::AppAction::SetPlugin(pid, true, m.ui.workspace_id.get())) }, disabled=fn() { plugin_pending(m, pid) })
   })
 }
 
@@ -1094,7 +1094,7 @@ fn station_disconnect_dialog(m : comma_app_state::AppModel, pid : String, asked 
     let _ = comma_ui::dialog_action_node(a, fn() { msg("plugins_station_cancel") }, fn() { comma_ui::cause(fn() { open.set(false) }) })
     let _ = comma_ui::dialog_action_node(a, fn() { msg("plugins_station_disconnect") }, fn() {
       match signals::untracked(fn() { asked.get() }) {
-        Some((sid, _)) => more_do(m, comma_app_state::MoreCmd::DisconnectPluginStation(pid, sid))
+        Some((sid, _)) => more_do(m, comma_app_state::MoreCmd::DisconnectPluginStation(m.ui.workspace_id.get(), pid, sid))
         None => ()
       }
       comma_ui::cause(fn() { open.set(false) })
@@ -1140,7 +1140,7 @@ fn plugin_tool_groups_section(body : view::View, m : comma_app_state::AppModel, 
             let gname = g.name
             let enabled = g.enabled
             resource_row(part, fn(r : view::View) { let _ = plugin_artwork(r, p.icon, comma_tokens::space_3xl, comma_ui::tw(3.5), fallback=p.name) }, gname, trailing=fn(r : view::View) {
-              let _ = comma_ui::toggle_node(r, fn() { enabled }, fn(next : Bool) { more_do(m, comma_app_state::MoreCmd::SetPluginToolGroup(pid, gid, next)) }, fn() { msg("plugins_tool_group_toggle_named", args=[("name", gname)]) }, disabled=fn() { d.tool_groups_busy })
+              let _ = comma_ui::toggle_node(r, fn() { enabled }, fn(next : Bool) { more_do(m, comma_app_state::MoreCmd::SetPluginToolGroup(m.ui.workspace_id.get(), pid, gid, next)) }, fn() { msg("plugins_tool_group_toggle_named", args=[("name", gname)]) }, disabled=fn() { d.tool_groups_busy })
             })
           }
         })
@@ -1152,7 +1152,7 @@ fn plugin_tool_groups_section(body : view::View, m : comma_app_state::AppModel, 
 // (PluginPersonalSources.tsx: the owner's connections but the MCP grants, appearing with the first read: "Connected
 // accounts" where each is an account pasted, else "Personal sources", with what they are; a read or a confirmation
 // refused said with Retry; each source a row)
-fn plugin_personal_sources_section(body : view::View, m : comma_app_state::AppModel, p : comma_app_state::Plugin, d : comma_app_state::PluginDetailFeed) -> Unit {
+fn plugin_personal_sources_section(body : view::View, m : comma_app_state::AppModel, p : comma_app_state::Plugin, d : comma_app_state::PluginDetailFeed, layer : comma_ui::Layer) -> Unit {
   let sources : Array[comma_app_state::PluginSourceRow] = []
   for s in d.sources {
     if s.kind != "native_mcp_oauth" {
@@ -1192,9 +1192,9 @@ fn plugin_personal_sources_section(body : view::View, m : comma_app_state::AppMo
     }
     if sources.length() > 0 {
       let _ = sec.box(fn(list : view::View) -> Unit {
-        let _ = list.gap(view::Live::Is(comma_tokens::space_xs))
+        let _ = list.gap(view::Live::Is(comma_tokens::space_md))
         for src in sources {
-          personal_source_row(list, m, p, d, src)
+          personal_source_row(list, m, p, d, src, layer)
         }
       })
     }
@@ -1202,17 +1202,20 @@ fn plugin_personal_sources_section(body : view::View, m : comma_app_state::AppMo
 }
 
 // (PersonalSourceRow: `grid grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-x-md rounded-xl px-md py-sm`: the sm
-// artwork (a Composio source its toolkit's), its name `truncate text-primary` over what it has `text-pretty
-// text-quaternary`, then (`flex items-center gap-xs`) a button for each other account of a Composio source (secondary-gray:
-// switch to it while ready, else check it) and Connect or Reconnect (secondary-gray while it needs a sign-in, else
-// tertiary-gray); under them the account asked about, to confirm)
-fn personal_source_row(parent : view::View, m : comma_app_state::AppModel, p : comma_app_state::Plugin, d : comma_app_state::PluginDetailFeed, src : comma_app_state::PluginSourceRow) -> Unit {
+// artwork (a Composio source its toolkit's), its name `truncate font-medium text-primary` over what it has `text-pretty
+// text-quaternary` (suppressed when ready with accounts), then (`flex items-center gap-xs`) a button for each other
+// account of a Composio source and Add account (tertiary-gray) or Connect/Reconnect; under them each connected account
+// as a flat row with `py-sm` and `border-t-[0.5px] border-secondary`, inline Reconnect only when needing reauth, and a
+// `MoreHorizontalIcon` overflow menu for Reconnect and destructive Remove; then the confirmation panel if open)
+fn personal_source_row(parent : view::View, m : comma_app_state::AppModel, p : comma_app_state::Plugin, d : comma_app_state::PluginDetailFeed, src : comma_app_state::PluginSourceRow, layer : comma_ui::Layer) -> Unit {
   let pid = p.id
   let name = source_display_name(src, p.name)
+  let is_ready = src.state == "ready"
   let needs_authorization = src.state == "needs_authorization"
   let reconnecting = d.sources_busy != "" && (d.sources_busy == src.connection_id || (src.binding_id != "" && d.sources_busy == src.binding_id))
   let waiting = d.sources_pending.is_some()
   let has_accounts = src.kind == "composio" && src.accounts.length() > 0
+  let show_subtitle = !(has_accounts && is_ready)
   let candidates : Array[String] = []
   if src.kind == "composio" {
     for c in src.candidates {
@@ -1247,8 +1250,10 @@ fn personal_source_row(parent : view::View, m : comma_app_state::AppModel, p : c
       let _ = plugin_artwork(r, if src.kind == "composio" { src.toolkit } else { p.icon }, comma_tokens::space_3xl, comma_ui::tw(3.5), fallback=name)
       let _ = r.box(fn(w : view::View) -> Unit {
         let _ = w.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_xxs))
-        let _ = words_node(w, fn() { name }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, max_lines=1)
-        let _ = words_node(w, fn() { source_subtitle_words(src) }, comma_tokens::type_small, fn() { comma_ui::colors().text_quaternary }, wrap=true)
+        let _ = words_node(w, fn() { name }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, max_lines=1)
+        if show_subtitle {
+          let _ = words_node(w, fn() { source_subtitle_words(src) }, comma_tokens::type_small, fn() { comma_ui::colors().text_quaternary }, wrap=true)
+        }
       })
       let _ = r.box(fn(acts : view::View) -> Unit {
         let _ = acts.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).shrink(view::Live::Is(0.0))
@@ -1256,51 +1261,71 @@ fn personal_source_row(parent : view::View, m : comma_app_state::AppModel, p : c
           let account = c
           let _ = plugin_row_button(acts, candidate_words(account), comma_ui::Hierarchy::SecondaryGray, fn() {
             if has_accounts {
-              more_do(m, comma_app_state::MoreCmd::PreparePluginSourceWithMode(pid, src.toolkit, account, "add"))
+              more_do(m, comma_app_state::MoreCmd::PreparePluginSourceWithMode(m.ui.workspace_id.get(), pid, src.toolkit, account, "add"))
             } else {
-              more_do(m, comma_app_state::MoreCmd::PreparePluginSource(pid, src.toolkit, account))
+              more_do(m, comma_app_state::MoreCmd::PreparePluginSource(m.ui.workspace_id.get(), pid, src.toolkit, account))
             }
           }, disabled=fn() { waiting }, pending=fn() { d.sources_pending == Some(("prepare", account)) })
         }
         if has_accounts {
-          let _ = plugin_row_button(acts, msg("plugins_add_account"), comma_ui::Hierarchy::SecondaryGray, fn() {
-            more_do(m, comma_app_state::MoreCmd::AddPluginSourceAccount(pid, src.connection_id))
+          let _ = plugin_row_button(acts, msg("plugins_add_account"), comma_ui::Hierarchy::TertiaryGray, fn() {
+            more_do(m, comma_app_state::MoreCmd::AddPluginSourceAccount(m.ui.workspace_id.get(), pid, src.connection_id))
           }, disabled=fn() { waiting }, pending=fn() { reconnecting }, aria=msg("plugins_add_account_named", args=[("name", name)]))
         } else {
-          let is_ready = src.state == "ready"
           let words = if needs_authorization { msg("plugins_connect") } else if is_ready { msg("plugins_reauthorize") } else { msg("plugins_reconnect") }
           let aria = if needs_authorization { msg("plugins_connect_named", args=[("name", name)]) } else if is_ready { msg("plugins_reauthorize_named", args=[("name", name)]) } else { msg("plugins_reconnect_named", args=[("name", name)]) }
           let _ = plugin_row_button(acts, words, if needs_authorization || src.state == "needs_reauthorization" { comma_ui::Hierarchy::SecondaryGray } else { comma_ui::Hierarchy::TertiaryGray }, fn() {
-            more_do(m, comma_app_state::MoreCmd::ReauthorizePluginSource(pid, src.connection_id, src.binding_id))
+            more_do(m, comma_app_state::MoreCmd::ReauthorizePluginSource(m.ui.workspace_id.get(), pid, src.connection_id, src.binding_id))
           }, disabled=fn() { waiting }, pending=fn() { reconnecting }, aria~)
         }
       })
     })
     if has_accounts {
       let _ = li.box(fn(accts : view::View) -> Unit {
-        let _ = accts.padding(view::Live::Is((comma_tokens::space_3xl + comma_tokens::space_md, comma_tokens::space_xs, 0.0, 0.0))).gap(view::Live::Is(comma_tokens::space_xs))
-        for a in src.accounts {
+        let _ = accts.padding(view::Live::Is((comma_tokens::space_3xl + comma_tokens::space_md, comma_tokens::space_xxs, 0.0, 0.0)))
+        for idx, a in src.accounts {
           let acct = a
           let suffix = if acct.id.length() > 4 { acct.id.slice(acct.id.length() - 4, acct.id.length()).to_string() } else { acct.id }
           let label = if acct.label.trim(" \t\r\n").to_string() != "" { acct.label.trim(" \t\r\n").to_string() } else { msg("plugins_personal_source_account_ending", args=[("suffix", suffix)]) }
           let needs_reauth = acct.state == "needs_reauthorization"
+          let menu_open = signals::signal(false)
+          if idx > 0 {
+            let _ = accts.box(fn(rule : view::View) -> Unit {
+              let _ = rule.height(view::Live::Is(Some(comma_tokens::border_width_default))).shrink(view::Live::Is(0.0)).ground(view::Live::By(fn() { comma_ui::colors().border_secondary }))
+            })
+          }
           let _ = accts.box(fn(ar : view::View) -> Unit {
-            let _ = ar.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_xs, comma_tokens::space_md, comma_tokens::space_xs))).radius(view::Live::Is(comma_tokens::radius_lg)).ground(view::Live::By(fn() { comma_ui::colors().bg_secondary }))
+            let _ = ar.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((0.0, comma_tokens::space_sm, 0.0, comma_tokens::space_sm)))
             let _ = ar.box(fn(aw : view::View) -> Unit {
               let _ = aw.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_xxs))
-              let _ = words_node(aw, fn() { label }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, max_lines=1)
+              let _ = words_node(aw, fn() { label }, comma_tokens::type_small, fn() { comma_ui::colors().text_quaternary }, max_lines=1)
               if needs_reauth {
                 let _ = words_node(aw, fn() { msg("plugins_personal_source_needs_reauthorization") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_error_primary }, wrap=true)
               }
             })
             let _ = ar.box(fn(ab : view::View) -> Unit {
               let _ = ab.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).shrink(view::Live::Is(0.0))
-              let _ = plugin_row_button(ab, msg("plugins_reconnect"), if needs_reauth { comma_ui::Hierarchy::SecondaryGray } else { comma_ui::Hierarchy::TertiaryGray }, fn() {
-                more_do(m, comma_app_state::MoreCmd::RepairPluginSourceAccount(pid, src.connection_id, acct.id))
-              }, disabled=fn() { waiting || reconnecting }, aria=msg("plugins_reconnect_named", args=[("name", label)]))
-              let _ = plugin_row_button(ab, msg("plugins_remove_account"), comma_ui::Hierarchy::TertiaryGray, fn() {
-                more_do(m, comma_app_state::MoreCmd::RemovePluginSourceAccount(pid, src.toolkit, acct.id))
-              }, disabled=fn() { waiting || reconnecting }, pending=fn() { d.sources_pending == Some(("remove", acct.id)) }, aria=msg("plugins_remove_account_named", args=[("account", label)]))
+              if needs_reauth {
+                let _ = plugin_row_button(ab, msg("plugins_reconnect"), comma_ui::Hierarchy::SecondaryGray, fn() {
+                  more_do(m, comma_app_state::MoreCmd::RepairPluginSourceAccount(m.ui.workspace_id.get(), pid, src.connection_id, acct.id))
+                }, disabled=fn() { waiting || reconnecting }, aria=msg("plugins_reconnect_named", args=[("name", label)]))
+              }
+              let more_label = msg("plugins_station_more", args=[("name", label)])
+              let more = square_button(ab, more_label, "MoreHorizontalIcon", fn() {
+                comma_ui::cause(fn() { menu_open.set(!signals::untracked(fn() { menu_open.get() })) })
+              }, disabled=fn() { waiting || reconnecting })
+              comma_ui::menu_node(layer, more, menu_open, fn() {
+                let items : Array[comma_ui::MenuRow] = []
+                if !needs_reauth {
+                  items.push(comma_ui::menu_item(msg("plugins_reconnect"), fn() {
+                    more_do(m, comma_app_state::MoreCmd::RepairPluginSourceAccount(m.ui.workspace_id.get(), pid, src.connection_id, acct.id))
+                  }))
+                }
+                items.push(comma_ui::menu_item(msg("plugins_remove_account"), fn() {
+                  more_do(m, comma_app_state::MoreCmd::RemovePluginSourceAccount(m.ui.workspace_id.get(), pid, src.toolkit, acct.id))
+                }, danger=true))
+                items
+              }, label=more_label, width=comma_ui::tw(40.0), side=view::Side::Bottom, along=view::Along::End)
             })
           })
         }
@@ -1317,8 +1342,8 @@ fn personal_source_row(parent : view::View, m : comma_app_state::AppModel, p : c
             let _ = words_node(panel, fn() { msg("plugins_personal_source_confirmation_note", args=[("identity", c.identity)]) }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, wrap=true)
             let _ = panel.box(fn(bs : view::View) -> Unit {
               let _ = bs.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_sm))
-              let _ = plugin_row_button(bs, msg("plugins_personal_source_confirm"), comma_ui::Hierarchy::Primary, fn() { more_do(m, comma_app_state::MoreCmd::ConfirmPluginSource(pid)) }, disabled=fn() { waiting }, pending=fn() { d.sources_pending == Some(("confirm", "")) })
-              let _ = plugin_row_button(bs, msg("plugins_personal_source_cancel"), comma_ui::Hierarchy::TertiaryGray, fn() { more_do(m, comma_app_state::MoreCmd::CancelPluginSource(pid)) }, disabled=fn() { waiting })
+              let _ = plugin_row_button(bs, msg("plugins_personal_source_confirm"), comma_ui::Hierarchy::Primary, fn() { more_do(m, comma_app_state::MoreCmd::ConfirmPluginSource(m.ui.workspace_id.get(), pid)) }, disabled=fn() { waiting }, pending=fn() { d.sources_pending == Some(("confirm", "")) })
+              let _ = plugin_row_button(bs, msg("plugins_personal_source_cancel"), comma_ui::Hierarchy::TertiaryGray, fn() { more_do(m, comma_app_state::MoreCmd::CancelPluginSource(m.ui.workspace_id.get(), pid)) }, disabled=fn() { waiting })
             })
           })
         })
@@ -1334,7 +1359,7 @@ fn personal_source_row(parent : view::View, m : comma_app_state::AppModel, p : c
 fn mcp_action(r : view::View, m : comma_app_state::AppModel, p : comma_app_state::Plugin, d : Option[comma_app_state::PluginDetailFeed], mcp : String) -> Unit {
   let pid = p.id
   if p.credential != "" && p.status == comma_app_state::PluginStatus::Connected {
-    let _ = plugin_row_button(r, msg("plugins_credentials_update"), comma_ui::Hierarchy::TertiaryGray, fn() { m.act(comma_app_state::AppAction::SetPlugin(pid, true)) }, disabled=fn() { plugin_pending(m, pid) })
+    let _ = plugin_row_button(r, msg("plugins_credentials_update"), comma_ui::Hierarchy::TertiaryGray, fn() { m.act(comma_app_state::AppAction::SetPlugin(pid, true, m.ui.workspace_id.get())) }, disabled=fn() { plugin_pending(m, pid) })
     return
   }
   let feed = match d {
@@ -1346,7 +1371,7 @@ fn mcp_action(r : view::View, m : comma_app_state::AppModel, p : comma_app_state
       let name = source_display_name(g, p.name)
       let cid = g.connection_id
       let _ = plugin_row_button(r, msg("plugins_reconnect"), comma_ui::Hierarchy::TertiaryGray, fn() {
-        more_do(m, comma_app_state::MoreCmd::ReauthorizePluginSource(pid, cid, ""))
+        more_do(m, comma_app_state::MoreCmd::ReauthorizePluginSource(m.ui.workspace_id.get(), pid, cid, ""))
       }, disabled=fn() { feed.sources_pending.is_some() }, pending=fn() { feed.sources_busy == cid }, aria=msg("plugins_reconnect_named", args=[("name", name)]))
       return
     }
@@ -1376,7 +1401,7 @@ fn colab_uninstall_dialog(m : comma_app_state::AppModel, pid : String, open : si
     let _ = comma_ui::dialog_action_node(a, fn() { msg("plugins_personal_source_cancel") }, fn() { comma_ui::cause(fn() { open.set(false) }) })
     let _ = comma_ui::dialog_action_node(a, fn() { msg("plugins_uninstall") }, fn() {
       comma_ui::cause(fn() { open.set(false) })
-      m.act(comma_app_state::AppAction::SetPlugin(pid, false))
+      m.act(comma_app_state::AppAction::SetPlugin(pid, false, m.ui.workspace_id.get()))
     }, hierarchy=comma_ui::Hierarchy::Destructive)
   })
 }
@@ -1447,7 +1472,7 @@ fn install_waits(mine : () -> Option[comma_app_state::PluginInstallFeed], also :
 fn shown_install(feed : () -> Option[comma_app_state::PluginInstallFeed]) -> comma_app_state::PluginInstallFeed {
   match feed() {
     Some(f) => f
-    None => comma_app_state::PluginInstallFeed::{ plugin_id: "", name: "", installed: false, kind: "", label: "", help_url: "", value: "", attempt: "", pending: false, refused: "", said: "" , url: "", step: "", reconnect: false }
+    None => comma_app_state::PluginInstallFeed::{ workspace: "", request: 0, plugin_id: "", name: "", installed: false, kind: "", label: "", help_url: "", value: "", attempt: "", pending: false, refused: "", said: "" , url: "", step: "", reconnect: false }
   }
 }
 
@@ -1471,21 +1496,31 @@ fn install_refusal_node(parent : view::View, feed : () -> Option[comma_app_state
 fn credentials_dialog(host : view::View, m : comma_app_state::AppModel, feed : () -> Option[comma_app_state::PluginInstallFeed], layer : comma_ui::Layer) -> Unit {
   let field = ui::Field::new()
   let typed = signals::signal("")
-  let (open, mine) = install_dialog_open(host, feed, "credentials", fn(_f) { more_do(m, comma_app_state::MoreCmd::ClosePluginCredentials) })
+  let (open, mine) = install_dialog_open(host, feed, "credentials", fn(f) { more_do(m, comma_app_state::MoreCmd::ClosePluginCredentials(f.workspace, f.plugin_id, f.request)) })
   let shown = fn() { shown_install(mine) }
-  host.reacts(fn() { open.get() }, fn(on : Bool) -> Unit {
-    if on {
+  // (empty as it opens, and again for another request's form shown in its place: PluginCredentialsDialog is keyed by
+  // the form, pluginInstall.tsx:356, so nothing typed for one goes with another)
+  host.reacts(fn() { let f = shown(); (open.get(), f.workspace, f.request, f.attempt) }, fn(_k : (Bool, String, Int, String)) -> Unit {
+    if field.text() != "" {
       field.set("")
+    }
+    if signals::untracked(fn() { typed.get() }) != "" {
       typed.set("")
     }
   })
-  // (its words are the plugin's while it shows: read as it opens, not again with each answer, whose many words would
-  // each be told)
+  // (its words are its form's while it shows: read as it opens and again for another request's form in its place (the
+  // dialog keyed by its form, pluginInstall.tsx:356), not again with each answer, whose many words would each be told)
+  let form = signals::computed_by(fn(_last : Option[(String, Int)]) { let f = shown(); (f.workspace, f.request) }, same=fn(a, b) { a == b }, loc="plugins.pion:credentials_form")
   comma_ui::dialog_node(layer, open, fn() {
+    let _ = form.get()
     let f = signals::untracked(shown)
     if f.installed { msg("plugins_credentials_update_title", args=[("name", f.name)]) } else { msg("plugins_credentials_title", args=[("name", f.name)]) }
-  }, description=fn() { let f = signals::untracked(shown); msg("plugins_credentials_description", args=[("name", f.name), ("credential", f.label)]) }, body=fn(b : view::View) {
-    let _ = b.box(fn(c : view::View) -> Unit {
+  }, description=fn() {
+    let _ = form.get()
+    let f = signals::untracked(shown)
+    msg("plugins_credentials_description", args=[("name", f.name), ("credential", f.label)])
+  }, body=fn(b : view::View) {
+    b.switch_by(fn() { form.get() }, fn(c : view::View, _form : (String, Int)) -> Unit {
       let _ = c.gap(view::Live::Is(comma_tokens::space_md))
       // (InputField's label over it: form/label.tsx `text-sm font-medium text-secondary`, `gap-1.5`)
       let _ = c.box(fn(f : view::View) -> Unit {
@@ -1517,7 +1552,7 @@ fn credentials_dialog(host : view::View, m : comma_app_state::AppModel, feed : (
       let v = field.text().trim(" \t\n\r").to_string()
       let f = signals::untracked(shown)
       if credential_valid(v) && !f.pending {
-        more_do(m, comma_app_state::MoreCmd::SubmitPluginCredentials(f.plugin_id, v))
+        more_do(m, comma_app_state::MoreCmd::SubmitPluginCredentials(f.workspace, f.plugin_id, f.request, v))
       }
     }, hierarchy=comma_ui::Hierarchy::Primary, disabled=install_waits(mine, fn() { !credential_valid(typed.get().trim(" \t\n\r").to_string()) }))
   })
@@ -1528,7 +1563,7 @@ fn credentials_dialog(host : view::View, m : comma_app_state::AppModel, feed : (
 // Done (primary) closes it and has the stations read again)
 fn connect_line_dialog(host : view::View, m : comma_app_state::AppModel, feed : () -> Option[comma_app_state::PluginInstallFeed], layer : comma_ui::Layer) -> Unit {
   let copied = signals::signal(false)
-  let (open, mine) = install_dialog_open(host, feed, "show", fn(_f) { more_do(m, comma_app_state::MoreCmd::ClosePluginCredentials) })
+  let (open, mine) = install_dialog_open(host, feed, "show", fn(f) { more_do(m, comma_app_state::MoreCmd::ClosePluginCredentials(f.workspace, f.plugin_id, f.request)) })
   let shown = fn() { shown_install(mine) }
   host.reacts(fn() { open.get() }, fn(on : Bool) -> Unit { if on { copied.set(false) } })
   comma_ui::dialog_node(layer, open, fn() { msg("plugins_show_title", args=[("name", signals::untracked(shown).name)]) }, description=fn() { msg("plugins_show_description", args=[("name", signals::untracked(shown).name)]) }, body=fn(b : view::View) {
@@ -1569,9 +1604,9 @@ fn oauth_code_dialog(host : view::View, m : comma_app_state::AppModel, feed : ()
   let field = ui::Field::new()
   let typed = signals::signal("")
   let valid = fn(v : String) { v.length() > 0 && v.length() <= 4096 }
-  let (open, mine) = install_dialog_open(host, feed, "oauth_code", fn(_f) { more_do(m, comma_app_state::MoreCmd::ClosePluginCredentials) })
+  let (open, mine) = install_dialog_open(host, feed, "oauth_code", fn(f) { more_do(m, comma_app_state::MoreCmd::ClosePluginCredentials(f.workspace, f.plugin_id, f.request)) })
   let shown = fn() { shown_install(mine) }
-  host.reacts(fn() { let f = shown(); (open.get(), f.attempt, f.help_url) }, fn(_k : (Bool, String, String)) -> Unit {
+  host.reacts(fn() { let f = shown(); (open.get(), f.workspace, f.request, f.attempt, f.help_url) }, fn(_k : (Bool, String, Int, String, String)) -> Unit {
     if field.text() != "" {
       field.set("")
     }
@@ -1622,7 +1657,7 @@ fn oauth_code_dialog(host : view::View, m : comma_app_state::AppModel, feed : ()
       let v = field.text().trim(" \t\n\r").to_string()
       let f = signals::untracked(shown)
       if valid(v) && !f.pending {
-        more_do(m, comma_app_state::MoreCmd::SubmitPluginCredentials(f.plugin_id, v))
+        more_do(m, comma_app_state::MoreCmd::SubmitPluginCredentials(f.workspace, f.plugin_id, f.request, v))
       }
     }, hierarchy=comma_ui::Hierarchy::Primary, disabled=install_waits(mine, fn() { !valid(typed.get().trim(" \t\n\r").to_string()) }))
   })
@@ -1634,7 +1669,7 @@ fn oauth_code_dialog(host : view::View, m : comma_app_state::AppModel, feed : ()
 // (secondary-color sm) and Copy link (secondary-gray sm) `flex-wrap gap-md`, then that it waits `text-sm
 // text-secondary`. Closed, the scan ends.)
 fn scan_dialog(host : view::View, m : comma_app_state::AppModel, feed : () -> Option[comma_app_state::PluginInstallFeed], layer : comma_ui::Layer, step : String) -> Unit {
-  let (open, mine) = install_dialog_open(host, feed, "scan", fn(f) { more_do(m, comma_app_state::MoreCmd::CancelPluginInstall(f.plugin_id)) }, step~)
+  let (open, mine) = install_dialog_open(host, feed, "scan", fn(f) { more_do(m, comma_app_state::MoreCmd::CancelPluginInstall(f.workspace, f.plugin_id, f.request)) }, step~)
   let shown = fn() { shown_install(mine) }
   let member = fn() { step == "member" }
   let name = fn() { signals::untracked(shown).name }
@@ -1738,7 +1773,7 @@ fn detail(parent : view::View, m : comma_app_state::AppModel, id : String, layer
         let _ = h.box(fn(acts : view::View) -> Unit {
           let _ = acts.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).shrink(view::Live::Is(0.0))
           if p.status == comma_app_state::PluginStatus::Available || waits {
-            let _ = plugin_row_button(acts, msg("plugins_add_to_comma"), comma_ui::Hierarchy::Primary, fn() { m.act(comma_app_state::AppAction::SetPlugin(p.id, true)) }, pending=fn() { plugin_pending(m, p.id) })
+            let _ = plugin_row_button(acts, msg("plugins_add_to_comma"), comma_ui::Hierarchy::Primary, fn() { m.act(comma_app_state::AppAction::SetPlugin(p.id, true, m.ui.workspace_id.get())) }, pending=fn() { plugin_pending(m, p.id) })
           } else {
             let name = p.name
             if !p.locked {
@@ -1747,7 +1782,7 @@ fn detail(parent : view::View, m : comma_app_state::AppModel, id : String, layer
                 if p.id == "google-colab" {
                   comma_ui::cause(fn() { colab_open.set(true) })
                 } else {
-                  m.act(comma_app_state::AppAction::SetPlugin(p.id, false))
+                  m.act(comma_app_state::AppAction::SetPlugin(p.id, false, m.ui.workspace_id.get()))
                 }
               }, pending=fn() { plugin_pending(m, p.id) })
             }
@@ -1805,7 +1840,7 @@ fn detail(parent : view::View, m : comma_app_state::AppModel, id : String, layer
         if p.tool_groups {
           plugin_tool_groups_section(body, m, p, d)
         }
-        plugin_personal_sources_section(body, m, p, d)
+        plugin_personal_sources_section(body, m, p, d, layer)
       }
     })
   })

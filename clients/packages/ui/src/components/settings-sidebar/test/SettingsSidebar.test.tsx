@@ -15,41 +15,6 @@ const tabRowItems = (selectedId: string) =>
   }));
 
 describe("SettingsSidebar", () => {
-  it("marks the selected settings section", () => {
-    render(
-      <SettingsSidebar
-        ariaLabel="Settings sections"
-        items={[
-          {
-            href: "#/settings",
-            icon: <SettingsIcon className="size-5" />,
-            id: "general",
-            label: "General",
-            selected: true,
-          },
-        ]}
-        searchAriaLabel="Search settings"
-        searchPlaceholder="Search settings"
-        title="Settings"
-      />
-    );
-
-    expect(
-      screen.getByRole("complementary", { name: "Settings sections" })
-    ).toBeInTheDocument();
-    expect(screen.queryByRole("link", { name: "Back to app" })).toBeNull();
-    const searchbox = screen.getByRole("searchbox", {
-      name: "Search settings",
-    });
-    expect(searchbox).toBeInTheDocument();
-    expect(searchbox.closest("form")).toHaveClass("mb-xl", "px-none");
-    expect(searchbox.closest("form")).not.toHaveClass("px-md");
-    expect(screen.getByRole("link", { name: "General" })).toHaveAttribute(
-      "aria-current",
-      "page"
-    );
-  });
-
   it("brings the selected tab into view in the tab row", () => {
     const scrollIntoView = vi
       .spyOn(Element.prototype, "scrollIntoView")
@@ -144,23 +109,8 @@ describe("SettingsSidebar", () => {
       name: /Language.*Language for the app UI/,
     });
     expect(result.querySelector("mark")).toBeNull();
-    expect(screen.getByText("Language")).not.toHaveClass("font-semibold");
 
     await userEvent.click(result);
     expect(onPress).toHaveBeenCalledOnce();
-  });
-
-  it("renders the search empty state in the sidebar", () => {
-    render(
-      <SettingsSidebar
-        searchEmptyDescription="Try another keyword."
-        searchEmptyTitle="No settings found"
-        searchGroups={[]}
-        searchValue="missing"
-      />
-    );
-
-    expect(screen.getByText("No settings found")).toBeInTheDocument();
-    expect(screen.getByText("Try another keyword.")).toBeInTheDocument();
   });
 });

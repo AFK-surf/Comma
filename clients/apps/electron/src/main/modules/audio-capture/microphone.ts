@@ -65,22 +65,26 @@ export class HelperMicrophoneCapture implements MicrophoneCapture {
   readonly #executablePath: string;
   readonly #spawn: SpawnMicrophoneHost;
   readonly #readyTimeoutMs: number;
+  readonly #stopGraceMs: number;
 
   constructor({
     clock = realMainClock,
     executablePath,
     readyTimeoutMs = READY_TIMEOUT_MS,
+    stopGraceMs = STOP_GRACE_MS,
     spawn: spawnImpl = defaultSpawnMicrophoneHost,
   }: {
     /** Main's clock: the ready, enumeration and stop deadlines. */
     clock?: MainClock;
     executablePath: string;
     readyTimeoutMs?: number;
+    stopGraceMs?: number;
     spawn?: SpawnMicrophoneHost;
   }) {
     this.#clock = clock;
     this.#executablePath = executablePath;
     this.#readyTimeoutMs = readyTimeoutMs;
+    this.#stopGraceMs = stopGraceMs;
     this.#spawn = spawnImpl;
   }
 
@@ -210,7 +214,7 @@ export class HelperMicrophoneCapture implements MicrophoneCapture {
             return;
           }
           // A helper that ignores its stop must still die while a test clock stands still.
-          const cancelForce = realMainClock.setTimer(STOP_GRACE_MS, () => {
+          const cancelForce = realMainClock.setTimer(this.#stopGraceMs, () => {
             // A sent signal is not an observed exit.
             if (!exited) child.kill("SIGKILL");
           });

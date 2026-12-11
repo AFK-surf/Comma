@@ -5,7 +5,7 @@ defmodule SalixStore.LoopsStoreTest do
   alias SalixStore.{Loops, Repo}
 
   setup do
-    Repo.query!("TRUNCATE agent_loops, agent_loop_acks")
+    Repo.query!("WITH _a AS (DELETE FROM agent_loop_acks) DELETE FROM agent_loops")
     :ok
   end
 

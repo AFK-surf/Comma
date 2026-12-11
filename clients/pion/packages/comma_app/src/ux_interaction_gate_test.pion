@@ -454,11 +454,11 @@ test "UX Gate 6: Monoid installed plugin detail renders Stations, Skills, Tool G
   // Toggle tool group switch -> emits SetPluginToolGroup
   t.click(view::Role::Switch, label=msg("plugins_tool_group_toggle_named", args=[("name", "Shell Execution")]))
   t.run_shown(150.0)
-  debug_assert(fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::SetPluginToolGroup("monoid", "tg-run", false))), "toggling tool group emits SetPluginToolGroup")
+  debug_assert(fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::SetPluginToolGroup("", "monoid", "tg-run", false))), "toggling tool group emits SetPluginToolGroup")
   // Click Reconnect -> emits ReauthorizePluginSource
   t.click(view::Role::Button, label=msg("plugins_reconnect_named", args=[("name", "Monoid")]))
   t.run_shown(150.0)
-  debug_assert(fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::ReauthorizePluginSource("monoid", "conn-1", "bind-1"))), "clicking Reconnect emits ReauthorizePluginSource")
+  debug_assert(fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::ReauthorizePluginSource("", "monoid", "conn-1", "bind-1"))), "clicking Reconnect emits ReauthorizePluginSource")
   t.dispose()
 }
 

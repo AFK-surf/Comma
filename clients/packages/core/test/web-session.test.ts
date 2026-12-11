@@ -4,7 +4,6 @@ import { createHash } from "node:crypto";
 import {
   sessionExpectation,
   sessionOperationErrorSchemaFor,
-  type SessionLifecycleSnapshot,
   type TerminalSessionSnapshot,
 } from "@comma/session-contract";
 import { CoreClient, topicKey, type Topic } from "@comma/core-kernel/client";
@@ -13,7 +12,6 @@ import { describe, expect, it } from "vitest";
 import type { SessionValue } from "../src/contract.ts";
 import type { SessionLease } from "../src/host.ts";
 import { apiRequestInit, authRequestInit } from "../src/hosts/web.ts";
-import { base64, fromBase64 } from "../src/record.ts";
 import {
   webSessionChannelName,
   webSessionLockName,
@@ -36,7 +34,6 @@ import {
   startTestCore,
   TestTime,
 } from "../src/testing/index.ts";
-import { comparable, replay } from "../src/testing/replay.ts";
 
 const ORIGIN = "https://api.comma.test";
 const LOCK = webSessionLockName(ORIGIN);
@@ -1532,57 +1529,6 @@ describe("the web session across a leader handoff", () => {
     expect(after.auth()).toHaveLength(1);
     await after.ask("session.recover");
     expect(after.snapshot()).toMatchObject({ phase: "signed_in" });
-  });
-});
-
-describe("a web sign-in, recorded", () => {
-  it("plays again to the same outputs, and differently when the server's answer is changed", async () => {
-    const t = setup(undefined);
-    await t.time.pass(20);
-    const challenge = await t.ask<{
-      ok: true;
-      value: { attempt: unknown; challengeId: string };
-    }>("session.email.request", { email: "a@example.com", expected: t.expected() });
-    await t.ask("session.email.verify", {
-      attempt: challenge.value.attempt,
-      challengeId: challenge.value.challengeId,
-      code: "123456",
-    });
-    await t.time.pass(1_000);
-    expect(t.snapshot().phase).toBe("signed_in");
-
-    const recorded = t.core.recorder!;
-    const options = {
-      sessionSource: "core" as const,
-      coalesceMs: 0,
-      until: t.time.now(),
-    };
-    const again = await replay(recorded, options);
-    expect(comparable(again.outputs)).toEqual(comparable(recorded.outputs));
-    expect((again.core.webSession!.snapshot() as SessionLifecycleSnapshot).phase).toBe(
-      "signed_in"
-    );
-
-    // The server said another person signed in: the replay shows them, not the recorded one.
-    const told = structuredClone(recorded.inputs);
-    const verified = told.find(
-      (input) =>
-        input.kind === "response" &&
-        input.request.path === "/v1/comma/auth/email/verify"
-    )!;
-    if (verified.kind !== "response") throw new Error("no verify answer");
-    verified.body = base64(
-      new TextEncoder().encode(
-        new TextDecoder()
-          .decode(fromBase64(verified.body))
-          .replaceAll("user-a", "user-z")
-      )
-    );
-    const changed = await replay({ inputs: told, outputs: recorded.outputs }, options);
-    expect(comparable(changed.outputs)).not.toEqual(comparable(recorded.outputs));
-    expect(changed.core.webSession!.snapshot()).toMatchObject({
-      principal: { userId: "user-z" },
-    });
   });
 });
 

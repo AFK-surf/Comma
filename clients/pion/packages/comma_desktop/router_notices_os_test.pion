@@ -1,0 +1,68 @@
+import "comma_app_state"
+import "comma_bridge"
+import "comma_protocol"
+
+// The Router's messages as system notifications, by the system and while Comma is away (TEMPORARY: `router_notices_on`'s
+// Linux case comes off with the Invar upgrade that keeps notifications' words out of standard output).
+
+test "router notices: shown on Windows and macOS, held back on Linux until Invar logs no notification words" {
+  debug_assert(router_notices_on(DesktopOs::Windows) && router_notices_on(DesktopOs::MacOS), "Windows and macOS")
+  debug_assert(!router_notices_on(DesktopOs::Linux), "not Linux yet")
+}
+
+test "router notices: while Comma is away each of a read's messages is a banner, in order, opening its workspace" {
+  let ns = [
+    comma_app_state::RouterNotice::{ tag: "reply:a", title: "Comma", body: "First", opens: comma_app_state::router_notice_opens("ws_1") },
+    comma_app_state::RouterNotice::{ tag: "reply:b", title: "Trip", body: "Second", opens: comma_app_state::router_notice_opens("ws_2") },
+    comma_app_state::RouterNotice::{ tag: "reply:c", title: "Comma", body: "Third", opens: comma_app_state::router_notice_opens("ws_1") },
+  ]
+  let away = router_banner_plan(ns, allowed=true, front=false, sound=true, os=DesktopOs::Windows)
+  let shown : Array[String] = []
+  for b in away {
+    shown.push(b.0.tag + "@" + comma_app_state::router_notice_workspace(b.0.opens).unwrap_or("?") + (if b.1 { "+sound" } else { "" }))
+  }
+  debug_assert(shown == ["reply:a@ws_1+sound", "reply:b@ws_2", "reply:c@ws_1"], "three, in order, each to its workspace, the first sounding")
+  debug_assert(router_banner_plan(ns, allowed=true, front=true, sound=true, os=DesktopOs::Windows).length() == 0, "in front: none")
+  debug_assert(router_banner_plan(ns, allowed=false, front=false, sound=true, os=DesktopOs::MacOS).length() == 0, "held back by the settings: none")
+}
+
+// (a message of the demo's Home chat as the server sends it)
+fn rn_msg(id : String, seq : Int, actor : String, text : String) -> String {
+  "{\"message_id\":\"" + id + "\",\"seq\":" + seq.to_string() + ",\"kind\":\"message\",\"actor_type\":\"" + actor +
+  "\",\"created_at\":1720000000,\"content\":[{\"type\":\"text\",\"text\":\"" + text + "\"}]}"
+}
+
+test "router notices: replies the core reads while Comma is away reach the desktop's banners through the bridge, each once, in order, to their workspace" {
+  let app = comma_bridge::DemoApp::new(host_info(comma_protocol::CommaChannel::Staging, 7L), fn(_s) { () })
+  let b = comma_bridge::Bridge::new(app.ports(fn(_u : String) { () }, platform_now(), false))
+  app.on_step(fn() { b.sync() })
+  let shell : Array[comma_app_state::Effect] = []
+  b.on_shell(fn(e : comma_app_state::Effect) { shell.push(e) })
+  app.start()
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  b.act(comma_app_state::AppAction::TypeCode("424242"))
+  let events = "/v1/comma/groups/g_demo/conversations/r-demo/events"
+  let push = fn(rows : Array[String]) {
+    debug_assert(app.host.stream_push(events, "data: {\"type\":\"snapshot\",\"messages\":[" + rows.join(",") + "]}\n\n"), "streamed")
+    app.settle()
+  }
+  let asked = rn_msg("u-1", 1, "user", "Two things, then one more")
+  push([asked])
+  push([asked, rn_msg("a-1", 2, "agent", "First"), rn_msg("a-2", 3, "agent", "Second")])
+  push([asked, rn_msg("a-1", 2, "agent", "First"), rn_msg("a-2", 3, "agent", "Second"), rn_msg("a-3", 4, "agent", "Third")])
+  // (what the desktop shows of each read while Comma is not in front: `Shell::effect`'s `NotifyRouter`)
+  let shown : Array[String] = []
+  for e in shell {
+    match e {
+      comma_app_state::Effect::NotifyRouter(ns) => {
+        for x in router_banner_plan(ns, allowed=b.model.notices_allowed(true), front=false, sound=true, os=DesktopOs::Windows) {
+          let sound = if x.1 { "+sound" } else { "" }
+          shown.push(x.0.tag + "@" + comma_app_state::router_notice_workspace(x.0.opens).unwrap_or("?") + sound)
+        }
+      }
+      _ => ()
+    }
+  }
+  debug_assert(shown == ["reply:a-1@ws_demo+sound", "reply:a-2@ws_demo", "reply:a-3@ws_demo+sound"], "three banners, in order, each to Home's workspace, each read's first sounding: " + shown.join(", "))
+}

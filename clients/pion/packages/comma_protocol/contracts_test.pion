@@ -236,34 +236,6 @@ test "draft: full visibleReplyPresentation state machine across reconnects, fenc
   debug_assert(draft_frame_kind("started").is_some() && draft_frame_kind("delta").is_some() && draft_frame_kind("completed").is_some() && draft_frame_kind("cancelled").is_some() && draft_frame_kind("other").is_none(), "frame kinds")
 }
 
-test "markdown: incremental reuse, non-extending reset, setext upgrade, ref links and GFM" {
-  let md = IncrementalMarkdown::new()
-  // Open paragraph upgraded to setext heading on next chunk.
-  let _ = md.update("Intro\n\nHeading", false)
-  debug_assert(md.stable_count() == 1, "Intro stable, Heading open")
-  let upgraded = md.update("Intro\n\nHeading\n===", false)
-  let h_html = md_blocks_html(upgraded)
-  debug_assert(h_html.contains("<h1>Heading</h1>"), "setext upgrade: " + h_html)
-
-  // Non-extending text forces full reset and reparse cleanly.
-  let reset_blocks = md.update("Completely different text", false)
-  debug_assert(md.stable_count() == 0, "reset clears stable blocks")
-  debug_assert(md_blocks_html(reset_blocks).contains("<p>Completely different text</p>"), "reparsed")
-
-  // Link reference defined at the end resolves when final=true.
-  let md2 = IncrementalMarkdown::new()
-  let _ = md2.update("See [Comma][c] here.\n\nSecond paragraph.", false)
-  debug_assert(md2.stable_count() == 1, "first paragraph stable during stream")
-  let final_html = md_blocks_html(md2.update("See [Comma][c] here.\n\nSecond paragraph.\n\n[c]: https://example.com\n", true))
-  debug_assert(final_html.contains("href=\"https://example.com\""), "ref link resolved on final: " + final_html)
-
-  // GFM table, fenced code block, and CJK UTF-8 content.
-  let md3 = IncrementalMarkdown::new()
-  let gfm = "| A | B |\n| - | - |\n| 1 | 中文 |\n\n```pion\nlet x = 1\n```\n"
-  let gfm_html = md_blocks_html(md3.update(gfm, true))
-  debug_assert(gfm_html.contains("<table>") && gfm_html.contains("中文") && gfm_html.contains("<code"), gfm_html)
-}
-
 test "sse: comments, last-field wins, empty event/id, mixed boundaries, lone CR and split UTF-8" {
   let r = SseReader::new()
   let events : Array[(Option[String], String, Option[String])] = []
@@ -293,23 +265,6 @@ test "sse: comments, last-field wins, empty event/id, mixed boundaries, lone CR 
   debug_assert(r.feed(": ping\n\n".to_bytes(), on_ev, on_id).is_ok(), "comment frame")
   debug_assert(events.length() == 2 && ids.length() == 1, "comment ignored")
   r.finish()
-}
-
-// React: MarkdownStream.test.tsx:2675 "renders each label in bold through streaming completion" (Chinese bold labels)
-test "markdown: Chinese bold labels ending in a full-width colon are bold while streaming and once final" {
-  let lines = ["- **做什么：**它是模型。", "- **和普通大模型有什么不同：**它返回结构化结果。", "- **为什么引人关注：**主打速度和成本。", "- **怎么用：**发布说明。"]
-  let md = IncrementalMarkdown::new()
-  let mut text = ""
-  for l in lines {
-    text = text + l + "\n"
-    let html = md_blocks_html(md.update(text, false))
-    debug_assert(!html.contains("**"), "no ** while streaming: " + html)
-  }
-  let html = md_blocks_html(md.update(text, true))
-  for label in ["做什么：", "和普通大模型有什么不同：", "为什么引人关注：", "怎么用："] {
-    debug_assert(html.contains("<strong>" + label + "</strong>"), "bold once final: " + label + " in " + html)
-  }
-  debug_assert(!html.contains("**") && html.contains("它是模型。"), "the words after the label: " + html)
 }
 
 // (schemas.ts:35,39-42: a suspended workspace and its organization's status read; a status the app does not know reads

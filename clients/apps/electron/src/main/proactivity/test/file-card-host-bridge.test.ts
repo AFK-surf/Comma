@@ -104,3 +104,182 @@ describe("FileCardHostBridge", () => {
     expect(host.spawned()).toBe(2);
   });
 });
+
+describe("FileCardHostBridge: lanes R and T's rows", () => {
+  const rows = {
+    items: [
+      {
+        id: "mail-1#2",
+        mailKey: "mail-1",
+        lane: "R" as const,
+        title: "API fix PRD",
+        subtitle: "acme/api#7",
+        primaryActionLabel: "Preview",
+        dismissLabel: "Dismiss",
+        draftId: "draft-1",
+        draftRev: 2,
+        intentEpoch: "ie-1",
+        sourceKind: "github" as const,
+      },
+    ],
+    anchorRect: { x: 10, y: 20, width: 800, height: 600 },
+    targetWindowNumber: 42,
+    appearance: "system" as const,
+  };
+
+  it("keeps the latest rows apart from the card until the host is ready, then writes both", () => {
+    const host = fakeHost();
+    const bridge = new FileCardHostBridge({
+      executablePath: "/x",
+      spawnHost: host.spawn,
+      onEvent: () => undefined,
+    });
+    bridge.show(card);
+    bridge.showProposals({ ...rows, items: [] });
+    bridge.showProposals(rows);
+    expect(host.written).toEqual([]);
+    host.say({ type: "ready" });
+    expect(host.written).toEqual([
+      { type: "show", ...card },
+      { type: "showProposals", ...rows },
+    ]);
+    bridge.hideProposals({ immediate: true });
+    expect(host.written.at(-1)).toEqual({ type: "hideProposals", immediate: true });
+  });
+
+  it("rows taken down before the host is ready are never written, and the card stays queued", () => {
+    const host = fakeHost();
+    const bridge = new FileCardHostBridge({
+      executablePath: "/x",
+      spawnHost: host.spawn,
+      onEvent: () => undefined,
+    });
+    bridge.show(card);
+    bridge.showProposals(rows);
+    bridge.hideProposals();
+    host.say({ type: "ready" });
+    expect(host.written).toEqual([{ type: "show", ...card }]);
+  });
+
+  it("hands on the reader's action on a row, and drops one it does not know", () => {
+    const host = fakeHost();
+    const events: FileCardHostEvent[] = [];
+    const bridge = new FileCardHostBridge({
+      executablePath: "/x",
+      spawnHost: host.spawn,
+      onEvent: (event) => events.push(event),
+    });
+    bridge.showProposals(rows);
+    host.say({ type: "ready" });
+    host.say({
+      type: "proposalAction",
+      action: "preview",
+      itemId: "mail-1#2",
+      mailKey: "mail-1",
+    });
+    host.say({ type: "proposalAction", action: "burn", itemId: "mail-1#2" });
+    host.say({
+      type: "proposalAction",
+      action: "undo_discard",
+      draftId: "draft-1",
+      draftRev: 2,
+      rowGeneration: 4,
+    });
+    // The pointer holds a row: its time left once let go.
+    host.say({
+      type: "proposalsHeld",
+      items: [{ itemId: "mail-1#2", mailKey: "mail-1", remainingMs: 21_000 }],
+    });
+    // Too many rows, or a negative time: not the host's to say.
+    host.say({ type: "proposalsHeld", items: [] });
+    host.say({ type: "proposalsHeld", items: [{ itemId: "x", remainingMs: -1 }] });
+    // A row whose time ran out on the host, which took it down.
+    host.say({
+      type: "proposalClosed",
+      itemId: "mail-1#2",
+      mailKey: "mail-1",
+      reason: "timeout",
+    });
+    expect(events).toEqual([
+      {
+        type: "proposalAction",
+        action: "preview",
+        itemId: "mail-1#2",
+        mailKey: "mail-1",
+      },
+      {
+        type: "proposalAction",
+        action: "undo_discard",
+        draftId: "draft-1",
+        draftRev: 2,
+        rowGeneration: 4,
+      },
+      {
+        type: "proposalsHeld",
+        items: [{ itemId: "mail-1#2", mailKey: "mail-1", remainingMs: 21_000 }],
+      },
+      {
+        type: "proposalClosed",
+        itemId: "mail-1#2",
+        mailKey: "mail-1",
+        reason: "timeout",
+      },
+    ]);
+  });
+
+  it("moves the rows with their window once the host is ready, never starting it for that", () => {
+    const host = fakeHost();
+    const bridge = new FileCardHostBridge({
+      executablePath: "/x",
+      spawnHost: host.spawn,
+      onEvent: () => undefined,
+    });
+    const moved = { x: 40, y: 10, width: 800, height: 600 };
+    bridge.repositionProposals(moved, 42);
+    expect(host.spawned()).toBe(0);
+    bridge.showProposals(rows);
+    bridge.repositionProposals(moved, 42);
+    host.say({ type: "ready" });
+    bridge.repositionProposals(moved, 42);
+    expect(host.written).toEqual([
+      { type: "showProposals", ...rows },
+      { type: "repositionProposals", anchorRect: moved, targetWindowNumber: 42 },
+    ]);
+  });
+
+  it("drops a queued show with 0 bytes written when cold-start host becomes ready past deadlineMonoMs", () => {
+    // Late case: show queued at 480 ms with deadline 500 ms, host ready at 630 ms -> 0 show writes, skipped t1_late.
+    let mono = 480;
+    const lateHost = fakeHost();
+    const lateEvents: FileCardHostEvent[] = [];
+    const lateBridge = new FileCardHostBridge({
+      executablePath: "/x",
+      spawnHost: lateHost.spawn,
+      onEvent: (e) => lateEvents.push(e),
+      nowMono: () => mono,
+    });
+    lateBridge.show(card, { deadlineMonoMs: 500 });
+    mono = 630;
+    lateHost.say({ type: "ready" });
+    expect(lateHost.written).toEqual([]);
+    expect(lateEvents).toEqual([
+      { type: "skipped", cardId: card.cardId, reason: "t1_late" },
+    ]);
+
+    // On-time control: host ready at 490 ms -> 1 show written.
+    mono = 480;
+    const okHost = fakeHost();
+    const okEvents: FileCardHostEvent[] = [];
+    const okBridge = new FileCardHostBridge({
+      executablePath: "/x",
+      spawnHost: okHost.spawn,
+      onEvent: (e) => okEvents.push(e),
+      nowMono: () => mono,
+    });
+    okBridge.show(card, { deadlineMonoMs: 500 });
+    mono = 490;
+    okHost.say({ type: "ready" });
+    expect(okHost.written).toEqual([{ type: "show", ...card }]);
+    expect(okEvents).toEqual([]);
+  });
+});

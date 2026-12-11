@@ -1,0 +1,78 @@
+// Usage analytics' consent (design v3.1 §4): one owner, decided once from the start's read and the old app's profile,
+// after that changed only by the person's choice in Settings.
+
+test "analytics consent: decided from the start's read and the old app's profile" {
+  debug_assert(analytics_consent_decided(AnalyticsRead::ReadUnreadable, Some(false)) == Some(AnalyticsConsent::ConsentSilent), "unreadable: silent, a new install too")
+  debug_assert(analytics_consent_decided(AnalyticsRead::ReadValue(true), None) == Some(AnalyticsConsent::ConsentOn), "kept on")
+  debug_assert(analytics_consent_decided(AnalyticsRead::ReadValue(false), Some(true)) == Some(AnalyticsConsent::ConsentOff), "kept off")
+  debug_assert(analytics_consent_decided(AnalyticsRead::ReadAbsent(false), None) == None, "none kept, the old profile not said: not yet")
+  debug_assert(analytics_consent_decided(AnalyticsRead::ReadAbsent(false), Some(false)) == Some(AnalyticsConsent::ConsentOn), "a new install: on")
+  debug_assert(analytics_consent_decided(AnalyticsRead::ReadAbsent(false), Some(true)) == None, "an old profile not imported this start: not decided this run")
+  debug_assert(analytics_consent_decided(AnalyticsRead::ReadAbsent(true), Some(true)) == Some(AnalyticsConsent::ConsentSilent), "an old profile imported, none kept: silent")
+  debug_assert(analytics_consent_decided(AnalyticsRead::ReadAbsent(true), Some(false)) == Some(AnalyticsConsent::ConsentSilent), "imported once, the old profile gone since: still silent, never a new install")
+}
+
+// (client.ts `reported`) Off at launch then turned on is a first start; on, off, on again is a resume, whether or not
+// anything left the first time.
+test "analytics gate: a first start, a stop moving the generation on, and a resume" {
+  let g = AnalyticsGate::new()
+  debug_assert(g.follow(AnalyticsConsent::ConsentWaiting) == AnalyticsTurn::TurnNone, "waiting: nothing")
+  debug_assert(g.follow(AnalyticsConsent::ConsentOff) == AnalyticsTurn::TurnNone, "off at launch: nothing")
+  debug_assert(g.follow(AnalyticsConsent::ConsentOn) == AnalyticsTurn::TurnStart(0, false), "first on: a first start")
+  debug_assert(g.follow(AnalyticsConsent::ConsentOn) == AnalyticsTurn::TurnNone, "on again: nothing")
+  debug_assert(g.follow(AnalyticsConsent::ConsentOff) == AnalyticsTurn::TurnStop(1), "off: stopped, the generation moved on")
+  debug_assert(g.generation() == 1 && !g.reporting(), "now generation 1, not reporting")
+  debug_assert(g.follow(AnalyticsConsent::ConsentOn) == AnalyticsTurn::TurnStart(1, true), "on again in this run: a resume")
+  debug_assert(g.follow(AnalyticsConsent::ConsentSilent) == AnalyticsTurn::TurnStop(2), "silent from on: stopped")
+}
+
+// Only Settings' toggle writes the consent: a generic preference write of its key is refused, with no effect.
+test "analytics consent: only Settings' toggle writes it" {
+  let m = AppModel::new()
+  let _ = m.dispatch(AppAction::AnalyticsPrefsRead(AnalyticsRead::ReadAbsent(false)))
+  let _ = m.dispatch(AppAction::AnalyticsLegacyProfile(true))
+  debug_assert(signals::untracked(fn() { m.analytics_consent() }) == AnalyticsConsent::ConsentWaiting, "an old profile not imported: waiting")
+  let fx = m.dispatch(AppAction::Settings(SettingsAction::Do(SettingsCmd::SetPref(usage_analytics_pref, "true"))))
+  debug_assert(fx.length() == 0 && signals::untracked(fn() { m.analytics_consent() }) == AnalyticsConsent::ConsentWaiting, "a generic write: refused, nothing sent")
+  let fx2 = m.dispatch(AppAction::Settings(SettingsAction::Do(SettingsCmd::SetUsageAnalytics(false))))
+  let kept = fx2.length() == 1 && (match fx2[0] {
+    Effect::Settings(SettingsCmd::SetPref(k, v)) => k == usage_analytics_pref && v == "false"
+    _ => false
+  })
+  debug_assert(kept, "the toggle: kept on the device")
+  debug_assert(signals::untracked(fn() { m.analytics_consent() }) == AnalyticsConsent::ConsentOff, "off at once")
+}
+
+// The start's read and the host's word come once each, in either order; a later one changes nothing.
+test "analytics consent: decided once, in either order" {
+  let m = AppModel::new()
+  let _ = m.dispatch(AppAction::AnalyticsLegacyProfile(false))
+  debug_assert(signals::untracked(fn() { m.analytics_consent() }) == AnalyticsConsent::ConsentWaiting, "the read not come: waiting")
+  let _ = m.dispatch(AppAction::AnalyticsPrefsRead(AnalyticsRead::ReadAbsent(false)))
+  debug_assert(signals::untracked(fn() { m.analytics_consent() }) == AnalyticsConsent::ConsentOn, "a new install: on")
+  let _ = m.dispatch(AppAction::AnalyticsPrefsRead(AnalyticsRead::ReadValue(false)))
+  let _ = m.dispatch(AppAction::AnalyticsLegacyProfile(true))
+  debug_assert(signals::untracked(fn() { m.analytics_consent() }) == AnalyticsConsent::ConsentOn, "decided: later words change nothing")
+}
+
+// (the reviewer's 2) Old: silent kept the start's read above the person's new choice. New: the choice is the consent.
+test "analytics consent: silent, the person's choice in Settings turns it on at once" {
+  let m = AppModel::new()
+  let _ = m.dispatch(AppAction::AnalyticsPrefsRead(AnalyticsRead::ReadUnreadable))
+  debug_assert(signals::untracked(fn() { m.analytics_consent() }) == AnalyticsConsent::ConsentSilent, "unreadable: silent")
+  let _ = m.dispatch(AppAction::Settings(SettingsAction::Do(SettingsCmd::SetUsageAnalytics(true))))
+  debug_assert(signals::untracked(fn() { m.analytics_consent() }) == AnalyticsConsent::ConsentOn, "chosen: on at once")
+}
+
+// (the reviewer's 3) Old: a preferences' snapshot carrying "true" turned silent into on. New: no snapshot changes it.
+test "analytics consent: no preferences' snapshot changes it, the sign-in's whole one included" {
+  let m = AppModel::new()
+  let _ = m.dispatch(AppAction::AnalyticsPrefsRead(AnalyticsRead::ReadUnreadable))
+  let _ = m.dispatch(AppAction::Settings(SettingsAction::PrefsLoaded([(usage_analytics_pref, "true")])))
+  debug_assert(signals::untracked(fn() { m.analytics_consent() }) == AnalyticsConsent::ConsentSilent, "silent stays silent")
+  let n = AppModel::new()
+  let _ = n.dispatch(AppAction::AnalyticsLegacyProfile(true))
+  let _ = n.dispatch(AppAction::AnalyticsPrefsRead(AnalyticsRead::ReadAbsent(false)))
+  let _ = n.dispatch(AppAction::Settings(SettingsAction::PrefsLoaded([(usage_analytics_pref, "true"), (legacy_settings_done_pref, "1")])))
+  debug_assert(signals::untracked(fn() { n.analytics_consent() }) == AnalyticsConsent::ConsentWaiting, "not decided this run: a snapshot does not decide it")
+}

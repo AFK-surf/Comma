@@ -13,8 +13,16 @@ export const T0_SOURCES = [
   "download_complete",
   "comma_attachment",
 ] as const;
-/** Weaker sources: an autosave, a sync or a build writes the same way, so they only ever reach the T1 ranker. */
-export const T1_SOURCES = ["ax_document", "user_dir_write"] as const;
+/**
+ * Weaker sources: an autosave, a sync or a build writes the same way, and Spotlight's record of a file recently used
+ * or changed (`spotlight_recent`, read in the background) says nothing of this moment, so they only ever reach the T1
+ * ranker.
+ */
+export const T1_SOURCES = [
+  "ax_document",
+  "user_dir_write",
+  "spotlight_recent",
+] as const;
 export type HotFileSource = (typeof T0_SOURCES)[number] | (typeof T1_SOURCES)[number];
 export type HotFileTier = "T0" | "T1";
 
@@ -75,6 +83,13 @@ export interface HotFile {
   stat: HotFileStat | null;
   /** A card for it was accepted or dismissed: T0-A never offers it again. */
   recommended: boolean;
+  /**
+   * When it was last open, as far as Main knows: in front as a window's document, or Spotlight's last-used date.
+   * Null when unknown.
+   */
+  openedAtMs: number | null;
+  /** Its `mtime` as last known (a probe, or Spotlight's record); null when unknown. */
+  modifiedAtMs: number | null;
 }
 
 export type HotFileRejection =
@@ -88,6 +103,10 @@ export interface HotFileAdmission {
   path: string;
   source: HotFileSource;
   sourceEdge?: string | undefined;
+  /** When it was last open, if the source knows (Spotlight's last-used date); a window's document is open now. */
+  openedAtMs?: number | undefined;
+  /** Its `mtime`, if the source knows it (Spotlight's record). */
+  modifiedAtMs?: number | undefined;
 }
 
 function utf8Bytes(value: string) {
@@ -188,7 +207,13 @@ export class HotFilePool {
   }
 
   /** Adds or refreshes `path`; returns the entry, or why it was refused. */
-  admit({ path, source, sourceEdge }: HotFileAdmission): HotFile | HotFileRejection {
+  admit({
+    path,
+    source,
+    sourceEdge,
+    openedAtMs,
+    modifiedAtMs,
+  }: HotFileAdmission): HotFile | HotFileRejection {
     const rejection = hotFileRejection(path, {
       homeDirectory: this.#homeDirectory,
       tmpDirectories: this.#tmpDirectories,
@@ -201,6 +226,12 @@ export class HotFilePool {
     const edge = sourceEdge
       ? clipBytes(sourceEdge, HOT_POOL_MAX_EDGE_BYTES)
       : undefined;
+    const opened =
+      source === "ax_document"
+        ? now
+        : openedAtMs === undefined
+          ? null
+          : Math.min(now, openedAtMs);
     let entry: HotFile;
     if (existing) {
       this.#remove(path);
@@ -218,6 +249,11 @@ export class HotFilePool {
             : existing.sourceEdges,
         // A new T0 event is a new file moment (the same path written again); its identity is probed afresh.
         stat: tier === "T0" ? null : existing.stat,
+        openedAtMs:
+          opened === null
+            ? existing.openedAtMs
+            : Math.max(existing.openedAtMs ?? opened, opened),
+        modifiedAtMs: modifiedAtMs ?? existing.modifiedAtMs,
       };
     } else {
       const fileName = basename(path);
@@ -233,6 +269,8 @@ export class HotFilePool {
         sourceEdges: edge ? [edge] : [],
         stat: null,
         recommended: false,
+        openedAtMs: opened,
+        modifiedAtMs: modifiedAtMs ?? null,
       };
     }
     this.#insert(entry);
@@ -256,7 +294,9 @@ export class HotFilePool {
 
   setStat(path: string, stat: HotFileStat | null) {
     const entry = this.#entries.get(path);
-    if (entry) entry.stat = stat;
+    if (!entry) return;
+    entry.stat = stat;
+    if (stat) entry.modifiedAtMs = stat.mtimeMs;
   }
 
   /** The person accepted or dismissed a card for it. */

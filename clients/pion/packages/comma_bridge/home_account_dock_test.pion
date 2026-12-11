@@ -130,7 +130,7 @@ test "Router chat's question: a hidden context note or a platform's Agent messag
   let context = "{\"message_id\":\"m-c\",\"seq\":2,\"kind\":\"message\",\"actor_type\":\"user\",\"created_at\":1720000001,\"content\":[{\"type\":\"text\",\"text\":\"[[comma-context]] page=home\"}]}"
   // (what the Agent said in a channel, relayed under the person's account: the Agent's, as its platform says)
   let relayed = "{\"message_id\":\"m-s\",\"seq\":3,\"kind\":\"message\",\"actor_type\":\"user\",\"created_at\":1720000002,\"content\":[{\"type\":\"text\",\"text\":\"Posted in #team\"}],\"platform_message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Posted in #team\"}]}}"
-  let _ = host.respond("GET", "/v1/comma/groups/g_p/conversations/r_home/messages", 200, "{\"data\":[" + question + "," + context + "," + relayed + "]}")
+  let _ = home_history(host, "g_p", "r_home", "{\"data\":[" + question + "," + context + "," + relayed + "]}")
   settle()
   let cards = host.core.chat_cards("r_home")
   debug_assert(cards.questions.length() == 1, "the question read: \{cards.questions.length()}")
@@ -157,7 +157,7 @@ test "Inbox: an open Task that comes to wait for review loses its dot only once 
   // (t1 open on the Tasks page: its history and its conversation read at revision 100)
   b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t1"))))
   settle()
-  debug_assert(host.respond("GET", g + "/conversations/t1/messages", 200, "{\"data\":[{\"message_id\":\"m1\",\"seq\":1,\"kind\":\"message\",\"actor_type\":\"agent\",\"agent_id\":\"ag_1\",\"created_at\":1720000000,\"content\":[{\"type\":\"text\",\"text\":\"Working.\"}]}]}"), "t1's history")
+  debug_assert(host.answer_detail("g_p", "t1", "{\"data\":[{\"message_id\":\"m1\",\"seq\":1,\"kind\":\"message\",\"actor_type\":\"agent\",\"agent_id\":\"ag_1\",\"created_at\":1720000000,\"content\":[{\"type\":\"text\",\"text\":\"Working.\"}]}]}"), "t1's history")
   settle()
   while host.respond("GET", g + "/conversations/t1?message_limit", 200, row("t1", "active", 100)) {
     settle()
@@ -199,7 +199,7 @@ test "Home's Router chat: follow-ups are asked for the newest visible reply, pas
   debug_assert(host.respond("POST", "/v1/comma/groups/g_p/assistant-chat", 200, "{\"group_id\":\"g_p\",\"id\":\"r_home\",\"title\":\"Comma\",\"status\":\"active\",\"kind\":\"user_chat\"}"), "Home's chat")
   settle()
   let rows = "{\"data\":[{\"message_id\":\"reply\",\"seq\":1,\"kind\":\"message\",\"actor_type\":\"agent\",\"agent_id\":\"ag_1\",\"created_at\":1720000001,\"content\":[{\"type\":\"text\",\"text\":\"Ready to review.\"}]},{\"message_id\":\"hidden\",\"seq\":2,\"kind\":\"message\",\"actor_type\":\"user\",\"created_at\":1720000002,\"content\":[{\"type\":\"text\",\"text\":\"[[comma-context]] page=home\"}]}]}"
-  debug_assert(host.respond("GET", "/v1/comma/groups/g_p/conversations/r_home/messages", 200, rows), "history")
+  debug_assert(home_history(host, "g_p", "r_home", rows), "history")
   settle()
   debug_assert(host.has_request("POST", "/v1/comma/groups/g_p/conversations/r_home/suggestions?locale=en&message_id=reply"), "asked for the visible reply's follow-ups")
 }
@@ -214,7 +214,7 @@ test "Home's Router chat: a reply relayed from a platform as the Agent's is a se
   debug_assert(host.respond("POST", "/v1/comma/groups/g_p/assistant-chat", 200, "{\"group_id\":\"g_p\",\"id\":\"r_home\",\"title\":\"Comma\",\"status\":\"active\",\"kind\":\"user_chat\"}"), "Home's chat")
   settle()
   let rows = "{\"data\":[{\"message_id\":\"forwarded\",\"seq\":1,\"kind\":\"message\",\"actor_type\":\"user\",\"created_at\":1720000001,\"content\":[{\"type\":\"text\",\"text\":\"Forwarded answer\"}],\"platform_message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Forwarded answer\"}]}}]}"
-  debug_assert(host.respond("GET", "/v1/comma/groups/g_p/conversations/r_home/messages", 200, rows), "history")
+  debug_assert(home_history(host, "g_p", "r_home", rows), "history")
   settle()
   debug_assert(host.has_request("POST", "/v1/comma/groups/g_p/conversations/r_home/suggestions?locale=en&message_id=forwarded"), "asked for the relayed reply's follow-ups")
 }
@@ -262,7 +262,7 @@ test "Inbox: an open Task's read that comes back older than the list keeps the l
   // (t1 open: its history read, its conversation's read still under way)
   b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t1"))))
   settle()
-  debug_assert(host.respond("GET", g + "/conversations/t1/messages", 200, "{\"data\":[{\"message_id\":\"m1\",\"seq\":1,\"kind\":\"message\",\"actor_type\":\"agent\",\"agent_id\":\"ag_1\",\"created_at\":1720000000,\"content\":[{\"type\":\"text\",\"text\":\"Working.\"}]}]}"), "t1's history")
+  debug_assert(host.answer_detail("g_p", "t1", "{\"data\":[{\"message_id\":\"m1\",\"seq\":1,\"kind\":\"message\",\"actor_type\":\"agent\",\"agent_id\":\"ag_1\",\"created_at\":1720000000,\"content\":[{\"type\":\"text\",\"text\":\"Working.\"}]}]}"), "t1's history")
   settle()
   debug_assert(host.has_request("GET", g + "/conversations/t1?message_limit"), "t1's conversation asked for")
   // (the list moves to 200 first)
@@ -313,7 +313,7 @@ test "Inbox: a Task read again while a read of it is under way is read once more
   // (t1 open: its history read, its conversation's read still under way)
   b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t1"))))
   settle()
-  debug_assert(host.respond("GET", g + "/conversations/t1/messages", 200, "{\"data\":[{\"message_id\":\"m1\",\"seq\":1,\"kind\":\"message\",\"actor_type\":\"agent\",\"agent_id\":\"ag_1\",\"created_at\":1720000000,\"content\":[{\"type\":\"text\",\"text\":\"Working.\"}]}]}"), "t1's history")
+  debug_assert(host.answer_detail("g_p", "t1", "{\"data\":[{\"message_id\":\"m1\",\"seq\":1,\"kind\":\"message\",\"actor_type\":\"agent\",\"agent_id\":\"ag_1\",\"created_at\":1720000000,\"content\":[{\"type\":\"text\",\"text\":\"Working.\"}]}]}"), "t1's history")
   settle()
   debug_assert(host.has_request("GET", g + "/conversations/t1?message_limit"), "t1's conversation asked for")
   debug_assert(host.respond("GET", g + "/conversations/t1?message_limit", 200, row("t1", "active", 100)), "first read at 100")
@@ -370,7 +370,7 @@ test "Inbox: a label change's answer is no read of the Task: its dot stays until
   // (t1 open: its history read, its conversation's read still under way)
   b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t1"))))
   settle()
-  debug_assert(host.respond("GET", g + "/conversations/t1/messages", 200, "{\"data\":[{\"message_id\":\"m1\",\"seq\":1,\"kind\":\"message\",\"actor_type\":\"agent\",\"agent_id\":\"ag_1\",\"created_at\":1720000000,\"content\":[{\"type\":\"text\",\"text\":\"Working.\"}]}]}"), "t1's history")
+  debug_assert(host.answer_detail("g_p", "t1", "{\"data\":[{\"message_id\":\"m1\",\"seq\":1,\"kind\":\"message\",\"actor_type\":\"agent\",\"agent_id\":\"ag_1\",\"created_at\":1720000000,\"content\":[{\"type\":\"text\",\"text\":\"Working.\"}]}]}"), "t1's history")
   settle()
   debug_assert(host.has_request("GET", g + "/conversations/t1?message_limit"), "t1's conversation asked for")
   debug_assert(host.respond("GET", g + "/conversations/t1?message_limit", 200, row("t1", "active", 100)), "first read at 100")
@@ -426,7 +426,7 @@ test "Inbox: reads asked in a burst while one fails are one more read, and its d
   // (t1 open: its history read, its conversation's read still under way)
   b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t1"))))
   settle()
-  debug_assert(host.respond("GET", g + "/conversations/t1/messages", 200, "{\"data\":[{\"message_id\":\"m1\",\"seq\":1,\"kind\":\"message\",\"actor_type\":\"agent\",\"agent_id\":\"ag_1\",\"created_at\":1720000000,\"content\":[{\"type\":\"text\",\"text\":\"Working.\"}]}]}"), "t1's history")
+  debug_assert(host.answer_detail("g_p", "t1", "{\"data\":[{\"message_id\":\"m1\",\"seq\":1,\"kind\":\"message\",\"actor_type\":\"agent\",\"agent_id\":\"ag_1\",\"created_at\":1720000000,\"content\":[{\"type\":\"text\",\"text\":\"Working.\"}]}]}"), "t1's history")
   settle()
   debug_assert(host.has_request("GET", g + "/conversations/t1?message_limit"), "t1's conversation asked for")
   debug_assert(host.respond("GET", g + "/conversations/t1?message_limit", 200, row("t1", "active", 100)), "first read at 100")

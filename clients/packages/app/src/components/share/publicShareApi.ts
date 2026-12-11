@@ -75,7 +75,6 @@ const pageSchema = z
   .strip();
 
 export type PublicShareArtifact = z.output<typeof artifactSchema>;
-export type PublicShareBlock = z.output<typeof blockSchema>;
 export type PublicShareMessage = z.output<typeof messageSchema>;
 export type PublicShareSummary = z.output<typeof summarySchema>;
 export type PublicSharePage = z.output<typeof pageSchema>;

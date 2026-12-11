@@ -1,0 +1,150 @@
+{
+  "owner": {
+    "id": "usr_replay_owner",
+    "workspace_id": "wsp_replay",
+    "slack": {"user": "UOWNER01", "team": "TACME001"},
+    "github": {"user": "1001"}
+  },
+  "now": "2026-12-10T10:00:00Z",
+  "scenarios": [
+    {
+      "name": "golden_slack_goal_github_narrows_a_plus_b_to_a",
+      "anchor": "https://acme.slack.com/archives/C0FEATURE1/p1796900000000100",
+      "objects": {
+        "slack:acme/C0FEATURE1/1796900000.000100": {
+          "title": "Invoice bulk export",
+          "complete": true,
+          "messages": [
+            {"id": "1796900000.000100", "ts": "1796900000.000100", "author_id": "UPM00001", "text": "Goal: invoice bulk export. A) CSV export, B) scheduled email delivery. <@UOWNER01> can you own this? Tracking in https://github.com/acme/billing/issues/42"},
+            {"id": "1796900060.000200", "ts": "1796900060.000200", "author_id": "UOWNER01", "text": "Yes, I will take it."},
+            {"id": "1796900061.000300", "ts": "1796900061.000300", "author_id": "BUNFURL1", "bot": true, "text": "acme/billing#42 Invoice bulk export"}
+          ]
+        },
+        "github:acme/billing/issues/42": {
+          "title": "Invoice bulk export",
+          "complete": true,
+          "state": "open",
+          "messages": [
+            {"id": "issue-42", "author_id": "2002", "text": "Bulk export: A) CSV export, B) scheduled email delivery. Discussion: https://acme.slack.com/archives/C0FEATURE1/p1796900000000100"},
+            {"id": "9001", "author_id": "2002", "text": "Decision: this release ships only A, the CSV export. B, scheduled email delivery, moves to next quarter."}
+          ]
+        }
+      },
+      "decide": {"pregate": {"choice": "escalate", "bp": 6000}, "evaluate": {"r": 9300, "t": 7000}},
+      "prd": {
+        "title": "Invoice bulk export: CSV",
+        "abstain": false,
+        "verbatim_facts": [
+          {"text": "The goal is invoice bulk export with A) CSV export and B) scheduled email delivery.", "cites": ["root#1796900000.000100", "e1#issue-42"]},
+          {"text": "The owner took the work.", "cites": ["root#1796900060.000200"]}
+        ],
+        "agreed_scope": [
+          {"text": "This release ships A: CSV export of invoices.", "cites": ["e1#9001"]}
+        ],
+        "deferred": [
+          {"text": "B: scheduled email delivery moves to next quarter.", "cites": ["e1#9001"]}
+        ],
+        "open_questions": [
+          {"text": "Which invoice fields and size limits the CSV export covers.", "cites": []}
+        ]
+      },
+      "expect": {
+        "lane": "R",
+        "draft": true,
+        "draft_includes": ["CSV export", "root#1796900000.000100", "e1#9001", "https://acme.slack.com/archives/C0FEATURE1/p1796900060000200?thread_ts=1796900000.000100", "https://github.com/acme/billing/issues/42#issuecomment-9001"],
+        "deferred_includes": ["scheduled email delivery"],
+        "scope_excludes": ["scheduled email delivery"],
+        "unread_edges": 0
+      }
+    },
+    {
+      "name": "counter_homonymous_request_stays_separate",
+      "anchor": "https://acme.slack.com/archives/C0REPORTS2/p1796950000000200",
+      "objects": {
+        "slack:acme/C0REPORTS2/1796950000.000200": {
+          "title": "Analytics export",
+          "complete": true,
+          "messages": [
+            {"id": "1796950000.000200", "ts": "1796950000.000200", "author_id": "UANA0001", "text": "Bulk export for the analytics dashboard: CSV export of charts. <@UOWNER01> could you look?"},
+            {"id": "1796950100.000300", "ts": "1796950100.000300", "author_id": "UOWNER01", "text": "Sure, chart CSV only."}
+          ]
+        }
+      },
+      "decide": {"pregate": {"choice": "escalate", "bp": 6000}, "evaluate": {"r": 9000, "t": 6000}},
+      "prd": {
+        "title": "Analytics chart CSV export",
+        "abstain": false,
+        "verbatim_facts": [{"text": "The analytics dashboard needs CSV export of charts.", "cites": ["root#1796950000.000200"]}],
+        "agreed_scope": [{"text": "Chart CSV export only.", "cites": ["root#1796950100.000300"]}],
+        "deferred": [],
+        "open_questions": []
+      },
+      "expect": {
+        "lane": "R",
+        "draft": true,
+        "draft_excludes": ["invoice", "scheduled email delivery"],
+        "other_anchor": "https://acme.slack.com/archives/C0FEATURE1/p1796900000000100"
+      }
+    },
+    {
+      "name": "counter_bystander_discussion_drafts_nothing",
+      "anchor": "https://acme.slack.com/archives/C0GENERAL3/p1796960000000300",
+      "objects": {
+        "slack:acme/C0GENERAL3/1796960000.000300": {
+          "title": "Onboarding flow",
+          "complete": true,
+          "messages": [
+            {"id": "1796960000.000300", "ts": "1796960000.000300", "author_id": "UDES0001", "text": "Proposal: redo the onboarding flow with three steps."},
+            {"id": "1796960050.000400", "ts": "1796960050.000400", "author_id": "UENG0002", "text": "I can take it next sprint."}
+          ]
+        }
+      },
+      "decide": {"pregate": {"choice": "escalate", "bp": 6000}, "evaluate": {"r": 9000, "t": 6500}},
+      "prd": {"title": "x", "abstain": false, "verbatim_facts": [], "agreed_scope": [{"text": "x", "cites": ["root#1796960000.000300"]}], "deferred": [], "open_questions": []},
+      "expect": {"lane": "abstain", "draft": false}
+    },
+    {
+      "name": "counter_owner_defers_withdraws_draft",
+      "anchor": "https://acme.slack.com/archives/C0FEATURE1/p1796900000000100",
+      "objects": {
+        "slack:acme/C0FEATURE1/1796900000.000100": {
+          "title": "Invoice bulk export",
+          "complete": true,
+          "messages": [
+            {"id": "1796900000.000100", "ts": "1796900000.000100", "author_id": "UPM00001", "text": "Goal: invoice bulk export. A) CSV export, B) scheduled email delivery. <@UOWNER01> can you own this? Tracking in https://github.com/acme/billing/issues/42"},
+            {"id": "1796900060.000200", "ts": "1796900060.000200", "author_id": "UOWNER01", "text": "Yes, I will take it."},
+            {"id": "1796903600.000500", "ts": "1796903600.000500", "author_id": "UOWNER01", "text": "Update after the pricing review: let us hold off on this whole export until next quarter."}
+          ]
+        },
+        "github:acme/billing/issues/42": {
+          "title": "Invoice bulk export",
+          "complete": true,
+          "messages": [
+            {"id": "issue-42", "author_id": "2002", "text": "Bulk export: A) CSV export, B) scheduled email delivery. Discussion: https://acme.slack.com/archives/C0FEATURE1/p1796900000000100"},
+            {"id": "9001", "author_id": "2002", "text": "Decision: this release ships only A, the CSV export. B, scheduled email delivery, moves to next quarter."}
+          ]
+        }
+      },
+      "decide": {"pregate": {"choice": "escalate", "bp": 6000}, "evaluate": {"r": 1200, "t": 800}},
+      "prd": {"title": "x", "abstain": true, "verbatim_facts": [], "agreed_scope": [], "deferred": [], "open_questions": []},
+      "expect": {"lane": "abstain", "draft": false}
+    },
+    {
+      "name": "counter_unreadable_linked_spec_abstains",
+      "anchor": "https://acme.slack.com/archives/C0FEATURE4/p1796970000000400",
+      "objects": {
+        "slack:acme/C0FEATURE4/1796970000.000400": {
+          "title": "Usage alerts",
+          "complete": true,
+          "messages": [
+            {"id": "1796970000.000400", "ts": "1796970000.000400", "author_id": "UPM00001", "text": "<@UOWNER01> usage alerts: the final scope is in the spec https://www.notion.so/acme/Usage-alerts-0123456789abcdef0123456789abcdef"},
+            {"id": "1796970030.000500", "ts": "1796970030.000500", "author_id": "UOWNER01", "text": "Got it, I will follow the spec."}
+          ]
+        }
+      },
+      "decide": {"pregate": {"choice": "escalate", "bp": 6000}, "evaluate": {"r": 9100, "t": 6000}},
+      "prd": {"title": "Usage alerts", "abstain": true, "verbatim_facts": [], "agreed_scope": [], "deferred": [], "open_questions": [{"text": "The scope is in an unread spec.", "cites": []}]},
+      "expect": {"lane": "R_failed:abstain", "draft": false, "unread_edges": 1}
+    }
+  ]
+}

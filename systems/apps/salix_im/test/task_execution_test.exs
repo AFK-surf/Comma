@@ -242,13 +242,14 @@ defmodule SalixIM.TaskExecutionTest do
     old_feishu_api = SystemsRuntime.get_env(:salix_im, :feishu_api_base_url)
     old_lark_api = SystemsRuntime.get_env(:salix_im, :lark_api_base_url)
 
-    port =
-      SalixIM.TestSupport.BanditServer.start!(fn p -> {Bandit, plug: TelegramAPI, port: p} end)
+    base_url = SalixIM.TestSupport.BanditServer.serve_shared_plug!(TelegramAPI)
+    SalixIM.Provider.Feishu.API.reset_token_cache()
+    SalixIM.Provider.Lark.API.reset_token_cache()
 
-    SystemsRuntime.put_env(:salix_im, :telegram_api_base_url, "http://127.0.0.1:#{port}")
-    SystemsRuntime.put_env(:salix_im, :slack_api_base_url, "http://127.0.0.1:#{port}/api")
-    SystemsRuntime.put_env(:salix_im, :feishu_api_base_url, "http://127.0.0.1:#{port}/open-apis")
-    SystemsRuntime.put_env(:salix_im, :lark_api_base_url, "http://127.0.0.1:#{port}/lark-apis")
+    SystemsRuntime.put_env(:salix_im, :telegram_api_base_url, base_url)
+    SystemsRuntime.put_env(:salix_im, :slack_api_base_url, "#{base_url}/api")
+    SystemsRuntime.put_env(:salix_im, :feishu_api_base_url, "#{base_url}/open-apis")
+    SystemsRuntime.put_env(:salix_im, :lark_api_base_url, "#{base_url}/lark-apis")
 
     on_exit(fn ->
       SalixIM.TestSupport.Fleet.stop_all!()

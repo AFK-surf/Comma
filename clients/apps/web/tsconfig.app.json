@@ -15,7 +15,6 @@
       "@comma/core-client": ["../../packages/core-client/src/index.tsx"],
       "@comma/i18n": ["../../packages/i18n/src/index.ts"],
       "@comma/i18n/react": ["../../packages/i18n/src/react.tsx"],
-      "@comma/layout-inspector": ["../../packages/layout-inspector/src/index.ts"],
       "@comma/native-bridge": ["../../packages/native-bridge/src/index.ts"],
       "@comma/session-contract": ["../../packages/session-contract/src/index.ts"],
       "@comma/ui": ["../../packages/ui/src/index.ts"],
@@ -65,9 +64,6 @@
     },
     {
       "path": "../../packages/i18n"
-    },
-    {
-      "path": "../../packages/layout-inspector"
     },
     {
       "path": "../../packages/native-bridge"

@@ -1,0 +1,905 @@
+// A conversation's read as Electron's channel reads it (`clients/packages/core/src/chat/model/conversationChannel.ts`
+// `connect`, `pollOnce`, `pollDetail`, `streamTaskInvalidations`, `handlePollError`): one sequential loop a chat, in
+// one phase at a time, each phase owning the one thing it waits on:
+//
+// - Stopped: nothing (closed, or a refusal that stands).
+// - Reading: its detail read (`detail_req`): GET the conversation, after the newest range read, with its etag.
+// - Following: its stream (`stream_id`): Home's `/events`, a joined Task's member stream (its list events).
+// - Waiting: its timer (`wait_timer`): a backoff, or the wait before a user chat's stream opens again.
+//
+// Every input goes through `read_step`-like entries here: an answer, a stream's frame or end, a timer is taken only
+// when it is what the phase owns (the lease's generation, the chat's round, the handle); leaving a phase gives up what
+// it owned first (`cancel_request`, the stream fenced then closed, the timer cancelled). Commands (open, close,
+// refresh, a restart) are routed by the chat and its round, not by a handle. Filling a gap and reading older pages
+// are chains of their own (`fill_gaps`, `load_older`), bound to the round, not to the phase.
+
+import "comma_protocol"
+import "json"
+
+///|
+/// Where a chat's read stands (see the file's head).
+#derive(Eq)
+pub enum ReadPhase {
+  Stopped
+  Reading
+  Following
+  Waiting
+}
+
+///|
+/// What wakes a chat's loop (conversationChannel.ts `ConnectionInput`): `now` reads at once if it waits; `refresh`
+/// also reads a Task's detail again; `kick` and `restart` end the read under way and read again.
+#derive(Eq)
+pub enum ReadWake {
+  WakeNow
+  WakeRefresh
+  WakeKick
+  WakeRestart
+}
+
+// (the wait after a stream's clean end: soon while a reply is awaited or a send is under way, conversationChannel.ts
+// `HOT_STREAM_RECONNECT_MS`, `WARM_STREAM_RECONNECT_MS`)
+let HOT_STREAM_RECONNECT_MS : Int64 = 250L
+let WARM_STREAM_RECONNECT_MS : Int64 = 3000L
+let INITIAL_BACKOFF_MS : Int64 = 1000L
+let MAX_BACKOFF_MS : Int64 = 15000L
+// (a backoff this long, the conversation held: what shows may be out of date, `STALE_WARNING_BACKOFF_MS`)
+let STALE_WARNING_BACKOFF_MS : Int64 = 8000L
+// (a reply awaited this long is no longer one: `AWAITING_TIMEOUT_MS`)
+pub let AWAITING_TIMEOUT_MS : Int64 = 150000L
+
+// (`jitterMs`: up to 249 ms more)
+fn Core::read_jitter(self : Core) -> Int64 {
+  (self.next_random() & 0x7FFFFFFFL) % 250L
+}
+
+// How the chat is followed: "events" (a user chat: Home's), "task" (a Task: its detail, then its list events), ""
+// not known yet (its detail first, `transportMode: "unknown"`).
+fn Core::read_mode(self : Core, c : ChatState) -> String {
+  if c.kind == "user_chat" || c.kind == "agent_task" {
+    return if c.kind == "user_chat" { "events" } else { "task" }
+  }
+  match self.live.home.status {
+    HomeStatus::Ready(id) if id == c.conversation_id => return "events"
+    _ => ()
+  }
+  if self.joined_task(c.group_id, c.conversation_id) {
+    return "task"
+  }
+  for t in self.tasks.items {
+    if t.id == c.conversation_id {
+      return "task"
+    }
+  }
+  ""
+}
+
+// --- Leaving a phase ---------------------------------------------------------------------------------------------
+
+// The phase given up: what it owned ended (its request cancelled, its stream fenced then closed, its timer cancelled).
+fn Core::read_leave(self : Core, c : ChatState) -> Unit {
+  if c.detail_req >= 0 {
+    self.cancel_request(c.detail_req)
+    c.detail_req = -1
+  }
+  match c.stream_id {
+    Some(id) => {
+      // (fenced first: frames of it still buffered are an old incarnation's)
+      c.incarnation = c.incarnation + 1
+      self.emit(Effect::CloseStream(id))
+      self.chat_streams.remove(id)
+      c.stream_id = None
+    }
+    None => ()
+  }
+  if c.wait_timer >= 0 {
+    self.cancel_timer(c.wait_timer)
+    c.wait_timer = -1
+  }
+  c.phase = ReadPhase::Stopped
+}
+
+// --- Entering a phase --------------------------------------------------------------------------------------------
+
+// One round of the loop (`pollOnce`): a Task's, or an unknown conversation's, detail first when it is to be read;
+// else its stream.
+fn Core::read_poll(self : Core, c : ChatState) -> Unit {
+  self.read_leave(c)
+  let held = chat_held(c)
+  // (a round begins: what was out of date is read again, said again only if it fails again; an empty read's doubt
+  // stays until a read that is one, `pollOnce`)
+  if c.sync_warning == "stale" {
+    c.sync_warning = ""
+  }
+  if !held || c.stopped || self.lease().is_none() || comma_protocol::is_station_hosted_task_id(c.conversation_id) {
+    return
+  }
+  let mode = self.read_mode(c)
+  if mode != "events" && (mode == "" || c.refresh_needed) {
+    self.read_detail(c)
+  } else {
+    self.read_follow(c)
+  }
+}
+
+fn Core::read_detail(self : Core, c : ChatState) -> Unit {
+  let path = self.chat_path(c.group_id, c.conversation_id, comma_protocol::conversation_detail_path(c.group_id, c.conversation_id, cov_tail_end(c.coverage)))
+  let headers = if c.etag != "" && self.read_mode(c) == "task" { [("if-none-match", c.etag)] } else { [] }
+  match self.api_request("GET", path, None, Pending::Detail(self.lease_gen(), c.conversation_id, c.detail_round), headers~) {
+    Some(id) => {
+      c.detail_req = id
+      c.phase = ReadPhase::Reading
+    }
+    None => ()
+  }
+}
+
+// Its stream: a user chat's `/events` on from the newest range read; a Task's list events said for it, a joined one's
+// on its member stream, one of the account's own on its Group's (chat/http.ts `streamConversationListEvents`: `/events`
+// is a user chat's alone, comma/conversations.ex `ensure_events_kind`).
+fn Core::read_follow(self : Core, c : ChatState) -> Unit {
+  let path = if self.read_mode(c) == "task" {
+    if self.joined_task(c.group_id, c.conversation_id) {
+      comma_protocol::task_member_events_path(c.group_id, c.conversation_id)
+    } else {
+      comma_protocol::task_events_path(c.group_id, c.conversation_id)
+    }
+  } else {
+    self.chat_path(c.group_id, c.conversation_id, comma_protocol::conversation_events_path(c.group_id, c.conversation_id, cov_tail_end(c.coverage)))
+  }
+  match self.open_stream(path) {
+    Some(id) => {
+      c.incarnation = c.incarnation + 1
+      c.presentation = comma_protocol::begin_draft_stream(c.presentation, c.incarnation)
+      c.stream_id = Some(id)
+      c.stream_reader = comma_protocol::SseReader::new()
+      c.stream_status = 0
+      self.chat_streams.set(id, c.conversation_id)
+      c.phase = ReadPhase::Following
+    }
+    None => ()
+  }
+}
+
+fn Core::read_wait(self : Core, c : ChatState, ms : Int64) -> Unit {
+  self.read_leave(c)
+  c.wait_timer = self.set_timer(Timer::ChatWait(c.conversation_id, c.detail_round), ms)
+  c.phase = ReadPhase::Waiting
+}
+
+// A round ended (its stream's end, its refusal): the next one now when a restart or a refresh came during it, else
+// after `delay` (`connect`: `refreshAfter || restartAfter ? 0 : outcome`).
+fn Core::read_next(self : Core, c : ChatState, delay : Int64) -> Unit {
+  if c.restart_after || c.refresh_after {
+    if c.refresh_after && self.read_mode(c) == "task" {
+      c.refresh_needed = true
+    }
+    c.restart_after = false
+    c.refresh_after = false
+    self.read_poll(c)
+  } else if delay <= 0L {
+    self.read_poll(c)
+  } else {
+    self.read_wait(c, delay)
+  }
+}
+
+// --- Commands ----------------------------------------------------------------------------------------------------
+
+// Opened (`start`): a loop already running is left as it is; a Task's detail is to be read.
+fn Core::read_open(self : Core, c : ChatState) -> Unit {
+  if c.phase != ReadPhase::Stopped {
+    return
+  }
+  c.refresh_needed = true
+  // (`start`: a conversation not held yet is connecting, or reconnecting after a backoff, :718-726)
+  if !c.history_known {
+    c.connection = if c.backoff_ms > 0L { "reconnecting" } else { "connecting" }
+  }
+  self.read_poll(c)
+}
+
+// Closed, or its session ended (`stop`): what the phase owned and the round's chains end; the list's version is
+// forgotten and its detail is to be read again; its etag and the ranges read are kept.
+fn Core::read_close(self : Core, c : ChatState) -> Unit {
+  self.read_leave(c)
+  if c.gap_req >= 0 {
+    self.cancel_request(c.gap_req)
+    c.gap_req = -1
+  }
+  if c.older_req >= 0 {
+    self.cancel_request(c.older_req)
+    c.older_req = -1
+  }
+  c.filling = false
+  c.loading_older = false
+  c.list_version = ""
+  c.refresh_needed = true
+  c.refresh_after = false
+  c.restart_after = false
+  c.refused_once = false
+  c.live = false
+  c.connection = "idle"
+  // (let go: what it showed of its Task goes with it, the run it confirmed stays remembered)
+  if c.release_timer >= 0 {
+    self.cancel_timer(c.release_timer)
+    c.release_timer = -1
+  }
+  self.set_shown(c, task_shown_none)
+  c.detail_round = c.detail_round + 1
+}
+
+///|
+/// Wakes chat `conv`'s loop (see `ReadWake`).
+pub fn Core::read_wake(self : Core, conv : String, w : ReadWake) -> Unit {
+  match self.chats.get(conv) {
+    Some(c) => self.read_wake_chat(c, w)
+    None => ()
+  }
+}
+
+fn Core::read_wake_chat(self : Core, c : ChatState, w : ReadWake) -> Unit {
+  let task = self.read_mode(c) == "task"
+  match c.phase {
+    ReadPhase::Stopped => ()
+    // (waiting: now, refresh and kick end the wait; a restart is kept for the round after it)
+    ReadPhase::Waiting =>
+      match w {
+        ReadWake::WakeRestart => c.restart_after = true
+        _ => {
+          if w == ReadWake::WakeRefresh && task {
+            c.refresh_needed = true
+          }
+          self.read_poll(c)
+        }
+      }
+    // (a round under way: now changes nothing; a refresh ends a Task's round, else waits for its end; kick and
+    // restart end it, what came with them kept)
+    ReadPhase::Reading | ReadPhase::Following =>
+      match w {
+        ReadWake::WakeNow => ()
+        ReadWake::WakeRefresh =>
+          if task {
+            c.refresh_needed = true
+            self.read_poll(c)
+          } else {
+            c.refresh_after = true
+          }
+        _ => {
+          if c.refresh_after && task {
+            c.refresh_needed = true
+          }
+          c.refresh_after = false
+          self.read_poll(c)
+        }
+      }
+  }
+}
+
+///|
+/// A Task of the account's changed by what was done here (a send taken, a command's answer or refusal, a card's
+/// answer the server no longer waits for: conversationChannel.ts `sendMessage`, `applyTaskCommand`): its detail is
+/// read again; a success starts from no etag.
+pub fn Core::task_changed_here(self : Core, conv : String, ok : Bool) -> Unit {
+  match self.chats.get(conv) {
+    Some(c) =>
+      if self.read_mode(c) == "task" {
+        if ok {
+          c.etag = ""
+        }
+        c.refresh_needed = true
+        self.read_wake_chat(c, ReadWake::WakeKick)
+      }
+    None => ()
+  }
+}
+
+// --- The detail's answer -----------------------------------------------------------------------------------------
+
+fn Core::on_detail(self : Core, gen : Int, conv : String, round : Int, req : Int, r : HttpResult, timed_out : Bool) -> Unit {
+  let c = match self.chats.get(conv) {
+    Some(c) => c
+    None => return
+  }
+  // (only the read the phase owns)
+  if gen != self.lease_gen() || round != c.detail_round || c.phase != ReadPhase::Reading || c.detail_req != req {
+    return
+  }
+  c.detail_req = -1
+  match r {
+    // (unchanged since the etag it was asked with: what is held stays; a Task follows its list events, a conversation
+    // not known yet is a user chat's)
+    HttpResult::Answered(304, _, _) => {
+      if self.read_mode(c) == "task" {
+        c.refresh_needed = false
+      }
+      c.live = true
+      c.connection = "live"
+      c.backoff_ms = 0L
+      self.read_follow(c)
+    }
+    HttpResult::Answered(status, headers, _) if status >= 200 && status < 300 => {
+      let mut etag = ""
+      for h in headers {
+        if comma_protocol::ascii_lower(h.0) == "etag" {
+          etag = h.1
+        }
+      }
+      self.on_product(gen, r, timed_out, fn(v : json::Json) { self.took_detail(c, v, etag) }, fn(e : comma_protocol::ApiError) { self.read_failed(c, e) })
+    }
+    _ => self.on_product(gen, r, timed_out, fn(_v : json::Json) { () }, fn(e : comma_protocol::ApiError) { self.read_failed(c, e) })
+  }
+  self.ver_chats = self.ver_chats + 1
+}
+
+fn Core::took_detail(self : Core, c : ChatState, v : json::Json, etag : String) -> Unit {
+  match comma_protocol::decode_conversation(v, "$") {
+    // (another conversation's answer, or one that does not read: no answer of this one's; its etag not taken)
+    Ok(conversation) if conversation.id != c.conversation_id || conversation.group_id != c.group_id =>
+      self.read_failed(c, comma_protocol::ApiError::{ code: "bad_response", message: "another conversation", status: None })
+    Err(e) => self.read_failed(c, comma_protocol::ApiError::{ code: "bad_response", message: e.to_string(), status: None })
+    Ok(conversation) => {
+      // (what it says first, then its messages, then its etag)
+      c.title = conversation.title
+      c.kind = conversation.kind
+      c.conv_status = conversation.status
+      c.activity_status = conversation.activity_status.unwrap_or("")
+      c.conv_updated = conversation.updated_at.unwrap_or(c.conv_updated)
+      // (a coding Task's detail carries its run: shown with the transcript, before the stream's first frame)
+      self.took_shown_run(c, comma_protocol::conversation_run(v))
+      match conversation.messages {
+        Some(ms) => {
+          self.merge_canonical(c, ms, resumed=conversation.after_seq.is_some())
+          self.note_awaiting(c)
+          self.keep_chat(c)
+          self.keep_sends(c)
+          self.release_held()
+          self.advance_restored_sends(c)
+        }
+        None => ()
+      }
+      c.history_known = true
+      c.error = None
+      c.live = true
+      c.connection = "live"
+      c.backoff_ms = 0L
+      if conversation.kind == "agent_task" {
+        if etag != "" {
+          c.etag = etag
+        }
+        c.refresh_needed = false
+      }
+      self.read_follow(c)
+    }
+  }
+}
+
+// --- Refusals and failures (`handlePollError`, `classifyError`) --------------------------------------------------
+
+// A round's read or stream refused or failed: refused (403, 404) where the conversation is held, read again once after
+// a breath (its detail to be read); refused otherwise, or again, it stands: the loop stops; the session's own refusals
+// (401, a 409 saying the lease moved on) are the session's: the loop stops; anything else, another 409 too, is the network: again after a wait that doubles from 1 s to 15 s,
+// what is held kept, said out of date from 8 s.
+fn Core::read_failed(self : Core, c : ChatState, e : comma_protocol::ApiError) -> Unit {
+  self.read_leave(c)
+  match e.status {
+    Some(403) | Some(404) =>
+      if c.history_known && !c.refused_once {
+        c.refused_once = true
+        c.refresh_needed = true
+        c.backoff_ms = INITIAL_BACKOFF_MS
+        c.connection = "reconnecting"
+        self.read_next(c, INITIAL_BACKOFF_MS + self.read_jitter())
+      } else {
+        // (a refusal that stands: what it showed of its Task is no longer so, the page shows it cleared)
+        c.refused_once = false
+        c.error = Some(e.code)
+        c.connection = "paused"
+        self.set_shown(c, task_shown_none)
+      }
+    // (the session's own refusals: unauthorized, or the lease moved on (`session_changed`,
+    // `session_product_lease_unavailable`): the session takes them and the read ends with its lease; any other 409 is
+    // the network's, `classifyError`)
+    Some(401) => {
+      c.error = Some(e.code)
+      c.connection = "paused"
+      self.set_shown(c, task_shown_none)
+    }
+    Some(409) if e.code == "session_changed" || e.code == "session_product_lease_unavailable" => {
+      c.error = Some(e.code)
+      c.connection = "paused"
+    }
+    _ => {
+      c.error = Some(e.code)
+      let next = if c.backoff_ms > 0L { c.backoff_ms * 2L } else { INITIAL_BACKOFF_MS }
+      c.backoff_ms = if next > MAX_BACKOFF_MS { MAX_BACKOFF_MS } else { next }
+      c.connection = "reconnecting"
+      if c.history_known && c.backoff_ms >= STALE_WARNING_BACKOFF_MS {
+        c.sync_warning = "stale"
+      } else if c.sync_warning == "stale" {
+        c.sync_warning = ""
+      }
+      self.read_next(c, c.backoff_ms + self.read_jitter())
+    }
+  }
+  self.ver_chats = self.ver_chats + 1
+}
+
+fn Core::on_chat_wait(self : Core, conv : String, round : Int, timer : Int) -> Unit {
+  match self.chats.get(conv) {
+    Some(c) =>
+      if round == c.detail_round && c.phase == ReadPhase::Waiting && c.wait_timer == timer {
+        c.wait_timer = -1
+        c.phase = ReadPhase::Stopped
+        self.read_poll(c)
+      }
+    None => ()
+  }
+}
+
+// --- The stream --------------------------------------------------------------------------------------------------
+
+// Its stream answered: refused, as a failed read; 2xx changes nothing yet (a frame says it is live).
+fn Core::read_stream_opened(self : Core, c : ChatState, id : Int, status : Int, body : Bytes) -> Unit {
+  if c.phase != ReadPhase::Following || c.stream_id != Some(id) {
+    return
+  }
+  c.stream_status = status
+  if status >= 200 && status < 300 {
+    return
+  }
+  let parsed = comma_protocol::parse_body(body)
+  match comma_protocol::session_refusal(status, parsed) {
+    comma_protocol::SessionRefusal::Unauthorized => {
+      self.read_leave(c)
+      self.product_unauthorized()
+    }
+    comma_protocol::SessionRefusal::SessionChanged => {
+      self.read_leave(c)
+      self.product_session_changed()
+    }
+    comma_protocol::SessionRefusal::NotSession => self.read_failed(c, comma_protocol::api_refusal("GET", "", status, parsed))
+  }
+  self.ver_chats = self.ver_chats + 1
+}
+
+// A frame of its stream is taken: the read is live, the backoff over (`setState({ connection: "live", lastBackoffMs: 0 })`).
+fn Core::read_frame_taken(_self : Core, c : ChatState) -> Unit {
+  c.live = true
+  c.connection = "live"
+  c.backoff_ms = 0L
+}
+
+// Its stream ended: cleanly, the round succeeded (its grace taken back) and the next opens at once for a Task, else
+// soon while a reply is awaited or a send is under way, else in 3 s (`nextStreamDelay`); failed, as the network.
+fn Core::read_stream_ended(self : Core, c : ChatState, id : Int, reason : Option[String]) -> Unit {
+  if c.phase != ReadPhase::Following || c.stream_id != Some(id) {
+    return
+  }
+  self.chat_streams.remove(id)
+  c.stream_id = None
+  c.stream_reader.finish()
+  c.phase = ReadPhase::Stopped
+  match reason {
+    None => {
+      c.refused_once = false
+      let delay = if self.read_mode(c) == "task" {
+        0L
+      } else if self.reply_awaited(c) || sending(c) {
+        HOT_STREAM_RECONNECT_MS
+      } else {
+        WARM_STREAM_RECONNECT_MS
+      }
+      self.read_next(c, delay)
+    }
+    Some(r) => self.read_failed(c, comma_protocol::ApiError::{ code: "network: " + r, message: r, status: None })
+  }
+  self.ver_chats = self.ver_chats + 1
+}
+
+// A Task's list event on its stream: a version not seen in this round, of its Group, says it changed: its detail is
+// read again (`streamTaskInvalidations`: `taskDetailRefreshNeeded`, `restartCurrentStream`).
+fn Core::read_task_event(self : Core, c : ChatState, e : comma_protocol::SseEvent) -> Unit {
+  if e.event == Some("task_participant_statuses") {
+    self.member_statuses(c, e.value)
+    return
+  }
+  match comma_protocol::decode_list_event(e.value, "$") {
+    Ok(comma_protocol::ConversationListEvent::Invalidated(group, version)) | Ok(comma_protocol::ConversationListEvent::ResyncRequired(group, version)) => {
+      self.read_frame_taken(c)
+      if group == c.group_id && version != c.list_version {
+        c.list_version = version
+        c.refresh_needed = true
+        self.read_wake_chat(c, ReadWake::WakeRestart)
+      }
+    }
+    _ => ()
+  }
+}
+
+// --- What the open conversation shows of its Task (conversationChannel.ts state: `participantStatuses`,
+// `boundWorker`, `workerSessions`, `taskRun`) ----------------------------------------------------------------------
+
+///|
+/// What a conversation shows of its Task: its line (from its participants, ActivityLine.tsx `taskPresentations`), its
+/// participants, its bound Worker ("" none), its Worker sessions and where it runs. Its conversation's alone: made
+/// empty with the conversation (its run the one remembered for it), its run set by its detail, the whole of it
+/// replaced by each snapshot its stream says of it, cleared when the conversation is let go or its read refused for
+/// good; the Tasks stream and the Worker feeds keep their own word apart (the list's store, task-workers.ts).
+#derive(Eq, Debug)
+pub struct TaskShown {
+  line : Option[comma_protocol::ParticipantStatus]
+  participants : Array[comma_protocol::TaskParticipantEntry]
+  bound : String
+  workers : Array[comma_protocol::WorkerSessionInfo]
+  run : Option[comma_protocol::TaskRunInfo]
+}
+
+pub let task_shown_none : TaskShown = TaskShown::{ line: None, participants: [], bound: "", workers: [], run: None }
+
+// (at most this many runs remembered, `REMEMBERED_TASK_RUNS`)
+let REMEMBERED_TASK_RUNS : Int = 64
+
+// Whether chat `c` is held: open in a view, or closed less than 30 s ago (SurfaceLeases.ts: a released entry stays
+// until its release delay ends).
+fn chat_held(c : ChatState) -> Bool {
+  c.open || c.release_timer >= 0
+}
+
+///|
+/// The held conversation of Task `conv`, if one is: what the Task shows is its `shown`, its read under way or not.
+fn Core::shown_task(self : Core, conv : String) -> Option[ChatState] {
+  match self.chats.get(conv) {
+    Some(c) if chat_held(c) && self.read_mode(c) == "task" => Some(c)
+    _ => None
+  }
+}
+
+fn Core::set_shown(self : Core, c : ChatState, next : TaskShown) -> Unit {
+  c.shown = next
+  self.ver_chats = self.ver_chats + 1
+  self.ver_tasks = self.ver_tasks + 1
+  self.task_edits.ver = self.task_edits.ver + 1
+  self.bump_chatx()
+}
+
+fn run_key(group : String, conv : String) -> String {
+  group + "\u{0}" + conv
+}
+
+// (the run a conversation confirmed, remembered for when it is made anew: newest last, the oldest let go past 64)
+fn Core::remember_run(self : Core, c : ChatState, run : comma_protocol::TaskRunInfo) -> Unit {
+  let key = run_key(c.group_id, c.conversation_id)
+  let next : Array[(String, comma_protocol::TaskRunInfo)] = []
+  for x in self.run_memory {
+    if x.0 != key {
+      next.push(x)
+    }
+  }
+  next.push((key, run))
+  while next.length() > REMEMBERED_TASK_RUNS {
+    let _ = next.remove(0)
+  }
+  self.run_memory = next
+}
+
+fn Core::remembered_run(self : Core, c : ChatState) -> Option[comma_protocol::TaskRunInfo] {
+  let key = run_key(c.group_id, c.conversation_id)
+  for x in self.run_memory {
+    if x.0 == key {
+      return Some(x.1)
+    }
+  }
+  None
+}
+
+// (a run its detail or a command's answer said: shown and remembered; none said changes nothing)
+fn Core::took_shown_run(self : Core, c : ChatState, run : Option[comma_protocol::TaskRunInfo]) -> Unit {
+  match run {
+    Some(r) => {
+      self.remember_run(c, r)
+      if c.shown.run != Some(r) {
+        self.set_shown(c, TaskShown::{ ..c.shown, run: Some(r) })
+      }
+    }
+    None => ()
+  }
+}
+
+///|
+/// A whole `task_participant_statuses` snapshot its stream said of chat `c`'s Task: all of what it shows replaced (a
+/// run it leaves out shows none, the remembered one kept); the same again changes nothing.
+fn Core::took_shown_snapshot(self : Core, c : ChatState, v : json::Json) -> Unit {
+  let line = match comma_protocol::decode_task_line_status(v, "$") { Ok(ps) => ps; Err(_) => None }
+  let participants = match comma_protocol::decode_task_participant_statuses(v, "$") { Ok((_, ps)) => ps; Err(_) => [] }
+  let bound = match comma_protocol::decode_task_worker(v, "$") { Ok(w) => w.participant; Err(_) => "" }
+  let (run, workers) = match comma_protocol::read_task_run_event(v) {
+    Some((_, run, workers)) => (run, workers)
+    None => (None, [])
+  }
+  match run {
+    Some(r) => self.remember_run(c, r)
+    None => ()
+  }
+  let next = TaskShown::{ line, participants, bound, workers, run }
+  if next != c.shown {
+    self.set_shown(c, next)
+  }
+}
+
+///|
+/// A command on Task `conv` (its review accepted, its status set, its run switched) answered: taken only by the
+/// instance it was asked under, and only an answer not older than what the conversation said last
+/// (conversationChannel.ts `applyTaskCommand`): its run shown and remembered; whatever the answer, by that instance, the
+/// read before the command is given up and the detail read again (`task_changed_here`); another instance's answer
+/// does nothing.
+pub fn Core::task_command_answered(self : Core, conv : String, inst : Int, answer : Option[json::Json], ok : Bool) -> Unit {
+  match self.chats.get(conv) {
+    // (only the instance it was asked under: another one's read is never cut short by it, `active`, `epoch`)
+    Some(c) if chat_held(c) && c.instance == inst => {
+      match answer {
+        Some(v) => {
+          let at = match v.get("updated_at") {
+            Some(json::Json::Int(n)) => n.to_double()
+            Some(json::Json::Float(d)) => d
+            _ => 0.0
+          }
+          if at >= c.conv_updated {
+            c.conv_updated = at
+            self.took_shown_run(c, comma_protocol::conversation_run(v))
+          }
+        }
+        None => ()
+      }
+      self.task_changed_here(conv, ok)
+    }
+    _ => ()
+  }
+}
+
+///|
+/// The instance of conversation `conv` a command is asked under now (-1 none held).
+pub fn Core::chat_instance(self : Core, conv : String) -> Int {
+  match self.chats.get(conv) {
+    Some(c) if chat_held(c) => c.instance
+    _ => -1
+  }
+}
+
+// --- Is a reply awaited (`deriveAwaitingReply`, `awaitingTimedOut`) ----------------------------------------------
+
+///|
+/// Whether chat `c` waits on a reply now (conversationChannel.ts `rebuildState` `awaitingReply`, `awaitingTimedOut`):
+/// never in a conversation that ended; while a send this device began is unanswered (`locallyAwaitedClientRequestId`,
+/// a Task's too), since it began; else, never in a Task, while a send of its own is under way or taken, or its last
+/// message asks the Router (not an answer to an independent question) or the conversation says it is waiting, its
+/// activity not settled (`deriveAwaitingReply`), since it began to (`deriveAwaitingSince`). Awaited 150 s, it is timed
+/// out (`AWAITING_TIMEOUT_MS`).
+fn Core::reply_wait_of(self : Core, c : ChatState) -> ReplyWait {
+  let awaited = if c.conv_status == "cancelled" || c.conv_status == "failed" {
+    false
+  } else if c.awaited_crid != "" {
+    true
+  } else if self.read_mode(c) == "task" {
+    false
+  } else {
+    unfailed_send(c) || ((last_asks_router(c) || c.conv_status == "waiting") && !settled_activity(c.activity_status))
+  }
+  if !awaited {
+    c.awaiting_since = 0L
+    return ReplyWait::NotAwaited
+  }
+  if c.awaited_crid != "" {
+    c.awaiting_since = c.awaited_since
+  } else if c.awaiting_since == 0L {
+    c.awaiting_since = self.now
+  }
+  if self.now - c.awaiting_since >= AWAITING_TIMEOUT_MS {
+    ReplyWait::AwaitTimedOut
+  } else if c.awaited_crid != "" {
+    ReplyWait::AwaitedHere
+  } else {
+    ReplyWait::Awaited
+  }
+}
+
+///|
+/// Whether chat `c` waits on a reply that has not timed out (what the read loop reads again soon for:
+/// `nextStreamDelay`'s `awaitingReply && !awaitingTimedOut`).
+fn Core::reply_awaited(self : Core, c : ChatState) -> Bool {
+  match self.reply_wait_of(c) {
+    ReplyWait::Awaited | ReplyWait::AwaitedHere => true
+    _ => false
+  }
+}
+
+///|
+/// Conversation `conv`'s read as conversationChannel.ts's `connection` says it: idle (not reading), connecting,
+/// live, reconnecting (after a failure, or once after a refusal of one it holds), paused (a refusal that stands);
+/// "idle" for one not held. Not shown here: paused for a page out of sight (this app reads no visibility).
+pub fn Core::chat_connection(self : Core, conv : String) -> String {
+  match self.chats.get(conv) {
+    Some(c) => c.connection
+    None => "idle"
+  }
+}
+
+///|
+/// The turn conversation `conv` waits on a reply for (conversationChannel.ts `awaitingTurnKey`, its 150 s left out: the
+/// turn is the same before and after it): the send of its own it waits on, else a send under way, else the last
+/// message that asks (its request id, else its id); None while it waits on none.
+pub fn Core::reply_turn(self : Core, conv : String) -> Option[String] {
+  let c = match self.chats.get(conv) {
+    Some(c) => c
+    None => return None
+  }
+  // (a send of its own waits on its reply in any conversation, a Task's too: `beginLocalReplyWait`, before what the
+  // conversation's kind derives)
+  if c.awaited_crid != "" {
+    return Some(c.awaited_crid)
+  }
+  let mut k = c.sends.length() - 1
+  while k >= 0 {
+    if c.sends[k].status is SendStatus::Sending {
+      return Some(c.sends[k].client_request_id)
+    }
+    k = k - 1
+  }
+  if self.read_mode(c) == "task" || c.conv_status == "cancelled" || c.conv_status == "failed" {
+    return None
+  }
+  let asks = (last_asks_router(c) || c.conv_status == "waiting") && !settled_activity(c.activity_status)
+  if c.awaited_crid == "" && !unfailed_send(c) && !asks {
+    return None
+  }
+  if c.awaited_crid != "" {
+    return Some(c.awaited_crid)
+  }
+  let mut i = c.sends.length() - 1
+  while i >= 0 {
+    if c.sends[i].status is SendStatus::Sending {
+      return Some(c.sends[i].client_request_id)
+    }
+    i = i - 1
+  }
+  let mut j = c.messages.length() - 1
+  while j >= 0 {
+    let m = c.messages[j]
+    if !m.is_runtime_hidden() && m.actor_type == "user" {
+      return Some(m.client_request_id.unwrap_or(m.message_id))
+    }
+    j = j - 1
+  }
+  None
+}
+
+///|
+/// Chat `c`'s state changed (a read, a send, its status): whether it waits on a reply is derived now, so the 150 s run
+/// from the moment it began to (`rebuildState`: `deriveAwaitingSince` on every state change), not from when a
+/// stream's end first asks. While it waits, one wake is set for its 150 s (`localReplyTimer`): the chat shows it timed
+/// out then, with no read. At most one such timer for each chat held, moved only when the time the wait began moves.
+fn Core::note_awaiting(self : Core, c : ChatState) -> Unit {
+  let due = if self.reply_awaited(c) { c.awaiting_since + AWAITING_TIMEOUT_MS } else { 0L }
+  if c.reply_timer >= 0 && c.reply_due == due {
+    return
+  }
+  if c.reply_timer >= 0 {
+    self.cancel_timer(c.reply_timer)
+    c.reply_timer = -1
+  }
+  c.reply_due = due
+  if due > 0L {
+    c.reply_timer = self.set_timer(Timer::ReplyWait(c.conversation_id), due - self.now)
+  }
+}
+
+// The 150 s of chat `conv`'s wait came: what it shows is derived again.
+fn Core::on_reply_wait(self : Core, conv : String, id : Int) -> Unit {
+  match self.chats.get(conv) {
+    Some(c) if c.reply_timer == id => {
+      c.reply_timer = -1
+      self.note_awaiting(c)
+      self.ver_chats = self.ver_chats + 1
+    }
+    _ => ()
+  }
+}
+
+///|
+/// A send this device began in chat `c` (`beginLocalReplyWait`): a reply to it is awaited from now, `since`.
+fn Core::await_reply(self : Core, c : ChatState, crid : String, since? : Int64) -> Unit {
+  c.awaited_crid = crid
+  c.awaited_since = since.unwrap_or(self.now)
+  self.note_awaiting(c)
+}
+
+// A send that failed, or was let go, is no longer awaited (`clearLocalReplyWait`).
+fn Core::let_go_reply(self : Core, c : ChatState, crid : String) -> Unit {
+  if c.awaited_crid == crid {
+    c.awaited_crid = ""
+    c.awaited_since = 0L
+    self.note_awaiting(c)
+  }
+}
+
+// (the last message shown is a person's asking the Router: not an answer to an independent question, `asksRouter`,
+// `isSilentQuestionAnswerMessage`)
+fn last_asks_router(c : ChatState) -> Bool {
+  let mut i = c.messages.length() - 1
+  while i >= 0 {
+    let m = c.messages[i]
+    if !m.is_runtime_hidden() {
+      return m.is_effective_user() && !silent_answer(m, c.messages)
+    }
+    i = i - 1
+  }
+  false
+}
+
+fn settled_activity(status : String) -> Bool {
+  status == "idle" || status == "completed" || status == "failed" || status == "cancelled"
+}
+
+// (`isSilentQuestionAnswerMessage`: a person's answer to a card whose state the card shows, so no turn of its own: one
+// synced from a card, one to an independent question, or one with no words but its answer; none with a file)
+fn silent_answer(m : comma_protocol::SalixMessage, all : Array[comma_protocol::SalixMessage]) -> Bool {
+  let blocks = match m.raw.get("content") {
+    Some(json::Json::Array(bs)) => bs
+    _ => return false
+  }
+  let mut question = ""
+  let mut files = false
+  for b in blocks {
+    match b.get_str("type") {
+      Some("question_answer") => question = b.get_str("question_message_id").unwrap_or("")
+      Some("image") | Some("file") | Some("local_file") => files = true
+      _ => ()
+    }
+  }
+  if question == "" {
+    return false
+  }
+  if m.client_request_id.unwrap_or("").starts_with("sf-card-sync:") {
+    return true
+  }
+  if files {
+    return false
+  }
+  for q in all {
+    if q.message_id == question {
+      match q.raw.get("content") {
+        Some(json::Json::Array(bs)) => {
+          for b in bs {
+            if b.get_str("type") == Some("question") && b.get("independent") is Some(json::Json::Bool(true)) {
+              return true
+            }
+          }
+        }
+        _ => ()
+      }
+    }
+  }
+  m.text().trim() == ""
+}
+
+// (a send under way)
+fn sending(c : ChatState) -> Bool {
+  for x in c.sends {
+    match x.status {
+      SendStatus::Sending => return true
+      _ => ()
+    }
+  }
+  false
+}
+
+// (a send not failed: under way or taken, `pending.some(status !== "failed")`)
+fn unfailed_send(c : ChatState) -> Bool {
+  for x in c.sends {
+    match x.status {
+      SendStatus::Failed(_) => ()
+      _ => return true
+    }
+  }
+  false
+}

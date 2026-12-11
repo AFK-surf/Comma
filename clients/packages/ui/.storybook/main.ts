@@ -2,8 +2,8 @@ import type { UserConfig } from "vite";
 import type { StorybookConfig } from "@storybook/react-vite";
 import tailwindcss from "@tailwindcss/vite";
 import localGroupSelectors from "../../../vite/comma-tailwind.ts";
+import { nativeCapabilityArtifacts } from "../../../vite/native-capability-artifacts.ts";
 import { commaI18nVitePlugin } from "@comma/i18n/vite";
-import { layoutInspectorSourcePlugin } from "../../layout-inspector/src/vite.ts";
 import { resolve } from "node:path";
 import { mergeConfig } from "vite";
 
@@ -45,10 +45,7 @@ const config: StorybookConfig = {
   viteFinal: async (viteConfig) =>
     mergeConfig(onlyDocumentComponentFiles(viteConfig), {
       plugins: [
-        layoutInspectorSourcePlugin({
-          enabled: true,
-          root: resolve(import.meta.dirname, "../../../.."),
-        }),
+        nativeCapabilityArtifacts(),
         // Story tests read the messages that `pnpm install` compiled. The
         // plugin compiles again at each Vite server start with other runtime
         // options, so it rewrites the generated files while the browser is
@@ -64,7 +61,7 @@ const config: StorybookConfig = {
           onLog(...[level, log, handler]: Parameters<BuildOnLog>) {
             // Build timings on a shared CI runner are noise.
             if (log.code === "PLUGIN_TIMINGS") return;
-            // markstream-react ships minified code whose `@__PURE__` comments
+            // Some dependencies ship minified code whose `@__PURE__` comments
             // Rolldown cannot place; it repeats one warning per comment.
             if (
               log.code === "INVALID_ANNOTATION" &&
@@ -94,13 +91,6 @@ const config: StorybookConfig = {
       },
       resolve: {
         alias: [
-          {
-            find: "@comma/layout-inspector",
-            replacement: resolve(
-              import.meta.dirname,
-              "../../layout-inspector/src/index.ts"
-            ),
-          },
           {
             find: /^@comma\/ui(?=\/|$)/,
             replacement: resolve(import.meta.dirname, "../src"),

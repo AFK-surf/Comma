@@ -31,7 +31,7 @@ defmodule SalixIM.GroupConversationSearch do
   alias SalixIM.{Conversations, FeishuMessageMirror, GroupDirectory, LarkMessageRecord}
   alias SalixIM.{ProviderConnects, QQMessageRecord, SlackMessageMirror}
   alias SalixIM.Provider.Slack.SearchQuery
-  alias SalixIM.Triage.ClickHouseReader
+  alias SalixIM.SlackMessageMirror.Reader
   alias SalixStore.{ConversationSearch, Ids}
 
   @hit_prefix "ghit1."
@@ -257,6 +257,7 @@ defmodule SalixIM.GroupConversationSearch do
          true <- task_record?(record),
          false <- Conversations.privacy_task?(record),
          false <- Conversations.cross_swarm_ask_task?(record),
+         false <- Conversations.group_triage_task?(record),
          :ok <- admissible_lineage(target, record) do
       {:ok, record}
     else
@@ -465,7 +466,7 @@ defmodule SalixIM.GroupConversationSearch do
   # The reader query a connect needs, keyed by everything that query depends
   # on, so connects sharing one key share one call.
   defp mirror_query(tenant_id, %{"provider" => "slack"} = connect, query, limit) do
-    reader = ClickHouseReader.impl()
+    reader = Reader.impl()
     workspace_id = text(connect["workspace_id"])
 
     with true <- SlackMessageMirror.enabled?() and is_atom(reader) and workspace_id != "",
@@ -721,7 +722,7 @@ defmodule SalixIM.GroupConversationSearch do
          %{"k" => "slack", "cn" => connect_id, "ch" => channel} = loc,
          limit
        ) do
-    reader = ClickHouseReader.impl()
+    reader = Reader.impl()
     thread_ts = text(loc["th"])
 
     with false <- slack_private_channel?(channel),

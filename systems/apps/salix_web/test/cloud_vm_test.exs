@@ -107,10 +107,38 @@ defmodule SalixWeb.CloudVMTest do
     end
   end
 
-  setup do
+  setup_all do
     SalixStore.Repo.query!(
       "TRUNCATE compute_reconciler_claims, compute_reconciler_cursors, compute_workloads, compute_allocations, compute_provider_bindings, compute_environments, compute_pools CASCADE"
     )
+
+    :ok
+  end
+
+  setup do
+    SalixStore.Repo.query!("""
+    DO $$
+    BEGIN
+      DELETE FROM agent_vmm_sessions;
+      DELETE FROM compute_runtime_inputs;
+      DELETE FROM compute_runtime_instances;
+      DELETE FROM compute_commands;
+      DELETE FROM compute_grants;
+      DELETE FROM coding_sandbox_attachments;
+      DELETE FROM external_worker_bindings;
+      DELETE FROM external_worker_operations;
+      DELETE FROM service_routes;
+      DELETE FROM service_exports;
+      DELETE FROM service_imports;
+      DELETE FROM compute_reconciler_claims;
+      DELETE FROM compute_reconciler_cursors;
+      DELETE FROM compute_workloads;
+      DELETE FROM compute_allocations;
+      DELETE FROM compute_provider_bindings;
+      DELETE FROM compute_environments;
+      DELETE FROM compute_pools;
+    END $$;
+    """)
 
     Salix.App.configure()
     SalixAgent.TestSupport.stop_all_agents()
@@ -294,7 +322,7 @@ defmodule SalixWeb.CloudVMTest do
   end
 
   test "a Cloud VM's station connects out as the VM's device with its Workload's credential" do
-    gateway = start_supervised!(MockCloudflareGateway)
+    gateway = start_supervised!({MockCloudflareGateway, listen: false})
     configure_tenant_cloudflare(tenant_id(), gateway)
     SystemsRuntime.put_env(:salix_web, :vm_authorization_mod, VMAuthorizationFake)
     SystemsRuntime.put_env(:salix_web, :cloud_vm_auth_result, :allow)
@@ -329,7 +357,7 @@ defmodule SalixWeb.CloudVMTest do
   end
 
   test "a Cloud VM's station is lent the workspace's accounts as profiles" do
-    gateway = start_supervised!(MockCloudflareGateway)
+    gateway = start_supervised!({MockCloudflareGateway, listen: false})
     configure_tenant_cloudflare(tenant_id(), gateway)
     SystemsRuntime.put_env(:salix_web, :vm_authorization_mod, VMAuthorizationFake)
     SystemsRuntime.put_env(:salix_web, :cloud_vm_auth_result, :allow)
@@ -411,7 +439,7 @@ defmodule SalixWeb.CloudVMTest do
     SystemsRuntime.put_env(:salix_web, :station_control_plane, ControlPlaneFake)
     on_exit(fn -> restore_salix_web_env(:station_control_plane, prior) end)
 
-    gateway = start_supervised!(MockCloudflareGateway)
+    gateway = start_supervised!({MockCloudflareGateway, listen: false})
     configure_tenant_cloudflare(tenant_id(), gateway)
     SystemsRuntime.put_env(:salix_web, :vm_authorization_mod, VMAuthorizationFake)
     SystemsRuntime.put_env(:salix_web, :cloud_vm_auth_result, :allow)
@@ -456,7 +484,7 @@ defmodule SalixWeb.CloudVMTest do
   end
 
   test "with the Group's Cloud VM switch on, its Router starts a new Group VM and an unbound Worker can place a Task there" do
-    gateway = start_supervised!(MockCloudflareGateway)
+    gateway = start_supervised!({MockCloudflareGateway, listen: false})
     configure_tenant_cloudflare(tenant_id(), gateway)
 
     {:ok, router} =
@@ -506,7 +534,7 @@ defmodule SalixWeb.CloudVMTest do
   end
 
   test "who starts the archived Cloud VM and places Tasks there" do
-    gateway = start_supervised!(MockCloudflareGateway)
+    gateway = start_supervised!({MockCloudflareGateway, listen: false})
     configure_tenant_cloudflare(tenant_id(), gateway)
     SystemsRuntime.put_env(:salix_web, :vm_authorization_mod, VMAuthorizationFake)
     SystemsRuntime.put_env(:salix_web, :cloud_vm_auth_result, :allow)
@@ -584,7 +612,7 @@ defmodule SalixWeb.CloudVMTest do
   end
 
   test "one async exec retains its call through first creation and archive wake" do
-    gateway = start_supervised!(MockCloudflareGateway)
+    gateway = start_supervised!({MockCloudflareGateway, listen: false})
     configure_tenant_cloudflare(tenant_id(), gateway)
     agent = create_cloudflare_agent(%{"role" => "worker"})
     target = cloud_target(agent["agent_id"], "cloud-vm")
@@ -702,7 +730,7 @@ defmodule SalixWeb.CloudVMTest do
   end
 
   test "readiness timeout or cancelled async exec cannot dispatch later" do
-    gateway = start_supervised!(MockCloudflareGateway)
+    gateway = start_supervised!({MockCloudflareGateway, listen: false})
     configure_tenant_cloudflare(tenant_id(), gateway)
     # The VM's station connects after the readiness budget.
     :ok = MockCloudflareGateway.set_connect_delay(gateway, 1_000)
@@ -837,7 +865,7 @@ defmodule SalixWeb.CloudVMTest do
   end
 
   test "the selected default VM environment creates one Group workload on first exec" do
-    gateway = start_supervised!(MockCloudflareGateway)
+    gateway = start_supervised!({MockCloudflareGateway, listen: false})
     configure_tenant_cloudflare(tenant_id(), gateway)
 
     {:ok, agent} = SalixAgent.Control.create(%{"group_id" => group_id()}, tenant_id())
@@ -885,7 +913,7 @@ defmodule SalixWeb.CloudVMTest do
   end
 
   test "a rejected Android request on the absent default VM does not create a workload" do
-    gateway = start_supervised!(MockCloudflareGateway)
+    gateway = start_supervised!({MockCloudflareGateway, listen: false})
     configure_tenant_cloudflare(tenant_id(), gateway)
 
     {:ok, agent} =
@@ -936,7 +964,7 @@ defmodule SalixWeb.CloudVMTest do
   end
 
   test "an existing Cue Group starts and retries its first VM in standard-2" do
-    gateway = start_supervised!(MockCloudflareGateway)
+    gateway = start_supervised!({MockCloudflareGateway, listen: false})
     configure_tenant_cloudflare(tenant_id(), gateway)
 
     {:ok, group} =
@@ -1083,7 +1111,7 @@ defmodule SalixWeb.CloudVMTest do
   end
 
   test "a new Cloudflare VM is independent of a disconnected Group VMM Host" do
-    gateway = start_supervised!(MockCloudflareGateway)
+    gateway = start_supervised!({MockCloudflareGateway, listen: false})
     configure_tenant_cloudflare(tenant_id(), gateway)
     registration_id = "host-" <> SystemsRuntime.Proc.uuid()
 
@@ -1502,7 +1530,7 @@ defmodule SalixWeb.CloudVMTest do
     end
 
     test "cloudflare auto-provision uses the Worker gateway" do
-      gateway = start_supervised!(MockCloudflareGateway)
+      gateway = start_supervised!({MockCloudflareGateway, listen: false})
 
       tenant_id =
         create_tenant!(%{
@@ -1550,7 +1578,7 @@ defmodule SalixWeb.CloudVMTest do
     end
 
     test "cloudflare provision restores the archive before the station starts and dispatches through it" do
-      gateway = start_supervised!(MockCloudflareGateway)
+      gateway = start_supervised!({MockCloudflareGateway, listen: false})
       configure_tenant_cloudflare(tenant_id(), gateway)
 
       agent = create_cloudflare_agent()
@@ -1654,7 +1682,7 @@ defmodule SalixWeb.CloudVMTest do
     end
 
     test "gateway-only worker switch reconnects with desired override without destroying sandbox" do
-      gateway = start_supervised!(MockCloudflareGateway)
+      gateway = start_supervised!({MockCloudflareGateway, listen: false})
       configure_tenant_cloudflare(tenant_id(), gateway)
 
       agent = create_cloudflare_agent()
@@ -1696,7 +1724,7 @@ defmodule SalixWeb.CloudVMTest do
     end
 
     test "breaking worker switch archives destroys and restores with desired override" do
-      gateway = start_supervised!(MockCloudflareGateway)
+      gateway = start_supervised!({MockCloudflareGateway, listen: false})
       configure_tenant_cloudflare(tenant_id(), gateway)
 
       agent = create_cloudflare_agent()
@@ -1739,7 +1767,7 @@ defmodule SalixWeb.CloudVMTest do
     end
 
     test "worker switch drains active operations and rejects mutating calls while draining" do
-      gateway = start_supervised!(MockCloudflareGateway)
+      gateway = start_supervised!({MockCloudflareGateway, listen: false})
       configure_tenant_cloudflare(tenant_id(), gateway)
 
       agent = create_cloudflare_agent()
@@ -1780,7 +1808,7 @@ defmodule SalixWeb.CloudVMTest do
     end
 
     test "idle archive only proceeds for the caller that owns archiving" do
-      gateway = start_supervised!(MockCloudflareGateway)
+      gateway = start_supervised!({MockCloudflareGateway, listen: false})
       configure_tenant_cloudflare(tenant_id(), gateway)
 
       agent = create_cloudflare_agent()
@@ -1819,7 +1847,7 @@ defmodule SalixWeb.CloudVMTest do
     end
 
     test "wake only proceeds for the caller that owns waking" do
-      gateway = start_supervised!(MockCloudflareGateway)
+      gateway = start_supervised!({MockCloudflareGateway, listen: false})
       configure_tenant_cloudflare(tenant_id(), gateway)
 
       agent = create_cloudflare_agent()
@@ -1894,7 +1922,7 @@ defmodule SalixWeb.CloudVMTest do
 
     @tag :cloudvm_stale_device
     test "an old connected Device cannot finish a replacement before archive restoration" do
-      gateway = start_supervised!(MockCloudflareGateway)
+      gateway = start_supervised!({MockCloudflareGateway, listen: false})
       configure_tenant_cloudflare(tenant_id(), gateway)
       agent = create_cloudflare_agent()
       group = agent["group_id"]
@@ -1924,7 +1952,7 @@ defmodule SalixWeb.CloudVMTest do
     end
 
     test "a completed restore wins over expiry and keeps its carrier generation" do
-      gateway = start_supervised!(MockCloudflareGateway)
+      gateway = start_supervised!({MockCloudflareGateway, listen: false})
       configure_tenant_cloudflare(tenant_id(), gateway)
       agent = create_cloudflare_agent()
       group = agent["group_id"]
@@ -1955,7 +1983,7 @@ defmodule SalixWeb.CloudVMTest do
     end
 
     test "VM service maintenance pauses new mutating cloud-vm operations" do
-      gateway = start_supervised!(MockCloudflareGateway)
+      gateway = start_supervised!({MockCloudflareGateway, listen: false})
       configure_tenant_cloudflare(tenant_id(), gateway)
 
       agent = create_cloudflare_agent()
@@ -2007,7 +2035,7 @@ defmodule SalixWeb.CloudVMTest do
     end
 
     test "cloudflare teardown archives before releasing keepalive and destroy" do
-      gateway = start_supervised!(MockCloudflareGateway)
+      gateway = start_supervised!({MockCloudflareGateway, listen: false})
       configure_tenant_cloudflare(tenant_id(), gateway)
       group_id = create_group!(tenant_id(), "Cloudflare Teardown")
 
@@ -2037,7 +2065,7 @@ defmodule SalixWeb.CloudVMTest do
     end
 
     test "a teardown abandons an operation still counted active and ends the VM; the operation's late finish changes nothing" do
-      gateway = start_supervised!(MockCloudflareGateway)
+      gateway = start_supervised!({MockCloudflareGateway, listen: false})
       configure_tenant_cloudflare(tenant_id(), gateway)
       agent = create_cloudflare_agent()
       group_id = agent["group_id"]
@@ -2089,7 +2117,7 @@ defmodule SalixWeb.CloudVMTest do
     end
 
     test "unused ready VM gets an idle grace period, archives, and wakes with its archive" do
-      gateway = start_supervised!(MockCloudflareGateway)
+      gateway = start_supervised!({MockCloudflareGateway, listen: false})
       configure_tenant_cloudflare(tenant_id(), gateway)
       agent = create_cloudflare_agent()
       group_id = agent["group_id"]
@@ -2177,7 +2205,7 @@ defmodule SalixWeb.CloudVMTest do
 
     @tag :disposable_reset
     test "reconciliation disposes an expired wake and next demand starts an empty generation" do
-      gateway = start_supervised!(MockCloudflareGateway)
+      gateway = start_supervised!({MockCloudflareGateway, listen: false})
       configure_tenant_cloudflare(tenant_id(), gateway)
       agent = create_cloudflare_agent()
       group = agent["group_id"]
@@ -2313,7 +2341,7 @@ defmodule SalixWeb.CloudVMTest do
 
     for transition <- [:provision, :wake] do
       test "late #{transition} readiness cannot overwrite a discarded carrier" do
-        gateway = start_supervised!(MockCloudflareGateway)
+        gateway = start_supervised!({MockCloudflareGateway, listen: false})
         configure_tenant_cloudflare(tenant_id(), gateway)
 
         agent =
@@ -2356,7 +2384,7 @@ defmodule SalixWeb.CloudVMTest do
 
     @tag :disposable_reset
     test "image release recovers an expired wake whose Container already stopped" do
-      gateway = start_supervised!(MockCloudflareGateway)
+      gateway = start_supervised!({MockCloudflareGateway, listen: false})
       configure_tenant_cloudflare(tenant_id(), gateway)
       agent = create_cloudflare_agent()
       group = agent["group_id"]
@@ -2404,7 +2432,11 @@ defmodule SalixWeb.CloudVMTest do
     end
 
     test "deploying release takeover drains and discards a disk after a terminal archive export failure" do
-      gateway = start_supervised!({MockCloudflareGateway, fail_ops: [:archive_export_failed]})
+      gateway =
+        start_supervised!(
+          {MockCloudflareGateway, listen: false, fail_ops: [:archive_export_failed]}
+        )
+
       configure_tenant_cloudflare(tenant_id(), gateway)
       agent = create_cloudflare_agent()
       group = agent["group_id"]
@@ -2475,7 +2507,8 @@ defmodule SalixWeb.CloudVMTest do
     test "idle archive keeps the workload fenced when quiesce outcome is unknown" do
       gateway =
         start_supervised!(
-          {MockCloudflareGateway, fail_ops: [:runtime_quiesce_unconfirmed, :runtime_not_quiet]}
+          {MockCloudflareGateway,
+           listen: false, fail_ops: [:runtime_quiesce_unconfirmed, :runtime_not_quiet]}
         )
 
       configure_tenant_cloudflare(tenant_id(), gateway)
@@ -2496,7 +2529,9 @@ defmodule SalixWeb.CloudVMTest do
 
     test "orphan cleanup destroys without starting or checkpointing a container" do
       gateway =
-        start_supervised!({MockCloudflareGateway, fail_ops: [:ensure, :archive_get, :checkpoint]})
+        start_supervised!(
+          {MockCloudflareGateway, listen: false, fail_ops: [:ensure, :archive_get, :checkpoint]}
+        )
 
       configure_tenant_cloudflare(tenant_id(), gateway)
 
@@ -2523,7 +2558,7 @@ defmodule SalixWeb.CloudVMTest do
     end
 
     test "idle archive skips active operations" do
-      gateway = start_supervised!(MockCloudflareGateway)
+      gateway = start_supervised!({MockCloudflareGateway, listen: false})
       configure_tenant_cloudflare(tenant_id(), gateway)
 
       agent = create_cloudflare_agent()
@@ -2545,7 +2580,7 @@ defmodule SalixWeb.CloudVMTest do
     end
 
     test "only the agent that used the VM can mark settled-after-vm" do
-      gateway = start_supervised!(MockCloudflareGateway)
+      gateway = start_supervised!({MockCloudflareGateway, listen: false})
       configure_tenant_cloudflare(tenant_id(), gateway)
 
       agent = create_cloudflare_agent()
@@ -2586,7 +2621,7 @@ defmodule SalixWeb.CloudVMTest do
     end
 
     test "shared reconciler parks an interrupted archive without provider deletion" do
-      gateway = start_supervised!(MockCloudflareGateway)
+      gateway = start_supervised!({MockCloudflareGateway, listen: false})
       configure_tenant_cloudflare(tenant_id(), gateway)
       agent = create_cloudflare_agent()
       group = agent["group_id"]
@@ -2620,7 +2655,7 @@ defmodule SalixWeb.CloudVMTest do
     end
 
     test "uncertain destroy keeps the saved archive fenced instead of reopening input" do
-      gateway = start_supervised!({MockCloudflareGateway, fail_ops: [:destroy]})
+      gateway = start_supervised!({MockCloudflareGateway, listen: false, fail_ops: [:destroy]})
       configure_tenant_cloudflare(tenant_id(), gateway)
       agent = create_cloudflare_agent()
       group = agent["group_id"]
@@ -2641,7 +2676,7 @@ defmodule SalixWeb.CloudVMTest do
     end
 
     test "archiving VM rejects new mutating operations" do
-      gateway = start_supervised!(MockCloudflareGateway)
+      gateway = start_supervised!({MockCloudflareGateway, listen: false})
       configure_tenant_cloudflare(tenant_id(), gateway)
 
       agent = create_cloudflare_agent()
@@ -2667,7 +2702,7 @@ defmodule SalixWeb.CloudVMTest do
     end
 
     test "sweep archives idle cloudflare VM and archived record is not revived" do
-      gateway = start_supervised!(MockCloudflareGateway)
+      gateway = start_supervised!({MockCloudflareGateway, listen: false})
       configure_tenant_cloudflare(tenant_id(), gateway)
 
       agent = create_cloudflare_agent()
@@ -2724,7 +2759,7 @@ defmodule SalixWeb.CloudVMTest do
     test "real Cloud VM fixture drills metering, operation serialization, archive recovery through Compute" do
       SystemsRuntime.put_env(:salix_web, :vm_metering_mod, MeteringFake)
       SystemsRuntime.put_env(:salix_web, :vm_authorization_mod, VMAuthorizationFake)
-      gateway = start_supervised!(MockCloudflareGateway)
+      gateway = start_supervised!({MockCloudflareGateway, listen: false})
       configure_tenant_cloudflare(tenant_id(), gateway)
 
       {:ok, group} =
@@ -2826,7 +2861,7 @@ defmodule SalixWeb.CloudVMTest do
           tenant_id()
         )
 
-      gateway = start_supervised!(MockCloudflareGateway)
+      gateway = start_supervised!({MockCloudflareGateway, listen: false})
       configure_tenant_cloudflare(tenant_id(), gateway)
       agent = create_cloudflare_agent(%{"group_id" => group["group_id"], "role" => "router"})
       assert SalixAgent.CloudVM.allowed?(agent)
@@ -2871,7 +2906,7 @@ defmodule SalixWeb.CloudVMTest do
 
     test "cloudflare VM authorization uses the VM record provider" do
       SystemsRuntime.put_env(:salix_web, :vm_authorization_mod, VMAuthorizationFake)
-      gateway = start_supervised!(MockCloudflareGateway)
+      gateway = start_supervised!({MockCloudflareGateway, listen: false})
       configure_tenant_cloudflare(tenant_id(), gateway)
 
       {:ok, group} =
@@ -2926,7 +2961,7 @@ defmodule SalixWeb.CloudVMTest do
           tenant_id()
         )
 
-      gateway = start_supervised!(MockCloudflareGateway)
+      gateway = start_supervised!({MockCloudflareGateway, listen: false})
       configure_tenant_cloudflare(tenant_id(), gateway)
       agent = create_cloudflare_agent(%{"group_id" => group["group_id"]})
       assert SalixAgent.CloudVM.allowed?(agent)
@@ -2956,7 +2991,7 @@ defmodule SalixWeb.CloudVMTest do
     test "cloudflare VM interval metering uses the VM record provider" do
       attach_vm_telemetry()
       SystemsRuntime.put_env(:salix_web, :vm_metering_mod, MeteringFake)
-      gateway = start_supervised!(MockCloudflareGateway)
+      gateway = start_supervised!({MockCloudflareGateway, listen: false})
       configure_tenant_cloudflare(tenant_id(), gateway)
 
       {:ok, group} =
@@ -3100,7 +3135,7 @@ defmodule SalixWeb.CloudVMTest do
 
   describe "Cloud VM station recovery" do
     test "sweep revives a VM whose station lost its connection" do
-      gateway = start_supervised!(MockCloudflareGateway)
+      gateway = start_supervised!({MockCloudflareGateway, listen: false})
       configure_tenant_cloudflare(tenant_id(), gateway)
       agent = create_cloudflare_agent()
       group_id = agent["group_id"]
@@ -3123,7 +3158,7 @@ defmodule SalixWeb.CloudVMTest do
     end
 
     test "ready management reconcile starts a stopped Container, whose station connects again" do
-      gateway = start_supervised!(MockCloudflareGateway)
+      gateway = start_supervised!({MockCloudflareGateway, listen: false})
       configure_tenant_cloudflare(tenant_id(), gateway)
       agent = create_cloudflare_agent()
       group_id = agent["group_id"]
@@ -3150,7 +3185,7 @@ defmodule SalixWeb.CloudVMTest do
     end
 
     test "dispatch-path repair starts a stopped Container, whose station connects again" do
-      gateway = start_supervised!(MockCloudflareGateway)
+      gateway = start_supervised!({MockCloudflareGateway, listen: false})
       configure_tenant_cloudflare(tenant_id(), gateway)
       agent = create_cloudflare_agent()
       group_id = agent["group_id"]
@@ -3220,7 +3255,7 @@ defmodule SalixWeb.CloudVMTest do
       do: Enum.count(MockCloudflareGateway.calls(gateway), &(&1.op == op))
 
     test "a ready VM whose Container stopped is restored from its last archive, not started empty" do
-      gateway = start_supervised!(MockCloudflareGateway)
+      gateway = start_supervised!({MockCloudflareGateway, listen: false})
       {agent, _woke, archive} = archived_and_woken_vm(gateway)
       group_id = agent["group_id"]
       env_id = SalixWeb.ComputeProviders.Cloudflare.cloudvm_env_id(group_id)
@@ -3362,7 +3397,7 @@ defmodule SalixWeb.CloudVMTest do
     end
 
     test "a woken VM's station starts on its restored disk: it says hello with its Tasks' progress and is given only what it missed" do
-      gateway = start_supervised!(MockCloudflareGateway)
+      gateway = start_supervised!({MockCloudflareGateway, listen: false})
       %{group_id: group_id, sandbox: sandbox} = archived_vm_in_a_task(gateway)
       # Said in the Task while the VM slept.
       TaskFake.add(group_id, "and ship it")
@@ -3390,7 +3425,7 @@ defmodule SalixWeb.CloudVMTest do
     end
 
     test "a Task made while the VM is archived wakes it: its station is invited when it connects, and given the Task" do
-      gateway = start_supervised!(MockCloudflareGateway)
+      gateway = start_supervised!({MockCloudflareGateway, listen: false})
       configure_tenant_cloudflare(tenant_id(), gateway)
       SystemsRuntime.put_env(:salix_web, :vm_authorization_mod, VMAuthorizationFake)
       SystemsRuntime.put_env(:salix_web, :cloud_vm_auth_result, :allow)
@@ -3464,7 +3499,7 @@ defmodule SalixWeb.CloudVMTest do
     end
 
     test "a Task made for a Group whose VM was never made makes it for the Task's Worker" do
-      gateway = start_supervised!(MockCloudflareGateway)
+      gateway = start_supervised!({MockCloudflareGateway, listen: false})
       configure_tenant_cloudflare(tenant_id(), gateway)
       SystemsRuntime.put_env(:salix_web, :vm_authorization_mod, VMAuthorizationFake)
       SystemsRuntime.put_env(:salix_web, :cloud_vm_auth_result, :allow)
@@ -3521,7 +3556,7 @@ defmodule SalixWeb.CloudVMTest do
     end
 
     test "a wake waits for the station that answers with the receipt: a device still shown connected from the Container before does not" do
-      gateway = start_supervised!(MockCloudflareGateway)
+      gateway = start_supervised!({MockCloudflareGateway, listen: false})
       %{group_id: group_id, sandbox: sandbox} = archived_vm_in_a_task(gateway)
       provider = SalixWeb.ComputeProviders.Cloudflare
 
@@ -3541,7 +3576,9 @@ defmodule SalixWeb.CloudVMTest do
 
     test "a wake whose Container stops after its station connected ends with that stop, not when its wait runs out" do
       gateway =
-        start_supervised!({MockCloudflareGateway, fail_ops: [:container_stops_at_receipt]})
+        start_supervised!(
+          {MockCloudflareGateway, listen: false, fail_ops: [:container_stops_at_receipt]}
+        )
 
       %{group_id: group_id} = archived_vm_in_a_task(gateway)
       provider = SalixWeb.ComputeProviders.Cloudflare
@@ -3566,7 +3603,7 @@ defmodule SalixWeb.CloudVMTest do
     end
 
     test "a never-archived VM whose Container stopped starts empty with its disk loss marked" do
-      gateway = start_supervised!(MockCloudflareGateway)
+      gateway = start_supervised!({MockCloudflareGateway, listen: false})
       configure_tenant_cloudflare(tenant_id(), gateway)
       agent = create_cloudflare_agent()
       group_id = agent["group_id"]
@@ -3616,7 +3653,7 @@ defmodule SalixWeb.CloudVMTest do
     end
 
     test "a disk loss whose empty start failed is counted once, not on every later exec" do
-      gateway = start_supervised!(MockCloudflareGateway)
+      gateway = start_supervised!({MockCloudflareGateway, listen: false})
       configure_tenant_cloudflare(tenant_id(), gateway)
       agent = create_cloudflare_agent()
       group_id = agent["group_id"]
@@ -3699,7 +3736,7 @@ defmodule SalixWeb.CloudVMTest do
   describe "lifecycle metrics" do
     test "an idle archive, the wake after it and its restore report their durations" do
       attach_vm_telemetry()
-      gateway = start_supervised!(MockCloudflareGateway)
+      gateway = start_supervised!({MockCloudflareGateway, listen: false})
       configure_tenant_cloudflare(tenant_id(), gateway)
       agent = create_cloudflare_agent()
       group_id = agent["group_id"]
@@ -3753,7 +3790,9 @@ defmodule SalixWeb.CloudVMTest do
       attach_vm_telemetry()
 
       gateway =
-        start_supervised!({MockCloudflareGateway, fail_ops: [:container_stops_at_receipt]})
+        start_supervised!(
+          {MockCloudflareGateway, listen: false, fail_ops: [:container_stops_at_receipt]}
+        )
 
       %{group_id: group_id} = archived_vm_in_a_task(gateway)
       provider = SalixWeb.ComputeProviders.Cloudflare
@@ -3823,7 +3862,7 @@ defmodule SalixWeb.CloudVMTest do
     end
 
     test "a station given a Task Message restarts the VM's idle clock: it archives 5 minutes after that, not after readiness" do
-      gateway = start_supervised!(MockCloudflareGateway)
+      gateway = start_supervised!({MockCloudflareGateway, listen: false})
       %{group_id: group_id, activity: activity} = ready_vm_in_a_task(gateway)
       provider = SalixWeb.ComputeProviders.Cloudflare
 
@@ -3840,7 +3879,10 @@ defmodule SalixWeb.CloudVMTest do
 
     test "a busy station refuses the idle archive: the next try waits longer, none comes before, and the station's activity ends the wait" do
       attach_vm_telemetry()
-      gateway = start_supervised!({MockCloudflareGateway, fail_ops: [:runtime_not_quiet]})
+
+      gateway =
+        start_supervised!({MockCloudflareGateway, listen: false, fail_ops: [:runtime_not_quiet]})
+
       configure_tenant_cloudflare(tenant_id(), gateway)
       agent = create_cloudflare_agent()
       group_id = agent["group_id"]
@@ -3919,7 +3961,7 @@ defmodule SalixWeb.CloudVMTest do
 
   describe "Group release" do
     test "Group compute stays until explicit Group release" do
-      gateway = start_supervised!(MockCloudflareGateway)
+      gateway = start_supervised!({MockCloudflareGateway, listen: false})
       configure_tenant_cloudflare(tenant_id(), gateway)
       agent = create_cloudflare_agent()
       group = agent["group_id"]
@@ -3940,7 +3982,7 @@ defmodule SalixWeb.CloudVMTest do
     end
 
     test "where the Cloud VM is retired, a command for the Group's VM neither makes nor wakes it, and says why" do
-      gateway = start_supervised!(MockCloudflareGateway)
+      gateway = start_supervised!({MockCloudflareGateway, listen: false})
       configure_tenant_cloudflare(tenant_id(), gateway)
       {:ok, agent} = SalixAgent.Control.create(%{"group_id" => group_id()}, tenant_id())
       target = cloud_target(agent["agent_id"], "cloud-vm")
@@ -3975,7 +4017,7 @@ defmodule SalixWeb.CloudVMTest do
     end
 
     test "the cutover stops each Cloudflare VM not archived; the Compute reconciler archives a running one, releases those with no container, and retires them" do
-      gateway = start_supervised!(MockCloudflareGateway)
+      gateway = start_supervised!({MockCloudflareGateway, listen: false})
       configure_tenant_cloudflare(tenant_id(), gateway)
       running = create_group!(tenant_id(), "Cutover: running")
       create_cloudflare_agent(%{"group_id" => running})

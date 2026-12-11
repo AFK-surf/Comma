@@ -1,5 +1,6 @@
 import type { Meta, StoryObj } from "@storybook/react-vite";
 import { expect } from "storybook/test";
+import { uiClock } from "../../clock";
 import { Button, PlaceholderIcon } from "..";
 import type { ButtonHierarchy, ButtonSize } from "./types";
 
@@ -113,7 +114,9 @@ export const Icons: Story = {
       for (const preference of preferences) {
         documentElement.setAttribute("data-comma-font-size", preference.name);
         documentElement.style.fontSize = `${preference.rootFontSize}px`;
-        await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+        await new Promise<void>((resolve) =>
+          uiClock.frame(() => resolve(), canvasElement.ownerDocument.defaultView)
+        );
 
         for (const size of sizes) {
           const button = canvasElement.querySelector<HTMLElement>(

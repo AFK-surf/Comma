@@ -1,0 +1,80 @@
+// This computer's station on the mesh for its owner: each connection's file says `connector.mesh` as Electron writes it
+// (connector-runtime/index.ts:1086, `computerMesh` from electron-main.module.ts:1144–1147, 1358): yes unless the
+// imported `computerMesh` was `off`. Without it the station never asks Salix whom it admits
+// (systems/station/src/connector/config.ts:231, connector.ts:428) and no client reaches it.
+
+import "comma_app_state"
+import "comma_bridge"
+import "comma_core"
+import "comma_net"
+import "comma_protocol"
+import "json"
+import "signals"
+import "ui"
+
+fn dm_token() -> comma_protocol::ConnectorToken {
+  comma_protocol::ConnectorToken::{
+    token: "ct_mesh",
+    server: "wss://salix.example/ws",
+    connect_url: None,
+    alias: None,
+    name: None,
+    device_id: Some("dev_mesh"),
+    access_scope: None,
+    expires_at: None,
+    station_device_cutover: false,
+    env: [].to_imm(),
+  }
+}
+
+// The connection file the host's station worker writes once the core's credential comes, with `computerMesh` as given
+// (None: never imported): its `connector.mesh` as "true", "none" where the key is not there, "other" otherwise.
+fn dm_written(pref : Option[String]) -> String {
+  let tmp = "/tmp/comma-mesh-" + comma_net::os_random_i64().abs().to_string()
+  let _ = fs_mkdir_private(tmp)
+  let st = StationWorkerState::new(tmp, tmp, tmp, desktop_os())
+  let b = signed_in_bridge()
+  match pref {
+    Some(v) => (b.ports.dispatch)(comma_core::CoreCmd::Extra(comma_core::ExtraCmd::SetPref("computerMesh", v)))
+    None => ()
+  }
+  debug_assert(b.ports.core.own_computers() == (pref != Some("off")), "the preference as the core reads it")
+  let sw : ui::Worker[StationCmd, StationEv] = ui::Worker::inline(fn(cmd : StationCmd, emit : (StationEv) -> Unit) { station_step_at(1000L, "", st, cmd, emit) })
+  let aw : ui::Worker[StationAuxCmd, StationEv] = ui::Worker::inline(fn(_c : StationAuxCmd, _e : (StationEv) -> Unit) { () })
+  let host = LocalStationHost::new(b, sw, aw)
+  host.sync_session()
+  let ws = signals::untracked(fn() { b.model.ui.workspace_id.get() })
+  debug_assert(ws != "", "a workspace admitted")
+  // (the core's answer to the worker's mint, as `on_host_rpc` hands it over)
+  host.mint_reqs.set(900, ws)
+  host.on_rpc_result(comma_core::HostRpcResult::ConnectorTokenCreated(900, Ok(dm_token())))
+  let text = ls_fs_read_text(connector_instance_config_path(tmp + "/station", ws)).unwrap_or("")
+  sw.close()
+  aw.close()
+  let cfg = match json::parse(text) {
+    Ok(v) => v
+    Err(_) => {
+      debug_assert(false, "the connection file is written: " + text)
+      return "unwritten"
+    }
+  }
+  match cfg.get("connector") {
+    Some(c) =>
+      match c.get("mesh") {
+        Some(json::Json::Bool(true)) => "true"
+        None => "none"
+        Some(_) => "other"
+      }
+    None => "no connector"
+  }
+}
+
+test "device mesh: the connection file says mesh where Electron's does: by default, with on and with salix" {
+  debug_assert(dm_written(None) == "true", "never imported: on, Electron's default")
+  debug_assert(dm_written(Some("on")) == "true", "on")
+  debug_assert(dm_written(Some("salix")) == "true", "salix: on the mesh, through Salix")
+}
+
+test "device mesh: with off the connection file has no mesh key, as Electron's" {
+  debug_assert(dm_written(Some("off")) == "none", "off: no key")
+}

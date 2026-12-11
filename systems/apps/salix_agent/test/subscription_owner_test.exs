@@ -641,6 +641,98 @@ defmodule SalixAgent.SubscriptionOwnerTest do
     assert current["reset_attempt"]["outcome"] == "already_redeemed"
   end
 
+  test "a plan account keeps valid discovered models across truncated, oversized, empty, or failed refreshes, strips internal fields in public view, and clears on reauthorization",
+       %{tenant: tenant} do
+    a = account(tenant, %{"prepared" => false})
+    answer = :atomics.new(1, signed: false)
+
+    server(fn
+      %{"op" => "/prepare"} ->
+        %{
+          "email" => "user@example.com",
+          "credentials" => %{
+            "access_token" => "fresh-tok",
+            "expired" => "2099-01-01T00:00:00Z"
+          }
+        }
+
+      %{"op" => "/normalize"} ->
+        %{
+          "email" => "other@example.com",
+          "credentials" => %{
+            "access_token" => "reauth-tok",
+            "expired" => "2099-01-01T00:00:00Z"
+          }
+        }
+
+      %{"op" => "/models"} ->
+        case :atomics.get(answer, 1) do
+          0 ->
+            %{
+              "data" => [
+                %{
+                  "id" => "gpt-6.2-sol",
+                  "supports_images" => true,
+                  "reasoning_efforts" => ["high"]
+                },
+                %{"id" => "gpt-6.1-sol"}
+              ],
+              "truncated" => false
+            }
+
+          1 ->
+            %{"data" => [%{"id" => "partial"}], "truncated" => true}
+
+          2 ->
+            %{"data" => Enum.map(1..501, &%{"id" => "m-#{&1}"}), "truncated" => false}
+
+          3 ->
+            %{
+              "data" => [%{"id" => ""}, %{"id" => String.duplicate("x", 201)}],
+              "truncated" => false
+            }
+
+          _ ->
+            {:error, 502, "models_unavailable"}
+        end
+    end)
+
+    # First refresh runs prepare (rotating credential_revision) and still commits cleanly.
+    assert AccountPool.models_due?(a)
+    assert {:ok, saved} = AccountPool.refresh_models(tenant, a["id"])
+    assert saved["models"] == ["gpt-6.2-sol", "gpt-6.1-sol"]
+    assert saved["model_info"] == %{"gpt-6.2-sol" => %{"images" => true, "efforts" => ["high"]}}
+    refute AccountPool.models_due?(saved)
+    assert :ok = AccountPool.refresh_due_models(tenant, a["id"])
+
+    # Public projection hides internal discovery metadata.
+    public = Store.public(saved)
+    refute Map.has_key?(public, "models_checked_at")
+    refute Map.has_key?(public, "models_revision")
+
+    # Truncated, >500, empty-after-sanitization, and 502 responses preserve the last valid list.
+    for failing <- [1, 2, 3, 4] do
+      :atomics.put(answer, 1, failing)
+      assert {:error, _} = AccountPool.refresh_models(tenant, a["id"])
+      assert {:ok, %{"models" => ["gpt-6.2-sol", "gpt-6.1-sol"]}} = Store.get(tenant, a["id"])
+    end
+
+    # Reauthorization clears stale discovered models and metadata.
+    {:ok, current} = Store.get(tenant, a["id"])
+
+    assert {:ok, reauthed} =
+             AccountPool.update(tenant, a["id"], %{
+               "version" => current["version"],
+               "credentials" => %{"access_token" => "new-raw"}
+             })
+
+    assert reauthed["models"] == nil
+    assert {:ok, stored} = Store.get(tenant, a["id"])
+    assert stored["models"] == nil
+    assert stored["models_checked_at"] == nil
+    assert stored["models_revision"] == nil
+  end
+
   test "a slow quota answer from before a reset does not replace the quota the reset read", %{
     tenant: tenant
   } do

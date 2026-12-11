@@ -1,0 +1,80 @@
+// Usage analytics' whole chain on the desktop's side (design v3.1 §8.2): the core under the made-up server, the bridge,
+// the model's consent, the reporter and the desktop's sender, each event's body as it leaves for the net worker. A
+// person's made-up marks (their email, the session and bearer, the code typed, the words sent, a conversation's id) are
+// in play all along; no body carries any of their bytes, and every body is one PostHog's capture takes.
+
+import "comma_app_state"
+import "comma_bridge"
+import "comma_protocol"
+import "json"
+
+let CHAIN_MARKS : Array[String] = ["lin@example.com", "demo-bearer", "s_demo", "424242", "MARKER-7f3a", "c_marker_77"]
+
+test "analytics chain: the whole run's bodies carry no mark of the person, only listed fields" {
+  let app = comma_bridge::DemoApp::new(host_info(comma_protocol::CommaChannel::Staging, 7L, version="2.0.0"), fn(_s : comma_core::Settings) { () })
+  let b = comma_bridge::Bridge::new(app.ports(fn(_u : String) { () }, comma_app_state::Platform::MacOS, false))
+  app.on_step(fn() { b.sync() })
+  let sent : Array[(Int, String, String)] = []
+  let stops : Array[Int] = []
+  let mut n = 0
+  let host = AnalyticsHost::new(
+    AnalyticsBuild::{ key: "phc_chain", host: "https://ph.example.test", build_sha: "unknown" },
+    fn() {
+      n = n + 1
+      let out = StringBuilder::new()
+      for _ in 0..<20 {
+        out.write_string((n % 10).to_string())
+      }
+      out.to_string()
+    },
+    fn() { 1765411200000L + n.to_int64() },
+    fn(g : Int, base : String, body : String) { sent.push((g, base, body)) },
+    fn(g : Int) { stops.push(g) },
+  )
+  b.set_analytics(
+    comma_app_state::AnalyticsCommon::{ channel: "staging", app_version: "2.0.0", build_sha: "unknown" },
+    fn() { 42L },
+    fn(r : comma_app_state::AnalyticsRecord) { host.sink(r) },
+    fn(g : Int) { host.stopped(g) },
+  )
+  b.act(comma_app_state::AppAction::AnalyticsLegacyProfile(false))
+  app.start()
+  b.sync()
+  b.analytics_launch("new_profile")
+  b.analytics_ui_committed()
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  b.act(comma_app_state::AppAction::TypeCode("424242"))
+  b.sync()
+  b.effect(comma_app_state::Effect::SendMessage("home", "MARKER-7f3a"))
+  b.sync()
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::InboxOpen("c_marker_77")))
+  b.sync()
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Plugins)))
+  b.sync()
+  let names : Array[String] = []
+  for s in sent {
+    debug_assert(s.1 == "https://ph.example.test", "the project's host alone")
+    for m in CHAIN_MARKS {
+      debug_assert(!s.2.contains(m), "a mark of the person left in a body (" + m + "): " + s.2)
+    }
+    let v = match json::parse(s.2) {
+      Ok(v) => v
+      Err(_) => json::Json::Null
+    }
+    match v {
+      json::Json::Object(o) => {
+        for k in o.keys() {
+          debug_assert(["api_key", "event", "distinct_id", "properties", "timestamp", "uuid"].contains(k), "a field PostHog's capture takes: " + k)
+        }
+      }
+      _ => debug_assert(false, "a JSON object: " + s.2)
+    }
+    names.push(v.get_str("event").unwrap_or("?"))
+  }
+  let said = names.join(",")
+  for e in ["comma_session_state_changed", "comma_client_opened", "comma_desktop_launched", "$pageview", "comma_client_ready", "$identify", "comma_message_send_requested", "comma_message_send_accepted"] {
+    debug_assert(names.contains(e), "made along the run: " + e + " in " + said)
+  }
+  debug_assert(stops.length() == 0, "never stopped")
+}

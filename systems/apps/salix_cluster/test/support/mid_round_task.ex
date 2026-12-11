@@ -28,7 +28,22 @@ defmodule SalixCluster.TestSupport.MidRoundTask do
     # A fault that an earlier test left in the store must not fail this one.
     start_supervised!(Fake)
     # The recovery pass reads the due work of all Sessions.
-    SalixStore.Repo.query!("TRUNCATE salix_agents, salix_capability_requests CASCADE")
+    SalixStore.Repo.query!("""
+    DO $$
+    BEGIN
+      UPDATE salix_sessions SET context_revision = NULL WHERE context_revision IS NOT NULL;
+      DELETE FROM salix_session_archives;
+      DELETE FROM salix_session_contexts;
+      DELETE FROM salix_session_handoffs;
+      DELETE FROM salix_session_input_dedupe;
+      DELETE FROM salix_session_inputs;
+      DELETE FROM salix_session_records;
+      DELETE FROM salix_session_sources;
+      DELETE FROM salix_sessions;
+      DELETE FROM salix_agents;
+      DELETE FROM salix_capability_requests;
+    END $$;
+    """)
 
     on_exit(fn ->
       SalixAgent.TestSupport.stop_all_agents()

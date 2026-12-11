@@ -13,7 +13,8 @@ defmodule Salix.Bindings.TriageSlackRead do
   alias SalixAgent.{SessionToolDispatch, ToolDisclosure}
   alias SalixIM.{GroupDirectory, ProviderConnects}
   alias SalixIM.Provider.Slack.API
-  alias SalixIM.Triage.{CanonicalJSON, SlackPermalink}
+  alias SalixIM.Triage.SlackPermalink
+  alias SalixIM.CanonicalJSON
 
   @name "triage.slack_read_permalink"
   @authority_keys ~w(provider tenant_id group_id connect_id connect_generation workspace_id approved_channel_id inbound_agent_id app_id bot_user_id bot_id)

@@ -19,9 +19,20 @@ defmodule SalixIM.ConversationSearchDiscoveryTest do
     if SystemsRuntime.Proc.whereis(S3.Fake), do: S3.Fake.reset(), else: start_supervised!(S3.Fake)
 
     SalixStore.RepoTestSetup.exclusively(fn ->
-      Repo.query!(
-        "TRUNCATE salix_conversations, conversation_search_gc_runs, conversation_search_states, conversation_search_backfill_runs CASCADE"
-      )
+      Repo.query!("""
+      DO $$
+      BEGIN
+        DELETE FROM conversation_search_backfill_runs;
+        DELETE FROM conversation_search_documents;
+        DELETE FROM conversation_search_gc_runs;
+        DELETE FROM conversation_search_states;
+        DELETE FROM salix_conversation_archives;
+        DELETE FROM salix_conversation_deliveries;
+        DELETE FROM salix_conversation_messages;
+        DELETE FROM salix_conversation_participants;
+        DELETE FROM salix_conversations;
+      END $$;
+      """)
     end)
 
     Repo.query!(

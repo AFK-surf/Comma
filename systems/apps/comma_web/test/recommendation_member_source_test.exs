@@ -179,6 +179,279 @@ defmodule CommaWeb.RecommendationMemberSourceTest do
              CommaWeb.SlackDirectory.channels_page(ctx.workspace, "user", nil)
   end
 
+  defp tr_scope(ctx, toolkit, source) do
+    {:ok, identity} = RecommendationMemberIdentity.resolve(ctx.workspace, "user", source)
+
+    grant = %{
+      source: source,
+      identity: identity,
+      subject: Comma.ProactiveRootIdentity.subject(toolkit, identity)
+    }
+
+    %{
+      workspace: ctx.workspace,
+      owner_id: "user",
+      workspace_id: "workspace",
+      grants: %{toolkit => grant}
+    }
+  end
+
+  test "a desktop T/R read decodes GitHub comment lists, empty or not, into a cited PRD", ctx do
+    source = Map.put(github_source(ctx), "enabled", true)
+    scope = tr_scope(ctx, "github", source)
+    {:ok, anchor} = SalixStore.ProactiveKernel.anchor("https://github.com/acme/app/issues/7")
+
+    root =
+      Comma.ProactiveRootIdentity.root(
+        "user",
+        "workspace",
+        scope.grants["github"].subject,
+        anchor
+      )
+
+    {:ok, comments} = Agent.start_link(fn -> [] end)
+
+    Req.Test.stub(__MODULE__, fn conn ->
+      case conn.request_path do
+        "/repos/acme/app/issues/7" ->
+          Req.Test.json(conn, %{
+            "html_url" => "https://github.com/acme/app/issues/7",
+            "title" => "Bulk export",
+            "state" => "open",
+            "body" => "A) CSV export B) scheduled email",
+            "user" => %{"id" => 7, "type" => "User"},
+            "comments" => length(Agent.get(comments, & &1)),
+            "assignees" => [%{"id" => 42}]
+          })
+
+        "/repos/acme/app/issues/7/comments" ->
+          Req.Test.json(conn, Agent.get(comments, & &1))
+      end
+    end)
+
+    assert {:ok, read} = CommaWeb.ProactiveAnchorRead.read(scope, root, :none, %{})
+    assert [%{"id" => "issue-7"}] = read["messages"]
+    assert read["complete"] and read["assignees"] == ["42"]
+
+    Agent.update(comments, fn _ ->
+      [
+        %{
+          "id" => 501,
+          "body" => "Decision: ship only A (CSV). B moves to next quarter.",
+          "user" => %{"id" => 9, "type" => "User"},
+          "updated_at" => "2026-12-10T09:00:00Z"
+        }
+      ]
+    end)
+
+    assert {:ok, read} = CommaWeb.ProactiveAnchorRead.read(scope, root, :none, %{})
+    assert Enum.map(read["messages"], & &1["id"]) == ["issue-7", "501"]
+
+    answer = %{
+      "title" => "Bulk export: CSV",
+      "abstain" => false,
+      "verbatim_facts" => [%{"text" => "The goal is A and B.", "cites" => ["root#issue-7"]}],
+      "agreed_scope" => [%{"text" => "Ship A: CSV export.", "cites" => ["root#501"]}],
+      "deferred" => [%{"text" => "B: scheduled email next quarter.", "cites" => ["root#501"]}],
+      "open_questions" => []
+    }
+
+    assert {:ok, prd} =
+             CommaWeb.ProactivePrd.generate(read, fn _input, _opts -> {:ok, answer} end)
+
+    assert prd.markdown =~ "https://github.com/acme/app/issues/7#issuecomment-501"
+    [_, deferred] = String.split(prd.markdown, "## Deferred\n")
+    assert deferred =~ "scheduled email"
+  end
+
+  test "a person's text past the prompt cut still changes the evidence and blocks delivery; a bot's does not",
+       ctx do
+    source = Map.put(github_source(ctx), "enabled", true)
+    scope = tr_scope(ctx, "github", source)
+    {:ok, anchor} = SalixStore.ProactiveKernel.anchor("https://github.com/acme/app/issues/8")
+
+    root =
+      Comma.ProactiveRootIdentity.root(
+        "user",
+        "workspace",
+        scope.grants["github"].subject,
+        anchor
+      )
+
+    long = String.duplicate("范围决定：只做 CSV 导出。", 400)
+    {:ok, comments} = Agent.start_link(fn -> [] end)
+
+    Req.Test.stub(__MODULE__, fn conn ->
+      case conn.request_path do
+        "/repos/acme/app/issues/8" ->
+          Req.Test.json(conn, %{
+            "html_url" => "https://github.com/acme/app/issues/8",
+            "title" => "Export",
+            "state" => "open",
+            "body" => "Scope?",
+            "user" => %{"id" => 7, "type" => "User"},
+            "comments" => 1
+          })
+
+        "/repos/acme/app/issues/8/comments" ->
+          Req.Test.json(conn, Agent.get(comments, & &1))
+      end
+    end)
+
+    comment = fn body, type ->
+      [%{"id" => 601, "body" => body, "user" => %{"id" => 9, "type" => type}}]
+    end
+
+    Agent.update(comments, fn _ -> comment.(long, "User") end)
+    assert byte_size(long) > 4_000
+    assert {:ok, first} = CommaWeb.ProactiveAnchorRead.read(scope, root, :none, %{})
+    refute first["complete"]
+
+    # Only the tail past the 4,000-byte cut changes.
+    Agent.update(comments, fn _ -> comment.(long <> "延期", "User") end)
+    assert {:ok, second} = CommaWeb.ProactiveAnchorRead.read(scope, root, :none, %{})
+    refute second["evidence_rev"] == first["evidence_rev"]
+
+    row = %{contributing_sources: [], evidence_rev: first["evidence_rev"]}
+    assert CommaWeb.ProactiveAnchorRead.verdict_against_draft(second, row) == {:ok, :incomplete}
+
+    # A long bot log does not make a whole issue incomplete.
+    Agent.update(comments, fn _ -> comment.(String.duplicate("ci log line\n", 600), "Bot") end)
+
+    assert {:ok, %{"complete" => true}} =
+             CommaWeb.ProactiveAnchorRead.read(scope, root, :none, %{})
+  end
+
+  test "a cut comment on a linked GitHub edge still changes the Slack root's evidence", ctx do
+    slack = tr_scope(ctx, "slack", Map.put(slack_source(ctx), "enabled", true))
+    github = tr_scope(ctx, "github", Map.put(github_source(ctx), "enabled", true))
+    scope = %{slack | grants: Map.merge(slack.grants, github.grants)}
+
+    {:ok, anchor} =
+      SalixStore.ProactiveKernel.anchor(
+        "https://acme.slack.com/archives/C0FEATURE1/p1796900000000100"
+      )
+
+    root =
+      Comma.ProactiveRootIdentity.root("user", "workspace", scope.grants["slack"].subject, anchor)
+
+    long = String.duplicate("范围决定：只做 CSV 导出。", 400)
+    {:ok, tail} = Agent.start_link(fn -> "" end)
+
+    Req.Test.stub(__MODULE__, fn conn ->
+      cond do
+        String.ends_with?(conn.request_path, "/auth.test") ->
+          Req.Test.json(conn, %{
+            "ok" => true,
+            "url" => "https://acme.slack.com/",
+            "team_id" => "TWORKSPACE"
+          })
+
+        String.ends_with?(conn.request_path, "/conversations.replies") ->
+          Req.Test.json(conn, %{
+            "ok" => true,
+            "has_more" => false,
+            "messages" => [
+              %{
+                "ts" => "1796900000.000100",
+                "user" => "UMEMBER",
+                "text" => "Scope in https://github.com/acme/app/issues/9"
+              }
+            ]
+          })
+
+        conn.request_path == "/repos/acme/app/issues/9" ->
+          Req.Test.json(conn, %{
+            "html_url" => "https://github.com/acme/app/issues/9",
+            "title" => "Export",
+            "state" => "open",
+            "body" => "Scope?",
+            "user" => %{"id" => 7, "type" => "User"},
+            "comments" => 1
+          })
+
+        conn.request_path == "/repos/acme/app/issues/9/comments" ->
+          Req.Test.json(conn, [
+            %{
+              "id" => 701,
+              "body" => long <> Agent.get(tail, & &1),
+              "user" => %{"id" => 9, "type" => "User"}
+            }
+          ])
+      end
+    end)
+
+    assert {:ok, first} = CommaWeb.ProactiveAnchorRead.read(scope, root, :none, %{})
+    assert [%{"key" => "github:acme/app/issues/9", "complete" => false}] = first["edges"]
+    refute first["complete"]
+
+    Agent.update(tail, fn _ -> "延期" end)
+    assert {:ok, second} = CommaWeb.ProactiveAnchorRead.read(scope, root, :none, %{})
+    refute second["evidence_rev"] == first["evidence_rev"]
+  end
+
+  test "a desktop T/R Slack read is live with the member token and complete only on has_more false",
+       ctx do
+    source = Map.put(slack_source(ctx), "enabled", true)
+    scope = tr_scope(ctx, "slack", source)
+
+    {:ok, anchor} =
+      SalixStore.ProactiveKernel.anchor(
+        "https://acme.slack.com/archives/C0FEATURE1/p1796900000000100"
+      )
+
+    root =
+      Comma.ProactiveRootIdentity.root("user", "workspace", scope.grants["slack"].subject, anchor)
+
+    {:ok, page} = Agent.start_link(fn -> %{host: "acme", has_more: :missing} end)
+    live = :atomics.new(1, signed: false)
+
+    Req.Test.stub(__MODULE__, fn conn ->
+      %{host: host, has_more: has_more} = Agent.get(page, & &1)
+
+      cond do
+        String.ends_with?(conn.request_path, "/auth.test") ->
+          Req.Test.json(conn, %{
+            "ok" => true,
+            "url" => "https://#{host}.slack.com/",
+            "team_id" => "TWORKSPACE"
+          })
+
+        String.ends_with?(conn.request_path, "/conversations.replies") ->
+          :atomics.add(live, 1, 1)
+
+          body = %{
+            "ok" => true,
+            "messages" => [%{"ts" => "1796900000.000100", "user" => "UMEMBER", "text" => "Goal"}]
+          }
+
+          Req.Test.json(
+            conn,
+            if(has_more == :missing, do: body, else: Map.put(body, "has_more", has_more))
+          )
+      end
+    end)
+
+    assert {:ok, %{"complete" => false}} =
+             CommaWeb.ProactiveAnchorRead.read(scope, root, :none, %{})
+
+    Agent.update(page, &%{&1 | has_more: true})
+
+    assert {:ok, %{"complete" => false}} =
+             CommaWeb.ProactiveAnchorRead.read(scope, root, :none, %{})
+
+    Agent.update(page, &%{&1 | has_more: false})
+
+    assert {:ok, %{"complete" => true}} =
+             CommaWeb.ProactiveAnchorRead.read(scope, root, :none, %{})
+
+    assert :atomics.get(live, 1) == 3
+
+    # The member's token belongs to another Slack workspace host: refused.
+    Agent.update(page, &%{&1 | host: "globex"})
+    assert {:error, :denied} = CommaWeb.ProactiveAnchorRead.read(scope, root, :none, %{})
+  end
+
   test "Outlook collected resource ids follow only exact admitted URLs" do
     mail_url = "https://outlook.office.com/mail/id/AAMk1"
     event_url = "https://outlook.office.com/calendar/item/AAEv1"
@@ -1446,7 +1719,7 @@ defmodule CommaWeb.RecommendationMemberSourceTest do
 
         {"/search/issues", "is:pr is:open review-requested:renamed-user updated:>=" <> date} ->
           # A review request untouched for a month stays out of the Routine.
-          assert Date.diff(Date.utc_today(), Date.from_iso8601!(date)) in 29..31
+          assert Date.diff(DateTime.to_date(SystemsClock.utc_now()), Date.from_iso8601!(date)) in 29..31
           SystemsRuntime.Proc.send(test, {:github_read, :reviews})
 
           Req.Test.json(conn, %{
@@ -1465,7 +1738,7 @@ defmodule CommaWeb.RecommendationMemberSourceTest do
           assert "is:pr is:open author:renamed-user updated:>=" <> date =
                    Jason.decode!(body)["variables"]["query"]
 
-          assert Date.diff(Date.utc_today(), Date.from_iso8601!(date)) in 29..31
+          assert Date.diff(DateTime.to_date(SystemsClock.utc_now()), Date.from_iso8601!(date)) in 29..31
           SystemsRuntime.Proc.send(test, {:github_read, :authored})
           Req.Test.json(conn, %{"data" => %{"search" => %{"nodes" => []}}})
 

@@ -701,6 +701,7 @@ fn Bridge::side_chat_from_core(self : Bridge) -> Unit {
   let th = self.chat_with_cards(want, self.card_refs)
   if th != w.side_chat {
     w.side_chat = th
+    self.sent_rows_to_model(want, want)
     self.model_do(comma_app_state::AppAction::ChatLoaded(want, th))
   }
   let title = core.chat_title(want)

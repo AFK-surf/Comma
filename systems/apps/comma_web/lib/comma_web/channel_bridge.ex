@@ -951,6 +951,9 @@ defmodule CommaWeb.ChannelBridge do
     end
   end
 
+  defp classify_provider_error(reason) when reason in [:external_chat, :audience_unknown],
+    do: {:permanent, reason}
+
   defp classify_provider_error(reason) do
     if retryable_provider_error?(reason),
       do: {:retryable, reason},

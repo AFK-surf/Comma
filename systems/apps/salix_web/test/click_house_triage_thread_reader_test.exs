@@ -98,11 +98,11 @@ defmodule Salix.Bindings.ClickHouseTriageThreadReaderTest do
   end
 
   test "follow-up reads the same known CH thread without a Slack reader" do
-    previous = SystemsRuntime.get_env(:salix_im, :slack_triage_clickhouse_reader_mod)
-    SystemsRuntime.put_env(:salix_im, :slack_triage_clickhouse_reader_mod, Reader)
+    previous = SystemsRuntime.get_env(:salix_im, :slack_message_mirror_reader_mod)
+    SystemsRuntime.put_env(:salix_im, :slack_message_mirror_reader_mod, Reader)
 
     on_exit(fn ->
-      SystemsRuntime.put_env(:salix_im, :slack_triage_clickhouse_reader_mod, previous)
+      SystemsRuntime.put_env(:salix_im, :slack_message_mirror_reader_mod, previous)
     end)
 
     Process.put(:thread_page, {:ok, page()})

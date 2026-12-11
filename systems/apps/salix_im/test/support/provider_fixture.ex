@@ -17,8 +17,9 @@ defmodule SalixIM.TestSupport.ProviderFixture do
 
     # Schedules live in the node-global control Postgres now, which no
     # S3.Fake.reset can clear — the schedule tests here assert exact fired
-    # sets, so this file truncates for a clean slate.
-    SalixStore.Repo.query!("TRUNCATE schedules, schedule_runs")
+    # sets, so clear both tables in one lightweight statement without TRUNCATE's
+    # ACCESS EXCLUSIVE lock and filenode rewrite.
+    SalixStore.Repo.query!("WITH _r AS (DELETE FROM schedule_runs) DELETE FROM schedules")
 
     prev_s3 = SystemsRuntime.get_env(:salix_store, :s3_backend)
     prev_llm = SystemsRuntime.get_env(:salix_agent, :llm)
@@ -68,8 +69,9 @@ defmodule SalixIM.TestSupport.ProviderFixture do
 
     start_supervised!(MockSlack)
     start_supervised!(FakeTenantAppStore)
+    SalixIM.Provider.Feishu.API.reset_token_cache()
 
-    base_url = BanditServer.serve!(MockSlack)
+    base_url = BanditServer.serve_shared!(MockSlack)
     SystemsRuntime.put_env(:salix_im, :slack_api_base_url, "#{base_url}/api")
     SystemsRuntime.put_env(:salix_im, :slack_files_base_url, "#{base_url}")
 

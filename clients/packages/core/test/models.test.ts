@@ -1037,7 +1037,7 @@ describe("Settings › Model & API", () => {
 
   it("normalizes a legacy cached concise reply style to chat when opening offline", async () => {
     const host = new FakeHost();
-    const prep = startTestCore(host, { replays: false });
+    const prep = startTestCore(host);
     prep.observeSession(signedIn());
     prep.session
       .current()!

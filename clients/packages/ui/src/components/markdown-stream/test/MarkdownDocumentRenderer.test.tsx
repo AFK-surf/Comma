@@ -1,22 +1,18 @@
 import { act, fireEvent, render, screen, waitFor } from "@comma/test-utils/render";
-import NodeRenderer, {
+import { Profiler, useState } from "react";
+import { describe, expect, it, vi } from "vitest";
+import {
   getCustomNodeComponents,
+  MarkdownDocumentRenderer,
   removeCustomComponents,
   setCustomComponents,
+  type BaseNode,
   type CustomComponentMap,
   type NodeComponentProps,
-  type RenderContext,
-} from "markstream-react";
-import { Profiler, useState } from "react";
-import {
-  getMarkdown,
-  parseMarkdownToStructure,
-  type BaseNode,
   type ParsedNode,
-} from "stream-markdown-parser";
-import { describe, expect, it, vi } from "vitest";
-import { MarkdownDocumentRenderer } from "../MarkdownDocumentRenderer";
-import { MarkdownStream } from "../MarkdownStream";
+  type RenderContext,
+} from "../MarkdownDocumentRenderer";
+import { createMarkdownStreamDocumentNodes, MarkdownStream } from "../MarkdownStream";
 
 // A highlight resolves on promises alone, as a worker's reply would. Real Shiki
 // loads its grammars with module imports, real I/O that the test clock does
@@ -79,32 +75,23 @@ describe("MarkdownDocumentRenderer", () => {
     }
   });
 
-  it("observes late scoped registration, replacement and removal like NodeRenderer", () => {
+  it("observes late scoped registration, replacement and removal", () => {
     const customId = "document-registry-updates";
     const nodes = [{ type: "registry_probe", raw: "Fallback content" }] as ParsedNode[];
     const { container, unmount } = render(
-      <>
-        <section>
-          <NodeRenderer customId={customId} nodes={nodes} />
-        </section>
-        <section>
-          <MarkdownDocumentRenderer customId={customId} nodes={nodes} />
-        </section>
-      </>
+      <section>
+        <MarkdownDocumentRenderer customId={customId} nodes={nodes} />
+      </section>
     );
-    const surfaces = [...container.querySelectorAll("section")];
+    const surface = container.querySelector("section")!;
     try {
-      for (const surface of surfaces)
-        expect(surface).toHaveTextContent("Unsupported node type: registry_probe");
+      expect(surface).toHaveTextContent("Unsupported node type: registry_probe");
       act(() => setCustomComponents(customId, { registry_probe: RegistryFirst }));
-      for (const surface of surfaces)
-        expect(surface).toHaveTextContent("First component");
+      expect(surface).toHaveTextContent("First component");
       act(() => setCustomComponents(customId, { registry_probe: RegistrySecond }));
-      for (const surface of surfaces)
-        expect(surface).toHaveTextContent("Second component");
+      expect(surface).toHaveTextContent("Second component");
       act(() => removeCustomComponents(customId));
-      for (const surface of surfaces)
-        expect(surface).toHaveTextContent("Unsupported node type: registry_probe");
+      expect(surface).toHaveTextContent("Unsupported node type: registry_probe");
     } finally {
       unmount();
       removeCustomComponents(customId);
@@ -129,9 +116,6 @@ describe("MarkdownDocumentRenderer", () => {
         customComponents={{ local_probe: RegistryLocal, code_block: StatefulCode }}
       />
     );
-    const hostScope = container
-      .querySelector(".markdown-renderer")!
-      .getAttribute("data-custom-id")!;
     try {
       fireEvent.click(screen.getByRole("button", { name: "Expand" }));
       const code = screen.getByRole("button", { name: "Collapse" });
@@ -152,8 +136,6 @@ describe("MarkdownDocumentRenderer", () => {
       unmount();
       removeCustomComponents(customId);
     }
-    expect(getCustomNodeComponents(hostScope).registry_probe).toBeUndefined();
-    expect(getCustomNodeComponents(hostScope)).toEqual(getCustomNodeComponents());
   });
 
   it("routes late global language components through the original document scope", () => {
@@ -209,11 +191,9 @@ describe("MarkdownDocumentRenderer", () => {
         input === "content"
           ? { content }
           : {
-              nodes: parseMarkdownToStructure(
-                content,
-                getMarkdown("document-replacement"),
-                { final: true }
-              ),
+              nodes: createMarkdownStreamDocumentNodes([
+                { type: "markdown", text: content },
+              ]),
             };
       const props = { animation: "none" as const, streamId: `replacement-${input}` };
       const { container, rerender } = render(
@@ -434,27 +414,18 @@ describe("MarkdownDocumentRenderer", () => {
         maxLiveNodes: 0,
       };
       const { container } = render(
-        <>
-          <section data-testid="legacy">
-            <NodeRenderer nodes={nodes} {...options} />
-          </section>
-          <section data-testid="document">
-            <MarkdownDocumentRenderer nodes={nodes} {...options} />
-          </section>
-        </>
+        <section data-testid="document">
+          <MarkdownDocumentRenderer nodes={nodes} {...options} />
+        </section>
       );
-      const counts = () =>
-        Array.from(
-          container.querySelectorAll("section"),
-          (section) => section.querySelectorAll(".node-content").length
-        );
-      expect(counts()).toEqual([0, 0]);
+      const count = () => container.querySelectorAll(".node-content").length;
+      expect(count()).toBe(0);
       await scheduler.tick();
-      expect(counts()).toEqual([2, 2]);
+      expect(count()).toBe(2);
       await scheduler.tick();
-      expect(counts()).toEqual([4, 4]);
+      expect(count()).toBe(4);
       await scheduler.tick();
-      expect(counts()).toEqual([5, 5]);
+      expect(count()).toBe(5);
     } finally {
       scheduler.restore();
     }
@@ -467,15 +438,7 @@ describe("MarkdownDocumentRenderer", () => {
       const { container } = render(
         <>
           <section>
-            <NodeRenderer nodes={nodes} />
-          </section>
-          <section>
             <MarkdownDocumentRenderer nodes={nodes} sourceMode="nodes" />
-          </section>
-          <section>
-            {nodes.map((node, index) => (
-              <NodeRenderer key={index} nodes={[node]} />
-            ))}
           </section>
           <section>
             <MarkdownDocumentRenderer nodes={nodes} sourceMode="content" />
@@ -487,7 +450,7 @@ describe("MarkdownDocumentRenderer", () => {
           container.querySelectorAll("section"),
           (section) => section.querySelectorAll(".node-content").length
         )
-      ).toEqual([40, 40, 48, 48]);
+      ).toEqual([40, 48]);
     } finally {
       scheduler.restore();
     }
@@ -498,36 +461,23 @@ describe("MarkdownDocumentRenderer", () => {
     try {
       const nodes = textNodes(325);
       const { container } = render(
-        <>
-          <section>
-            {nodes.map((node, index) => (
-              <NodeRenderer key={index} nodes={[node]} />
-            ))}
-          </section>
-          <section>
-            <MarkdownDocumentRenderer nodes={nodes} sourceMode="content" />
-          </section>
-        </>
+        <section>
+          <MarkdownDocumentRenderer nodes={nodes} sourceMode="content" />
+        </section>
       );
-      expect(
-        Array.from(
-          container.querySelectorAll("section"),
-          (section) => section.querySelectorAll(".node-content").length
-        )
-      ).toEqual([325, 325]);
+      expect(container.querySelectorAll(".node-content")).toHaveLength(325);
       expect(container.querySelector(".virtualized")).toBeNull();
     } finally {
       scheduler.restore();
     }
   });
 
-  it("registers a newly introduced root mapping before paint and cleans its scope", () => {
+  it("renders a newly introduced root mapping without warnings", () => {
     const errors = vi.spyOn(console, "error").mockImplementation(() => {});
-    const { container, rerender, unmount } = render(
+    const { container, rerender } = render(
       <MarkdownDocumentRenderer nodes={textNodes(1)} />
     );
     const surface = container.querySelector(".markdown-renderer");
-    const scope = surface!.getAttribute("data-custom-id")!;
     rerender(
       <MarkdownDocumentRenderer
         nodes={[
@@ -539,12 +489,9 @@ describe("MarkdownDocumentRenderer", () => {
     );
     expect(container.querySelector("aside")).toHaveTextContent("New root content");
     expect(container.querySelector(".markdown-renderer")).toBe(surface);
-    expect(getCustomNodeComponents(scope).new_root).toBeDefined();
     expect(errors.mock.calls.flat().join(" ")).not.toMatch(
       /Cannot update.*while rendering/
     );
-    unmount();
-    expect(getCustomNodeComponents(scope).new_root).toBeUndefined();
   });
 
   it("re-renders only the document whose registry scope changed", () => {
@@ -687,7 +634,7 @@ describe("MarkdownDocumentRenderer", () => {
     }
   );
 
-  it("keeps explicit content zero-budget behavior equal to the old per-root hosts", async () => {
+  it("keeps explicit content zero-budget behavior", async () => {
     const scheduler = controlledScheduling();
     try {
       const nodes = textNodes(3);
@@ -697,78 +644,73 @@ describe("MarkdownDocumentRenderer", () => {
         maxLiveNodes: 0,
       };
       const { container, rerender } = render(
-        <>
-          <section>
-            {nodes.map((node, index) => (
-              <NodeRenderer key={index} nodes={[node]} {...options} />
-            ))}
-          </section>
-          <section>
-            <MarkdownDocumentRenderer nodes={nodes} sourceMode="content" {...options} />
-          </section>
-        </>
+        <section>
+          <MarkdownDocumentRenderer nodes={nodes} sourceMode="content" {...options} />
+        </section>
       );
-      const counts = () =>
-        Array.from(
-          container.querySelectorAll("section"),
-          (section) => section.querySelectorAll(".node-content").length
-        );
-      expect(counts()).toEqual([0, 0]);
+      const count = () => container.querySelectorAll(".node-content").length;
+      expect(count()).toBe(0);
       await scheduler.tick();
-      expect(counts()).toEqual([3, 3]);
+      expect(count()).toBe(3);
       const grown = textNodes(4);
       rerender(
-        <>
-          <section>
-            {grown.map((node, index) => (
-              <NodeRenderer key={index} nodes={[node]} {...options} />
-            ))}
-          </section>
-          <section>
-            <MarkdownDocumentRenderer nodes={grown} sourceMode="content" {...options} />
-          </section>
-        </>
+        <section>
+          <MarkdownDocumentRenderer nodes={grown} sourceMode="content" {...options} />
+        </section>
       );
-      expect(counts()).toEqual([3, 3]);
+      expect(count()).toBe(3);
       await scheduler.tick();
-      expect(counts()).toEqual([4, 4]);
+      expect(count()).toBe(4);
     } finally {
       scheduler.restore();
     }
   });
 
-  it("retains lazy visibility and bounded live windows from the scheduling host", async () => {
-    const scheduler = controlledScheduling();
-    try {
-      const nodes = textNodes(12);
-      const { container, rerender } = render(
-        <MarkdownDocumentRenderer
-          nodes={nodes}
-          initialRenderBatchSize={0}
-          maxLiveNodes={20}
-        />
-      );
-      expect(container.querySelectorAll(".node-content")).toHaveLength(0);
-      const target = container.querySelector('[data-node-index="2"]')!;
-      await scheduler.reveal(target);
-      // Upstream visibility records eligibility; a subsequent AST update paints it.
-      rerender(
-        <MarkdownDocumentRenderer
-          nodes={textNodes(13)}
-          initialRenderBatchSize={0}
-          maxLiveNodes={20}
-        />
-      );
-      expect(target.querySelector(".node-content")).toHaveTextContent("root 2");
-      rerender(
-        <MarkdownDocumentRenderer nodes={nodes} maxLiveNodes={4} liveNodeBuffer={1} />
-      );
-      expect(container.querySelector(".markdown-renderer")).toHaveClass("virtualized");
-      expect(container.querySelectorAll(".node-slot").length).toBeLessThanOrEqual(4);
-      expect(container.querySelectorAll(".node-spacer")).toHaveLength(2);
-    } finally {
-      scheduler.restore();
-    }
+  it("retains bounded live windows when maxLiveNodes is set", () => {
+    const nodes = textNodes(12);
+    const { container } = render(
+      <MarkdownDocumentRenderer nodes={nodes} maxLiveNodes={4} liveNodeBuffer={1} />
+    );
+    expect(container.querySelector(".markdown-renderer")).toHaveClass("virtualized");
+    expect(container.querySelectorAll(".node-slot").length).toBeLessThanOrEqual(4);
+    expect(container.querySelectorAll(".node-spacer")).toHaveLength(2);
+  });
+
+  it("mounts earlier slots when scrolled back to the top and preserves spacer heights", () => {
+    const nodes = textNodes(12);
+    const { container } = render(
+      <div data-testid="scroll-host" style={{ height: "200px", overflowY: "auto" }}>
+        <MarkdownDocumentRenderer nodes={nodes} maxLiveNodes={4} />
+      </div>
+    );
+    const scrollHost = container.querySelector<HTMLElement>(
+      '[data-testid="scroll-host"]'
+    )!;
+    const spacers = () =>
+      container.querySelectorAll<HTMLElement>(".markdown-renderer > .node-spacer");
+
+    // Starts at the top (slots 0..3) when scrollTop is 0, with non-zero bottom spacer height.
+    expect(container).toHaveTextContent("root 0");
+    expect(container).not.toHaveTextContent("root 11");
+    expect(Number.parseInt(spacers()[0]!.style.height, 10)).toBe(0);
+    expect(Number.parseInt(spacers()[1]!.style.height, 10)).toBeGreaterThan(0);
+
+    // Scrolling down mounts the tail slot and shifts height to the top spacer.
+    act(() => {
+      scrollHost.scrollTop = 1000;
+      scrollHost.dispatchEvent(new Event("scroll"));
+    });
+    expect(container).toHaveTextContent("root 11");
+    expect(container).not.toHaveTextContent("root 0");
+    expect(Number.parseInt(spacers()[0]!.style.height, 10)).toBeGreaterThan(0);
+
+    // Scrolling back to the top remounts the first slot.
+    act(() => {
+      scrollHost.scrollTop = 0;
+      scrollHost.dispatchEvent(new Event("scroll"));
+    });
+    expect(container).toHaveTextContent("root 0");
+    expect(container).not.toHaveTextContent("root 11");
   });
 });
 
@@ -843,64 +785,19 @@ function textNodes(count: number): BaseNode[] {
 
 function controlledScheduling() {
   let nextId = 0;
-  const idle = new Map<number, IdleRequestCallback>();
-  const observers = new Set<{
-    callback: IntersectionObserverCallback;
-    targets: Set<Element>;
-  }>();
-  vi.stubGlobal("requestIdleCallback", (callback: IdleRequestCallback) => {
+  const frames = new Map<number, FrameRequestCallback>();
+  vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => {
     const id = ++nextId;
-    idle.set(id, callback);
+    frames.set(id, callback);
     return id;
   });
-  vi.stubGlobal("cancelIdleCallback", (id: number) => idle.delete(id));
-  vi.stubGlobal(
-    "IntersectionObserver",
-    class {
-      entry: { callback: IntersectionObserverCallback; targets: Set<Element> };
-      constructor(callback: IntersectionObserverCallback) {
-        this.entry = { callback, targets: new Set() };
-        observers.add(this.entry);
-      }
-      observe(target: Element) {
-        this.entry.targets.add(target);
-      }
-      unobserve(target: Element) {
-        this.entry.targets.delete(target);
-      }
-      disconnect() {
-        this.entry.targets.clear();
-        observers.delete(this.entry);
-      }
-      takeRecords() {
-        return [];
-      }
-    }
-  );
+  vi.stubGlobal("cancelAnimationFrame", (id: number) => frames.delete(id));
   return {
     async tick() {
-      const callbacks = [...idle.values()];
-      idle.clear();
+      const callbacks = [...frames.values()];
+      frames.clear();
       await act(async () => {
-        for (const callback of callbacks)
-          callback({ didTimeout: true, timeRemaining: () => 0 });
-      });
-    },
-    async reveal(target: Element) {
-      await act(async () => {
-        for (const observer of observers) {
-          if (observer.targets.has(target))
-            observer.callback(
-              [
-                {
-                  target,
-                  isIntersecting: true,
-                  intersectionRatio: 1,
-                } as IntersectionObserverEntry,
-              ],
-              {} as IntersectionObserver
-            );
-        }
+        for (const callback of callbacks) callback(0);
       });
     },
     restore() {

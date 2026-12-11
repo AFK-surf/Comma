@@ -467,11 +467,49 @@ defmodule SalixEnv.ComputeReconcilerTest do
     end
   end
 
-  setup do
+  setup_all do
     SalixStore.RepoTestSetup.exclusively(fn ->
       Repo.query!(
         "TRUNCATE compute_runtime_release, session_work_candidates, compute_reconciler_claims, compute_reconciler_cursors, agent_vmm_audit_events, agent_vmm_sessions, compute_commands, compute_grants, compute_runtime_instances, compute_workloads, compute_allocations, compute_provider_bindings, compute_environments, compute_pools, agent_vmm_registrations CASCADE"
       )
+    end)
+
+    :ok
+  end
+
+  setup do
+    # setup_all runs TRUNCATE ... CASCADE once; per-test isolation uses this
+    # leaf-to-root DELETE list (add any new child tables referencing compute_*
+    # or agent_vmm_registrations here).
+    SalixStore.RepoTestSetup.exclusively(fn ->
+      Repo.query!("""
+      DO $$
+      BEGIN
+        DELETE FROM compute_runtime_release;
+        DELETE FROM session_work_candidates;
+        DELETE FROM compute_reconciler_claims;
+        DELETE FROM compute_reconciler_cursors;
+        DELETE FROM agent_vmm_audit_events;
+        DELETE FROM agent_vmm_registration_observations;
+        DELETE FROM agent_vmm_sessions;
+        DELETE FROM compute_runtime_inputs;
+        DELETE FROM compute_runtime_instances;
+        DELETE FROM compute_commands;
+        DELETE FROM compute_grants;
+        DELETE FROM coding_sandbox_attachments;
+        DELETE FROM external_worker_bindings;
+        DELETE FROM external_worker_operations;
+        DELETE FROM service_routes;
+        DELETE FROM service_exports;
+        DELETE FROM service_imports;
+        DELETE FROM compute_workloads;
+        DELETE FROM compute_allocations;
+        DELETE FROM compute_provider_bindings;
+        DELETE FROM compute_environments;
+        DELETE FROM compute_pools;
+        DELETE FROM agent_vmm_registrations;
+      END $$;
+      """)
     end)
 
     {:ok, registration} =
@@ -1636,7 +1674,7 @@ defmodule SalixEnv.ComputeReconcilerTest do
     assert %DateTime{} = retrying.next_retry_at
 
     Repo.delete_all(Compute.ReconcilerClaim)
-    Repo.query!("TRUNCATE compute_reconciler_cursors")
+    Repo.query!("DELETE FROM compute_reconciler_cursors")
 
     Process.put(
       :compute_reconciler_image_import_result,

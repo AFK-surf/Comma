@@ -122,10 +122,7 @@ export function absentRealm(realm: Realm, due: (at: number) => void): Realm {
   };
 }
 
-const unmarked = () =>
-  new Error(
-    "The record does not say where the page rested: make it again (COMMA_WORLD_RECORDS=record)."
-  );
+const unmarked = () => new Error("The record does not say where the page rested.");
 const shown = (data: unknown) => (JSON.stringify(data) ?? String(data)).slice(0, 160);
 const described = (entry: Exchanged) =>
   `${entry.dir}${entry.data === undefined ? "" : ` ${shown(entry.data)}`} at ${entry.at} ms`;

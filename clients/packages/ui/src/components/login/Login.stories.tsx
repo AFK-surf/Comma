@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import type { Meta, StoryObj } from "@storybook/react-vite";
+import { uiClock } from "../../clock";
 import { Login } from "./Login";
 
 const meta = {
@@ -113,10 +114,9 @@ const ErrorAnimationDemo = () => {
   const [errorMessage, setErrorMessage] = useState<string | undefined>();
 
   useEffect(() => {
-    const timer = window.setTimeout(() => {
+    return uiClock.after(ERROR_ANIMATION_DELAY_MS, () => {
       setErrorMessage(INVALID_CODE_ERROR);
-    }, ERROR_ANIMATION_DELAY_MS);
-    return () => window.clearTimeout(timer);
+    });
   }, []);
 
   return (

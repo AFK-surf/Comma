@@ -26,30 +26,42 @@ defmodule SalixAgent.SubscriptionQuotaWorker do
 
       case SubscriptionStore.query(sql, []) do
         {:ok, %{rows: rows}} ->
-          SystemsClock.async_stream(
-            rows,
-            fn [tenant, id, version] ->
-              claimed_edition = SubscriptionStore.edition(version)
+          succeeded =
+            rows
+            |> SystemsClock.async_stream(
+              fn [tenant, id, version] ->
+                claimed_edition = SubscriptionStore.edition(version)
 
-              case AccountPool.quota(tenant, id) do
-                {:ok, _} ->
-                  SubscriptionStore.query(
-                    "UPDATE subscription_accounts SET poll_delay_seconds=0 WHERE tenant_id=$1 AND id=$2 AND split_part(version, '.', 1)=$3",
-                    [tenant, id, claimed_edition]
-                  )
+                case AccountPool.quota(tenant, id) do
+                  {:ok, _} ->
+                    SubscriptionStore.query(
+                      "UPDATE subscription_accounts SET poll_delay_seconds=0 WHERE tenant_id=$1 AND id=$2 AND split_part(version, '.', 1)=$3",
+                      [tenant, id, claimed_edition]
+                    )
 
-                _ ->
-                  SubscriptionStore.query(
-                    "UPDATE subscription_accounts SET poll_delay_seconds=LEAST(7200,GREATEST(900,poll_delay_seconds*2)), next_poll_at=now()+LEAST(7200,GREATEST(900,poll_delay_seconds*2))*interval '1 second' WHERE tenant_id=$1 AND id=$2 AND split_part(version, '.', 1)=$3",
-                    [tenant, id, claimed_edition]
-                  )
-              end
-            end,
-            max_concurrency: 4,
-            timeout: 45_000,
-            on_timeout: :kill_task
-          )
-          |> Stream.run()
+                    {:ok, {tenant, id}}
+
+                  _ ->
+                    SubscriptionStore.query(
+                      "UPDATE subscription_accounts SET poll_delay_seconds=LEAST(7200,GREATEST(900,poll_delay_seconds*2)), next_poll_at=now()+LEAST(7200,GREATEST(900,poll_delay_seconds*2))*interval '1 second' WHERE tenant_id=$1 AND id=$2 AND split_part(version, '.', 1)=$3",
+                      [tenant, id, claimed_edition]
+                    )
+
+                    :error
+                end
+              end,
+              max_concurrency: 4,
+              timeout: 45_000,
+              on_timeout: :kill_task
+            )
+            |> Enum.flat_map(fn
+              {:ok, {:ok, pair}} -> [pair]
+              _ -> []
+            end)
+
+          # Model discovery runs in its own bounded pass after quota polling so a
+          # slow `/models` response never blocks or times out the 45s quota step.
+          refresh_due_subscription_models(succeeded)
 
         _ ->
           :ok
@@ -62,5 +74,18 @@ defmodule SalixAgent.SubscriptionQuotaWorker do
     end
 
     {:noreply, schedule()}
+  end
+
+  defp refresh_due_subscription_models([]), do: :ok
+
+  defp refresh_due_subscription_models(accounts) do
+    accounts
+    |> SystemsClock.async_stream(
+      fn {tenant, id} -> AccountPool.refresh_due_models(tenant, id) end,
+      max_concurrency: 4,
+      timeout: 15_000,
+      on_timeout: :kill_task
+    )
+    |> Stream.run()
   end
 end

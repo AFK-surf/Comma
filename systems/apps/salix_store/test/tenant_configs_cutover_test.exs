@@ -6,7 +6,7 @@ defmodule SalixStore.TenantConfigsCutoverTest do
 
   setup do
     S3.Fake.reset()
-    Repo.query!("TRUNCATE tenant_configs")
+    Repo.query!("DELETE FROM tenant_configs")
     Repo.query!("DELETE FROM salix_cutover_markers WHERE name = 'tenant_configs_v1'")
 
     on_exit(fn ->

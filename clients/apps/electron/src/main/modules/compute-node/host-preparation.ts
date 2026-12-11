@@ -42,17 +42,6 @@ const DEFAULT_PREPARATION_MS = 45 * 60_000;
 const PUBLISH_TIMEOUT_MS = 10 * 60_000;
 const LOCK_POLL_MS = 250;
 
-/** The Host preflight found too little free disk space. Nothing was installed. */
-export class HostPreflightError extends Error {
-  constructor(
-    readonly requiredBytes: number,
-    readonly availableBytes: number
-  ) {
-    super(
-      `Agent VMM Host needs ${Math.ceil(requiredBytes / 1024 ** 3)} GB of free disk space.`
-    );
-  }
-}
 export type HostPreparationState = NonNullable<ComputeNodeState["preparation"]>;
 export type HostCommand = (
   command: string,

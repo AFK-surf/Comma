@@ -203,7 +203,7 @@ test "Task cards: a question taking several picks in a Task beside the board, an
   r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None)))
   r.b.act(comma_app_state::AppAction::SelectTask(Some("t-trip")))
   let multi = demo_msg("m-mq", 7, "agent", "Which checks?", "", more=",{\"type\":\"question\",\"prompt\":\"Which checks should run?\",\"multi_select\":true,\"choices\":[{\"id\":\"lint\",\"label\":\"Lint\",\"recommended\":true},{\"id\":\"unit\",\"label\":\"Unit tests\"},{\"id\":\"e2e\",\"label\":\"E2E\"}]}")
-  debug_assert(r.app.host.stream_push("/v1/comma/groups/g_demo/conversations/t-trip/events", "data: {\"type\":\"snapshot\",\"messages\":[" + multi + "]}\n\n"), "the Task's chat is live")
+  debug_assert(r.app.task_said("t-trip", [multi]), "the Task's chat is live")
   r.app.settle()
   let card = match model_card(m.thread_messages("t-trip"), "m-mq") {
     Some(c) => c

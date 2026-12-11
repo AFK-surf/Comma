@@ -4,7 +4,7 @@ defmodule SalixStore.MeetingGroupProjectionsTest do
   alias SalixStore.{MeetingGroupProjections, Repo}
 
   setup do
-    Repo.query!("TRUNCATE meeting_group_projections")
+    Repo.query!("DELETE FROM meeting_group_projections")
     Repo.query!("DELETE FROM salix_cutover_markers WHERE name = 'meeting_group_projection_v1'")
 
     on_exit(fn ->

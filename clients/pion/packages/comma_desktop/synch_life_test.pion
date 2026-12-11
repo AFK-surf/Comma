@@ -1,0 +1,568 @@
+// The local Drive node's life (src/synch_life.pion) against a scripted `synch` and a test clock: the scenarios of
+// Electron's apps/electron/src/main/test/synchronicity.test.ts and of the core's
+// packages/core/test/drive-files.test.ts that the node's start, name, restarts and close answer for. The worker
+// thread, the real CLI and the window's `Start` are run by the smoke host (smoke_host.pion, synchronicity_e2e_7c_life).
+
+struct LifeRig {
+  calls : Array[String]
+  runs : Array[(String, Int64, Bool)]
+  mut now : Int64
+  mut db : Bool
+  ids : Array[(String, String)]
+  // (what `synch id` fails with before it answers, one per ask)
+  id_errs : Array[String]
+  mut id_at : Int
+  mut publishes : Int
+  mut publish_fails : String
+  mut lists : Int
+  mut list_says : String
+  shows : Array[(String, String)]
+  mut emits : Int
+  mut aborted : Bool
+  logs : Array[String]
+  mut answer : (String, Int64) -> SynchRun
+}
+
+fn ran(code : Int, err : String) -> SynchRun {
+  SynchRun::{ code, out: "", err, timed_out: false, aborted: false }
+}
+
+fn life_rig() -> LifeRig {
+  LifeRig::{
+    calls: [],
+    runs: [],
+    now: 1000L,
+    db: true,
+    ids: [("key:mk6tw5zohhabc", "")],
+    id_errs: [],
+    id_at: 0,
+    publishes: 0,
+    publish_fails: "",
+    lists: 0,
+    list_says: "ready",
+    shows: [],
+    emits: 0,
+    aborted: false,
+    logs: [],
+    // (a daemon not running, started at once)
+    answer: fn(cmd : String, _t : Int64) -> SynchRun {
+      if cmd == "daemon status" { ran(1, "no daemon is running") } else { ran(0, "") }
+    },
+  }
+}
+
+fn LifeRig::ports(self : LifeRig) -> SynchPorts {
+  SynchPorts::{
+    run: fn(args : Array[String], timeout : Int64, abortable : Bool) -> SynchRun {
+      let cmd = args.join(" ")
+      self.calls.push(cmd)
+      self.runs.push((cmd, timeout, abortable))
+      (self.answer)(cmd, timeout)
+    },
+    now: fn() { self.now },
+    sleep: fn(ms : Int64) { self.now = self.now + ms },
+    missing: fn() { "" },
+    prepare: fn() { self.db },
+    identity: fn() -> Result[(String, String), String] {
+      self.calls.push("id")
+      if self.id_errs.length() > 0 {
+        let e = self.id_errs[0]
+        self.id_errs.remove(0)
+        return Err(e)
+      }
+      let at = if self.id_at < self.ids.length() { self.id_at } else { self.ids.length() - 1 }
+      self.id_at = self.id_at + 1
+      Ok(self.ids[at])
+    },
+    domain_refresh: fn() -> Result[Unit, String] {
+      self.calls.push("domain refresh")
+      Ok(())
+    },
+    publish_default: fn() -> Result[Unit, String] {
+      self.calls.push("publish")
+      if self.publish_fails != "" {
+        return Err(self.publish_fails)
+      }
+      self.publishes = self.publishes + 1
+      Ok(())
+    },
+    show: fn(status : String, reason : String) { self.shows.push((status, reason)) },
+    list: fn() -> String {
+      self.calls.push("list")
+      self.lists = self.lists + 1
+      self.list_says
+    },
+    emit: fn() { self.emits = self.emits + 1 },
+    aborted: fn() { self.aborted },
+    log: fn(line : String) { self.logs.push(line) },
+  }
+}
+
+fn LifeRig::since(self : LifeRig, from : Int) -> Array[String] {
+  let out : Array[String] = []
+  for i in from..<self.calls.length() {
+    out.push(self.calls[i])
+  }
+  out
+}
+
+fn LifeRig::count(self : LifeRig, cmd : String) -> Int {
+  let mut n = 0
+  for c in self.calls {
+    if c == cmd {
+      n = n + 1
+    }
+  }
+  n
+}
+
+// (the clock moved on to `at` and the worker woken as `synch_run_loop` wakes it)
+fn LifeRig::advance(self : LifeRig, life : SynchLife, by : Int64) -> Unit {
+  let until = self.now + by
+  while life.next_due() != 0L && life.next_due() <= until {
+    if life.next_due() > self.now {
+      self.now = life.next_due()
+    }
+    life.tick(self.ports())
+  }
+  self.now = until
+}
+
+test "synch life: a cold data directory is initialised, its daemon started, its folder published, then ready (synchronicity.test.ts:238)" {
+  let rig = life_rig()
+  rig.db = false
+  let life = SynchLife::new()
+  life.boot(rig.ports())
+  debug_assert(rig.calls == ["init", "daemon status", "daemon start", "id", "publish", "list"], "init, status, start, name, folder, then the listing: " + rig.calls.join(",") + "")
+  debug_assert(life.status == "ready" && life.reason == "", "ready")
+  debug_assert(rig.runs[1].1 == SYNCH_STATUS_TIMEOUT_MS && rig.runs[2].1 == SYNCH_START_TIMEOUT_MS, "status has 5 s, start 130 s")
+  debug_assert(rig.runs[0].2 && rig.runs[1].2 && rig.runs[2].2, "each given up when the app closes")
+  // (a second Start does nothing: the node is started once)
+  life.boot(rig.ports())
+  debug_assert(rig.count("daemon start") == 1, "started once")
+}
+
+test "synch life: a running daemon is left alone, yet the node's name and folder are still settled (synchronicity.test.ts:381)" {
+  let rig = life_rig()
+  rig.answer = fn(_cmd : String, _t : Int64) -> SynchRun { ran(0, "") }
+  let life = SynchLife::new()
+  life.boot(rig.ports())
+  debug_assert(rig.calls == ["daemon status", "id", "publish", "list"], "no init, no start: " + rig.calls.join(",") + "")
+  debug_assert(life.status == "ready", "ready")
+}
+
+test "synch life: a daemon that will not start is an error with why, never a crash (synchronicity.test.ts:441)" {
+  let rig = life_rig()
+  rig.answer = fn(cmd : String, _t : Int64) -> SynchRun {
+    if cmd == "daemon start" { ran(2, "address in use") } else if cmd == "daemon status" { ran(1, "") } else { ran(0, "") }
+  }
+  let life = SynchLife::new()
+  life.boot(rig.ports())
+  debug_assert(life.status == "error" && life.reason == "synch daemon start exited with 2: address in use", "why: " + life.reason)
+  debug_assert(rig.count("daemon start") == 1 && rig.count("publish") == 0, "not tried again, nothing published")
+  debug_assert(rig.shows[rig.shows.length() - 1] == ("error", life.reason) && rig.emits > 0, "Drive is told")
+  debug_assert(rig.logs == ["synchronicity node failed to start: synch daemon start exited with 2: address in use"], "logged once")
+}
+
+test "synch life: a start the previous daemon still blocks is tried again 100 ms on (synchronicity.test.ts:458)" {
+  let rig = life_rig()
+  let mut starts = 0
+  rig.answer = fn(cmd : String, _t : Int64) -> SynchRun {
+    if cmd == "daemon status" {
+      ran(1, "not running")
+    } else if cmd == "daemon start" {
+      starts = starts + 1
+      if starts == 1 { ran(1, "another daemon or CAS migration owns this data directory") } else { ran(0, "") }
+    } else {
+      ran(0, "")
+    }
+  }
+  let t0 = rig.now
+  let life = SynchLife::new()
+  life.boot(rig.ports())
+  debug_assert(life.status == "ready" && starts == 2, "ready after the second start")
+  debug_assert(rig.now - t0 == SYNCH_START_RETRY_MS, "100 ms between them")
+  debug_assert(rig.runs[2].1 == SYNCH_START_TIMEOUT_MS - SYNCH_START_RETRY_MS, "the second has what is left of the 130 s")
+}
+
+test "synch life: 130 s is the start's whole deadline, a hung launch included; a status that does not answer is an error, not a start (synchronicity.test.ts:665, 2043)" {
+  // (a launch that hangs: killed at its deadline)
+  let rig = life_rig()
+  rig.answer = fn(cmd : String, t : Int64) -> SynchRun {
+    if cmd == "daemon start" {
+      rig.now = rig.now + t
+      SynchRun::{ code: -1, out: "", err: "", timed_out: true, aborted: false }
+    } else if cmd == "daemon status" {
+      ran(1, "")
+    } else {
+      ran(0, "")
+    }
+  }
+  let life = SynchLife::new()
+  life.boot(rig.ports())
+  debug_assert(life.status == "error" && life.reason == "synch daemon start timed out", "timed out: " + life.reason)
+  debug_assert(rig.count("daemon start") == 1, "one launch, killed")
+  // (the previous daemon holds the directory the whole time: tried until the 130 s are gone)
+  let busy = life_rig()
+  busy.answer = fn(cmd : String, _t : Int64) -> SynchRun {
+    if cmd == "daemon start" { ran(1, "another daemon or CAS migration owns this data directory") } else if cmd == "daemon status" { ran(1, "") } else { ran(0, "") }
+  }
+  let t0 = busy.now
+  let life2 = SynchLife::new()
+  life2.boot(busy.ports())
+  debug_assert(life2.status == "error" && life2.reason == "synch daemon start timed out", "why: " + life2.reason)
+  debug_assert(busy.now - t0 == SYNCH_START_TIMEOUT_MS, "tried for the 130 s, no longer")
+  debug_assert(busy.count("daemon start") == (SYNCH_START_TIMEOUT_MS / SYNCH_START_RETRY_MS).to_int(), "every 100 ms")
+  // (a status probe that does not answer in 5 s)
+  let mute = life_rig()
+  mute.answer = fn(cmd : String, _t : Int64) -> SynchRun {
+    if cmd == "daemon status" { SynchRun::{ code: -1, out: "", err: "", timed_out: true, aborted: false } } else { ran(0, "") }
+  }
+  let life3 = SynchLife::new()
+  life3.boot(mute.ports())
+  debug_assert(life3.status == "error" && life3.reason == "synch daemon status timed out", "status timed out")
+  debug_assert(mute.count("daemon start") == 0, "never taken for a stopped daemon")
+}
+
+test "synch life: a node its zone has not named waits in starting, asked again every 5 s, Drive shown or not; nothing published till it is named (synchronicity.test.ts:1499)" {
+  let rig = life_rig()
+  rig.ids.clear()
+  rig.ids.push(("", "acme.example"))
+  rig.ids.push(("", "acme.example"))
+  rig.ids.push(("key:mk6tw5zohhabc", ""))
+  let life = SynchLife::new()
+  life.boot(rig.ports())
+  debug_assert(life.status == "starting" && life.reason == "Waiting for acme.example to name this device.", "waiting: " + life.reason)
+  debug_assert(rig.count("domain refresh") == 1 && rig.publishes == 0 && rig.lists == 0, "asked again at once; nothing published or listed")
+  debug_assert(life.next_due() == rig.now + SYNCH_NAME_RECHECK_MS, "asked again in 5 s")
+  rig.advance(life, SYNCH_NAME_RECHECK_MS - 1L)
+  debug_assert(rig.count("id") == 1, "not before 5 s")
+  rig.advance(life, 1L)
+  debug_assert(rig.count("id") == 2 && rig.count("domain refresh") == 2 && life.status == "starting" && rig.publishes == 0, "still waiting at 5 s")
+  rig.advance(life, SYNCH_NAME_RECHECK_MS)
+  debug_assert(life.status == "ready" && rig.publishes == 1 && rig.count("domain refresh") == 2, "named at 10 s: published, ready")
+  debug_assert(life.next_due() == 0L, "nothing more to ask")
+  debug_assert(rig.lists == 1, "Drive told, though not shown")
+}
+
+test "synch life: a node never named is an error after 5 minutes; an identity without an origin is one at once (synchronicity.test.ts:1542)" {
+  let rig = life_rig()
+  rig.ids.clear()
+  rig.ids.push(("", "acme.example"))
+  let life = SynchLife::new()
+  life.boot(rig.ports())
+  rig.advance(life, SYNCH_NAME_WAIT_MS - 1L)
+  debug_assert(life.status == "starting", "still waiting before 5 minutes")
+  rig.advance(life, SYNCH_NAME_RECHECK_MS)
+  debug_assert(life.status == "error" && life.reason == "acme.example has not named this device after 5 minutes. Its enrollment record may be missing; try again, or re-enroll this device.", "failed: " + life.reason)
+  // (asked no more for its name; an error, Drive not shown: started again on the backoff, as any node that could not start)
+  debug_assert(rig.publishes == 0 && life.next_due() > rig.now && life.next_due() <= rig.now + DRIVE_NODE_RESTART_BACKOFF_MS, "never published; started again within 5 s")
+  let blank = life_rig()
+  blank.ids.clear()
+  blank.ids.push(("", ""))
+  let life2 = SynchLife::new()
+  life2.boot(blank.ports())
+  debug_assert(life2.status == "error" && blank.publishes == 0, "no origin, no node")
+}
+
+test "synch life: while Drive is shown a node that could not start is started again at once, then after 5, 10, 20 and 40 s, five times; a refresh gives five more (drive-files.test.ts:371, 382)" {
+  let rig = life_rig()
+  rig.answer = fn(cmd : String, _t : Int64) -> SynchRun {
+    if cmd == "daemon start" { ran(2, "no disk") } else if cmd == "daemon status" { ran(1, "") } else { ran(0, "") }
+  }
+  let life = SynchLife::new()
+  life.boot(rig.ports())
+  debug_assert(life.status == "error" && rig.count("daemon start") == 1, "the first start failed")
+  let starts = fn() { rig.count("daemon start") - 1 }
+  life.seen(rig.ports(), true)
+  debug_assert(starts() == 1 && rig.count("daemon stop") == 0, "started again once Drive is shown, a live daemon never stopped")
+  rig.advance(life, DRIVE_NODE_POLL_MS)
+  debug_assert(rig.shows[rig.shows.length() - 1] == ("error", "synch daemon start exited with 2: no disk"), "read again 1.5 s on: still failing")
+  let waits = [5000L, 10000L, 20000L, 40000L]
+  for i in 0..<waits.length() {
+    let wait = waits[i]
+    rig.advance(life, wait / 2L)
+    debug_assert(starts() == i + 1, "not before its backoff (\{i})")
+    rig.advance(life, wait / 2L + DRIVE_NODE_POLL_MS)
+    debug_assert(starts() == i + 2, "again after \{wait} ms")
+  }
+  rig.advance(life, DRIVE_NODE_REFRESH_MS * 4L)
+  debug_assert(starts() == 5 && life.next_due() == 0L, "five at most")
+  // (Drive read again (back to the front, or "Try again"): five more)
+  life.front(rig.ports())
+  debug_assert(starts() == 6, "started again on a refresh")
+  // (Drive no longer shown: the node still failing is started again unseen, on the same backoff and count (one used),
+  // four more after 10, 20, 40 and 80 s, then none)
+  life.seen(rig.ports(), false)
+  rig.advance(life, 9999L)
+  debug_assert(starts() == 6, "not before its backoff")
+  rig.advance(life, 1L + 20000L + 40000L + 80000L)
+  debug_assert(starts() == 10, "the restarts left, unseen: " + starts().to_string())
+  rig.advance(life, 200000L)
+  debug_assert(starts() == 10 && life.next_due() == 0L, "then none")
+}
+
+test "synch life: a ready node is read every 20 s while shown; a failed read shows the error but never restarts it (drive-files.test.ts, synchronicity.test.ts:1181)" {
+  let rig = life_rig()
+  rig.answer = fn(_cmd : String, _t : Int64) -> SynchRun { ran(0, "") }
+  let life = SynchLife::new()
+  life.boot(rig.ports())
+  let lists0 = rig.lists
+  life.seen(rig.ports(), true)
+  debug_assert(rig.lists == lists0 + 1 && life.next_due() == rig.now + DRIVE_NODE_REFRESH_MS, "read now, again in 20 s")
+  rig.advance(life, DRIVE_NODE_REFRESH_MS)
+  debug_assert(rig.lists == lists0 + 2, "read at 20 s")
+  rig.list_says = "error"
+  rig.advance(life, DRIVE_NODE_REFRESH_MS)
+  debug_assert(rig.lists == lists0 + 3 && life.next_due() == 0L, "a failed read waits for Drive to be read again")
+  debug_assert(rig.count("daemon start") == 0 && rig.count("daemon stop") == 0 && life.status == "ready", "no restart")
+}
+
+test "synch life: a restart of a ready node whose daemon answers, or whose status probe times out, leaves it alone (synchronicity.test.ts:1800, 1958)" {
+  let rig = life_rig()
+  rig.answer = fn(_cmd : String, _t : Int64) -> SynchRun { ran(0, "") }
+  let life = SynchLife::new()
+  life.boot(rig.ports())
+  life.ensure_started(rig.ports())
+  rig.answer = fn(cmd : String, _t : Int64) -> SynchRun {
+    if cmd == "daemon status" { SynchRun::{ code: -1, out: "", err: "", timed_out: true, aborted: false } } else { ran(0, "") }
+  }
+  life.ensure_started(rig.ports())
+  debug_assert(life.status == "ready" && rig.count("daemon start") == 0 && rig.count("daemon stop") == 0, "neither stopped nor started again")
+}
+
+test "synch life: the close gives up a launch under way, stops the daemon once (20 s, not given up) and the node never comes back (synchronicity.test.ts:496, 561)" {
+  let rig = life_rig()
+  rig.db = false
+  // (the app closes while `synch init` runs: it is killed, nothing after it runs, no error is said)
+  rig.answer = fn(cmd : String, _t : Int64) -> SynchRun {
+    if cmd == "init" {
+      rig.aborted = true
+      SynchRun::{ code: -1, out: "", err: "", timed_out: false, aborted: true }
+    } else {
+      ran(0, "")
+    }
+  }
+  let life = SynchLife::new()
+  life.boot(rig.ports())
+  debug_assert(rig.calls == ["init"] && life.status == "starting" && rig.logs.length() == 0, "given up, no error: " + rig.calls.join(",") + "")
+  life.close(rig.ports())
+  debug_assert(rig.calls == ["init", "daemon stop"], "then stopped")
+  debug_assert(rig.runs[1].1 == SYNCH_STOP_TIMEOUT_MS && !rig.runs[1].2, "the stop has 20 s and is not given up")
+  debug_assert(life.status == "unavailable", "closed")
+  // (closed: nothing starts it again)
+  life.close(rig.ports())
+  life.restart(rig.ports())
+  life.ensure_started(rig.ports())
+  life.seen(rig.ports(), true)
+  life.front(rig.ports())
+  debug_assert(rig.calls == ["init", "daemon stop"] && life.next_due() == 0L, "nothing after the close: " + rig.calls.join(",") + "")
+  // (an instance that never started the node (a second launch handing over) never stops it)
+  let second = life_rig()
+  let life2 = SynchLife::new()
+  life2.close(second.ports())
+  debug_assert(second.calls.length() == 0, "the second launch leaves the daemon alone")
+  // (a daemon already gone is fine; another failure is logged)
+  let gone = life_rig()
+  gone.answer = fn(cmd : String, _t : Int64) -> SynchRun {
+    if cmd == "daemon stop" { ran(1, "no daemon is running for /tmp/node") } else if cmd == "daemon status" { ran(0, "") } else { ran(0, "") }
+  }
+  let life3 = SynchLife::new()
+  life3.boot(gone.ports())
+  life3.close(gone.ports())
+  debug_assert(gone.logs.length() == 0, "no daemon to stop is no failure")
+}
+
+test "synch life: a person's restart stops and starts the daemon (synchronicity.test.ts:1458)" {
+  let rig = life_rig()
+  let mut fail = true
+  rig.answer = fn(cmd : String, _t : Int64) -> SynchRun {
+    if cmd == "daemon start" && fail { ran(2, "port busy") } else if cmd == "daemon status" { ran(1, "") } else { ran(0, "") }
+  }
+  let life = SynchLife::new()
+  life.boot(rig.ports())
+  debug_assert(life.status == "error", "could not start")
+  fail = false
+  life.restart(rig.ports())
+  debug_assert(life.status == "ready" && rig.count("daemon stop") == 1, "stopped once, then ready")
+  debug_assert(rig.count("daemon status") == 1, "a forced start skips the status probe")
+}
+
+test "synch life: Drive's Try again starts a node that could not start, never stopping its daemon (synchronicity.test.ts:1800; drive/index.ts:548)" {
+  let rig = life_rig()
+  let mut fail = true
+  rig.answer = fn(cmd : String, _t : Int64) -> SynchRun {
+    if cmd == "daemon start" && fail { ran(2, "port busy") } else if cmd == "daemon status" { ran(1, "") } else { ran(0, "") }
+  }
+  let life = SynchLife::new()
+  life.boot(rig.ports())
+  debug_assert(life.status == "error", "could not start")
+  fail = false
+  life.ensure_started(rig.ports())
+  debug_assert(life.status == "ready" && rig.count("daemon start") == 2, "started again, then ready")
+  debug_assert(rig.count("daemon stop") == 0, "never stopped")
+}
+
+// (the previous app's daemon: `daemon status` answers while it ends, `synch id` finds nothing listening)
+let gone : String = "exit 1: synch: no daemon is running for /x; nothing is listening"
+
+test "synch life: a daemon said running and gone at the next ask is started again at once, Drive not shown" {
+  let rig = life_rig()
+  rig.id_errs.push(gone)
+  let starts = [0]
+  rig.answer = fn(cmd : String, _t : Int64) -> SynchRun {
+    if cmd == "daemon status" {
+      ran(0, "")
+    } else if cmd == "daemon start" {
+      starts[0] = starts[0] + 1
+      // (the previous daemon lets go of the data directory 3 s on)
+      if rig.now < 4000L { ran(1, "Another daemon or CAS migration owns this data directory") } else { ran(0, "") }
+    } else {
+      ran(0, "")
+    }
+  }
+  let life = SynchLife::new()
+  life.boot(rig.ports())
+  debug_assert(life.status == "ready", "ready in the same start, Drive not shown: " + life.status + " " + life.reason)
+  debug_assert(rig.count("id") == 2 && starts[0] > 1 && rig.now >= 4000L, "asked again after its own daemon started, the previous one's lock waited out")
+  debug_assert(rig.logs.length() == 1 && rig.logs[0].contains("was gone at the next ask"), "said once: " + rig.logs.join(" | "))
+}
+
+test "synch life: a node that could not start is started again unseen, on the backoff, five times at most; then it stays an error" {
+  let rig = life_rig()
+  // (it starts, but its name is never answered: an error each time)
+  for _i in 0..<10 {
+    rig.id_errs.push(gone)
+  }
+  rig.answer = fn(cmd : String, _t : Int64) -> SynchRun { if cmd == "daemon status" { ran(1, "no daemon is running") } else { ran(0, "") } }
+  let life = SynchLife::new()
+  life.boot(rig.ports())
+  debug_assert(life.status == "error" && rig.count("daemon start") == 1, "an error, Drive not shown")
+  rig.advance(life, 4999L)
+  debug_assert(rig.count("daemon start") == 1, "not before 5 s")
+  rig.advance(life, 1L)
+  debug_assert(rig.count("daemon start") == 2, "again at 5 s, unseen")
+  // (then 10, 20, 40 and 80 s: five in all, then no more)
+  rig.advance(life, 10000L + 20000L + 40000L + 80000L)
+  debug_assert(rig.count("daemon start") == 6 && life.status == "error" && life.next_due() == 0L, "five restarts, then left as an error: " + rig.count("daemon start").to_string())
+  debug_assert(rig.shows.length() > 0 && rig.shows[rig.shows.length() - 1].0 == "error", "what Drive shows when it is opened: the error")
+}
+
+test "synch life: a node started again unseen comes up once its daemon can start" {
+  let rig = life_rig()
+  rig.id_errs.push(gone)
+  rig.answer = fn(cmd : String, _t : Int64) -> SynchRun { if cmd == "daemon status" { ran(1, "no daemon is running") } else { ran(0, "") } }
+  let life = SynchLife::new()
+  life.boot(rig.ports())
+  debug_assert(life.status == "error", "first start failed")
+  rig.advance(life, 5000L)
+  debug_assert(life.status == "ready" && life.next_due() == 0L, "ready after the first restart, Drive never shown: " + life.status)
+  debug_assert(rig.shows[rig.shows.length() - 1] == ("ready", "") && rig.count("list") == 0, "Drive told it is ready, the error let go; nothing listed unseen")
+}
+
+test "synch life: only the name's ask finding nothing listening starts the daemon again; a later step's does not" {
+  let rig = life_rig()
+  rig.answer = fn(cmd : String, _t : Int64) -> SynchRun { if cmd == "daemon status" { ran(0, "") } else { ran(0, "") } }
+  rig.publish_fails = gone
+  let life = SynchLife::new()
+  life.boot(rig.ports())
+  debug_assert(life.status == "error" && rig.count("daemon start") == 0, "the folder's step failing is an error, never a start: " + rig.calls.join(","))
+}
+
+test "synch life: hidden, Drive read again or the app closed never gives the unseen restarts more, nor starts one late" {
+  let rig = life_rig()
+  for _i in 0..<10 {
+    rig.id_errs.push(gone)
+  }
+  rig.answer = fn(cmd : String, _t : Int64) -> SynchRun { if cmd == "daemon status" { ran(1, "no daemon is running") } else { ran(0, "") } }
+  let life = SynchLife::new()
+  life.boot(rig.ports())
+  rig.advance(life, 5000L + 10000L)
+  debug_assert(rig.count("daemon start") == 3, "two restarts unseen")
+  // (Drive read again while not shown: no more restarts given)
+  life.front(rig.ports())
+  rig.advance(life, 20000L + 40000L + 80000L + 160000L)
+  debug_assert(rig.count("daemon start") == 6, "still five in all: " + rig.count("daemon start").to_string())
+  // (closed while a restart is due: none after it)
+  let r2 = life_rig()
+  for _i in 0..<10 {
+    r2.id_errs.push(gone)
+  }
+  r2.answer = fn(cmd : String, _t : Int64) -> SynchRun { if cmd == "daemon status" { ran(1, "no daemon is running") } else { ran(0, "") } }
+  let l2 = SynchLife::new()
+  l2.boot(r2.ports())
+  l2.close(r2.ports())
+  let before = r2.count("daemon start")
+  r2.advance(l2, 200000L)
+  debug_assert(r2.count("daemon start") == before && l2.next_due() == 0L, "no start after the close")
+}
+
+
+test "review Drive: publish failure after successful identity does not force another start" {
+  let r = life_rig()
+  r.answer = fn(_cmd : String, _t : Int64) -> SynchRun { ran(0, "") }
+  r.publish_fails = "source ls failed: nothing is listening"
+  let life = SynchLife::new()
+  life.boot(r.ports())
+  debug_assert(r.count("daemon start") == 0, r.calls.join(","))
+}
+
+test "review Drive: hidden recovery publishes its new state" {
+  let r = life_rig()
+  r.id_errs.push("no daemon is running")
+  let life = SynchLife::new()
+  life.boot(r.ports())
+  let before = r.emits
+  r.advance(life, 5000L)
+  debug_assert(life.status == "ready" && life.next_due() == 0L, "recovered")
+  debug_assert(r.emits > before, "host still only received error")
+}
+
+test "synch life: the zone its enrollment got is set, the daemon restarted under it, and the node waits for its name (synchronicity.test.ts:1489)" {
+  let rig = life_rig()
+  rig.ids.clear()
+  rig.ids.push(("key:mk6tw5zohhabc", ""))
+  rig.ids.push(("", "w1.sync.test"))
+  rig.ids.push(("studio@w1.sync.test", ""))
+  let life = SynchLife::new()
+  life.boot(rig.ports())
+  debug_assert(life.status == "ready", "ready under its key")
+  let before = rig.calls.length()
+  life.set_domain(rig.ports(), "w1.sync.test")
+  let after = rig.since(before)
+  debug_assert(after == ["domain set w1.sync.test", "daemon stop", "daemon start", "id", "domain refresh"], "set, stopped, started, then waiting: " + after.join(","))
+  debug_assert(life.status == "starting" && life.reason == "Waiting for w1.sync.test to name this device.", "waiting: " + life.reason)
+  rig.advance(life, SYNCH_NAME_RECHECK_MS)
+  debug_assert(life.status == "ready" && rig.publishes == 2, "named: published, ready")
+}
+
+test "synch life: a zone that cannot be set leaves the running node as it is; nothing is set before the node is started or after the close" {
+  let rig = life_rig()
+  rig.answer = fn(cmd : String, _t : Int64) -> SynchRun {
+    if cmd.starts_with("domain set") { ran(1, "synch: no") } else if cmd == "daemon status" { ran(1, "no daemon is running") } else { ran(0, "") }
+  }
+  let life = SynchLife::new()
+  life.set_domain(rig.ports(), "w1.sync.test")
+  debug_assert(rig.calls.length() == 0, "not started: nothing run")
+  life.boot(rig.ports())
+  let before = rig.calls.length()
+  life.set_domain(rig.ports(), "w1.sync.test")
+  debug_assert(rig.since(before) == ["domain set w1.sync.test"], "only the set tried")
+  debug_assert(life.status == "ready" && rig.count("daemon stop") == 0, "never stopped")
+  life.close(rig.ports())
+  let closed = rig.calls.length()
+  life.set_domain(rig.ports(), "w1.sync.test")
+  debug_assert(rig.calls.length() == closed, "nothing after the close")
+}
+
+test "review enroll: failed stop never starts a second daemon" {
+  let rig = life_rig()
+  let life = SynchLife::new()
+  life.boot(rig.ports())
+  let n = rig.count("daemon start")
+  rig.answer = fn(cmd : String, _t : Int64) -> SynchRun {
+    if cmd == "daemon stop" { ran(1,"access denied") } else { ran(0,"") }
+  }
+  life.set_domain(rig.ports(),"w1.sync.test")
+  debug_assert(rig.count("daemon start")==n,"another start after failed stop")
+}

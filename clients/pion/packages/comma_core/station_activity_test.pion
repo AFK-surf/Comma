@@ -1,0 +1,389 @@
+// A workspace's stations followed while something holds them (station_activity.pion): here an open station chat
+// (`chat:<station>:<thread>`, chat.ts `#show`). Inputs and expectations as Electron's `StationActivity` gives them at
+// `dcceae11ee` (`station-activity.test.ts` :110, :169, :446; `stations.test.ts` :282; the probes P1, P2, P3 and P5 of
+// `electron_step1_probe.test.ts`).
+
+import "json"
+
+let SA_LIST : String = "/v1/comma/workspaces/ws_1/stations"
+let SA_EVENTS : String = "/v1/comma/workspaces/ws_1/stations/events"
+let SA_ONLINE : String = "{\"stations\":[{\"id\":\"st_a\",\"name\":\"Studio\",\"version\":\"1\",\"online\":true}]}"
+let SA_CHAT : String = "station:st_a:1"
+
+fn sa_row(id : String, thread : Int, title : String) -> String {
+  "{\"id\":\"" + id + "\",\"session\":\"" + id + "\",\"thread\":" + thread.to_string() + ",\"title\":\"" + title + "\",\"agents\":[],\"last\":{\"seq\":1,\"text\":\"Hello\",\"createdAt\":0},\"unread\":false,\"lastActiveAt\":0}"
+}
+
+fn sa_rows_json(rows : Array[String]) -> String {
+  let sb = StringBuilder::new()
+  sb.write_string("[")
+  for i, r in rows {
+    if i > 0 {
+      sb.write_string(",")
+    }
+    sb.write_string(r)
+  }
+  sb.write_string("]")
+  sb.to_string()
+}
+
+fn sa_event(event : String, data : String, id : String) -> String {
+  (if id != "" { "id: " + id + "\n" } else { "" }) + "event: " + event + "\ndata: " + data + "\n\n"
+}
+
+/// st_a's rows as now known: `id:title` joined, or `none`.
+fn sa_shown(h : FakeHost) -> String {
+  match h.core.station_rows("st_a") {
+    Some(rows) => {
+      let sb = StringBuilder::new()
+      for i, r in rows {
+        if i > 0 {
+          sb.write_string(",")
+        }
+        let title = match r.raw.get("title") {
+          Some(json::Json::Str(t)) => t
+          _ => ""
+        }
+        sb.write_string(r.id + ":" + title)
+      }
+      sb.to_string()
+    }
+    None => "none"
+  }
+}
+
+/// The open event stream of st_a: its id and path.
+fn sa_stream(h : FakeHost) -> (Int, String) {
+  debug_assert(h.mesh_streams.length() == 1, "one event stream, observed " + h.mesh_streams.length().to_string())
+  let (id, req) = h.mesh_streams[0]
+  debug_assert(req.station == "st_a" && req.method == "GET" && req.headers.contains(("accept", "text/event-stream")), "st_a's events")
+  (id, req.path)
+}
+
+/// The `/chats` read of st_a under way.
+fn sa_chats(h : FakeHost) -> Int {
+  let mut id = -1
+  for a in h.mesh_asks {
+    if a.1.path == "/chats" && a.1.station == "st_a" {
+      id = a.0
+    }
+  }
+  debug_assert(id >= 0, "its chats read")
+  id
+}
+
+fn sa_answer(h : FakeHost, id : Int, rows : Array[String]) -> Unit {
+  h.mesh_done(id, MeshResult::MeshAnswered(200, [], sa_rows_json(rows).to_bytes()))
+}
+
+fn sa_end(h : FakeHost, id : Int) -> Unit {
+  h.mesh_done(id, MeshResult::MeshAnswered(200, [], Bytes::new(0)))
+}
+
+fn sa_kept(h : FakeHost) -> Bool {
+  for k in h.store.keys() {
+    if k.contains("station-chats:st_a") {
+      return true
+    }
+  }
+  false
+}
+
+/// How many `/chats` reads are under way.
+fn sa_chat_reads(h : FakeHost) -> Int {
+  let mut n = 0
+  for a in h.mesh_asks {
+    if a.1.path == "/chats" {
+      n = n + 1
+    }
+  }
+  n
+}
+
+/// Signed in, the chat on st_a open (holding its workspace's stations), the list read, and the mesh linked: st_a's
+/// first event stream asked.
+fn sa_host(list : String) -> FakeHost {
+  let h = signed_in_host()
+  h.cmd(CoreCmd::OpenChat("g_1", SA_CHAT))
+  debug_assert(h.respond("GET", SA_LIST, 200, list), "the workspace's stations read for it")
+  linked(h)
+  h
+}
+
+test "station activity: rows read when the stream opens, each `chat` replaces one and `chat-removed` takes one away; ended, a second later it opens again and reads again (station-activity.test.ts:110)" {
+  let h = sa_host(SA_ONLINE)
+  let (s1, path) = sa_stream(h)
+  debug_assert(path == "/events", "from the start: " + path)
+  h.mesh_head(s1, 200, [("content-type", "text/event-stream")])
+  sa_answer(h, sa_chats(h), [sa_row("s_1", 1, "One"), sa_row("s_2", 2, "Two"), sa_row("s_3", 3, "Three")])
+  debug_assert(sa_shown(h) == "s_1:One,s_2:Two,s_3:Three", "as read: " + sa_shown(h))
+  h.mesh_chunk(s1, sa_event("chat", sa_row("s_1", 1, "One done"), ""))
+  debug_assert(sa_shown(h) == "s_1:One done,s_2:Two,s_3:Three", "replaced in its place: " + sa_shown(h))
+  h.mesh_chunk(s1, sa_event("chat-removed", "{\"id\":\"s_3\"}", ""))
+  debug_assert(sa_shown(h) == "s_1:One done,s_2:Two", "removed: " + sa_shown(h))
+  // (the stream ends: a second later it opens again and reads the chats again, the station replaying nothing)
+  sa_end(h, s1)
+  h.advance(999L)
+  debug_assert(h.mesh_streams.length() == 0, "not before a second")
+  h.advance(1L)
+  let (s2, _) = sa_stream(h)
+  h.mesh_head(s2, 200, [])
+  // (the first read was answered and is gone: this is a second one)
+  sa_answer(h, sa_chats(h), [sa_row("s_1", 1, "One done")])
+  debug_assert(sa_shown(h) == "s_1:One done", "read again: " + sa_shown(h))
+}
+
+test "station activity: goes on from the last event heard, reading nothing again where the station resumes it (station-activity.test.ts:169)" {
+  let h = sa_host(SA_ONLINE)
+  let (s1, _) = sa_stream(h)
+  // (the first stream reads its rows, resumed or not: none are held)
+  h.mesh_head(s1, 200, [("comma-station-resumed", "1")])
+  sa_answer(h, sa_chats(h), [sa_row("s_1", 1, "Running")])
+  h.mesh_chunk(s1, sa_event("chat", sa_row("s_1", 1, "Done"), "ab.7"))
+  sa_end(h, s1)
+  h.advance(1000L)
+  let (s2, path) = sa_stream(h)
+  debug_assert(path == "/events?since=ab.7", "since what it heard last: " + path)
+  h.mesh_head(s2, 200, [("Comma-Station-Resumed", "1")])
+  debug_assert(sa_chat_reads(h) == 0, "nothing read again (the first read was answered)")
+  h.mesh_chunk(s2, sa_event("chat", sa_row("s_2", 2, "Two"), "ab.8"))
+  debug_assert(sa_shown(h) == "s_1:Done,s_2:Two", "told what it missed: " + sa_shown(h))
+}
+
+test "station activity: an event that comes while the rows are read applies after them, not lost (probe P1)" {
+  let h = sa_host(SA_ONLINE)
+  let (s1, _) = sa_stream(h)
+  h.mesh_head(s1, 200, [])
+  h.mesh_chunk(s1, sa_event("chat", sa_row("s_1", 1, "One"), ""))
+  h.mesh_chunk(s1, sa_event("chat", sa_row("s_2", 2, "Two"), ""))
+  debug_assert(sa_shown(h) == "none", "while reading: nothing yet, " + sa_shown(h))
+  sa_answer(h, sa_chats(h), [sa_row("s_1", 1, "Old one")])
+  debug_assert(sa_shown(h) == "s_1:One,s_2:Two", "after the rows, in order: " + sa_shown(h))
+}
+
+test "station activity: a stream that ends while the rows are read keeps that read, then opens again and reads again (probe P2)" {
+  let h = sa_host(SA_ONLINE)
+  let (s1, _) = sa_stream(h)
+  h.mesh_head(s1, 200, [])
+  let c1 = sa_chats(h)
+  h.mesh_chunk(s1, sa_event("chat", sa_row("s_1", 1, "One"), ""))
+  sa_end(h, s1)
+  h.advance(5000L)
+  debug_assert(h.mesh_streams.length() == 0 && sa_chat_reads(h) == 1, "the pass waits for its read")
+  sa_answer(h, c1, [sa_row("s_0", 9, "Zero")])
+  debug_assert(sa_shown(h) == "s_0:Zero,s_1:One", "the read lands, then what came meanwhile: " + sa_shown(h))
+  h.advance(1000L)
+  let (s2, _) = sa_stream(h)
+  h.mesh_head(s2, 200, [])
+  sa_answer(h, sa_chats(h), [sa_row("s_3", 3, "Three")])
+  debug_assert(sa_shown(h) == "s_3:Three", "read again: " + sa_shown(h))
+}
+
+test "station activity: let go and held again, the first pass's late rows and late events change nothing, and the second pass's rows and its events all apply (probe P3)" {
+  let h = sa_host(SA_ONLINE)
+  let (s1, _) = sa_stream(h)
+  h.mesh_head(s1, 200, [])
+  let c1 = sa_chats(h)
+  // (let go while its rows are read: its stream and read are given up)
+  h.cmd(CoreCmd::CloseChat(SA_CHAT))
+  debug_assert(h.mesh_cancels.contains(s1) && h.mesh_cancels.contains(c1), "its stream and read given up")
+  h.cmd(CoreCmd::OpenChat("g_1", SA_CHAT))
+  let (s2, _) = sa_stream(h)
+  debug_assert(s2 != s1, "a new stream")
+  h.mesh_head(s2, 200, [])
+  let c2 = sa_chats(h)
+  debug_assert(c2 != c1, "read anew")
+  // (the second pass's event while its rows are read, between the first pass's late answers)
+  h.mesh_chunk(s2, sa_event("chat", sa_row("s_new2", 5, "New two"), "n.1"))
+  sa_answer(h, c1, [sa_row("s_old", 1, "Old")])
+  h.mesh_chunk(s1, sa_event("chat", sa_row("s_old2", 2, "Old two"), "o.9"))
+  debug_assert(sa_shown(h) == "none", "nothing of the first pass: " + sa_shown(h))
+  sa_answer(h, c2, [sa_row("s_new", 4, "New")])
+  debug_assert(sa_shown(h) == "s_new:New,s_new2:New two", "the second pass whole: " + sa_shown(h))
+  // (the first pass's late end starts nothing; the second pass goes on from its own last event)
+  sa_end(h, s1)
+  h.mesh_chunk(s1, sa_event("chat-removed", "{\"id\":\"s_new\"}", ""))
+  debug_assert(sa_shown(h) == "s_new:New,s_new2:New two" && h.mesh_streams.length() == 1, "unchanged: " + sa_shown(h))
+  sa_end(h, s2)
+  h.advance(1000L)
+  let (_, path) = sa_stream(h)
+  debug_assert(path == "/events?since=n.1", "from the second pass's event: " + path)
+}
+
+test "station activity: rows kept on the device once they rested a second, and shown from there after a restart (station-activity.test.ts:446, probe P5)" {
+  let h = sa_host(SA_ONLINE)
+  let (s1, _) = sa_stream(h)
+  h.mesh_head(s1, 200, [])
+  sa_answer(h, sa_chats(h), [sa_row("s_1", 1, "One")])
+  h.mesh_chunk(s1, sa_event("chat", sa_row("s_2", 2, "Two"), ""))
+  h.advance(999L)
+  debug_assert(!sa_kept(h), "not while they change")
+  h.advance(1L)
+  debug_assert(sa_kept(h), "kept once rested")
+  let next = r4_restart(h)
+  debug_assert(sa_shown(next) == "s_1:One,s_2:Two", "after a restart, before any read: " + sa_shown(next))
+}
+
+test "station activity: an offline station is not dialled; online, it is followed; offline again, let go (stations.test.ts:282)" {
+  let h = sa_host("{\"stations\":[{\"id\":\"st_a\",\"name\":\"Studio\",\"version\":\"1\",\"online\":false}]}")
+  debug_assert(h.mesh_streams.length() == 0, "offline: not dialled")
+  debug_assert(h.stream_accept(SA_EVENTS, 200, ""), "the workspace's presence")
+  debug_assert(h.stream_push(SA_EVENTS, "event: station\ndata: {\"id\":\"st_a\",\"online\":true}\n\n"), "st_a online")
+  let (s1, _) = sa_stream(h)
+  debug_assert(h.stream_push(SA_EVENTS, "event: station\ndata: {\"id\":\"st_a\",\"online\":false}\n\n"), "st_a offline")
+  debug_assert(h.mesh_cancels.contains(s1) && h.mesh_streams.length() == 0, "let go")
+}
+
+test "station activity: a stream the station refuses ends the pass, and the next waits 1 s, 5 s, then 30 s" {
+  let h = sa_host(SA_ONLINE)
+  let (s1, _) = sa_stream(h)
+  h.mesh_head(s1, 503, [])
+  debug_assert(h.mesh_cancels.contains(s1) && h.mesh_streams.length() == 0, "refused: closed")
+  h.advance(1000L)
+  let (s2, _) = sa_stream(h)
+  h.mesh_done(s2, MeshResult::MeshFailed("unreachable", ""))
+  h.advance(4999L)
+  debug_assert(h.mesh_streams.length() == 0, "not before 5 s")
+  h.advance(1L)
+  let (s3, _) = sa_stream(h)
+  h.mesh_head(s3, 500, [])
+  h.advance(29999L)
+  debug_assert(h.mesh_streams.length() == 0, "not before 30 s")
+  h.advance(1L)
+  let (_, path) = sa_stream(h)
+  debug_assert(path == "/events" && sa_chat_reads(h) == 0, "again, nothing read meanwhile")
+}
+
+test "station activity: signed out, nothing is followed and rows not yet written are not written" {
+  let h = sa_host(SA_ONLINE)
+  let (s1, _) = sa_stream(h)
+  h.mesh_head(s1, 200, [])
+  sa_answer(h, sa_chats(h), [sa_row("s_1", 1, "One")])
+  h.cmd(CoreCmd::SignOut)
+  let _ = h.respond("POST", "/v1/comma/auth/logout", 204, "")
+  h.advance(60000L)
+  for k in h.store.keys() {
+    debug_assert(!k.contains("station-chats:"), "not written: " + k)
+  }
+  debug_assert(h.core.station_rows("st_a") is None, "none shown")
+}
+
+test "station activity: another session for the same Account while the workspace's credential is asked: the answer still lets the stream go" {
+  let h = signed_in_host()
+  h.cmd(CoreCmd::OpenChat("g_1", SA_CHAT))
+  debug_assert(h.respond("GET", SA_LIST, 200, SA_ONLINE), "the workspace's stations")
+  debug_assert(h.respond("GET", "/v1/comma/stations/me", 200, ME), "me")
+  h.mesh_opened(h.mesh_opens[0].0, Ok(("ep_1", KEY64)))
+  debug_assert(h.has_request("POST", "/v1/comma/workspaces/ws_1/station-credential"), "the credential asked")
+  sl_rotate(h)
+  debug_assert(h.respond("POST", "/v1/comma/workspaces/ws_1/station-credential", 200, "{\"credential\":\"cred_1\",\"expires_at\":9999999999}"), "answered for the session before")
+  let (_, path) = sa_stream(h)
+  debug_assert(path == "/events", "the stream went: " + path)
+}
+
+test "station activity: the account changed, the open chat's holder goes with the open chats: nothing followed, nothing read again" {
+  let h = sa_host(SA_ONLINE)
+  let (s1, _) = sa_stream(h)
+  h.mesh_head(s1, 200, [])
+  h.cmd(CoreCmd::SignOut)
+  let _ = h.respond("POST", "/v1/comma/auth/logout", 204, "")
+  debug_assert(h.mesh_cancels.contains(s1) && h.mesh_streams.length() == 0, "its stream given up")
+  let reads = sl_list_reads(h)
+  h.advance(60000L)
+  debug_assert(sl_list_reads(h) == reads && h.mesh_streams.length() == 0, "nothing held, nothing read again")
+}
+
+test "station activity: where the host stays on, the stations hosting the workspace's unfinished Tasks are followed with no view open; a finished Task's station is not (always.ts, stations.test.ts:227)" {
+  let h = signed_in_host()
+  h.core.set_stations_always(true)
+  // (the workspace's Task index: a running Task on st_a, a finished one on st_b)
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/station-tasks", 200, "{\"tasks\":[{\"station_id\":\"st_a\",\"device_id\":null,\"thread\":\"1\",\"task\":null,\"title\":\"Run\",\"status\":\"active\",\"created_by\":\"u_1\",\"created_at\":1,\"last_activity_at\":10,\"runtime\":null,\"model\":null,\"labels\":[],\"url\":null,\"rev\":1},{\"station_id\":\"st_b\",\"device_id\":null,\"thread\":\"2\",\"task\":null,\"title\":\"Old\",\"status\":\"done\",\"created_by\":\"u_1\",\"created_at\":1,\"last_activity_at\":5,\"runtime\":null,\"model\":null,\"labels\":[],\"url\":null,\"rev\":1}]}"), "the station Tasks")
+  debug_assert(h.respond("GET", SA_LIST, 200, "{\"stations\":[{\"id\":\"st_a\",\"name\":\"Studio\",\"version\":\"1\",\"online\":true},{\"id\":\"st_b\",\"name\":\"Lab\",\"version\":\"1\",\"online\":true}]}"), "the workspace's stations, held for it with no view open")
+  linked(h)
+  debug_assert(h.mesh_streams.length() == 1 && h.mesh_streams[0].1.station == "st_a", "only st_a followed: " + h.mesh_streams.length().to_string())
+}
+
+test "station activity: a frame that is no JSON, come while the rows are read, ends the pass there: the event after it is not taken, and the next stream goes on from the last event delivered (review 1b, readEvents)" {
+  let h = sa_host(SA_ONLINE)
+  let (s, _) = sa_stream(h)
+  h.mesh_head(s, 200, [])
+  h.mesh_chunk(s, "event: chat\ndata: broken\n\n")
+  h.mesh_chunk(s, sa_event("chat", sa_row("s_new", 2, "After"), "lost.8"))
+  sa_answer(h, sa_chats(h), [sa_row("s_old", 1, "Before")])
+  debug_assert(sa_shown(h) == "s_old:Before", "nothing after the failure: " + sa_shown(h))
+  h.advance(1000L)
+  let (_, path) = sa_stream(h)
+  debug_assert(path == "/events", "no event delivered, so from the start: " + path)
+}
+
+test "station activity: chats any row of which is not a chat row (an agent that is no agent) are refused whole: nothing shown, the pass ends and follows again (review 1b, chatRowsSchema)" {
+  let h = sa_host(SA_ONLINE)
+  let (s, _) = sa_stream(h)
+  h.mesh_head(s, 200, [])
+  sa_answer(h, sa_chats(h), ["{\"id\":\"s_1\",\"session\":\"s_1\",\"agents\":[false]}"])
+  debug_assert(sa_shown(h) == "none", "refused: " + sa_shown(h))
+  h.advance(1000L)
+  debug_assert(sa_stream(h).0 != s, "followed again")
+}
+
+test "station activity: a row is kept as the schema gives it: keys it does not name dropped, its defaults filled" {
+  let h = sa_host(SA_ONLINE)
+  let (s, _) = sa_stream(h)
+  h.mesh_head(s, 200, [])
+  sa_answer(h, sa_chats(h), ["{\"id\":\"s_1\",\"session\":\"s_1\",\"thread\":1,\"title\":null,\"last\":null,\"secret\":\"x\"}"])
+  match h.core.station_row("st_a", 1L) {
+    Some(r) => {
+      let raw = comma_protocol::encode(r.raw)
+      debug_assert(!raw.contains("secret") && raw.contains("\"agents\":[]") && raw.contains("\"unread\":false") && raw.contains("\"lastActiveAt\":0"), raw)
+    }
+    None => debug_assert(false, "the row")
+  }
+}
+
+test "station activity: rows are kept on the device one each: a chat that changed rewrites that chat alone, one removed is deleted" {
+  let h = sa_host(SA_ONLINE)
+  let (s, _) = sa_stream(h)
+  h.mesh_head(s, 200, [])
+  sa_answer(h, sa_chats(h), [sa_row("s_1", 1, "One"), sa_row("s_2", 2, "Two")])
+  h.advance(1000L)
+  let key = fn(id : String) -> String {
+    for k in h.store.keys() {
+      if k.ends_with("station-chat:st_a/" + id) {
+        return h.store.get(k).unwrap_or("")
+      }
+    }
+    ""
+  }
+  let one = key("s_1")
+  debug_assert(one.contains("One") && key("s_2").contains("Two"), "each kept")
+  h.mesh_chunk(s, sa_event("chat", sa_row("s_2", 2, "Two done"), ""))
+  h.mesh_chunk(s, sa_event("chat-removed", "{\"id\":\"s_1\"}", ""))
+  h.advance(1000L)
+  debug_assert(key("s_1") == "" && key("s_2").contains("Two done"), "s_1 deleted, s_2 rewritten")
+  let next = r4_restart(h)
+  debug_assert(sa_shown(next) == "s_2:Two done", "read back: " + sa_shown(next))
+}
+
+test "station activity: a title past 4096 bytes but within 4096 UTF-16 units keeps its row, and the row beside it (review 1b round 2)" {
+  let h = sa_host(SA_ONLINE)
+  let (s, _) = sa_stream(h)
+  h.mesh_head(s, 200, [])
+  let sb = StringBuilder::new()
+  for _ in 0..<1500 {
+    sb.write_string("中")
+  }
+  sa_answer(h, sa_chats(h), [sa_row("s_wide", 1, sb.to_string()), sa_row("s_plain", 2, "Plain")])
+  let shown = sa_shown(h)
+  debug_assert(shown.starts_with("s_wide:") && shown.ends_with(",s_plain:Plain"), "both rows: " + shown.length().to_string())
+}
+
+test "station activity: rows of one id in one read are one row, in the first one's place, the last one's content; kept so too (review 1b round 2)" {
+  let h = sa_host(SA_ONLINE)
+  let (s, _) = sa_stream(h)
+  h.mesh_head(s, 200, [])
+  sa_answer(h, sa_chats(h), [sa_row("same", 1, "Before"), sa_row("other", 2, "Other"), sa_row("same", 1, "After")])
+  debug_assert(sa_shown(h) == "same:After,other:Other", "folded: " + sa_shown(h))
+  h.advance(1000L)
+  let next = r4_restart(h)
+  debug_assert(sa_shown(next) == "same:After,other:Other", "kept folded: " + sa_shown(next))
+}

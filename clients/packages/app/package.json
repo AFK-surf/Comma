@@ -22,7 +22,6 @@
     "@comma/core": "workspace:*",
     "@comma/core-client": "workspace:*",
     "@comma/i18n": "workspace:*",
-    "@comma/layout-inspector": "workspace:*",
     "@comma/native-bridge": "workspace:*",
     "@comma/recommendation-contract": "workspace:*",
     "@comma/session-contract": "workspace:*",

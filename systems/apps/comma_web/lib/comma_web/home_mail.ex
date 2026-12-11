@@ -8,14 +8,7 @@ defmodule CommaWeb.HomeMail do
     with {:ok, workspace, ctx, home} <- authorize(user, session, group),
          {:ok, conversation} <- Conversations.get_group_conversation_record(group, home),
          {:ok, monitors} <- CommaWeb.ProactiveWatch.status(ctx) do
-      entries =
-        MailInteraction.entries(conversation)
-        |> Enum.filter(fn {_key, value} -> value["owner_id"] == user["id"] end)
-        |> Enum.map(fn {key, value} ->
-          MailInteraction.public(value)
-          |> Map.put("key", key)
-          |> Map.put("provider", CommaWeb.ProactiveWatch.provider(value["read"]))
-        end)
+      entries = sources(conversation, user["id"])
 
       # The Home Conversation records each spend on this clock.
       now = SystemsClock.system_time(:millisecond)
@@ -40,6 +33,17 @@ defmodule CommaWeb.HomeMail do
     end
   end
 
+  @doc "The owner's Home sources as the Router reads them in `status/3`."
+  def sources(conversation, owner_id) do
+    MailInteraction.entries(conversation)
+    |> Enum.filter(fn {_key, value} -> value["owner_id"] == owner_id end)
+    |> Enum.map(fn {key, value} ->
+      MailInteraction.public(value)
+      |> Map.put("key", key)
+      |> Map.put("provider", CommaWeb.ProactiveWatch.provider(value["read"]))
+    end)
+  end
+
   # Enough for the Router to tell which matter a watch follows and confirm it.
   defp monitor(row) do
     config = row["config"] || %{}
@@ -61,6 +65,8 @@ defmodule CommaWeb.HomeMail do
 
   defp budget({:open, remaining}), do: %{"remaining" => remaining, "next_at" => nil}
   defp budget({:closed, next_at}), do: %{"remaining" => 0, "next_at" => next_at}
+
+  @command_fields ~w(key action generation request_id run_at task_id reason)
 
   def action(user, session, group, args) do
     with {:ok, workspace, ctx, home} <- authorize(user, session, group) do
@@ -481,7 +487,14 @@ defmodule CommaWeb.HomeMail do
   end
 
   defp mutate(ctx, home, args) do
-    with {:ok, value, user} <- entry(ctx, home, args["key"]),
+    case entry(ctx, home, args["key"]) do
+      {:error, :mail_source_not_found} -> finish_pre_split(ctx, home, args)
+      found -> mutate_entry(ctx, home, args, found)
+    end
+  end
+
+  defp mutate_entry(ctx, home, args, found) do
+    with {:ok, value, user} <- found,
          :ok <- expected_generation(value, args),
          :ok <- quietable_account(value, args),
          {:ok, _} <- resume_pending(ctx, home, user, value) do
@@ -490,12 +503,30 @@ defmodule CommaWeb.HomeMail do
              do: {:ok, MailInteraction.public(current)}
       else
         with :ok <- valid_action_target(args, ctx) do
-          command =
-            Map.take(args, ~w(key action generation request_id run_at task_id reason))
+          command = Map.take(args, @command_fields)
 
           ConversationServer.mail_interaction(ctx.group_id, home, user, ctx.agent_id, command)
         end
       end
+    end
+  end
+
+  # A desktop T/R proposal stored with the Home matters before they moved to
+  # `proactive_tr` is no Home matter. A command it left pending finishes only
+  # by `resume` or by its exact replay; any other command waits for it, and
+  # once it is done the row is not found (the next Home write drops it).
+  defp finish_pre_split(ctx, home, args) do
+    with {:ok, _, user} <- ProactiveMail.scope(ctx),
+         {:ok, conversation} <- Conversations.get_group_conversation_record(ctx.group_id, home),
+         %{"pending" => %{"command" => command}} = value <-
+           MailInteraction.raw_entry(conversation, args["key"]),
+         true <- MailInteraction.tr_entry?(value) and value["owner_id"] == user do
+      if args["action"] == "resume" or command == Map.take(args, @command_fields),
+        do: ConversationServer.mail_interaction(ctx.group_id, home, user, ctx.agent_id, command),
+        else: {:error, :mail_operation_pending}
+    else
+      {:error, _} = error -> error
+      _ -> {:error, :mail_source_not_found}
     end
   end
 
@@ -560,8 +591,17 @@ defmodule CommaWeb.HomeMail do
             value["schedule_id"] == opts[:schedule_id] ->
           with {:ok, _, ctx, home} <-
                  authorize(%{"id" => value["owner_id"]}, %{}, payload["group_id"]),
-               {:ok, _} <- resume_pending(ctx, home, value["owner_id"], value) do
-            run_followup(ctx, home, payload["key"], value, opts)
+               {:ok, _} <- resume_pending(ctx, home, value["owner_id"], value),
+               {:ok, fresh_conv} <-
+                 Conversations.get_group_conversation_record(ctx.group_id, home) do
+            fresh = MailInteraction.entries(fresh_conv)[payload["key"]]
+
+            if is_map(fresh) and fresh["state"] == "snoozed" and
+                 fresh["schedule_id"] == opts[:schedule_id] do
+              run_followup(ctx, home, payload["key"], fresh, opts)
+            else
+              {:ok, :fired}
+            end
           end
 
         true ->
@@ -571,6 +611,58 @@ defmodule CommaWeb.HomeMail do
   end
 
   defp run_followup(ctx, home, key, value, opts) do
+    unnotified_automatic? = value["automatic"] == true and is_nil(value["decision"])
+
+    with {:ok, workspace, owner} <- ProactiveMail.scope(ctx) do
+      now_ms = SystemsClock.system_time(:millisecond)
+
+      quiet_until_ms =
+        if unnotified_automatic? do
+          CommaWeb.ProactiveCheck.owner_quiet_hours_until_ms(
+            workspace["id"],
+            owner,
+            value,
+            value["pool"] || "ordinary",
+            now_ms
+          )
+        else
+          nil
+        end
+
+      if is_integer(quiet_until_ms) do
+        snooze_cmd = %{
+          "action" => "snooze",
+          "key" => key,
+          "generation" => value["generation"],
+          "request_id" => "quiet:" <> opts[:schedule_id],
+          "run_at" => quiet_until_ms,
+          "reason" => "quiet_hours"
+        }
+
+        case ConversationServer.mail_interaction(
+               ctx.group_id,
+               home,
+               value["owner_id"],
+               ctx.agent_id,
+               snooze_cmd
+             ) do
+          {:ok, _} ->
+            {:ok, :fired}
+
+          {:error, reason}
+          when reason in [:mail_source_changed, :mail_source_handled, :proactive_disabled] ->
+            {:ok, :fired}
+
+          error ->
+            error
+        end
+      else
+        execute_followup(ctx, home, key, value, owner, opts)
+      end
+    end
+  end
+
+  defp execute_followup(ctx, home, key, value, owner, opts) do
     result =
       with {:ok, mail} <- followup_source(ctx, home, key, value),
            {:ok, history} <-
@@ -593,56 +685,54 @@ defmodule CommaWeb.HomeMail do
         error -> error
       end
 
-    with {:ok, _workspace, owner} <- ProactiveMail.scope(ctx) do
-      locale = Comma.Accounts.locale(owner)
+    locale = Comma.Accounts.locale(owner)
 
-      # The owner asked for this reminder. A resolved or stopped matter ends it.
-      # Every other recheck reaches the Router, which delivers the reminder.
-      {action, extra} =
-        case result do
-          {:error, :mail_task_stopped} ->
-            {"handled", %{}}
+    # The owner asked for this reminder. A resolved or stopped matter ends it.
+    # Every other recheck reaches the Router, which delivers the reminder.
+    {action, extra} =
+      case result do
+        {:error, :mail_task_stopped} ->
+          {"handled", %{}}
 
-          {:ok, "notify"} ->
-            {"present", followup_present_extra(value, due_text(value, locale, true))}
+        {:ok, "notify"} ->
+          {"present", followup_present_extra(value, due_text(value, locale, true))}
 
-          {:ok, "resolved"} ->
-            {"handled",
-             %{
-               "task_followup_id" =>
-                 if(is_map(latest), do: latest["task_id"], else: value["task_id"])
-             }}
+        {:ok, "resolved"} ->
+          {"handled",
+           %{
+             "task_followup_id" =>
+               if(is_map(latest), do: latest["task_id"], else: value["task_id"])
+           }}
 
-          _ ->
-            {"present", followup_present_extra(value, due_text(value, locale, false))}
-        end
-
-      command =
-        Map.merge(extra, %{
-          "action" => action,
-          "key" => key,
-          "generation" => value["generation"],
-          "request_id" => "due:" <> opts[:schedule_id],
-          "due_schedule_id" => opts[:schedule_id]
-        })
-
-      case ConversationServer.mail_interaction(
-             ctx.group_id,
-             home,
-             value["owner_id"],
-             ctx.agent_id,
-             command
-           ) do
-        {:ok, _} ->
-          {:ok, :fired}
-
-        {:error, reason}
-        when reason in [:mail_source_changed, :mail_source_handled, :proactive_disabled] ->
-          {:ok, :fired}
-
-        error ->
-          error
+        _ ->
+          {"present", followup_present_extra(value, due_text(value, locale, false))}
       end
+
+    command =
+      Map.merge(extra, %{
+        "action" => action,
+        "key" => key,
+        "generation" => value["generation"],
+        "request_id" => "due:" <> opts[:schedule_id],
+        "due_schedule_id" => opts[:schedule_id]
+      })
+
+    case ConversationServer.mail_interaction(
+           ctx.group_id,
+           home,
+           value["owner_id"],
+           ctx.agent_id,
+           command
+         ) do
+      {:ok, _} ->
+        {:ok, :fired}
+
+      {:error, reason}
+      when reason in [:mail_source_changed, :mail_source_handled, :proactive_disabled] ->
+        {:ok, :fired}
+
+      error ->
+        error
     end
   end
 

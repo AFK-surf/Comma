@@ -1,21 +1,8 @@
 # Salix dashboard end-to-end tests (Playwright)
 
-Browser end-to-end tests of the Salix admin dashboard. They drive the real
-LiveView UI on `:4000/dash`.
+Drive the real LiveView UI on `:4000/dash`. Auth pastes the system-wide admin token (`:salix_web, :api_token` from `config.json`; Playwright reads `SALIX_API_TOKEN`, default `e2e-admin-token`) into `/dash/login`: no dev-login bypass, no seeded user. Needs MinIO and Postgres (`SalixStore.Repo`, `salix_dev`). The serve gate and `/ready` stay closed until the cutover markers exist; the request path never writes them.
 
-## How auth works here
-
-The Salix dashboard authenticates with the **system-wide admin token**
-(`:salix_web, :api_token`, loaded from `config.json`). The suite pastes that token
-into the real `/dash/login` form. There is no dev-login bypass and no seeded user.
-Playwright reads the token from `SALIX_API_TOKEN` (default `e2e-admin-token`).
-
-Salix needs MinIO and Postgres (`SalixStore.Repo`, dev DB `salix_dev`). See
-[`docs/storage-search.md`](../../../../docs/storage-search.md).
-
-## Run locally
-
-From the umbrella root (`systems/`), with MinIO reachable at `:19000`:
+From `systems/`:
 
 ```sh
 # MinIO + bucket (once)
@@ -65,4 +52,4 @@ npx playwright install chromium
 SALIX_API_TOKEN=e2e-admin-token npx playwright test   # E2E_BASE_URL defaults to http://127.0.0.1:4000
 ```
 
-CI runs this in the `dashboard-e2e` job of `.github/workflows/systems-ci.yml`.
+CI: the `dashboard-e2e` job in `.github/workflows/systems-ci.yml`.

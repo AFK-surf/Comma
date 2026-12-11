@@ -409,25 +409,17 @@ defmodule SalixStore.StationTaskSessionsMultiTest do
     conv_alias = Ids.new_conversation_id()
 
     :ok =
-      StationTaskSessions.join(%{
-        tenant_id: ctx.tenant,
-        group_id: ctx.group,
-        conversation_id: conv_alias,
-        device_id: ctx.device,
-        session: "zzz_captain",
-        agent_id: ctx.agent,
-        start: %{"slot" => "captain", "is_primary" => true, "connector_run_id" => "run_cap"}
+      join_session(ctx, conv_alias, "zzz_captain", %{
+        "slot" => "captain",
+        "is_primary" => true,
+        "connector_run_id" => "run_cap"
       })
 
     :ok =
-      StationTaskSessions.join(%{
-        tenant_id: ctx.tenant,
-        group_id: ctx.group,
-        conversation_id: conv_alias,
-        device_id: ctx.device,
-        session: "aaa_reviewer",
-        agent_id: ctx.agent,
-        start: %{"slot" => "reviewer", "is_primary" => false, "connector_run_id" => "run_cap"}
+      join_session(ctx, conv_alias, "aaa_reviewer", %{
+        "slot" => "reviewer",
+        "is_primary" => false,
+        "connector_run_id" => "run_cap"
       })
 
     assert {:ok, _} =
@@ -796,16 +788,7 @@ defmodule SalixStore.StationTaskSessionsMultiTest do
     assert {:ok, []} = StationTaskSessions.of_task(ctx.group, conv_la)
     assert {:ok, :stale} = StationTaskSessions.leave_awaited(ctx.group, conv_la, ctx.device)
 
-    :ok =
-      StationTaskSessions.join(%{
-        tenant_id: ctx.tenant,
-        group_id: ctx.group,
-        conversation_id: conv_la,
-        device_id: ctx.device,
-        session: "ses_la_active",
-        agent_id: ctx.agent,
-        start: %{"slot" => "lead", "is_primary" => true}
-      })
+    :ok = join_session(ctx, conv_la, "ses_la_active", %{"slot" => "lead", "is_primary" => true})
 
     assert {:ok, :stale} = StationTaskSessions.leave_awaited(ctx.group, conv_la, ctx.device)
     assert {:ok, [%{session: "ses_la_active"}]} = StationTaskSessions.of_task(ctx.group, conv_la)
@@ -1019,16 +1002,7 @@ defmodule SalixStore.StationTaskSessionsMultiTest do
        ctx do
     conv = Ids.new_conversation_id()
 
-    :ok =
-      StationTaskSessions.join(%{
-        tenant_id: ctx.tenant,
-        group_id: ctx.group,
-        conversation_id: conv,
-        device_id: ctx.device,
-        session: "ses_r19_lead",
-        agent_id: ctx.agent,
-        start: %{"slot" => "lead", "is_primary" => true}
-      })
+    :ok = join_session(ctx, conv, "ses_r19_lead", %{"slot" => "lead", "is_primary" => true})
 
     # Online B(2) advances authoritative slot_seq_hwm to 2 under lock_device_tx
     assert :ok =
@@ -1338,14 +1312,10 @@ defmodule SalixStore.StationTaskSessionsMultiTest do
     conv = Ids.new_conversation_id()
 
     :ok =
-      StationTaskSessions.join(%{
-        tenant_id: ctx.tenant,
-        group_id: ctx.group,
-        conversation_id: conv,
-        device_id: ctx.device,
-        session: "ses_r27_lead",
-        agent_id: ctx.agent,
-        start: %{"slot" => "lead", "is_primary" => true, "connector_run_id" => "run_r27_1"}
+      join_session(ctx, conv, "ses_r27_lead", %{
+        "slot" => "lead",
+        "is_primary" => true,
+        "connector_run_id" => "run_r27_1"
       })
 
     # X binds session S with invite_id "inv_X"
@@ -1499,14 +1469,10 @@ defmodule SalixStore.StationTaskSessionsMultiTest do
     conv_r29 = Ids.new_conversation_id()
 
     :ok =
-      StationTaskSessions.join(%{
-        tenant_id: ctx.tenant,
-        group_id: ctx.group,
-        conversation_id: conv_r29,
-        device_id: ctx.device,
-        session: "ses_r29_lead",
-        agent_id: ctx.agent,
-        start: %{"slot" => "lead", "is_primary" => true, "connector_run_id" => "run_r29"}
+      join_session(ctx, conv_r29, "ses_r29_lead", %{
+        "slot" => "lead",
+        "is_primary" => true,
+        "connector_run_id" => "run_r29"
       })
 
     :ok =
@@ -1567,5 +1533,17 @@ defmodule SalixStore.StationTaskSessionsMultiTest do
     assert lead_r29_after.start["pending_orphan_leaves"] == [
              %{"slot" => "reviewer", "session" => "", "claim_token" => new_inv_id}
            ]
+  end
+
+  defp join_session(ctx, conversation_id, session, start) do
+    StationTaskSessions.join(%{
+      tenant_id: ctx.tenant,
+      group_id: ctx.group,
+      conversation_id: conversation_id,
+      device_id: ctx.device,
+      session: session,
+      agent_id: ctx.agent,
+      start: start
+    })
   end
 end

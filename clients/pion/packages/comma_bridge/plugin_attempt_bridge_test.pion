@@ -1,0 +1,380 @@
+// An install's notices and its sign-in page reach the person on any page, as PluginNotices does in AppLayout
+// (pluginInstall.tsx:20-70, AppLayout.tsx:220): a refusal said on Home, the page opened from Home, a page the host refuses
+// at once lets that attempt go by its state and says so, and the window come to the front has the sign-in checked.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_core"
+import "comma_protocol"
+import "json"
+
+// (Home, Plugins never opened: an install asked of the core directly, as a caller that is not the Plugins page does)
+fn pab_home() -> PcbRun {
+  let r = pcb_run()
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+  (r.settle)()
+  r
+}
+
+fn PcbRun::install(self : PcbRun, plugin : String) -> Unit {
+  self.h.cmd(comma_core::CoreCmd::InstallPlugin(comma_core::plugin_ask("ws_1", plugin)))
+  (self.settle)()
+}
+
+test "plugin attempt: an install refused is said on Home, its page is opened from Home, and Plugins need never have been opened" {
+  let r = pab_home()
+  r.install("github")
+  r.answer("POST", PCB_AT + "/github/install", 403, "{\"error\":\"plugin_forbidden\"}")
+  debug_assert(r.toast() == (comma_app::msg("plugins_install_failed"), comma_app::msg("plugins_error_forbidden"), true), "said on Home: " + r.toast().0)
+  r.install("google")
+  r.answer("POST", PCB_AT + "/google/install", 200, "{\"plugin\":" + pcb_plugin("google", false) + ",\"authorization\":{\"authorizationUrl\":\"https://google.example/a\",\"state\":\"st_1\"}}")
+  debug_assert(r.opened == ["https://google.example/a"], "its page opened")
+  // (the next account's page, a new attempt: opened once too)
+  r.wait(2000L)
+  r.answer("POST", PCB_AT + "/google/install", 200, "{\"plugin\":" + pcb_plugin("google", false) + ",\"authorization\":{\"authorizationUrl\":\"https://google.example/b\",\"state\":\"st_2\"}}")
+  r.wait(2000L)
+  r.answer("POST", PCB_AT + "/google/install", 200, "{\"plugin\":" + pcb_plugin("google", false) + ",\"authorization\":{\"state\":\"st_2\"}}")
+  debug_assert(r.opened == ["https://google.example/a", "https://google.example/b"], "the next page, once")
+}
+
+test "plugin attempt: a page the host refuses at once lets that attempt go and says so; an onboarding install in its own words" {
+  for origin in ["plugins", "onboarding"] {
+    let r = pab_home()
+    r.b.on_open_page(fn(_u : String) { false })
+    r.h.cmd(comma_core::CoreCmd::InstallPlugin(comma_core::plugin_ask("ws_1", "github", origin~)))
+    (r.settle)()
+    r.answer("POST", PCB_AT + "/github/install", 200, "{\"plugin\":" + pcb_plugin("github", false) + ",\"authorization\":{\"authorizationUrl\":\"https://github.example/a\",\"state\":\"st_1\"}}")
+    debug_assert(r.h.core.plugin_attempt().is_none(), "the attempt let go")
+    let words = if origin == "onboarding" { comma_app::msg("plugins_install_failed_app") } else { comma_app::msg("plugins_install_failed") }
+    debug_assert(r.toast() == (words, "", true), "said: " + r.toast().0)
+    r.wait(10000L)
+    debug_assert(r.asks("POST", PCB_AT + "/github/install") == 1, "not checked")
+  }
+  // (a reconnect's: its own words, and its sign-in let go at the server)
+  let g = pab_home()
+  g.b.on_open_page(fn(_u : String) { false })
+  g.h.cmd(comma_core::CoreCmd::ReauthorizePlugin(comma_core::PluginAsk::{ ..comma_core::plugin_ask("ws_1", "linear"), connection: "conn_1" }))
+  (g.settle)()
+  g.answer("POST", PCB_AT + "/linear/reauthorize", 200, "{\"plugin\":" + pcb_plugin("linear", true) + ",\"authorization\":{\"authorizationUrl\":\"https://linear.example/a\",\"state\":\"ra_1\"}}")
+  debug_assert(g.toast() == (comma_app::msg("plugins_reauthorize_failed"), "", true) && g.asks("POST", PCB_AT + "/linear/personal-sources/cancel") == 1, "let go and said")
+}
+
+test "plugin attempt: the window come to the front has the sign-in checked at once" {
+  let r = pab_home()
+  r.install("github")
+  r.answer("POST", PCB_AT + "/github/install", 200, "{\"plugin\":" + pcb_plugin("github", false) + ",\"authorization\":{\"authorizationUrl\":\"https://github.example/a\",\"state\":\"st_1\"}}")
+  r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::CheckPluginAuthorization)))
+  (r.settle)()
+  debug_assert(r.asks("POST", PCB_AT + "/github/install") == 2, "checked before its 2 s")
+}
+
+test "plugin attempt: each wait's page opens once: a new state at the same address opens again, a workspace switch does not, a new press does" {
+  // (the reviewer's probe: s1 then s2 at one address)
+  let r = pab_home()
+  r.install("google")
+  for st in ["s1", "s2"] {
+    r.answer("POST", PCB_AT + "/google/install", 200, "{\"plugin\":" + pcb_plugin("google", false) + ",\"authorization\":{\"authorizationUrl\":\"https://example.com/a\",\"state\":\"" + st + "\"}}")
+    r.wait(2000L)
+  }
+  debug_assert(r.opened.length() == 2, "opened " + r.opened.length().to_string())
+  // (the app moves to another workspace and back: the same wait, not opened again)
+  r.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::SelectWorkspace("ws_2")))
+  (r.settle)()
+  r.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::SelectWorkspace("ws_1")))
+  (r.settle)()
+  debug_assert(r.opened.length() == 2 && r.h.core.plugin_attempt() is Some(_), "not opened again: " + r.opened.length().to_string())
+  // (a new press the server answers with the same state and address: the press's own answer, opened)
+  r.answer("POST", PCB_AT + "/google/install", 200, "{\"plugin\":" + pcb_plugin("google", false) + ",\"authorization\":{\"state\":\"s2\"}}")
+  r.install("google")
+  r.answer("POST", PCB_AT + "/google/install", 200, "{\"plugin\":" + pcb_plugin("google", false) + ",\"authorization\":{\"authorizationUrl\":\"https://example.com/a\",\"state\":\"s2\"}}")
+  debug_assert(r.opened.length() == 3, "the new press's page: " + r.opened.length().to_string())
+}
+
+test "plugin attempt: the next account's page refused at once is said, its sign-in goes on; an onboarding install's failures in its own words" {
+  // (the reviewer's probe: pluginInstall.tsx:185-198)
+  let r = pab_home()
+  r.install("google")
+  r.answer("POST", PCB_AT + "/google/install", 200, "{\"plugin\":" + pcb_plugin("google", false) + ",\"authorization\":{\"authorizationUrl\":\"https://example.com/a\",\"state\":\"s1\"}}")
+  r.wait(2000L)
+  r.b.on_open_page(fn(_u : String) { false })
+  r.answer("POST", PCB_AT + "/google/install", 200, "{\"plugin\":" + pcb_plugin("google", false) + ",\"authorization\":{\"authorizationUrl\":\"https://example.com/b\",\"state\":\"s2\"}}")
+  debug_assert(r.h.core.plugin_attempt() is Some(_) && r.toast() == (comma_app::msg("plugins_install_failed"), "", true), "said, still waited on")
+  // (pluginInstall.tsx:213-233: refused, its request unanswered in 30 s, its sign-in given up)
+  let g = pab_home()
+  g.h.cmd(comma_core::CoreCmd::InstallPlugin(comma_core::plugin_ask("ws_1", "github", origin="onboarding")))
+  (g.settle)()
+  g.answer("POST", PCB_AT + "/github/install", 403, "{\"error\":\"plugin_forbidden\"}")
+  debug_assert(g.toast().0 == comma_app::msg("plugins_install_failed_app"), g.toast().0)
+  g.h.cmd(comma_core::CoreCmd::InstallPlugin(comma_core::plugin_ask("ws_1", "github", origin="onboarding")))
+  (g.settle)()
+  g.wait(31000L)
+  debug_assert(g.toast().0 == comma_app::msg("plugins_install_request_timed_out_app"), g.toast().0)
+  g.h.cmd(comma_core::CoreCmd::InstallPlugin(comma_core::plugin_ask("ws_1", "github", origin="onboarding")))
+  (g.settle)()
+  g.answer("POST", PCB_AT + "/github/install", 200, "{\"plugin\":" + pcb_plugin("github", false) + ",\"authorization\":{\"state\":\"st_1\"}}")
+  g.wait(121000L)
+  debug_assert(g.toast().0 == comma_app::msg("plugins_install_authorization_timed_out_app"), g.toast().0)
+}
+
+test "plugin attempt: a scan's end and an install's failure before one step of the bridge are said in that order" {
+  let r = pab_home()
+  r.h.cmd(comma_core::CoreCmd::InstallPlugin(comma_core::plugin_ask("ws_1", "feishu")))
+  r.h.cmd(comma_core::CoreCmd::InstallPlugin(comma_core::plugin_ask("ws_1", "github")))
+  debug_assert(r.h.respond("POST", PCB_AT + "/feishu/install", 200, "{\"plugin\":" + pcb_plugin("feishu", false) + ",\"authorization\":null,\"registration\":{\"state\":\"denied\"}}"), "the scan refused")
+  debug_assert(r.h.respond("POST", PCB_AT + "/github/install", 403, "{\"error\":\"plugin_forbidden\"}"), "the install refused")
+  (r.settle)()
+  let said : Array[String] = []
+  for n in r.b.model.ui.notice_queue.get() {
+    said.push(n.title)
+  }
+  debug_assert(said.length() >= 2 && said[said.length() - 2] == comma_app::msg("plugins_scan_denied") && said[said.length() - 1] == comma_app::msg("plugins_install_failed"), said.join(" | "))
+}
+
+test "plugin attempt: nine refusals before one step of the bridge are all said, in order" {
+  let r = pab_home()
+  let before = r.b.model.ui.notice_queue.get().length()
+  for i in 0..<9 {
+    r.h.cmd(comma_core::CoreCmd::InstallPlugin(comma_core::plugin_ask("ws_1", "p\{i}")))
+    debug_assert(r.h.respond("POST", PCB_AT + "/p\{i}/install", 500, "{\"error\":\"boom\"}"), "refused \{i}")
+  }
+  (r.settle)()
+  let q = r.b.model.ui.notice_queue.get()
+  debug_assert(q.length() - before == 9, "said: \{q.length() - before}")
+  for i, n in q {
+    if i >= before {
+      debug_assert(n.title == comma_app::msg("plugins_install_failed"), n.title)
+    }
+  }
+}
+
+// --- Every caller through the one install ---------------------------------------------------------------------------------
+
+test "plugin callers: the Plugins page's Add installs in the page's workspace at once; Onboarding's Connect as an onboarding install" {
+  let r = pcb_run()
+  r.answer("GET", PCB_AT, 200, pcb_catalog(false, true))
+  r.b.act(comma_app_state::AppAction::SetPlugin("github", true, r.b.model.ui.workspace_id.get()))
+  debug_assert(r.asks("POST", PCB_AT + "/github/install") == 1, "Add: the page's workspace")
+  r.answer("POST", PCB_AT + "/github/install", 403, "{\"error\":\"plugin_forbidden\"}")
+  debug_assert(r.toast().0 == comma_app::msg("plugins_install_failed"), r.toast().0)
+  // (useOnboardingPlugins.ts:39: `origin: "onboarding"`; its failure in the app's words, pluginInstall.tsx:229)
+  r.b.act(comma_app_state::AppAction::InstallPlugin("github", "onboarding", "ws_1"))
+  debug_assert(r.asks("POST", PCB_AT + "/github/install") == 2, "Connect asked")
+  r.answer("POST", PCB_AT + "/github/install", 403, "{\"error\":\"plugin_forbidden\"}")
+  debug_assert(r.toast().0 == comma_app::msg("plugins_install_failed_app"), r.toast().0)
+  // (an onboarding install that waits on the browser goes on wherever the person is, and its Cancel lets it go:
+  // PluginsRoute.test.tsx:600)
+  r.b.act(comma_app_state::AppAction::InstallPlugin("github", "onboarding", "ws_1"))
+  r.answer("POST", PCB_AT + "/github/install", 200, "{\"plugin\":" + pcb_plugin("github", false) + ",\"authorization\":{\"authorizationUrl\":\"https://github.example/a\",\"state\":\"st_1\"}}")
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+  (r.settle)()
+  r.wait(2000L)
+  debug_assert(r.asks("POST", PCB_AT + "/github/install") == 4, "checked from Home")
+  r.answer("POST", PCB_AT + "/github/install", 200, "{\"plugin\":" + pcb_plugin("github", false) + ",\"authorization\":{\"state\":\"st_1\"}}")
+  r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::CancelPluginInstallIn("ws_1", "github"))))
+  (r.settle)()
+  r.wait(10000L)
+  debug_assert(r.h.core.plugin_attempt().is_none() && r.asks("POST", PCB_AT + "/github/install") == 4, "let go by its Cancel")
+}
+
+test "plugin callers: a request card's Add installs in the request's own workspace at once, its catalog read or not" {
+  // (AgentRequestCard.tsx:1107: `plugin.install({ workspace: request's })`, no catalog wait)
+  let r = pab_home()
+  r.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::SelectWorkspace("ws_2")))
+  (r.settle)()
+  r.b.ask_effect(comma_app_state::AskFx::Install("github", "ws_1"))
+  (r.settle)()
+  debug_assert(r.asks("POST", PCB_AT + "/github/install") == 1, "asked in ws_1, from ws_2")
+  r.b.ask_effect(comma_app_state::AskFx::Install("linear", "ws_2"))
+  (r.settle)()
+  debug_assert(r.asks("POST", "/v1/comma/workspaces/ws_2/plugins/linear/install") == 1, "asked at once, the catalog not answered yet")
+}
+
+test "plugin callers: a source's Reconnect, Add account and Repair are reconnects in the page's workspace, its confirmation let go first" {
+  // (PluginsRoute.tsx:298-310; plugins.ts:1171-1183 fields)
+  let r = pcb_run()
+  r.answer("GET", PCB_AT, 200, pcb_catalog(false, true))
+  let body = fn() {
+    let mut out = ""
+    for s in r.h.sent {
+      if s.req.method == "POST" && s.req.path == PCB_AT + "/linear/reauthorize" {
+        out = s.req.body.unwrap_or("")
+      }
+    }
+    out
+  }
+  r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::ReauthorizePluginSource(r.b.model.ui.workspace_id.get(), "linear", "conn_1", "bind_1"))))
+  (r.settle)()
+  debug_assert(body() == "{\"connection_id\":\"conn_1\",\"binding_id\":\"bind_1\"}", body())
+  r.answer("POST", PCB_AT + "/linear/reauthorize", 200, "{\"plugin\":" + pcb_plugin("linear", true) + ",\"authorization\":null}")
+  r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::AddPluginSourceAccount(r.b.model.ui.workspace_id.get(), "linear", "conn_1"))))
+  (r.settle)()
+  debug_assert(body() == "{\"connection_id\":\"conn_1\",\"mode\":\"add\"}", body())
+  r.answer("POST", PCB_AT + "/linear/reauthorize", 200, "{\"plugin\":" + pcb_plugin("linear", true) + ",\"authorization\":null}")
+  r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::RepairPluginSourceAccount(r.b.model.ui.workspace_id.get(), "linear", "conn_1", "ca_1"))))
+  (r.settle)()
+  debug_assert(body() == "{\"connection_id\":\"conn_1\",\"mode\":\"repair\",\"account_id\":\"ca_1\"}", body())
+}
+
+// --- The same plugin in two workspaces: each act is its own page's ---------------------------------------------------------
+
+test "plugin callers: Onboarding's Connect after a switch goes to the workspace worked in, not the catalog read before" {
+  let r = pab_home()
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Plugins)))
+  (r.settle)()
+  r.answer("GET", PCB_AT, 200, pcb_catalog(false, true))
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+  r.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::SelectWorkspace("ws_2")))
+  (r.settle)()
+  let ws = r.b.model.ui.workspace_id.get()
+  debug_assert(r.h.core.current_workspace() == Some("ws_2") && ws == "ws_2", "worked in ws_2: " + ws)
+  // (what onboarding.pion's Connect sends: its page's workspace)
+  r.b.act(comma_app_state::AppAction::InstallPlugin("github", "onboarding", ws))
+  (r.settle)()
+  debug_assert(r.asks("POST", "/v1/comma/workspaces/ws_2/plugins/github/install") == 1 && r.asks("POST", PCB_AT + "/github/install") == 0, "asked in ws_2")
+  // (Team settings' Install names the Team workspace, whatever is worked in: TeamSettingsPluginsTab.tsx:129-133)
+  r.b.act(comma_app_state::AppAction::InstallPlugin("linear", "plugins", "ws_team"))
+  (r.settle)()
+  debug_assert(r.asks("POST", "/v1/comma/workspaces/ws_team/plugins/linear/install") == 1, "asked in the Team workspace")
+}
+
+test "plugin callers: a row's Cancel lets its own workspace's install go; the same plugin's sign-in in another goes on" {
+  let r = pcb_run()
+  r.answer("GET", PCB_AT, 200, pcb_catalog(false, true))
+  r.b.act(comma_app_state::AppAction::InstallPlugin("github", "onboarding", "ws_1"))
+  r.b.ask_effect(comma_app_state::AskFx::Install("github", "ws_2"))
+  (r.settle)()
+  r.answer("POST", "/v1/comma/workspaces/ws_2/plugins/github/install", 200, "{\"plugin\":" + pcb_plugin("github", false) + ",\"authorization\":{\"state\":\"other\",\"authorizationUrl\":\"https://example.com/a\"}}")
+  r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::CancelPluginInstallIn("ws_1", "github"))))
+  (r.settle)()
+  debug_assert(r.h.core.plugin_attempt() is Some(_), "ws_2's sign-in goes on")
+  let before = r.toast().0
+  r.answer("POST", PCB_AT + "/github/install", 403, "{\"error\":\"plugin_forbidden\"}")
+  debug_assert(r.toast().0 == before, "ws_1's late answer says nothing")
+}
+
+test "plugin callers: a request card shows its own workspace's install and scan, whatever catalog is shown" {
+  let r = pcb_run()
+  r.answer("GET", PCB_AT, 200, pcb_catalog(false, true))
+  r.b.ask_effect(comma_app_state::AskFx::Install("feishu", "ws_2"))
+  (r.settle)()
+  let card = fn(ws : String) {
+    r.b.request_card(comma_protocol::AgentRequest::{ id: "req", kind: comma_protocol::AgentRequestKind::PluginInstall("feishu", "Feishu", "", ws), status: "pending", outcome: None, expires_at: None, created_at: None, source_message_id: None, raw: json::Json::obj([]) }, r.h.core.chat_cards("c"))
+  }
+  debug_assert(card("ws_2").activity == "installing" && card("ws_1").activity == "idle", "installing in ws_2 alone")
+  r.answer("POST", "/v1/comma/workspaces/ws_2/plugins/feishu/install", 200, "{\"plugin\":" + pcb_plugin("feishu", false) + ",\"authorization\":null,\"registration\":{\"state\":\"waiting\",\"url\":\"https://example.com/scan\",\"token\":\"t\",\"intervalS\":5,\"expiresInS\":60}}")
+  debug_assert(card("ws_2").scan.is_some() && card("ws_1").scan.is_none(), "the code on ws_2's card alone")
+  debug_assert(card("ws_2").activity == "scanning" && card("ws_1").activity == "idle", "scanning in ws_2 alone")
+}
+
+test "plugin callers: a source's Reconnect after a switch goes to the page's workspace; the old one gets nothing" {
+  let r = pab_home()
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Plugins)))
+  (r.settle)()
+  r.answer("GET", PCB_AT, 200, pcb_catalog(false, true))
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+  r.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::SelectWorkspace("ws_2")))
+  (r.settle)()
+  let ws = r.b.model.ui.workspace_id.get()
+  debug_assert(ws == "ws_2", ws)
+  let before = r.h.sent.length()
+  // (what the source's Reconnect sends: its page's workspace)
+  r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::ReauthorizePluginSource(ws, "linear", "conn_2", "bind_2"))))
+  (r.settle)()
+  let mut to_a = 0
+  for i, s in r.h.sent {
+    if i >= before && s.req.path.starts_with(PCB_AT) {
+      to_a += 1
+    }
+  }
+  debug_assert(r.asks("POST", "/v1/comma/workspaces/ws_2/plugins/linear/reauthorize") == 1 && to_a == 0, "ws_2 asked; ws_1 nothing: \{to_a}")
+}
+
+test "plugin callers: while a sign-in's check is in flight the request card is verifying and starts nothing; the check answered, Reopen again" {
+  // (plugins.ts:837-849; AgentRequestCard.tsx:1104-1107)
+  let r = pcb_run()
+  r.answer("GET", PCB_AT, 200, pcb_catalog(false, true))
+  r.b.ask_effect(comma_app_state::AskFx::Install("github", "ws_2"))
+  (r.settle)()
+  r.answer("POST", "/v1/comma/workspaces/ws_2/plugins/github/install", 200, "{\"plugin\":" + pcb_plugin("github", false) + ",\"authorization\":{\"state\":\"s2\",\"authorizationUrl\":\"https://example.com/a\"}}")
+  let card = fn() {
+    r.b.request_card(comma_protocol::AgentRequest::{ id: "req", kind: comma_protocol::AgentRequestKind::PluginInstall("github", "GitHub", "", "ws_2"), status: "pending", outcome: None, expires_at: None, created_at: None, source_message_id: None, raw: json::Json::obj([]) }, r.h.core.chat_cards("c"))
+  }
+  debug_assert(card().activity == "authorizing", card().activity)
+  r.wait(2000L)
+  debug_assert(r.asks("POST", "/v1/comma/workspaces/ws_2/plugins/github/install") == 2 && card().activity == "verifying", card().activity)
+  // (Add or Reopen meanwhile starts nothing)
+  r.b.act(comma_app_state::AppAction::Ask(comma_app_state::AskAct::AskInstall(card())))
+  (r.settle)()
+  debug_assert(r.asks("POST", "/v1/comma/workspaces/ws_2/plugins/github/install") == 2, "nothing started while verifying")
+  r.answer("POST", "/v1/comma/workspaces/ws_2/plugins/github/install", 200, "{\"plugin\":" + pcb_plugin("github", false) + ",\"authorization\":{\"state\":\"s2\"}}")
+  debug_assert(card().activity == "authorizing", "waiting on the browser again: " + card().activity)
+  r.b.act(comma_app_state::AppAction::Ask(comma_app_state::AskAct::AskInstall(card())))
+  (r.settle)()
+  debug_assert(r.asks("POST", "/v1/comma/workspaces/ws_2/plugins/github/install") == 3, "Reopen starts it again")
+}
+
+test "plugin callers: a dialog acts on the scan or form it shows; one replaced since by the same plugin's in another workspace is left alone" {
+  // (the scan: ws_1's code shown, ws_2's same plugin answered since; the shown dialog's Cancel names ws_1's)
+  let r = pcb_run()
+  r.answer("GET", PCB_AT, 200, pcb_catalog(false, true))
+  let scan = fn(ws : String, token : String) {
+    r.answer("POST", "/v1/comma/workspaces/" + ws + "/plugins/feishu/install", 200, "{\"plugin\":" + pcb_plugin("feishu", false) + ",\"authorization\":null,\"registration\":{\"state\":\"waiting\",\"url\":\"https://example.com/" + token + "\",\"token\":\"" + token + "\",\"intervalS\":5,\"expiresInS\":60}}")
+  }
+  r.b.ask_effect(comma_app_state::AskFx::Install("feishu", "ws_1"))
+  (r.settle)()
+  scan("ws_1", "a")
+  let shown = match r.b.model.more.plugin_install.get() {
+    Some(f) => f
+    None => {
+      debug_assert(false, "ws_1's scan shown")
+      return
+    }
+  }
+  debug_assert(shown.workspace == "ws_1" && shown.request > 0, "the dialog's own: " + shown.workspace)
+  r.b.ask_effect(comma_app_state::AskFx::Install("feishu", "ws_2"))
+  (r.settle)()
+  scan("ws_2", "b")
+  r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::CancelPluginInstall(shown.workspace, shown.plugin_id, shown.request))))
+  (r.settle)()
+  match r.h.core.plugin_install() {
+    Some(i) => debug_assert(i.workspace == "ws_2" && i.kind == "scan", "ws_2's scan goes on")
+    None => debug_assert(false, "ws_2's scan let go by ws_1's dialog")
+  }
+  // (its own Cancel lets it go)
+  let now = pab_shown(r)
+  r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::CancelPluginInstall(now.workspace, now.plugin_id, now.request))))
+  (r.settle)()
+  debug_assert(r.h.core.plugin_install().is_none(), "let go by its own dialog")
+  // (the form: ws_1's key form typed into after ws_2's same plugin asked for its own: nothing is sent)
+  let g = pcb_run()
+  g.answer("GET", PCB_AT, 200, pcb_catalog(false, true))
+  let form = fn(ws : String) {
+    g.answer("POST", "/v1/comma/workspaces/" + ws + "/plugins/linear/install", 200, "{\"plugin\":" + pcb_plugin("linear", false) + ",\"authorization\":null,\"configuration\":{\"key\":\"K\",\"label\":\"API key\",\"helpUrl\":\"https://help.example/keys\"}}")
+  }
+  g.b.ask_effect(comma_app_state::AskFx::Install("linear", "ws_1"))
+  (g.settle)()
+  form("ws_1")
+  let first = pab_shown(g)
+  g.b.ask_effect(comma_app_state::AskFx::Install("linear", "ws_2"))
+  (g.settle)()
+  form("ws_2")
+  let before = g.h.sent.length()
+  g.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::SubmitPluginCredentials(first.workspace, first.plugin_id, first.request, "abc"))))
+  (g.settle)()
+  debug_assert(g.h.sent.length() == before, "ws_1's form takes nothing now")
+  let second = pab_shown(g)
+  g.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::SubmitPluginCredentials(second.workspace, second.plugin_id, second.request, "abc"))))
+  (g.settle)()
+  debug_assert(g.asks("POST", "/v1/comma/workspaces/ws_2/plugins/linear/install") == 2, "ws_2's own form sends")
+}
+
+// (the install dialog the person sees: its feed)
+fn pab_shown(r : PcbRun) -> comma_app_state::PluginInstallFeed {
+  match r.b.model.more.plugin_install.get() {
+    Some(f) => f
+    None => {
+      debug_assert(false, "a dialog shown")
+      comma_app_state::PluginInstallFeed::{ workspace: "", request: 0, plugin_id: "", name: "", installed: false, kind: "", label: "", help_url: "", value: "", attempt: "", pending: false, refused: "", said: "", url: "", step: "", reconnect: false }
+    }
+  }
+}

@@ -2701,12 +2701,27 @@ describe("PluginsRoute Google Colab", () => {
 
     expect(screen.getByText("work@example.com")).toBeVisible();
     expect(screen.getByText("personal@example.com")).toBeVisible();
+    expect(screen.queryByText("Ready")).toBeNull();
+    expect(
+      screen.queryByRole("button", { name: "Reconnect work@example.com" })
+    ).toBeNull();
 
     await user.click(screen.getByRole("button", { name: "Add Gmail account" }));
     await flush();
     expect(core.sentTo("plugin.reauthorize")).toContainEqual({
       connection: "gmail-composio",
       mode: "add",
+      plugin: "google",
+      workspace: WS,
+    });
+
+    await user.click(screen.getByRole("button", { name: "More for work@example.com" }));
+    await user.click(screen.getByRole("menuitem", { name: "Reconnect" }));
+    await flush();
+    expect(core.sentTo("plugin.reauthorize")).toContainEqual({
+      accountId: "ca_work",
+      connection: "gmail-composio",
+      mode: "repair",
       plugin: "google",
       workspace: WS,
     });
@@ -2724,8 +2739,9 @@ describe("PluginsRoute Google Colab", () => {
     });
 
     await user.click(
-      screen.getByRole("button", { name: "Remove personal@example.com" })
+      screen.getByRole("button", { name: "More for personal@example.com" })
     );
+    await user.click(screen.getByRole("menuitem", { name: "Remove" }));
     await flush();
     expect(core.sentTo("plugin.sources.remove")).toContainEqual({
       account: "ca_personal",

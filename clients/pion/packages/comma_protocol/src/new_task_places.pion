@@ -151,7 +151,7 @@ pub fn decode_sandbox_runtimes(agents : json::Json) -> Option[Array[String]] {
           let out : Array[String] = []
           for x in xs {
             match x {
-              json::Json::Str(s) => if s != "" && s.length() <= 64 { out.push(s) } else { return None }
+              json::Json::Str(s) => if s != "" && utf16_length(s) <= 64 { out.push(s) } else { return None }
               _ => return None
             }
           }
@@ -239,7 +239,7 @@ pub struct EnrolledStation {
 
 fn station_reach_relay(s : json::Json) -> String {
   match s.get("home_relay") {
-    Some(json::Json::Str(r)) => if r.length() <= 512 { r } else { "" }
+    Some(json::Json::Str(r)) => if utf16_length(r) <= 512 { r } else { "" }
     _ => ""
   }
 }
@@ -253,7 +253,7 @@ fn station_reach_addrs(s : json::Json) -> Array[String] {
       }
       for x in xs {
         match x {
-          json::Json::Str(a) => if a.length() <= 64 { out.push(a) } else { return [] }
+          json::Json::Str(a) => if utf16_length(a) <= 64 { out.push(a) } else { return [] }
           _ => return []
         }
       }
@@ -487,7 +487,7 @@ let JS_SAFE_INTEGER : Int64 = 9007199254740991L
 
 fn reach_relay_value(v : json::Json) -> json::Json {
   match v.get("home_relay") {
-    Some(json::Json::Str(r)) => if r.length() <= 512 { json::Json::Str(r) } else { json::Json::Null }
+    Some(json::Json::Str(r)) => if utf16_length(r) <= 512 { json::Json::Str(r) } else { json::Json::Null }
     _ => json::Json::Null
   }
 }
@@ -500,7 +500,7 @@ fn reach_addrs_value(v : json::Json) -> json::Json {
       }
       for x in xs {
         match x {
-          json::Json::Str(a) => if a.length() > 64 { return json::Json::Null }
+          json::Json::Str(a) => if utf16_length(a) > 64 { return json::Json::Null }
           _ => return json::Json::Null
         }
       }
@@ -512,14 +512,14 @@ fn reach_addrs_value(v : json::Json) -> json::Json {
 
 fn station_text(x : json::Json) -> Option[String] {
   match x {
-    json::Json::Str(s) => if s.length() <= 4096 { Some(s) } else { None }
+    json::Json::Str(s) => if utf16_length(s) <= 4096 { Some(s) } else { None }
     _ => None
   }
 }
 
 fn station_id_of(v : json::Json) -> Option[String] {
   match v.get("id") {
-    Some(json::Json::Str(s)) => if s != "" && s.length() <= 256 { Some(s) } else { None }
+    Some(json::Json::Str(s)) => if s != "" && utf16_length(s) <= 256 { Some(s) } else { None }
     _ => None
   }
 }
@@ -545,7 +545,7 @@ fn expected(kind : String, v : Option[json::Json]) -> String {
 /// A text field (`text`: a string of at most 4096 characters), or what zod says of it.
 fn listed_text(v : Option[json::Json]) -> Result[String, String] {
   match v {
-    Some(json::Json::Str(s)) => if s.length() <= 4096 { Ok(s) } else { Err("Too big: expected string to have <=4096 characters") }
+    Some(json::Json::Str(s)) => if utf16_length(s) <= 4096 { Ok(s) } else { Err("Too big: expected string to have <=4096 characters") }
     _ => Err(expected("string", v))
   }
 }
@@ -573,7 +573,7 @@ pub fn decode_listed_station(v : json::Json) -> Result[json::Json, String] {
     Some(json::Json::Str(s)) =>
       if s == "" {
         return Err("Too small: expected string to have >=1 characters")
-      } else if s.length() > 256 {
+      } else if utf16_length(s) > 256 {
         return Err("Too big: expected string to have <=256 characters")
       } else {
         s

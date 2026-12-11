@@ -7,7 +7,7 @@ defmodule SalixIM.Triage.ReviewProjection do
   typed zero-effect readback.
   """
 
-  alias SalixIM.Triage.CanonicalJSON
+  alias SalixIM.CanonicalJSON
 
   @spec slack(map(), map()) :: {:ok, map()} | {:error, term()}
   def slack(

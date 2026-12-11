@@ -1,0 +1,62 @@
+// The New task window's Machine chip while the account's machines are read and once they are (NewStationTaskDialog.tsx
+// PropertyChip `loading`, `truncate`, :1392-1418): the computer kept for the workspace is never named by its id, and the
+// chip gives way to its row before Close. Made-up ids and names.
+
+import "comma_app_state"
+import "ui"
+import "view"
+
+let ntm_id : String = "st_7f3a9c2e5b1d4f8a6c0e2b4d6f8a0c2e9d1b3f5a7c9e1b3d5f7a9c1e3b5d7f"
+let ntm_name : String = "Lin's MacBook Pro in the third-floor meeting room by the window"
+
+// (no words of the window's top row reach under Close: the window's own × (the smallest of the Close buttons, the
+// other the backdrop's))
+fn ntm_clear_of_close(t : ui::Tester) -> String {
+  let closes = t.all(view::Role::Button, label=msg("common_close"))
+  let mut x = closes[0]
+  for c in closes {
+    if c.rect.2 * c.rect.3 < x.rect.2 * x.rect.3 {
+      x = c
+    }
+  }
+  let (cx, cy, _, ch) = x.rect
+  let mut over = ""
+  for d in t.drawn() {
+    if d.words != "" && d.alpha > 0.0 && d.y < cy + ch && d.y + d.h > cy && d.x < cx && d.x + d.w > cx {
+      over = over + "[" + d.words + "] "
+    }
+  }
+  over
+}
+
+test "New task Machine chip: the computer kept is not named by its id while the machines are read, nor pushes over Close; then its name, cut short" {
+  let src = nt_source([])
+  src.machines.set((false, [], []))
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None))
+  let t = page(m)
+  nt_open(m, t)
+  m.act(comma_app_state::AppAction::NewTaskRestore("station:" + ntm_id, ""))
+  t.run_for(400.0)
+  let over = ntm_clear_of_close(t)
+  debug_assert(over == "", "nothing under Close: \{over}")
+  debug_assert(!shows(t, ntm_id) && t.query(view::Role::Button, label=ntm_id) is None, "no id while the machines are read: \{joined(drawn_words(t))}")
+  debug_assert(t.query(view::Role::Button, label=msg("station_task_machine")) is Some(_), "Machine, as the chip loading: \{joined(drawn_words(t))}")
+  // (its station's runs said before the machines are known: Create still waits, the place not named yet)
+  m.act(comma_app_state::AppAction::NewTaskType("Run the tests"))
+  m.act(comma_app_state::AppAction::NewTaskComputerRunsLoaded(comma_app_state::NewTaskComputerRuns::{ station: ntm_id, loading: false, failed: "", runs: [
+    comma_app_state::NewTaskComputerRun::{ key: "default\tsonnet", profile: "default", profile_name: "Default", runtime: "claude", model: "sonnet" },
+  ] }))
+  t.run_for(300.0)
+  debug_assert(t.get(view::Role::Button, label=msg("station_task_create")).disabled, "Create waits for the machines")
+  // The machines read: the computer reached, named; its long name cut short before Close; Create can be pressed.
+  src.machines.set((true, [NewTaskMachine::{ id: ntm_id, name: ntm_name, online: true }], []))
+  m.act(comma_app_state::AppAction::NewTaskPlacesKnown(Some([(ntm_id, true)]), true))
+  t.run_for(400.0)
+  debug_assert(target_of(m) == Some(comma_app_state::NewTaskTarget::TargetComputer(ntm_id)), "kept")
+  debug_assert(!t.get(view::Role::Button, label=msg("station_task_create")).disabled, "Create once the computer is listed")
+  debug_assert(t.query(view::Role::Button, label=ntm_name) is Some(_), "the chip named: \{joined(drawn_words(t))}")
+  let over2 = ntm_clear_of_close(t)
+  debug_assert(over2 == "", "its name cut short before Close: \{over2}")
+  set_new_task_source(None)
+  t.dispose()
+}

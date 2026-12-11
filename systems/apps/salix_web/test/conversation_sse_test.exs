@@ -10,6 +10,8 @@ defmodule SalixWeb.ConversationSSETest do
 
   use SystemsClock.Case, async: false
 
+  alias SalixWeb.TestSupport.SSEChunks
+
   use SalixAgent.TestSupport.Settle,
     scope: ["Elixir.SalixWeb", "Elixir.SalixEnv", "Elixir.SalixMeet"]
 
@@ -317,35 +319,13 @@ defmodule SalixWeb.ConversationSSETest do
   end
 
   defp ingest(parent, %{phase: :body, buf: buf, sse: sse} = st) do
-    case dechunk(buf, "") do
+    case SSEChunks.dechunk(buf, "") do
       {:more, data, rest} ->
         {:cont, emit_frames(parent, %{st | buf: rest, sse: sse <> data})}
 
       {:done, data, _rest} ->
         _ = emit_frames(parent, %{st | buf: "", sse: sse <> data})
         :done
-    end
-  end
-
-  defp dechunk(buf, acc) do
-    case :binary.split(buf, "\r\n") do
-      [size_line, rest] ->
-        size = size_line |> String.split(";") |> hd() |> String.trim() |> String.to_integer(16)
-
-        cond do
-          size == 0 ->
-            {:done, acc, rest}
-
-          byte_size(rest) >= size + 2 ->
-            <<data::binary-size(^size), "\r\n", rest2::binary>> = rest
-            dechunk(rest2, acc <> data)
-
-          true ->
-            {:more, acc, buf}
-        end
-
-      [_incomplete] ->
-        {:more, acc, buf}
     end
   end
 

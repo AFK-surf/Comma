@@ -1,0 +1,40 @@
+// The clock's look at its timers (clock.pion), for any wall clock: what is due, how long it may sleep, ops taken in.
+
+test "clock: timers come out once, in due order, ties in the order set; one set again moves, one cancelled goes" {
+  let t = ClockTimers::new()
+  debug_assert(t.wait_ms(0L) == -1L, "none set: sleep with no limit")
+  let _ = t.apply(ClockOp::Set(1, 1000L))
+  let _ = t.apply(ClockOp::Set(2, 500L))
+  let _ = t.apply(ClockOp::Set(3, 1000L))
+  let _ = t.apply(ClockOp::Set(4, 2000L))
+  debug_assert(t.wait_ms(100L) == 400L, "until the nearest")
+  let _ = t.apply(ClockOp::Set(4, 700L))
+  let _ = t.apply(ClockOp::Cancel(2))
+  debug_assert(t.count() == 3, "set again moves, cancel removes")
+  debug_assert(t.take_due(999L) == [4], "only what is due")
+  debug_assert(t.take_due(1000L) == [1, 3], "ties in the order set")
+  debug_assert(t.take_due(1000L) == [], "each said once")
+  debug_assert(t.wait_ms(1000L) == -1L, "none left")
+  debug_assert(!t.apply(ClockOp::Stop), "stop ends the clock")
+}
+
+test "clock: the wall clock moved forward (the device slept) fires every timer now due at the next look, each once" {
+  let t = ClockTimers::new()
+  let _ = t.apply(ClockOp::Set(1, 10000L))
+  let _ = t.apply(ClockOp::Set(2, 20000L))
+  let _ = t.apply(ClockOp::Set(3, 90000L))
+  // (asleep from 5 s to 60 s)
+  debug_assert(t.wait_ms(60000L) == 0L, "overdue: no sleep")
+  debug_assert(t.take_due(60000L) == [1, 2], "both overdue, at once")
+  debug_assert(t.take_due(60001L) == [], "not again")
+  debug_assert(t.wait_ms(60001L) == 29999L, "the next as set")
+}
+
+test "clock: the wall clock moved back makes the wait longer by as much, never without a limit" {
+  let t = ClockTimers::new()
+  let _ = t.apply(ClockOp::Set(1, 10000L))
+  debug_assert(t.wait_ms(9000L) == 1000L, "as set")
+  // (the time set back an hour)
+  debug_assert(t.wait_ms(9000L - 3600000L) == 3601000L, "an hour more, still a limit")
+  debug_assert(t.take_due(9000L - 3600000L) == [], "not due by the wall clock")
+}

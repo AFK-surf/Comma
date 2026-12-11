@@ -1771,6 +1771,19 @@ defmodule BridgeForTeams.Salix.Erpc do
     do: call(@agent_workspace, :write, [agent_id, path, body], hint: agent_id)
 
   @impl true
+  def create_agent_file(agent_id, path, body, opts \\ []) do
+    case call(
+           @agent_workspace,
+           :write,
+           [agent_id, path, body, Keyword.put(opts, :if_none_match, true)],
+           hint: agent_id
+         ) do
+      {:error, :destination_exists} -> {:error, :exists}
+      other -> other
+    end
+  end
+
+  @impl true
   def delete_agent_path(agent_id, path),
     do: call(@agent_workspace, :delete, [agent_id, path, [recursive: true]], hint: agent_id)
 
@@ -1892,6 +1905,18 @@ defmodule BridgeForTeams.Salix.Erpc do
   @impl true
   def pause_loop(agent_id, loop_id),
     do: call(@loops, :pause, [agent_id, loop_id], hint: agent_id)
+
+  @impl true
+  def schedule_run_claimed?(schedule_id, scheduled_for_ms) do
+    case call(SalixStore.ScheduleRuns, :claim_state, [schedule_id, scheduled_for_ms],
+           hint: schedule_id
+         ) do
+      {:ok, _claim} -> {:ok, true}
+      {:error, :not_found} -> {:ok, false}
+      {:error, :invalid_run_claim} -> {:ok, true}
+      {:error, reason} -> {:error, reason}
+    end
+  end
 
   @impl true
   def resume_loop(agent_id, loop_id),

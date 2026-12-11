@@ -24,8 +24,6 @@ import type { AdminAuth } from "./auth";
 /** The services components run commands against. */
 export type AdminServices = AdminApi | AdminAuth | AdminBrowser | AdminShell;
 
-export type AdminRuntime = ManagedRuntime.ManagedRuntime<AdminServices, never>;
-
 const RuntimeContext = createContext<ManagedRuntime.ManagedRuntime<
   never,
   never

@@ -1,0 +1,255 @@
+// The desktop app's own settings, taken once into this app's (the second half of the settings import; the first is
+// comma_desktop's `legacy_settings_take`): on each launch of an inheriting build's main instance, before any window,
+// the host reads the Electron app's `app-preferences.json` where that app left it (never copied, changed or deleted:
+// that file is the import's only copy) and hands what it maps to as a start entry (`LEGACY_SETTINGS_ENTRY`, never
+// stored). At start the keys this app's preferences do not hold yet are added, the language where this app's settings
+// do not name one, and the record that it was done (under its own key, `LEGACY_SETTINGS_DONE_KEY`), all in one batch
+// whose answer is wanted (`keep_batch`). The next start goes by what the device holds: the batch written, it takes
+// nothing again; not written, it does it again, adding only what is still missing, so it comes out the same. In this
+// run it counts as done only once answered kept.
+// A preference is added only where it is surely not kept (`fill_pref_if_absent`): one whose kept row this core cannot
+// read, or that a kept row naming no key may be, stays as it is, unset. Nothing is taken where this core cannot tell
+// what it holds: a cold read that did not read the store whole or preferences not readable at all (`prefs_text` none),
+// kept settings that do not parse, or an entry that is not one the host makes; then nothing is recorded either, and the
+// next start tries again. What this app holds already stays (the accounts that finished the introduction are joined).
+
+import "json"
+
+///|
+/// The start entry a host adds with the import (`{"valid", "prefs": [[key, value]…], "locale"}`).
+pub let LEGACY_SETTINGS_ENTRY : String = "comma.legacy-settings-import"
+
+///|
+/// The preference that says the import was done: in memory only, from the record kept under its own key
+/// (`LEGACY_SETTINGS_DONE_KEY`), never written with the preferences, so no other save of them can say it was done.
+pub let LEGACY_SETTINGS_DONE : String = "legacySettingsImported"
+
+///|
+/// The store key the record that the import was done is kept under, written only in the import's own batch.
+pub let LEGACY_SETTINGS_DONE_KEY : String = "comma.legacy-settings-done"
+
+// (the introduction's accounts, one a line: joined, never replaced)
+let legacy_joined_pref : String = "onboardingCompletedUserIds"
+
+// (the preferences an import may add (comma_app_state `legacy_settings`), the ones that are a switch said apart)
+let legacy_switches : Array[String] = [
+  "systemNotifications", "routerNotifications", "notificationSound", "quickChatEnabled", "showInDock", "pointerCursors",
+  "reducedMotion", "windowTranslucency", "usageAnalyticsEnabled", "requestSound", "meetingHideRecorder",
+  "meetingSmartSummary", "sessionHistoryEnabled", "computerUseScreenEnabled", "condensedWorkspaceSettingsVisible",
+  "peopleEnabled", "personalMeetingBotEnabled",
+]
+
+let legacy_words : Array[String] = [
+  "theme", "customScheme", "fontSize", "customHue", "customChroma", "customLightness", "windowTransparency", "fontFamily",
+  "appShortcuts", "openCommaShortcut", "quickChatShortcut", "defaultHomeView", "meetingStartRecording", legacy_joined_pref,
+  "railOrder", "computerMesh",
+]
+
+fn legacy_lines(s : String) -> Array[String] {
+  let out : Array[String] = []
+  for x in s.split("\n") {
+    let t = x.to_string()
+    if t != "" && !out.contains(t) {
+      out.push(t)
+    }
+  }
+  out
+}
+
+// (the entry as the host makes it, every part checked; None: any part is not, and the whole is taken for unknown)
+fn legacy_entry(text : String) -> Option[(Bool, Array[(String, String)], Option[LocalePref])] {
+  let v = match json::parse(text) {
+    Ok(json::Json::Object(o)) => o
+    _ => return None
+  }
+  for k in v.keys() {
+    if k != "valid" && k != "prefs" && k != "locale" {
+      return None
+    }
+  }
+  let valid = match v.get("valid") {
+    Some(json::Json::Bool(b)) => b
+    _ => return None
+  }
+  let prefs : Array[(String, String)] = []
+  match v.get("prefs") {
+    Some(json::Json::Array(rows)) => {
+      for row in rows {
+        match row {
+          json::Json::Array(kv) if kv.length() == 2 =>
+            match (kv[0], kv[1]) {
+              (json::Json::Str(k), json::Json::Str(x)) =>
+                if legacy_switches.contains(k) && (x == "true" || x == "false") {
+                  prefs.push((k, x))
+                } else if legacy_words.contains(k) && (k != "computerMesh" || x == "off" || x == "salix") {
+                  prefs.push((k, x))
+                } else {
+                  return None
+                }
+              _ => return None
+            }
+          _ => return None
+        }
+      }
+    }
+    _ => return None
+  }
+  let locale = match v.get("locale") {
+    Some(json::Json::Str("en")) => Some(LocalePref::En)
+    Some(json::Json::Str("zh")) => Some(LocalePref::Zh)
+    Some(json::Json::Str("system")) => Some(LocalePref::SystemLocale)
+    Some(json::Json::Null) => None
+    None => None
+    _ => return None
+  }
+  // (a file the old app took for defaults only adds nothing)
+  if !valid && (prefs.length() > 0 || locale is Some(_)) {
+    return None
+  }
+  Some((valid, prefs, locale))
+}
+
+fn Core::legacy_settings_start(self : Core, entries : Array[(String, String)]) -> Unit {
+  let mut entry : Option[String] = None
+  let mut settings_text : Option[String] = None
+  let mut done = false
+  for e in entries {
+    if e.0 == LEGACY_SETTINGS_DONE_KEY {
+      done = true
+    } else if e.0 == LEGACY_SETTINGS_ENTRY {
+      entry = Some(e.1)
+    } else if e.0 == SETTINGS_KEY {
+      settings_text = Some(e.1)
+    }
+  }
+  if done {
+    self.extra.prefs.set(LEGACY_SETTINGS_DONE, "true")
+    self.bump_extra()
+    return
+  }
+  let text = match entry {
+    Some(t) => t
+    None => return
+  }
+  // (what this app holds is not known whole, or its preferences not at all: nothing taken, nothing recorded)
+  if self.prefs_text() is None {
+    return
+  }
+  // (this app's kept settings: an object, its language added to it as it is, every other field kept)
+  let kept_settings : Option[Array[(String, json::Json)]] = match settings_text {
+    Some(t) =>
+      match json::parse(t) {
+        Ok(json::Json::Object(o)) => {
+          let fields : Array[(String, json::Json)] = []
+          for k in o.keys() {
+            match o.get(k) {
+              Some(x) => fields.push((k, x))
+              None => ()
+            }
+          }
+          Some(fields)
+        }
+        _ => return
+      }
+    None => None
+  }
+  let mut names_locale = false
+  match kept_settings {
+    Some(fields) => {
+      for f in fields {
+        if f.0 == "locale" {
+          names_locale = true
+        }
+      }
+    }
+    None => ()
+  }
+  let (valid, prefs, locale) = match legacy_entry(text) {
+    Some(x) => x
+    None => return
+  }
+  for kv in prefs {
+    let (k, x) = kv
+    // (a key surely not kept is added; one kept is kept, the introduction's accounts joined; one that cannot be known
+    // stays unset)
+    if self.fill_pref_if_absent(k, x) {
+      continue
+    }
+    match self.device_pref(k) {
+      None => ()
+      Some(have) =>
+        if k == legacy_joined_pref {
+          let ids = legacy_lines(have)
+          for id in legacy_lines(x) {
+            if !ids.contains(id) {
+              ids.push(id)
+            }
+          }
+          self.extra.prefs.set(k, ids.join("\n"))
+        }
+    }
+  }
+  let ops : Array[StoreOp] = match self.prefs_text() {
+    Some(t) => [StoreOp::Put(PREFS_KEY, t)]
+    None => return
+  }
+  // (the language, only where this app's kept settings name none: added to the kept object, or the settings as they
+  // are where none are kept)
+  match locale {
+    Some(l) =>
+      if valid && !names_locale {
+        self.settings = Settings::{ ..self.settings, locale: l }
+        self.ver_settings = self.ver_settings + 1
+        let text = match kept_settings {
+          Some(fields) => {
+            fields.push(("locale", comma_protocol::jstr(locale_name(l))))
+            comma_protocol::encode(comma_protocol::jobj(fields))
+          }
+          None => settings_json(self.settings)
+        }
+        ops.push(StoreOp::Put(SETTINGS_KEY, text))
+      }
+    None => ()
+  }
+  // (the record, in this batch alone: done only where all of it is kept)
+  ops.push(StoreOp::Put(LEGACY_SETTINGS_DONE_KEY, "true"))
+  self.legacy_keep = Some(self.keep_batch(ops))
+  self.bump_extra()
+}
+
+///|
+/// After each step: the import's batch answered kept on the device, it is done (`LEGACY_SETTINGS_DONE` in memory);
+/// answered not kept, nothing says it was, and the next start does it again.
+fn Core::legacy_settings_settle(self : Core) -> Unit {
+  match self.legacy_keep {
+    Some(id) =>
+      match self.take_kept(id) {
+        Some(ok) => {
+          self.legacy_keep = None
+          if ok {
+            self.extra.prefs.set(LEGACY_SETTINGS_DONE, "true")
+            self.bump_extra()
+          }
+        }
+        None => ()
+      }
+    None => ()
+  }
+}
+
+///|
+/// Whether this app follows and links the person's own computers' stations ahead of time (Electron's `computerMesh`,
+/// `nativeStations` `ownComputers`): yes unless the Electron app was set to `off` (taken by the settings import). The
+/// Electron app's own default is `on` (`commaClientSettingsSchema`), so is this. Listed stations and asks on demand are
+/// not this: Electron's `off` keeps them, and so does this app. For the following of own computers, which this app does
+/// not do yet.
+pub fn Core::own_computers(self : Core) -> Bool {
+  self.extra.prefs.get("computerMesh") != Some("off")
+}
+
+///|
+/// Whether every station is reached through Salix alone (Electron's `computerMesh: "salix"`, `salixOnly`), taken by the
+/// settings import. For the station links, which do not read it yet.
+pub fn Core::stations_salix_only(self : Core) -> Bool {
+  self.extra.prefs.get("computerMesh") == Some("salix")
+}

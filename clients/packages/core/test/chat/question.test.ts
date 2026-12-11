@@ -787,7 +787,7 @@ describe("an Agent's question card", () => {
 
     // First launch offline past WRITE_MS: early flush must NOT wipe kept items or stamp canonical:true with stale etag.
     host.api.on("GET", base, offline());
-    const offlineCore = startTestCore(host, { replays: false });
+    const offlineCore = startTestCore(host);
     offlineCore.observeSession(signedIn());
     const offlineClient = new CoreClient(
       inProcessOpener(offlineCore, host, "win_main"),
@@ -821,7 +821,7 @@ describe("an Agent's question card", () => {
 
     // Online launch: must perform a full read (no after_seq), fold the card + failed pending,
     // clear stale etag, and NOT flood chatAppended with historical messages as new notifications.
-    const secondCore = startTestCore(host, { replays: false });
+    const secondCore = startTestCore(host);
     secondCore.observeSession(signedIn());
     const mainClient = new CoreClient(inProcessOpener(secondCore, host), {
       schedule: () => undefined,
@@ -953,7 +953,7 @@ describe("an Agent's question card", () => {
     // Restarting must reconcile it in seed() and NOT resend POST /messages.
     const postsBeforeRestart = host.api.seen("POST", `${base}/messages`).length;
     host.api.on("GET", base, detail([independentCard, sfSyncAnswer]));
-    const prepCore = startTestCore(host, { replays: false });
+    const prepCore = startTestCore(host);
     prepCore.observeSession(signedIn());
     const prepAccount = prepCore.session.current()!;
     prepAccount.putDoc(
@@ -976,7 +976,7 @@ describe("an Agent's question card", () => {
     );
     prepCore.runner.shutdown();
 
-    const secondCore = startTestCore(host, { replays: false });
+    const secondCore = startTestCore(host);
     secondCore.observeSession(signedIn());
     const secondClient = new CoreClient(inProcessOpener(secondCore, host, "win_main"), {
       schedule: () => undefined,
@@ -1033,7 +1033,7 @@ describe("an Agent's question card", () => {
 
     // A plain legacy transcript stays unupgraded through an offline flush, too.
     host.api.on("GET", base, offline());
-    const offlineCore = startTestCore(host, { replays: false });
+    const offlineCore = startTestCore(host);
     offlineCore.observeSession(signedIn());
     const offlineClient = new CoreClient(
       inProcessOpener(offlineCore, host, "win_main"),
@@ -1063,7 +1063,7 @@ describe("an Agent's question card", () => {
       return json(200, detail([plainMsg]));
     });
 
-    const secondCore = startTestCore(host, { replays: false });
+    const secondCore = startTestCore(host);
     secondCore.observeSession(signedIn());
     const secondClient = new CoreClient(inProcessOpener(secondCore, host, "win_main"), {
       schedule: () => undefined,

@@ -515,8 +515,8 @@ defmodule SalixAgent.ModelChoice do
   # Codex and Claude Code run only models their own subscription serves; send
   # the id that source uses.
   defp runtime_request_model(source, model) do
-    case model["routes"] do
-      %{^source => %{"model" => request}} when is_binary(request) -> {:ok, request}
+    case SalixAgent.Models.route(model["id"], source) do
+      {:ok, %{"model" => request}} when is_binary(request) -> {:ok, request}
       _ -> :error
     end
   end

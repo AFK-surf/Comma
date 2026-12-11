@@ -34,8 +34,23 @@ defmodule SalixAgent.SpinfoamFixture do
     end
   end
 
-  @doc "Compile `code` (which includes \"spinfoam.h\") to ELF bytes through the Host."
+  @doc "Compile `code` (which includes \"spinfoam.h\") to ELF bytes through the Host, cached per VM."
   def compile!(code) when is_binary(code) do
+    key = {__MODULE__, :elf, :crypto.hash(:sha256, code)}
+
+    case SystemsRuntime.PersistentTerm.get(key, nil) do
+      elf when is_binary(elf) ->
+        elf
+
+      nil ->
+        elf = compile_uncached!(code)
+        SystemsRuntime.PersistentTerm.put(key, elf)
+        elf
+    end
+  end
+
+  @doc "Compile `code` (which includes \"spinfoam.h\") to ELF bytes through the Host without caching."
+  def compile_uncached!(code) when is_binary(code) do
     await_host!()
 
     case Host.build_compile(%{"main.c" => code}, "main.c") do

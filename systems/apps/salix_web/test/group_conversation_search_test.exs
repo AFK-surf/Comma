@@ -361,7 +361,7 @@ defmodule SalixWeb.GroupConversationSearchTest do
     {:salix_agent, :group_runtime_mod},
     {:salix_agent, :group_conversation_search_mod},
     {:salix_im, :slack_message_mirror_mod},
-    {:salix_im, :slack_triage_clickhouse_reader_mod},
+    {:salix_im, :slack_message_mirror_reader_mod},
     {:salix_im, :feishu_message_mirror_mod},
     {:salix_im, :feishu_mirror_reader_mod},
     {:salix_im, :lark_message_record_mod},
@@ -381,7 +381,7 @@ defmodule SalixWeb.GroupConversationSearchTest do
     SystemsRuntime.put_env(:salix_agent, :group_runtime_mod, Salix.Bindings.AgentGroupRuntime)
     SystemsRuntime.put_env(:salix_agent, :group_conversation_search_mod, GroupConversationSearch)
     SystemsRuntime.put_env(:salix_im, :slack_message_mirror_mod, FakeMirrorNoop)
-    SystemsRuntime.put_env(:salix_im, :slack_triage_clickhouse_reader_mod, FakeSlackReader)
+    SystemsRuntime.put_env(:salix_im, :slack_message_mirror_reader_mod, FakeSlackReader)
     SystemsRuntime.put_env(:salix_im, :feishu_message_mirror_mod, FakeMirrorNoop)
     SystemsRuntime.put_env(:salix_im, :feishu_mirror_reader_mod, FakeFeishuLarkReader)
     SystemsRuntime.put_env(:salix_im, :lark_message_record_mod, FakeMirrorNoop)

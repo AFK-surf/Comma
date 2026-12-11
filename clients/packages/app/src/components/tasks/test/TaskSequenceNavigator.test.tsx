@@ -156,12 +156,6 @@ describe("TaskSequenceNavigator", () => {
     expect(router.state.location.pathname).toBe("/tasks/wsp_1/grp_1/cnv_1");
   });
 
-  it("shows nothing for a Task opened outside a list", async () => {
-    await renderDetail("cnv_1", { fromList: false });
-
-    expect(screen.queryByTestId("task-sequence")).toBeNull();
-  });
-
   it("follows the live list beside it over the order it was opened from", async () => {
     const open = vi.fn();
     function Rail() {

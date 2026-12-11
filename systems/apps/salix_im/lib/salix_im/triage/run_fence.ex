@@ -76,7 +76,6 @@ defmodule SalixIM.Triage.RunFence do
 
   alias SalixIM.Triage.{
     Bucketing,
-    CanonicalJSON,
     Correlation,
     IdentityContract,
     ParticipationDecision,
@@ -84,6 +83,8 @@ defmodule SalixIM.Triage.RunFence do
     ReviewProjection,
     SourceMode
   }
+
+  alias SalixIM.CanonicalJSON
 
   alias SalixIM.Triage.RunFence.AuthorizedReadContext
   alias SalixIM.Triage.RunFence.AuthorizedProductEffects

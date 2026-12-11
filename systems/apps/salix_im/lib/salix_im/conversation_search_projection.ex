@@ -122,12 +122,14 @@ defmodule SalixIM.ConversationSearchProjection do
 
   # A privacy chat's words are that chat's alone; a cross-Swarm ask's Task
   # holds another Swarm's question and drafts no lead approved to leave
-  # (`SalixIM.CrossSwarmAskTask`), so no search of another Group or of the
-  # CXO global read may find it.
+  # (`SalixIM.CrossSwarmAskTask`), and a group triage investigation's Task
+  # holds a draft no check let reach the chat (`SalixIM.GroupTriageTask`), so
+  # no search of another Group or of the CXO global read may find them.
   defp unindexed_task?(conversation),
     do:
       Conversations.privacy_task?(conversation) or
-        Conversations.cross_swarm_ask_task?(conversation)
+        Conversations.cross_swarm_ask_task?(conversation) or
+        Conversations.group_triage_task?(conversation)
 
   defp rebuild_task(claim, conversation, snapshot) do
     with {:ok, %{messages: messages}} <-

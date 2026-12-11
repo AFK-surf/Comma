@@ -77,13 +77,8 @@ test "P1-262: the menu bar icon turned off stays off as Comma starts again on th
   for json in again {
     debug_assert(!has_icon(json), "never shown: " + json)
   }
-  // (keeping the computer awake is kept beside it)
-  let _ = started(files, fn(b : comma_bridge::Bridge, d : DeskHost, _t : ui::Tester) {
-    d.set_awake_while_working(true)
-    debug_assert(!in_bar(b), "still off")
-  })
   let reset = started(files, fn(b : comma_bridge::Bridge, d : DeskHost, t : ui::Tester) {
-    debug_assert(signals::untracked(fn() { d.prefs.get() }) == DeskPrefs::{ ..default_desk_prefs(), awake_while_working: true, in_menu_bar: false }, "both kept")
+    debug_assert(signals::untracked(fn() { d.prefs.get() }) == DeskPrefs::{ ..default_desk_prefs(), in_menu_bar: false }, "kept")
     let _ = d.reset()
     t.frame(ms=16.0)
     debug_assert(in_bar(b), "back with a reset")

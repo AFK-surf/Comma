@@ -121,9 +121,7 @@ defmodule SalixIM.ConversationProviderParticipantDeleteTest do
     end)
 
     port =
-      SalixIM.TestSupport.BanditServer.start!(fn port ->
-        {Bandit, plug: ProviderDeliveryProbe, port: port}
-      end)
+      SalixIM.TestSupport.BanditServer.start_plug!(ProviderDeliveryProbe)
 
     SystemsRuntime.put_env(:salix_im, :slack_api_base_url, "http://127.0.0.1:#{port}/api")
     SystemsRuntime.put_env(:salix_im, :cold_delete_provider_probe_pid, SystemsRuntime.Proc.self())

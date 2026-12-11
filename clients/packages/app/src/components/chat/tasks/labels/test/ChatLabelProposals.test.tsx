@@ -190,7 +190,6 @@ describe("ChatLabelProposals", () => {
     const createCard = within(card).getByTestId("chat-label-proposals-create");
     const applyCard = within(card).getByTestId("chat-label-proposals-apply");
     // The card carries no rule text of its own.
-    expect(createCard.querySelector(".comma-chat-label-proposals-rules")).toBeNull();
     expect(createCard).not.toHaveTextContent("Label rules");
     expect(createCard).not.toHaveTextContent(
       "Add when someone waits on it today; skip otherwise."

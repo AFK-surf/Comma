@@ -11,7 +11,10 @@ defmodule SalixStore.LLMUsageTest do
   @now ~U[2026-12-07 10:00:00Z]
 
   setup do
-    SalixStore.Repo.query!("TRUNCATE salix_llm_usage_hours, salix_llm_usage_days")
+    SalixStore.Repo.query!(
+      "WITH _a AS (DELETE FROM salix_llm_usage_days) DELETE FROM salix_llm_usage_hours"
+    )
+
     :ok
   end
 

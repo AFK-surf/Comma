@@ -10,7 +10,9 @@ defmodule SalixAgent.ProactiveHandoffGuard do
 
   The guard engages for a model response when all of these hold on the session:
 
-  - the session is a Router's, and its visible-reply phase is clean;
+  - the session is a Router's (engaged across both clean and visible-reply
+    repair phases, so a prior refusal or model-only tool failure cannot disarm
+    proactive accounting);
   - the response is one standalone `end_turn` with `outcome=done` (with or
     without `no_reply` or `reply`);
   - the open activation includes at least one automatic `proactive_handoff`
@@ -30,6 +32,12 @@ defmodule SalixAgent.ProactiveHandoffGuard do
   @reason "unrecorded_proactive_handoff"
   @max_refusals 2
   @recording_actions ~w(notify quiet snooze)
+  @personal_send_tools ~w(
+    im_api.telegram.send_message
+    im_api.wechat.reply_text
+    im_api.imessage.send_message
+    im_api.line.send_message
+  )
 
   def reason, do: @reason
 
@@ -45,16 +53,48 @@ defmodule SalixAgent.ProactiveHandoffGuard do
       "can progress."
   end
 
+  defp send_guidance do
+    "This activation carries an automatic proactive handoff whose outcome has not been " <>
+      "recorded with proactive.act yet. Sending a reminder before proactive.act bypasses " <>
+      "proactive notification budget and state tracking. Either call proactive.act with " <>
+      "action=\"notify\" first (then send), or for a single automatic handoff going only " <>
+      "to Home, use a single-turn end_turn(outcome=\"done\", reply=...) targeting Home."
+  end
+
   @doc """
   The model response the kernel reads: `response` unchanged, or with its
-  `end_turn` turned into refused guidance when the guard engages.
+  unrecorded `end_turn` or premature outbound send turned into refused guidance
+  when the guard engages.
   """
   def guard(response, session, role, phase \\ :clean)
 
-  def guard(response, session, role, phase) when InternalSession.is_session(session) do
-    with {:ok, [call], put} <- calls(response),
-         true <- refuse?(call, session, role, phase) do
-      put.([refusal(call)])
+  def guard(response, session, role, _phase) when InternalSession.is_session(session) do
+    with {:ok, calls, put} when calls != [] <- calls(response),
+         true <- role in ["router", :router],
+         true <- proactive_handoff_active?(session),
+         true <- unrecorded_in_activation?(session) do
+      {_handoff_keys, has_human?} = activation_handoff_info(session)
+      actions = if has_human?, do: ["handled" | @recording_actions], else: @recording_actions
+      batch_records_act? = Enum.any?(calls, &(proactive_act_key(&1, actions) != :none))
+      handoff_home_ids = activation_handoff_home_ids(session)
+
+      {guarded_calls, changed?} =
+        Enum.map_reduce(calls, false, fn call, acc ->
+          cond do
+            guarded_end_turn?(call) and not batch_records_act? and
+                not (length(calls) == 1 and single_handoff_terminal_reply?(call, session, role)) ->
+              {refusal(call, guidance()), true}
+
+            not has_human? and not batch_records_act? and
+                premature_outbound_send?(call, handoff_home_ids) ->
+              {refusal(call, send_guidance()), true}
+
+            true ->
+              {call, acc}
+          end
+        end)
+
+      if changed?, do: put.(guarded_calls), else: response
     else
       _ -> response
     end
@@ -90,19 +130,17 @@ defmodule SalixAgent.ProactiveHandoffGuard do
          true <- not is_nil(SystemsRuntime.get_env(:salix_agent, :proactive_adapter)),
          true <- unrecorded_in_activation?(session),
          ids when is_list(ids) and ids != [] <- InternalSession.current_source_ids(session),
-         origins when is_list(origins) and origins != [] <-
+         all_origins when is_list(all_origins) <-
            InternalSession.current_turn_trusted_origins(session, ids),
-         false <- Enum.any?(origins, &Principal.human_authored?/1),
-         false <-
-           Enum.any?(
-             origins,
-             &(field(&1, :provider) == "loop" or
-                 field(&1, :proactive_handoff_kind) == "close_advice")
-           ),
+         false <- Enum.any?(all_origins, &Principal.human_authored?/1),
+         context_only = InternalSession.query(session, :context_only_source_ids, ids) || [],
+         waking_ids = ids -- context_only,
+         origins when is_list(origins) and origins != [] <-
+           InternalSession.current_turn_trusted_origins(session, waking_ids),
+         true <- Enum.all?(origins, &proactive_handoff_origin?/1),
          [single] <-
-           origins
-           |> Enum.filter(&proactive_handoff_origin?/1)
-           |> Enum.uniq_by(
+           Enum.uniq_by(
+             origins,
              &{field(&1, :proactive_handoff_key), field(&1, :proactive_handoff_generation)}
            ),
          "internal" <- field(single, :provider),
@@ -189,17 +227,57 @@ defmodule SalixAgent.ProactiveHandoffGuard do
     end
   end
 
-  defp refuse?(call, session, role, phase) do
-    role in ["router", :router] and phase == :clean and guarded_end_turn?(call) and
-      proactive_handoff_active?(session) and unrecorded_in_activation?(session) and
-      not single_handoff_terminal_reply?(call, session, role)
-  end
-
   defp single_handoff_terminal_reply?(call, session, role) do
     with {:ok, %{conversation_id: home_id}} <- single_handoff_notify_target(session, role) do
       carried_home_send?(call, home_id)
     else
       _ -> false
+    end
+  end
+
+  defp premature_outbound_send?(call, handoff_home_ids) when is_map(call) do
+    {tool_name, params} = unwrapped_tool_call(call)
+
+    cond do
+      tool_name in @personal_send_tools ->
+        true
+
+      tool_name == "im_api.internal.send_message" and is_map(params) ->
+        connect = field(params, :connect_id)
+        conv = field(params, :conversation_id)
+
+        (is_nil(connect) or connect == "internal") and
+          (MapSet.size(handoff_home_ids) == 0 or MapSet.member?(handoff_home_ids, conv))
+
+      true ->
+        false
+    end
+  end
+
+  defp premature_outbound_send?(_call, _handoff_home_ids), do: false
+
+  defp unwrapped_tool_call(call) do
+    args = field(call, :args)
+    args = if is_map(args), do: args, else: %{}
+
+    case field(call, :name) do
+      "call" -> {field(args, :tool), field(args, :params)}
+      other -> {other, args}
+    end
+  end
+
+  defp activation_handoff_home_ids(session) do
+    case InternalSession.current_source_ids(session) do
+      ids when is_list(ids) and ids != [] ->
+        session
+        |> InternalSession.current_turn_trusted_origins(ids)
+        |> Enum.filter(&proactive_handoff_origin?/1)
+        |> Enum.map(&field(&1, :conversation_id))
+        |> Enum.filter(&(is_binary(&1) and &1 != ""))
+        |> MapSet.new()
+
+      _ ->
+        MapSet.new()
     end
   end
 
@@ -248,17 +326,19 @@ defmodule SalixAgent.ProactiveHandoffGuard do
     ack = InternalSession.last_ack_message_id(session) || 0
     compacted = InternalSession.compacted_through(session) || 0
 
-    with true <- is_integer(ack) and is_integer(compacted) and compacted <= ack,
-         false <- running_async?(session),
-         messages when is_list(messages) <- InternalSession.get(session, :messages) do
-      rejected_ids = rejected_tool_call_ids(messages, ack)
+    with false <- running_async?(session),
+         messages when is_list(messages) <- InternalSession.get(session, :messages),
+         source_ids <- InternalSession.current_source_ids(session) || [],
+         true <- activation_uncompacted?(ack, compacted, messages, source_ids) do
+      scan_after = max(ack, compacted)
+      rejected_ids = rejected_tool_call_ids(messages, scan_after)
 
-      if prior_refusals(messages, ack) >= @max_refusals do
+      if prior_refusals(messages, scan_after) >= @max_refusals do
         false
       else
         {handoff_keys, has_human?} = activation_handoff_info(session)
         actions = if has_human?, do: ["handled" | @recording_actions], else: @recording_actions
-        recorded = recorded_proactive_acts(messages, ack, rejected_ids, actions)
+        recorded = recorded_proactive_acts(messages, scan_after, rejected_ids, actions)
 
         case handoff_keys do
           [] -> recorded == []
@@ -269,6 +349,41 @@ defmodule SalixAgent.ProactiveHandoffGuard do
       _unseen -> false
     end
   end
+
+  # Compaction obscures the active handoff only when it reaches or passes the
+  # current activation's proactive handoff message itself. When a previous
+  # turn's trailing `no_wake` runtime message was compacted past `last_ack_message_id`,
+  # `compacted > ack` still sits strictly before the new handoff (`compacted < min_handoff_id`),
+  # so every assistant response to this handoff remains intact and guarded.
+  defp activation_uncompacted?(ack, compacted, messages, source_ids)
+       when is_integer(ack) and is_integer(compacted) do
+    cond do
+      compacted <= ack ->
+        true
+
+      is_list(source_ids) and source_ids != [] ->
+        source_set = MapSet.new(source_ids)
+
+        min_handoff_id =
+          messages
+          |> Enum.filter(fn msg ->
+            id = field(msg, :id)
+            sid = field(msg, :source_message_id)
+
+            is_integer(id) and is_binary(sid) and MapSet.member?(source_set, sid) and
+              proactive_handoff_origin?(field(msg, :trusted_origin))
+          end)
+          |> Enum.map(&field(&1, :id))
+          |> Enum.min(fn -> nil end)
+
+        is_integer(min_handoff_id) and compacted < min_handoff_id
+
+      true ->
+        false
+    end
+  end
+
+  defp activation_uncompacted?(_ack, _compacted, _messages, _source_ids), do: false
 
   defp activation_handoff_info(session) do
     case InternalSession.current_source_ids(session) do
@@ -356,13 +471,15 @@ defmodule SalixAgent.ProactiveHandoffGuard do
     end
   end
 
-  defp refusal(call) do
+  defp refusal(call, message) do
+    original_name = field(call, :name) || "end_turn"
+
     call
     |> Map.drop([:reply_intent, "reply_intent"])
     |> Map.put(:name, "call")
     |> Map.delete("name")
-    |> Map.put(:guidance_error, guidance())
-    |> Map.put(:guidance_tool, "end_turn")
+    |> Map.put(:guidance_error, message)
+    |> Map.put(:guidance_tool, original_name)
     |> Map.put(:guidance_reason, @reason)
   end
 
@@ -370,7 +487,11 @@ defmodule SalixAgent.ProactiveHandoffGuard do
 
   defp model_call(call) do
     if refusal?(call),
-      do: %{id: field(call, :id), name: "end_turn", args: field(call, :args)},
+      do: %{
+        id: field(call, :id),
+        name: field(call, :guidance_tool) || "end_turn",
+        args: field(call, :args)
+      },
       else: call
   end
 

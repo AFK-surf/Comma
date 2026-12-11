@@ -6,6 +6,7 @@ import { storybookTest } from "@storybook/addon-vitest/vitest-plugin";
 import { loadCsf } from "storybook/internal/csf-tools";
 import { defineConfig, type Plugin } from "vitest/config";
 import { noDependencySourceMapsPlugin } from "../../vite/no-dependency-source-maps";
+import { nativeCapabilityArtifacts } from "../../vite/native-capability-artifacts";
 import {
   parseFailureWatchPlugin,
   playwrightWithParseFailureWatch,
@@ -97,6 +98,7 @@ export default defineConfig({
       {
         extends: true,
         plugins: [
+          nativeCapabilityArtifacts(),
           storybookTest({
             configDir: path.join(dirname, ".storybook"),
             tags: { include: [BROWSER_TAG] },

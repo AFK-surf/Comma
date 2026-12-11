@@ -1,0 +1,45 @@
+// A session changed under the same account (core #7122 `on_product_alive`): the answers asked under the old
+// session reach the Requests page as they come (200 shown, 409 `session_changed` a failed list). Expectations:
+// Electron's TaskRequests at Cue f6ea2d0094, s8.mjs 11a-11d.
+
+import "comma_protocol"
+
+// (the same account's session changed while the page is read: another request (the balance) answers 409
+// `session_changed`, the session asked again is a new one of the same user)
+fn tq_session_changed(h : FakeHost) -> Unit {
+  h.cmd(CoreCmd::Extra(ExtraCmd::Open("usage")))
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/billing/summary", 409, "{\"error\":{\"code\":\"session_changed\"}}"), "409 session_changed")
+  debug_assert(h.respond("GET", "/v1/comma/auth/session", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_2\",\"user\":{\"id\":\"u_1\",\"email\":\"lin@example.com\"}}"), "a new session of the same user")
+}
+
+test "requests session: a first read held across the same account's new session: its old answers count; a 409 fails the page, read again 5 s later (11a, 11c)" {
+  let h = tq_host()
+  h.cmd(CoreCmd::Extra(ExtraCmd::RequestsWatch("")))
+  tq_session_changed(h)
+  debug_assert(h.respond("GET", TQ_FIRST, 409, "{\"error\":{\"code\":\"session_changed\"}}"), "the old first page answers 409")
+  let _ = rq_page(h)
+  debug_assert(tq_seen(h, "") == " error", "ended once, failed")
+  let before = lv_count(h, "GET", TQ_FIRST)
+  h.advance(5100L)
+  debug_assert(lv_count(h, "GET", TQ_FIRST) == before + 1, "read again 5 s later")
+  // (11c: answered 200 under the old session: shown)
+  let h2 = tq_host()
+  h2.cmd(CoreCmd::Extra(ExtraCmd::RequestsWatch("")))
+  tq_session_changed(h2)
+  debug_assert(rq_page(h2, incoming=tq_list([tq_row("r1", "pending")])), "the old read answers 200")
+  debug_assert(tq_seen(h2, "") == "r1:pending", "shown")
+}
+
+test "requests session: Accept's read again held across the same account's new session: it ends once its old answers come (the change then done, not failed), the page failed (11b)" {
+  let h = tq_host()
+  h.cmd(CoreCmd::Extra(ExtraCmd::RequestsWatch("")))
+  debug_assert(rq_page(h, incoming=tq_list([tq_row("r1", "pending")])), "the page read")
+  h.cmd(CoreCmd::Extra(ExtraCmd::AcceptTaskRequestOn("r1", comma_protocol::AcceptPlace::PlaceCloud("claude-opus", ""))))
+  debug_assert(h.respond("POST", "/v1/comma/workspaces/ws_1/task-requests/r1/accept", 200, "{\"id\":\"r1\",\"sender\":null,\"title\":\"T r1\",\"content\":\"c\",\"status\":\"accepted\",\"task\":{\"id\":\"t1\",\"group_id\":\"g_1\"},\"created_at\":1719900000}"), "accepted")
+  tq_session_changed(h)
+  debug_assert(h.core.extra().busy.contains("task_request:r1"), "still reading again")
+  debug_assert(h.respond("GET", TQ_FIRST, 409, "{\"error\":{\"code\":\"session_changed\"}}"), "the old first page answers 409")
+  let _ = rq_page(h)
+  debug_assert(!h.core.extra().busy.contains("task_request:r1") && h.core.extra().request_failed("task_request:r1") is None, "the change done, not failed")
+  debug_assert(tq_seen(h, "") == "r1:pending error", "the page as it was, failed: " + tq_seen(h, ""))
+}

@@ -1,0 +1,69 @@
+// The one wait of the mesh's thread (`comma_mesh_next` in native/mesh_native.c, `MeshCaller::next_or_woken`), with no
+// library: a stand-in instance the shim answers on (`comma_mesh_test_answer`). Each case is a fixed order on one
+// thread, so nothing here waits on a race or on time. One test: the shim's state is the process's, so the cases run
+// in order, never side by side.
+
+fn raw_next(timeout_ms : Int) -> Int64 {
+  let p = comma_mesh_next(timeout_ms)
+  if ptr_is_null(p) {
+    return -1L
+  }
+  take_answer(p).id
+}
+
+test "the wait of the mesh's thread: answer only, wake only, both, closed, deadline" {
+  // an answer alone is given
+  comma_mesh_test_answer(7L)
+  debug_assert(raw_next(-1) == 7L, "the answer")
+  comma_mesh_test_end()
+  // a wake alone ends the wait at once, and is used up by it
+  comma_mesh_test_answer(1L)
+  let _ = raw_next(0)
+  mesh_wake()
+  debug_assert(raw_next(-1) == -1L, "a wake given before the wait is told, with no limit to the wait")
+  debug_assert(raw_next(0) == -1L, "and told once: nothing is left")
+  comma_mesh_test_end()
+  // a wake and an answer both ready: the wake is told first, and the answer kept for the next call
+  comma_mesh_test_answer(1L)
+  let _ = raw_next(0)
+  comma_mesh_test_answer(42L)
+  mesh_wake()
+  debug_assert(raw_next(-1) == -1L, "the wake first: the thread goes back to its jobs")
+  debug_assert(raw_next(-1) == 42L, "then the answer, still there")
+  comma_mesh_test_end()
+  // a caller with an answer it wants and a wake both ready returns none, then the answer
+  let c1 = MeshCaller::new()
+  c1.pending.set(5L, true)
+  comma_mesh_test_answer(5L)
+  mesh_wake()
+  debug_assert(c1.next_or_woken(fn(k : Int64) { k == 5L }, -1) is None, "the wake first")
+  match c1.next_or_woken(fn(k : Int64) { k == 5L }, -1) {
+    Some(a) => debug_assert(a.id == 5L, "the answer is handled after")
+    None => debug_assert(false, "the answer is lost")
+  }
+  comma_mesh_test_end()
+  // an answer no one waits for (forgotten) and a wake both ready, no deadline: the wake is told
+  let c2 = MeshCaller::new()
+  comma_mesh_test_answer(9L)
+  mesh_wake()
+  // (before the fix the shim gave the forgotten answer and cleared the wake, and this waited for ever)
+  debug_assert(c2.next_or_woken(fn(_k : Int64) { true }, -1) is None, "the wake is told")
+  comma_mesh_test_end()
+  // a poll that may not wait (0) takes an answer and leaves the wake for the next wait: after a job, answers go on
+  comma_mesh_test_answer(1L)
+  let _ = raw_next(0)
+  comma_mesh_test_answer(43L)
+  mesh_wake()
+  debug_assert(raw_next(0) == 43L, "the answer, though a wake is pending")
+  debug_assert(raw_next(-1) == -1L, "the wake still told to the next wait")
+  comma_mesh_test_end()
+  // a closed mesh ends the wait at once
+  comma_mesh_test_answer(1L)
+  comma_mesh_test_end()
+  debug_assert(raw_next(-1) == -1L, "no instance: nothing to wait for")
+  // a deadline ends the wait with nothing
+  comma_mesh_test_answer(1L)
+  let _ = raw_next(0)
+  debug_assert(raw_next(20) == -1L, "nothing came within the deadline")
+  comma_mesh_test_end()
+}

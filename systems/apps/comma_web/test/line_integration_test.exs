@@ -109,7 +109,7 @@ defmodule CommaWeb.LineIntegrationTest do
     SystemsRuntime.put_env(
       :salix_im,
       :line_api_base_url,
-      SalixIM.TestSupport.BanditServer.serve!(API)
+      SalixIM.TestSupport.BanditServer.serve_shared_plug!(API)
     )
 
     SystemsRuntime.put_env(:comma_web, :line,

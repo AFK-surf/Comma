@@ -113,18 +113,24 @@ test "Task requests: Sent with Withdraw, a linked account's Unlink, the own requ
     own_auto: Some(true),
     invite: Some(("https://app.comma.surf/?invite=abc", 1800000000000L)),
   }
-  let (_m, t, fx) = opened(comma_app_state::SettingsTab::TaskRequests, feed~)
+  let (m, t, fx) = opened(comma_app_state::SettingsTab::TaskRequests, feed~)
   debug_assert(shows(t, msg("task_requests_sent_to", args=[("name", "Alice")])) && shows(t, "Slack account · lin@example.com · Example Team · Comma"), "the sections: \{joined(drawn_words(t))}")
   t.act(view::Role::Button, view::Action::Activate, label=msg("task_requests_withdraw"))
   t.act(view::Role::Button, view::Action::Activate, label=msg("task_requests_unlink"))
   t.act(view::Role::Switch, view::Action::Activate, label=msg("task_requests_own_auto"))
   t.act(view::Role::Button, view::Action::Activate, label=msg("task_requests_create_invite"))
   t.run_for(200.0)
-  debug_assert(sent(fx, comma_app_state::SettingsCmd::WithdrawSentRequest("s1")), "withdrawn")
-  debug_assert(sent(fx, comma_app_state::SettingsCmd::Unlink("l1")), "unlinked")
-  debug_assert(sent(fx, comma_app_state::SettingsCmd::SetOwnAuto(false)), "own requests to review")
-  debug_assert(sent(fx, comma_app_state::SettingsCmd::CreateInvite), "an invite made here")
-  debug_assert(shows(t, "https://app.comma.surf/?invite=abc") && shows(t, msg("task_requests_copy_link")), "the invite and Copy")
+  // (each asked as the page's: its `busy` and result are its own, useTaskRequestsCategory.tsx `run`)
+  let page = fn(c : comma_app_state::SettingsCmd) { sent(fx, comma_app_state::SettingsCmd::RequestFrom("settings", c)) }
+  debug_assert(page(comma_app_state::SettingsCmd::WithdrawSentRequest("s1")), "withdrawn")
+  debug_assert(page(comma_app_state::SettingsCmd::Unlink("l1")), "unlinked")
+  debug_assert(page(comma_app_state::SettingsCmd::SetOwnAuto(false)), "own requests to review")
+  debug_assert(page(comma_app_state::SettingsCmd::CreateInvite), "an invite made here")
+  // (before: the link made stayed on the page with Copy; now, as `createInvite`, it is copied once made and said, the
+  // grants read again listing it as an open invite)
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..feed, request_results: [comma_app_state::RequestResultRow::{ id: 1, place: "ws_1", key: "invite:create", failed: "", origins: ["settings"], invite: None }] })))
+  t.run_for(300.0)
+  debug_assert(!shows(t, "https://app.comma.surf/?invite=abc") && shows(t, msg("task_requests_invite_copied")), "copied and said: \{joined(drawn_words(t))}")
   t.dispose()
 }
 

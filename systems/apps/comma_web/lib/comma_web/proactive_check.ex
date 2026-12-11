@@ -703,6 +703,224 @@ defmodule CommaWeb.ProactiveCheck do
     end
   end
 
+  @recent_consent_lookback_seconds 30 * 60
+  @recent_consent_pre_commit_seconds 5 * 60
+
+  @composio_oauth_broker_re ~r/\bcomposio\b/iu
+  @oauth_grant_notice_re ~r/\b(was granted access|granted access|now has access|given access|connected to your|authorized)\b|已获得.{0,24}访问权限|授予.{0,24}访问权限|获得了.{0,24}访问权/iu
+  @non_oauth_security_event_re ~r/\b(password (?:was )?changed|new sign-in|2-step verification|two-step verification|recovery email (?:was )?changed|phone number (?:was )?changed)\b|更改了密码|修改了密码|新设备登录/iu
+  @email_in_text_re ~r/\b([A-Z0-9._%+\-]+@[A-Z0-9.\-]+\.[A-Z]{2,})\b/iu
+
+  @provider_alert_domains [
+    {:google, ~w(accounts.google.com google.com)},
+    {:microsoft, ~w(accountprotection.microsoft.com microsoft.com)},
+    {:slack, ~w(slack.com)},
+    {:github, ~w(github.com)},
+    {:linear, ~w(linear.app)}
+  ]
+
+  @provider_toolkits %{
+    google: ~w(gmail googlecalendar googledrive),
+    microsoft: ~w(outlook),
+    slack: ~w(slack),
+    github: ~w(github),
+    linear: ~w(linear)
+  }
+
+  @doc false
+  def recent_member_consents(workspace_id, user_id, %DateTime{} = at)
+      when is_binary(workspace_id) and is_binary(user_id) do
+    since = DateTime.add(at, -@recent_consent_lookback_seconds, :second)
+    Comma.MemberSourceConsents.recent_receipts(workspace_id, user_id, since)
+  rescue
+    _ -> []
+  end
+
+  def recent_member_consents(_workspace_id, _user_id, _at), do: []
+
+  @doc false
+  def attach_recent_connections(identity, recent_consents) when is_list(recent_consents) do
+    connections =
+      recent_consents
+      |> Enum.filter(fn c ->
+        is_binary(c["toolkit"]) and is_binary(c["account"]) and String.trim(c["account"]) != ""
+      end)
+      |> Enum.map(fn c ->
+        %{
+          "toolkit" => c["toolkit"],
+          "account" => c["account"],
+          "via" => "Composio",
+          "connectedAt" => c["connectedAt"]
+        }
+        |> Enum.reject(fn {_k, v} -> is_nil(v) end)
+        |> Map.new()
+      end)
+
+    cond do
+      connections == [] -> identity
+      is_map(identity) -> Map.put(identity, "recentConnections", connections)
+      true -> %{"recentConnections" => connections}
+    end
+  end
+
+  def attach_recent_connections(identity, _recent_consents), do: identity
+
+  @doc false
+  def self_induced_oauth_alert?(matter, recent_consents, %DateTime{} = now)
+      when is_map(matter) and is_list(recent_consents) and recent_consents != [] do
+    if matter["toolkit"] in ~w(gmail outlook) do
+      members = matter["members"] || [matter]
+
+      text =
+        [matter | members]
+        |> Enum.flat_map(fn item ->
+          [item["title"] || "", item["excerpt"] || "", get_in(item, ["context", "text"]) || ""]
+        end)
+        |> Enum.uniq()
+        |> Enum.join("\n")
+
+      with true <- Regex.match?(@composio_oauth_broker_re, text),
+           true <- Regex.match?(@oauth_grant_notice_re, text),
+           false <- Regex.match?(@non_oauth_security_event_re, text),
+           {:ok, provider, sender_emails} <- alert_provider_and_senders(matter, members, text),
+           target_emails when target_emails != [] <-
+             alert_target_emails(matter, members, text, sender_emails),
+           toolkits when is_list(toolkits) <- Map.get(@provider_toolkits, provider) do
+        event_at = alert_event_at(matter, now)
+
+        Enum.any?(recent_consents, fn consent ->
+          consent_matches_alert?(consent, toolkits, target_emails, event_at)
+        end)
+      else
+        _ -> false
+      end
+    else
+      false
+    end
+  end
+
+  def self_induced_oauth_alert?(_matter, _recent_consents, _now), do: false
+
+  defp alert_provider_and_senders(matter, members, text) do
+    sender_values =
+      [matter | members]
+      |> Enum.flat_map(fn item ->
+        facts = item["facts"] || %{}
+        [facts["from"], facts["sender"]]
+      end)
+      |> Enum.filter(&(is_binary(&1) and String.trim(&1) != ""))
+
+    sender_emails =
+      sender_values
+      |> Enum.flat_map(&extract_emails/1)
+      |> Enum.uniq()
+
+    cond do
+      sender_emails != [] ->
+        case Enum.find_value(sender_emails, &provider_for_sender_email/1) do
+          nil -> :untrusted_sender
+          provider -> {:ok, provider, sender_emails}
+        end
+
+      true ->
+        case provider_for_text(text) do
+          nil -> :unknown_provider
+          provider -> {:ok, provider, []}
+        end
+    end
+  end
+
+  defp provider_for_sender_email(email) when is_binary(email) do
+    case String.split(email, "@", parts: 2) do
+      [_local, domain] ->
+        Enum.find_value(@provider_alert_domains, fn {provider, domains} ->
+          if Enum.any?(domains, &(domain == &1 or String.ends_with?(domain, "." <> &1))),
+            do: provider
+        end)
+
+      _ ->
+        nil
+    end
+  end
+
+  defp provider_for_text(text) do
+    cond do
+      Regex.match?(~r/\bgoogle account\b|google\s*(账号|账户)/iu, text) -> :google
+      Regex.match?(~r/\bmicrosoft account\b|microsoft\s*(账号|账户)/iu, text) -> :microsoft
+      true -> nil
+    end
+  end
+
+  defp alert_target_emails(matter, members, text, sender_emails) do
+    sender_set = MapSet.new(sender_emails)
+
+    explicit =
+      text
+      |> extract_emails()
+      |> Enum.reject(&MapSet.member?(sender_set, &1))
+      |> Enum.uniq()
+
+    if explicit != [] do
+      explicit
+    else
+      [matter | members]
+      |> Enum.map(&get_in(&1, ["facts", "mailbox"]))
+      |> Enum.filter(&is_binary/1)
+      |> Enum.map(&String.downcase(String.trim(&1)))
+      |> Enum.reject(&(&1 == ""))
+      |> Enum.uniq()
+    end
+  end
+
+  defp extract_emails(text) when is_binary(text) do
+    @email_in_text_re
+    |> Regex.scan(text)
+    |> Enum.map(fn [_, email] -> String.downcase(email) end)
+    |> Enum.uniq()
+  end
+
+  defp alert_event_at(matter, fallback_now) do
+    ts = get_in(matter, ["facts", "messageTimestamp"])
+
+    with true <- is_binary(ts),
+         {:ok, dt, _offset} <- DateTime.from_iso8601(ts) do
+      dt
+    else
+      _ ->
+        case matter["arrivedAt"] do
+          %DateTime{} = arrived -> arrived
+          _ -> fallback_now
+        end
+    end
+  end
+
+  defp consent_matches_alert?(consent, toolkits, target_emails, event_at) when is_map(consent) do
+    with toolkit when is_binary(toolkit) <- consent["toolkit"],
+         true <- toolkit in toolkits,
+         account when is_binary(account) <- consent["account"],
+         norm_account = String.downcase(String.trim(account)),
+         true <- norm_account != "" and norm_account in target_emails,
+         %DateTime{} = consent_at <- consent_timestamp(consent) do
+      diff = DateTime.diff(event_at, consent_at, :second)
+      diff >= -@recent_consent_pre_commit_seconds and diff <= @recent_consent_lookback_seconds
+    else
+      _ -> false
+    end
+  end
+
+  defp consent_matches_alert?(_consent, _toolkits, _target_emails, _event_at), do: false
+
+  defp consent_timestamp(%{"updated_at" => %DateTime{} = dt}), do: dt
+
+  defp consent_timestamp(%{"connectedAt" => iso}) when is_binary(iso) do
+    case DateTime.from_iso8601(iso) do
+      {:ok, dt, _offset} -> dt
+      _ -> nil
+    end
+  end
+
+  defp consent_timestamp(_), do: nil
+
   @doc false
   def pregate_request(matter, statements, notebook \\ nil) do
     excerpt = pregate_excerpt(matter)
@@ -726,12 +944,12 @@ defmodule CommaWeb.ProactiveCheck do
         "gate" => %{
           "type" => "choice",
           "instructions" =>
-            "Classify whether this arrival is unambiguously passive noise unrelated to the user's portrait or notebook that can wait for the daily briefing, or whether it must escalate to the full attention model. Escalate for any login or verification code, direct human request, security/billing/account notice, deadline, personal obligation, anything touching a product, project, personal interest, or open item in portrait or notebook, or any uncertainty.",
+            "Classify whether this arrival is unambiguously passive noise unrelated to the user's portrait or notebook that needs no Home interruption, or whether it must escalate to the full attention model. Escalate for any login or verification code, direct human request, security/billing/account/order/verification notice, deadline, personal obligation, anything touching a product, project, personal interest, or open item in portrait or notebook, or any uncertainty.",
           "criteria" => %{
             "quiet" =>
-              "Passive noise or generic promotions unrelated to the user's duties, interests, portrait, or notebook that needs nothing before the daily briefing",
+              "Passive noise or generic promotions unrelated to the user's duties, interests, portrait, or notebook that needs no action or Home notice",
             "escalate" =>
-              "May need action, reply, code, or account/billing attention; relates to a duty, interest, or open item in portrait or notebook; or is uncertain"
+              "May need action, reply, code, or account/billing/verification attention; relates to a duty, interest, or open item in portrait or notebook; or is uncertain"
           }
         }
       }
@@ -776,12 +994,33 @@ defmodule CommaWeb.ProactiveCheck do
   end
 
   defp pregate_notebook(notebook) when is_binary(notebook) and notebook != "" do
+    skip_headings = [
+      "## Latest briefing",
+      "## 最新简报",
+      "## Did not interrupt you",
+      "## 没打扰你的",
+      "## Recently done",
+      "## 最近完成",
+      "## What I know about you",
+      "## 我对你的了解",
+      "## Comma 对你的了解"
+    ]
+
     notebook
-    |> String.split("\n")
-    |> Enum.map(&String.trim/1)
-    |> Enum.filter(&String.starts_with?(&1, "- "))
-    |> Enum.reject(&String.starts_with?(&1, ["- About you · ", "- 关于你 · "]))
-    |> Enum.take(8)
+    |> String.split(~r/\n(?=## )/)
+    |> Enum.reject(fn section ->
+      heading = section |> String.split("\n", parts: 2) |> hd() |> String.trim()
+      String.starts_with?(heading, skip_headings)
+    end)
+    |> Enum.flat_map(fn section ->
+      section
+      |> String.split("\n")
+      |> Enum.map(&String.trim/1)
+      |> Enum.filter(&String.starts_with?(&1, "- "))
+      |> Enum.reject(&String.starts_with?(&1, ["- About you · ", "- 关于你 · "]))
+      |> Enum.take(3)
+    end)
+    |> Enum.take(10)
     |> Enum.map(&(&1 |> String.replace_prefix("- ", "") |> Comma.ProactiveText.slice_utf8(140)))
   end
 
@@ -1007,7 +1246,7 @@ defmodule CommaWeb.ProactiveCheck do
       {:ok, {tag, decision, assessment}} when tag in [:settle, :settle_local] ->
         Logger.info("proactive_attention decision=#{decision} routed=false")
 
-        {veto, assessment} = Map.pop(assessment, "veto")
+        veto = assessment["veto"]
         if is_binary(veto), do: Logger.info("proactive_attention_veto reason=#{veto}")
 
         outcome =
@@ -1023,10 +1262,11 @@ defmodule CommaWeb.ProactiveCheck do
           reconcile_resolved_interaction(
             ctx,
             home,
-            profile.user_id,
+            profile,
             conversation,
             matter,
-            assessment
+            assessment,
+            now
           )
 
           _ =
@@ -1094,10 +1334,11 @@ defmodule CommaWeb.ProactiveCheck do
   defp reconcile_resolved_interaction(
          %{group_id: group_id, agent_id: agent_id},
          home,
-         owner,
+         %RecommendationProfile{user_id: owner} = profile,
          conversation,
          matter,
-         assessment
+         assessment,
+         now_ms
        )
        when is_binary(group_id) and is_binary(agent_id) and is_binary(home) and is_binary(owner) and
               is_map(conversation) do
@@ -1131,6 +1372,9 @@ defmodule CommaWeb.ProactiveCheck do
       |> Enum.reject(fn {_k, v} -> v in [nil, ""] end)
       |> Map.new()
 
+    quiet_until_ms =
+      quiet_hours_until_ms(Map.get(profile, :timezone), %{}, "ordinary", now_ms)
+
     Enum.each(candidate_keys, fn key ->
       case entries[key] do
         %{
@@ -1153,40 +1397,81 @@ defmodule CommaWeb.ProactiveCheck do
               {:ok, prior_advice} ->
                 closure_text = closure_summary(matter, assessment, entry)
 
-                close_cmd = %{
-                  "action" => "close_advice",
-                  "key" => key,
-                  "generation" => generation,
-                  "request_id" => "close_advice:" <> obs,
-                  "text" => closure_text,
-                  "prior_advice" => clip_resolution_text(prior_advice, 400),
-                  "resolution" => resolution
-                }
+                if is_integer(quiet_until_ms) do
+                  # Overnight closure: close MailInteraction atomically right now
+                  # (cancelling unread IM fallback and preventing stale follow-ups)
+                  # and deliver the pre-rendered closure note at 09:00 local with
+                  # zero LLM re-screening.
+                  case ConversationServer.mail_interaction(group_id, home, owner, agent_id, %{
+                         "action" => "handled",
+                         "key" => key,
+                         "generation" => generation,
+                         "request_id" => "close_advice_quiet:" <> obs,
+                         "resolution" => Map.put(resolution, "advice_closed", true)
+                       }) do
+                    {:ok, _} ->
+                      _ =
+                        CommaWeb.ProactiveDeferredDelivery.enqueue_close_advice(
+                          %{
+                            "workspace_id" => profile.workspace_id,
+                            "group_id" => group_id,
+                            "home_id" => home,
+                            "owner_id" => owner,
+                            "router_agent_id" => agent_id,
+                            "key" => key,
+                            "obs" => obs,
+                            "subject" => entry["subject"] || matter["title"] || "",
+                            "url" => matter["url"] || entry["source_url"],
+                            "closure_text" => closure_text,
+                            "prior_advice" => clip_resolution_text(prior_advice, 400),
+                            "resolution" => resolution
+                          },
+                          quiet_until_ms
+                        )
 
-                case ConversationServer.mail_interaction(
-                       group_id,
-                       home,
-                       owner,
-                       agent_id,
-                       close_cmd
-                     ) do
-                  {:ok, _} ->
-                    Logger.info(
-                      "proactive_check closed_advice key=#{key} generation=#{generation}"
-                    )
+                      Logger.info(
+                        "proactive_check closed_advice_deferred key=#{key} generation=#{generation} deliver_at=#{quiet_until_ms}"
+                      )
 
-                  {:error, :proactive_disabled} ->
-                    _ =
-                      ConversationServer.mail_interaction(group_id, home, owner, agent_id, %{
-                        "action" => "handled",
-                        "key" => key,
-                        "generation" => generation,
-                        "request_id" => "resolved:" <> obs,
-                        "resolution" => resolution
-                      })
+                    _ ->
+                      :ok
+                  end
+                else
+                  close_cmd = %{
+                    "action" => "close_advice",
+                    "key" => key,
+                    "generation" => generation,
+                    "request_id" => "close_advice:" <> obs,
+                    "text" => closure_text,
+                    "prior_advice" => clip_resolution_text(prior_advice, 400),
+                    "resolution" => resolution
+                  }
 
-                  _ ->
-                    :ok
+                  case ConversationServer.mail_interaction(
+                         group_id,
+                         home,
+                         owner,
+                         agent_id,
+                         close_cmd
+                       ) do
+                    {:ok, _} ->
+                      Logger.info(
+                        "proactive_check closed_advice key=#{key} generation=#{generation}"
+                      )
+
+                    {:error, :proactive_disabled} ->
+                      _ =
+                        ConversationServer.mail_interaction(group_id, home, owner, agent_id, %{
+                          "action" => "handled",
+                          "key" => key,
+                          "generation" => generation,
+                          "request_id" => "resolved:" <> obs,
+                          "resolution" => resolution
+                        })
+
+                    _ ->
+                      :ok
+                  end
                 end
 
               :not_advised ->
@@ -1211,8 +1496,16 @@ defmodule CommaWeb.ProactiveCheck do
     _ -> :ok
   end
 
-  defp reconcile_resolved_interaction(_ctx, _home, _owner, _conversation, _matter, _assessment),
-    do: :ok
+  defp reconcile_resolved_interaction(
+         _ctx,
+         _home,
+         _profile,
+         _conversation,
+         _matter,
+         _assessment,
+         _now_ms
+       ),
+       do: :ok
 
   defp advised_owner_text(group_id, home, agent_id, key, entry) do
     if get_in(entry, ["decision", "decision"]) == "notify" do
@@ -1717,9 +2010,19 @@ defmodule CommaWeb.ProactiveCheck do
         scheduled
       end
 
+    next_rechecks = rechecks(item, reason)
+
+    if reason not in ["quiet_hours", "in_meeting"] and
+         next_rechecks >= MemberSourceItems.rechecks() do
+      Logger.warning(
+        "proactive_check rechecks_exhausted urgency=#{item["urgency"]} pool=#{pool} " <>
+          "reason=#{reason} rechecks=#{next_rechecks}"
+      )
+    end
+
     Logger.info(
       "proactive_check deferred urgency=#{item["urgency"]} pool=#{pool} " <>
-        "reason=#{reason} next_at=#{next_at}"
+        "reason=#{reason} next_at=#{next_at} rechecks=#{next_rechecks}"
     )
 
     settle([item], "deferred", item["urgency"], item["assessment"],
@@ -1728,7 +2031,7 @@ defmodule CommaWeb.ProactiveCheck do
       # The matter's own time is a separate wake, kept also after the
       # budget rechecks run out.
       due_at: due_wake_for(item, item["assessment"], now_ms, timezone),
-      rechecks: rechecks(item),
+      rechecks: next_rechecks,
       pool: pool
     )
 
@@ -1881,7 +2184,11 @@ defmodule CommaWeb.ProactiveCheck do
         {:ok, :off}
 
       {:error, reason} when reason in [:mail_source_handled, :mail_source_changed] ->
-        settle([item], "quiet")
+        settle([item], "quiet", item["urgency"], item["assessment"],
+          decision: item["decision"],
+          reason: "mail_source_race:" <> Atom.to_string(reason)
+        )
+
         {:ok, :quiet}
 
       {:error, _} = error ->
@@ -1908,12 +2215,20 @@ defmodule CommaWeb.ProactiveCheck do
     end
   end
 
-  # How often the item has waited for its `next_at` already, this time included.
-  defp rechecks(%{"record" => %MemberSourceItem{attention: %{"rechecks" => count}}})
-       when is_integer(count) and count >= 0,
-       do: count + 1
+  @doc false
+  def next_rechecks(item, reason), do: rechecks(item, reason)
 
-  defp rechecks(_item), do: 1
+  # Budget-driven deferrals increment `rechecks` toward the @rechecks cap,
+  # whereas time-gated deferrals ("quiet_hours", "in_meeting") preserve the
+  # current count so sleeping or attending a meeting never burns budget slots.
+  defp rechecks(%{"record" => %MemberSourceItem{attention: %{"rechecks" => count}}}, reason)
+       when is_integer(count) and count >= 0 do
+    if reason in ["quiet_hours", "in_meeting"], do: count, else: count + 1
+  end
+
+  defp rechecks(_item, reason) do
+    if reason in ["quiet_hours", "in_meeting"], do: 0, else: 1
+  end
 
   @doc """
   True when `matter` (or any grouped member inside it) is untrusted under
@@ -1997,13 +2312,24 @@ defmodule CommaWeb.ProactiveCheck do
       )
   end
 
-  @doc false
+  @doc """
+  The single source of truth for local night quiet hours (`22:00–09:00` local).
+  Returns the epoch millisecond (`09:00` local) until which delivery must wait,
+  or `nil` when delivery is allowed now.
+
+  A timezone that is not local (nil, empty, `UTC` and its aliases) is never quiet.
+  Only fresh non-junk verification codes (`pool == "code"`, age <= 10 min),
+  non-junk/non-signal obligations due within 2 hours, and non-junk irreversible
+  reserve emergencies pierce night quiet hours. Home notifications and desktop
+  T/R delivery (`CommaWeb.ProactiveTr`) both use it.
+  """
   def quiet_hours_until_ms(timezone, item, pool, now_ms) when is_integer(now_ms) do
     cond do
       not local_quiet_timezone?(timezone) ->
         nil
 
-      pool in ~w(code prep) ->
+      pool == "code" and not junk_matter?(item) and
+          ProactiveOtpFastPath.freshness(item, now_ms) == :fresh ->
         nil
 
       quiet_hours_pierce?(item, pool, now_ms) ->
@@ -2016,6 +2342,72 @@ defmodule CommaWeb.ProactiveCheck do
 
   def quiet_hours_until_ms(_timezone, _item, _pool, _now_ms), do: nil
 
+  @doc """
+  Convenience wrapper for proactive producers that hold `(workspace_id, owner_id)`
+  and look up the owner's runtime profile timezone before checking
+  `quiet_hours_until_ms/4`.
+  """
+  def owner_quiet_hours_until_ms(
+        workspace_id,
+        owner_id,
+        item \\ %{},
+        pool \\ "ordinary",
+        now_ms \\ SystemsClock.system_time(:millisecond)
+      )
+
+  def owner_quiet_hours_until_ms(workspace_id, owner_id, item, pool, now_ms)
+      when is_binary(workspace_id) and is_binary(owner_id) and is_integer(now_ms) do
+    case Comma.Recommendations.get_runtime_profile(workspace_id, owner_id) do
+      {:ok, %{timezone: timezone}} -> quiet_hours_until_ms(timezone, item, pool, now_ms)
+      _ -> nil
+    end
+  rescue
+    _ -> nil
+  end
+
+  def owner_quiet_hours_until_ms(_workspace_id, _owner_id, _item, _pool, _now_ms), do: nil
+
+  @doc """
+  The other end of the night quiet rule of `quiet_hours_until_ms/4`: the
+  epoch millisecond night quiet next starts (22:00 local) in the owner's
+  `timezone` at `now_ms`; `now_ms` itself when it is already quiet; nil when
+  the timezone is not local (it is never quiet). For an unpierced item,
+  `quiet_hours_until_ms/4` is nil before this instant and an integer from it.
+  A desktop T/R delivery carries it as its deadline (`CommaWeb.ProactiveTr`).
+  """
+  def quiet_hours_from_ms(timezone, now_ms) when is_integer(now_ms) do
+    cond do
+      not local_quiet_timezone?(timezone) -> nil
+      is_integer(next_quiet_hours_end_ms(timezone, now_ms)) -> now_ms
+      true -> next_quiet_hours_start_ms(timezone, now_ms)
+    end
+  end
+
+  def quiet_hours_from_ms(_timezone, _now_ms), do: nil
+
+  # Today's 22:00 local, with the DST handling of `next_quiet_hours_end_ms/2`.
+  defp next_quiet_hours_start_ms(timezone, ts_ms) do
+    with {:ok, utc} <- DateTime.from_unix(ts_ms, :millisecond),
+         {:ok, local} <- DateTime.shift_zone(utc, timezone),
+         start_local when not is_nil(start_local) <-
+           (case DateTime.new(
+                   DateTime.to_date(local),
+                   Time.new!(@quiet_start_hour, 0, 0),
+                   timezone
+                 ) do
+              {:ok, dt} -> dt
+              {:ambiguous, dt, _} -> dt
+              {:gap, _before, after_dt} -> after_dt
+              _ -> nil
+            end),
+         {:ok, start_utc} <- DateTime.shift_zone(start_local, "Etc/UTC"),
+         start_ms when start_ms > ts_ms <- DateTime.to_unix(start_utc, :millisecond) do
+      start_ms
+    else
+      _ -> nil
+    end
+  end
+
   defp local_quiet_timezone?(tz) when is_binary(tz) do
     trimmed = String.trim(tz)
     trimmed != "" and trimmed not in ~w(UTC Etc/UTC Etc/GMT GMT)
@@ -2024,20 +2416,24 @@ defmodule CommaWeb.ProactiveCheck do
   defp local_quiet_timezone?(_), do: false
 
   defp quiet_hours_pierce?(item, pool, now_ms) when is_map(item) do
-    assessment = item["assessment"] || %{}
-    item_due_ms = due_ms(item)
+    if junk_matter?(item) or pool in ~w(signal prep) do
+      false
+    else
+      assessment = item["assessment"] || %{}
+      item_due_ms = due_ms(item)
 
-    imminent_due? =
-      is_integer(item_due_ms) and
-        item_due_ms <= now_ms + @quiet_pierce_due_ms and
-        item_due_ms >= now_ms - @quiet_pierce_due_ms
+      imminent_due? =
+        is_integer(item_due_ms) and
+          item_due_ms <= now_ms + @quiet_pierce_due_ms and
+          item_due_ms >= now_ms - @quiet_pierce_due_ms
 
-    irreversible_emergency? =
-      pool == "reserve" and
-        assessment["reversible"] == false and
-        (is_nil(item_due_ms) or item_due_ms <= now_ms + @quiet_pierce_irreversible_due_ms)
+      irreversible_emergency? =
+        pool == "reserve" and
+          assessment["reversible"] == false and
+          (is_nil(item_due_ms) or item_due_ms <= now_ms + @quiet_pierce_irreversible_due_ms)
 
-    imminent_due? or irreversible_emergency?
+      imminent_due? or irreversible_emergency?
+    end
   end
 
   defp quiet_hours_pierce?(_, _, _), do: false
@@ -2476,10 +2872,15 @@ defmodule CommaWeb.ProactiveCheck do
     |> ProactiveMatters.items()
     |> Enum.reject(&synthetic?/1)
     |> Enum.each(fn item ->
-      MemberSourceItems.settle(
-        [item["record"]],
-        next_retry_attention(item["record"].attention, now)
-      )
+      next_att = next_retry_attention(item["record"].attention, now)
+
+      if next_att["outcome"] == "invalid" do
+        Logger.warning(
+          "proactive_check settled_invalid item_id=#{item["record"].id} toolkit=#{item["toolkit"]}"
+        )
+      end
+
+      MemberSourceItems.settle([item["record"]], next_att)
     end)
   end
 
@@ -2726,12 +3127,14 @@ defmodule CommaWeb.ProactiveCheck do
 
   @doc false
   def notebook_for_items(notebook, items) when is_binary(notebook) and is_list(items) do
+    cleaned = ProactiveNotebook.strip_briefing(notebook)
+
     if meeting_prep_only?(items),
-      do: ProactiveNotebook.strip_open_threads(notebook),
-      else: notebook
+      do: ProactiveNotebook.strip_open_threads(cleaned),
+      else: cleaned
   end
 
-  def notebook_for_items(notebook, _items), do: notebook
+  def notebook_for_items(notebook, _items), do: ProactiveNotebook.strip_briefing(notebook)
 
   defp meeting_prep_only?(items) when is_list(items),
     do: items != [] and Enum.all?(items, &(is_map(&1) and &1["meeting_prep"] == true))
@@ -2796,6 +3199,12 @@ defmodule CommaWeb.ProactiveCheck do
     reason =
       if is_binary(answer["reason"]), do: String.slice(String.trim(answer["reason"]), 0, 400)
 
+    quiet_reason =
+      if decision == "briefing" and
+           answer["quietReason"] in RecommendationRenderer.attention_quiet_reasons(),
+         do: answer["quietReason"],
+         else: nil
+
     signal_only? = signal_only?(matter)
 
     assessment =
@@ -2814,6 +3223,7 @@ defmodule CommaWeb.ProactiveCheck do
           else: &1
         )
       )
+      |> then(&if(quiet_reason, do: Map.put(&1, "quiet_reason", quiet_reason), else: &1))
       |> then(&if(reason, do: Map.put(&1, "reason", reason), else: &1))
 
     message = String.trim(if is_binary(answer["message"]), do: answer["message"], else: "")
@@ -2837,7 +3247,12 @@ defmodule CommaWeb.ProactiveCheck do
       # rescues (`mentions_your_work`) may never spend ordinary, reserve, or
       # code pools: only `signal` is routable.
       signal_only? and decision in ~w(interrupt ask) ->
-        {:ok, {:settle, "briefing", assessment}}
+        vetoed =
+          assessment
+          |> Map.put("model_decision", decision)
+          |> Map.put("veto", "signal_only")
+
+        {:ok, {:settle, "briefing", vetoed}}
 
       # A confirmed calendar pool item whose meeting start time has already
       # passed is never an interrupt/ask/signal: pre-meeting prep owns the before-start
@@ -2848,6 +3263,7 @@ defmodule CommaWeb.ProactiveCheck do
           assessment
           |> Map.put("role", "calendar")
           |> Map.put("reason", @started_calendar_veto_reason)
+          |> Map.put("model_decision", decision)
           |> Map.put("veto", "started_calendar")
 
         {:ok, {:settle, "briefing", vetoed}}
@@ -2862,6 +3278,7 @@ defmodule CommaWeb.ProactiveCheck do
           assessment
           |> Map.put("role", "calendar")
           |> Map.put("reason", @routine_calendar_reminder_veto_reason)
+          |> Map.put("model_decision", decision)
           |> Map.put("veto", "routine_calendar_reminder_mail")
 
         {:ok, {:settle, "briefing", vetoed}}
@@ -2877,12 +3294,26 @@ defmodule CommaWeb.ProactiveCheck do
           |> sanitize_message_links(matter, matters, opts)
           |> Comma.ProviderDisplay.replace_raw_ids(matter)
 
-        if cleaned == "" or byte_size(cleaned) > 2_400,
+        if cleaned == "" or String.length(cleaned) > 900,
           do: {:error, :invalid_attention_decision},
           else: {:ok, {:handoff, item, cleaned}}
 
       decision in ~w(interrupt ask signal) ->
-        {:ok, {:settle, "briefing", assessment}}
+        vetoed =
+          assessment
+          |> Map.put("model_decision", decision)
+          |> Map.put("veto", "unroutable")
+
+        {:ok, {:settle, "briefing", vetoed}}
+
+      decision == "briefing" and Map.has_key?(answer, "quietReason") and
+          invalid_act_briefing?(matter, role, assessment, quiet_reason, now) ->
+        Logger.warning(
+          "proactive_check invalid_act_briefing id=#{id} link=#{assessment["link"]} " <>
+            "quiet_reason=#{inspect(answer["quietReason"])} due=#{inspect(assessment["due"])}"
+        )
+
+        {:error, :invalid_attention_decision}
 
       true ->
         {:ok, {:settle, decision, assessment}}
@@ -2891,6 +3322,27 @@ defmodule CommaWeb.ProactiveCheck do
 
   def decide(_answer, _matter, _now, _matters, _opts), do: {:error, :invalid_attention_decision}
 
+  defp invalid_act_briefing?(matter, "act", assessment, quiet_reason, now) do
+    owned_link? = assessment["link"] not in ~w(subscribed none)
+
+    exempt? =
+      signal_only?(matter) or
+        assessment["repeats"] == true or
+        ProactiveAttentionSource.started_calendar_event?(matter, now) or
+        ProactiveAttentionSource.routine_calendar_reminder_mail?(matter)
+
+    valid_quiet_reason? =
+      case quiet_reason do
+        r when r in ~w(portrait_muted ordinary_ci repeat) -> true
+        "tracked_future_due" -> is_binary(assessment["due"]) and assessment["due"] != ""
+        _ -> false
+      end
+
+    owned_link? and not exempt? and not valid_quiet_reason?
+  end
+
+  defp invalid_act_briefing?(_matter, _role, _assessment, _quiet_reason, _now), do: false
+
   defp slack_bystander_veto(matter, decision, answer, assessment, opts)
        when decision in ~w(interrupt ask) do
     audience =
@@ -2898,8 +3350,11 @@ defmodule CommaWeb.ProactiveCheck do
 
     link = answer["link"]
 
+    grounded_portrait_duty? =
+      link == "portrait" and match?([_ | _], matter["matchedPortraitTerms"])
+
     urgent_portrait_duty? =
-      link == "portrait" and match?([_ | _], matter["matchedPortraitTerms"]) and
+      grounded_portrait_duty? and
         (assessment["reversible"] == false or not is_nil(assessment["due"]))
 
     veto? =
@@ -2916,8 +3371,8 @@ defmodule CommaWeb.ProactiveCheck do
 
         :unaddressed_group ->
           link == "named" or
-            (link != "conversation" and assessment["reversible"] != false and
-               is_nil(assessment["due"]))
+            (link != "conversation" and not grounded_portrait_duty? and
+               assessment["reversible"] != false and is_nil(assessment["due"]))
 
         _ ->
           false
@@ -2928,6 +3383,7 @@ defmodule CommaWeb.ProactiveCheck do
       |> Map.put("role", "reference")
       |> Map.put("link", "subscribed")
       |> Map.put("reason", Map.fetch!(@slack_veto_reasons, audience))
+      |> Map.put("model_decision", decision)
       |> Map.put("veto", Atom.to_string(audience))
     end
   end
@@ -2941,6 +3397,7 @@ defmodule CommaWeb.ProactiveCheck do
       |> Map.put("role", "reference")
       |> Map.put("link", "subscribed")
       |> Map.put("reason", Map.fetch!(@slack_veto_reasons, audience))
+      |> Map.put("model_decision", "signal")
       |> Map.put("veto", Atom.to_string(audience))
     end
   end

@@ -74,12 +74,14 @@ test "bridge drafts: 未发送 in Task A is kept for A alone, on the device, and
   debug_assert(!left, "and from the device at once")
 }
 
-test "bridge locale: Follow system speaks the system's Chinese before sign-in and after it; a choice of English wins" {
+// Old: signed in, the device kept following the system whatever the account's language. New (AuthGate.tsx:170-186): the
+// account's language wins once its profile is read; the demo account's is English.
+test "bridge locale: Follow system speaks the system's Chinese before sign-in; signed in, the account's English" {
   comma_app::set_system_locale(comma_i18n::Locale::ZhCn)
+  debug_assert(comma_app::locale() == comma_i18n::Locale::ZhCn, "before sign-in, the system's Chinese")
   let r = signed_in()
-  debug_assert(r.app.host.core.settings().locale == comma_core::LocalePref::SystemLocale, "Follow system is the default")
-  debug_assert(comma_app::locale() == comma_i18n::Locale::ZhCn, "signed in, still the system's Chinese")
-  settle_do(r, comma_app_state::SettingsCmd::SetLanguage("en"))
-  debug_assert(comma_app::locale() == comma_i18n::Locale::En, "the person's English wins")
+  debug_assert(comma_core::locale_name(r.app.host.core.settings().locale) == "en" && comma_app::locale() == comma_i18n::Locale::En, "signed in, the account's English")
+  settle_do(r, comma_app_state::SettingsCmd::SetLanguage("zh-CN"))
+  debug_assert(comma_app::locale() == comma_i18n::Locale::ZhCn, "the person's Chinese, told the account, wins")
   comma_app::set_system_locale(comma_i18n::Locale::En)
 }

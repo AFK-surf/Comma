@@ -1,0 +1,255 @@
+// A web picture's hops through the native host (`HostCall::WebGet`, web_pin.pion), its resolver and the address it
+// serves on this machine stood in (`NetHost::set_web_fixture`), its server a loopback TLS server of the test's own:
+// a host that resolves to a private, loopback or IPv4-mapped loopback address, or to one such among public ones, is
+// refused with nothing dialed; a public one is dialed once per hop, never from a pool, its Host the URL's; a server
+// whose certificate is not trusted, or names another host, fails the hop; a hop given up while its host resolved dials
+// nothing.
+
+import "os"
+
+// (one host run: `calls` sent in order, the answers by id, how many hops were dialed; what the server read)
+fn web_pin_run(
+  world : World,
+  hosts : Array[(String, Array[String])],
+  serve : Array[(String, Int)],
+  calls : Array[comma_net::HostCall],
+  wait_for : Int,
+) -> (Map[Int, String], Int) {
+  let inbox : Channel[comma_net::NetEvent] = Channel::new(0)
+  let ready : Channel[Bool] = Channel::new(1)
+  let answers : Channel[(Int, String)] = Channel::new(0)
+  let dialed = AtomicInt::new(-1)
+  let got : Map[Int, String] = Map::new()
+  let hosts_imm : Array[(String, ImmArray[String])] = []
+  for h in hosts {
+    hosts_imm.push((h.0, h.1.to_imm()))
+  }
+  let hosts_send = hosts_imm.to_imm()
+  let serve_send = serve.to_imm()
+  let calls_send = calls.to_imm()
+  scope(world, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      let host = comma_net::NetHost::new(inbox, comma_net::MemorySecretStore::new(), comma_store::MemoryStore::new())
+      let hs : Array[(String, Array[String])] = []
+      for h in hosts_send {
+        let a : Array[String] = []
+        for x in h.1 {
+          a.push(x)
+        }
+        hs.push((h.0, a))
+      }
+      let sv : Array[(String, Int)] = []
+      for v in serve_send {
+        sv.push(v)
+      }
+      host.set_web_fixture(hs, sv)
+      host.run(world, fn(ev : comma_net::NetEvent) -> Bool {
+        match ev {
+          comma_net::NetEvent::Kept(_, _, _) => {
+            let _ = ready.send(true)
+          }
+          comma_net::NetEvent::Http(id, status, hs2, body) => {
+            let mut host_hdr = ""
+            for h in hs2 {
+              if h.0 == "x-seen-host" {
+                host_hdr = h.1
+              }
+            }
+            let _ = answers.send((id, "http " + status.to_string() + " " + body.length().to_string() + " " + host_hdr))
+          }
+          comma_net::NetEvent::HttpFailed(id, why) => {
+            let _ = answers.send((id, "failed " + why))
+          }
+          comma_net::NetEvent::Quit => dialed.store(host.web_dialed())
+          _ => ()
+        }
+        true
+      })
+      dialed.store(host.web_dialed())
+    })
+    let _ = ready.recv()
+    for c in calls_send {
+      inbox.send(comma_net::NetEvent::Call(c))
+    }
+    for _ in 0..<wait_for {
+      match answers.recv_timeout(15000L) {
+        Ok(Some((id, a))) => got.set(id, a)
+        _ => ()
+      }
+    }
+    // (late answers, if any, for a moment)
+    match answers.recv_timeout(800L) {
+      Ok(Some((id, a))) => got.set(id, a)
+      _ => ()
+    }
+    inbox.send(comma_net::NetEvent::Quit)
+  })
+  (got, dialed.load())
+}
+
+fn web_pin_said(got : Map[Int, String], id : Int) -> String {
+  got.get(id).unwrap_or("none")
+}
+
+pub fn web_pin_checks(world : World, failures : Array[String]) -> Unit {
+  // (every address of both families, whatever this machine's interfaces: a name the hosts file gives an IPv6 address
+  // to resolves to it too, as Node's `dns.lookup(all, verbatim)` does, where `AI_ADDRCONFIG` could drop it)
+  let hosts_file = fs_read(world, "/etc/hosts").unwrap_or("")
+  let mut v6_localhost = false
+  for line in hosts_file.split("\n") {
+    let l = line.to_string()
+    if l.starts_with("::1") && (l.contains(" localhost") || l.contains("\tlocalhost")) {
+      v6_localhost = true
+    }
+  }
+  if v6_localhost {
+    match comma_tls::resolve_all(world, "localhost", 5000) {
+      Ok(addrs) => {
+        let mut has6 = false
+        for a in addrs {
+          if a.0 == 6 {
+            has6 = true
+          }
+        }
+        check(world, has6, "a web picture host's IPv6 addresses are resolved whatever the interfaces (" + addrs.length().to_string() + " addresses)", failures)
+      }
+      Err(e) => check(world, false, "resolve_all(localhost): " + e, failures)
+    }
+  } else {
+    io_println("  skip the both-families resolve check (no ::1 localhost in /etc/hosts)")
+  }
+  let get = fn(id : Int, url : String) -> comma_net::HostCall { comma_net::HostCall::WebGet(id, url, 1048576) }
+  // (refused: private, loopback, IPv4-mapped loopback, one private among public ones, more than one may judge: none)
+  let (refused, refused_dials) = web_pin_run(
+    world,
+    [
+      ("priv.test", ["10.0.0.5"]),
+      ("loop.test", ["127.0.0.1"]),
+      ("mapped.test", ["::ffff:127.0.0.1"]),
+      ("mixed.test", ["93.184.215.14", "192.168.1.1"]),
+      ("none.test", []),
+    ],
+    [("10.0.0.5", 1), ("127.0.0.1", 1), ("192.168.1.1", 1), ("93.184.215.14", 1)],
+    [get(1, "https://priv.test/a.png"), get(2, "https://loop.test/a.png"), get(3, "https://mapped.test/a.png"), get(4, "https://mixed.test/a.png"), get(5, "https://none.test/a.png")],
+    5,
+  )
+  for id in 1..=5 {
+    check(world, web_pin_said(refused, id) == "failed refused", "web picture host refused before any dial (" + id.to_string() + ": " + web_pin_said(refused, id) + ")", failures)
+  }
+  check(world, refused_dials == 0, "web pictures refused: nothing dialed (" + refused_dials.to_string() + ")", failures)
+  // (a hop given up while its host resolved: nothing dialed when the resolver answers)
+  let (late, late_dials) = web_pin_run(
+    world,
+    [("late.test", ["@wait:600", "93.184.215.14"])],
+    [("93.184.215.14", 1)],
+    [get(7, "https://late.test/a.png"), comma_net::HostCall::Cancel(7)],
+    0,
+  )
+  check(world, late_dials == 0 && web_pin_said(late, 7) == "none", "a hop cancelled while its host resolved dials nothing (" + late_dials.to_string() + ", " + web_pin_said(late, 7) + ")", failures)
+  // (a public address: served on this machine by a TLS server whose certificate names `pub.test`, trusted as this
+  // process's only CA (`SSL_CERT_FILE`) while it runs: the right name read, another name or no trust refused)
+  let tmp = env_get(world, "TMPDIR").unwrap_or(env_get(world, "TEMP").unwrap_or("/tmp"))
+  let dir = tmp + "/comma-web-pin-" + clock_now_ms(world).to_string()
+  let _ = fs_mkdir_p(world, dir)
+  let cert = dir + "/pub.crt"
+  let _ = fs_write(world, cert, WEB_PIN_CERT_PEM)
+  let _ = fs_write(world, dir + "/pub.key", WEB_PIN_KEY_PEM)
+  let listener = match comma_tls::test_tls_listen(world, "127.0.0.1", 0, cert, dir + "/pub.key") {
+    Ok(l) => l
+    Err(e) => {
+      if e.contains("not supported") {
+        io_println("  skip web picture pinned TLS checks (" + e + ")")
+        return
+      }
+      check(world, false, "web_pin_checks: listen failed (" + e + ")", failures)
+      return
+    }
+  }
+  let before_ca = env_get(world, "SSL_CERT_FILE")
+  let accepts = AtomicInt::new(0)
+  let stop = AtomicInt::new(0)
+  let mut trusted : Map[Int, String] = Map::new()
+  let mut trusted_dials = 0
+  let mut untrusted : Map[Int, String] = Map::new()
+  let mut moved : Map[Int, String] = Map::new()
+  let mut moved_ms = 0L
+  scope(world, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      while stop.load() == 0 {
+        let c = match comma_tls::test_tls_accept(world, listener) {
+          Ok(conn) => conn
+          Err(_) => continue
+        }
+        if stop.load() != 0 {
+          comma_tls::test_tls_close(world, c)
+          break
+        }
+        let _ = accepts.fetch_add(1)
+        let req = comma_tls::test_tls_read(world, c)
+        let mut seen = ""
+        for l in req.to_string().split("\r\n") {
+          let t = l.to_string()
+          if comma_protocol::ascii_lower(t).starts_with("host:") {
+            seen = t.slice(5, t.length()).trim().to_string()
+          }
+        }
+        if req.to_string().starts_with("GET /moved.png") {
+          // (a redirect whose body never comes: the hop must not wait for it)
+          let _ = comma_tls::test_tls_write(world, c, "HTTP/1.1 302 Found\r\nlocation: /next.png\r\ncontent-length: 100000\r\n\r\n".to_bytes())
+          sleep_ms(world, 3000)
+        } else if req.length() > 0 {
+          let body = "\u{89}PNG"
+          let wire = "HTTP/1.1 200 OK\r\ncontent-type: image/png\r\nx-seen-host: " + seen + "\r\ncontent-length: " + body.to_bytes().length().to_string() + "\r\n\r\n" + body
+          let _ = comma_tls::test_tls_write(world, c, wire.to_bytes())
+        }
+        comma_tls::test_tls_close(world, c)
+      }
+    })
+    let _ = os::env_set(world, "SSL_CERT_FILE", cert)
+    let (g1, d1) = web_pin_run(
+      world,
+      [("pub.test", ["93.184.215.14", "2606:2800:21f:cb07:6820:80da:af6b:5b5e"]), ("other.test", ["93.184.215.14"])],
+      [("93.184.215.14", listener.port)],
+      [get(11, "https://pub.test/a.png"), get(12, "https://pub.test/b.png"), get(14, "https://other.test/a.png")],
+      3,
+    )
+    trusted = g1
+    trusted_dials = d1
+    let t_moved = clock_now_ms(world)
+    let (g3, _) = web_pin_run(world, [("pub.test", ["93.184.215.14"])], [("93.184.215.14", listener.port)], [get(15, "https://pub.test/moved.png")], 1)
+    moved = g3
+    moved_ms = clock_now_ms(world) - t_moved
+    match before_ca {
+      Some(v) => {
+        let _ = os::env_set(world, "SSL_CERT_FILE", v)
+      }
+      None => {
+        let _ = os::env_unset(world, "SSL_CERT_FILE")
+      }
+    }
+    let (g2, _) = web_pin_run(world, [("pub.test", ["93.184.215.14"])], [("93.184.215.14", listener.port)], [get(13, "https://pub.test/a.png")], 1)
+    untrusted = g2
+    // (the server's accept is woken by a connection of its own: closing a listener does not wake it on Linux)
+    stop.store(1)
+    let wake = tcp_connect(world, "127.0.0.1", listener.port)
+    if wake >= 0 {
+      tcp_close(world, wake)
+    }
+  })
+  comma_tls::test_tls_listener_close(world, listener)
+  let _ = fs_remove(world, cert)
+  let _ = fs_remove(world, dir + "/pub.key")
+  let _ = fs_remove(world, dir)
+  let first = web_pin_said(trusted, 11)
+  let second = web_pin_said(trusted, 12)
+  check(world, first.starts_with("http 200 ") && first.ends_with(" pub.test") && second.starts_with("http 200 "), "a public address read over a trusted certificate naming its host, its Host the URL's (" + first + " | " + second + ")", failures)
+  check(world, web_pin_said(trusted, 14).starts_with("failed "), "a trusted certificate naming another host fails the hop (" + web_pin_said(trusted, 14) + ")", failures)
+  check(world, trusted_dials == 3 && accepts.load() >= 3, "each hop a connection of its own, never pooled (dials " + trusted_dials.to_string() + ", accepts " + accepts.load().to_string() + ")", failures)
+  check(world, web_pin_said(untrusted, 13).starts_with("failed "), "a certificate not trusted fails the hop (" + web_pin_said(untrusted, 13) + ")", failures)
+  check(world, web_pin_said(moved, 15).starts_with("http 302 0") && moved_ms < 2500L, "a redirect handed back at its head, its body not waited for (" + web_pin_said(moved, 15) + ", " + moved_ms.to_string() + " ms)", failures)
+}
+
+// (a self-signed certificate for `pub.test` alone, and its key: the e2e's own trust anchor)
+let WEB_PIN_CERT_PEM : String = "-----BEGIN CERTIFICATE-----\nMIIBkTCCATigAwIBAgIUHzgbZwRAd4A6UaharxbNk6RCwUswCgYIKoZIzj0EAwIw\nEzERMA8GA1UEAwwIcHViLnRlc3QwIBcNMjYxMjEwMTkwNTIzWhgPMjEyNjExMTYx\nOTA1MjNaMBMxETAPBgNVBAMMCHB1Yi50ZXN0MFkwEwYHKoZIzj0CAQYIKoZIzj0D\nAQcDQgAEcY5A5qYl/Cwm2zH+67yixmqS5T82VD41Vm3l9wEN8b6dx59p69a1FKZq\n4ugb3INjdibAStCr3K21d+9/eP9EE6NoMGYwHQYDVR0OBBYEFO1GNS+Ync5hs1AL\nlJpgANJsZqSaMB8GA1UdIwQYMBaAFO1GNS+Ync5hs1ALlJpgANJsZqSaMBMGA1Ud\nEQQMMAqCCHB1Yi50ZXN0MA8GA1UdEwEB/wQFMAMBAf8wCgYIKoZIzj0EAwIDRwAw\nRAIgct0zvDaW0fC5edamZD4ykj/PDPfLi3C6qABan1vmMm8CIDU5hG9bAjkF8XxZ\nfgrWCH+RSIlFYoIE0riTRHAX6ikA\n-----END CERTIFICATE-----\n"
+
+let WEB_PIN_KEY_PEM : String = "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgSeG1/ZMtbR347+TS\n8f9ld35abCVPvywRZn5c0zR66D6hRANCAARxjkDmpiX8LCbbMf7rvKLGapLlPzZU\nPjVWbeX3AQ3xvp3Hn2nr1rUUpmri6Bvcg2N2JsBK0KvcrbV37394/0QT\n-----END PRIVATE KEY-----\n"

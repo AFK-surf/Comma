@@ -1,4 +1,13 @@
 :root {
+  --console-canvas: var(--admin-canvas);
+  --console-surface: var(--admin-surface);
+  --console-line: var(--admin-border);
+  --console-line-strong: var(--admin-border-strong);
+  --console-hover: var(--admin-hover);
+  --console-text: var(--admin-text);
+  --console-text-2: var(--admin-text-muted);
+  --console-text-3: var(--admin-text-muted);
+  --console-radius: var(--admin-radius);
   --admin-canvas: #f4f4f5;
   --admin-surface: #ffffff;
   --admin-surface-subtle: #fafafa;
@@ -218,6 +227,7 @@ body {
   padding: 12px 0;
   border-bottom: 1px solid var(--admin-border);
 }
+
 .compute-tenant-form label {
   display: flex;
   align-items: center;
@@ -227,6 +237,7 @@ body {
   font-size: 0.75rem;
   font-weight: 500;
 }
+
 .compute-tenant-form input {
   width: 320px;
   min-width: 0;
@@ -238,10 +249,12 @@ body {
   color: var(--admin-text);
   font: inherit;
 }
+
 .compute-tenant-form input:focus-visible {
   outline: 2px solid var(--admin-text);
   outline-offset: 2px;
 }
+
 .compute-overview-grid {
   display: grid;
   grid-template-columns: repeat(6, minmax(0, 1fr));
@@ -249,6 +262,7 @@ body {
   padding: 8px 0 16px;
   border-bottom: 1px solid var(--admin-border);
 }
+
 .compute-overview-grid > div {
   display: flex;
   flex-direction: column;
@@ -256,15 +270,18 @@ body {
   padding: 0 16px;
   border-left: 1px solid var(--admin-border);
 }
+
 .compute-overview-grid > div:first-child {
   padding-left: 0;
   border-left: 0;
 }
+
 .compute-overview-grid span {
   color: var(--admin-text-muted);
   font-size: 0.6875rem;
   line-height: 1.4;
 }
+
 .compute-overview-grid strong {
   font-size: 1.375rem;
   line-height: 1.2;
@@ -272,36 +289,44 @@ body {
   font-variant-numeric: tabular-nums;
   letter-spacing: -0.04em;
 }
+
 .compute-fleet {
   min-height: 0;
   display: flex;
   flex-direction: column;
   gap: 12px;
 }
+
 .compute-fleet-scroll {
   min-height: 0;
 }
+
 .compute-fleet-heading {
   display: flex;
   align-items: baseline;
   justify-content: space-between;
   gap: 12px;
 }
+
 .compute-fleet-heading h2 {
   margin: 0;
   font-size: 0.875rem;
   font-weight: 600;
 }
-.compute-fleet-heading h2 span {
+
+.compute-fleet-heading h2 span,
+.cmft-count-muted {
   margin-left: 6px;
   color: var(--admin-text-muted);
   font-weight: 400;
   font-variant-numeric: tabular-nums;
 }
+
 .compute-fleet-heading > span {
   color: var(--admin-text-muted);
   font-size: 0.6875rem;
 }
+
 .compute-node-list {
   list-style: none;
   padding: 0;
@@ -310,9 +335,11 @@ body {
   border-radius: 10px;
   background: var(--admin-surface);
 }
+
 .compute-node-list li + li {
   border-top: 1px solid var(--admin-border);
 }
+
 .compute-node-row {
   display: block;
   width: 100%;
@@ -325,34 +352,41 @@ body {
   font: inherit;
   cursor: pointer;
 }
+
 .compute-node-row:focus-visible {
   outline: 2px solid var(--admin-text);
   outline-offset: -3px;
 }
+
 @media (hover: hover) and (pointer: fine) {
   .compute-node-row:hover {
     background: var(--admin-surface-subtle);
   }
 }
+
 .compute-node-row:active {
   background: var(--admin-hover);
 }
+
 .compute-node-primary {
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
   gap: 16px;
 }
+
 .compute-node-identity {
   display: grid;
   min-width: 0;
   gap: 4px;
 }
+
 .compute-node-identity strong {
   font-size: 0.875rem;
   font-weight: 600;
   letter-spacing: -0.015em;
 }
+
 .compute-node-identity > span {
   overflow: hidden;
   text-overflow: ellipsis;
@@ -361,6 +395,7 @@ body {
   font-family: ui-monospace, monospace;
   font-size: 0.6875rem;
 }
+
 .compute-node-state {
   flex: none;
   padding: 3px 8px;
@@ -372,23 +407,27 @@ body {
   line-height: 1.4;
   text-transform: capitalize;
 }
+
 .compute-node-state[data-status="ready"] {
   color: #067647;
   background: #ecfdf3;
   border-color: #abefc6;
 }
+
 .compute-node-state[data-status="action_required"],
 .compute-node-state[data-status="unknown"] {
   color: #93370d;
   background: #fffaeb;
   border-color: #fedf89;
 }
+
 .compute-node-issue {
   margin: 12px 0 0;
   font-size: 0.75rem;
   color: #93370d;
   text-transform: capitalize;
 }
+
 .compute-node-meta {
   display: flex;
   align-items: center;
@@ -398,25 +437,30 @@ body {
   color: var(--admin-text-muted);
   font-size: 0.6875rem;
 }
+
 .compute-node-meta > span:first-child {
   display: flex;
   align-items: center;
   gap: 6px;
   text-transform: capitalize;
 }
+
 .compute-connection-dot {
   width: 6px;
   height: 6px;
   border-radius: 50%;
   background: #a1a1aa;
 }
+
 .compute-connection-dot[data-connected="true"] {
   background: #17b26a;
 }
+
 .compute-node-open {
   margin-left: auto;
   color: var(--admin-text);
 }
+
 @container admin-workspace (max-width: 760px) {
   .compute-overview-grid {
     grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -430,6 +474,7 @@ body {
     display: none;
   }
 }
+
 @container admin-workspace (max-width: 480px) {
   .compute-tenant-form label {
     flex: 1;
@@ -471,12 +516,6 @@ body {
 .compute-environment-card h3 {
   margin: 0;
   font-size: 0.875rem;
-}
-
-.compute-command-actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
 }
 
 .admin-account-trigger {
@@ -601,7 +640,8 @@ body {
   padding: 0 16px;
 }
 
-.admin-topbar-leading {
+.admin-topbar-leading,
+.cmft-account-cell {
   display: flex;
   min-width: 0;
   align-items: center;
@@ -619,7 +659,8 @@ body {
   background: var(--admin-border);
 }
 
-.admin-topbar-breadcrumb {
+.admin-topbar-breadcrumb,
+.cmft-table-sub-account {
   display: flex;
   min-width: 0;
   align-items: center;
@@ -738,15 +779,14 @@ body {
   box-shadow: 0 1px 2px rgb(0 0 0 / 2%);
 }
 
-/* A page with stacked sections scrolls as one column. Its table card keeps its
-   natural height instead of sharing the viewport with the sections above it. */
 .admin-page-scroll {
   min-width: 0;
   min-height: 0;
   flex: 1;
 }
 
-.admin-page-scroll-content {
+.admin-page-scroll-content,
+.cmft-tab-stack {
   display: flex;
   min-width: 0;
   flex-direction: column;
@@ -772,7 +812,8 @@ body {
   min-width: 0;
 }
 
-.admin-table-card-header h2 {
+.admin-table-card-header h2,
+.admin-state h2 {
   margin: 0;
   color: var(--admin-text);
   font-size: 0.875rem;
@@ -923,13 +964,6 @@ body {
   max-width: 190px;
 }
 
-.admin-login-methods {
-  display: flex;
-  min-width: 146px;
-  align-items: center;
-  gap: 6px;
-}
-
 .admin-row-action-cell {
   width: 72px;
   text-align: right;
@@ -1002,14 +1036,6 @@ body {
   max-width: 420px;
   flex-direction: column;
   gap: 4px;
-}
-
-.admin-state h2 {
-  margin: 0;
-  color: var(--admin-text);
-  font-size: 0.875rem;
-  font-weight: 600;
-  line-height: 1.25rem;
 }
 
 .admin-state p {
@@ -1187,7 +1213,8 @@ body {
   border-bottom: 0;
 }
 
-.admin-detail-row dt {
+.admin-detail-row dt,
+.cmft-cell-sub {
   color: var(--admin-text-muted);
   font-size: 0.75rem;
   line-height: 1.125rem;
@@ -1221,28 +1248,6 @@ body {
   gap: 12px;
   border-top: 1px solid var(--admin-border);
   padding-top: 18px;
-}
-
-.admin-guest-tenant {
-  display: inline-flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: flex-end;
-  gap: 8px;
-}
-
-.admin-guest-tenant code {
-  overflow-wrap: anywhere;
-  font-family: ui-monospace, monospace;
-  font-size: 0.75rem;
-  user-select: all;
-}
-
-.admin-guest-note {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 4px 12px;
 }
 
 .admin-audit-reason > div h3,
@@ -1326,26 +1331,6 @@ body {
   gap: 14px;
 }
 
-.admin-session-list-scroll,
-.admin-session-list-viewport {
-  min-width: 0;
-}
-
-.admin-session-list-scroll {
-  height: min(520px, 54vh);
-  border: 1px solid var(--admin-border);
-  border-radius: 8px;
-  background: var(--admin-surface-subtle);
-}
-
-.admin-session-list {
-  display: flex;
-  min-width: 0;
-  flex-direction: column;
-  gap: 8px;
-  padding: 8px;
-}
-
 .admin-session-card {
   display: flex;
   min-width: 0;
@@ -1356,8 +1341,7 @@ body {
 }
 
 .admin-session-card header,
-.admin-session-card footer,
-.admin-session-list-footer {
+.admin-session-card footer {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -1402,149 +1386,6 @@ body {
 .admin-session-card dd {
   margin: 1px 0 0;
   overflow-wrap: anywhere;
-  color: var(--admin-text);
-  font-family: var(--font-sans);
-  font-size: 0.6875rem;
-  line-height: 1rem;
-}
-
-.admin-session-list-footer {
-  border: 1px solid var(--admin-border);
-  border-top: 0;
-  border-radius: 0 0 8px 8px;
-  margin-top: -14px;
-}
-
-.admin-agent-models,
-.admin-agent-model-list {
-  display: flex;
-  min-width: 0;
-  flex-direction: column;
-}
-
-.admin-agent-models {
-  gap: 10px;
-}
-
-.admin-agent-model-list {
-  gap: 8px;
-}
-
-.admin-agent-model-card {
-  display: flex;
-  min-width: 0;
-  align-items: center;
-  justify-content: space-between;
-  gap: 16px;
-  border-bottom: 1px solid var(--admin-border);
-  padding: 10px 0;
-}
-
-.admin-agent-model-card > div {
-  display: flex;
-  min-width: 0;
-  flex-direction: column;
-  gap: 1px;
-}
-
-.admin-agent-model-card span {
-  color: var(--admin-text-muted);
-  font-size: 0.625rem;
-  font-weight: 500;
-  letter-spacing: 0.04em;
-  line-height: 0.9375rem;
-  text-transform: uppercase;
-}
-
-.admin-agent-model-card strong {
-  overflow-wrap: anywhere;
-  color: var(--admin-text);
-  font-size: 0.8125rem;
-  font-weight: 600;
-  line-height: 1.125rem;
-}
-
-.admin-agent-model-card p {
-  overflow-wrap: anywhere;
-  margin: 0;
-  color: var(--admin-text-muted);
-  font-size: 0.6875rem;
-  line-height: 1rem;
-}
-
-.admin-grant-section,
-.admin-grant-list {
-  display: flex;
-  min-width: 0;
-  flex-direction: column;
-}
-
-.admin-grant-section {
-  gap: 10px;
-}
-
-.admin-grant-list {
-  gap: 8px;
-}
-
-.admin-grant-card {
-  display: flex;
-  min-width: 0;
-  flex-direction: column;
-  gap: 10px;
-  border-bottom: 1px solid var(--admin-border);
-  padding: 12px 0;
-}
-
-.admin-grant-card header {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 12px;
-}
-
-.admin-grant-card h4,
-.admin-grant-card header p {
-  margin: 0;
-}
-
-.admin-grant-card h4 {
-  color: var(--admin-text);
-  font-size: 0.8125rem;
-  font-weight: 600;
-  line-height: 1.125rem;
-}
-
-.admin-grant-card header p {
-  color: var(--admin-text-muted);
-  font-size: 0.6875rem;
-  line-height: 1rem;
-  text-transform: capitalize;
-}
-
-.admin-grant-card dl {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 8px 16px;
-  margin: 0;
-}
-
-.admin-grant-card dl > div {
-  min-width: 0;
-}
-
-.admin-grant-card dt {
-  color: var(--admin-text-muted);
-  font-size: 0.625rem;
-  font-weight: 500;
-  letter-spacing: 0.04em;
-  line-height: 0.9375rem;
-  text-transform: uppercase;
-}
-
-.admin-grant-card dd {
-  overflow-wrap: anywhere;
-  margin: 1px 0 0;
   color: var(--admin-text);
   font-family: var(--font-sans);
   font-size: 0.6875rem;
@@ -1698,7 +1539,8 @@ body {
   padding: 16px;
 }
 
-.admin-secret-panel > span {
+.admin-secret-panel > span,
+.admin-danger-zone > button {
   align-self: flex-start;
 }
 
@@ -1722,10 +1564,6 @@ body {
   border-radius: 8px;
   background: #fef3f2;
   padding: 14px;
-}
-
-.admin-danger-zone > button {
-  align-self: flex-start;
 }
 
 .admin-access-screen {
@@ -1994,15 +1832,6 @@ body {
     width: 100%;
   }
 
-  .admin-agent-model-card {
-    align-items: stretch;
-    flex-direction: column;
-  }
-
-  .admin-agent-model-card button {
-    align-self: flex-start;
-  }
-
   .admin-access-card {
     padding: 22px;
   }
@@ -2024,8 +1853,6 @@ body {
     transition: none;
   }
 }
-
-/* Sign-in: the browser sign-in screen and the session status screens. */
 
 .app-login-shell {
   display: flex;
@@ -2224,7 +2051,6 @@ body {
   text-align: center;
 }
 
-/* The audited-command review. */
 .admin-review {
   display: flex;
   min-width: 0;
@@ -2266,7 +2092,8 @@ body {
   margin: 0;
 }
 
-.admin-review-changes s {
+.admin-review-changes s,
+.admin-muted {
   color: var(--admin-text-subtle);
 }
 
@@ -2282,7 +2109,6 @@ body {
   line-height: 1.125rem;
 }
 
-/* The bar under an edited settings form. */
 .admin-save-bar {
   display: flex;
   flex: none;
@@ -2330,15 +2156,6 @@ code.admin-row-value,
   padding: 0 var(--spacing-xl);
 }
 
-.admin-muted {
-  color: var(--admin-text-subtle);
-}
-
-/* Users: rows open the account page. */
-.admin-row-link {
-  cursor: pointer;
-}
-
 .admin-data-table .admin-primary-cell {
   border: 0;
   background: transparent;
@@ -2357,7 +2174,11 @@ code.admin-row-value,
   white-space: nowrap;
 }
 
-.admin-row-trailing > * {
+.admin-row-trailing > *,
+.cmft-swarms-table td,
+.cmft-swarms-table th,
+.cmft-accounts-table td,
+.cmft-accounts-table th {
   vertical-align: middle;
 }
 
@@ -2369,7 +2190,6 @@ code.admin-row-value,
   color: var(--admin-text-subtle);
 }
 
-/* The account page. */
 .admin-user-page {
   gap: 12px;
 }
@@ -2410,21 +2230,6 @@ code.admin-row-value,
   outline-offset: 2px;
 }
 
-@container admin-workspace (max-width: 900px) {
-  .admin-user-header {
-    flex-wrap: wrap;
-  }
-
-  .admin-user-actions {
-    width: 100%;
-    justify-content: flex-start;
-  }
-}
-
-/*
- * Sections, as Comma's settings lay them out: a quiet title above one card, and rows inside the card separated by
- * hairlines. A card never holds another card.
- */
 .admin-page-sections {
   display: flex;
   width: min(100%, 760px);
@@ -2609,7 +2414,6 @@ code.admin-row-value,
   margin-bottom: 8px;
 }
 
-/* Pages of settings and facts sit in one centered column, as Comma's settings do. */
 .admin-user-page > :not(.admin-page-scroll, dialog),
 .admin-settings-page > :not(.admin-page-scroll, dialog),
 .admin-user-page .admin-page-scroll-content,
@@ -2703,7 +2507,6 @@ code.admin-row-value,
   }
 }
 
-/* The ⌘K search trigger at the top of the navigation. */
 .admin-search-trigger {
   display: flex;
   min-width: 0;
@@ -2756,7 +2559,6 @@ code.admin-row-value,
   font-weight: 500;
 }
 
-/* Sign-ups per day: one quiet bar per day on a shared baseline, its count in the tooltip and the accessible name. */
 .admin-row-chart {
   flex-direction: column;
   align-items: stretch;
@@ -2817,7 +2619,6 @@ code.admin-row-value,
   min-width: 0;
 }
 
-/* The account a redeem code goes to: found by email or id, then shown as the target. */
 .admin-account-picker,
 .admin-apply-target {
   display: flex;
@@ -2917,14 +2718,6 @@ code.admin-row-value,
 .admin-account-search {
   width: 100%;
   max-width: none;
-}
-
-/* CMFT Runtime */
-
-.cmft-header-actions {
-  display: flex;
-  align-items: center;
-  gap: 8px;
 }
 
 .cmft-kpi-strip {
@@ -3032,13 +2825,6 @@ code.admin-row-value,
   color: var(--admin-text);
 }
 
-.cmft-tab-stack {
-  display: flex;
-  min-width: 0;
-  flex-direction: column;
-  gap: 16px;
-}
-
 .cmft-table-header {
   flex-wrap: wrap;
   gap: 12px;
@@ -3049,20 +2835,12 @@ code.admin-row-value,
   flex: none;
 }
 
-.cmft-accounts-toolbar-actions {
+.cmft-accounts-toolbar-actions,
+.cmft-card-header-end {
   display: flex;
   flex: none;
   align-items: center;
   gap: 6px;
-}
-
-/* Swarms & Accounts tables */
-
-.cmft-swarms-table td,
-.cmft-swarms-table th,
-.cmft-accounts-table td,
-.cmft-accounts-table th {
-  vertical-align: middle;
 }
 
 .cmft-swarm-cell {
@@ -3092,29 +2870,17 @@ code.admin-row-value,
   white-space: nowrap;
 }
 
-.cmft-cell-sub {
-  color: var(--admin-text-muted);
-  font-size: 0.75rem;
-  line-height: 1.125rem;
-}
-
 .cmft-muted-cell {
   color: var(--admin-text-subtle);
   font-size: 0.8125rem;
 }
 
-.cmft-table-sub-cell {
+.cmft-table-sub-cell,
+.cmft-q-multi {
   display: flex;
   min-width: 0;
   flex-direction: column;
   gap: 5px;
-}
-
-.cmft-table-sub-account {
-  display: flex;
-  min-width: 0;
-  align-items: center;
-  gap: 7px;
 }
 
 .cmft-table-sub-label {
@@ -3126,14 +2892,8 @@ code.admin-row-value,
   white-space: nowrap;
 }
 
-.cmft-account-cell {
-  display: flex;
-  min-width: 0;
-  align-items: center;
-  gap: 10px;
-}
-
-.cmft-account-cell-copy {
+.cmft-account-cell-copy,
+.cmft-pool-manage-copy {
   display: flex;
   min-width: 0;
   flex: 1;
@@ -3141,7 +2901,8 @@ code.admin-row-value,
   gap: 2px;
 }
 
-.cmft-account-title-row {
+.cmft-account-title-row,
+.cmft-q-row {
   display: flex;
   min-width: 0;
   flex-wrap: wrap;
@@ -3244,7 +3005,12 @@ code.admin-row-value,
   background: var(--admin-hover);
 }
 
-.cmft-swarm-link:focus-visible {
+.cmft-swarm-link:focus-visible,
+.cmft-segmented-item:focus-visible,
+.cmft-segmented-item:has(.cmft-segmented-input:focus-visible),
+.cmft-tech-toggle:focus-visible,
+.cmft-kind-card:focus-visible,
+.cmft-picker-item:focus-visible {
   outline: 2px solid var(--admin-text-subtle);
   outline-offset: 1px;
 }
@@ -3267,23 +3033,6 @@ code.admin-row-value,
   color: var(--admin-text-muted);
   font-size: 0.75rem;
   line-height: 1.0625rem;
-}
-
-/* Fill-chip quota pills */
-
-.cmft-q-row {
-  display: flex;
-  min-width: 0;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px;
-}
-
-.cmft-q-multi {
-  display: flex;
-  min-width: 0;
-  flex-direction: column;
-  gap: 5px;
 }
 
 .cmft-q-pool-line {
@@ -3384,8 +3133,6 @@ code.admin-row-value,
   font-weight: 600;
 }
 
-/* Swarm detail drawer */
-
 .cmft-detail-stack {
   display: flex;
   min-width: 0;
@@ -3440,13 +3187,6 @@ code.admin-row-value,
   gap: 12px;
 }
 
-.cmft-card-header-end {
-  display: flex;
-  flex: none;
-  align-items: center;
-  gap: 6px;
-}
-
 .cmft-setup-header h3,
 .cmft-active-card-copy h3,
 .cmft-drawer-section-header h3 {
@@ -3475,14 +3215,6 @@ code.admin-row-value,
   font-size: 0.8125rem;
   line-height: 1.45;
 }
-
-.cmft-active-card-actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-}
-
-/* 3-step guided setup list */
 
 .cmft-step-list {
   display: flex;
@@ -3535,7 +3267,9 @@ code.admin-row-value,
   height: 14px;
 }
 
-.cmft-step-body {
+.cmft-step-body,
+.cmft-ws-block,
+.cmft-ws-connect {
   display: flex;
   min-width: 0;
   flex-direction: column;
@@ -3580,13 +3314,6 @@ code.admin-row-value,
   line-height: 1.45;
 }
 
-.cmft-step-actions {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-}
-
 .cmft-readiness-note {
   display: flex;
   min-width: 0;
@@ -3603,7 +3330,8 @@ code.admin-row-value,
   overflow-wrap: anywhere;
 }
 
-.cmft-readiness-dot {
+.cmft-readiness-dot,
+.cmft-callout-dot {
   width: 6px;
   height: 6px;
   flex: none;
@@ -3620,8 +3348,6 @@ code.admin-row-value,
   background: var(--color-success-600);
 }
 
-/* Machine & assigned account rows inside drawer */
-
 .cmft-drawer-section-header {
   display: flex;
   min-width: 0;
@@ -3630,15 +3356,10 @@ code.admin-row-value,
   gap: 10px;
 }
 
-.cmft-count-muted {
-  margin-left: 6px;
-  color: var(--admin-text-muted);
-  font-weight: 400;
-  font-variant-numeric: tabular-nums;
-}
-
 .cmft-machine-list,
-.cmft-drawer-account-list {
+.cmft-drawer-account-list,
+.cmft-picker-list,
+.cmft-pool-manage-list {
   display: flex;
   min-width: 0;
   flex-direction: column;
@@ -3668,7 +3389,8 @@ code.admin-row-value,
   gap: 8px 10px;
 }
 
-.cmft-machine-row-identity {
+.cmft-machine-row-identity,
+.cmft-ws-identity {
   display: flex;
   min-width: 0;
   flex: 1 1 180px;
@@ -3706,17 +3428,13 @@ code.admin-row-value,
   padding: 10px 12px;
 }
 
-.cmft-drawer-account-main {
+.cmft-drawer-account-main,
+.cmft-picker-item-main {
   display: flex;
   min-width: 0;
   flex: 1;
   align-items: flex-start;
   gap: 10px;
-}
-
-.cmft-drawer-account-main .cmft-brand-icon,
-.cmft-drawer-account-main .cmft-brand-fallback {
-  margin-top: 2px;
 }
 
 .cmft-drawer-account-copy {
@@ -3771,17 +3489,6 @@ code.admin-row-value,
   overflow-wrap: anywhere;
 }
 
-.cmft-callout-dot {
-  width: 6px;
-  height: 6px;
-  flex: none;
-  border-radius: 999px;
-  margin-top: 0.44em;
-  background: var(--color-warning-600);
-}
-
-/* Runtime source & workspace scope: segmented controls */
-
 .cmft-segmented {
   display: inline-flex;
   width: fit-content;
@@ -3828,12 +3535,6 @@ code.admin-row-value,
   color: var(--admin-text);
 }
 
-.cmft-segmented-item:focus-visible,
-.cmft-segmented-item:has(.cmft-segmented-input:focus-visible) {
-  outline: 2px solid var(--admin-text-subtle);
-  outline-offset: 1px;
-}
-
 .cmft-segmented-input {
   position: absolute;
   width: 1px;
@@ -3842,8 +3543,6 @@ code.admin-row-value,
   clip-path: inset(50%);
   white-space: nowrap;
 }
-
-/* Runtime cell in the Swarms table */
 
 .cmft-runtime-cell {
   display: flex;
@@ -3872,8 +3571,6 @@ code.admin-row-value,
   gap: 4px 8px;
 }
 
-/* Runtime summary in step 3 and the CMFT status card */
-
 .cmft-runtime-summary {
   display: flex;
   min-width: 0;
@@ -3899,7 +3596,8 @@ code.admin-row-value,
   gap: 4px 12px;
 }
 
-.cmft-runtime-summary-row dt {
+.cmft-runtime-summary-row dt,
+.cmft-ws-facts dt {
   color: var(--admin-text-muted);
   font-size: 0.75rem;
   line-height: 1.25rem;
@@ -3933,20 +3631,11 @@ code.admin-row-value,
   line-height: 1.45;
 }
 
-/* Existing Monoid workspace panel */
-
 .cmft-ws-panel {
   display: flex;
   min-width: 0;
   flex-direction: column;
   gap: 14px;
-}
-
-.cmft-ws-block {
-  display: flex;
-  min-width: 0;
-  flex-direction: column;
-  gap: 8px;
 }
 
 .cmft-ws-block-header {
@@ -3980,15 +3669,6 @@ code.admin-row-value,
   line-height: 1.3;
 }
 
-.cmft-ws-identity {
-  display: flex;
-  min-width: 0;
-  flex: 1 1 180px;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 3px;
-}
-
 .cmft-ws-identity strong {
   max-width: 100%;
   overflow-wrap: anywhere;
@@ -4004,10 +3684,6 @@ code.admin-row-value,
   color: var(--admin-text-muted);
   font-size: 0.75rem;
   line-height: 1.3;
-}
-
-.cmft-ws-identity .cmft-runtime-meta {
-  margin-top: 2px;
 }
 
 .cmft-heading-tag {
@@ -4066,12 +3742,6 @@ code.admin-row-value,
   gap: 4px 12px;
 }
 
-.cmft-ws-facts dt {
-  color: var(--admin-text-muted);
-  font-size: 0.75rem;
-  line-height: 1.25rem;
-}
-
 .cmft-ws-facts dd {
   min-width: 0;
   margin: 0;
@@ -4079,13 +3749,6 @@ code.admin-row-value,
   color: var(--admin-text);
   font-size: 0.8125rem;
   line-height: 1.25rem;
-}
-
-.cmft-ws-connect {
-  display: flex;
-  min-width: 0;
-  flex-direction: column;
-  gap: 8px;
 }
 
 .cmft-ws-command {
@@ -4110,8 +3773,6 @@ code.admin-row-value,
   line-height: 1.5;
   word-break: break-all;
 }
-
-/* Collapsed technical details & advanced disclosure */
 
 .cmft-tech-section {
   display: flex;
@@ -4145,11 +3806,6 @@ code.admin-row-value,
 .cmft-tech-toggle:hover {
   background: var(--admin-hover);
   color: var(--admin-text);
-}
-
-.cmft-tech-toggle:focus-visible {
-  outline: 2px solid var(--admin-text-subtle);
-  outline-offset: 1px;
 }
 
 .cmft-tech-chevron {
@@ -4299,8 +3955,6 @@ code.admin-row-value,
   line-height: 1.45;
 }
 
-/* Modal dialogs (Add account, Assign existing, Assign Swarm, Rotate, Manage pools) */
-
 .cmft-modal-dialog {
   width: min(500px, calc(100vw - 32px));
   max-width: 100%;
@@ -4381,11 +4035,6 @@ code.admin-row-value,
   box-shadow: inset 0 0 0 1px var(--admin-text);
 }
 
-.cmft-kind-card:focus-visible {
-  outline: 2px solid var(--admin-text-subtle);
-  outline-offset: 1px;
-}
-
 .cmft-kind-card strong {
   color: var(--admin-text);
   font-size: 0.8125rem;
@@ -4430,16 +4079,6 @@ code.admin-row-value,
   font-size: 0.8125rem;
 }
 
-.cmft-picker-list {
-  display: flex;
-  min-width: 0;
-  flex-direction: column;
-  gap: 8px;
-  margin: 0;
-  padding: 0;
-  list-style: none;
-}
-
 .cmft-picker-item {
   display: flex;
   width: 100%;
@@ -4475,19 +4114,6 @@ code.admin-row-value,
   color: var(--color-warning-700);
 }
 
-.cmft-picker-item:focus-visible {
-  outline: 2px solid var(--admin-text-subtle);
-  outline-offset: 1px;
-}
-
-.cmft-picker-item-main {
-  display: flex;
-  min-width: 0;
-  flex: 1;
-  align-items: flex-start;
-  gap: 10px;
-}
-
 .cmft-picker-item-main .cmft-brand-icon,
 .cmft-picker-item-main .cmft-brand-fallback {
   margin-top: 2px;
@@ -4508,16 +4134,6 @@ code.admin-row-value,
   font-weight: 600;
 }
 
-.cmft-pool-manage-list {
-  display: flex;
-  min-width: 0;
-  flex-direction: column;
-  gap: 8px;
-  margin: 0;
-  padding: 0;
-  list-style: none;
-}
-
 .cmft-pool-manage-row {
   display: flex;
   min-width: 0;
@@ -4528,14 +4144,6 @@ code.admin-row-value,
   border-radius: 9px;
   background: var(--admin-surface-subtle);
   padding: 10px 12px;
-}
-
-.cmft-pool-manage-copy {
-  display: flex;
-  min-width: 0;
-  flex: 1;
-  flex-direction: column;
-  gap: 2px;
 }
 
 .cmft-pool-manage-copy strong {
@@ -4578,7 +4186,6 @@ code.admin-row-value,
   }
 }
 
-/* Organizations: Comma for Teams Organizations, their billing and shared pool. */
 .admin-org-filter-input {
   width: min(440px, 40vw);
 }
@@ -4588,10 +4195,7 @@ code.admin-row-value,
   padding-left: 0;
 }
 
-.admin-numeric-cell {
-  text-align: right;
-}
-
+.admin-numeric-cell,
 .admin-data-table th.admin-numeric-cell,
 .admin-data-table td.admin-numeric-cell {
   text-align: right;
@@ -4788,7 +4392,6 @@ code.admin-row-value,
   font-size: var(--text-xs);
 }
 
-/* An Organization's sandboxes: always-on seats, the live limit, and the sandboxes holding a seat. */
 .admin-org-sandboxes-callout {
   padding: var(--spacing-lg) var(--spacing-xl);
 }
@@ -4843,7 +4446,6 @@ code.admin-row-value,
   list-style: none;
 }
 
-/* Release sits on the sandbox's first line, not the middle of its four. */
 .admin-org-sandboxes-rows .admin-row {
   align-items: flex-start;
 }

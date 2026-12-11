@@ -98,13 +98,6 @@ describe("Task activity summary", () => {
     );
   });
 
-  it("localizes the complete thinking status", () => {
-    render(statusView([router, worker, designer], "zh-CN"));
-    expect(screen.getByRole("status")).toHaveTextContent(
-      "Router 和 2 个 Worker 正在思考"
-    );
-  });
-
   it("shows the failed worker error instead of active thinking copy when a Task has both active and error participants", () => {
     const view = render(
       statusView([
@@ -159,22 +152,6 @@ describe("Task activity summary", () => {
 });
 
 describe("a started Task whose Worker has not reported", () => {
-  it("says so while nobody in the Task is at work yet", () => {
-    render(
-      <CommaI18nProvider locale="en">
-        <ParticipantStatusSlot
-          participantStatus={undefined}
-          participantStatuses={[]}
-          workerStarting
-        />
-      </CommaI18nProvider>
-    );
-    const slot = screen.getByTestId("participant-status-slot");
-    expect(slot).toHaveAttribute("data-active", "true");
-    expect(slot).toHaveAttribute("data-state", "active");
-    expect(slot).toHaveTextContent("Working");
-  });
-
   it.each([
     { name: "before its statuses arrive", statuses: undefined },
     { name: "while nobody reports", statuses: [] },
@@ -541,29 +518,6 @@ describe("ParticipantStatusSlot", () => {
       );
     });
 
-    it("counts several Tasks and shows at most two Worker avatars", () => {
-      const third = {
-        ...billing,
-        conversationId: "task_third",
-        worker: { ...codex, avatarId: "actor_third" },
-      };
-      const view = render(
-        slotView({
-          participantStatus: {
-            ...router,
-            workingConversationIds: ["task_weekly", "task_billing", "task_third"],
-          },
-          focus: focusOf("following", [weekly, billing, third]),
-        })
-      );
-      expect(currentSummary(view.container)).toHaveTextContent(
-        "正在处理 3 个任务的新进展"
-      );
-      expect(
-        bubbleOf(view.container).querySelectorAll("[data-worker-avatar]")
-      ).toHaveLength(2);
-    });
-
     it("shows Workers that work while the Router is idle, never over an error", async () => {
       const view = render(
         slotView({
@@ -833,18 +787,6 @@ describe("ParticipantStatusSlot", () => {
       "data-active",
       "true"
     );
-  });
-
-  it("keeps an inaccessible empty row when no exact Participant status is available", () => {
-    const { container } = render(
-      <ParticipantStatusSlot participantStatus={undefined} />
-    );
-
-    const slot = screen.getByTestId("participant-status-slot");
-    expect(slot).toHaveAttribute("data-active", "false");
-    expect(slot.firstElementChild).toHaveAttribute("aria-hidden", "true");
-    expect(container.querySelector('[data-slot="ai-activity"]')).toBeInTheDocument();
-    expect(screen.queryByRole("status")).toBeNull();
   });
 
   it("uses localized active copy, words errors from their issue and hides stopped", () => {

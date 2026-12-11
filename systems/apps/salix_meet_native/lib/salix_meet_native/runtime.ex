@@ -473,7 +473,7 @@ defmodule SalixMeetNative.Runtime do
           {state, runtime_update(state, "cancelled", nil, [])}
 
         error ->
-          message = error_message(error, state.guest_noticed?)
+          message = failure_message(error, state)
 
           state =
             enqueue_joiner(
@@ -500,6 +500,9 @@ defmodule SalixMeetNative.Runtime do
   defp reason_code({:stop, reason}), do: Atom.to_string(reason)
   defp reason_code({:error, :google_login_required}), do: "google_login_required"
 
+  defp reason_code({:error, {:token_factory, {:http, _, _, "meet-rejected", _}}}),
+    do: "meet-rejected"
+
   defp reason_code({:error, {:native, _} = reason}),
     do: if(login_failure?(reason), do: "google_login_required")
 
@@ -509,6 +512,24 @@ defmodule SalixMeetNative.Runtime do
     do: "This meeting can't be joined as a guest."
 
   defp error_message(error, _guest?), do: error_message(error)
+
+  # A session that gives up before it was ever in the meeting did not lose a
+  # connection: report why its last attempt failed.
+  defp failure_message({:error, {:gave_up, last_error}}, %{ever_joined?: false} = state),
+    do: never_joined_message(last_error, state.guest_noticed?)
+
+  defp failure_message(error, state), do: error_message(error, state.guest_noticed?)
+
+  defp never_joined_message(reason, _guest?)
+       when is_tuple(reason) and tuple_size(reason) in [2, 3] and
+              elem(reason, 0) in [:create_media_session, :device_register, :device],
+       do: error_message({:error, reason})
+
+  defp never_joined_message({kind, _} = reason, guest?) when kind in [:token_factory, :native],
+    do: error_message({:error, reason}, guest?)
+
+  defp never_joined_message(_reason, _guest?),
+    do: "The assistant could not connect to the meeting"
 
   defp guest_notice(%{guest_noticed?: true} = state), do: state
 

@@ -471,26 +471,16 @@ test "Chat X1: a card keeps lg from the bubble over it, and lg less the consecut
   t.dispose()
 }
 
-test "Chat X2: a Task whose newest turn is taller than the window opens with that turn's top at the top inset, Back to bottom shown" {
+test "Chat X2: a Task whose newest turn is taller than the window opens at its end, no Back to bottom" {
+  // (the Electron app measured on the same shape, the person's ask and one long result: it opens at the result's end,
+  // useStickToBottom.ts:1069-1078 `forceFollow()` → `syncBottom()`)
   let long = "The plan in detail.\n\n" + ctc_repeat("Each step is checked and written down before the next starts.\n\n", 40)
   let msgs = [ctc_said("u-1", 0L, "Earlier"), ctc_reply("a-1", 5L, "Earlier answer."), ctc_said("u-2", 100L, "Write the plan"), ctc_reply("a-2", 105L, long)]
   let m = ctc_task("t-tall", msgs)
   let t = page(m, w=960.0, h=720.0)
   t.run_for(800.0)
-  let area = t.get(view::Role::ScrollArea, label=msg("chat_region")).rect
-  let asked = match ctc_words(t, "Write the plan") { Some(d) => d; None => { debug_assert(false, "the newest turn in sight"); return } }
-  let bubble = ctc_grounds(t, comma_ui::colors().bg_brand_solid)
-  let mut top = asked.y
-  for b in bubble {
-    if b.y <= asked.y && b.y + b.h >= asked.y + asked.h {
-      top = b.y
-    }
-  }
-  // (the turn opens with its timestamp: `xl` over the bubble)
-  let stamp = match ctc_words(t, "Today") { Some(d) => d; None => { debug_assert(false, "the turn's stamp in sight"); return } }
-  debug_assert((stamp.y - (area.1 + chat_thread_inset)).abs() <= 1.0, "the turn's top at the top inset: stamp \{ctc_r(stamp)} area \{area.1}")
-  debug_assert((top - (stamp.y + stamp.h + comma_tokens::space_xl)).abs() <= 1.0, "its bubble under its stamp: \{top}")
-  debug_assert(t.query(view::Role::Button, label=msg("chat_back_to_bottom")) is Some(_), "Back to bottom shown")
+  debug_assert(ctc_words(t, "Write the plan") is None, "the ask above, out of sight")
+  debug_assert(t.query(view::Role::Button, label=msg("chat_back_to_bottom")) is None, "at its end: no Back to bottom")
   t.dispose()
 }
 
@@ -827,7 +817,8 @@ test "Cycle 15 parity: recycled rich assistant rows (headings, lists, code block
 
 test "Cycle 16 parity: O(1) on-demand row_ident runs, explicit ChatSender + Roster updates, and lazy message_actions copied signal" {
   ui::set_pointing(Some(ui::Pointing::Mouse))
-  // 1. Consecutive assistant runs without explicit ChatSenders: O(1) neighbor check labels only run starts.
+  // 1. Consecutive assistant replies without explicit ChatSenders: each roots its own thread (messageRelationships.ts
+  // `messageThreadRoots`), so the O(1) neighbor check labels every one of them, as React's thread does.
   let m1 = ctc_task("t-c16-ident", [
     ctc_reply("a-1", 0L, "First assistant turn"),
     ctc_reply("a-2", 5L, "Second assistant turn"),
@@ -843,7 +834,7 @@ test "Cycle 16 parity: O(1) on-demand row_ident runs, explicit ChatSender + Rost
       comma_labels += 1
     }
   }
-  debug_assert(comma_labels == 2, "O(1) row_ident draws sender label once per assistant run (a-1 and a-3): got \{comma_labels}")
+  debug_assert(comma_labels == 3, "O(1) row_ident draws a sender label over each assistant reply (a-1, a-2, a-3): got \{comma_labels}")
   // 2. Lazy message_actions copied signal activates on Copy click, transitions accessible label to chat_copied, and reverts after 800ms.
   let a3_box = match ctc_words(t1, "Third assistant turn") { Some(d) => d; None => { debug_assert(false, "a-3 drawn"); return } }
   t1.move_to(a3_box.x + a3_box.w * 0.5, a3_box.y + a3_box.h * 0.5)

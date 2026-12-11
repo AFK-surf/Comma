@@ -170,19 +170,6 @@ describe("AutomaticUpdates", () => {
     ).toBeInTheDocument();
   });
 
-  it("shows update controls in Simplified Chinese", async () => {
-    installDesktop();
-    renderAutomaticUpdates(scriptedUpdates(ready), { locale: "zh-CN" });
-
-    expect(await screen.findByText("更新已就绪")).toBeInTheDocument();
-    expect(
-      screen.getByText(
-        "Comma Staging 0.0.2-staging.abc123 已下载。重启后即可完成安装。"
-      )
-    ).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "立即重启" })).toBeInTheDocument();
-  });
-
   it("holds the restart offer until sign-in, and takes it down when the session ends", async () => {
     installDesktop();
     const dismiss = vi.spyOn(toast, "dismiss");

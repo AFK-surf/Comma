@@ -1125,10 +1125,239 @@ describe("HomeDailyReminders", () => {
     expect(rows[2]).toHaveTextContent("Launch deck together");
     expect(rows[3]).toHaveTextContent("Q4 pricing brainstorm");
 
+    expect(within(rows[0]!).getByTestId("fp-daily-collab-avatars")).toHaveTextContent(
+      "B"
+    );
+    expect(
+      within(rows[1]!)
+        .getByTestId("fp-daily-collab-avatars")
+        .querySelectorAll(".comma-face-presence")
+    ).toHaveLength(2);
+    expect(
+      within(rows[2]!)
+        .getByTestId("fp-daily-collab-avatars")
+        .querySelectorAll(".comma-face-presence")
+    ).toHaveLength(1);
+
     fireEvent.click(rows[0]!);
     expect(onOpenCollaboration).toHaveBeenCalledWith(invitedCollab);
     fireEvent.click(rows[2]!);
     expect(onOpenTask).toHaveBeenCalledWith(hostedRunning);
+  });
+
+  it("renders stacked collaborator avatars with overflow count and collaboration-avatar fallback", () => {
+    const people: TaskRequestContact[] = [
+      {
+        avatar: { grant: "g-alice", revision: "rev-a", source: "target-avatar" },
+        email: "alice@example.com",
+        id: "u-alice",
+        lastAt: null,
+        lastTitle: null,
+        name: "Alice Lin",
+        receives: [],
+        sends: null,
+        waiting: null,
+      },
+      {
+        avatar: null,
+        email: "bob@example.com",
+        id: "u-bob",
+        lastAt: null,
+        lastTitle: null,
+        name: "Bob Wu",
+        receives: [],
+        sends: null,
+        waiting: null,
+      },
+    ];
+    const hostedMany = makeTask({
+      conversationId: "t-many",
+      id: "t-many",
+      statusBucket: "in_progress",
+      title: "Multi-person launch",
+      together: ["u-me", "u-alice", "u-bob"],
+      togetherCount: 5,
+      updatedAt: 900,
+    });
+    const memberWithExternalAvatar: Collaboration = {
+      host: {
+        avatar_id: "av-ext-1",
+        email: "carol@example.com",
+        id: "u-carol",
+        name: "Carol Chen",
+      },
+      id: "c-ext",
+      invited_at: 800,
+      members: [
+        {
+          person: { email: "me@example.com", id: "u-me", name: "Me" },
+          status: "active",
+        },
+        {
+          guest_name: "Sam Guest",
+          person: null,
+          status: "active",
+        },
+      ],
+      status: "active",
+      task: { group_id: "g-carol", id: "t-ext", workspace_id: "w-carol" },
+      title: "External collab",
+    };
+
+    const model = buildHomeDailyReminders({
+      collaborations: [memberWithExternalAvatar],
+      currentUserId: "u-me",
+      items: [],
+      locale: "en",
+      people,
+      tasks: [hostedMany],
+    });
+
+    expect(model.collaborations[0]?.faces.map((f) => f.id)).toEqual([
+      "u-carol",
+      "guest:1:Sam Guest",
+    ]);
+    expect(model.collaborations[0]?.faces[0]?.avatar).toEqual({
+      group: "g-carol",
+      revision: "av-ext-1",
+      source: "collaboration-avatar",
+      task: "t-ext",
+      user: "u-carol",
+    });
+    expect(model.collaborations[1]?.faces.map((f) => f.id)).toEqual([
+      "u-alice",
+      "u-bob",
+    ]);
+    expect(model.collaborations[1]?.faceTotal).toBe(4);
+
+    render(
+      <CommaI18nProvider locale="en">
+        <HomeDailyReminders
+          collaborations={[memberWithExternalAvatar]}
+          currentUserId="u-me"
+          items={[]}
+          onOpenCollaboration={vi.fn()}
+          onOpenTask={vi.fn()}
+          people={people}
+          peopleEnabled
+          tasks={[hostedMany]}
+        />
+      </CommaI18nProvider>
+    );
+
+    const rows = screen.getAllByTestId("fp-daily-collab-row");
+    expect(rows).toHaveLength(2);
+    const extAvatars = within(rows[0]!).getByTestId("fp-daily-collab-avatars");
+    expect(extAvatars.querySelectorAll(".comma-face-presence")).toHaveLength(2);
+    const manyAvatars = within(rows[1]!).getByTestId("fp-daily-collab-avatars");
+    expect(manyAvatars.querySelectorAll(".comma-face-presence")).toHaveLength(2);
+    expect(manyAvatars).toHaveTextContent("+2");
+  });
+
+  it("falls back per-field to collaboration photo, keeps placeholder faces for unknown together IDs, and excludes invited members on active rows", () => {
+    const people: TaskRequestContact[] = [
+      {
+        avatar: null,
+        email: "bob@example.com",
+        id: "u-bob",
+        lastAt: null,
+        lastTitle: null,
+        name: "Bob Wu",
+        receives: [],
+        sends: null,
+        waiting: null,
+      },
+    ];
+    const activeCollab: Collaboration = {
+      host: {
+        avatar_id: "av-bob-collab",
+        email: "bob@example.com",
+        id: "u-bob",
+        name: "Bob Wu",
+      },
+      id: "c-active-mixed",
+      invited_at: 700,
+      members: [
+        {
+          person: { email: "me@example.com", id: "u-me", name: "Me" },
+          status: "active",
+        },
+        { guest_name: "Sam Guest", person: null, status: "active" },
+        {
+          person: { email: "dana@example.com", id: "u-dana", name: "Dana Pending" },
+          status: "invited",
+        },
+      ],
+      status: "active",
+      task: { group_id: "g-bob", id: "t-mixed", workspace_id: "w-bob" },
+      title: "Active room with pending invite",
+    };
+    const invitedCollab: Collaboration = {
+      ...activeCollab,
+      id: "c-invited-mixed",
+      status: "invited",
+      task: { group_id: "g-bob", id: "t-inv-mixed", workspace_id: "w-bob" },
+      title: "Pending room with pending invite",
+    };
+    const hostedWithCollabPhoto = makeTask({
+      conversationId: "t-photo-fb",
+      id: "t-photo-fb",
+      statusBucket: "in_progress",
+      title: "Hosted with photo fallback",
+      together: ["u-me", "u-bob"],
+      togetherCount: 2,
+      updatedAt: 950,
+    });
+    const hostedUnknownIds = makeTask({
+      conversationId: "t-unknown",
+      id: "t-unknown",
+      statusBucket: "in_progress",
+      title: "Hosted before people loaded",
+      together: ["u-me", "u-anon-1", "u-anon-2"],
+      togetherCount: 4,
+      updatedAt: 900,
+    });
+
+    const model = buildHomeDailyReminders({
+      collaborations: [activeCollab, invitedCollab],
+      currentUserId: "u-me",
+      items: [],
+      locale: "en",
+      people,
+      tasks: [hostedWithCollabPhoto, hostedUnknownIds],
+    });
+
+    const byId = new Map(model.collaborations.map((c) => [c.id, c]));
+    // Active collaboration excludes invited Dana, keeps active guest Sam
+    expect(byId.get("collab:member:c-active-mixed")?.faces.map((f) => f.name)).toEqual([
+      "Bob Wu",
+      "Sam Guest",
+    ]);
+    // Invited collaboration includes both active guest Sam and invited Dana
+    expect(byId.get("collab:member:c-invited-mixed")?.faces.map((f) => f.name)).toEqual(
+      ["Bob Wu", "Sam Guest", "Dana Pending"]
+    );
+    // Hosted row keeps contact name and falls back to collaboration photo when contact.avatar is null
+    expect(byId.get("collab:host:t-photo-fb")?.faces).toEqual([
+      {
+        avatar: {
+          group: "g-bob",
+          revision: "av-bob-collab",
+          source: "collaboration-avatar",
+          task: "t-mixed",
+          user: "u-bob",
+        },
+        email: "bob@example.com",
+        id: "u-bob",
+        name: "Bob Wu",
+      },
+    ]);
+    // Hosted row with unknown IDs still produces placeholder faces + total count
+    expect(byId.get("collab:host:t-unknown")?.faces.map((f) => f.id)).toEqual([
+      "u-anon-1",
+      "u-anon-2",
+    ]);
+    expect(byId.get("collab:host:t-unknown")?.faceTotal).toBe(3);
   });
 
   it("shows empty Collaborations section only when peopleEnabled is true, and hides it when disabled and empty", () => {
@@ -1322,5 +1551,74 @@ describe("HomeDailyReminders", () => {
     expect(
       within(activeSection).getByTestId("fp-daily-collab-actions")
     ).toBeInTheDocument();
+  });
+
+  it("takes a collaborator's photo from a later collaboration when the first lacks one", () => {
+    const first: Collaboration = {
+      host: { email: "carol@example.com", id: "u-carol", name: "Carol" },
+      id: "c-1",
+      invited_at: 100,
+      members: [
+        {
+          person: { email: "bob@example.com", id: "u-bob", name: "Bob" },
+          status: "active",
+        },
+      ],
+      status: "active",
+      task: { group_id: "g-1", id: "t-1", workspace_id: "w-1" },
+      title: "One",
+    };
+    const later: Collaboration = {
+      ...first,
+      id: "c-2",
+      invited_at: 200,
+      members: [
+        {
+          person: {
+            avatar_id: "rev-b",
+            email: "bob@example.com",
+            id: "u-bob",
+            name: "Bob",
+          },
+          status: "active",
+        },
+      ],
+      task: { group_id: "g-2", id: "t-2", workspace_id: "w-2" },
+      title: "Two",
+    };
+    const hosted = makeTask({
+      conversationId: "t-h",
+      id: "t-h",
+      statusBucket: "in_progress",
+      title: "Hosted",
+      together: ["u-me", "u-bob"],
+      togetherCount: 2,
+      updatedAt: 950,
+    });
+
+    const model = buildHomeDailyReminders({
+      collaborations: [first, later],
+      currentUserId: "u-me",
+      items: [],
+      locale: "en",
+      people: [],
+      tasks: [hosted],
+    });
+
+    const row = model.collaborations.find((c) => c.id === "collab:host:t-h");
+    expect(row?.faces).toEqual([
+      {
+        avatar: {
+          group: "g-2",
+          revision: "rev-b",
+          source: "collaboration-avatar",
+          task: "t-2",
+          user: "u-bob",
+        },
+        email: "bob@example.com",
+        id: "u-bob",
+        name: "Bob",
+      },
+    ]);
   });
 });

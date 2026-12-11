@@ -14,7 +14,6 @@ describe("ActiveProposalArbiter", () => {
   it("lets an explicit surface suppress lane F before it shows, and hide one that shows", () => {
     const events: string[] = [];
     const arbiter = new ActiveProposalArbiter({
-      collapseNotch: () => events.push("collapse"),
       hideFileCard: () => events.push("hide"),
     });
     arbiter.setExplicit("airdrop", true);
@@ -25,15 +24,17 @@ describe("ActiveProposalArbiter", () => {
     expect(events).toEqual(["hide"]);
   });
 
-  it("folds the Notch's proposal when lane F shows", () => {
+  it("takes lanes R and T's rows down when lane F shows", () => {
     const events: string[] = [];
     const arbiter = new ActiveProposalArbiter({
-      collapseNotch: () => events.push("collapse"),
       hideFileCard: () => events.push("hide"),
     });
-    arbiter.setNotchProposalVisible(true);
+    arbiter.onProposalFloatPreempted(() => events.push("rows-down"));
+    arbiter.setProposalFloatVisible(true);
+    expect(arbiter.requestProposalFloat()).toBe("show");
     expect(arbiter.requestFileCard()).toBe("show");
-    expect(events).toEqual(["collapse"]);
+    expect(events).toEqual(["rows-down"]);
+    expect(arbiter.requestProposalFloat()).toBe("suppressed");
   });
 });
 
@@ -57,7 +58,7 @@ describe("ProactivityGovernance", () => {
     const governance = new ProactivityGovernance(clock);
     governance.recordRejected(key, "App", { explicit: true });
     governance.recordRejected(key, "App", { explicit: true });
-    governance.recordAccepted("app");
+    governance.recordAccepted(key);
     governance.recordRejected(key, "App", { explicit: true });
     expect(governance.mutedApps()).toEqual([]);
     governance.recordRejected(key, "App", { explicit: true });
@@ -67,6 +68,32 @@ describe("ProactivityGovernance", () => {
     ]);
     expect(governance.unmute("app")).toBe(true);
     expect(governance.showBlocked("app")).toBeNull();
+  });
+
+  it("saves the budget under the local calendar day", async () => {
+    const clock = testClock();
+    await clock.advanceTo(new Date(2026, 11, 1, 9).getTime());
+    expect(new ProactivityGovernance(clock).persisted().day).toBe("2026-12-01");
+  });
+
+  it("takes back the day's budget saved before the day key was fixed, on that same day only", async () => {
+    const clock = testClock();
+    await clock.advanceTo(new Date(2026, 11, 11, 9).getTime());
+    // The old writer: a zero-based month, no padding, so 11 December 2026 was "2026-11-11".
+    const old = { version: 1 as const, shownToday: 8, t1Today: 5, mutes: [] };
+    const today = new ProactivityGovernance(clock);
+    today.restore({ ...old, day: "2026-11-11" });
+    expect(today.stats()).toMatchObject({ shownCount: 8, t1Calls: 5 });
+    expect(today.showBlocked("com.apple.mail")).toBe("daily_limit");
+    expect(today.persisted()).toMatchObject({
+      version: 2,
+      day: "2026-12-11",
+      shownToday: 8,
+    });
+    // The old key of another day (10 December) counts nothing today.
+    const yesterday = new ProactivityGovernance(clock);
+    yesterday.restore({ ...old, day: "2026-11-10" });
+    expect(yesterday.stats().shownCount).toBe(0);
   });
 
   it("caps cards per day and starts again the next day", async () => {

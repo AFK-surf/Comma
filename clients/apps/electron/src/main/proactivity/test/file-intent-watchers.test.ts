@@ -51,6 +51,34 @@ describe("watchFileIntents", () => {
     expect(names.size).toBe(0);
   });
 
+  it("watches only Downloads and the screenshot folder, the Desktop by default, as before", async () => {
+    for (const [screenshots, expected] of [
+      // macOS's default: no location set, so the Desktop.
+      [null, `${HOME}/Desktop`],
+      [`${HOME}/Pictures/Shots`, `${HOME}/Pictures/Shots`],
+    ] as const) {
+      const clock = testClock();
+      const watched: string[] = [];
+      const stop = watchFileIntents(
+        {
+          homeDirectory: HOME,
+          statProbe: async () => ({ inodeKey: "1:1", mtimeMs: 1 }),
+          readScreenshotDirectory: async () => screenshots,
+          watchDirectory: (directory) => {
+            watched.push(directory);
+            return () => undefined;
+          },
+          now: () => clock.now(),
+        },
+        noAnswer,
+        () => "stamp"
+      );
+      await clock.advanceTo(clock.now());
+      expect(watched).toEqual([`${HOME}/Downloads`, expected]);
+      stop();
+    }
+  });
+
   it("finishes a download into T0 only under the account it started under, and a screenshot is an image", async () => {
     const clock = testClock();
     const names = new Map<string, (name: string) => void>();
@@ -191,5 +219,35 @@ describe("watchFileIntents", () => {
       await clock.advanceTo(clock.now());
       expect(seen).toEqual([[`${HOME}/Downloads/reused.pdf`, expected]]);
     }
+  });
+
+  it("keeps a Safari download a T1 candidate: its `.download` is a directory, never confirmed as a partial file", async () => {
+    const clock = testClock();
+    const names = new Map<string, (name: string) => void>();
+    const seen: [string, HotFileSource][] = [];
+    watchFileIntents(
+      {
+        homeDirectory: HOME,
+        // The stat probe admits files only: Safari's bundle directory never answers.
+        statProbe: async (path) =>
+          path.endsWith(".download") ? null : { inodeKey: "1:2", mtimeMs: 1 },
+        readScreenshotDirectory: async () => `${HOME}/Desktop`,
+        watchDirectory: (directory, onName) => {
+          names.set(directory, onName);
+          return () => names.delete(directory);
+        },
+        now: () => clock.now(),
+      },
+      (path, source) => seen.push([path, source]),
+      () => "a"
+    );
+    await clock.advanceTo(clock.now());
+    const downloads = names.get(`${HOME}/Downloads`)!;
+    downloads("sample.pdf.download");
+    await clock.advanceTo(clock.now());
+    downloads("sample.pdf");
+    downloads("sample.pdf.download");
+    await clock.advanceTo(clock.now());
+    expect(seen).toEqual([[`${HOME}/Downloads/sample.pdf`, "user_dir_write"]]);
   });
 });

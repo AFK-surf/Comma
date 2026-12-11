@@ -2,10 +2,14 @@
 // the render thread: the same `comma_host::NetApp` (the core, its signals, the effects sent across), the same bridge to
 // comma_app's model (comma_bridge), the same net worker on its own thread (real sockets, HTTP/1.1, SSE, the vault,
 // timers). The script acts as a person does on comma_app's pages, through the model's actions (what its pages
-// dispatch) and keys: types the email and the code (signed in at Home), opens a task beside the board and sends (the
-// reply streams in), opens a task whose stream the server holds and closes it with Escape mid-reply (the server must
-// see the client go within 200 ms), filters the board, opens Settings with the shortcut and picks the dark scheme,
-// sends words to Home's Router chat (the server gets them), reads the Inbox's next page after marking its review read,
+// dispatch) and keys: types the email and the code (signed in at Home), opens a task beside the board and sends (its
+// reply lands with its detail read again once its Tasks' list stream says it changed: a Task is no user chat, it has no
+// `/events` of its own), opens a task whose stream the server holds and closes it with Escape (held 30 s as Electron's
+// SurfaceLeases hold it: the server connection it reads, told apart from the Worker feed's on the same path, still open
+// a second on and just before the reset; every one open then ends within 200 ms of the reset), filters the board, opens
+// Settings with the shortcut and picks the dark scheme, sends words to Home's Router chat (the server gets them; its
+// reply streams as a draft that grows, then its message takes the draft's place: `first_token_ms` is the first draft
+// after the send), reads the Inbox's next page after marking its review read,
 // opens Drive and previews a Markdown file (its text read from the server), adds a plugin whose install waits on a
 // sign-in page (the page opened), runs a Mini App (Apps lists it, a session opens through the Workspace's access path,
 // its real ustar bundle is read and unpacked, the page this host serves gets the SDK first and the app's files under a
@@ -39,10 +43,15 @@ fn ms_since(t0 : Int64) -> Int64 {
 
 // The stub's own report (`GET /__stub/hold`).
 fn stub_report(w : World, url : String) -> String {
+  stub_get(w, url, "/__stub/hold")
+}
+
+// What the stub says at `path`, its body ("" none).
+fn stub_get(w : World, url : String, path : String) -> String {
   match comma_net::parse_origin(url) {
     Err(_) => ""
     Ok(o) =>
-    match comma_net::encode_request(o, "GET", "/__stub/hold", [], None, None) {
+    match comma_net::encode_request(o, "GET", path, [], None, None) {
       Err(_) => ""
       Ok(req) => {
         let sb = StringBuilder::new()
@@ -57,6 +66,92 @@ fn stub_report(w : World, url : String) -> String {
       }
     }
   }
+}
+
+// The server's connections of cnv_2's Tasks' list stream (`GET /__stub/conns`): (its number, the wall ms it closed,
+// 0 open).
+fn stub_conns(w : World, url : String) -> Array[(Int64, Int64)] {
+  let out : Array[(Int64, Int64)] = []
+  match json::parse(stub_get(w, url, "/__stub/conns")) {
+    Ok(v) =>
+    match v.get_array("conns") {
+      Some(xs) => {
+        for x in xs {
+          out.push((x.get_i64("id").unwrap_or(0L), x.get_i64("close_ms").unwrap_or(0L)))
+        }
+      }
+      None => ()
+    }
+    Err(_) => ()
+  }
+  out
+}
+
+// Each of `ids` closed on the server, its close's wall ms less `at`, in the order of `ids`: None while one is open or
+// not listed.
+fn reset_closes(conns : Array[(Int64, Int64)], ids : Array[Int64], at : Int64) -> Option[Array[Int64]] {
+  let out : Array[Int64] = []
+  for id in ids {
+    let mut close = 0L
+    for c in conns {
+      if c.0 == id {
+        close = c.1
+      }
+    }
+    if close == 0L {
+      return None
+    }
+    out.push(close - at)
+  }
+  Some(out)
+}
+
+// Every one of `n` connections (at least one) ended within `limit` ms of the reset, none before it.
+fn ends_within(ends : Array[Int64], n : Int, limit : Int64) -> Bool {
+  if n == 0 || ends.length() != n {
+    return false
+  }
+  for d in ends {
+    if d < 0L || d >= limit {
+      return false
+    }
+  }
+  true
+}
+
+fn conn_open(conns : Array[(Int64, Int64)], id : Int64) -> Bool {
+  for c in conns {
+    if c.0 == id {
+      return c.1 == 0L
+    }
+  }
+  false
+}
+
+// The connection the open conversation of cnv_2 reads: the one whose participant snapshot it shows (`conn_<n>`); the
+// Worker feed on the same path writes only the Tasks' own record (-1 none yet).
+fn read_conn_of(core : comma_core::Core) -> Int64 {
+  for p in core.task_participants("cnv_2") {
+    if p.participant_id.starts_with("conn_") {
+      return p.participant_id.slice(5, p.participant_id.length()).to_int64().unwrap_or(-1L)
+    }
+  }
+  -1L
+}
+
+// What Home's thread shows of the Router's streaming reply now ("" none).
+fn home_draft(msgs : Array[comma_app_state::Message]) -> String {
+  for msg in msgs {
+    if msg.id.starts_with("draft:") {
+      for p in msg.parts {
+        match p {
+          comma_app_state::Part::Markdown(t) => return t
+          _ => ()
+        }
+      }
+    }
+  }
+  ""
 }
 
 fn json_int(text : String, key : String) -> Int64 {
@@ -162,11 +257,21 @@ pub fn smoke(w : World, url : String) -> Int {
     }
   })
   let mut stage = 0
-  let mut send_at = 0L
   let mut first_token_ms = -1L
-  let mut max_draft = ""
+  let mut reread = false
+  let mut held_after_close = false
+  let mut held_before_reset = false
+  let mut read_conn = -1L
+  let mut closed_chat_at = 0L
   let mut cancel_at_wall = 0L
   let mut cancel_ms = -1L
+  let mut task_events = 0L
+  // (the connections open just before the reset: each must close with the session)
+  let reset_conns : Array[Int64] = []
+  // (and when each closed, ms after the reset; empty while not all did)
+  let mut reset_ends : Array[Int64] = []
+  let mut home_send_at = 0L
+  let home_drafts : Array[String] = []
   let mut logout = false
   let mut quit_start = 0L
   let mut app_key = ""
@@ -189,28 +294,11 @@ pub fn smoke(w : World, url : String) -> Int {
       }
       let core = app.core
       if ms_since(t0) > 30000L {
-        failures.push("timed out at stage " + stage.to_string() + " (" + core.session().phase_name() + ")")
+        let home = core.home_chat()
+        failures.push("timed out at stage " + stage.to_string() + " (" + core.session().phase_name() + ", Home " + home.status + (match home.error { Some(e) => " " + e; None => "" }) + ")")
         break
       }
       let phase = core.session().phase_name()
-      match core.chat_view("cnv_1") {
-        Some(v) => {
-          for r in v.rows {
-            match r {
-              comma_core::ChatRow::Draft(d) => {
-                if first_token_ms < 0L && send_at > 0L && d.text != "" {
-                  first_token_ms = ms_since(t0) - send_at
-                }
-                if d.text.length() > max_draft.length() {
-                  max_draft = d.text
-                }
-              }
-              _ => ()
-            }
-          }
-        }
-        None => ()
-      }
       let route = signals::untracked(fn() { m.route.get() })
       if stage == 0 && phase == "signed_out" {
         mark("signed_out_at_start")
@@ -232,7 +320,6 @@ pub fn smoke(w : World, url : String) -> Int {
           if v.rows.length() >= 1 && v.live && comma_bridge::thread_of(Some(v)).length() >= 1 {
             mark("chat_history_live")
             stage = 4
-            send_at = ms_since(t0)
             act(comma_app_state::AppAction::SendTo("cnv_1", "hello there"))
           }
           None => ()
@@ -245,35 +332,32 @@ pub fn smoke(w : World, url : String) -> Int {
           }
         }
         if landed {
-          mark("reply_streamed_and_landed")
+          mark("reply_landed_by_its_detail")
           stage = 5
           act(comma_app_state::AppAction::SelectTask(Some("cnv_2")))
         }
       } else if stage == 5 {
         match core.chat_view("cnv_2") {
           Some(v) => {
-            let mut thinking = false
-            for r in v.rows {
-              match r {
-                comma_core::ChatRow::Draft(d) => if d.text == "Thinking" { thinking = true }
-                _ => ()
-              }
-            }
-            if v.live && thinking {
-              mark("held_stream_mid_reply")
+            // (the connection it reads, as the server has it open)
+            let rc = if v.live && v.rows.length() >= 1 { read_conn_of(core) } else { -1L }
+            if rc > 0L && conn_open(stub_conns(w, url), rc) {
+              read_conn = rc
+              mark("held_stream_open")
               stage = 6
-              cancel_at_wall = clock_now_ms(w)
-              // (Escape closes the task open beside the board: its conversation closes, its stream with it)
+              closed_chat_at = ms_since(t0)
+              // (Escape closes the task open beside the board: its conversation is released, held 30 s)
               press("Escape", "")
             }
           }
           None => ()
         }
       } else if stage == 6 {
-        let closed = json_int(stub_report(w, url), "closed_at_ms")
-        if closed > 0L {
-          cancel_ms = closed - cancel_at_wall
-          mark("held_stream_cancelled")
+        // (a second on, its conversation still holds its stream: the 30 s release. The server still has that same
+        // connection open; the Worker feed's, on the same path, is not the one asked about)
+        if ms_since(t0) - closed_chat_at >= 1000L {
+          held_after_close = conn_open(stub_conns(w, url), read_conn)
+          mark("held_stream_kept_while_released")
           stage = 7
           act(comma_app_state::AppAction::SetTaskFilter(Some(comma_app_state::TaskState::NeedsReview)))
         }
@@ -298,11 +382,31 @@ pub fn smoke(w : World, url : String) -> Int {
         // Home's Router chat resolved: words sent at Home go to it.
         if core.home_chat().status == "ready" {
           stage = 21
+          home_send_at = ms_since(t0)
           act(comma_app_state::AppAction::SendTo("home", "plan my week"))
         }
       } else if stage == 21 {
-        if said_in(signals::untracked(fn() { m.chat.get() }), "plan my week") && stub_report(w, url).contains("\"home_message\": \"plan my week\"") {
-          mark("home_router_chat")
+        // (the Router's reply streams as a draft that grows, then its message takes the draft's place)
+        let thread = signals::untracked(fn() { m.chat.get() })
+        let draft = home_draft(thread)
+        if draft != "" && (home_drafts.length() == 0 || home_drafts[home_drafts.length() - 1] != draft) {
+          if home_drafts.length() == 0 {
+            first_token_ms = ms_since(t0) - home_send_at
+          }
+          home_drafts.push(draft)
+        }
+        let mut replied = false
+        for msg in thread {
+          if msg.id == "h2" && msg.parts == [comma_app_state::Part::Markdown("Here is your week")] {
+            replied = true
+          }
+        }
+        if replied && draft == "" && said_in(thread, "plan my week") && stub_report(w, url).contains("\"home_message\": \"plan my week\"") {
+          if home_drafts != ["Here", "Here is your week"] {
+            failures.push("Home's reply did not stream as a growing draft before its message (" + home_drafts.length().to_string() + " drafts seen)")
+            break
+          }
+          mark("home_router_chat_streamed")
           stage = 40
           // (Quick Chat: a double tap of ⌘ opens its window; its words go to Home's Router chat)
           let cmd = ui::mod_cmd
@@ -351,7 +455,7 @@ pub fn smoke(w : World, url : String) -> Int {
       } else if stage == 25 {
         if comma_app_state::find_plugin(signals::untracked(fn() { m.plugins.get() }), "github").is_some() {
           stage = 26
-          act(comma_app_state::AppAction::SetPlugin("github", true))
+          act(comma_app_state::AppAction::SetPlugin("github", true, signals::untracked(fn() { m.ui.workspace_id.get() })))
         }
       } else if stage == 26 {
         if opened.contains(AUTH_PAGE) && stub_report(w, url).contains("\"installed\": true") {
@@ -431,8 +535,17 @@ pub fn smoke(w : World, url : String) -> Int {
         if b.mini_app_key("a_board").is_none() && core.mini_app_session(app_key).is_none() {
           mark("mini_app_closed")
           stage = 9
-          // (the app reset: a window beside the main one open, the session signed out and revoked, the cache let go)
+          // (the app reset: a window beside the main one open, the session signed out and revoked, the cache let go;
+          // the closed Task's connection still open on the server just before, timed from the reset itself)
           let _ = book.show("document:" + NOTES, "notes.md")
+          let conns = stub_conns(w, url)
+          held_before_reset = conn_open(conns, read_conn)
+          for c in conns {
+            if c.1 == 0L {
+              reset_conns.push(c.0)
+            }
+          }
+          cancel_at_wall = clock_now_ms(w)
           if !desk.reset() || book.open_list().length() != 0 || desk.resets != 1 {
             failures.push("the app reset did not close the windows or finish")
             break
@@ -440,7 +553,21 @@ pub fn smoke(w : World, url : String) -> Int {
           mark("app_reset_windows_closed")
         }
       } else if stage == 9 && phase == "signed_out" && core.session().cleanup is comma_protocol::Cleanup::Idle && route == comma_app_state::Route::Login {
-        logout = stub_report(w, url).contains("\"logout\": true")
+        let report = stub_report(w, url)
+        logout = report.contains("\"logout\": true")
+        reread = report.contains("\"reread\": true")
+        task_events = json_int(report, "task_events")
+        // (every connection open before the reset closed on the server, each one's close timed from the reset; polled
+        // for a second while one is still open or not listed)
+        while clock_now_ms(w) - cancel_at_wall < 1000L {
+          match reset_closes(stub_conns(w, url), reset_conns, cancel_at_wall) {
+            Some(ds) => {
+              reset_ends = ds
+              break
+            }
+            None => sleep_ms(w, 10)
+          }
+        }
         mark("signed_out_and_revoked")
         stage = 10
         break
@@ -456,15 +583,33 @@ pub fn smoke(w : World, url : String) -> Int {
   // The desktop host's own steps (smoke_host.pion).
   let found : Array[(String, String)] = []
   smoke_host(w, mark, failures, found)
-  let ok_cancel = cancel_ms >= 0L && cancel_ms < 200L
+  let ok_cancel = ends_within(reset_ends, reset_conns.length(), 200L)
+  for d in reset_ends {
+    if d > cancel_ms {
+      cancel_ms = d
+    }
+  }
   if stage != 10 && failures.length() == 0 {
     failures.push("stopped at stage " + stage.to_string())
   }
-  if !ok_cancel {
-    failures.push("the held stream did not end within 200 ms (" + cancel_ms.to_string() + " ms)")
+  if !held_after_close || !held_before_reset {
+    failures.push("a closed Task's stream (server connection " + read_conn.to_string() + ") ended before its 30 s hold")
   }
-  if max_draft != "Hello!" {
-    failures.push("the reply did not stream as a draft (" + max_draft + ")")
+  if task_events > 0L {
+    failures.push("the client asked a Task's own /events, which the server refuses")
+  }
+  if !ok_cancel {
+    let shown = StringBuilder::new()
+    for i, d in reset_ends {
+      if i > 0 {
+        shown.write_string(", ")
+      }
+      shown.write_string(d.to_string())
+    }
+    failures.push("the held stream's connections (" + reset_conns.length().to_string() + ") did not each end within 200 ms of the reset (ends: [" + shown.to_string() + "] ms)")
+  }
+  if !reread {
+    failures.push("the Task's reply did not come by its detail read again after its list stream said it changed")
   }
   if !logout {
     failures.push("sign-out did not revoke the credential at the server")

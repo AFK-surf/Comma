@@ -6,6 +6,7 @@
 // (`authorization`), which tests check on the server side.
 
 import "comma_protocol"
+import "json"
 
 pub struct SentRequest {
   pub id : Int
@@ -41,6 +42,11 @@ pub struct FakeHost {
   pub mut vault_reads : Int
   // The store's changes answered only once let go (`release_vault`): a sign-out held in `signing_out`.
   pub mut vault_slow : Bool
+  // The store fails: a batch whose answer is wanted (`Effect::StoreKeep`) is not written and answered false.
+  pub mut store_fails : Bool
+  // A batch's answer held till `answer_kept` (the store slow to say it kept it): written, its answer waiting.
+  pub mut store_keep_held : Bool
+  held_keeps : Array[Input]
   vault_held : Array[Input]
   pub google_done : Array[(String, Bool)]
   // Every answer body the core was given (to prove no bearer ever reached it).
@@ -60,8 +66,13 @@ pub struct FakeHost {
   // The mesh: endpoints asked for (id, key, relays, policy), requests to stations (id, request), those given up.
   pub mesh_opens : Array[(Int, String, Array[String], String)]
   pub mesh_asks : Array[(Int, MeshAskRequest)]
+  // Station event streams asked for and not ended (id, request).
+  pub mesh_streams : Array[(Int, MeshAskRequest)]
   pub mesh_cancels : Array[Int]
   pub mut mesh_resets : Int
+  // Sockets through Salix asked for (id, url, ticket), and those closed or given up.
+  pub mesh_carries : Array[(Int, String, String)]
+  pub mesh_uncarries : Array[Int]
 }
 
 pub fn test_host_info() -> HostInfo {
@@ -79,6 +90,9 @@ pub fn FakeHost::new(info : HostInfo) -> FakeHost {
   let h = FakeHost::{
     core: Core::new(info),
     now: 1700000000000L,
+    store_fails: false,
+    store_keep_held: false,
+    held_keeps: [],
     timers: Map::new(),
     inputs: [],
     inbox: [],
@@ -106,8 +120,11 @@ pub fn FakeHost::new(info : HostInfo) -> FakeHost {
     voice_closes: [],
     mesh_opens: [],
     mesh_asks: [],
+    mesh_streams: [],
     mesh_cancels: [],
     mesh_resets: 0,
+    mesh_carries: [],
+    mesh_uncarries: [],
   }
   // (a fake host reaches stations, as the desktop does: `stationMesh`)
   h.core.set_station_mesh(true)
@@ -274,30 +291,55 @@ fn FakeHost::run(self : FakeHost, e : Effect) -> Unit {
         }
       }
     }
-    Effect::StoreBatch(ops) => {
-      for op in ops {
-        match op {
-          StoreOp::Put(k, v) => self.store.set(k, v)
-          StoreOp::PutIfExists(k, v) => if self.store.get(k).is_some() { self.store.set(k, v) }
-          StoreOp::Delete(k) => self.store.remove(k)
-          StoreOp::DeletePrefix(p) => {
-            for k in self.store.keys() {
-              if k.starts_with(p) {
-                self.store.remove(k)
-              }
-            }
-          }
-        }
+    // (written and answered yes, unless the test says the store fails: then nothing of it is written)
+    Effect::StoreKeep(id, ops) => {
+      if !self.store_fails {
+        self.apply_ops(ops)
+      }
+      if self.store_keep_held {
+        self.held_keeps.push(Input::StoreKept(id, !self.store_fails))
+      } else {
+        self.inputs.push(Input::StoreKept(id, !self.store_fails))
       }
     }
+    Effect::StoreBatch(ops) => self.apply_ops(ops)
     Effect::VoiceCallOpen(id, _gen, url, key, first) => self.voice_opens.push((id, url, key, first))
     Effect::VoiceCallSend(id, text) => self.voice_sends.push((id, text))
     Effect::VoiceCallClose(id, _graceful) => self.voice_closes.push(id)
     Effect::MeshOpen(id, key, relays, policy) => self.mesh_opens.push((id, key, relays, policy))
     Effect::MeshAsk(id, req, _timeout) => self.mesh_asks.push((id, req))
-    Effect::MeshCancel(id) => self.mesh_cancels.push(id)
+    Effect::MeshStream(id, req, _timeout) => self.mesh_streams.push((id, req))
+    Effect::MeshCancel(id) => {
+      self.mesh_cancels.push(id)
+      let live : Array[(Int, MeshAskRequest)] = []
+      for a in self.mesh_streams {
+        if a.0 != id {
+          live.push(a)
+        }
+      }
+      self.mesh_streams.clear()
+      for a in live {
+        self.mesh_streams.push(a)
+      }
+    }
     Effect::MeshReset => self.mesh_resets = self.mesh_resets + 1
+    Effect::MeshCarry(id, url, ticket) => self.mesh_carries.push((id, url, ticket))
+    Effect::MeshUncarry(id) => self.mesh_uncarries.push(id)
   }
+}
+
+///|
+/// The mesh's word on socket `id` through Salix: registered, or failed before it was.
+pub fn FakeHost::mesh_carried(self : FakeHost, id : Int, r : Result[Unit, String]) -> Unit {
+  self.inputs.push(Input::MeshCarried(id, r))
+  self.pump()
+}
+
+///|
+/// Socket `id` through Salix closed after it registered.
+pub fn FakeHost::mesh_carry_ended(self : FakeHost, id : Int) -> Unit {
+  self.inputs.push(Input::MeshCarryEnded(id))
+  self.pump()
 }
 
 ///|
@@ -320,7 +362,31 @@ pub fn FakeHost::mesh_done(self : FakeHost, id : Int, r : MeshResult) -> Unit {
   for a in keep {
     self.mesh_asks.push(a)
   }
+  let streams : Array[(Int, MeshAskRequest)] = []
+  for a in self.mesh_streams {
+    if a.0 != id {
+      streams.push(a)
+    }
+  }
+  self.mesh_streams.clear()
+  for a in streams {
+    self.mesh_streams.push(a)
+  }
   self.inputs.push(Input::MeshDone(id, r))
+  self.pump()
+}
+
+///|
+/// A station's event stream `id` opened: its status and headers.
+pub fn FakeHost::mesh_head(self : FakeHost, id : Int, status : Int, headers : Array[(String, String)]) -> Unit {
+  self.inputs.push(Input::MeshHead(id, status, headers))
+  self.pump()
+}
+
+///|
+/// A piece of station event stream `id`'s body.
+pub fn FakeHost::mesh_chunk(self : FakeHost, id : Int, text : String) -> Unit {
+  self.inputs.push(Input::MeshChunk(id, text.to_bytes()))
   self.pump()
 }
 
@@ -529,6 +595,28 @@ pub fn FakeHost::stream_push(self : FakeHost, path_prefix : String, text : Strin
   }
 }
 
+// Every open stream on the path delivers bytes; how many did.
+pub fn FakeHost::stream_push_all(self : FakeHost, path_prefix : String, text : String) -> Int {
+  let ids : Array[Int] = []
+  for id in self.streams.keys() {
+    match self.streams.get(id) {
+      Some(p) => if p.starts_with(path_prefix) { ids.push(id) }
+      None => ()
+    }
+  }
+  for id in ids {
+    self.inputs.push(Input::StreamChunk(id, text.to_bytes()))
+  }
+  self.pump()
+  ids.length()
+}
+
+// Stream `id` delivers bytes even once it is closed here: a frame the host read before the core let the stream go.
+pub fn FakeHost::stream_push_id(self : FakeHost, id : Int, text : String) -> Unit {
+  self.inputs.push(Input::StreamChunk(id, text.to_bytes()))
+  self.pump()
+}
+
 pub fn FakeHost::stream_end(self : FakeHost, path_prefix : String, reason : Option[String]) -> Bool {
   match self.stream_id(path_prefix) {
     None => false
@@ -599,4 +687,93 @@ pub fn FakeHost::timer_count(self : FakeHost) -> Int {
 
 pub fn FakeHost::unanswered(self : FakeHost) -> Int {
   self.inbox.length()
+}
+
+///|
+/// The server's answer to a Task's detail read (`GET /v1/comma/groups/:group/conversations/:conv`, chat/http.ts
+/// `pollConversation`; comma/conversations.ex: the conversation with its messages and `message_count`), the messages
+/// taken from a history page (`{"data": [...], "has_older": b}`): answers the detail read waiting for `conv`, the
+/// one a Task's chat (or one whose kind is not known yet: `kind` says what the server says it is) makes as it opens or
+/// after its Tasks' list stream said it changed. False when none waits.
+pub fn FakeHost::answer_detail(self : FakeHost, group : String, conv : String, page : String, title~ : String = "", status~ : Int = 200, kind~ : String = "agent_task") -> Bool {
+  let base = comma_protocol::conversation_path(group, conv)
+  let member = comma_protocol::collaboration_task_path(group, conv)
+  for r in self.inbox {
+    if r.req.method == "GET" && (r.req.path == base || r.req.path.starts_with(base + "?after_seq=") || r.req.path == member || r.req.path.starts_with(member + "?after_seq=")) {
+      if status != 200 {
+        self.answer_id(r.id, status, [], page.to_bytes())
+        return true
+      }
+      let (rows, older) = match comma_protocol::parse_body(page.to_bytes()) {
+        Some(v) => {
+          let rows = match v.get("data") {
+            Some(json::Json::Array(a)) => a
+            _ =>
+              match v.get("messages") {
+                Some(json::Json::Array(a)) => a
+                _ => []
+              }
+          }
+          let more = fn(k : String) -> Bool {
+            match v.get(k) {
+              Some(json::Json::Bool(true)) => true
+              _ => false
+            }
+          }
+          (rows, more("has_older") || more("has_more"))
+        }
+        None => ([], false)
+      }
+      let after = if r.req.path.contains("after_seq=") { r.req.path.slice(r.req.path.index_of("after_seq=") + 10, r.req.path.length()) } else { "" }
+      let encoded : Array[String] = []
+      for x in rows {
+        encoded.push(comma_protocol::encode(x))
+      }
+      let count = rows.length() + (if older { 1 } else { 0 })
+      let body = "{\"group_id\":\"" + group + "\",\"id\":\"" + conv + "\",\"title\":\"" + title + "\",\"status\":\"active\",\"kind\":\"" + kind + "\"" +
+        (if after != "" { ",\"after_seq\":" + after } else { "" }) + ",\"message_count\":" + count.to_string() + ",\"messages\":[" + encoded.join(",") + "]}"
+      self.answer_id(r.id, 200, [], body.to_bytes())
+      return true
+    }
+  }
+  false
+}
+
+///|
+/// The Task `conv` of the account's changed: its Tasks' list stream says so (a new `version`), and the detail read
+/// that follows is answered with `page`'s messages (`FakeHost::answer_detail`). False when either is not there.
+pub fn FakeHost::task_said(self : FakeHost, group : String, conv : String, version : String, page : String) -> Bool {
+  let stream = comma_protocol::task_events_path(group, conv)
+  let _ = self.stream_accept(stream, 200, "")
+  self.stream_push(stream, "data: {\"type\":\"conversation_list_invalidated\",\"group_id\":\"" + group + "\",\"kind\":\"agent_task\",\"version\":\"" + version + "\"}\n\n") &&
+  self.answer_detail(group, conv, page)
+}
+
+// (a batch written into the test's store, in order)
+fn FakeHost::apply_ops(self : FakeHost, ops : ImmArray[StoreOp]) -> Unit {
+  for op in ops {
+    match op {
+      StoreOp::Put(k, v) => self.store.set(k, v)
+      StoreOp::PutIfExists(k, v) => if self.store.get(k).is_some() { self.store.set(k, v) }
+      StoreOp::Delete(k) => self.store.remove(k)
+      StoreOp::DeletePrefix(p) => {
+        for k in self.store.keys() {
+          if k.starts_with(p) {
+            self.store.remove(k)
+          }
+        }
+      }
+    }
+  }
+}
+
+///|
+/// The batches' answers held (`store_keep_held`) given now, in order.
+pub fn FakeHost::answer_kept(self : FakeHost) -> Unit {
+  self.store_keep_held = false
+  for i in self.held_keeps {
+    self.inputs.push(i)
+  }
+  self.held_keeps.clear()
+  self.pump()
 }

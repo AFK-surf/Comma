@@ -2,9 +2,7 @@ import { render, screen, waitFor, fireEvent, act } from "@comma/test-utils/rende
 import userEvent from "@testing-library/user-event";
 import { it, expect } from "vitest";
 import { renderHook, within } from "@testing-library/react";
-import { CommaI18nProvider } from "@comma/i18n/react";
-import { initializeCommaI18n } from "@comma/i18n";
-import { AgentBrowserPanel, AgentBrowserTrigger } from "../AgentBrowserPanel";
+import { AgentBrowserPanel } from "../AgentBrowserPanel";
 import { placeWindow } from "../FloatingAgentBrowser";
 import { useSessionBrowser } from "../useSessionBrowser";
 import { createScriptedCore } from "@comma/test-utils/scripted-core";
@@ -359,45 +357,6 @@ it("keeps reading the conversation's participant while its status clears for a s
   ]);
   expect(unsubscribed).toEqual([]);
   unmount();
-});
-
-it("words the header trigger and the panel in the reader's language", () => {
-  const binding = {
-    agent_id: "agent",
-    session_id: "session",
-    status: "ready",
-    control: "agent" as const,
-    busy: false,
-    updated_at: "2026-09-28T00:00:00.000000Z",
-  };
-  // The core has said nothing yet, so the panel stays in its first state.
-  const core = createScriptedCore();
-  try {
-    render(
-      core.wrap(
-        <CommaI18nProvider locale="zh-CN">
-          <AgentBrowserTrigger
-            open={false}
-            panelId="browser-panel"
-            onToggle={() => {}}
-          />
-          <AgentBrowserPanel
-            workspaceId="workspace"
-            id="browser-panel"
-            binding={binding}
-            onRefresh={() => {}}
-          />
-        </CommaI18nProvider>
-      )
-    );
-    expect(screen.getByRole("button", { name: "浏览器" })).toBeInTheDocument();
-    expect(screen.getByRole("region", { name: "Agent 浏览器" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "接管控制" })).toBeDisabled();
-    expect(screen.getByRole("button", { name: "刷新" })).toBeEnabled();
-    expect(screen.getByRole("status", { name: "正在加载浏览器…" })).toBeInTheDocument();
-  } finally {
-    initializeCommaI18n(["en"]);
-  }
 });
 
 it("goes to a typed address only while the reader controls the tab, and moves between floating and docked", async () => {

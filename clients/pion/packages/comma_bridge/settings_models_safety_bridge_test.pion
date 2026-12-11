@@ -99,9 +99,9 @@ test "bridge round-trip: Plugins reconnect maps connection name for toast and ca
     None => debug_assert(false, "expected plugin detail")
   }
   // Start reconnect on gmail-composio, then supersede with googlecalendar-composio: second request must not be dropped.
-  r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::ReauthorizePluginSource("google", "gmail-composio", "b1"))))
+  r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::ReauthorizePluginSource(r.b.model.ui.workspace_id.get(), "google", "gmail-composio", "b1"))))
   r.settle()
-  r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::ReauthorizePluginSource("google", "googlecalendar-composio", "b2"))))
+  r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::ReauthorizePluginSource(r.b.model.ui.workspace_id.get(), "google", "googlecalendar-composio", "b2"))))
   r.settle()
   debug_assert(r.asked("POST", MS_WS + "/plugins/google/reauthorize") == 2, "switching connection supersedes previous reconnect")
   r.answer("POST", MS_WS + "/plugins/google/reauthorize", 200, "{\"plugin\":" + g_plugin + ",\"authorization\":null,\"reauthorized\":true}")
@@ -111,7 +111,7 @@ test "bridge round-trip: Plugins reconnect maps connection name for toast and ca
     None => debug_assert(false, "reauthorized=true emits success toast (got None)")
   }
   // Unmapped connection id falls back to unnamed plugins_reauthorized (never plugin name "Google").
-  r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::ReauthorizePluginSource("google", "custom-conn", "b3"))))
+  r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::ReauthorizePluginSource(r.b.model.ui.workspace_id.get(), "google", "custom-conn", "b3"))))
   r.settle()
   r.answer("POST", MS_WS + "/plugins/google/reauthorize", 200, "{\"plugin\":" + g_plugin + ",\"authorization\":null,\"reauthorized\":true}")
   match r.b.model.ui.notice.get() {

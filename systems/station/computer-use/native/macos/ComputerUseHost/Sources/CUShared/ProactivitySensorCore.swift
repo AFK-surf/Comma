@@ -40,6 +40,9 @@ public enum ProactivitySensor {
 
     /// Roles the sensor treats as text input (never AXComboBox: address bars and autocomplete fields).
     public static let editableRoles: Set<String> = ["AXTextField", "AXTextArea"]
+    /// A WebKit editing view (Apple Mail's message body is an `AXWebArea`, measured on a real Mac): text input only in
+    /// the apps Main names in `webAreaComposerBundleIds`, never in a browser.
+    public static let webAreaRole = "AXWebArea"
 }
 
 public enum ProactivitySensorVeto: String, Sendable, Equatable {
@@ -76,19 +79,29 @@ public struct ProactivityComposerPolicy: Sendable, Equatable {
     public var allowedBrowserOriginHosts: [String]
     /// The person's excluded windows and sites (lower-case), matched against the title and the page origin.
     public var blockedWindowPatterns: [String]
+    /// Allowlisted apps whose composer is a WebKit `AXWebArea` (mail apps, from Main's list).
+    public var webAreaComposerBundleIds: Set<String>
 
     public init(
         configured: Bool = false,
         allowedBundleIds: Set<String> = [],
         browserBundleIds: Set<String> = [],
         allowedBrowserOriginHosts: [String] = [],
-        blockedWindowPatterns: [String] = []
+        blockedWindowPatterns: [String] = [],
+        webAreaComposerBundleIds: Set<String> = []
     ) {
         self.configured = configured
         self.allowedBundleIds = allowedBundleIds
         self.browserBundleIds = browserBundleIds
         self.allowedBrowserOriginHosts = allowedBrowserOriginHosts
         self.blockedWindowPatterns = blockedWindowPatterns
+        self.webAreaComposerBundleIds = webAreaComposerBundleIds
+    }
+
+    /// The focused `AXWebArea` is a composer only in an allowlisted app Main named for it, never in a browser.
+    public func readsWebArea(bundleId: String?, role: String) -> Bool {
+        guard role == ProactivitySensor.webAreaRole, let bundleId, !isBrowser(bundleId) else { return false }
+        return allowedBundleIds.contains(bundleId) && webAreaComposerBundleIds.contains(bundleId)
     }
 
     public func isBrowser(_ bundleId: String?) -> Bool {
@@ -194,10 +207,13 @@ public struct ProactivityValueRead: Sendable, Equatable {
     public var frame: CGRect?
     /// Length of `AXMarkedTextRange`; nil when the app does not expose it.
     public var markedTextLength: Int?
-    public init(value: String?, frame: CGRect?, markedTextLength: Int?) {
+    /// Where a mail body's text is on screen (all of it, its bounds only, never its words); nil elsewhere.
+    public var textBounds: CGRect?
+    public init(value: String?, frame: CGRect?, markedTextLength: Int?, textBounds: CGRect? = nil) {
         self.value = value
         self.frame = frame
         self.markedTextLength = markedTextLength
+        self.textBounds = textBounds
     }
 }
 
@@ -210,6 +226,18 @@ public protocol ProactivityElementReader {
     mutating func readRoles() -> ProactivityAXRead<ProactivityRoleRead>
     /// IPC 3: `AXValue`, `AXPosition`, `AXSize` and `AXMarkedTextRange` in one batched call.
     mutating func readValues() -> ProactivityAXRead<ProactivityValueRead>
+    /// IPC 3 for an `AXWebArea`: whether the person can edit it (its `AXValue` is settable). A mail app's message
+    /// you are reading is a web area too (measured in Apple Mail: settable only in the compose body).
+    mutating func readWebAreaEditable() -> ProactivityAXRead<Bool>
+    /// IPC 4 for an editable `AXWebArea`: its frame and marked text, at most `maxValueChars` before the caret (never
+    /// the whole document), and where its text is on screen (bounds only, so the card can keep clear of it).
+    mutating func readWebAreaValues() -> ProactivityAXRead<ProactivityValueRead>
+}
+
+public extension ProactivityElementReader {
+    /// A reader that cannot tell whether a web area is editable reads nothing there.
+    mutating func readWebAreaEditable() -> ProactivityAXRead<Bool> { .missing }
+    mutating func readWebAreaValues() -> ProactivityAXRead<ProactivityValueRead> { .missing }
 }
 
 /// What the sensor knows before it touches the focused element.
@@ -254,6 +282,8 @@ public struct ProactivityElementSample: Sendable, Equatable {
     public var value: String?
     public var frame: CGRect?
     public var markedTextLength: Int?
+    /// A mail body's text bounds, so the card can sit clear of the text.
+    public var textBounds: CGRect?
 
     public init(
         role: String? = nil,
@@ -261,7 +291,8 @@ public struct ProactivityElementSample: Sendable, Equatable {
         editable: Bool = false,
         value: String? = nil,
         frame: CGRect? = nil,
-        markedTextLength: Int? = nil
+        markedTextLength: Int? = nil,
+        textBounds: CGRect? = nil
     ) {
         self.role = role
         self.subrole = subrole
@@ -269,6 +300,7 @@ public struct ProactivityElementSample: Sendable, Equatable {
         self.value = value
         self.frame = frame
         self.markedTextLength = markedTextLength
+        self.textBounds = textBounds
     }
 }
 
@@ -351,7 +383,31 @@ public enum ProactivitySafeReadOrder {
                 axCalls: 2
             )
         }
-        let editable = ProactivitySensor.editableRoles.contains(role)
+        let webArea = policy.readsWebArea(bundleId: context.bundleId, role: role)
+        if webArea {
+            // A received message is a web area that cannot be edited: never read. Unknown is never read either.
+            switch reader.readWebAreaEditable() {
+            case .value(true): break
+            case .value(false):
+                return ProactivitySampleResult(
+                    element: ProactivityElementSample(role: role, subrole: roles.subrole, editable: false),
+                    veto: nil,
+                    axCalls: 3
+                )
+            case .timedOut:
+                return ProactivitySampleResult(
+                    element: ProactivityElementSample(role: role, subrole: roles.subrole), veto: .axTimeout, axCalls: 3
+                )
+            case .missing, .denied, .failed:
+                return ProactivitySampleResult(
+                    element: ProactivityElementSample(role: role, subrole: roles.subrole),
+                    veto: .unknownPrivacy,
+                    axCalls: 3
+                )
+            }
+        }
+        let editable = webArea || ProactivitySensor.editableRoles.contains(role)
+        let valueCall = webArea ? 4 : 3
         guard editable else {
             return ProactivitySampleResult(
                 element: ProactivityElementSample(role: role, subrole: roles.subrole, editable: false),
@@ -360,20 +416,20 @@ public enum ProactivitySafeReadOrder {
             )
         }
         let values: ProactivityValueRead
-        switch reader.readValues() {
+        switch webArea ? reader.readWebAreaValues() : reader.readValues() {
         case let .value(read): values = read
         // A failed value read never yields a value: the element may have changed under it.
         case .missing, .denied, .failed:
             return ProactivitySampleResult(
                 element: ProactivityElementSample(role: role, subrole: roles.subrole, editable: true),
                 veto: .unknownPrivacy,
-                axCalls: 3
+                axCalls: valueCall
             )
         case .timedOut:
             return ProactivitySampleResult(
                 element: ProactivityElementSample(role: role, subrole: roles.subrole, editable: true),
                 veto: .axTimeout,
-                axCalls: 3
+                axCalls: valueCall
             )
         }
         var element = ProactivityElementSample(
@@ -382,14 +438,15 @@ public enum ProactivitySafeReadOrder {
             editable: true,
             value: values.value.map(truncated),
             frame: values.frame,
-            markedTextLength: values.markedTextLength
+            markedTextLength: values.markedTextLength,
+            textBounds: values.textBounds
         )
         if let marked = values.markedTextLength, marked > 0 {
             // Mid-composition text is not what the person means yet.
             element.value = nil
-            return ProactivitySampleResult(element: element, veto: .imeComposing, axCalls: 3)
+            return ProactivitySampleResult(element: element, veto: .imeComposing, axCalls: valueCall)
         }
-        return ProactivitySampleResult(element: element, veto: nil, axCalls: 3)
+        return ProactivitySampleResult(element: element, veto: nil, axCalls: valueCall)
     }
 
     public static func isSecure(role: String, subrole: String?) -> Bool {
@@ -409,6 +466,169 @@ public enum ProactivitySafeReadOrder {
             scalars.append(scalar)
         }
         return String(scalars)
+    }
+}
+
+// MARK: - Mail web area text
+
+/// What the composer text of a mail web area is made of, as the sensor reads it through text markers.
+public protocol ProactivityQuotedText {
+    associatedtype Marker
+    /// How many blockquotes hold the text at `marker` (WebKit's `AXBlockQuoteLevel` of the element there, which
+    /// counts every enclosing blockquote); nil when it cannot be read.
+    mutating func quoteLevel(at marker: Marker) -> Int?
+    /// The start of the paragraph before `marker` (or of the paragraph `marker` is inside), `marker` itself at the
+    /// top of the text; nil when it cannot be read.
+    mutating func previousParagraphStart(_ marker: Marker) -> Marker?
+    /// No AX call: whether two markers are the same position.
+    func same(_ a: Marker, _ b: Marker) -> Bool
+    /// The character offset of `marker` in the text (one call); nil when it cannot be read.
+    mutating func offset(of marker: Marker) -> Int?
+    /// The marker at a character offset (one call): where a read bounded to `maxValueChars` starts; nil when it
+    /// cannot be read.
+    mutating func marker(atOffset offset: Int) -> Marker?
+    /// The text from `start` to `end`; nil when it cannot be read.
+    mutating func text(from start: Marker, to end: Marker) -> String?
+    /// No AX call: whether the read's time (`ProactivityMailText.budgetSeconds`) is spent. Checked before each step,
+    /// so a slow app that answers every call just inside the messaging timeout cannot hold the sensor for 36 of them.
+    var spent: Bool { get }
+    /// Where all of the text is on screen (`ProactivityMailText.boundsCalls`), bounds only; nil when it cannot be read.
+    mutating func textBounds() -> CGRect?
+}
+
+public extension ProactivityQuotedText {
+    var spent: Bool { false }
+    mutating func textBounds() -> CGRect? { nil }
+}
+
+/// The Mail path's whole read: the person's text before the caret (or nothing of a quote) and where the body's text is.
+public enum ProactivityMailRead: Sendable, Equatable {
+    case text(String, bounds: CGRect?)
+    case quoted(bounds: CGRect?)
+    case failed
+    case timedOut
+}
+
+public enum ProactivityQuotedTextRead: Sendable, Equatable {
+    case text(String)
+    /// The caret is inside quoted text (a reply's or forward's original message): nothing is read.
+    case quoted
+    case failed
+    /// The read's time was spent before it ended: nothing is read.
+    case timedOut
+}
+
+public enum ProactivityMarkedText: Sendable, Equatable {
+    case none
+    case length(Int)
+    case unknown
+}
+
+public enum ProactivityMailText {
+    /// Paragraphs with text walked back from the caret at most. A blank line (a paragraph of only its line break)
+    /// does not count: people press Return a few times between paragraphs.
+    public static let maxParagraphs = 8
+    /// Paragraphs walked back at most, blank ones included, so the calls stay bounded.
+    public static let maxSteps = 32
+    /// Worst case per read: 2 calls for the caret's quote level (the element there, its level), 1 for its offset,
+    /// 5 per paragraph (its start, whether that is a real position, the element there, its level, its offset), 1 to
+    /// bound the start to `maxValueChars` before the caret (the marker there) and 2 for the text (the range, its
+    /// string): 2 + 1 + 5 × 32 + 1 + 2 = 166. The Mail path's whole sample adds the focus, the role, the editability
+    /// and the batched frame and selection read (4) and the marked text length (1). The hard bound is the time
+    /// (`budgetSeconds`); the calls say what it buys.
+    public static let maxCalls = 2 + 1 + 5 * maxSteps + 1 + 2
+    /// Where the body's text is on screen, for the card to keep clear of it: its first and last markers (one batched
+    /// call), their range and its bounds. Bounds only, never words; within the same time.
+    public static let boundsCalls = 3
+    /// The longest the Mail path may take from its first step (the editability read), whatever each call does inside
+    /// the 150 ms messaging timeout (measured in Apple Mail: at most 5.4 ms, P95 1.35 ms). Past it, nothing is read,
+    /// a text already read included: at most this plus one call's timeout.
+    public static let budgetSeconds = 0.25
+
+    /// The person's own text before the caret: nothing when the caret is in quoted text, and never past the
+    /// paragraph where quoted text starts (a reply written below the original); at most `maxParagraphs` paragraphs
+    /// and `maxValueChars` (its end). Any read that fails reads nothing.
+    public static func beforeCaret<Text: ProactivityQuotedText>(
+        _ caret: Text.Marker, in text: inout Text
+    ) -> ProactivityQuotedTextRead {
+        guard let caretLevel = text.quoteLevel(at: caret) else { return .failed }
+        if caretLevel > 0 { return .quoted }
+        if text.spent { return .timedOut }
+        guard let caretOffset = text.offset(of: caret) else { return .failed }
+        var start = caret
+        var startOffset = caretOffset
+        var paragraphs = 0
+        for _ in 0..<maxSteps where paragraphs < maxParagraphs {
+            if text.spent { return .timedOut }
+            guard let previous = text.previousParagraphStart(start) else { return .failed }
+            if text.same(previous, start) { break }
+            if text.spent { return .timedOut }
+            guard let level = text.quoteLevel(at: previous) else { return .failed }
+            if level > 0 { break }
+            if text.spent { return .timedOut }
+            guard let offset = text.offset(of: previous) else { return .failed }
+            // More than its line break: a paragraph with text, which counts toward the limit.
+            if startOffset - offset > 1 { paragraphs += 1 }
+            start = previous
+            startOffset = offset
+        }
+        if text.spent { return .timedOut }
+        // The read itself asks for at most `maxValueChars`: never the whole paragraph or document.
+        var from = start
+        if caretOffset - startOffset > ProactivitySensor.maxValueChars {
+            guard let bounded = text.marker(atOffset: caretOffset - ProactivitySensor.maxValueChars)
+            else { return .failed }
+            from = bounded
+        }
+        if text.spent { return .timedOut }
+        guard let read = text.text(from: from, to: caret) else { return .failed }
+        // A read that ended past the budget is not used either.
+        if text.spent { return .timedOut }
+        return .text(tail(read))
+    }
+
+    /// The whole Mail read: the text before the caret, then where the body's text is. The time is checked once more
+    /// after the last call: a read that ended past `budgetSeconds` gives nothing, a text read in time included. Bounds
+    /// that cannot be read only leave the card in the body's corner; the text stays.
+    public static func read<Text: ProactivityQuotedText>(
+        _ caret: Text.Marker, in text: inout Text
+    ) -> ProactivityMailRead {
+        let before = beforeCaret(caret, in: &text)
+        let bounds: CGRect?
+        switch before {
+        case .failed: return .failed
+        case .timedOut: return .timedOut
+        case .text, .quoted: bounds = text.spent ? nil : text.textBounds()
+        }
+        if text.spent { return .timedOut }
+        switch before {
+        case let .text(value): return .text(value, bounds: bounds)
+        default: return .quoted(bounds: bounds)
+        }
+    }
+
+    /// What the marked text (an input method composing) of a web area is: none, a length, or unknown when its range is
+    /// there but its length could not be read (then nothing is read, as for any failed read).
+    public static func markedText(rangePresent: Bool, length: Any?) -> ProactivityMarkedText {
+        guard rangePresent else { return .none }
+        guard let length = length as? Int, length >= 0 else { return .unknown }
+        return .length(length)
+    }
+
+    /// The last `maxValueChars` UTF-16 units, cut between whole scalars.
+    static func tail(_ value: String) -> String {
+        if value.utf16.count <= ProactivitySensor.maxValueChars { return value }
+        var units = 0
+        var scalars: [Unicode.Scalar] = []
+        for scalar in value.unicodeScalars.reversed() {
+            let width = scalar.utf16.count
+            if units + width > ProactivitySensor.maxValueChars { break }
+            units += width
+            scalars.append(scalar)
+        }
+        var view = String.UnicodeScalarView()
+        view.append(contentsOf: scalars.reversed())
+        return String(view)
     }
 }
 
@@ -515,6 +735,62 @@ public enum ProactivityPageOrigin {
     }
 }
 
+/// What a window's `AXDocument` says, by kind: a local file's path; or, in a browser, its page's origin (for the
+/// person's exclusions) and, on the six anchor hosts, its URL (for lanes T and R). Nothing is read of the page itself.
+public enum ProactivityWindowDocument {
+    public static func read(
+        _ document: String?, isBrowser: Bool
+    ) -> (documentPath: String?, pageOrigin: String?, anchorUrl: String?) {
+        guard let document, let url = URL(string: document) else { return (nil, nil, nil) }
+        if url.isFileURL { return (url.path, nil, nil) }
+        guard isBrowser else { return (nil, nil, nil) }
+        return (nil, ProactivityPageOrigin.normalize(document), ProactivityAnchorURL.normalize(document))
+    }
+}
+
+/// Lanes T and R's anchor (REQ-TR-01): the focused browser tab's whole URL, only on the six anchor hosts (Slack
+/// workspaces, GitHub, Linear, Notion, Google Docs and Drive), so two issues of one site are told apart where the
+/// page origin cannot. Read from the window's `AXDocument` like the origin, never from the page's text; never logged.
+public enum ProactivityAnchorURL {
+    public static let maxBytes = 2048
+    static let exactHosts: Set<String> = [
+        "github.com", "linear.app", "notion.so", "www.notion.so", "docs.google.com", "drive.google.com",
+    ]
+
+    /// The URL without its fragment when it is `https`, without user info or port, on an anchor host; nil otherwise.
+    public static func normalize(_ raw: String) -> String? {
+        guard var components = URLComponents(string: raw.trimmingCharacters(in: .whitespacesAndNewlines)),
+              components.scheme?.lowercased() == "https",
+              components.user == nil, components.password == nil, components.port == nil,
+              let host = components.host?.lowercased(), isAnchorHost(host)
+        else { return nil }
+        components.scheme = "https"
+        components.host = host
+        components.fragment = nil
+        guard let url = components.string, url.utf8.count <= maxBytes else { return nil }
+        return url
+    }
+
+    static func isAnchorHost(_ host: String) -> Bool {
+        if exactHosts.contains(host) { return true }
+        // A Slack workspace: exactly one label before `slack.com`.
+        guard host.hasSuffix(".slack.com") else { return false }
+        let label = host.dropLast(".slack.com".count)
+        return !label.isEmpty && !label.contains(".")
+            && label.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-") }
+    }
+
+    /// Whether a focus with this veto may name its anchor. Lane F's value vetoes that say only "no composer here"
+    /// (a page, not a draft box) still name it; every privacy veto (a private, excluded, full-screen or unjudgeable
+    /// window, a secure field, a locked or shared screen, a blocked app, denied Accessibility) names nothing.
+    public static func mayCarry(veto: ProactivitySensorVeto?) -> Bool {
+        switch veto {
+        case nil, .notAllowlisted?, .noFocus?, .imeComposing?: return true
+        default: return false
+        }
+    }
+}
+
 // MARK: - Clipboard snapshot
 
 public enum ProactivityClipboardSnapshot {
@@ -560,15 +836,18 @@ public struct ProactivityWindowInfo: Sendable, Equatable {
     public var documentPath: String?
     /// A browser page's normalized origin (`ProactivityPageOrigin`); nil elsewhere.
     public var pageOrigin: String?
+    /// A browser page's URL on an anchor host (`ProactivityAnchorURL`); nil elsewhere.
+    public var anchorUrl: String?
     public var fullscreen: Bool
     /// The window's title and full-screen state were read without an Accessibility error. When false nothing about
     /// the window can be judged, so no value is read (never sent).
     public var metadataTrusted: Bool = true
     public init(
         windowId: Int?, title: String?, frame: CGRect?, documentPath: String?, pageOrigin: String? = nil,
-        fullscreen: Bool, metadataTrusted: Bool = true
+        anchorUrl: String? = nil, fullscreen: Bool, metadataTrusted: Bool = true
     ) {
         self.metadataTrusted = metadataTrusted
+        self.anchorUrl = anchorUrl
         self.windowId = windowId
         self.title = title
         self.frame = frame
@@ -589,6 +868,97 @@ public struct ProactivityAppInfo: Sendable, Equatable {
         self.name = name
         self.pid = pid
         self.appVersion = appVersion
+    }
+}
+
+/// What the paste needs of the system once the file is on the clipboard.
+public protocol ProactivityPasteTarget {
+    /// The focused window's number and the focused element's identity in the card's app, read now (not cached);
+    /// nil when either cannot be read.
+    mutating func liveTarget() -> (windowId: Int?, elementHash: Int?)
+    /// The clipboard's change count now.
+    mutating func clipboardChangeCount() -> Int
+    /// ⌘V to the card's app, once.
+    mutating func postCommandV()
+    /// Puts back the clipboard the paste saved.
+    mutating func restoreClipboard()
+}
+
+public enum ProactivityPasteOutcome: Sendable, Equatable {
+    case posted
+    /// Another field or window has the focus: no ⌘V; the saved clipboard went back if it was still the paste's.
+    case focusMoved
+    /// Someone copied after the paste wrote the file: no ⌘V, and the clipboard, theirs now, is left alone.
+    case clipboardMoved
+}
+
+public enum ProactivityPaste {
+    /// The last step, once the file is on the clipboard (`writtenChangeCount`). The focus is read again (another
+    /// field of the same app focused meanwhile gets nothing: its notification queues behind this paste), and the
+    /// clipboard must still hold the paste's file, checked after those reads and once more right before ⌘V. A copy
+    /// made meanwhile is never pasted and never overwritten.
+    public static func post<Target: ProactivityPasteTarget>(
+        to target: inout Target, windowId: Int, elementHash: Int, writtenChangeCount: Int
+    ) -> ProactivityPasteOutcome {
+        let live = target.liveTarget()
+        guard target.clipboardChangeCount() == writtenChangeCount else { return .clipboardMoved }
+        guard live.windowId == windowId, live.elementHash == elementHash else {
+            _ = restoreIfStillOurs(&target, writtenChangeCount: writtenChangeCount)
+            return .focusMoved
+        }
+        guard target.clipboardChangeCount() == writtenChangeCount else { return .clipboardMoved }
+        target.postCommandV()
+        return .posted
+    }
+
+    /// Puts the saved clipboard back only while it still holds what the paste wrote (`writtenChangeCount`): after a
+    /// paste given up, or after one confirmed in the draft. A copy made since stays. True when it was put back.
+    public static func restoreIfStillOurs<Target: ProactivityPasteTarget>(
+        _ target: inout Target, writtenChangeCount: Int
+    ) -> Bool {
+        guard target.clipboardChangeCount() == writtenChangeCount else { return false }
+        target.restoreClipboard()
+        return true
+    }
+}
+
+/// The focus epoch: it moves when the person moves the focus to another element, window or app. A focus notification
+/// for the element that already has the focus is no move: WebKit posts `AXFocusedUIElementChanged` for Mail's message
+/// body on each new paragraph, and counting it would take the card away while the person keeps writing.
+public struct ProactivityFocusEpoch {
+    public private(set) var value = 0
+    /// A focus notification came and no sample has read the focused element since.
+    public private(set) var pending = false
+    private var last: AnyHashable?
+
+    public init() {}
+
+    /// A focus notification: a move unless the next read finds the same element focused.
+    public mutating func noteFocusNotification() { pending = true }
+
+    /// A focus notification, with the focused element's identity read at once (one call, never its value): whether
+    /// the focus moved (another element, or none read). Main is told before the new element is read, so a card goes
+    /// at once; the same element (Mail's body on a new paragraph) is no move.
+    public mutating func observeNotification(focused: AnyHashable?) -> Bool {
+        let before = value
+        pending = true
+        settle(focused: focused)
+        return value != before
+    }
+
+    /// Another app is active: always a move.
+    public mutating func moveNow() {
+        value += 1
+        pending = false
+        last = nil
+    }
+
+    /// A read of the focused element (`nil`: none, or not read). A pending notification is a move unless the same
+    /// element is still focused.
+    public mutating func settle(focused: AnyHashable?) {
+        if pending, focused == nil || focused != last { value += 1 }
+        pending = false
+        last = focused
     }
 }
 
@@ -652,6 +1022,10 @@ public enum ProactivitySensorOutbound: Sendable, Equatable {
     )
     case restoreResult(requestId: String, restored: Bool)
     case copyResult(requestId: String, ok: Bool, changeCount: Int)
+    /// The tracked window moved or was resized (its frame), or is no longer on screen (nil).
+    case windowGeometry(windowId: Int, frame: CGRect?)
+    /// The focus moved to another element, seen before that element is read: Main takes the card away at once.
+    case focusMoved(focusChangeEpoch: Int)
 
     public enum PasteRejection: String, Sendable {
         case clipboardChanged = "clipboard_changed"
@@ -674,11 +1048,46 @@ public enum ProactivitySensorCommand: Sendable, Equatable {
     case copyFile(requestId: String, path: String)
     case configure(
         blockedBundleIds: [String], allowedBundleIds: [String], browserBundleIds: [String],
-        allowedBrowserOriginHosts: [String], blockedWindowPatterns: [String]
+        allowedBrowserOriginHosts: [String], blockedWindowPatterns: [String], webAreaComposerBundleIds: [String] = []
     )
     /// A configure whose lists are over their limits: the sensor stops reading values until a valid one.
     case configureRejected
+    /// Follow this window's frame while lanes R and T's rows sit beside it (`window_geometry` on each change).
+    case trackWindow(windowId: Int)
+    case untrackWindow
     case shutdown
+}
+
+/// Lanes R and T's rows follow their window: its frame read at the display's pace while tracked, and said only when it
+/// changed (a drag or a resize, as it happens), or once when the window left the screen.
+public struct ProactivityWindowGeometryTracker: Sendable {
+    public private(set) var windowId: Int?
+    private var last: CGRect?
+    private var gone = false
+
+    public init() {}
+
+    public mutating func track(_ windowId: Int?) {
+        if windowId == self.windowId { return }
+        self.windowId = windowId
+        last = nil
+        gone = false
+    }
+
+    /// The next frame read (nil: not on screen): what to say, or nil when nothing changed.
+    public mutating func read(_ frame: CGRect?) -> ProactivitySensorOutbound? {
+        guard let windowId else { return nil }
+        guard let frame else {
+            if gone { return nil }
+            gone = true
+            last = nil
+            return .windowGeometry(windowId: windowId, frame: nil)
+        }
+        gone = false
+        if let last, last == frame { return nil }
+        last = frame
+        return .windowGeometry(windowId: windowId, frame: frame)
+    }
 }
 
 public enum ProactivitySensorWire {
@@ -699,6 +1108,8 @@ public enum ProactivitySensorWire {
                 "type": "clipboard", "changeCount": changeCount,
                 "filePaths": Array(filePaths.prefix(ProactivitySensor.maxClipboardPaths)),
             ]
+        case let .focusMoved(epoch):
+            object = ["type": "focus_moved", "focusChangeEpoch": max(0, epoch)]
         case let .environment(locked, sessionActive, screenSharing, granted, computerUse):
             object = [
                 "type": "environment", "locked": locked, "sessionActive": sessionActive,
@@ -714,6 +1125,8 @@ public enum ProactivitySensorWire {
             object = ["type": "restore_result", "requestId": requestId, "restored": restored]
         case let .copyResult(requestId, ok, changeCount):
             object = ["type": "copy_result", "requestId": requestId, "ok": ok, "changeCount": changeCount]
+        case let .windowGeometry(windowId, frame):
+            object = ["type": "window_geometry", "windowId": windowId, "frame": rectObject(frame)]
         }
         return (try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])) ?? Data()
     }
@@ -737,17 +1150,22 @@ public enum ProactivitySensorWire {
             object["app"] = NSNull()
         }
         if let window = focus.window {
-            // A vetoed focus carries neither the document nor the page it is on.
+            // A vetoed focus carries no page origin; its window's local document and anchor URL only under a
+            // no-composer veto (any app may show a document), never under a privacy veto.
             let vetoed = focus.veto != nil
+            let mayCarry = ProactivityAnchorURL.mayCarry(veto: focus.veto)
             object["window"] = [
                 "windowId": window.windowId ?? NSNull(),
                 "title": window.title.map { String($0.prefix(512)) } ?? NSNull(),
                 "frame": rectObject(window.frame),
-                "documentPath": vetoed
-                    ? NSNull() : (window.documentPath.flatMap { $0.utf8.count <= 1024 ? $0 : nil } ?? NSNull()),
+                "documentPath": mayCarry
+                    ? (window.documentPath.flatMap { $0.utf8.count <= 1024 ? $0 : nil } ?? NSNull()) : NSNull(),
                 "pageOrigin": vetoed
                     ? NSNull()
                     : (window.pageOrigin.flatMap(ProactivityPageOrigin.normalize).map { $0 as Any } ?? NSNull()),
+                "anchorUrl": mayCarry
+                    ? (window.anchorUrl.flatMap(ProactivityAnchorURL.normalize).map { $0 as Any } ?? NSNull())
+                    : NSNull(),
                 "fullscreen": window.fullscreen,
             ] as [String: Any]
         } else {
@@ -763,6 +1181,7 @@ public enum ProactivitySensorWire {
                 "value": value,
                 "frame": rectObject(element.frame),
                 "markedTextLength": element.markedTextLength ?? NSNull(),
+                "textBounds": rectObject(element.textBounds),
             ] as [String: Any]
         } else {
             object["element"] = NSNull()
@@ -818,18 +1237,25 @@ public enum ProactivitySensorWire {
                   let hosts = object["allowedBrowserOriginHosts"] as? [String],
                   let patterns = object["blockedWindowPatterns"] as? [String]
             else { return nil }
+            // Absent from an older Main: no web area composer.
+            guard let webAreas = (object["webAreaComposerBundleIds"] ?? [String]()) as? [String] else { return nil }
             let ids = ProactivityComposerPolicy.maxBundleIds
             // A list over its limit is never cut to fit: the sensor could not apply the person's exclusions whole,
             // so it reads nothing until a configure that fits arrives.
-            guard blocked.count <= ids, allowed.count <= ids, browsers.count <= ids,
+            guard blocked.count <= ids, allowed.count <= ids, browsers.count <= ids, webAreas.count <= ids,
                   hosts.count <= ProactivityComposerPolicy.maxHosts,
                   patterns.count <= ProactivityComposerPolicy.maxPatterns
             else { return .configureRejected }
             return .configure(
                 blockedBundleIds: blocked, allowedBundleIds: allowed, browserBundleIds: browsers,
                 allowedBrowserOriginHosts: hosts.map { String($0.lowercased().prefix(255)) },
-                blockedWindowPatterns: patterns.map { String($0.lowercased().prefix(255)) }
+                blockedWindowPatterns: patterns.map { String($0.lowercased().prefix(255)) },
+                webAreaComposerBundleIds: webAreas
             )
+        case "track_window":
+            return (object["windowId"] as? Int).flatMap { $0 > 0 ? .trackWindow(windowId: $0) : nil }
+        case "untrack_window":
+            return .untrackWindow
         case "shutdown":
             return .shutdown
         default:

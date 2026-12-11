@@ -388,13 +388,7 @@ defmodule SalixAgent.PromptCacheKeepaliveTest do
     agent: agent,
     session: session
   } do
-    SystemsRuntime.put_env(:salix_agent, :prompt_cache_keepalive,
-      enabled: true,
-      interval_ms: 285_000,
-      max_pings: 3,
-      min_prompt_tokens: 30_000,
-      model_prefixes: ["gemini-4-"]
-    )
+    enable_gemini_keepalive()
 
     set_route("gemini-4-hydrogen")
     requests = install_http_adapter(prompt_tokens: 90_000, fail_ping: true)
@@ -429,13 +423,7 @@ defmodule SalixAgent.PromptCacheKeepaliveTest do
 
   test "armed keepalive timer does not block SessionResidency eviction and cancels on terminate",
        %{agent: agent, session: session} do
-    SystemsRuntime.put_env(:salix_agent, :prompt_cache_keepalive,
-      enabled: true,
-      interval_ms: 285_000,
-      max_pings: 3,
-      min_prompt_tokens: 30_000,
-      model_prefixes: ["gemini-4-"]
-    )
+    enable_gemini_keepalive()
 
     set_route("gemini-4-hydrogen")
     requests = install_http_adapter(prompt_tokens: 90_000)
@@ -480,13 +468,7 @@ defmodule SalixAgent.PromptCacheKeepaliveTest do
 
   test "stops pinging when superseded runtime is aborted or a ping reports a cache miss",
        %{agent: agent, session: session} do
-    SystemsRuntime.put_env(:salix_agent, :prompt_cache_keepalive,
-      enabled: true,
-      interval_ms: 285_000,
-      max_pings: 3,
-      min_prompt_tokens: 30_000,
-      model_prefixes: ["gemini-4-"]
-    )
+    enable_gemini_keepalive()
 
     # 1. Superseded runtime abort stops the session actor and cancels keepalive pings.
     set_route("gemini-4-hydrogen")
@@ -527,13 +509,7 @@ defmodule SalixAgent.PromptCacheKeepaliveTest do
   end
 
   test "workers do not keepalive after :final, but keepalive while waiting on async tools and stop once :final settles" do
-    SystemsRuntime.put_env(:salix_agent, :prompt_cache_keepalive,
-      enabled: true,
-      interval_ms: 285_000,
-      max_pings: 3,
-      min_prompt_tokens: 30_000,
-      model_prefixes: ["gemini-4-"]
-    )
+    enable_gemini_keepalive()
 
     SystemsRuntime.put_env(:salix_agent, :mcp_provider_mod, SlowMCPProvider)
     set_route("gemini-4-hydrogen")
@@ -676,13 +652,7 @@ defmodule SalixAgent.PromptCacheKeepaliveTest do
 
   test "propagates model_purpose and free_router_model exemption, stops when usage is missing, cancels on session_written_elsewhere, and kills in-flight pings on wake",
        %{agent: agent, session: session} do
-    SystemsRuntime.put_env(:salix_agent, :prompt_cache_keepalive,
-      enabled: true,
-      interval_ms: 285_000,
-      max_pings: 3,
-      min_prompt_tokens: 30_000,
-      model_prefixes: ["gemini-4-"]
-    )
+    enable_gemini_keepalive()
 
     # 1. Free Router exemption flows through LLM.do_metered_call/4 (model_purpose: :agent_main + capture_decision).
     SystemsRuntime.PersistentTerm.put({Metering, :free_router_mode}, true)
@@ -1042,5 +1012,15 @@ defmodule SalixAgent.PromptCacheKeepaliveTest do
       :ets.insert(SalixAgent.SessionResidency, previous)
       :sys.resume(controller, :infinity)
     end
+  end
+
+  defp enable_gemini_keepalive do
+    SystemsRuntime.put_env(:salix_agent, :prompt_cache_keepalive,
+      enabled: true,
+      interval_ms: 285_000,
+      max_pings: 3,
+      min_prompt_tokens: 30_000,
+      model_prefixes: ["gemini-4-"]
+    )
   end
 end

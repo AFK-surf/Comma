@@ -15,23 +15,83 @@ import {
 /**
  * Motion of the decision deck's single-card stack (HomeFirstPrinciples).
  *
- * One card is on top. The cards under it show as one or two blank sheets
- * fanned out above it, each a step higher and tilted a touch further
- * (home-desk.css `.comma-fp-stack-layer`).
- * A card that leaves is thrown in the direction of what happened to it:
- * done to the right, marked done to the left, snoozed down. The next card
- * rises from the first sheet into its place. Transform and opacity only.
+ * One card is on top, in the middle of the reel's row; the cards at its sides
+ * are glances of theirs (HomeReel.tsx), drawn shorter. Stepping through the
+ * queue (the reel's arrows, keys, wheel and side cards) moves the row along:
+ * the card shrinks back to a side card's place as the next one comes in from
+ * the other side. A card and its glance are one thing in two looks, so where
+ * one turns into the other they cross-fade on the move, never swap in place:
+ * the glance coming in fades out as the whole card fades in over it, and the
+ * card going aside fades into its glance as it lands. A card the reader is
+ * done with (its main action, or "Leave it") is lifted off the row, smaller
+ * and fading, and the row closes the gap once it is mostly gone. An Undo drops
+ * it back on top. Transform and opacity only.
  */
 
 /** Why the top card leaves. */
 export type DeckCardExit = "execute" | "dismiss" | "snooze" | "next" | "prev";
 
-/** How the new top card arrives. `return` is an Undo dropping it back on top. */
-export type DeckCardEnter = "promote" | "return";
+/**
+ * How the new top card arrives. `return` is an Undo dropping it back on top;
+ * `next` and `prev` follow a step through the queue; `fill-next` and
+ * `fill-prev` close the gap a card lifted off the row leaves.
+ */
+export type DeckCardEnter =
+  | "promote"
+  | "return"
+  | "next"
+  | "prev"
+  | "fill-next"
+  | "fill-prev";
 
-/** Tilt per pixel of horizontal drag, and the tilt a thrown card ends at. */
+/**
+ * A step moves a card by one place in the row: its width less what a side
+ * card gives up to its scale, plus the gap (home-reel.css `--reel-gap`, and
+ * `--reel-peer-scale`), on the iOS drawer curve.
+ */
+const STEP_MS = 300;
+const STEP_EASING = motionEasing.drawer;
+const PEER_SCALE = 0.9;
+const PEER_OPACITY = 0.4;
+const STEP_GAP_FALLBACK_PX = 64;
+
+/**
+ * How a card the reader is done with leaves the row: up and set back at once
+ * (it answers the click), fully opaque for the first part of its rise, then
+ * gone in a short accelerating fade. Half-clear over the reel's dark scrim a
+ * card reads as grey: fading over the whole lift (even eased in), it showed
+ * as a grey card for most of it.
+ */
+const LIFT_PX = 56;
+const LIFT_SCALE = 0.92;
+const LIFT_MS = 220;
+const LIFT_FADE_MS = 150;
+/** The part of LIFT_FADE_MS the lifted card stays opaque. */
+const LIFT_OPAQUE_SHARE = 0.7;
+/**
+ * The row closes the gap this long after a card is lifted off it, so the
+ * lifted card is mostly gone before the next one crosses its place: moving
+ * together, two half-clear cards showed through each other.
+ */
+const FILL_DELAY_MS = 100;
+/**
+ * A card coming to the middle fades in over its glance this fast: whole
+ * while it is still on its way, so the card it passes never shows through.
+ */
+const CARD_IN_MS = 120;
+/** A held glance that no card came for goes away after this long. */
+const HELD_GLANCE_MAX_MS = 1500;
+
+function stepDistance(card: HTMLElement): number {
+  const gap = Number.parseFloat(getComputedStyle(card).getPropertyValue("--reel-gap"));
+  return (
+    card.offsetWidth * (1 + PEER_SCALE) * 0.5 +
+    (Number.isFinite(gap) ? gap : STEP_GAP_FALLBACK_PX)
+  );
+}
+
+/** Tilt per pixel of horizontal drag. */
 const DRAG_TILT_DEG_PER_PX = 0.035;
-const THROW_TILT_DEG = 6;
 
 /** A drag moves the card only once it is clearly horizontal. */
 const DRAG_SLOP_PX = 8;
@@ -50,25 +110,16 @@ export function deckMotionReduced(): boolean {
 
 function exitKeyframes(card: HTMLElement, exit: DeckCardExit): Keyframe[] {
   const from = card.style.transform || "none";
-  const width = card.offsetWidth;
   const height = card.offsetHeight;
   const shrink = motionScale.routineDismiss;
   switch (exit) {
+    // Done with, either way: the card is lifted off the row and set back;
+    // the row closes the gap once it is mostly gone (FILL_DELAY_MS).
     case "execute":
-      return [
-        { opacity: 1, transform: from },
-        {
-          opacity: 0,
-          transform: `translate(${width * 0.9}px, -${height * 0.04}px) rotate(${THROW_TILT_DEG}deg)`,
-        },
-      ];
     case "dismiss":
       return [
-        { opacity: 1, transform: from },
-        {
-          opacity: 0,
-          transform: `translate(-${width * 0.9}px, -${height * 0.04}px) rotate(-${THROW_TILT_DEG}deg)`,
-        },
+        { transform: from },
+        { transform: `translateY(-${LIFT_PX}px) scale(${LIFT_SCALE})` },
       ];
     case "snooze":
       return [
@@ -76,21 +127,13 @@ function exitKeyframes(card: HTMLElement, exit: DeckCardExit): Keyframe[] {
         { opacity: 0, transform: `translateY(${height * 0.35}px) scale(${shrink})` },
       ];
     case "next":
+    case "prev": {
+      const shift = (exit === "next" ? -1 : 1) * stepDistance(card);
       return [
-        { opacity: 1, transform: from },
-        {
-          opacity: 0,
-          transform: `translateX(-${width * 0.45}px) rotate(-${THROW_TILT_DEG / 2}deg)`,
-        },
+        { transform: from },
+        { transform: `translateX(${shift}px) scale(${PEER_SCALE})` },
       ];
-    case "prev":
-      return [
-        { opacity: 1, transform: from },
-        {
-          opacity: 0,
-          transform: `translateX(${width * 0.45}px) rotate(${THROW_TILT_DEG / 2}deg)`,
-        },
-      ];
+    }
   }
 }
 
@@ -134,6 +177,45 @@ export function playDeckCardExit(
   ghost.style.height = `${card.offsetHeight}px`;
   layer.append(ghost);
   const remove = () => ghost.remove();
+  if (exit === "next" || exit === "prev") {
+    // To the side card's place and size on the drawer curve. Its fade runs
+    // on the clock (eased, it would be over in the first frames): to a side
+    // card's look by the time it is nearly there, then into its glance as
+    // that fades in under it (playDeckGlanceArrive).
+    ghost.animate(exitKeyframes(card, exit), {
+      duration: STEP_MS,
+      easing: STEP_EASING,
+      fill: "forwards",
+    });
+    ghost
+      .animate(
+        [{ opacity: 1 }, { offset: 0.5, opacity: PEER_OPACITY }, { opacity: 0 }],
+        {
+          duration: STEP_MS,
+          fill: "forwards",
+        }
+      )
+      .finished.then(remove, remove);
+    return;
+  }
+  if (exit === "execute" || exit === "dismiss") {
+    ghost.animate(exitKeyframes(card, exit), {
+      duration: LIFT_MS,
+      easing: motionEasing.surfaceSmoothOut,
+      fill: "forwards",
+    });
+    ghost
+      .animate(
+        [
+          { opacity: 1 },
+          { offset: LIFT_OPAQUE_SHARE, opacity: 1, easing: motionEasing.sharpIn },
+          { opacity: 0 },
+        ],
+        { duration: LIFT_FADE_MS, fill: "forwards" }
+      )
+      .finished.then(remove, remove);
+    return;
+  }
   ghost
     .animate(exitKeyframes(card, exit), {
       duration: motionDuration.routineDismissClose,
@@ -143,26 +225,190 @@ export function playDeckCardExit(
     .finished.then(remove, remove);
 }
 
+function reelStageOf(node: Element): HTMLElement | null {
+  return node.closest<HTMLElement>(".comma-ig-reel-stage");
+}
+
+function findGlance(stage: HTMLElement, match: (glance: HTMLElement) => boolean) {
+  for (const el of stage.querySelectorAll<HTMLElement>(".comma-ig-reel-peer")) {
+    if (match(el)) return el;
+  }
+  return undefined;
+}
+
+/** A transform that centres a glance (HomeReel.tsx) on `box`'s centre, at `scale`. */
+function glancePose(stage: HTMLElement, box: DOMRect, scale: number): string {
+  const frame = stage.getBoundingClientRect();
+  const dx = box.left + box.width / 2 - (frame.left + frame.width / 2);
+  const dy = box.top + box.height / 2 - (frame.top + frame.height / 2);
+  return `translate(-50%, -50%) translate(${dx}px, ${dy}px) scale(${scale})`;
+}
+
 /**
- * Brings the new top card in: from the first sheet's pose (a step up and
- * left, tilted, a hair small) straightened and grown into place, or dropped back on top for
- * an Undo. The pose is read from the stack's own variables (home-desk.css).
+ * Before a step, or a lift that the next card fills: keeps a copy of the
+ * glance at `side` (1: right, -1: left) where it stands, since React takes
+ * it away as its card comes to the middle. playDeckCardEnter then moves it
+ * along with that card and fades it out as the card fades in over it. After
+ * a lift the rest of the row waits with it (FILL_DELAY_MS, home-reel.css
+ * `--reel-row-delay`).
+ */
+export function holdDeckGlance(
+  stack: HTMLElement | null,
+  side: -1 | 1,
+  afterLift: boolean
+): void {
+  if (!stack || deckMotionReduced()) return;
+  const stage = reelStageOf(stack);
+  if (!stage) return;
+  const glance = findGlance(stage, (el) => el.dataset.offset === String(side));
+  if (!glance || typeof glance.animate !== "function") return;
+  for (const held of stage.querySelectorAll<HTMLElement>("[data-held-glance]")) {
+    held.remove();
+  }
+  const copy = glance.cloneNode(true) as HTMLElement;
+  for (const node of [copy, ...copy.querySelectorAll("[data-testid]")]) {
+    node.removeAttribute("data-testid");
+  }
+  copy.removeAttribute("data-peer-id");
+  copy.removeAttribute("data-offset");
+  copy.setAttribute("aria-hidden", "true");
+  copy.dataset.heldGlance = afterLift ? "fill" : "step";
+  copy.inert = true;
+  copy.tabIndex = -1;
+  copy.style.pointerEvents = "none";
+  copy.style.animation = "none";
+  copy.style.transition = "none";
+  copy.style.opacity = getComputedStyle(glance).opacity;
+  glance.after(copy);
+  if (afterLift) stage.style.setProperty("--reel-row-delay", `${FILL_DELAY_MS}ms`);
+  // Gone by itself if no card ever comes for it (the deck closed first).
+  copy.animate([], { duration: HELD_GLANCE_MAX_MS }).finished.then(
+    () => letGoOfGlance(stage, copy),
+    () => undefined
+  );
+}
+
+function letGoOfGlance(stage: HTMLElement, copy: HTMLElement): void {
+  copy.remove();
+  stage.style.removeProperty("--reel-row-delay");
+}
+
+/** Moves the held glance along with `card` coming to the middle, fading it out. */
+function playHeldGlance(card: HTMLElement, delay: number): void {
+  const stage = reelStageOf(card);
+  const copy = stage?.querySelector<HTMLElement>("[data-held-glance]");
+  if (!stage || !copy) return;
+  // The hold that would let it go (jsdom draws no animations to list).
+  for (const hold of copy.getAnimations?.() ?? []) hold.cancel();
+  const start = copy.getBoundingClientRect();
+  const end = card.getBoundingClientRect();
+  const remove = () => letGoOfGlance(stage, copy);
+  copy.animate([{ opacity: copy.style.opacity }, { opacity: 0 }], {
+    delay,
+    duration: CARD_IN_MS,
+    easing: motionEasing.surfaceSmoothOut,
+    fill: "both",
+  });
+  copy
+    .animate(
+      [
+        { transform: glancePose(stage, start, PEER_SCALE) },
+        { transform: glancePose(stage, end, 1) },
+      ],
+      { delay, duration: STEP_MS, easing: STEP_EASING, fill: "both" }
+    )
+    .finished.then(remove, remove);
+}
+
+/**
+ * After a step or an Undo, the card that left the middle (`leftId`) is a side
+ * card again: its glance comes from the middle with it, under the copy of the
+ * whole card going there, and fades in as that copy fades out
+ * (exitKeyframes). `slot` is the middle card's box, read before it moves.
+ */
+export function playDeckGlanceArrive(
+  card: HTMLElement | null,
+  leftId: string,
+  slot: DOMRect
+): void {
+  if (!card || deckMotionReduced()) return;
+  const stage = reelStageOf(card);
+  if (!stage) return;
+  const glance = findGlance(stage, (el) => el.dataset.peerId === leftId);
+  if (
+    !glance ||
+    glance.dataset.offset === undefined ||
+    typeof glance.animate !== "function"
+  ) {
+    return;
+  }
+  glance.animate([{ transform: glancePose(stage, slot, 1) }, {}], {
+    duration: STEP_MS,
+    easing: STEP_EASING,
+  });
+  glance.animate([{ opacity: 0 }, { offset: 0.5, opacity: 0 }, {}], {
+    duration: STEP_MS,
+  });
+}
+
+/**
+ * Brings the new top card in: from its side place on a step, back down from
+ * above for an Undo, else from the first sheet's pose (a step up, a hair
+ * small) grown into place. The pose is read from the stack's own variables
+ * (home-desk.css).
  */
 export function playDeckCardEnter(
   card: HTMLElement | null,
   enter: DeckCardEnter
 ): void {
   if (!card || deckMotionReduced() || typeof card.animate !== "function") return;
+  if (
+    enter === "next" ||
+    enter === "prev" ||
+    enter === "fill-next" ||
+    enter === "fill-prev"
+  ) {
+    // From the side card's place and size to the middle, fading in over its
+    // glance (holdDeckGlance) and whole well before it lands, so it covers
+    // the copy of the card leaving under it.
+    const fromRight = enter === "next" || enter === "fill-next";
+    const shift = (fromRight ? 1 : -1) * stepDistance(card);
+    const delay = enter === "fill-next" || enter === "fill-prev" ? FILL_DELAY_MS : 0;
+    playHeldGlance(card, delay);
+    card.animate(
+      [
+        { transform: `translateX(${shift}px) scale(${PEER_SCALE})` },
+        { transform: "none" },
+      ],
+      { delay, duration: STEP_MS, easing: STEP_EASING, fill: "backwards" }
+    );
+    card.animate([{ opacity: 0 }, { opacity: 1 }], {
+      delay,
+      duration: CARD_IN_MS,
+      easing: motionEasing.surfaceSmoothOut,
+      fill: "backwards",
+    });
+    return;
+  }
+  if (enter === "return") {
+    // An Undo puts the card back where it was lifted from (exitKeyframes):
+    // down from above and back to size. It is whole from its first frame:
+    // faded in, the card stepping aside under it showed through its text.
+    card.animate(
+      [
+        { transform: `translateY(-${LIFT_PX}px) scale(${LIFT_SCALE})` },
+        { transform: "none" },
+      ],
+      { duration: STEP_MS, easing: STEP_EASING }
+    );
+    return;
+  }
   const style = getComputedStyle(card);
   const rawStep = Number.parseFloat(style.getPropertyValue("--fp-stack-step"));
   const step = Number.isFinite(rawStep) ? rawStep : 0;
-  const from =
-    enter === "promote"
-      ? `translateY(-${step}px) scale(0.95)`
-      : `translateY(-${step * 2}px) scale(${motionScale.pressed})`;
   card.animate(
     [
-      { opacity: 0, transform: from },
+      { opacity: 0, transform: `translateY(-${step}px) scale(0.95)` },
       { offset: 0.4, opacity: 1 },
       { opacity: 1, transform: "none" },
     ],
@@ -171,6 +417,63 @@ export function playDeckCardEnter(
       easing: motionEasing.surfaceSmoothOut,
     }
   );
+}
+
+/** How long the settled note takes to go: quicker than it came. */
+const NOTE_OUT_MS = 150;
+
+/**
+ * A ref for the settled note, which comes and goes: when React takes it away,
+ * a copy stays where it stood and fades out (it came in with a fade and a
+ * rise, home-desk.css), instead of vanishing. The copy stands in the note
+ * slot's own holder, since the slot shrinks around nothing once it is empty.
+ */
+export function useLeavingNote<T extends HTMLElement>(): (node: T | null) => void {
+  const shownRef = useRef<T | null>(null);
+  return useCallback((node: T | null) => {
+    const shown = shownRef.current;
+    shownRef.current = node;
+    if (node || !shown?.isConnected || typeof shown.animate !== "function") return;
+    const holder = shown.parentElement?.offsetParent;
+    if (!(holder instanceof HTMLElement)) return;
+    const box = shown.getBoundingClientRect();
+    const frame = holder.getBoundingClientRect();
+    const copy = shown.cloneNode(true) as HTMLElement;
+    for (const el of [copy, ...copy.querySelectorAll("[data-testid]")]) {
+      el.removeAttribute("data-testid");
+    }
+    copy.setAttribute("aria-hidden", "true");
+    copy.inert = true;
+    Object.assign(copy.style, {
+      position: "absolute",
+      left: `${box.left - frame.left - holder.clientLeft + holder.scrollLeft}px`,
+      top: `${box.top - frame.top - holder.clientTop + holder.scrollTop}px`,
+      width: `${box.width}px`,
+      margin: "0",
+      pointerEvents: "none",
+      transition: "none",
+    });
+    holder.append(copy);
+    const remove = () => copy.remove();
+    copy
+      .animate(
+        deckMotionReduced()
+          ? [{ opacity: 1 }, { opacity: 0 }]
+          : [
+              { opacity: 1, transform: "none" },
+              {
+                opacity: 0,
+                transform: `translateY(4px) scale(${motionScale.pressed})`,
+              },
+            ],
+        {
+          duration: NOTE_OUT_MS,
+          easing: motionEasing.surfaceSmoothOut,
+          fill: "forwards",
+        }
+      )
+      .finished.then(remove, remove);
+  }, []);
 }
 
 type DragState = {

@@ -179,5 +179,5 @@ pub fn parts_page(root : view::View, open~ : PartsOpen = PartsOpen::Nothing) -> 
       })
     })
   })
-  lightbox_node(layer, fn() { pics }, lb_open, lb_index, title="Photos", copy=fn(_i : Int) { () }, download=fn(_i : Int) { () })
+  lightbox_node(layer, fn() { pics }, lb_open, lb_index, title="Photos", copy=image_copy(root, fn(_s : String, done : (Bool) -> Unit) { done(true) }), download=fn(_i : Int) { () })
 }

@@ -11,13 +11,13 @@ defmodule Comma.ReleaseStillfailStationsTest do
   setup do
     S3.Fake.reset()
     Repo.query!("DELETE FROM salix_cutover_markers WHERE name = $1", [@marker])
-    Repo.query!("TRUNCATE salix_stillfail_stations")
+    Repo.query!("DELETE FROM salix_stillfail_stations")
 
     on_exit(fn ->
       S3.Fake.clear_blackhole()
       S3.Fake.reset()
       Repo.query!("DELETE FROM salix_cutover_markers WHERE name = $1", [@marker])
-      Repo.query!("TRUNCATE salix_stillfail_stations")
+      Repo.query!("DELETE FROM salix_stillfail_stations")
     end)
 
     :ok
@@ -227,7 +227,7 @@ defmodule Comma.ReleaseStillfailStationsTest do
           [group_budget: 1, device_budget: 1, concurrency: 8],
           [group_budget: 3, device_budget: 2, concurrency: 8]
         ] do
-      Repo.query!("TRUNCATE salix_stillfail_stations")
+      Repo.query!("DELETE FROM salix_stillfail_stations")
 
       total =
         Stream.unfold({:start, nil}, fn

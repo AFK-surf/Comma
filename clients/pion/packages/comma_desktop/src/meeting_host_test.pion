@@ -1597,7 +1597,14 @@ test "R3 P2-4: Stale Repaired from prior epoch arriving after re-login is droppe
   t.dispose()
 }
 
+// (the real audio server of the machine the tests run on, Linux only: that is where the 500 ms deadline is
+// `audio_linux.c`'s; macOS's and Windows' opens have no such deadline, and a busy machine's CoreAudio took more than
+// 1.5 s here. A server slow at each step, and a Stop during a slow open, are `native/audio_linux_deadline_test.c`'s,
+// against a stand-in for libpulse, with no device.)
 test "R3 P1 #4: Linux slow/unavailable system monitor and presence probe respect 500ms hard deadline without hanging" {
+  if desktop_os() != DesktopOs::Linux {
+    return
+  }
   let t0 = clock_monotonic_us()
   let h = comma_audio_open_system(48000, 2)
   let open_ms = (clock_monotonic_us() - t0) / 1000L
@@ -1829,4 +1836,21 @@ test "R19 dual-track silence: mic audio with silent system track still triggers 
   comma_app::meeting_level_unwired()
   ui_t2.dispose()
   t2.dispose()
+}
+
+test "meeting presence: the next probe's frame is woken by the app's clock 2 s on, whether a window draws or not" {
+  let files : Map[String, Int64] = Map::new()
+  let written : Array[String] = []
+  let (_app, _b, _audio, mh, _, _t) = lane_rig(files, written)
+  let clock = WakeClock::new()
+  mh.wake = Some(clock)
+  mh.poll_presence()
+  debug_assert(mh.presence_last_ms >= 0L, "a probe asked")
+  match clock.ch.recv_timeout(0L) {
+    Ok(Some(at)) => debug_assert(at == mh.presence_last_ms + MEETING_PRESENCE_POLL_MS, "woken 2 s after the probe: \{at - mh.presence_last_ms} ms")
+    _ => panic("the next probe's frame was not asked of the clock")
+  }
+  // (a frame before that time, the probe still out: nothing asked again)
+  mh.poll_presence()
+  debug_assert(clock.ch.recv_timeout(0L) is Err(_), "asked once per probe")
 }

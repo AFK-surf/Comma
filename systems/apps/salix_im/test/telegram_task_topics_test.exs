@@ -96,7 +96,7 @@ defmodule SalixIM.TelegramTaskTopicsTest do
     SystemsRuntime.put_env(:salix_im, :agent_delivery_mod, AgentDelivery)
     SystemsRuntime.put_env(:salix_im, :topic_test_pid, SystemsRuntime.Proc.self())
     start_supervised!(S3.Fake)
-    port = BanditServer.start!(fn port -> {Bandit, plug: API, port: port} end)
+    port = BanditServer.start_plug!(API)
     SystemsRuntime.put_env(:salix_im, :telegram_api_base_url, "http://127.0.0.1:#{port}")
 
     on_exit(fn ->

@@ -1,0 +1,114 @@
+// This computer's data not yet this app's this launch: on the desktop an inheriting build's first launches, while what
+// the Electron app it replaced kept here has not moved over (comma_desktop electron_handoff.pion `handoff_views`), this
+// computer's station and Drive's local sync do not run. What the host said is a code; what people are told of it is one
+// of three kinds, the same words wherever it shows (Drive, Settings › Devices, a local file sent in a chat, Settings ›
+// Models' local model servers). The code itself is never in those words: only in the diagnostic details copied.
+
+///|
+/// What people are told: nothing; the old Comma still finishing (a restart and it recovers by itself); this computer's
+/// Comma data not read this time (a restart and it is tried again by itself); or a person from support needed (it does
+/// not get better by itself).
+#derive(Eq, Debug)
+pub enum LocalHoldKind {
+  HoldNone
+  HoldWaitOld
+  HoldWaitRead
+  HoldNeedsHelp
+}
+
+///|
+/// The kind a host code is told as, and whether the code is one this app knows. One place for every code: a code not
+/// written here is told as needing help (never as one that recovers by itself), and said not known, for the host's log.
+pub fn local_hold_kind_of(code : String) -> (LocalHoldKind, Bool) {
+  match code {
+    "" => (LocalHoldKind::HoldNone, true)
+    // (the old Drive daemon still holds its lock: it has no start of its own at sign-in, so a restart ends it)
+    "deferred:synch-held" => (LocalHoldKind::HoldWaitOld, true)
+    // (the old station's launcher still holds its lock, after an update's restart too: a restart ends it)
+    "deferred:station-held" => (LocalHoldKind::HoldWaitOld, true)
+    // (a rename refused: a file held open by the old app's process, or a permission; which, the handoff cannot tell:
+    // tried again each launch, nothing more promised)
+    "deferred:rename" => (LocalHoldKind::HoldWaitRead, true)
+    // (a rename refused while a file in the folder is held open: the old app's process still ending, or a scanner)
+    "deferred:rename-busy" => (LocalHoldKind::HoldWaitOld, true)
+    // (a rename refused for access: perhaps a permission that no wait mends)
+    "deferred:rename-denied" => (LocalHoldKind::HoldNeedsHelp, true)
+    // (the record, or an old connection file, held open for a moment while it is tried again within the launch)
+    "deferred:save-busy" | "deferred:quarantine-busy" => (LocalHoldKind::HoldWaitOld, true)
+    // (a look at the disk that could not be made: tried again each launch, not certain a restart mends it)
+    "deferred:unreadable" => (LocalHoldKind::HoldWaitRead, true)
+    // (the record of where it stands could not be written: tried again each launch)
+    "deferred:save" => (LocalHoldKind::HoldWaitRead, true)
+    // (between deciding and moving: only seen if the launch ended there; tried again each launch)
+    "deferred:plan" => (LocalHoldKind::HoldWaitRead, true)
+    // (a lock file that does not open, or is not a file: maybe permissions, not certain a restart mends it)
+    "deferred:lock-unknown" => (LocalHoldKind::HoldWaitRead, true)
+    // (macOS: the old static connector's job not booted out: not certain a restart mends it)
+    "deferred:connector-job" => (LocalHoldKind::HoldWaitRead, true)
+    // (the old app's connection files not moved out of the way: one by that name may already be there, which no
+    // restart changes)
+    "deferred:quarantine" => (LocalHoldKind::HoldNeedsHelp, true)
+    // (this app's own data beside the old app's: a person decides)
+    "conflict" => (LocalHoldKind::HoldNeedsHelp, true)
+    // (the folders not as the record says: a person decides)
+    "halted:both" | "halted:lost" | "halted:recreated" | "halted:placeholder" | "halted:recheck" | "halted:journal" =>
+      (LocalHoldKind::HoldNeedsHelp, true)
+    _ => (LocalHoldKind::HoldNeedsHelp, false)
+  }
+}
+
+///|
+/// Whether this computer's station is held this launch: the one place every page and the bridge ask (read inside an
+/// effect, it follows the model).
+pub fn AppModel::station_held(self : AppModel) -> Bool {
+  self.local_hold.get().0 != ""
+}
+
+///|
+/// Whether this launch's Drive node is held: Drive's notice speaks for it, and Drive says nothing of the node itself.
+pub fn AppModel::drive_held(self : AppModel) -> Bool {
+  self.local_hold.get().1 != ""
+}
+
+///|
+/// The kind a host code is told as.
+pub fn local_hold_kind(code : String) -> LocalHoldKind {
+  local_hold_kind_of(code).0
+}
+
+///|
+/// The message keys of a code's title and words: ("", "") for none. `drive` whether the Drive node is held too: its
+/// words then say Drive's local sync is off as well; only the station held, they speak of the Agents alone. Only the
+/// old Comma still running (nothing moved yet) says the data is all still here: what stopped a launch otherwise may be
+/// the disk itself, and needing help may be any folder as the record does not say, so of those nothing is promised.
+pub fn local_hold_keys(code : String, drive~ : Bool = true) -> (String, String) {
+  let body = fn(k : String) { if drive { k + "_body" } else { k + "_station_body" } }
+  match local_hold_kind(code) {
+    LocalHoldKind::HoldNone => ("", "")
+    LocalHoldKind::HoldWaitOld => ("local_hold_wait_old_title", body("local_hold_wait_old"))
+    LocalHoldKind::HoldWaitRead => ("local_hold_wait_read_title", body("local_hold_wait_read"))
+    LocalHoldKind::HoldNeedsHelp =>
+      ("local_hold_needs_help_title", body("local_hold_needs_help"))
+  }
+}
+
+///|
+/// Whether a kind offers the diagnostic details to copy (the ones that may need support).
+pub fn local_hold_copies(kind : LocalHoldKind) -> Bool {
+  kind == LocalHoldKind::HoldWaitRead || kind == LocalHoldKind::HoldNeedsHelp
+}
+
+///|
+/// The diagnostic details copied: each held service's kind and code, the app's version and when (`at`, as the caller
+/// writes it). No path, account or token is in a code.
+pub fn local_hold_diagnostics(station : String, drive : String, version : String, at : String) -> String {
+  let kind = fn(code : String) {
+    match local_hold_kind(code) {
+      LocalHoldKind::HoldNone => "none"
+      LocalHoldKind::HoldWaitOld => "wait-old"
+      LocalHoldKind::HoldWaitRead => "wait-read"
+      LocalHoldKind::HoldNeedsHelp => "needs-help"
+    }
+  }
+  "Comma local data\nstation: " + kind(station) + " (" + station + ")\ndrive: " + kind(drive) + " (" + drive + ")\nversion: " + version + "\nat: " + at
+}

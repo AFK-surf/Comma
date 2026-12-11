@@ -3,9 +3,28 @@ defmodule SalixStore.ServiceRoutesTest do
   alias SalixStore.{Compute, Repo, ServiceRoutes}
 
   setup do
-    Repo.query!(
-      "TRUNCATE service_route_audit, service_routes, service_imports, service_exports, compute_runtime_instances, compute_workloads, compute_allocations, compute_provider_bindings, compute_environments, compute_pools CASCADE"
-    )
+    Repo.query!("""
+    DO $$
+    BEGIN
+      DELETE FROM agent_vmm_sessions;
+      DELETE FROM coding_sandbox_attachments;
+      DELETE FROM compute_commands;
+      DELETE FROM compute_grants;
+      DELETE FROM compute_runtime_inputs;
+      DELETE FROM compute_runtime_instances;
+      DELETE FROM external_worker_bindings;
+      DELETE FROM external_worker_operations;
+      DELETE FROM service_route_audit;
+      DELETE FROM service_routes;
+      DELETE FROM service_exports;
+      DELETE FROM service_imports;
+      DELETE FROM compute_workloads;
+      DELETE FROM compute_allocations;
+      DELETE FROM compute_provider_bindings;
+      DELETE FROM compute_environments;
+      DELETE FROM compute_pools;
+    END $$;
+    """)
 
     {:ok, pool} =
       Compute.create_pool(%{

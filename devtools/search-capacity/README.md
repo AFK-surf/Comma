@@ -1,12 +1,7 @@
 # Message-search runtime and capacity experiments
 
-Reports:
-
-- [Runtime report](results/2026-09-06/runtime/report.md): the implemented ClickHouse/PG/Provider path. Drivers: `runtime_shape_load.py`, `runtime_shape_probe.exs`, `runtime_rank_oracle.py`, `runtime_metadata_probe.py`.
-- [2026-09-06 capacity report](results/2026-09-06/report.md): earlier engine-selection prototype (OpenSearch, with a ClickHouse comparison). The measured bracket is 1M units pass, 2M units fail.
-- [Staging time-window assessment](results/2026-09-06/staging-window-assessment.md): real staging counts and bounded SQL replays of the old query path. Its recommendation depends on the 256 MiB read-budget fix. It is not the prototype's capacity.
-- [Row-read optimization](results/2026-09-06/row-read-optimization.md): SQL shapes and local granularity comparisons. Not a production capacity claim.
-- [Optimized window ranges](results/2026-09-06/optimized-window-range.md): staging daily counts replayed through local 2,048 and 1,024 layouts. Synthetic content. Row-budget planning only.
+See the [runtime report](results/2026-09-06/runtime/report.md) for the implemented ClickHouse, PostgreSQL, and Provider path.
+Find earlier engine-selection and staging reports in Git history.
 
 The target design is in [docs/storage-search.md](../../docs/storage-search.md).
 

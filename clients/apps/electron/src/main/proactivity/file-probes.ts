@@ -59,7 +59,11 @@ export function withDeadline<T>(
 }
 
 export type StatProbe = (path: string) => Promise<HotFileStat | null>;
-export type SpotlightProbe = (query: string) => Promise<string[]>;
+export interface SpotlightResult {
+  paths: string[];
+  truncated: boolean;
+}
+export type SpotlightProbe = (query: string) => Promise<SpotlightResult>;
 export type ThumbnailProbe = (path: string) => Promise<string | null>;
 
 /** `access(R_OK)` and `stat` on libuv's pool; null when the file is gone, unreadable or the volume is slow. */
@@ -104,14 +108,17 @@ export function createSpotlightProbe(
     return withDeadline(
       clock,
       SPOTLIGHT_TIMEOUT_MS,
-      run(query, controller.signal).then((stdout) =>
-        stdout
+      run(query, controller.signal).then((stdout) => {
+        const lines = stdout
           .split("\n")
           .map((line) => line.trim())
-          .filter(Boolean)
-          .slice(0, SPOTLIGHT_MAX_RESULTS)
-      ),
-      [],
+          .filter(Boolean);
+        return {
+          paths: lines.slice(0, SPOTLIGHT_MAX_RESULTS),
+          truncated: lines.length > SPOTLIGHT_MAX_RESULTS,
+        };
+      }),
+      { paths: [], truncated: false },
       () => controller.abort()
     );
   };
@@ -131,6 +138,19 @@ export const THUMBNAIL_MAX_CONCURRENT = 2;
 /** Images larger than this get the plain file icon: decoding them is not worth a frame. */
 export const THUMBNAIL_MAX_SOURCE_BYTES = 20 * 1024 * 1024;
 
+/**
+ * What a thumbnail would read: the file's size, or infinity for a dataless file (an iCloud file whose content is not
+ * on this Mac: no disk blocks behind a non-empty size). Decoding one would download it, so it gets the file icon.
+ */
+export function thumbnailSourceBytes(stats: {
+  size: number | bigint;
+  blocks: number | bigint;
+}) {
+  return Number(stats.blocks) === 0 && Number(stats.size) > 0
+    ? Number.POSITIVE_INFINITY
+    : Number(stats.size);
+}
+
 export function createThumbnailProbe(
   clock: MainClock,
   createThumbnail: (
@@ -141,7 +161,7 @@ export function createThumbnailProbe(
     toPNG(): Buffer;
   }>,
   {
-    sourceBytes = async (path: string) => Number((await stat(path)).size),
+    sourceBytes = async (path: string) => thumbnailSourceBytes(await stat(path)),
   }: { sourceBytes?: (path: string) => Promise<number> } = {}
 ): ThumbnailProbe {
   let running = 0;

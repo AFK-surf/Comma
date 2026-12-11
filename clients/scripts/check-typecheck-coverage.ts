@@ -13,6 +13,8 @@ const uncheckedByDesign: (string | RegExp)[] = [
   // installs (it pins another React). `npm run build` there checks them. Its `src/lib` is not excepted:
   // it must stay in the build graph (apps/raycast/tsconfig.lib.json).
   /^apps\/raycast\/src\/(?!lib\/)/,
+  // The Pion Windows drill helper is bundled on demand by windows-drill/drill.ps1 outside the pnpm workspace.
+  "pion/packages/comma_desktop/scripts/windows-drill/",
 ];
 
 function configPath(path: string): string {

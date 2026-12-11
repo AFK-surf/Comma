@@ -16,7 +16,8 @@ defmodule SalixIM.WeComProviderTest do
 
   alias SalixIM.{Provider, ProviderConnects, WeComFiles, WeComSocket}
   alias SalixIM.TestSupport.FakeWeCom
-  alias SalixStore.{CasRecord, Ids, Keys, S3}
+  alias SalixIM.TestSupport.RouterFixture
+  alias SalixStore.{CasRecord, Keys, S3}
 
   @secret FakeWeCom.secret()
   @user "zhen"
@@ -65,7 +66,7 @@ defmodule SalixIM.WeComProviderTest do
     end)
 
     tenant = SalixAgent.TestSupport.new_tenant_id()
-    {group_id, router_id} = group_with_router(tenant)
+    {group_id, router_id} = RouterFixture.group_with_router(tenant)
     bot_id = "aib#{SystemsRuntime.Proc.unique_integer([:positive])}"
 
     {:ok, connect} =
@@ -92,26 +93,6 @@ defmodule SalixIM.WeComProviderTest do
 
   defp restore(app, key, nil), do: SystemsRuntime.delete_env(app, key)
   defp restore(app, key, value), do: SystemsRuntime.put_env(app, key, value)
-
-  defp group_with_router(tenant) do
-    group_id = Ids.new_group_id(tenant)
-
-    router =
-      SalixAgent.TestSupport.create_control_agent!(Ids.new_agent_id(group_id), %{
-        "tenant_id" => tenant,
-        "group_id" => group_id,
-        "name" => "Router",
-        "role" => "router"
-      })
-
-    {:ok, _} =
-      CasRecord.update(
-        Keys.ctl_group(group_id),
-        &Map.put(&1, "router_agent_id", router["agent_id"])
-      )
-
-    {group_id, router["agent_id"]}
-  end
 
   # The connect's socket, subscribed: the fake socket process to push frames on.
   defp open_socket(ctx) do
@@ -191,6 +172,12 @@ defmodule SalixIM.WeComProviderTest do
     })
   end
 
+  defmodule PausedSwarm do
+    @moduledoc false
+    def triage_voice(_group_id), do: {:ok, :paused}
+    def swarm_paused?(_group_id), do: {:ok, true}
+  end
+
   describe "connect" do
     test "checks the credentials by subscribing, hides the secret, owns its bot and is indexed",
          ctx do
@@ -203,7 +190,7 @@ defmodule SalixIM.WeComProviderTest do
       assert {:ok, connects} = ProviderConnects.list_wecom_connects()
       assert ctx.connect["connect_id"] in Enum.map(connects, & &1["connect_id"])
 
-      {other_group, _router} = group_with_router(ctx.tenant)
+      {other_group, _router} = RouterFixture.group_with_router(ctx.tenant)
 
       assert {:error, {:bad_request, "WeCom refused this Bot ID and Secret"}} =
                ProviderConnects.create_wecom_im_connect(ctx.tenant, other_group, %{
@@ -368,6 +355,37 @@ defmodule SalixIM.WeComProviderTest do
            "body" => %{"msgtype" => "markdown", "markdown" => %{"content" => "还有"}}
          }}
       )
+    end
+
+    # A paused AI colleague (`SalixIM.Ports.CmftVoice.swarm_paused?/1`) takes
+    # An AI colleague (`operator` Group) on WeCom has no enterprise audience
+    # proof, so it is rejected before `open_stream` (no working line, no
+    # "paused" stream) and the Router hears nothing.
+    test "a paused colleague on WeCom is rejected before open_stream, and the Router hears nothing",
+         ctx do
+      previous = SystemsRuntime.get_env(:salix_im, :cmft_voice_mod)
+      SystemsRuntime.put_env(:salix_im, :cmft_voice_mod, __MODULE__.PausedSwarm)
+
+      on_exit(fn ->
+        if previous,
+          do: SystemsRuntime.put_env(:salix_im, :cmft_voice_mod, previous),
+          else: SystemsRuntime.delete_env(:salix_im, :cmft_voice_mod)
+      end)
+
+      {:ok, _group} =
+        SalixStore.CasRecord.update(
+          SalixStore.Keys.ctl_group(ctx.group_id),
+          &Map.put(&1, "operator", true)
+        )
+
+      socket = open_socket(ctx)
+      push(socket, message("m-paused", %{"msgtype" => "text", "text" => %{"content" => "在吗"}}))
+      settle()
+
+      refute_received {:fake_wecom, :frame, %{"cmd" => "aibot_respond_msg"}}
+
+      source_id = "im_provider:wecom:#{ctx.connect["connect_id"]}:m-paused"
+      assert router_inputs(ctx.group_id, source_id) == []
     end
 
     test "a message WeCom delivers twice opens one working line, never reopened", ctx do

@@ -1,0 +1,166 @@
+// The meeting recorder's card in the desktop's own recorder window (MeetingRecorderWindowApp.tsx) and the app window's
+// card beside it (MeetingRecorderHost.tsx): a meeting offered is asked about once, in the recorder's window where the
+// desktop has one; the window's card shows by recorder_window_shows, tells the window its size (expanded while it
+// records, whether the pointer is over it or not) and whether a menu of it is open, and moves the window as it is
+// dragged.
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_tokens"
+import "comma_ui"
+import "ui"
+import "view"
+
+fn rw_meet(m : comma_app_state::AppModel, e : comma_app_state::MeetingEvent) -> Unit {
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(e)))
+}
+
+fn rw_drawn(t : ui::Tester, w : String) -> Bool {
+  for d in t.drawn() {
+    if d.words == w && d.alpha > 0.5 {
+      return true
+    }
+  }
+  false
+}
+
+fn rw_last[T](a : Array[T]) -> Option[T] {
+  if a.length() == 0 { None } else { Some(a[a.length() - 1]) }
+}
+
+fn rw_model() -> comma_app_state::AppModel {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities(["meeting", comma_app_state::app_menu]))))
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::MeetingDevices(["Built-in Microphone"], ""))))
+  m.act(comma_app_state::AppAction::Clock(10000L))
+  m
+}
+
+test "the app's window leaves a meeting offered to the recorder's own window where the desktop has one, and keeps the recording" {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  let m = rw_model()
+  meeting_window_port.set(true)
+  let t = ui::Tester::tree(fn(root : view::View) { app_root(root, m) }, w=1440.0, h=900.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(500.0)
+  rw_meet(m, comma_app_state::MeetingEvent::MeetingFound("Zoom"))
+  t.run_for(400.0)
+  debug_assert(m.more.meeting.get() == comma_app_state::MeetingRecorder::Detected("Zoom"), "a meeting offered")
+  debug_assert(!rw_drawn(t, msg("ui_meeting_recorder_detected_title")), "the app's window does not ask too")
+  rw_meet(m, comma_app_state::MeetingEvent::StartManual(10000L))
+  t.run_for(400.0)
+  debug_assert(t.query(view::Role::Group, label=msg("ui_meeting_recorder_label")) is Some(_), "the recording is still in the app's window")
+  rw_meet(m, comma_app_state::MeetingEvent::Discard)
+  t.run_for(400.0)
+  // (no window of its own: the app's window asks, as it did)
+  meeting_window_port.set(false)
+  rw_meet(m, comma_app_state::MeetingEvent::MeetingFound("Zoom"))
+  t.run_for(400.0)
+  debug_assert(rw_drawn(t, msg("ui_meeting_recorder_detected_title")), "without the recorder's window the app's window asks")
+  t.dispose()
+}
+
+test "the recorder's own window: its card by the window's rule, its size told (expanded while it records), its menu told, dragged by the window" {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  let m = rw_model()
+  let told : Array[(Double, Double, Bool, Option[(Double, Double)])] = []
+  let drags : Array[(view::DragIs, Double, Double)] = []
+  let side = RecorderWindowSide::{
+    drag: fn(k : view::DragIs, dx : Double, dy : Double) { drags.push((k, dx, dy)) },
+    card: fn(w : Double, h : Double, menu : Bool, laid : Option[(Double, Double)]) { told.push((w, h, menu, laid)) },
+    lies: fn() { view::Lies::Middle },
+  }
+  let t = ui::Tester::tree(fn(root : view::View) { meeting_recorder_window(root, m, side) }, w=480.0, h=420.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(300.0)
+  debug_assert(told.length() == 0, "nothing to show: nothing told")
+
+  // (a meeting offered: the card asks, and its size is told)
+  rw_meet(m, comma_app_state::MeetingEvent::MeetingFound("Zoom"))
+  t.run_for(400.0)
+  debug_assert(rw_drawn(t, msg("ui_meeting_recorder_detected_title")), "the window asks")
+  match rw_last(told) {
+    Some((w, h, menu, _)) => debug_assert(w >= comma_tokens::meeting_recorder_width - 0.5 && w <= comma_tokens::meeting_recorder_detected_max_width + 0.5 && h > 0.0 && !menu, "offer's size told: \{w} x \{h}")
+    None => debug_assert(false, "offer's size told")
+  }
+
+  // (pressed on the card's mark and moved: the window told how far from the press, each step)
+  match t.query(view::Role::Group, label=msg("ui_meeting_recorder_label")) {
+    Some(s) => {
+      let x = s.rect.0 + comma_tokens::space_xl + 6.0
+      let y = s.rect.1 + s.rect.3 / 2.0
+      t.drag(x, y, x + 20.0, y + 10.0)
+      t.run_for(100.0)
+    }
+    None => debug_assert(false, "the card is there")
+  }
+  debug_assert(drags.length() >= 3, "a press, moves and a release: \{drags.length()}")
+  debug_assert(drags[0].0 == view::DragIs::Down, "first the press")
+  let moved : Array[(view::DragIs, Double, Double)] = []
+  for d in drags {
+    if d.0 == view::DragIs::Moved {
+      moved.push(d)
+    }
+  }
+  match rw_last(moved) {
+    Some((_, dx, dy)) => debug_assert((dx - 20.0).abs() < 0.5 && (dy - 10.0).abs() < 0.5, "moved by the pointer's way from the press: \{dx}, \{dy}")
+    None => debug_assert(false, "moves told")
+  }
+  debug_assert(match rw_last(drags) { Some((view::DragIs::Up, _, _)) | Some((view::DragIs::Off, _, _)) => true; _ => false }, "then the release")
+
+  // (hidden in settings, a recording is not in the window)
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("meetingHideRecorder", "true"))))
+  rw_meet(m, comma_app_state::MeetingEvent::StartManual(10000L))
+  t.run_for(400.0)
+  debug_assert(t.query(view::Role::Group, label=msg("ui_meeting_recorder_label")) is None, "hidden in settings: no card while it records")
+
+  // (shown: its expanded size told while the pointer is away and it is collapsed)
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("meetingHideRecorder", "false"))))
+  t.move_to(5.0, 5.0)
+  t.run_for(600.0)
+  let full_h = comma_tokens::space_lg * 2.0 + comma_tokens::space_4xl
+  match rw_last(told) {
+    Some((w, h, _, _)) => debug_assert((w - comma_tokens::meeting_recorder_width).abs() < 0.5 && (h - full_h).abs() < 0.5, "recording's expanded size told: \{w} x \{h}")
+    None => debug_assert(false, "recording's size told")
+  }
+
+  // (a menu of it open: told)
+  match t.query(view::Role::Group, label=msg("ui_meeting_recorder_label")) {
+    Some(s) => {
+      t.move_to(s.rect.0 + s.rect.2 / 2.0, s.rect.1 + s.rect.3 / 2.0)
+      t.run_for(300.0)
+    }
+    None => debug_assert(false, "the recording's card is there")
+  }
+  t.click(view::Role::Button, label=msg("ui_meeting_recorder_stop_options"))
+  t.run_for(300.0)
+  // (and once laid, its size: the Discard menu's one row, its width tw(44))
+  match rw_last(told) {
+    Some((_, _, true, Some((mw, mh)))) => debug_assert((mw - comma_ui::tw(44.0)).abs() < 0.5 && mh > 0.0 && mh < 80.0, "the open menu's size told: \{mw} x \{mh}")
+    _ => debug_assert(false, "the open menu and its size told")
+  }
+  // (closed: no menu told)
+  t.key(ui::key_escape)
+  t.run_for(400.0)
+  debug_assert(match rw_last(told) { Some((_, _, false, None)) => true; _ => false }, "the closed menu told")
+  // (the microphone's menu with many devices: its rows held at 224 high in the window whatever room it has)
+  let devs : Array[String] = []
+  for i in 0..<20 {
+    devs.push("Microphone \{i}")
+  }
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::MeetingDevices(devs, ""))))
+  match t.query(view::Role::Group, label=msg("ui_meeting_recorder_label")) {
+    Some(s) => {
+      t.move_to(s.rect.0 + s.rect.2 / 2.0, s.rect.1 + s.rect.3 / 2.0)
+      t.run_for(300.0)
+    }
+    None => ()
+  }
+  t.click(view::Role::Button, label=msg("ui_meeting_recorder_choose_microphone"))
+  t.run_for(400.0)
+  match rw_last(told) {
+    Some((_, _, true, Some((_, mh)))) => debug_assert((mh - (224.0 + comma_tokens::space_sm * 2.0)).abs() < 0.5, "a long menu held: \{mh}")
+    _ => debug_assert(false, "the long menu's size told")
+  }
+  t.dispose()
+}

@@ -1276,7 +1276,7 @@ defmodule SalixIM.RouterConversationLogTest do
     SystemsRuntime.put_env(
       :salix_im,
       :telegram_api_base_url,
-      SalixIM.TestSupport.BanditServer.serve!(TelegramPhotoAPI)
+      SalixIM.TestSupport.BanditServer.serve_shared_plug!(TelegramPhotoAPI)
     )
 
     on_exit(fn ->

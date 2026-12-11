@@ -25,7 +25,10 @@ defmodule Comma.AnalyticsTestSupport do
     server =
       start_supervised!(
         {Bandit,
-         plug: {Collector, owner: SystemsRuntime.Proc.self()}, port: 0, startup_log: false}
+         plug: {Collector, owner: SystemsRuntime.Proc.self()},
+         port: 0,
+         startup_log: false,
+         thousand_island_options: [num_acceptors: 2]}
       )
 
     {:ok, {_address, port}} = ThousandIsland.listener_info(server)

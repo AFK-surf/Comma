@@ -1,0 +1,157 @@
+// The native host's clock (`NetHost::serve` runs it on its own thread): the core's timers (`Effect::SetTimer`, a due
+// time on the wall clock in ms, and `CancelTimer`), each said as `NetEvent::Timer` once due. It never runs on a fixed
+// tick: with no timer set it sleeps until an op comes (`ClockOp`, which also ends any sleep at once), and with timers
+// set it sleeps until the nearest is due, at most `CLOCK_MAX_SLEEP_MS` at a time.
+//
+// Due is judged on the wall clock, as the core set it (its `now` is the wall clock's): a device that slept wakes with
+// the timeouts and reconnects it had set due at once, as they should be. The sleep itself is a relative wait
+// (`Channel::recv_timeout`, the runtime's condition variable), and a relative wait does not end when the wall clock
+// jumps. So it lasts at most a second, then the wall clock is read again: a jump forward (a wake from sleep, the time
+// set ahead) fires what is now due within a second, each timer once; a jump back makes a timer wait longer by as much,
+// as the wall clock says, and the clock still looks once a second. That costs at most one wake a second while a timer
+// is set, and none while none is.
+
+///|
+/// The longest one sleep of the clock lasts while a timer is set: how soon a jump of the wall clock is noticed.
+pub let CLOCK_MAX_SLEEP_MS : Int64 = 1000L
+
+///|
+/// What the clock is told: a timer set (its id, its due time on the wall clock in ms; one set again is moved), one
+/// cancelled, or the end (`NetHost::shut`).
+pub enum ClockOp {
+  Set(Int, Int64)
+  Cancel(Int)
+  Stop
+}
+
+///|
+/// The timers the clock holds, apart from its thread: what each look does, for any clock.
+pub struct ClockTimers {
+  // (id, due), in due order, ties in the order set.
+  due : Array[(Int, Int64)]
+}
+
+pub fn ClockTimers::new() -> ClockTimers {
+  ClockTimers::{ due: [] }
+}
+
+///|
+/// Takes `op` in: false for `Stop`.
+pub fn ClockTimers::apply(self : ClockTimers, op : ClockOp) -> Bool {
+  match op {
+    ClockOp::Stop => false
+    ClockOp::Cancel(id) => {
+      self.drop(id)
+      true
+    }
+    ClockOp::Set(id, at) => {
+      self.drop(id)
+      let mut i = self.due.length()
+      while i > 0 && self.due[i - 1].1 > at {
+        i = i - 1
+      }
+      self.due.insert(i, (id, at))
+      true
+    }
+  }
+}
+
+fn ClockTimers::drop(self : ClockTimers, id : Int) -> Unit {
+  let keep : Array[(Int, Int64)] = []
+  for t in self.due {
+    if t.0 != id {
+      keep.push(t)
+    }
+  }
+  self.due.clear()
+  for t in keep {
+    self.due.push(t)
+  }
+}
+
+///|
+/// The timers due at `now` (wall clock, ms), in due order: taken out, so each is said once.
+pub fn ClockTimers::take_due(self : ClockTimers, now : Int64) -> Array[Int] {
+  let fire : Array[Int] = []
+  let mut n = 0
+  while n < self.due.length() && self.due[n].1 <= now {
+    fire.push(self.due[n].0)
+    n = n + 1
+  }
+  if n > 0 {
+    let keep : Array[(Int, Int64)] = []
+    for i in n..<self.due.length() {
+      keep.push(self.due[i])
+    }
+    self.due.clear()
+    for t in keep {
+      self.due.push(t)
+    }
+  }
+  fire
+}
+
+///|
+/// How long the clock may sleep at `now` (wall clock, ms) before the next timer is due: -1 when none is set, 0 when one
+/// is due already.
+pub fn ClockTimers::wait_ms(self : ClockTimers, now : Int64) -> Int64 {
+  if self.due.length() == 0 {
+    return -1L
+  }
+  let left = self.due[0].1 - now
+  if left < 0L { 0L } else { left }
+}
+
+///|
+/// How many timers are set.
+pub fn ClockTimers::count(self : ClockTimers) -> Int {
+  self.due.length()
+}
+
+///|
+/// The clock's thread: runs until `Stop` (or its inbox closes), saying each due timer to `events`. `wakes` counts its
+/// sleeps that ended; `ahead` is added to the system's wall clock it reads (ms: 0 in the app; a test moves it to jump
+/// the wall clock).
+pub fn run_clock(w : World, ops : Channel[ClockOp], events : Channel[NetEvent], wakes~ : AtomicInt = AtomicInt::new(0), ahead~ : AtomicInt = AtomicInt::new(0)) -> Unit {
+  let now = fn() -> Int64 { clock_now_ms(w) + ahead.load().to_int64() }
+  let t = ClockTimers::new()
+  let mut running = true
+  while running {
+    // What was sent meanwhile, then what is due, then a sleep until the next is due or an op comes.
+    let mut taking = true
+    while taking && running {
+      match ops.try_recv() {
+        Ok(Some(op)) => running = t.apply(op)
+        Ok(None) => running = false
+        Err(_) => taking = false
+      }
+    }
+    if !running {
+      break
+    }
+    for id in t.take_due(now()) {
+      events.send(NetEvent::Timer(id))
+    }
+    let wait = t.wait_ms(now())
+    if wait == 0L {
+      continue
+    }
+    let got = if wait < 0L {
+      match ops.recv() {
+        Some(op) => Some(op)
+        None => Some(ClockOp::Stop)
+      }
+    } else {
+      match ops.recv_timeout(if wait > CLOCK_MAX_SLEEP_MS { CLOCK_MAX_SLEEP_MS } else { wait }) {
+        Ok(Some(op)) => Some(op)
+        Ok(None) => Some(ClockOp::Stop)
+        Err(_) => None
+      }
+    }
+    let _ = wakes.fetch_add(1)
+    match got {
+      Some(op) => running = t.apply(op)
+      None => ()
+    }
+  }
+}

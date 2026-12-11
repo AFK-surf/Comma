@@ -15,7 +15,7 @@ defmodule SalixIM.Provider.Slack.MessageRead do
   alias SalixIM.Provider.Slack.{API, Permalink, SearchQuery, ThreadHistory}
   alias SalixIM.SlackMessageMirror
   alias SalixIM.SlackMessageMirror.Row
-  alias SalixIM.Triage.ClickHouseReader
+  alias SalixIM.SlackMessageMirror.Reader
   alias SalixStore.{SlackMirrorBackfillLedger, SlackMirrorOutbox}
 
   @max_limit 1_000
@@ -121,7 +121,7 @@ defmodule SalixIM.Provider.Slack.MessageRead do
   end
 
   defp mirror_page(kind, connect, channel, root_ts, opts) do
-    reader = ClickHouseReader.impl()
+    reader = Reader.impl()
 
     cond do
       not SlackMessageMirror.enabled?() ->
@@ -500,7 +500,7 @@ defmodule SalixIM.Provider.Slack.MessageRead do
   defp encode_search_cursor(_cursor, _sort_dir), do: ""
 
   defp mirror_search(connect, opts) do
-    reader = ClickHouseReader.impl()
+    reader = Reader.impl()
 
     cond do
       not SlackMessageMirror.enabled?() ->

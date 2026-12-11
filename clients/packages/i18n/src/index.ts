@@ -20,6 +20,7 @@ export {
   type CommaLocalePreference,
 } from "./locale";
 export { initializeCommaI18n } from "./runtime";
+export { spacedMessage } from "./spacing";
 export {
   normalizeTaskStatus,
   taskActivityLabel,

@@ -49,8 +49,10 @@ defmodule CommaWeb.ProactiveStationTask do
   # need or a failure older than this is no longer urgent.
   @recent_ms 7 * 24 * 60 * 60 * 1000
   # Unseen stops older than this belong in Routine, not as real-time Home
-  # notifications.
+  # notifications. Stops that arrived during night quiet hours keep a 14-hour
+  # recovery window so overnight stops deliver cleanly at 09:00 local.
   @handoff_max_age_ms 6 * 60 * 60 * 1000
+  @quiet_hours_handoff_max_age_ms 14 * 60 * 60 * 1000
   # When a connected still.fail station reports owner activity within this
   # window, ordinary `need` stops defer for `@presence_defer_ms`
   # anchored to `last_activity_at` so active in-app handling stays quiet.
@@ -196,6 +198,10 @@ defmodule CommaWeb.ProactiveStationTask do
 
       owner_active? = owner_active_in_stillfail?(owner_active_at, now)
       locale = Comma.Accounts.locale(owner)
+      timezone = owner_timezone(ctx.group_id, owner)
+
+      quiet_until_ms =
+        CommaWeb.ProactiveCheck.quiet_hours_until_ms(timezone, %{}, "agent", now)
 
       concerning =
         concerning(
@@ -207,7 +213,9 @@ defmodule CommaWeb.ProactiveStationTask do
           now,
           owner_active?,
           level,
-          matters
+          matters,
+          timezone,
+          quiet_until_ms
         )
 
       closes =
@@ -292,7 +300,9 @@ defmodule CommaWeb.ProactiveStationTask do
          now,
          owner_active?,
          level,
-         matters
+         matters,
+         timezone,
+         quiet_until_ms
        ) do
     group
     |> SalixStore.StationTaskIndex.list_group(@read_limit)
@@ -313,8 +323,10 @@ defmodule CommaWeb.ProactiveStationTask do
             track = track_of(matters[ref])
 
             case ProactiveKernel.step_station_stop(track, phase, at, since) do
-              {_next, {:present, obs_tuple, pool, urgency}} when at >= handoff_since ->
-                {defer_reason, defer_until} = deferral(pool, kind, at, now, owner_active?)
+              {_next, {:present, obs_tuple, pool, urgency}}
+              when at >= handoff_since ->
+                {defer_reason, defer_until} =
+                  deferral(pool, kind, at, now, owner_active?, quiet_until_ms)
 
                 [
                   {ref,
@@ -330,6 +342,42 @@ defmodule CommaWeb.ProactiveStationTask do
                      defer_until: defer_until
                    }}
                 ]
+
+              {_next, {:present, obs_tuple, pool, urgency}} ->
+                if overnight_deferred_stop?(timezone, at, now) do
+                  {defer_reason, defer_until} =
+                    deferral(pool, kind, at, now, owner_active?, quiet_until_ms)
+
+                  [
+                    {ref,
+                     %{
+                       row: row,
+                       kind: kind,
+                       card_kind: card_kind,
+                       pool: pool,
+                       observation: format_observation(obs_tuple),
+                       urgency: Atom.to_string(urgency),
+                       pending: is_nil(defer_until),
+                       defer_reason: defer_reason,
+                       defer_until: defer_until
+                     }}
+                  ]
+                else
+                  [
+                    {ref,
+                     %{
+                       row: row,
+                       kind: kind,
+                       card_kind: card_kind,
+                       pool: :ordinary,
+                       observation: observation_prefix(kind) <> ":" <> Integer.to_string(at),
+                       urgency: "normal",
+                       pending: false,
+                       defer_reason: nil,
+                       defer_until: nil
+                     }}
+                  ]
+                end
 
               {_next, _transition} ->
                 [
@@ -355,19 +403,47 @@ defmodule CommaWeb.ProactiveStationTask do
     |> Map.new()
   end
 
-  # Urgent interactive system cards never wait for presence deferral.
-  defp deferral(:code, _kind, _at, _now, _owner_active?), do: {nil, nil}
+  defp owner_timezone(group_id, owner) do
+    with {:ok, %{"id" => workspace_id}} <- Comma.Workspaces.get_by_group(group_id),
+         {:ok, %{timezone: timezone}} <-
+           Comma.Recommendations.get_runtime_profile(workspace_id, owner) do
+      timezone
+    else
+      _ -> nil
+    end
+  rescue
+    _ -> nil
+  end
 
-  defp deferral(_pool, "need", at, now, true)
+  defp overnight_deferred_stop?(timezone, at, now)
+       when is_binary(timezone) and is_integer(at) and is_integer(now) do
+    now - at <= @quiet_hours_handoff_max_age_ms and
+      case CommaWeb.ProactiveCheck.quiet_hours_until_ms(timezone, %{}, "agent", at) do
+        until_ms when is_integer(until_ms) -> until_ms <= now
+        _ -> false
+      end
+  end
+
+  defp overnight_deferred_stop?(_timezone, _at, _now), do: false
+
+  # Strict night quiet hours defer all station stops until 09:00 local.
+  defp deferral(_pool, _kind, _at, _now, _owner_active?, quiet_until_ms)
+       when is_integer(quiet_until_ms),
+       do: {"quiet_hours", quiet_until_ms}
+
+  # Urgent interactive system cards never wait for presence deferral.
+  defp deferral(:code, _kind, _at, _now, _owner_active?, _quiet_until_ms), do: {nil, nil}
+
+  defp deferral(_pool, "need", at, now, true, _quiet_until_ms)
        when is_integer(at) and at > now - @presence_defer_ms and
               at <= now + @max_clock_skew_ms do
     {"presence_defer", at + @presence_defer_ms}
   end
 
-  defp deferral(_pool, _kind, _at, _now, _owner_active?), do: {nil, nil}
+  defp deferral(_pool, _kind, _at, _now, _owner_active?, _quiet_until_ms), do: {nil, nil}
 
   defp schedule_deferred_rechecks(group_id, owner, concerning) do
-    for reason <- ~w(presence_defer) do
+    for reason <- ~w(presence_defer quiet_hours) do
       earliest =
         concerning
         |> Map.values()

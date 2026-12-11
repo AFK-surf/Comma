@@ -57,8 +57,9 @@ defmodule SalixIM.LarkRegistrationTest do
     test = SystemsRuntime.Proc.self()
 
     urls = %{
-      "feishu" => BanditServer.serve!(Accounts, %{test: test, brand: "feishu", polls: polls}),
-      "lark" => BanditServer.serve!(Accounts, %{test: test, brand: "lark", polls: polls})
+      "feishu" =>
+        BanditServer.serve_plug!(Accounts, %{test: test, brand: "feishu", polls: polls}),
+      "lark" => BanditServer.serve_plug!(Accounts, %{test: test, brand: "lark", polls: polls})
     }
 
     SystemsRuntime.put_env(:salix_im, :lark_registration_base_urls, urls)

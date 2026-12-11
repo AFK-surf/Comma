@@ -103,7 +103,7 @@ defmodule SalixAgent.ProviderFaultProxy do
             port: 0,
             ip: :loopback,
             startup_log: false,
-            thousand_island_options: [shutdown_timeout: 100]
+            thousand_island_options: [num_acceptors: 2, shutdown_timeout: 100]
           },
           id: {__MODULE__, :server, id}
         )

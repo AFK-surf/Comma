@@ -1,0 +1,77 @@
+// The host's half of the settings import (legacy_settings_take.pion) on real directories: what each read finds (there,
+// surely not there, cannot tell), that nothing is written anywhere and the Electron app's file is left as it was, and
+// the whole chain to the core. The Electron app's file is the one its AppPreferencesService wrote (comma_app_state
+// legacy_settings_test.pion, "no client settings (shell only)").
+
+import "comma_core"
+import "comma_net"
+import "comma_protocol"
+
+let lst_prefs : String = "{\n  \"airDropName\": null,\n  \"defaultsRevision\": 2,\n  \"keepAwakeWhenLidClosed\": false,\n  \"launchAtLogin\": false,\n  \"notchSideWidth\": 156,\n  \"notificationSound\": true,\n  \"notifyRouterMessages\": true,\n  \"quickChatEnabled\": true,\n  \"showInAirDrop\": true,\n  \"showInDock\": true,\n  \"showInMenuBar\": false,\n  \"showComputerUseInNotch\": true,\n  \"showInNotch\": true,\n  \"sideChatEnabled\": false,\n  \"systemNotifications\": true\n}\n"
+
+// (a fresh pair of directories: this app's, and the Electron app's)
+fn lst_dirs() -> (String, String) {
+  let root = "/tmp/comma-legacy-take-" + comma_net::os_random_i64().abs().to_string()
+  let _ = fs_mkdir_private(root)
+  let _ = fs_mkdir_private(root + "/pion")
+  let _ = fs_mkdir_private(root + "/electron")
+  (root + "/pion", root + "/electron")
+}
+
+fn lst_pref(h : comma_core::FakeHost, k : String) -> Option[String] {
+  for p in h.core.extra().prefs {
+    if p.0 == k {
+      return Some(p.1)
+    }
+  }
+  None
+}
+
+test "settings import: the Electron app's file read where it is, each launch the same, nothing written" {
+  let (pion, electron) = lst_dirs()
+  let _ = fs_write_atomic(electron + "/app-preferences.json", lst_prefs, mode_0600=true)
+  let got = match legacy_settings_take(legacy_profile_of(electron, ls_fs_kind), "/") {
+    Some(t) => t
+    None => abort("nothing read")
+  }
+  debug_assert(got.contains("[\"routerNotifications\",\"true\"]") && got.contains("\"valid\":true"), "the old app's choices")
+  debug_assert(legacy_settings_take(legacy_profile_of(electron, ls_fs_kind), "/") == Some(got), "the next launch reads the same")
+  debug_assert(ls_fs_read_text(electron + "/app-preferences.json") == Some(lst_prefs), "the old file as it was")
+  debug_assert(ls_fs_kind(pion + "/legacy-settings-import.json") == "none" && ls_fs_kind(pion + "/desktop-prefs.json") == "none", "no copy and no desktop file written")
+}
+
+test "settings import: no Electron app found: nothing this launch; one with no preferences file: nothing to add" {
+  let (_, electron) = lst_dirs()
+  debug_assert(legacy_settings_take(legacy_profile_of(electron + "-gone", ls_fs_kind), "/") is None, "no directory: nothing, tried again next launch")
+  // (a directory found through a missing HOME or APPDATA (`electron_user_data_dir`'s "."): not the Electron app's)
+  debug_assert(legacy_settings_take(legacy_profile_of("./Library/Application Support/@comma", ls_fs_kind), "/") is None && legacy_settings_take(legacy_profile_of(".\\AppData\\Roaming\\@comma", ls_fs_kind), "\\") is None, "relative: nothing")
+  debug_assert(legacy_absolute("C:\\Users\\lin\\AppData\\Roaming\\@comma") && legacy_absolute("/home/lin/.config/@comma") && !legacy_absolute("."), "absolute paths told apart")
+  debug_assert(legacy_settings_take(legacy_profile_of(electron, ls_fs_kind), "/") == Some("{\"valid\":false,\"prefs\":[],\"locale\":null}"), "no preferences file: every default, nothing to add")
+}
+
+test "settings import: the old file not readable: nothing this launch" {
+  let (_, electron) = lst_dirs()
+  let _ = fs_mkdir_private(electron + "/app-preferences.json")
+  debug_assert(legacy_settings_take(legacy_profile_of(electron, ls_fs_kind), "/") is None, "a directory where the file is: cannot tell")
+}
+
+// The whole chain: what the host reads handed to the core as its start entry (as main.pion does through
+// `NetApp::add_start_entry`), added once with its record; a later launch hands the file again and the core takes
+// nothing, even what the old file says differently now.
+test "settings import: the host's half and the core's, end to end" {
+  let (_, electron) = lst_dirs()
+  let _ = fs_write_atomic(electron + "/app-preferences.json", lst_prefs, mode_0600=true)
+  let h = comma_core::FakeHost::new(host_info(comma_protocol::CommaChannel::Staging, 7L))
+  h.store.set(comma_core::LEGACY_SETTINGS_ENTRY, legacy_settings_take(legacy_profile_of(electron, ls_fs_kind), "/").unwrap_or(""))
+  h.start()
+  debug_assert(lst_pref(h, "routerNotifications") == Some("true") && lst_pref(h, "showInDock") == Some("true") && lst_pref(h, "usageAnalyticsEnabled") == Some("true"), "the old app's choices taken")
+  debug_assert(lst_pref(h, comma_core::LEGACY_SETTINGS_DONE) == Some("true"), "recorded done")
+  let _ = fs_write_atomic(electron + "/app-preferences.json", lst_prefs.replace("\"showInDock\": true", "\"showInDock\": false"), mode_0600=true)
+  let n = comma_core::FakeHost::new(host_info(comma_protocol::CommaChannel::Staging, 7L))
+  for k in h.store.keys() {
+    n.store.set(k, h.store.get(k).unwrap_or(""))
+  }
+  n.store.set(comma_core::LEGACY_SETTINGS_ENTRY, legacy_settings_take(legacy_profile_of(electron, ls_fs_kind), "/").unwrap_or(""))
+  n.start()
+  debug_assert(lst_pref(n, "showInDock") == Some("true"), "a later launch takes nothing again")
+}

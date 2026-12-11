@@ -97,7 +97,12 @@ defmodule SalixWeb.OAuthFlowTest do
     bandit =
       start_supervised!(
         {Bandit,
-         plug: MockProvider, scheme: :http, ip: {127, 0, 0, 1}, port: 0, startup_log: false}
+         plug: MockProvider,
+         scheme: :http,
+         ip: {127, 0, 0, 1},
+         port: 0,
+         startup_log: false,
+         thousand_island_options: [num_acceptors: 2]}
       )
 
     {:ok, {_ip, port}} = ThousandIsland.listener_info(bandit)
@@ -176,7 +181,11 @@ defmodule SalixWeb.OAuthFlowTest do
   defp req_as(token, method, path, opts) do
     headers = [{"authorization", "Bearer " <> token}]
 
-    Req.request!([method: method, url: base() <> path, headers: headers, redirect: false] ++ opts)
+    SalixWeb.TestSupport.EndpointClient.request!(
+      method,
+      path,
+      [headers: headers, redirect: false] ++ opts
+    )
   end
 
   defp base, do: SalixWeb.Application.base_url()

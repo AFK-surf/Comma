@@ -788,6 +788,159 @@
       ]
     },
     {
+      "type": "timeseries",
+      "transparent": false,
+      "repeatDirection": "h",
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true,
+          "calcs": []
+        },
+        "tooltip": {
+          "mode": "single",
+          "sort": "asc"
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 12,
+            "showPoints": "never"
+          },
+          "unit": "percentunit",
+          "noValue": "No data"
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byFrameRefID",
+              "options": "A"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "short"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byFrameRefID",
+              "options": "C"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "short"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byFrameRefID",
+              "options": "D"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "short"
+              }
+            ]
+          }
+        ]
+      },
+      "id": 426,
+      "title": "Proactive T/R 7d acceptance rate",
+      "description": "Managed alert rule comma-stg-proactive-tr-accept-rate: 7d accepted / (accepted + dismissed + discarded) < 20% with decided >= 200. Lazy series: empty before Proactivity traffic arrives.",
+      "datasource": {
+        "type": "stackdriver",
+        "uid": "${gcm_datasource}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 45,
+        "w": 24,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "queryType": "promQL",
+          "aliasBy": "{{workload}} breach (<20%, n>=200)",
+          "datasource": {
+            "type": "stackdriver",
+            "uid": "${gcm_datasource}"
+          },
+          "timeSeriesList": {
+            "projectName": "",
+            "crossSeriesReducer": ""
+          },
+          "promQLQuery": {
+            "projectName": "${gcp_project}",
+            "expr": "((((((sum by (workload) (increase(comma_product_proactive_tr_outcomes_total{namespace=\"comma\",workload=\"comma\",outcome=\"accepted\"}[7d]))) or on(workload) (0 * (sum by (workload) (increase(comma_product_proactive_tr_outcomes_total{namespace=\"comma\",workload=\"comma\",outcome=~\"accepted|dismissed|discarded\"}[7d]))))) / (sum by (workload) (increase(comma_product_proactive_tr_outcomes_total{namespace=\"comma\",workload=\"comma\",outcome=~\"accepted|dismissed|discarded\"}[7d])))) < bool 0.2) and on(workload) ((sum by (workload) (increase(comma_product_proactive_tr_outcomes_total{namespace=\"comma\",workload=\"comma\",outcome=~\"accepted|dismissed|discarded\"}[7d]))) >= 200))) or on(workload) (0 * (sum by (workload) (increase(comma_product_proactive_tr_outcomes_total{namespace=\"comma\",workload=\"comma\",outcome=~\"accepted|dismissed|discarded\"}[7d]))))",
+            "step": "$__interval"
+          }
+        },
+        {
+          "refId": "B",
+          "queryType": "promQL",
+          "aliasBy": "{{workload}} 7d acceptance rate",
+          "datasource": {
+            "type": "stackdriver",
+            "uid": "${gcm_datasource}"
+          },
+          "timeSeriesList": {
+            "projectName": "",
+            "crossSeriesReducer": ""
+          },
+          "promQLQuery": {
+            "projectName": "${gcp_project}",
+            "expr": "((sum by (workload) (increase(comma_product_proactive_tr_outcomes_total{namespace=\"comma\",workload=\"comma\",outcome=\"accepted\"}[7d]))) or on(workload) (0 * (sum by (workload) (increase(comma_product_proactive_tr_outcomes_total{namespace=\"comma\",workload=\"comma\",outcome=~\"accepted|dismissed|discarded\"}[7d]))))) / (sum by (workload) (increase(comma_product_proactive_tr_outcomes_total{namespace=\"comma\",workload=\"comma\",outcome=~\"accepted|dismissed|discarded\"}[7d])))",
+            "step": "$__interval"
+          }
+        },
+        {
+          "refId": "C",
+          "queryType": "promQL",
+          "aliasBy": "{{workload}} 7d decided",
+          "datasource": {
+            "type": "stackdriver",
+            "uid": "${gcm_datasource}"
+          },
+          "timeSeriesList": {
+            "projectName": "",
+            "crossSeriesReducer": ""
+          },
+          "promQLQuery": {
+            "projectName": "${gcp_project}",
+            "expr": "sum by (workload) (increase(comma_product_proactive_tr_outcomes_total{namespace=\"comma\",workload=\"comma\",outcome=~\"accepted|dismissed|discarded\"}[7d]))",
+            "step": "$__interval"
+          }
+        },
+        {
+          "refId": "D",
+          "queryType": "promQL",
+          "aliasBy": "{{workload}} scrape up",
+          "datasource": {
+            "type": "stackdriver",
+            "uid": "${gcm_datasource}"
+          },
+          "timeSeriesList": {
+            "projectName": "",
+            "crossSeriesReducer": ""
+          },
+          "promQLQuery": {
+            "projectName": "${gcp_project}",
+            "expr": "up{namespace=\"comma\",workload=\"comma\"}",
+            "step": "$__interval"
+          }
+        }
+      ]
+    },
+    {
       "type": "text",
       "transparent": false,
       "repeatDirection": "h",
@@ -799,7 +952,7 @@
       "title": "Context",
       "gridPos": {
         "x": 0,
-        "y": 45,
+        "y": 53,
         "w": 24,
         "h": 4
       }

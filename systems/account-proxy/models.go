@@ -21,7 +21,7 @@ const (
 	maxModelPages         = 5
 	// The provider selects the Codex catalog by client version; older versions
 	// omit newer models. Inference keeps the SDK executor's own User-Agent.
-	codexDiscoveryClientVersion = "0.159.0"
+	codexDiscoveryClientVersion = "0.174.0"
 )
 
 type discoveredModel struct {

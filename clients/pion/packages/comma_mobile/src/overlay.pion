@@ -123,7 +123,7 @@ fn notice_title(n : comma_app_state::Notice) -> String {
 fn notice_icon(t : comma_app_state::NoticeTone) -> comma_icons::Icon {
   match t {
     comma_app_state::NoticeTone::NoticeDone => comma_icons::outlined_circle_check
-    comma_app_state::NoticeTone::NoticeFailed => comma_icons::outlined_exclamation_triangle
+    comma_app_state::NoticeTone::NoticeFailed | comma_app_state::NoticeTone::NoticeWarning => comma_icons::outlined_exclamation_triangle
     comma_app_state::NoticeTone::NoticeInfo => comma_icons::outlined_circle_info
   }
 }

@@ -206,7 +206,8 @@ defmodule SalixAgent.PrivacyCftPolicy do
   @doc "Whether `path` is `/org` or under it, after `.` and `..` are resolved."
   def org_path?(path), do: under?(path, @org_prefix)
 
-  defp skills_path?(path), do: under?(path, @skills_prefix)
+  @doc "Whether `path` is the skills mount or under it, after `.` and `..` are resolved."
+  def skills_path?(path), do: under?(path, @skills_prefix)
 
   defp under?(path, prefix) when is_binary(path) do
     if String.starts_with?(path, "/") and String.valid?(path) and

@@ -230,7 +230,11 @@ defmodule SalixIM.SlackBotIdentityBackfillTest do
     {first_key, _first} = seed_connect("group-a", "connect-1")
     {second_key, _second} = seed_connect("group-a", "connect-2")
     port = free_port()
-    start_supervised!({Bandit, plug: MockSlackAPI, port: port})
+
+    start_supervised!(
+      {Bandit, plug: MockSlackAPI, port: port, thousand_island_options: [num_acceptors: 2]}
+    )
+
     SystemsRuntime.put_env(:salix_im, :slack_api_base_url, "http://127.0.0.1:#{port}/api")
 
     error =

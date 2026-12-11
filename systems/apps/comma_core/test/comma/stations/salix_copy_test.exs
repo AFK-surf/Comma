@@ -13,7 +13,7 @@ defmodule Comma.Stations.SalixCopyTest do
     SalixStore.RepoTestSetup.ensure!()
 
     SalixRepo.query!(
-      "TRUNCATE salix_stations, salix_station_signing_keys, salix_station_revocations, salix_station_workspaces"
+      "WITH _k AS (DELETE FROM salix_station_signing_keys), _r AS (DELETE FROM salix_station_revocations), _w AS (DELETE FROM salix_station_workspaces) DELETE FROM salix_stations"
     )
 
     phase!(nil)

@@ -242,6 +242,8 @@ defmodule SalixIM.LineInbound do
 
   defp permanent?(reason) when reason in [:not_found, :duplicate, :already_delivered], do: true
   defp permanent?({:bad_request, _message}), do: true
+  # Taken and dropped on purpose (a paused AI colleague's intake).
+  defp permanent?({:ignored, _reason}), do: true
   defp permanent?(_reason), do: false
 
   defp text(value) when is_binary(value), do: value

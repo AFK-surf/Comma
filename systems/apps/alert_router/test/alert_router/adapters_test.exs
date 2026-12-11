@@ -58,6 +58,19 @@ defmodule AlertRouter.AdaptersTest do
     refute Map.has_key?(without.evidence_values, "scope")
   end
 
+  test "a model-not-found alert card names the model and route that answered" do
+    payload =
+      gcp_payload()
+      |> put_in(["incident", "metric"], %{
+        "labels" => %{"model" => "gemini-3.8-flash", "provider" => "codex", "funding" => "tenant"}
+      })
+
+    assert {:ok, event} = GCPMonitoring.normalize(payload)
+
+    assert event.evidence_values["scope"] ==
+             "provider=codex model=gemini-3.8-flash funding=tenant"
+  end
+
   test "the retired External Session P0 policy fails closed" do
     labels = %{
       "comma_policy_id" => "external_session_runtime_failed",

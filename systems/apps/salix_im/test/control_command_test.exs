@@ -36,9 +36,47 @@ defmodule SalixIM.ControlCommandTest do
           req = %{method: method, params: URI.decode_query(raw)}
           Agent.update(__MODULE__, &[req | &1])
 
+          # A slash command or audience gate reads channel/members/users first.
+          params = Map.merge(URI.decode_query(conn.query_string), req.params)
+
+          body =
+            case method do
+              "conversations.info" ->
+                %{
+                  "ok" => true,
+                  "channel" => %{
+                    "id" => params["channel"] || "C1",
+                    "is_member" => true,
+                    "is_ext_shared" => false
+                  }
+                }
+
+              "conversations.members" ->
+                %{
+                  "ok" => true,
+                  "members" => ["U1", "U-human", "Ubot"],
+                  "response_metadata" => %{"next_cursor" => ""}
+                }
+
+              "users.info" ->
+                %{
+                  "ok" => true,
+                  "user" => %{
+                    "id" => params["user"] || "U-human",
+                    "team_id" => "T1",
+                    "is_restricted" => false,
+                    "is_ultra_restricted" => false,
+                    "is_stranger" => false
+                  }
+                }
+
+              _ ->
+                %{"ok" => true, "channel" => "C1", "ts" => "1.1"}
+            end
+
           conn
           |> put_resp_content_type("application/json")
-          |> send_resp(200, Jason.encode!(%{"ok" => true, "channel" => "C1", "ts" => "1.1"}))
+          |> send_resp(200, Jason.encode!(body))
 
         _ ->
           send_resp(conn, 404, "")
@@ -85,6 +123,13 @@ defmodule SalixIM.ControlCommandTest do
 
     def call(%{request_path: "/open-apis/bot/v3/info"} = conn, _opts) do
       json(conn, %{"code" => 0, "bot" => %{"open_id" => "ou_test_bot"}})
+    end
+
+    def call(%{method: "GET", request_path: "/open-apis/im/v1/chats/" <> chat_id} = conn, _opts) do
+      json(conn, %{
+        "code" => 0,
+        "data" => %{"chat_id" => chat_id, "external" => false, "chat_mode" => "p2p"}
+      })
     end
 
     def call(conn, _opts) do
@@ -471,6 +516,7 @@ defmodule SalixIM.ControlCommandTest do
         api: SystemsRuntime.get_env(:salix_im, :slack_api_base_url),
         agent_control: SystemsRuntime.get_env(:salix_im, :agent_control_mod),
         agent_workspace: SystemsRuntime.get_env(:salix_im, :agent_workspace_mod),
+        delivery: SystemsRuntime.get_env(:salix_im, :agent_delivery_mod),
         execution: SystemsRuntime.get_env(:salix_im, :control_command_execution)
       }
 
@@ -483,12 +529,19 @@ defmodule SalixIM.ControlCommandTest do
       start_supervised!(StubAgentWorkspace)
       SystemsRuntime.put_env(:salix_im, :agent_control_mod, StubAgentControl)
       SystemsRuntime.put_env(:salix_im, :agent_workspace_mod, StubAgentWorkspace)
+
+      SystemsRuntime.put_env(
+        :salix_im,
+        :agent_delivery_mod,
+        SalixIM.TestSupport.NoopAgentDelivery
+      )
+
       # Commands run on a Task in production so a compaction cannot outlast the
       # webhook ACK; the suite runs them inline so the reply is observable.
       SystemsRuntime.put_env(:salix_im, :control_command_execution, :sync)
 
-      port = BanditServer.start!(fn p -> {Bandit, plug: MockSlack, port: p} end)
-      SystemsRuntime.put_env(:salix_im, :slack_api_base_url, "http://127.0.0.1:#{port}/api")
+      slack_base = BanditServer.serve_shared_plug!(MockSlack)
+      SystemsRuntime.put_env(:salix_im, :slack_api_base_url, "#{slack_base}/api")
 
       on_exit(fn ->
         SalixAgent.TestSupport.stop_all_agents()
@@ -496,6 +549,7 @@ defmodule SalixIM.ControlCommandTest do
         restore(:salix_im, :slack_api_base_url, previous.api)
         restore(:salix_im, :agent_control_mod, previous.agent_control)
         restore(:salix_im, :agent_workspace_mod, previous.agent_workspace)
+        restore(:salix_im, :agent_delivery_mod, previous.delivery)
         restore(:salix_im, :control_command_execution, previous.execution)
       end)
 
@@ -894,7 +948,7 @@ defmodule SalixIM.ControlCommandTest do
   end
 
   describe "feishu ingress" do
-    setup [:ingress_setup, :feishu_connect]
+    setup [:ingress_setup, :noop_agent_delivery, :feishu_connect]
 
     # The regression that motivated this describe block: the inner dispatch
     # grew a `{:ok, :command}` clause and the outer one did not, so the command
@@ -995,12 +1049,373 @@ defmodule SalixIM.ControlCommandTest do
     end
   end
 
+  # A paused AI colleague (`SalixIM.Ports.CmftVoice.swarm_paused?/1`): the
+  # funnel takes a person's message and drops it; the product's own notices
+  # still reach the Router; a pause it cannot read is asked again. Only a
+  # Group marked an AI colleague's (`operator`) is asked at all.
+  defmodule PausedSwarm do
+    @moduledoc false
+    def triage_voice(_group_id), do: {:ok, :paused}
+
+    def swarm_paused?(group_id) do
+      SystemsRuntime.Proc.send(
+        SystemsRuntime.fetch_env!(:salix_im, :swarm_pause_test_owner),
+        {:asked, group_id}
+      )
+
+      {:ok, true}
+    end
+  end
+
+  defmodule UnreadablePause do
+    @moduledoc false
+    def triage_voice(_group_id), do: {:error, :cft_unavailable}
+    def swarm_paused?(_group_id), do: {:error, :cft_unavailable}
+  end
+
+  describe "a paused AI colleague" do
+    setup [:ingress_setup, :slack_connect]
+
+    setup ctx do
+      previous = SystemsRuntime.get_env(:salix_im, :cmft_voice_mod)
+      SystemsRuntime.put_env(:salix_im, :swarm_pause_test_owner, SystemsRuntime.Proc.self())
+
+      app_id = "cli_pause_#{SystemsRuntime.Proc.unique_integer([:positive])}"
+
+      FakeTenantAppStore.put(ctx.tenant, %{
+        "app_id" => app_id,
+        "app_secret" => "fs-secret",
+        "verification_token" => "verify-token"
+      })
+
+      now = SystemsClock.system_time(:millisecond)
+
+      {:ok, _} =
+        SalixStore.CasRecord.create(Keys.ctl_im_connect(ctx.group_id, "con_feishu"), %{
+          "tenant_id" => ctx.tenant,
+          "group_id" => ctx.group_id,
+          "connect_id" => "con_feishu",
+          "provider" => "feishu",
+          "app_id" => app_id,
+          "app_name" => "Paused",
+          "tenant_key" => "tk_cmd",
+          "inbound_agent_id" => ctx.agent_id,
+          "created_at" => now,
+          "updated_at" => now
+        })
+
+      on_exit(fn ->
+        restore(:salix_im, :cmft_voice_mod, previous)
+        SystemsRuntime.delete_env(:salix_im, :swarm_pause_test_owner)
+      end)
+
+      :ok
+    end
+
+    test "any other Swarm is not asked, and goes on when the pause cannot be read", ctx do
+      SystemsRuntime.put_env(:salix_im, :cmft_voice_mod, PausedSwarm)
+      assert {:ok, :queued} = send_person(ctx, "om_plain")
+      refute_received {:asked, _group_id}
+
+      SystemsRuntime.put_env(:salix_im, :cmft_voice_mod, UnreadablePause)
+      assert {:ok, :queued} = send_person(ctx, "om_plain_unreadable")
+    end
+
+    test "hears no person, still gets the product's notices, and is asked again when unreadable",
+         ctx do
+      mark_operator!(ctx)
+
+      notice = %{
+        "provider" => "comma",
+        "source_actor_type" => "provider_system",
+        "app_authored" => true,
+        "event_type" => "task_request_report"
+      }
+
+      SystemsRuntime.put_env(:salix_im, :cmft_voice_mod, PausedSwarm)
+      assert {:error, {:ignored, :swarm_paused}} = send_person(ctx, "om_paused")
+      assert_received {:asked, group_id}
+      assert group_id == ctx.group_id
+
+      assert {:ok, :queued} =
+               SalixIM.ProviderConnects.enqueue_group_router_im_provider_message(
+                 ctx.group_id,
+                 "A Task request was answered.",
+                 notice,
+                 "task-request-report:1:done"
+               )
+
+      SystemsRuntime.put_env(:salix_im, :cmft_voice_mod, UnreadablePause)
+      assert {:error, :swarm_pause_unavailable} = send_person(ctx, "om_unreadable")
+    end
+
+    test "a control command still runs, and an event in no one's name still reaches the Router",
+         ctx do
+      mark_operator!(ctx)
+      SystemsRuntime.put_env(:salix_im, :cmft_voice_mod, PausedSwarm)
+
+      assert {:ok, :command} =
+               SalixIM.ProviderConnects.enqueue_group_router_im_provider_message(
+                 ctx.group_id,
+                 "Slack message from U1 in C1:\nstatus",
+                 %{
+                   "provider" => "slack",
+                   "connect_id" => ctx.connect["connect_id"],
+                   "channel_id" => "C1",
+                   "user_id" => "U1"
+                 },
+                 "cmd-paused",
+                 command_text: "<salix-command>status</salix-command>"
+               )
+
+      assert [{:session_status, _agent, _session}] = StubAgentControl.calls()
+
+      channel_created = %{
+        "provider" => "slack",
+        "connect_id" => ctx.connect["connect_id"],
+        "channel_id" => "C2",
+        "event_type" => "channel_created"
+      }
+
+      assert {:ok, :queued} =
+               SalixIM.ProviderConnects.enqueue_group_router_im_provider_message(
+                 ctx.group_id,
+                 "A channel was made.",
+                 channel_created,
+                 "im_provider:slack:channel_created:C2"
+               )
+    end
+
+    test "each platform is answered as for any ignored event", ctx do
+      mark_operator!(ctx)
+      SystemsRuntime.put_env(:salix_im, :cmft_voice_mod, PausedSwarm)
+
+      # Slack: a mention.
+      event = Map.put(slack_mention_event(ctx), "text", "<@Ubot> hello")
+      assert {:error, :ignored} = slack_event(ctx, "Ev-paused", event)
+
+      # Telegram: a message.
+      connect = runtime_connect(ctx, "telegram", %{"bot_token" => "tg-token"})
+
+      update = %{
+        "update_id" => 4243,
+        "message" => %{
+          "message_id" => 8,
+          "text" => "hello",
+          "chat" => %{"id" => 99, "type" => "group"},
+          "from" => %{"id" => 5, "username" => "alice"}
+        }
+      }
+
+      # Telegram has no enterprise audience proof, so an operator Group rejects
+      # it as `:audience_unknown` before the pause check.
+      assert {:error, {:ignored, :audience_unknown}} =
+               SalixIM.ProviderHTTP.handle_telegram_update(connect, update)
+
+      assert StubAgentControl.calls() == []
+      SalixAgent.TestSupport.stop_all_agents()
+    end
+  end
+
+  describe "a paused AI colleague on Feishu" do
+    setup [:ingress_setup, :feishu_connect]
+
+    setup do
+      previous = SystemsRuntime.get_env(:salix_im, :cmft_voice_mod)
+      SystemsRuntime.put_env(:salix_im, :swarm_pause_test_owner, SystemsRuntime.Proc.self())
+      SystemsRuntime.put_env(:salix_im, :cmft_voice_mod, PausedSwarm)
+
+      on_exit(fn ->
+        restore(:salix_im, :cmft_voice_mod, previous)
+        SystemsRuntime.delete_env(:salix_im, :swarm_pause_test_owner)
+      end)
+
+      :ok
+    end
+
+    test "a private message is answered and dropped; a command still runs", ctx do
+      mark_operator!(ctx)
+      # The events route answers an ignored event 200 (`SalixWeb.Router`).
+      assert {:error, {:ignored, :swarm_paused}} = feishu_event(ctx, "evt-paused", "hello")
+      assert_received {:asked, _group_id}
+      refute_received {:diagnostic, %{event_type: "feishu.message.delivered"}}
+
+      assert {:ok, %{ok: true, status: "command"}} =
+               feishu_event(ctx, "evt-paused-cmd", "<salix-command>status</salix-command>")
+
+      assert [{:session_status, _agent, _session}] = StubAgentControl.calls()
+    end
+  end
+
+  defp person,
+    do: %{
+      "provider" => "feishu",
+      "connect_id" => "con_feishu",
+      "chat_id" => "oc_dm",
+      "chat_type" => "p2p",
+      "tenant_key" => "tk_cmd",
+      "sender_tenant_key" => "tk_cmd",
+      "sender_open_id" => "ou_lin",
+      "sender_type" => "user"
+    }
+
+  defp send_person(ctx, source_id),
+    do:
+      SalixIM.ProviderConnects.enqueue_group_router_im_provider_message(
+        ctx.group_id,
+        "Feishu message from Lin:\nhi",
+        person(),
+        source_id
+      )
+
+  defp mark_operator!(ctx) do
+    {:ok, _group} =
+      SalixStore.CasRecord.update(Keys.ctl_group(ctx.group_id), fn rec ->
+        Map.put(rec, "operator", true)
+      end)
+  end
+
+  # The same pause, through Slack's own callbacks: each is answered cleanly
+  # (no ingress error, no crash), a person's message reaches no Router turn,
+  # the product's notices still do, and a person's `<salix-command>` still
+  # runs.
+  describe "a paused AI colleague on Slack" do
+    setup [:ingress_setup, :slack_connect]
+
+    setup ctx do
+      previous = SystemsRuntime.get_env(:salix_im, :cmft_voice_mod)
+      SystemsRuntime.put_env(:salix_im, :swarm_pause_test_owner, SystemsRuntime.Proc.self())
+      SystemsRuntime.put_env(:salix_im, :cmft_voice_mod, PausedSwarm)
+      mark_operator!(ctx)
+
+      on_exit(fn ->
+        restore(:salix_im, :cmft_voice_mod, previous)
+        SystemsRuntime.delete_env(:salix_im, :swarm_pause_test_owner)
+      end)
+
+      :ok
+    end
+
+    test "a mention and a direct message are answered, counted clean, and reach no Router turn",
+         ctx do
+      mention = %{
+        "type" => "app_mention",
+        "user" => "U-human",
+        "text" => "<@Ubot> is the deploy done?",
+        "channel" => "C1",
+        "channel_type" => "channel",
+        "ts" => "1787021764.000100"
+      }
+
+      direct = %{
+        "type" => "message",
+        "user" => "U-human",
+        "text" => "is the deploy done?",
+        "channel" => "D1",
+        "channel_type" => "im",
+        "ts" => "1787021764.000200"
+      }
+
+      for {event_id, event} <- [{"Ev-paused-mention", mention}, {"Ev-paused-dm", direct}] do
+        result = slack_event(ctx, event_id, event)
+        assert clean_ingress?(result), "#{event_id}: #{inspect(result)}"
+
+        refute_router_message(
+          ctx.group_id,
+          "im_provider:slack:#{ctx.connect["connect_id"]}:#{event["channel"]}:#{event["ts"]}"
+        )
+      end
+    end
+
+    test "a slash command is answered as taken, not failed, and reaches no Router turn", ctx do
+      connect = slash_connect(ctx)
+      trigger_id = "trigger-paused-#{SystemsRuntime.Proc.unique_integer([:positive])}"
+
+      result =
+        slack_command(connect, %{
+          "api_app_id" => connect["app_id"],
+          "team_id" => "T1",
+          "channel_id" => "C1",
+          "user_id" => "U-human",
+          "command" => "/newgpttask",
+          "trigger_id" => trigger_id,
+          "text" => "fix the login page"
+        })
+
+      # Taken and dropped: the public route answers it without a 5xx.
+      assert SalixIM.ProviderHTTP.ingress_outcome(result) == "ignored", inspect(result)
+
+      refute_router_message(
+        ctx.group_id,
+        "im_provider:slack:#{connect["connect_id"]}:slash:#{trigger_id}"
+      )
+    end
+
+    test "the product's channel notices still reach the Router", ctx do
+      channel_created = %{
+        "type" => "channel_created",
+        "channel" => %{
+          "id" => "C-new",
+          "name" => "launch",
+          "created" => 1_787_042_100,
+          "creator" => "U-human"
+        }
+      }
+
+      bot_joined = %{
+        "type" => "member_joined_channel",
+        "user" => "Ubot",
+        "channel" => "C-joined",
+        "channel_type" => "C",
+        "inviter" => "U-human"
+      }
+
+      assert {:ok, :accepted} = slack_event(ctx, "Ev-paused-created", channel_created)
+      assert {:ok, :accepted} = slack_event(ctx, "Ev-paused-joined", bot_joined)
+
+      connect_id = ctx.connect["connect_id"]
+
+      assert router_message?(
+               ctx.group_id,
+               "im_provider:slack:#{connect_id}:channel_created:C-new:Ev-paused-created"
+             )
+
+      assert router_message?(
+               ctx.group_id,
+               "im_provider:slack:#{connect_id}:channel_joined:C-joined:Ev-paused-joined"
+             )
+    end
+
+    test "a person's command still runs; their next plain message is dropped", ctx do
+      assert clean_ingress?(slack_event(ctx, "Ev-paused-cmd", slack_mention_event(ctx)))
+      assert [{:session_status, _agent, _session}] = StubAgentControl.calls()
+      assert MockSlack.last_request("chat.postMessage").params["text"] =~ "claude-opus-5"
+
+      plain = %{
+        "type" => "app_mention",
+        "user" => "U-human",
+        "text" => "<@Ubot> thanks, and is the deploy done?",
+        "channel" => "C1",
+        "channel_type" => "channel",
+        "ts" => "1787021764.000901"
+      }
+
+      assert clean_ingress?(slack_event(ctx, "Ev-paused-plain", plain))
+      assert [{:session_status, _agent, _session}] = StubAgentControl.calls()
+
+      refute_router_message(
+        ctx.group_id,
+        "im_provider:slack:#{ctx.connect["connect_id"]}:C1:1787021764.000901"
+      )
+    end
+  end
+
   # Neither provider filters inbound for bot relevance, and Telegram's
   # `edited_message` mints a fresh `update_id`, so editing one old message into
   # a command would re-run it without limit. Both must stay non-granting until
   # such a gate exists.
   describe "providers that grant no command authority" do
-    setup [:ingress_setup]
+    setup [:ingress_setup, :noop_agent_delivery]
 
     test "telegram delivers a command as ordinary agent input", ctx do
       connect = runtime_connect(ctx, "telegram", %{"bot_token" => "tg-token"})
@@ -1065,6 +1480,11 @@ defmodule SalixIM.ControlCommandTest do
     rec
   end
 
+  defp noop_agent_delivery(_ctx) do
+    SystemsRuntime.put_env(:salix_im, :agent_delivery_mod, SalixIM.TestSupport.NoopAgentDelivery)
+    :ok
+  end
+
   defp ingress_setup(_ctx) do
     SalixAgent.TestSupport.stop_all_agents()
 
@@ -1076,7 +1496,8 @@ defmodule SalixIM.ControlCommandTest do
       sink: SystemsRuntime.get_env(:salix_im, :diagnostic_sink),
       agent_control: SystemsRuntime.get_env(:salix_im, :agent_control_mod),
       execution: SystemsRuntime.get_env(:salix_im, :control_command_execution),
-      delivery: SystemsRuntime.get_env(:salix_im, :agent_delivery_mod)
+      delivery: SystemsRuntime.get_env(:salix_im, :agent_delivery_mod),
+      llm: SystemsRuntime.get_env(:salix_agent, :llm)
     }
 
     SystemsRuntime.put_env(:salix_store, :s3_backend, SalixStore.S3.Fake)
@@ -1087,10 +1508,13 @@ defmodule SalixIM.ControlCommandTest do
     start_supervised!(StubAgentControl)
     start_supervised!(FakeTenantAppStore)
     start_supervised!(MockFeishuAPI)
+    start_supervised!(SalixAgent.LLM.Mock)
+    SalixAgent.LLM.Mock.script([])
     SystemsRuntime.put_env(:salix_im, :agent_control_mod, StubAgentControl)
     SystemsRuntime.put_env(:salix_im, :provider_app_store_mod, FakeTenantAppStore)
     SystemsRuntime.put_env(:salix_im, :control_command_execution, :sync)
     SystemsRuntime.put_env(:salix_im, :agent_delivery_mod, SalixIM.TestSupport.AgentDelivery)
+    SystemsRuntime.put_env(:salix_agent, :llm, SalixAgent.LLM.Mock)
 
     test_pid = SystemsRuntime.Proc.self()
 
@@ -1098,15 +1522,16 @@ defmodule SalixIM.ControlCommandTest do
       SystemsRuntime.Proc.send(test_pid, {:diagnostic, d})
     end)
 
-    slack_port = BanditServer.start!(fn p -> {Bandit, plug: MockSlack, port: p} end)
-    SystemsRuntime.put_env(:salix_im, :slack_api_base_url, "http://127.0.0.1:#{slack_port}/api")
+    slack_base = BanditServer.serve_shared_plug!(MockSlack)
+    SystemsRuntime.put_env(:salix_im, :slack_api_base_url, "#{slack_base}/api")
 
-    feishu_port = BanditServer.start!(fn p -> {Bandit, plug: MockFeishuAPI, port: p} end)
+    feishu_base = BanditServer.serve_shared_plug!(MockFeishuAPI)
+    SalixIM.Provider.Feishu.API.reset_token_cache()
 
     SystemsRuntime.put_env(
       :salix_im,
       :feishu_api_base_url,
-      "http://127.0.0.1:#{feishu_port}/open-apis"
+      "#{feishu_base}/open-apis"
     )
 
     on_exit(fn ->
@@ -1119,6 +1544,7 @@ defmodule SalixIM.ControlCommandTest do
       restore(:salix_im, :agent_control_mod, previous.agent_control)
       restore(:salix_im, :control_command_execution, previous.execution)
       restore(:salix_im, :agent_delivery_mod, previous.delivery)
+      restore(:salix_agent, :llm, previous.llm)
     end)
 
     tenant = SalixAgent.TestSupport.new_tenant_id()
@@ -1232,12 +1658,14 @@ defmodule SalixIM.ControlCommandTest do
         "event_id" => event_id,
         "event_type" => "im.message.receive_v1",
         "token" => "verify-token",
-        "app_id" => ctx.app_id
+        "app_id" => ctx.app_id,
+        "tenant_key" => "tk_cmd"
       },
       "event" => %{
         "sender" => %{
           "sender_id" => %{"open_id" => "ou_human"},
-          "sender_type" => Keyword.get(opts, :sender_type, "user")
+          "sender_type" => Keyword.get(opts, :sender_type, "user"),
+          "tenant_key" => "tk_cmd"
         },
         "message" => %{
           "message_id" => "om_" <> event_id,
@@ -1306,6 +1734,77 @@ defmodule SalixIM.ControlCommandTest do
       "user_id" => "U1",
       "event_type" => "app_mention"
     }
+  end
+
+  # Counted `ok` or `ignored` by the ingress metric, never an error.
+  defp clean_ingress?(result),
+    do: SalixIM.ProviderHTTP.ingress_outcome(result) in ["ok", "ignored"]
+
+  defp router_message?(group_id, source_id) do
+    case SalixIM.RouterConversationProjection.get_group_router_conversation(group_id) do
+      {:ok, conversation} ->
+        {:ok, messages} =
+          SalixIM.Conversations.list_group_conversation_messages(
+            group_id,
+            conversation["conversation_id"],
+            limit: 100
+          )
+
+        Enum.any?(messages, &(&1["source_message_id"] == source_id))
+
+      {:error, _reason} ->
+        false
+    end
+  end
+
+  # A second connect of the same Router with the Task commands registered,
+  # under an App ID of its own: a slash command finds its connect by App ID.
+  defp slash_connect(ctx) do
+    connect_id = "sl-slash"
+    app_id = "A-slash-#{SystemsRuntime.Proc.unique_integer([:positive])}"
+    now = SystemsClock.system_time(:millisecond)
+
+    {:ok, _} =
+      SalixStore.CasRecord.create(Keys.ctl_im_connect(ctx.group_id, connect_id), %{
+        "tenant_id" => ctx.tenant,
+        "group_id" => ctx.group_id,
+        "connect_id" => connect_id,
+        "provider" => "slack",
+        "app_id" => app_id,
+        "signing_secret" => ctx.signing_secret,
+        "workspace_id" => "T1",
+        "bot_user_id" => "Ubot",
+        "bot_token" => "xoxb-test",
+        "inbound_agent_id" => ctx.agent_id,
+        "oauth_completed_at" => 1,
+        "slack_commands" => %{
+          "app_id" => app_id,
+          "revision" => 1,
+          "commands" => SalixIM.SlackCommands.task_aliases(),
+          "status" => "configured"
+        },
+        "created_at" => now,
+        "updated_at" => now
+      })
+
+    {:ok, connect} = SalixStore.CasRecord.get(Keys.ctl_im_connect(ctx.group_id, connect_id))
+    Map.put(connect, "signing_secret", ctx.signing_secret)
+  end
+
+  defp slack_command(connect, params) do
+    raw = URI.encode_query(params)
+    timestamp = SystemsClock.system_time(:second)
+
+    mac =
+      :crypto.mac(:hmac, :sha256, connect["signing_secret"], "v0:#{timestamp}:#{raw}")
+      |> Base.encode16(case: :lower)
+
+    headers = [
+      {"x-slack-request-timestamp", Integer.to_string(timestamp)},
+      {"x-slack-signature", "v0=" <> mac}
+    ]
+
+    SalixIM.ProviderHTTP.handle_slack_command(params, headers, raw)
   end
 
   defp refute_router_message(group_id, source_id) do

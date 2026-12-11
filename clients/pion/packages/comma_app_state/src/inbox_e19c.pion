@@ -39,7 +39,7 @@ pub fn collab_everyone(c : CollabRow, self_id : String) -> Array[(String, String
     out.push((c.host, c.host_name, c.host_avatar))
   }
   for m in c.member_people {
-    if m.0 != self_id && m.0 != c.host {
+    if m.0 == "" || (m.0 != self_id && m.0 != c.host) {
       out.push(m)
     }
   }
@@ -60,11 +60,62 @@ pub struct ArrivalToast {
 }
 
 ///|
+/// What a task request's system notification opens with, followed by the request's id (`NoticeOpened`).
+pub let REQUEST_NOTICE : String = "request:"
+
+///|
+/// A task request that arrived, as its notification says it (message-notifications.ts `formatTaskRequestNotice`): its
+/// id, who sent it (their name, else email; "" neither: the host says an unknown person) and its words (the content
+/// trimmed, else the title, past 160 cut with "…").
+#derive(Eq, Debug)
+pub struct RequestArrival {
+  pub id : String
+  pub name : String
+  pub body : String
+}
+
+///|
+/// The requests that arrived since `seen` (TaskRequestInbox.tsx `useRequestArrivalToasts`,
+/// message-notifications.ts `createTaskRequestNotificationTracker`), and what to judge the next read against: in
+/// workspace `ws`, the waiting requests `now` lists (None not read; signing out forgets what was seen). A workspace's first
+/// read, another workspace's, raises none; a read not there yet keeps what was seen; a page more of older ones
+/// (`paged`) is taken as seen, never as arrived (the Electron Main's tracker notifies those: on purpose not followed).
+pub fn request_arrivals(seen : Option[(String, Array[String])], ws : String, now : Option[Array[IncomingRequestRow]], paged~ : Bool) -> (Option[(String, Array[String])], Array[IncomingRequestRow]) {
+  let before = match seen {
+    Some((w, ids)) if w == ws => Some(ids)
+    _ => None
+  }
+  let rows = match now {
+    Some(rs) => rs
+    None => return (match before { Some(ids) => Some((ws, ids)); None => None }, [])
+  }
+  let ids : Array[String] = []
+  let out : Array[IncomingRequestRow] = []
+  for r in rows {
+    if r.status != "pending" {
+      continue
+    }
+    ids.push(r.id)
+    match before {
+      Some(b) => if !paged && !b.contains(r.id) { out.push(r) }
+      None => ()
+    }
+  }
+  (Some((ws, ids)), out)
+}
+
+///|
+/// A request that arrived as its notification says it (`formatTaskRequestNotice`).
+pub fn request_arrival_of(r : IncomingRequestRow) -> RequestArrival {
+  let words = js_trim(r.content)
+  RequestArrival::{ id: r.id, name: if r.sender != "" { r.sender } else { r.email }, body: truncate_arrival_preview(if words != "" { words } else { r.title }, 160) }
+}
+
+///|
 /// Pure result of diffing two `SettingsFeed` snapshots for request/grant arrivals.
 #derive(Eq, Debug)
 pub struct ArrivalDiff {
   pub toasts : Array[ArrivalToast]
-  pub play_sound : Bool
   pub suppressed : Array[String]
 }
 
@@ -125,13 +176,15 @@ pub fn AppModel::inbox_badge_count(self : AppModel) -> Int {
 }
 
 ///|
-/// Trims `text` and cuts at `max_len` code units with a trailing ellipsis (TaskRequestInbox.tsx:480, 396).
+/// Trims `text` as JavaScript does (`String.prototype.trim`) and cuts at `max_len` UTF-16 code units with a trailing
+/// ellipsis (TaskRequestInbox.tsx:480, 396; message-notifications.ts `formatTaskRequestNotice`), never inside a
+/// character.
 pub fn truncate_arrival_preview(text : String, max_len : Int) -> String {
-  let t = text.trim(" \t\r\n").to_string()
-  if t.length() <= max_len {
+  let t = js_trim(text)
+  if utf16_len(t) <= max_len {
     t
   } else {
-    t.slice(0, max_len).to_string() + "…"
+    truncate_utf16(t, max_len) + "…"
   }
 }
 
@@ -153,47 +206,14 @@ pub fn sent_has_result(status : String, task_status : String) -> Bool {
 }
 
 ///|
-/// Pure diffing for in-app arrival toasts and request sound (`useRequestArrivalToasts`, TaskRequestInbox.tsx:237-541).
-/// First read of any list (`was.* == None`) raises nothing. Pagination backfills (`incoming_page_gen` change) suppress
-/// incoming-request arrival toasts and sound. Multiple arrivals in one snapshot each emit their own toast while the
-/// request sound plays at most once per batch.
-pub fn diff_request_arrivals(was : SettingsFeed, now : SettingsFeed, request_sound_on : Bool, suppressed~ : Array[String] = []) -> ArrivalDiff {
+/// Pure diffing for the in-app toasts of sent requests' results and people joined (`useRequestArrivalToasts`,
+/// TaskRequestInbox.tsx:237-541; requests that arrived are `request_arrivals`'). First read of any list (`was.* ==
+/// None`) raises nothing; none sounds.
+pub fn diff_request_arrivals(was : SettingsFeed, now : SettingsFeed, suppressed~ : Array[String] = []) -> ArrivalDiff {
   let toasts : Array[ArrivalToast] = []
-  let mut play_sound = false
   let next_suppressed : Array[String] = []
   for id in suppressed {
     next_suppressed.push(id)
-  }
-  // (a) New incoming pending requests: toast `task_requests_arrived` for each + optional request sound (once per batch).
-  // Skip when `incoming_page_gen` advanced (`MoreIncomingRequests` pagination append, TaskRequestInbox.tsx:250).
-  if now.incoming_page_gen == was.incoming_page_gen {
-    match (was.incoming_requests, now.incoming_requests) {
-      (Some(before), Some(after)) => {
-        for r in after {
-          let mut seen = false
-          for b in before {
-            if b.id == r.id {
-              seen = true
-              break
-            }
-          }
-          if r.status == "pending" && !seen {
-            let name = if r.sender != "" { r.sender } else { r.email }
-            toasts.push(ArrivalToast::{
-              said: "task_requests_arrived",
-              said_args: [("name", name)],
-              detail: truncate_arrival_preview(r.content, 160),
-              actions: [("task_requests_view", AppAction::Navigate(Route::InboxOpen(inbox_request_id(r.id))))],
-              key: "task-request:" + r.id,
-            })
-            if request_sound_on {
-              play_sound = true
-            }
-          }
-        }
-      }
-      _ => ()
-    }
   }
   // (b) Results of sent requests: diff `(status, task_status, reply)` (TaskRequestInbox.tsx:340-370):
   // - Historical backfill (`accepted:` -> terminal `task_status` with empty `reply`) is silent.
@@ -292,5 +312,5 @@ pub fn diff_request_arrivals(was : SettingsFeed, now : SettingsFeed, request_sou
     }
     _ => ()
   }
-  ArrivalDiff::{ toasts, play_sound, suppressed: next_suppressed }
+  ArrivalDiff::{ toasts, suppressed: next_suppressed }
 }

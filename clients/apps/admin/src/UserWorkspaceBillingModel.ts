@@ -57,8 +57,6 @@ export type Loaded<A> =
   | { readonly status: "error"; readonly message: string }
   | { readonly status: "ready"; readonly value: A };
 
-export type BillingWorkspace = NonNullable<AdminWorkspaceBilling["workspace"]>;
-
 /** The Workspace's section models, while the Workspace is shown. */
 export interface WorkspaceSections {
   /** Present when the Workspace is ready. */

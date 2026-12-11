@@ -583,6 +583,76 @@ fn exchange_via_inner(
   Err("keep-alive connection retry exhausted")
 }
 
+///|
+/// One exchange with `o` over a connection of its own to `address` (a number `web_pin_target` chose): TCP to that
+/// address and the TLS handshake naming `o.host` (its certificate checked against it) within `connect_timeout_ms`
+/// together (the handshake under the socket's active deadline, comma_tls `SockDeadline`), the request as
+/// written (its Host `o`'s), the answer read to its end or until `on_event` says stop, then closed. Never through a
+/// proxy, never from or into the pool, never plain http, never an unverified certificate.
+pub fn exchange_pinned(
+  w : World,
+  o : Origin,
+  address : String,
+  request : String,
+  intr : comma_tls::Interrupt,
+  connect_timeout_ms : Int,
+  on_event : (ResponseEvent) -> Bool,
+) -> Result[Unit, String] {
+  if o.scheme != "https" {
+    return Err("not https")
+  }
+  let deadline_us = clock_monotonic_us() + connect_timeout_ms.to_int64() * 1000L
+  let fd = comma_tls::plain_connect_timeout(w, address, o.port, connect_timeout_ms, intr)?
+  let left = ((deadline_us - clock_monotonic_us()) / 1000L).to_int()
+  if left <= 0 {
+    comma_tls::plain_close(w, fd, intr)
+    return Err("connect timed out")
+  }
+  let dl = comma_tls::SockDeadline::arm(fd, left)
+  let t = comma_tls::secure_over_with_deadline(w, fd, o.host, intr, dl)?
+  let c = Conn::Secure(t)
+  if dl.disarm() {
+    conn_close(w, c)
+    return Err("tls handshake timed out")
+  }
+  match conn_write(w, c, request) {
+    Ok(_) => ()
+    Err(e) => {
+      conn_close(w, c)
+      return Err(e)
+    }
+  }
+  let reader = ResponseReader::new()
+  while !intr.fired() {
+    let data = conn_read(w, c)
+    let events = match if data.length() == 0 { reader.close() } else { reader.feed(data) } {
+      Ok(evs) => evs
+      Err(e) => {
+        conn_close(w, c)
+        return Err(e)
+      }
+    }
+    for e in events {
+      if !on_event(e) {
+        conn_close(w, c)
+        return Ok(())
+      }
+      match e {
+        ResponseEvent::End => {
+          conn_close(w, c)
+          return Ok(())
+        }
+        _ => ()
+      }
+    }
+    if data.length() == 0 {
+      break
+    }
+  }
+  conn_close(w, c)
+  if intr.fired() { Err("cancelled") } else { Ok(()) }
+}
+
 // The platform TLS stack this build links (for diagnostics).
 pub fn tls_backend() -> String {
   comma_tls::secure_backend()

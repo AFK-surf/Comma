@@ -22,6 +22,27 @@ pub fn station_credential_body(device : String) -> json::Json {
   jobj([("device", jstr(device))])
 }
 
+/// Comma's client relay socket for a workspace's Group: a single-use ticket asked with the session (`relayPath`,
+/// `POST`, an empty body), and where that socket is (`relayTicketSchema`).
+pub fn station_relay_path(workspace : String) -> String {
+  "/v1/comma/workspaces/" + enc(workspace) + "/station-relay"
+}
+
+pub struct StationRelayTicket {
+  pub ticket : String
+  pub url : String
+}
+
+pub fn decode_station_relay_ticket(v : json::Json, path : String) -> Result[StationRelayTicket, DecodeError] {
+  let _ = obj_of(v, path)?
+  let ticket = req_str_bounded(v, "ticket", path, 1, 1024)?
+  let url = req_str_bounded(v, "url", path, 1, 2048)?
+  if !url.contains("://") {
+    return Err(DecodeError::new(path + ".url", "expected a URL"))
+  }
+  Ok(StationRelayTicket::{ ticket, url })
+}
+
 /// One link a station in one workspace: its own connection, its own credential (`stationLink`).
 pub fn station_link(workspace : String, station : String) -> String {
   station + "@" + workspace
@@ -313,4 +334,269 @@ pub fn station_run_efforts(runtime : String, model : String, efforts : Array[(St
   } else {
     ["low", "medium", "high", "xhigh", "max"]
   }
+}
+
+/// A station's event stream (`/events`), going on from the last event heard when there is one (`since`).
+pub fn station_events_path(since : String) -> String {
+  if since == "" {
+    "/events"
+  } else {
+    "/events?since=" + enc(since)
+  }
+}
+
+/// Whether a station's event stream went on from `since` (`RESUMED`): nothing it holds need be read again.
+pub fn station_resumed(headers : Array[(String, String)]) -> Bool {
+  for h in headers {
+    let n = ascii_lower(h.0)
+    if (n == "comma-station-resumed" || n == "stillfail-resumed") && h.1 == "1" {
+      return true
+    }
+  }
+  false
+}
+
+/// The most chat rows a station's `/chats` gives (`chatRowsSchema`).
+pub let STATION_CHAT_ROWS_MAX : Int = 5000
+
+///|
+/// One chat a member has on a station (`GET /chats` and `event: chat`, `chatRowSchema`): its id, session and thread,
+/// and the row as the station gave it (its title, agents, last message, card, …), kept and read back whole.
+pub struct StationChatRow {
+  pub id : String
+  pub session : String
+  pub thread : Option[Int64]
+  pub raw : json::Json
+}
+
+// The station API's schemas (station-api.ts), as zod parses them: a field of another kind fails the whole value; keys
+// the schema does not name are dropped; `nullable` is null when absent; a default fills what is absent; an optional
+// field absent stays absent.
+
+fn zs(v : Option[json::Json], max : Int) -> Option[json::Json] {
+  match v {
+    // (a limit counts UTF-16 code units, as JavaScript's `length` does: not bytes)
+    Some(json::Json::Str(s)) => if utf16_length(s) <= max { Some(json::Json::Str(s)) } else { None }
+    _ => None
+  }
+}
+
+fn znum(v : Option[json::Json]) -> Option[json::Json] {
+  match v {
+    Some(json::Json::Int(n)) => Some(json::Json::Int(n))
+    Some(json::Json::Float(f)) => Some(json::Json::Float(f))
+    _ => None
+  }
+}
+
+/// An integer (`z.number().int()`): by its value, within what JavaScript holds exactly.
+fn zint(v : Option[json::Json]) -> Option[json::Json] {
+  match v {
+    Some(json::Json::Int(n)) => if n >= -9007199254740991L && n <= 9007199254740991L { Some(json::Json::Int(n)) } else { None }
+    Some(json::Json::Float(f)) => if f.floor() == f && f >= -9007199254740991.0 && f <= 9007199254740991.0 { Some(json::Json::Int(f.to_int64())) } else { None }
+    _ => None
+  }
+}
+
+fn zbool(v : Option[json::Json]) -> Option[json::Json] {
+  match v {
+    Some(json::Json::Bool(b)) => Some(json::Json::Bool(b))
+    _ => None
+  }
+}
+
+/// `nullable(schema)`: null when absent or null, else the schema's.
+fn znull(v : Option[json::Json], inner : (Option[json::Json]) -> Option[json::Json]) -> Option[json::Json] {
+  match v {
+    None | Some(json::Json::Null) => Some(json::Json::Null)
+    x => inner(x)
+  }
+}
+
+/// A field into `out`: required (`inner` of it), or, `optional`, left out when absent.
+fn zfield(out : Array[(String, json::Json)], v : json::Json, key : String, inner : (Option[json::Json]) -> Option[json::Json], optional~ : Bool = false) -> Bool {
+  let x = v.get(key)
+  if optional && x is None {
+    return true
+  }
+  match inner(x) {
+    Some(y) => {
+      out.push((key, y))
+      true
+    }
+    None => false
+  }
+}
+
+/// An array (absent: `dflt` when given), each item `inner`, at most `max`.
+fn zarray(v : Option[json::Json], max : Int, inner : (Option[json::Json]) -> Option[json::Json], dflt~ : Bool = false) -> Option[json::Json] {
+  match v {
+    None => if dflt { Some(json::Json::Array([])) } else { None }
+    Some(json::Json::Array(xs)) => {
+      if xs.length() > max {
+        return None
+      }
+      let out : Array[json::Json] = []
+      for x in xs {
+        out.push(inner(Some(x))?)
+      }
+      Some(json::Json::Array(out))
+    }
+    _ => None
+  }
+}
+
+fn zobj(v : Option[json::Json]) -> Option[json::Json] {
+  match v {
+    Some(json::Json::Object(_)) => v
+    _ => None
+  }
+}
+
+fn zname(v : Option[json::Json]) -> Option[json::Json] {
+  zs(v, 4096)
+}
+
+fn ztext(v : Option[json::Json]) -> Option[json::Json] {
+  zs(v, 100000)
+}
+
+fn zmessage(v : Option[json::Json]) -> Option[json::Json] {
+  let o = zobj(v)?
+  let out : Array[(String, json::Json)] = []
+  let ok = zfield(out, o, "seq", zint) && zfield(out, o, "ts", fn(x) { znull(x, fn(y) { zs(y, 256) }) }) &&
+    zfield(out, o, "authorKind", fn(x) { zs(x, 64) }) && zfield(out, o, "author", zname) &&
+    zfield(out, o, "authorName", fn(x) { znull(x, zname) }) && zfield(out, o, "text", fn(x) { znull(x, ztext) }) &&
+    zfield(out, o, "createdAt", fn(x) { if x is None { Some(json::Json::Int(0L)) } else { znum(x) } })
+  if ok { Some(json::Json::obj(out)) } else { None }
+}
+
+fn zoptions(v : Option[json::Json]) -> Option[json::Json] {
+  zarray(v, 50, fn(x) {
+    let o = zobj(x)?
+    let out : Array[(String, json::Json)] = []
+    let ok = zfield(out, o, "label", zname) && zfield(out, o, "detail", zname, optional=true) &&
+      zfield(out, o, "recommended", zbool, optional=true) && zfield(out, o, "action", fn(y) { zs(y, 64) }, optional=true)
+    if ok { Some(json::Json::obj(out)) } else { None }
+  })
+}
+
+fn zcard(v : Option[json::Json]) -> Option[json::Json] {
+  let o = zobj(v)?
+  let out : Array[(String, json::Json)] = []
+  let ok = zfield(out, o, "type", fn(x) { zs(x, 64) }) && zfield(out, o, "options", zoptions, optional=true) &&
+    zfield(out, o, "placeholder", zname, optional=true) && zfield(out, o, "assignee", zname, optional=true)
+  if ok { Some(json::Json::obj(out)) } else { None }
+}
+
+/// `askedSchema`, with `extra` (the card's own field) when given.
+fn zasked(v : Option[json::Json], extra : (Array[(String, json::Json)], json::Json) -> Bool) -> Option[json::Json] {
+  let o = zobj(v)?
+  let out : Array[(String, json::Json)] = []
+  let ok = zfield(out, o, "seq", zint) && zfield(out, o, "message", zmessage) &&
+    zfield(out, o, "before", fn(x) { zarray(x, 10, zmessage, dflt=true) }) && zfield(out, o, "dismissed", zbool, optional=true) &&
+    extra(out, o)
+  if ok { Some(json::Json::obj(out)) } else { None }
+}
+
+fn zturn(v : Option[json::Json]) -> Option[json::Json] {
+  let o = zobj(v)?
+  let out : Array[(String, json::Json)] = []
+  let ok = zfield(out, o, "outcome", fn(x) { znull(x, fn(y) { zs(y, 256) }) }) &&
+    zfield(out, o, "ending", fn(x) { zs(x, 64) }, optional=true) && zfield(out, o, "declared", fn(x) { znull(x, fn(y) { zs(y, 64) }) }) &&
+    zfield(out, o, "need", fn(x) { znull(x, zname) }, optional=true) && zfield(out, o, "waitFor", fn(x) { znull(x, zname) }, optional=true) &&
+    zfield(out, o, "detail", fn(x) { znull(x, ztext) }) && zfield(out, o, "endedAt", fn(x) { znull(x, znum) })
+  if ok { Some(json::Json::obj(out)) } else { None }
+}
+
+fn zagent(v : Option[json::Json]) -> Option[json::Json] {
+  let o = zobj(v)?
+  let out : Array[(String, json::Json)] = []
+  let ok = zfield(out, o, "key", zname) && zfield(out, o, "runtime", fn(x) { znull(x, zname) }) &&
+    zfield(out, o, "model", fn(x) { znull(x, zname) }) && zfield(out, o, "effort", fn(x) { znull(x, zname) }) &&
+    zfield(out, o, "process", fn(x) { znull(x, zname) }) &&
+    zfield(out, o, "pending", fn(x) { if x is None { Some(json::Json::Int(0L)) } else { zint(x) } }) &&
+    zfield(out, o, "lastTurn", fn(x) { znull(x, zturn) }) && zfield(out, o, "watch", fn(x) { x }, optional=true)
+  if ok { Some(json::Json::obj(out)) } else { None }
+}
+
+fn zruns_on(v : Option[json::Json]) -> Option[json::Json] {
+  let o = zobj(v)?
+  let out : Array[(String, json::Json)] = []
+  let ok = zfield(out, o, "station", fn(x) { match zs(x, 256) { Some(json::Json::Str(s)) => if s == "" { None } else { Some(json::Json::Str(s)) }; _ => None } }) &&
+    zfield(out, o, "session", fn(x) { znull(x, fn(y) { zs(y, 256) }) }) && zfield(out, o, "runtime", fn(x) { znull(x, fn(y) { zs(y, 64) }) }) &&
+    zfield(out, o, "model", fn(x) { znull(x, fn(y) { zs(y, 256) }) })
+  if ok { Some(json::Json::obj(out)) } else { None }
+}
+
+/// A chat row as `chatRowSchema` gives it (keys it does not name dropped, its defaults filled), or None.
+fn zchat_row(v : Option[json::Json]) -> Option[json::Json] {
+  let o = zobj(v)?
+  let out : Array[(String, json::Json)] = []
+  let none_extra = fn(_out : Array[(String, json::Json)], _o : json::Json) -> Bool { true }
+  let ok = zfield(out, o, "id", zname) && zfield(out, o, "session", zname) && zfield(out, o, "thread", fn(x) { znull(x, zint) }) &&
+    zfield(out, o, "title", fn(x) { znull(x, zname) }) && zfield(out, o, "agents", fn(x) { zarray(x, 50, zagent, dflt=true) }) &&
+    zfield(out, o, "last", fn(x) {
+      znull(x, fn(y) {
+        let l = zobj(y)?
+        let lo : Array[(String, json::Json)] = []
+        if zfield(lo, l, "seq", zint) && zfield(lo, l, "text", fn(t) { znull(t, ztext) }) && zfield(lo, l, "createdAt", znum) { Some(json::Json::obj(lo)) } else { None }
+      })
+    }) &&
+    zfield(out, o, "unread", fn(x) { if x is None { Some(json::Json::Bool(false)) } else { zbool(x) } }) &&
+    zfield(out, o, "lastActiveAt", fn(x) { if x is None { Some(json::Json::Int(0L)) } else { znum(x) } }) &&
+    zfield(out, o, "creator", fn(x) {
+      znull(x, fn(y) {
+        let c = zobj(y)?
+        let co : Array[(String, json::Json)] = []
+        if zfield(co, c, "id", fn(t) { znull(t, zname) }) && zfield(co, c, "email", fn(t) { znull(t, zname) }) && zfield(co, c, "name", fn(t) { znull(t, zname) }) { Some(json::Json::obj(co)) } else { None }
+      })
+    }, optional=true) &&
+    zfield(out, o, "card", fn(x) { znull(x, fn(y) { zasked(y, fn(ao, a) { zfield(ao, a, "card", zcard) }) }) }, optional=true) &&
+    zfield(out, o, "decision", fn(x) { znull(x, fn(y) { zasked(y, fn(ao, a) { zfield(ao, a, "options", zoptions, optional=true) }) }) }, optional=true) &&
+    zfield(out, o, "need", fn(x) { znull(x, fn(y) { zasked(y, none_extra) }) }, optional=true) &&
+    zfield(out, o, "pinned", fn(x) { znull(x, znum) }, optional=true) &&
+    zfield(out, o, "archiveReminderDismissed", zbool, optional=true) && zfield(out, o, "archiveRecommended", zbool, optional=true) &&
+    zfield(out, o, "archiveReviewed", zbool, optional=true) && zfield(out, o, "runsOn", zruns_on, optional=true)
+  if ok { Some(json::Json::obj(out)) } else { None }
+}
+
+///|
+/// One chat row (`event: chat`, `chatRowSchema`), as the schema gives it; None when it is not one (the event is ignored).
+pub fn decode_station_chat_row(v : json::Json) -> Option[StationChatRow] {
+  let row = zchat_row(Some(v))?
+  let id = row.get_str("id").unwrap_or("")
+  let session = row.get_str("session").unwrap_or("")
+  let thread = match row.get("thread") {
+    Some(json::Json::Int(n)) => Some(n)
+    _ => None
+  }
+  Some(StationChatRow::{ id, session, thread, raw: row })
+}
+
+///|
+/// A station's chats (`GET /chats`), or None when any is not a chat row or there are too many: as a whole, or not.
+pub fn decode_station_chat_rows(v : json::Json) -> Option[Array[StationChatRow]] {
+  let xs = match v {
+    json::Json::Array(xs) => xs
+    _ => return None
+  }
+  if xs.length() > STATION_CHAT_ROWS_MAX {
+    return None
+  }
+  let out : Array[StationChatRow] = []
+  for x in xs {
+    out.push(decode_station_chat_row(x)?)
+  }
+  Some(out)
+}
+
+///|
+/// A station's chat rows as kept on the device.
+pub fn encode_station_chat_rows(rows : Array[StationChatRow]) -> json::Json {
+  let out : Array[json::Json] = []
+  for r in rows {
+    out.push(r.raw)
+  }
+  json::Json::Array(out)
 }

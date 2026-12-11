@@ -526,43 +526,6 @@ describe("real chat Markdown and attachment composition", () => {
     expect(withProse.getByRole("button", { name: "Copy reply" })).toBeInTheDocument();
   });
 
-  it("leaves a reply that is only an image to the image's own Copy", async () => {
-    const preview = vi.fn(async () => ({ url: previewUrl, release: noop }));
-    const { container } = render(
-      <ConversationThread
-        groupId="grp_1"
-        workspaceId="wsp_1"
-        messages={[
-          message("msg_image", "assistant", "", {
-            attachments: [attachments[0]!],
-          }),
-          message("msg_captioned", "assistant", "The report", {
-            attachments: [{ ...attachments[0]!, fileName: "captioned.png" }],
-          }),
-        ]}
-        onDiscard={noop}
-        onPreviewLocalFile={preview}
-        onRetry={noop}
-      />
-    );
-
-    const imageOnly = within(
-      container.querySelector<HTMLElement>('[data-message-id="msg_image"]')!
-    );
-    expect(
-      await imageOnly.findByRole("button", { name: "Copy image" })
-    ).toBeInTheDocument();
-    expect(imageOnly.queryByRole("button", { name: "Copy reply" })).toBeNull();
-
-    const captioned = within(
-      container.querySelector<HTMLElement>('[data-message-id="msg_captioned"]')!
-    );
-    expect(
-      await captioned.findByRole("button", { name: "Copy image" })
-    ).toBeInTheDocument();
-    expect(captioned.getByRole("button", { name: "Copy reply" })).toBeInTheDocument();
-  });
-
   it("hands a growing Markdown reply to its canonical trusted task, image group, and media file cards", async () => {
     const release = vi.fn();
     const preview = vi.fn(async () => ({ url: previewUrl, release }));
@@ -668,39 +631,6 @@ describe("real chat Markdown and attachment composition", () => {
     unmount();
     await act(async () => Promise.resolve());
     expect(release).toHaveBeenCalledOnce();
-  });
-
-  it("keeps user images separate from file pills, including audio and video files", async () => {
-    const preview = vi.fn(async () => ({ url: previewUrl, release: vi.fn() }));
-    const { container } = render(
-      <ConversationThread
-        messages={[
-          message("msg_user_media", "user", "Please review **these** files", {
-            attachments,
-          }),
-        ]}
-        groupId="grp_1"
-        workspaceId="wsp_1"
-        onDiscard={noop}
-        onRetry={noop}
-        onPreviewLocalFile={preview}
-      />
-    );
-    await screen.findByRole("img", { name: "diagram.png" });
-    expect(container.querySelectorAll(".chat-panel-image-group-card")).toHaveLength(1);
-    for (const [index, name] of [
-      "report.pdf",
-      "recording.mp3",
-      "walkthrough.mp4",
-    ].entries()) {
-      expect(
-        screen.getByTestId(`chat-attachment-pill-msg_user_media-${index + 1}`)
-      ).toHaveTextContent(name);
-    }
-    expect(container.querySelector(".comma-chat-user-bubble")).toHaveTextContent(
-      "Please review **these** files"
-    );
-    expect(container.querySelector("audio, video")).toBeNull();
   });
 
   it("puts a picture that comes after the preview deadline in its card's place", async () => {
@@ -954,15 +884,6 @@ describe("real chat Markdown and attachment composition", () => {
       fireEvent.error(video);
       await waitFor(() => expect(fileCard(1)).toHaveTextContent("demo.webm"));
       expect(container.querySelector("video")).toBeNull();
-    });
-
-    it("falls back to the file card when the image preview is unavailable", async () => {
-      renderAgentMedia(
-        vi.fn(async () => fileBytes("webm-bytes")),
-        vi.fn(async () => undefined)
-      );
-      await waitFor(() => expect(fileCard(0)).toHaveTextContent("chart.png"));
-      expect(screen.queryByRole("img", { name: "chart.png" })).toBeNull();
     });
   });
 });

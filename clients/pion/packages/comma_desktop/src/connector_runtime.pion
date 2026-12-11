@@ -2,7 +2,8 @@
 // 1:1 with `clients/apps/electron/src/main/modules/connector-runtime/index.ts` and
 // `clients/apps/electron/src/main/modules/connector-runtime/system-proxy.ts`.
 //
-// Manages per-workspace Connector instance config files (`ws-<dir>.json`), `device.json` stable identity,
+// Manages per-workspace Connector instance config files (`<dir>.json`, the Electron app's name: the station's host for
+// the connection is `salix:<dir>`, the one its lent accounts are kept under), `device.json` stable identity,
 // `scope.json` fail-closed access policy, 75% TTL token renewal, 3-workspace LRU eviction, leftover retirement,
 // and `.status.json` readiness/scope acknowledgement polling — with ZERO daemon business logic in Pion.
 
@@ -23,10 +24,12 @@ pub let MINT_RETRY_MS : ImmArray[Int64] = ImmArray::from_array([500L, 2000L, 800
 // --- System proxy rules (`system-proxy.ts`) --------------------------------------------------------------------------
 
 ///|
+// nosem: javascript.lang.security.detect-insecure-websocket -- a comment naming the scheme, no connection
 /// Rewrites a WebSocket server URL (`ws://` / `wss://`) to `http://` / `https://` for system proxy resolution.
 pub fn proxy_query_url(server_url : String) -> String {
   if server_url.starts_with("wss://") {
     "https://" + server_url.slice(6, server_url.length())
+  // nosem: javascript.lang.security.detect-insecure-websocket -- maps ws:// to http:// for the proxy lookup; the scheme follows the configured server URL
   } else if server_url.starts_with("ws://") {
     "http://" + server_url.slice(5, server_url.length())
   } else {
@@ -35,38 +38,20 @@ pub fn proxy_query_url(server_url : String) -> String {
 }
 
 ///|
-/// Parses a Chromium/Electron `resolveProxy` rule string (`DIRECT`, `PROXY h:p`, `HTTPS h:p`, `SOCKS5 h:p`, `HTTP h:p`)
-/// into the single URL that `comma-station` expects, or `None` for direct/empty/unsupported rules (`system-proxy.ts`).
-pub fn station_proxy(rule : String) -> Option[String] {
-  for raw in rule.split(";") {
-    let part = raw.trim(" \t\r\n").to_string()
-    if part == "" {
-      continue
-    }
-    let upper = comma_protocol::ascii_upper(part)
-    if upper == "DIRECT" {
-      return None
-    }
-    let sp = part.index_of(" ")
-    if sp < 0 {
-      continue
-    }
-    let scheme = comma_protocol::ascii_upper(part.slice(0, sp).trim(" \t").to_string())
-    let host = part.slice(sp + 1, part.length()).trim(" \t").to_string()
-    if host == "" {
-      continue
-    }
-    if scheme == "PROXY" || scheme == "HTTP" {
-      return Some("http://" + host)
-    }
-    if scheme == "HTTPS" {
-      return Some("https://" + host)
-    }
-    if scheme == "SOCKS5" || scheme == "SOCKS" {
-      return Some("socks5://" + host)
-    }
+/// The proxy the station dials Salix's `server` through (`#stationProxy` with `stationProxy`, system-proxy.ts), as the
+/// app's own requests take one (`comma_net::current_proxy_settings`: the environment's, else the system's): the HTTP
+/// proxy an HTTPS or WSS request to it goes through, as its origin (`http://host:port`); None: direct. Not followed, so
+/// the station dials directly as the app's own requests then do: a proxy reached over HTTPS itself, SOCKS, a proxy
+/// script (PAC). A proxy's user and password are never written, so one that asks for them may refuse the station.
+pub fn connector_proxy(settings : comma_net::ProxySettings, server : String) -> Option[String] {
+  let origin = match comma_net::parse_origin(proxy_query_url(server)) {
+    Ok(o) => o
+    Err(_) => return None
   }
-  None
+  match settings.for_origin(origin) {
+    Some(p) => Some("http://" + (if p.host.contains(":") { "[" + p.host + "]" } else { p.host }) + ":" + p.port.to_string())
+    None => None
+  }
 }
 
 // --- Connector status & device/scope state files ---------------------------------------------------------------------
@@ -124,8 +109,11 @@ pub fn connector_instances_dir(station_data_dir : String) -> String {
   station_data_dir + "/connector/instances"
 }
 
+/// A Workspace's connection file, named as the Electron app names it (`index.ts` `${workspaceStateDirName(ws)}.json`):
+/// the station takes the name as the connection's host (`salix:<name>`), and the accounts the Workspace lent this
+/// computer are kept under that host.
 pub fn connector_instance_config_path(station_data_dir : String, workspace_id : String) -> String {
-  connector_instances_dir(station_data_dir) + "/ws-" + connector_workspace_dir_name(workspace_id) + ".json"
+  connector_instances_dir(station_data_dir) + "/" + connector_workspace_dir_name(workspace_id) + ".json"
 }
 
 pub fn connector_instance_status_path(station_data_dir : String, workspace_id : String) -> String {
@@ -179,7 +167,13 @@ pub fn read_stable_device_id(data_dir : String, workspace_id : String) -> Option
             _ =>
               match v.get_str("device_id") {
                 Some(id) if id != "" => Some(id)
-                _ => None
+                _ =>
+                  // (the Electron app's `{"deviceId"}`, connector-runtime/index.ts: the identity this computer keeps
+                  // after the app replaced it, electron_handoff.pion)
+                  match v.get_str("deviceId") {
+                    Some(id) if id != "" => Some(id)
+                    _ => None
+                  }
               }
           }
         Err(_) => None
@@ -206,17 +200,24 @@ pub fn drop_stable_device_id(data_dir : String, workspace_id : String) -> Unit {
 /// Resolves the bundled Computer Use helper path for `comma-station`'s `electron.computer_use_helper_app` config
 /// (`systems/station/src/connector/config.ts`). On Windows, Station launches via `resources/node/node.exe` so its
 /// default relative lookup does not see `resources/native/win32/x64/cua-driver.exe`; passing the discovered path
-/// explicitly keeps Computer Use working out of the box.
+/// explicitly keeps Computer Use working out of the box. `resources` is the package's resources. An inheriting build
+/// (`inherit`) has it in the Electron app's place alone (`inherited_computer_use_path`), and that path is given whether
+/// the file is there or not: given none, Station looks for one itself and could run a copy from elsewhere; given this
+/// one, a missing file is Computer Use unavailable.
 pub fn resolve_bundled_computer_use_helper(
-  app_dir : String,
+  resources : String,
   os : DesktopOs,
   exists : (String) -> Bool,
   env_override~ : String = "",
+  inherit~ : Bool = false,
 ) -> String {
-  if os != DesktopOs::Windows || (app_dir == "" && env_override == "") {
+  if os != DesktopOs::Windows || (resources == "" && env_override == "") {
     return ""
   }
-  let cands = helper_candidates(Helper::ComputerUse, DesktopOs::Windows, env_override, app_dir, "", "")
+  if inherit {
+    return if env_override != "" { env_override } else { inherited_computer_use_path(resources) }
+  }
+  let cands = helper_candidates(Helper::ComputerUse, DesktopOs::Windows, env_override, resources, "", "", inherit~)
   match probe_helper(Helper::ComputerUse, DesktopOs::Windows, cands, exists) {
     HelperState::Found(p) => p
     HelperState::Missing(_) => ""
@@ -224,7 +225,7 @@ pub fn resolve_bundled_computer_use_helper(
 }
 
 ///|
-/// Builds the exact `ws-<dir>.json` instance configuration file consumed by `comma-station` (`connector-runtime/index.ts`).
+/// Builds the exact `<dir>.json` instance configuration file consumed by `comma-station` (`connector-runtime/index.ts`).
 pub fn build_instance_config_json(
   workspace_id : String,
   token : comma_protocol::ConnectorToken,
@@ -234,6 +235,8 @@ pub fn build_instance_config_json(
   bin_dir : String,
   root_dir : String,
   proxy : Option[String],
+  mesh~ : Bool,
+  synch_data_dir~ : String,
   computer_use_helper_app~ : String = "",
 ) -> String {
   let effective_scope = if token.station_device_cutover {
@@ -259,11 +262,21 @@ pub fn build_instance_config_json(
     Some(p) if p != "" => conn_pairs.push(("proxy", comma_protocol::jstr(p)))
     _ => ()
   }
-  // (what the station adds to every command an Agent runs here: only the app's own keys, as Electron writes them
-  // (`COMMA_CLIENT_CONTROL_*`, `SYNCH_DATA_DIR`; neither carried yet). The mint answer's `env` (`SALIX_SERVER`,
-  // `SALIX_CONNECTOR_TOKEN`) never goes here: the station connects with `connector.server` and
-  // `connector.connector_token`, and this device's credential is no command's to read)
+  // (this computer's station serves its owner on the mesh: `connector.mesh`, which the station reads as `deviceMesh`
+  // and only then asks Salix whom it admits (systems/station/src/connector/config.ts:231, connector.ts:428). Electron
+  // writes it unless its `computerMesh` was `off` (connector-runtime/index.ts:1086, electron-main.module.ts:1144–1147))
+  if mesh {
+    conn_pairs.push(("mesh", json::Json::Bool(true)))
+  }
+  // (what the station adds to every command an Agent runs here: only the app's own keys, as Electron writes them:
+  // `SYNCH_DATA_DIR`, this computer's Drive node, for the `synch` in `bin_dir` (`COMMA_CLIENT_CONTROL_*` not carried:
+  // this app serves no client control). The mint answer's `env` (`SALIX_SERVER`, `SALIX_CONNECTOR_TOKEN`) never goes
+  // here: the station connects with `connector.server` and `connector.connector_token`, and this device's credential
+  // is no command's to read)
   let env_pairs : Array[(String, json::Json)] = []
+  if synch_data_dir != "" {
+    env_pairs.push(("SYNCH_DATA_DIR", comma_protocol::jstr(synch_data_dir)))
+  }
   let elec_pairs : Array[(String, json::Json)] = [
     ("local_file_index_root", comma_protocol::jstr(local_file_index_root)),
     ("bin_dir", comma_protocol::jstr(bin_dir)),
@@ -300,9 +313,22 @@ pub struct WorkspaceConnectorRuntime {
   pub data_dir : String
   pub station_data_dir : String
   pub local_file_index_root : String
+  // (the station release's directory; each connection's own `bin_dir` is `<its state dir>/bin`, `write_agent_commands`)
   pub bin_dir : String
   pub root_dir : String
+  // This computer's `synch` and its Drive node's directory: the `synch` an Agent's command runs, and its
+  // `SYNCH_DATA_DIR` (Electron: `synchBinaryPath`, `synchDataDir`); "" where the package carries none
+  pub mut synch_bin : String
+  pub synch_data_dir : String
   pub computer_use_helper_app : String
+  // Whether each connection's file says `mesh` (`build_instance_config_json`): as the core's `own_computers()` was
+  // when the last credential came (`StationCmd::DeviceMesh`); on until told, as Electron's default is
+  pub mut mesh : Bool
+  // The workspaces that may use this computer's Drive (`localDrive`, `Core::workspace_local_drive`), as the render
+  // thread publishes them when the core applies its workspace list (`publish_drive_grants`): each write takes it once
+  // as it begins (`drive_granted`), as Electron reads the grant at each write (connector-runtime/index.ts:1098,1164);
+  // none until published
+  pub drive_grants : Mutex[Array[String]]
   pub device_name : String
   pub max_concurrent : Int
   pub slots : Map[String, WorkspaceSlot]
@@ -318,14 +344,21 @@ pub fn WorkspaceConnectorRuntime::new(
   device_name~ : String = "This computer",
   max_concurrent~ : Int = MAX_CONCURRENT_WORKSPACE_CONNECTORS,
   computer_use_helper_app~ : String = "",
+  synch_bin~ : String = "",
+  synch_data_dir~ : String = "",
+  drive_grants~ : Mutex[Array[String]] = Mutex::new([]),
 ) -> WorkspaceConnectorRuntime {
   WorkspaceConnectorRuntime::{
+    synch_bin,
+    synch_data_dir,
     data_dir,
     station_data_dir,
     local_file_index_root: data_dir + "/local-file-index",
     bin_dir,
     root_dir,
     computer_use_helper_app,
+    mesh: true,
+    drive_grants,
     device_name,
     max_concurrent,
     slots: Map::new(),
@@ -335,43 +368,59 @@ pub fn WorkspaceConnectorRuntime::new(
 }
 
 ///|
-/// Parses any leftover `(workspace_id, connector_token)` credentials from stale `ws-*.json` instance files left
-/// over from a prior crash/run and removes the files (`connector-runtime/index.ts:820-845`).
+/// Retires the Workspace connections an earlier run left in `connector/instances` (`connector-runtime/index.ts`
+/// `#retireLeftovers`): every `*.json` that is not a `.status.json`, is not a live slot's, and reads as a Workspace's
+/// connection (`instanceFileSchema`: `comma.workspace_id` and `connector.connector_token`, non-empty strings) is removed
+/// with its `.status.json`, whatever its name (this app's earlier `ws-<dir>.json` too), and its token returned once both
+/// are gone. A file that does not read that way (the static connector's, one that cannot be read or parsed) is left.
 /// Callers must revoke every returned `(workspace_id, token)` pair best-effort.
 pub fn WorkspaceConnectorRuntime::retire_leftovers(self : WorkspaceConnectorRuntime) -> Array[(String, String)] {
   let dir = connector_instances_dir(self.station_data_dir)
   if !ls_fs_exists(dir) {
     return []
   }
+  let live : Array[String] = []
+  for ws in self.slots.keys() {
+    live.push(connector_instance_config_path(self.station_data_dir, ws))
+  }
   let revocations : Array[(String, String)] = []
   for name in ls_fs_list_dir(dir) {
-    if name.starts_with("ws-") && name.ends_with(".json") && !name.ends_with(".status.json") {
-      let full = dir + "/" + name
-      match ls_fs_read_text(full) {
-        Some(raw) =>
-          match json::parse(raw) {
-            Ok(v) => {
-              let ws_id = match v.get("comma") {
-                Some(c) => c.get_str("workspace_id").unwrap_or("")
-                None => ""
-              }
-              let tok = match v.get("connector") {
-                Some(c) => c.get_str("connector_token").unwrap_or("")
-                None => ""
-              }
-              if ws_id != "" && tok != "" {
-                revocations.push((ws_id, tok))
-              }
+    if !name.ends_with(".json") || name.ends_with(".status.json") {
+      continue
+    }
+    let full = dir + "/" + name
+    if live.contains(full) {
+      continue
+    }
+    let parsed = match ls_fs_read_text(full) {
+      Some(raw) =>
+        match json::parse(raw) {
+          Ok(v) => {
+            let ws_id = match v.get("comma") {
+              Some(c) => match c.get("workspace_id") { Some(json::Json::Str(x)) => x; _ => "" }
+              None => ""
             }
-            Err(_) => ()
+            let tok = match v.get("connector") {
+              Some(c) => match c.get("connector_token") { Some(json::Json::Str(x)) => x; _ => "" }
+              None => ""
+            }
+            if ws_id != "" && tok != "" { Some((ws_id, tok)) } else { None }
           }
-        None => ()
-      }
-      let _ = ls_fs_remove(full)
-      let status_p = full + ".status.json"
-      if ls_fs_exists(status_p) {
-        let _ = ls_fs_remove(status_p)
-      }
+          Err(_) => None
+        }
+      None => None
+    }
+    // (in Electron's order: the file, then its status, then the token; a step that fails stops it there, so a file
+    // still in place never names a revoked token)
+    match parsed {
+      Some(pair) =>
+        if ls_fs_remove(full) {
+          let status_p = full + ".status.json"
+          if ls_fs_remove(status_p) {
+            revocations.push(pair)
+          }
+        }
+      None => ()
     }
   }
   revocations
@@ -392,6 +441,25 @@ pub fn compute_renew_at_ms(now_ms : Int64, expires_at_s : Option[Int64]) -> Int6
     }
     _ => now_ms + ((CONNECTOR_TOKEN_TTL_SECONDS * 1000L).to_double() * RENEW_AT_LIFE_FRACTION).to_int64()
   }
+}
+
+///|
+/// The workspaces that may use this computer's Drive, published for the station worker's writes: the cell's value
+/// replaced whole. The only write of the cell.
+pub fn publish_drive_grants(cell : Mutex[Array[String]], granted : Array[String]) -> Unit {
+  cell.with_lock(fn(xs : Array[String]) -> Unit {
+    xs.clear()
+    for w in granted {
+      xs.push(w)
+    }
+  })
+}
+
+///|
+/// Whether `workspace_id` may use this computer's Drive as last published: taken once as a write begins, its snapshot
+/// for the whole write.
+pub fn WorkspaceConnectorRuntime::drive_granted(self : WorkspaceConnectorRuntime, workspace_id : String) -> Bool {
+  self.drive_grants.with_lock(fn(xs : Array[String]) -> Bool { xs.contains(workspace_id) })
 }
 
 ///|
@@ -454,7 +522,7 @@ pub fn WorkspaceConnectorRuntime::admit_workspace(
 }
 
 ///|
-/// Removes a workspace slot and deletes its `ws-<dir>.json` config file, returning all `(ws, token)` pairs
+/// Removes a workspace slot and deletes its `<dir>.json` config file, returning all `(ws, token)` pairs
 /// (both the current credential and every replaced retiring credential) for best-effort revocation.
 pub fn WorkspaceConnectorRuntime::remove_slot(self : WorkspaceConnectorRuntime, workspace_id : String) -> Array[(String, String)] {
   let revoke : Array[(String, String)] = []
@@ -486,7 +554,10 @@ pub fn WorkspaceConnectorRuntime::remove_slot(self : WorkspaceConnectorRuntime, 
 
 ///|
 /// Applies a newly minted `ConnectorToken` for `workspace_id`, retires any previous token for later revocation,
-/// persists `device.json`, and atomically writes `<station_data_dir>/connector/instances/ws-<dir>.json` (`0600`).
+/// persists `device.json`, and atomically writes `<station_data_dir>/connector/instances/<dir>.json` (`0600`).
+/// The slot takes the credential only once its connection file is written: where the Agents' commands or the file
+/// cannot be written, the slot keeps what it had, its next mint backs off (`MINT_RETRY_MS`), and Err says why (the
+/// caller revokes the credential that was never published).
 pub fn WorkspaceConnectorRuntime::apply_token(
   self : WorkspaceConnectorRuntime,
   workspace_id : String,
@@ -497,6 +568,48 @@ pub fn WorkspaceConnectorRuntime::apply_token(
   let slot = match self.slots.get(workspace_id) {
     Some(s) => s
     None => return Err("workspace_not_admitted")
+  }
+  let conn_dir = connector_instances_dir(self.station_data_dir)
+  let _ = fs_mkdir_private(conn_dir)
+  let cfg_path = connector_instance_config_path(self.station_data_dir, workspace_id)
+  let dev_root = connector_workspace_state_dir(self.data_dir, workspace_id)
+  // (this write's snapshot of the grant: the file and the commands both follow it)
+  let drive = self.drive_granted(workspace_id)
+  let published = match self.write_agent_commands(workspace_id, drive~) {
+    Ok(bin) => {
+      let json_text = build_instance_config_json(
+        workspace_id,
+        tok,
+        slot.access_scope,
+        dev_root,
+        self.local_file_index_root,
+        bin,
+        self.root_dir,
+        proxy,
+        computer_use_helper_app=self.computer_use_helper_app,
+        synch_data_dir=if drive { self.synch_data_dir } else { "" },
+        mesh=self.mesh,
+      )
+      if fs_write_atomic(cfg_path, json_text, mode_0600=true) { Ok(cfg_path) } else { Err("write_instance_config_failed") }
+    }
+    Err(e) => Err(e)
+  }
+  match published {
+    Err(e) => {
+      // (tried again later: a slot without a credential at its retry time, one with it at its renewal)
+      let idx = if slot.retry_index < MINT_RETRY_MS.length() { slot.retry_index } else { MINT_RETRY_MS.length() - 1 }
+      let at = now_ms + MINT_RETRY_MS[idx]
+      if slot.retry_index + 1 < MINT_RETRY_MS.length() {
+        slot.retry_index = slot.retry_index + 1
+      }
+      if slot.token.is_none() {
+        slot.next_retry_ms = at
+      } else {
+        slot.renew_at_ms = at
+      }
+      return Err(e)
+    }
+    Ok(_) => ()
   }
   match tok.device_id {
     Some(did) if did != "" => {
@@ -522,24 +635,6 @@ pub fn WorkspaceConnectorRuntime::apply_token(
   slot.retry_index = 0
   slot.next_retry_ms = 0L
   slot.dropped_device_once = false
-  let conn_dir = connector_instances_dir(self.station_data_dir)
-  let _ = fs_mkdir_private(conn_dir)
-  let cfg_path = connector_instance_config_path(self.station_data_dir, workspace_id)
-  let dev_root = connector_workspace_state_dir(self.data_dir, workspace_id)
-  let json_text = build_instance_config_json(
-    workspace_id,
-    tok,
-    slot.access_scope,
-    dev_root,
-    self.local_file_index_root,
-    self.bin_dir,
-    self.root_dir,
-    proxy,
-    computer_use_helper_app=self.computer_use_helper_app,
-  )
-  if !fs_write_atomic(cfg_path, json_text, mode_0600=true) {
-    return Err("write_instance_config_failed")
-  }
   Ok(cfg_path)
 }
 
@@ -604,20 +699,7 @@ pub fn WorkspaceConnectorRuntime::set_scope(
       slot.access_scope = norm
       match slot.token {
         Some(tok) => {
-          let cfg_path = connector_instance_config_path(self.station_data_dir, workspace_id)
-          let dev_root = connector_workspace_state_dir(self.data_dir, workspace_id)
-          let json_text = build_instance_config_json(
-            workspace_id,
-            tok,
-            norm,
-            dev_root,
-            self.local_file_index_root,
-            self.bin_dir,
-            self.root_dir,
-            slot.proxy,
-            computer_use_helper_app=self.computer_use_helper_app,
-          )
-          if !fs_write_atomic(cfg_path, json_text, mode_0600=true) {
+          if !self.rewrite_instance(workspace_id, slot, tok) {
             return Err("write_instance_config_failed")
           }
           let deadline = ls_clock_now_ms() + timeout_ms
@@ -638,6 +720,119 @@ pub fn WorkspaceConnectorRuntime::set_scope(
     }
     None => Ok(())
   }
+}
+
+///|
+/// The commands an Agent's command finds first on its PATH, in `<the connection's state dir>/bin` (Electron's
+/// `#writeClientCLIs`, connector-runtime/index.ts): `synch`, a `#!/bin/sh` script running this computer's `synch` (the
+/// one the Drive node runs: `synch_bin`, given again when a held Drive node is let go), and on Windows `synch.cmd`
+/// beside it, for cmd and PowerShell, which run no script by its `#!`; removed while there is none, and for a connection
+/// whose workspace may not use this computer's Drive (`drive`, the write's snapshot of the grant). `comma` (and the
+/// Electron app's own, taken over with its connectors directory) is removed: it calls the app's client control, which
+/// this app does not serve. Ok(the directory, the connection's `bin_dir`); Err when any of it is not so, and then no
+/// connection file is written that names it (Electron's write failing the connection).
+pub fn WorkspaceConnectorRuntime::write_agent_commands(self : WorkspaceConnectorRuntime, workspace_id : String, drive~ : Bool) -> Result[String, String] {
+  let bin = connector_workspace_state_dir(self.data_dir, workspace_id) + "/bin"
+  let _ = fs_mkdir_private(bin)
+  if ls_fs_kind(bin) != "dir" {
+    return Err("agent_commands_dir_failed")
+  }
+  // (a file gone, or never there, is removed)
+  let gone = fn(path : String) -> Bool { ls_fs_remove(path) || ls_fs_kind(path) == "none" }
+  for name in ["comma", "comma.cmd"] {
+    if !gone(bin + "/" + name) {
+      return Err("agent_commands_write_failed")
+    }
+  }
+  let sh = bin + "/synch"
+  let cmd = bin + "/synch.cmd"
+  // (only a workspace that may use this computer's Drive has it; any other's, or one written before, is removed)
+  if self.synch_bin == "" || !drive {
+    return if gone(sh) && gone(cmd) { Ok(bin) } else { Err("agent_commands_write_failed") }
+  }
+  if !fs_write_atomic(sh, "#!/bin/sh\nexec " + sh_quote(self.synch_bin) + " \"$@\"\n", mode_0600=true) || !ls_fs_chmod_exec(sh) {
+    return Err("agent_commands_write_failed")
+  }
+  if desktop_os() == DesktopOs::Windows && !fs_write_atomic(cmd, "@\"" + self.synch_bin + "\" %*\r\n", mode_0600=true) {
+    return Err("agent_commands_write_failed")
+  }
+  Ok(bin)
+}
+
+///|
+/// This computer's `synch` now (a Drive node let go within the launch finds it): each admitted connection's commands
+/// written again, so a connection already made sees it in the same `bin_dir`. The connections whose commands could
+/// not be written, with why.
+pub fn WorkspaceConnectorRuntime::set_synch_bin(self : WorkspaceConnectorRuntime, synch_bin : String) -> Array[(String, String)] {
+  self.synch_bin = synch_bin
+  let failed : Array[(String, String)] = []
+  for ws in self.slots.keys() {
+    match self.write_agent_commands(ws, drive=self.drive_granted(ws)) {
+      Ok(_) => ()
+      Err(e) => failed.push((ws, e))
+    }
+  }
+  failed
+}
+
+// The connection file of `workspace_id` written again with the credential in use, its scope and proxy now.
+fn WorkspaceConnectorRuntime::rewrite_instance(self : WorkspaceConnectorRuntime, workspace_id : String, slot : WorkspaceSlot, tok : comma_protocol::ConnectorToken) -> Bool {
+  // (this write's snapshot of the grant: the file and the commands both follow it)
+  let drive = self.drive_granted(workspace_id)
+  let bin = match self.write_agent_commands(workspace_id, drive~) {
+    Ok(b) => b
+    Err(_) => return false
+  }
+  let json_text = build_instance_config_json(
+    workspace_id,
+    tok,
+    slot.access_scope,
+    connector_workspace_state_dir(self.data_dir, workspace_id),
+    self.local_file_index_root,
+    bin,
+    self.root_dir,
+    slot.proxy,
+    computer_use_helper_app=self.computer_use_helper_app,
+    synch_data_dir=if drive { self.synch_data_dir } else { "" },
+    mesh=self.mesh,
+  )
+  fs_write_atomic(connector_instance_config_path(self.station_data_dir, workspace_id), json_text, mode_0600=true)
+}
+
+///|
+/// While a connection's station is not connected, the system's proxy for its server asked again (`proxy_of`) and a
+/// changed answer written into the same connection file with the credential in use, so the station's next dial takes
+/// it: a proxy turned on or off after the credential was written is followed without a renewal (`#followSystemProxy`,
+/// connector-runtime/index.ts:722,738-750). A connected station, or the same answer, writes nothing. The workspaces
+/// whose file was written.
+pub fn WorkspaceConnectorRuntime::follow_proxy(self : WorkspaceConnectorRuntime, proxy_of : (String) -> Option[String]) -> Array[String] {
+  let out : Array[String] = []
+  for ws in self.slots.keys() {
+    let slot = match self.slots.get(ws) {
+      Some(s) => s
+      None => continue
+    }
+    let tok = match slot.token {
+      Some(t) => t
+      None => continue
+    }
+    match self.read_status(ws) {
+      Some(st) if st.state == "connected" => continue
+      _ => ()
+    }
+    let proxy = proxy_of(tok.server)
+    if proxy == slot.proxy {
+      continue
+    }
+    let was = slot.proxy
+    slot.proxy = proxy
+    if self.rewrite_instance(ws, slot, tok) {
+      out.push(ws)
+    } else {
+      slot.proxy = was
+    }
+  }
+  out
 }
 
 ///|

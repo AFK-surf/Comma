@@ -89,7 +89,7 @@ defmodule SalixIM.ThreadPeople do
     sender = event["sender"] || %{}
     root_id = str(message["root_id"])
 
-    if str(message["chat_type"]) == "group" and str(sender["sender_type"]) != "app" do
+    if str(message["chat_type"]) == "group" and str(sender["sender_type"]) not in ["app", "bot"] do
       {str(message["chat_id"]), if(root_id == "", do: str(message["message_id"]), else: root_id),
        str(get_in(sender, ["sender_id", "open_id"])), root_id == ""}
     end

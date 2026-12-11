@@ -1,7 +1,9 @@
 defmodule SalixIM.TriageIdentityProjectionRecomputeTest do
   use SystemsClock.Case, async: true
 
-  alias SalixIM.Triage.{CanonicalJSON, ExpressionContext, IdentityContract}
+  alias SalixIM.Triage.IdentityContract
+  alias SalixIM.CanonicalJSON
+  alias SalixIM.ExpressionContext
 
   @origin_sha256 String.duplicate("c", 64)
   @chain_schema "comma.slack-read-page-chain.v1"

@@ -35,7 +35,8 @@ defmodule BridgeForTeams.TriageCollaborationCompositionTest do
   alias SalixAgent.{AgentWorkspace, InternalSessionStore}
   alias SalixAgent.LiveLlmTestSupport, as: Live
   alias SalixIM.Conversations
-  alias SalixIM.Triage.{AuditSink, CanonicalJSON, ProductEffectWorker}
+  alias SalixIM.Triage.{AuditSink, ProductEffectWorker}
+  alias SalixIM.CanonicalJSON
   alias SalixStore.Ids
 
   @moduletag :live_llm
@@ -330,7 +331,7 @@ defmodule BridgeForTeams.TriageCollaborationCompositionTest do
 
       SystemsRuntime.put_env(
         :salix_im,
-        :slack_triage_clickhouse_reader_mod,
+        :slack_message_mirror_reader_mod,
         CapturedHTTPPageReader
       )
     end

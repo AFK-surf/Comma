@@ -19,9 +19,8 @@ import {
   PuzzleIcon,
 } from "@comma/ui/components/icons";
 import { resolveProviderBrandLogo } from "@comma/ui/components/provider-brand-logos";
-import { type ReactNode, useEffect, useState } from "react";
+import { type ReactNode, useState } from "react";
 import type { CommaRecommendationLinkPreview } from "@comma/core/api-schemas";
-import { loadRecommendationMedia } from "../recommendations/recommendationMedia";
 import { useAvatarUrl } from "../useProfileAvatarUrl";
 
 // One card language for every rich link (Figma 1211-13555 … 1211-13953): a
@@ -975,44 +974,4 @@ export function LinkProviderIcon({
   }
 
   return <PuzzleIcon aria-hidden="true" />;
-}
-
-// Remote images ride the pinned media loader: Electron Main fetches and
-// re-encodes the bytes, the renderer only ever sees a local blob URL. Web
-// returns "unavailable", so callers keep their neutral fallback.
-export function useLinkPreviewMediaUrl(sourceUrl: string | undefined) {
-  const [safeUrl, setSafeUrl] = useState<string>();
-
-  useEffect(() => {
-    const controller = new AbortController();
-    let objectUrl: string | undefined;
-    setSafeUrl(undefined);
-    if (!sourceUrl) return;
-
-    void loadRecommendationMedia(sourceUrl, { signal: controller.signal }).then(
-      (result) => {
-        if (controller.signal.aborted || result.status !== "ready") return;
-        try {
-          objectUrl = URL.createObjectURL(
-            new Blob([Uint8Array.from(result.bytes)], { type: result.mediaType })
-          );
-          if (controller.signal.aborted) {
-            URL.revokeObjectURL(objectUrl);
-            objectUrl = undefined;
-            return;
-          }
-          setSafeUrl(objectUrl);
-        } catch {
-          objectUrl = undefined;
-        }
-      }
-    );
-
-    return () => {
-      controller.abort();
-      if (objectUrl) URL.revokeObjectURL(objectUrl);
-    };
-  }, [sourceUrl]);
-
-  return safeUrl;
 }

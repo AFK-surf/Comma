@@ -518,6 +518,16 @@ fn task_is_together(metas : Array[comma_app_state::TaskMeta], id : String) -> Bo
 }
 
 ///|
+/// A collaborator face shown on a Home daily collaboration row: their user id, display label, and avatar media key
+/// (`person-avatar:…` or `collab-avatar:…`; "" none, falls back to initials).
+#derive(Eq, Debug)
+pub struct DailyCollabFace {
+  id : String
+  name : String
+  avatar : String
+}
+
+///|
 /// A People collaboration row in Home's left rail (HomeDailyReminders.tsx `HomeDailyCollabReminder`): either an
 /// active collaborative Task hosted in this workspace, or an active/invited collaboration hosted by another person.
 #derive(Eq, Debug)
@@ -525,6 +535,8 @@ pub struct DailyCollab {
   id : String
   title : String
   meta : String
+  faces : Array[DailyCollabFace]
+  face_total : Int
   task_id : String
   invited : Bool
   status : String
@@ -583,17 +595,32 @@ pub fn daily_loops(tasks : Array[comma_app_state::TaskItem], metas~ : Array[comm
   out
 }
 
-fn person_label_by_id(people : Array[comma_app_state::PersonRow], id : String) -> String {
+fn person_by_id(people : Array[comma_app_state::PersonRow], id : String) -> Option[comma_app_state::PersonRow] {
   for p in people {
     if p.id == id {
-      let n = p.name.trim(" \t\r\n").to_string()
-      if n != "" {
-        return n
-      }
-      return p.email.trim(" \t\r\n").to_string()
+      return Some(p)
     }
   }
-  ""
+  None
+}
+
+fn person_row_label(p : comma_app_state::PersonRow) -> String {
+  let n = p.name.trim(" \t\r\n").to_string()
+  if n != "" { n } else { p.email.trim(" \t\r\n").to_string() }
+}
+
+fn person_label_by_id(people : Array[comma_app_state::PersonRow], id : String) -> String {
+  match person_by_id(people, id) {
+    Some(p) => person_row_label(p)
+    None => ""
+  }
+}
+
+fn person_avatar_by_id(people : Array[comma_app_state::PersonRow], id : String) -> String {
+  match person_by_id(people, id) {
+    Some(p) => p.avatar
+    None => ""
+  }
 }
 
 ///|
@@ -609,6 +636,31 @@ pub fn daily_collabs(
 ) -> Array[DailyCollab] {
   let seen_tasks : Array[String] = []
   let all : Array[DailyCollab] = []
+  let collab_fallback : Map[String, DailyCollabFace] = Map::new()
+  for c in collabs {
+    for p in comma_app_state::collab_everyone(c, self_id) {
+      if p.0 == "" || p.0 == self_id {
+        continue
+      }
+      let lbl = {
+        let n = p.1.trim(" \t\r\n").to_string()
+        if n != "" { n } else { person_label_by_id(people, p.0) }
+      }
+      let av = {
+        let pa = person_avatar_by_id(people, p.0)
+        if pa != "" { pa } else { collab_avatar_key(c.group, c.task, p.0, p.2) }
+      }
+      // (a later collaboration may carry the photo or name an earlier one lacked)
+      match collab_fallback.get(p.0) {
+        Some(prev) => {
+          let nm = if prev.name != "" { prev.name } else { lbl }
+          let pic = if prev.avatar != "" { prev.avatar } else { av }
+          collab_fallback.set(p.0, DailyCollabFace::{ id: p.0, name: nm, avatar: pic })
+        }
+        None => collab_fallback.set(p.0, DailyCollabFace::{ id: p.0, name: lbl, avatar: av })
+      }
+    }
+  }
   for t in tasks {
     if t.state == comma_app_state::TaskState::Done || t.state == comma_app_state::TaskState::Cancelled {
       continue
@@ -618,24 +670,45 @@ pub fn daily_collabs(
         if x.together.length() > 0 {
           seen_tasks.push(t.id)
           let names : Array[String] = []
+          let faces : Array[DailyCollabFace] = []
           let seen_ids : Array[String] = []
+          let mut skipped_self = false
           for pid in x.together {
-            if pid == "" || pid == self_id || seen_ids.contains(pid) {
+            if pid == "" || seen_ids.contains(pid) {
+              continue
+            }
+            if pid == self_id {
+              skipped_self = true
               continue
             }
             seen_ids.push(pid)
-            let lbl = person_label_by_id(people, pid)
+            let contact = person_by_id(people, pid)
+            let fallback = collab_fallback.get(pid)
+            let lbl = match contact {
+              Some(p) => {
+                let n = person_row_label(p)
+                if n != "" { n } else { match fallback { Some(fb) => fb.name; None => "" } }
+              }
+              None => match fallback { Some(fb) => fb.name; None => "" }
+            }
+            let av = match contact {
+              Some(p) if p.avatar != "" => p.avatar
+              _ => match fallback { Some(fb) => fb.avatar; None => "" }
+            }
             if lbl != "" {
               names.push(lbl)
             }
+            faces.push(DailyCollabFace::{ id: pid, name: lbl, avatar: av })
           }
           let meta = if names.length() > 0 { names.join(", ") } else { preview_line(t.report.trim(" \t\r\n").to_string(), 120) }
+          let other_count = if skipped_self && x.together_count > 0 { x.together_count - 1 } else { x.together_count }
+          let face_total = if faces.length() > 0 && other_count > faces.length() { other_count } else { faces.length() }
           let status = match t.state {
             comma_app_state::TaskState::InProgress => "in_progress"
             comma_app_state::TaskState::NeedsReview => "needs_review"
             _ => "active"
           }
-          all.push(DailyCollab::{ id: "collab:host:" + t.id, title: t.title, meta, task_id: t.id, invited: false, status, at_ms: t.updated_ms })
+          all.push(DailyCollab::{ id: "collab:host:" + t.id, title: t.title, meta, faces, face_total, task_id: t.id, invited: false, status, at_ms: t.updated_ms })
         }
       None => ()
     }
@@ -651,25 +724,42 @@ pub fn daily_collabs(
       let h = c.host_name.trim(" \t\r\n").to_string()
       if h != "" { h } else if c.host != "" { person_label_by_id(people, c.host) } else { "" }
     }
+    let faces : Array[DailyCollabFace] = []
+    let names : Array[String] = []
+    let seen_face_ids : Array[String] = []
+    for p in comma_app_state::collab_everyone(c, self_id) {
+      if p.0 != "" && (p.0 == self_id || seen_face_ids.contains(p.0)) {
+        continue
+      }
+      if p.0 != "" {
+        seen_face_ids.push(p.0)
+      }
+      let lbl = {
+        let n = p.1.trim(" \t\r\n").to_string()
+        if n != "" { n } else if p.0 != "" { person_label_by_id(people, p.0) } else { "" }
+      }
+      let av = {
+        let pa = if p.0 != "" { person_avatar_by_id(people, p.0) } else { "" }
+        if pa != "" { pa } else { collab_avatar_key(c.group, c.task, p.0, p.2) }
+      }
+      if lbl != "" && !names.contains(lbl) {
+        names.push(lbl)
+      }
+      if p.0 != "" || lbl != "" {
+        faces.push(DailyCollabFace::{ id: p.0, name: lbl, avatar: av })
+      }
+    }
     let meta = if c.invited {
       if host_name != "" { msg("collab_guest_invited_title", args=[("host", host_name)]) } else { msg("people_tasks_waiting") }
     } else {
-      let names : Array[String] = []
-      for p in comma_app_state::collab_everyone(c, self_id) {
-        let lbl = {
-          let n = p.1.trim(" \t\r\n").to_string()
-          if n != "" { n } else if p.0 != "" { person_label_by_id(people, p.0) } else { "" }
-        }
-        if lbl != "" && !names.contains(lbl) {
-          names.push(lbl)
-        }
-      }
       names.join(", ")
     }
     all.push(DailyCollab::{
       id: "collab:member:" + c.id,
       title: c.title,
       meta,
+      faces,
+      face_total: faces.length(),
       task_id: c.task,
       invited: c.invited,
       status: if c.invited { "invited" } else { "active" },
@@ -1095,8 +1185,12 @@ fn daily_empty(g : view::View, words : String) -> Unit {
 // under the pointer over 140ms, pressed to 0.985; one 16 glyph column centred on the title's first 20px line, `10px`
 // to the words: the title (sm medium primary, one line) over its meta (xs quaternary, one line) `xxs` apart; a
 // meeting's time (xs medium secondary, tabular) closing the row on the title's line)
-fn daily_row(list : view::View, label : String, press : Option[() -> Unit], glyph : (view::View) -> Unit, title : String, meta : String, time : String, on_row~ : (view::View) -> Unit = fn(_v : view::View) { () }) -> Unit {
+fn daily_row(list : view::View, label : String, press : Option[() -> Unit], glyph : (view::View) -> Unit, title : String, meta : String, time : String, on_row~ : (view::View) -> Unit = fn(_v : view::View) { () }, meta_view~ : Option[(view::View, () -> Int64) -> Unit] = None) -> Unit {
   let body = fn(b : view::View, hand : () -> Double) {
+    let row_bg = fn() {
+      let c = comma_ui::colors()
+      comma_ui::mix(c.bg_secondary_hover, hand(), c.main_panel_bg)
+    }
     let _ = b
     .row(view::Live::Is(true))
     .gap(view::Live::Is(daily_gap))
@@ -1111,8 +1205,12 @@ fn daily_row(list : view::View, label : String, press : Option[() -> Unit], glyp
     let _ = b.box(fn(copy : view::View) -> Unit {
       let _ = copy.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_xxs))
       let _ = words_node(copy, fn() { title }, comma_tokens::type_scale_text_sm, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, max_lines=1)
-      if meta != "" {
-        let _ = words_node(copy, fn() { meta }, comma_tokens::type_scale_text_xs, fn() { comma_ui::colors().text_quaternary }, max_lines=1)
+      match meta_view {
+        Some(draw_meta) => draw_meta(copy, row_bg)
+        None =>
+          if meta != "" {
+            let _ = words_node(copy, fn() { meta }, comma_tokens::type_scale_text_xs, fn() { comma_ui::colors().text_quaternary }, max_lines=1)
+          }
       }
     })
     if time != "" {
@@ -1149,8 +1247,7 @@ fn daily_list(g : view::View, body : (view::View) -> Unit) -> Unit {
 }
 
 // Meetings: today's, each opening its meeting; none, with a calendar read, No more meetings today; with none read,
-// Connect calendar for meetings (`.comma-fp-daily-inline-connect`: the calendar glyph in the glyph column, xs medium
-// tertiary on a 20px line, `padding sm lg`, rounded lg, bg-secondary-hover and primary under the pointer).
+// Connect calendar for meetings (`daily_calendar_connect`).
 fn meetings_group(g : view::View, f : Frame, meetings : () -> Array[DailyMeeting], sources : () -> Array[String]) -> Unit {
   let m = f.model
   group_head(g, msg("home_daily_meetings"), fn() { meetings().length() })
@@ -1203,19 +1300,60 @@ fn meetings_group(g : view::View, f : Frame, meetings : () -> Array[DailyMeeting
     } else if cal {
       daily_empty(v, msg("home_daily_meetings_empty"))
     } else {
-      let _ = plain_button(v, fn() { msg("home_daily_meetings_connect") }, fn() { connect_apps(m) }, fn(b : view::View) {
-        let hand = comma_ui::eased_by(b, fn() { desk_lit(b) }, 140.0, desk_css_ease)
-        let ink = fn() { comma_ui::mix(comma_ui::colors().text_primary, hand.shown(b), comma_ui::colors().text_tertiary) }
-        let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(daily_gap)).padding(view::Live::Is((daily_bleed, comma_tokens::space_sm, daily_bleed, comma_tokens::space_sm))).margin(view::Live::Is((-daily_bleed, 0.0, 0.0, 0.0))).radius(view::Live::Is(comma_tokens::radius_lg)).shrink(view::Live::Is(0.0)).ground(view::Live::By(fn() { comma_ui::alpha(comma_ui::colors().bg_secondary_hover, hand.shown(b)) }))
-        comma_ui::press_scale(b, 0.97)
-        let _ = b.box(fn(gl : view::View) -> Unit {
-          let _ = gl.width(view::Live::Is(Some(daily_glyph))).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
-          let _ = comma_ui::icon_node(gl, ic("CalendarIcon"), 14.0, ink)
-        })
-        let _ = words_node(b, fn() { msg("home_daily_meetings_connect") }, comma_ui::with_line(comma_tokens::type_scale_text_xs, comma_tokens::type_scale_text_sm.line), ink, weight=comma_tokens::weight_medium)
-      })
+      daily_calendar_connect(v, f)
     }
   })
+}
+
+// (where a person asks for a mail or calendar service Comma does not connect yet (HomeCalendarConnectMenu.tsx
+// `SUPPORT_EMAIL`))
+let support_email : String = "support@cue.surf"
+
+///|
+/// The mail Don't see your mailbox? starts in the mail app (HomeCalendarConnectMenu.tsx): to support, with the template's
+/// subject and body (`encodeURIComponent` each).
+pub fn calendar_other_mailto() -> String {
+  "mailto:" + support_email + "?subject=" + uri_component(msg("home_daily_calendar_other_subject")) + "&body=" + uri_component(msg("home_daily_calendar_other_body"))
+}
+
+// Connect calendar for meetings (`.comma-fp-daily-inline-connect`, `fp-daily-connect-calendar`: the calendar glyph in
+// the glyph column, xs medium tertiary on the sm line, `padding sm --fp-daily-bleed` hung out by the bleed, rounded lg;
+// under the pointer bg-secondary-hover and primary over 140ms, pressed to 0.97). In a workspace it opens the calendars
+// today's meetings are read from (HomeCalendarConnectMenu.tsx, `placement="bottom start"`): Google Calendar and
+// Outlook, each with its mark, starting that plugin's install as Plugins' Add does; under a separator, Don't see your
+// mailbox?, a mail to support from the template. With no workspace it opens Plugins.
+fn daily_calendar_connect(v : view::View, f : Frame) -> Unit {
+  let m = f.model
+  let open = signals::signal(false)
+  let in_workspace = fn() { m.ui.workspace_id.get() != "" }
+  let b = plain_button(v, fn() { msg("home_daily_meetings_connect") }, fn() {
+    if signals::untracked(in_workspace) {
+      comma_ui::cause(fn() { open.set(!signals::untracked(fn() { open.get() })) })
+    } else {
+      connect_apps(m)
+    }
+  }, fn(b : view::View) {
+    let hand = comma_ui::eased_by(b, fn() { desk_lit(b) || open.get() }, 140.0, desk_css_ease)
+    let ink = fn() { comma_ui::mix(comma_ui::colors().text_primary, hand.shown(b), comma_ui::colors().text_tertiary) }
+    let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(daily_gap)).padding(view::Live::Is((daily_bleed, comma_tokens::space_sm, daily_bleed, comma_tokens::space_sm))).margin(view::Live::Is((-daily_bleed, 0.0, 0.0, 0.0))).radius(view::Live::Is(comma_tokens::radius_lg)).shrink(view::Live::Is(0.0)).ground(view::Live::By(fn() { comma_ui::alpha(comma_ui::colors().bg_secondary_hover, hand.shown(b)) }))
+    comma_ui::press_scale(b, 0.97)
+    let _ = b.box(fn(gl : view::View) -> Unit {
+      let _ = gl.width(view::Live::Is(Some(daily_glyph))).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+      let _ = comma_ui::icon_node(gl, ic("CalendarIcon"), 14.0, ink)
+    })
+    let _ = words_node(b, fn() { msg("home_daily_meetings_connect") }, comma_ui::with_line(comma_tokens::type_scale_text_xs, comma_tokens::type_scale_text_sm.line), ink, weight=comma_tokens::weight_medium)
+  })
+  let _ = b.says(view::Live::By(fn() { Some(view::said(view::Role::Button, label=msg("home_daily_meetings_connect"), expanded=open.get())) }))
+  // (HomeCalendarConnectMenu.tsx:47 `install({ pluginId: key, workspaceId })`: the workspace it was picked in, no origin)
+  let install = fn(id : String) { m.act(comma_app_state::AppAction::InstallPlugin(id, "plugins", signals::untracked(fn() { m.ui.workspace_id.get() }))) }
+  let logo = fn(name : String) { fn(lv : view::View) { let _ = comma_ui::brand_logo_node(lv, name, comma_tokens::space_xl) } }
+  comma_ui::menu_node(f.layer, b, open, fn() {
+    [
+      comma_ui::menu_item(msg("home_daily_calendar_google"), fn() { install("google") }, leading=logo("GoogleCalendarProviderLogo")),
+      comma_ui::menu_item(msg("home_daily_calendar_outlook"), fn() { install("outlook") }, leading=logo("OutlookProviderLogo")),
+      comma_ui::menu_item(msg("home_daily_calendar_other"), fn() { m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::OpenExternal(calendar_other_mailto()))) }, divided=true),
+    ]
+  }, label=msg("home_daily_meetings_connect"))
 }
 
 // In progress: the running Tasks, each with the turning loader and what its Agent last said, opening the Task; none,
@@ -1317,6 +1455,29 @@ fn collabs_group(g : view::View, f : Frame, collabs : () -> Array[DailyCollab]) 
         } else {
           None
         }
+        let faces = r.faces
+        let face_total = r.face_total
+        let meta_text = r.meta
+        let meta_view : Option[(view::View, () -> Int64) -> Unit] = if faces.length() > 0 {
+          let names : Array[String] = []
+          let pictures : Array[String] = []
+          for face in faces {
+            names.push(face.name)
+            pictures.push(face.avatar)
+          }
+          Some(fn(copy : view::View, ring : () -> Int64) -> Unit {
+            let _ = copy.box(fn(row : view::View) -> Unit {
+              let _ = row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).min_width(view::Live::Is(Some(0.0)))
+              let _ = face_stack(row, names, size=comma_ui::AvatarSize::Avatar2xs, surface=ring, max=3, total=face_total, flush=true, pictures~, model=m)
+              if meta_text != "" {
+                let w = words_node(row, fn() { meta_text }, comma_tokens::type_scale_text_xs, fn() { comma_ui::colors().text_quaternary }, max_lines=1)
+                let _ = w.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+              }
+            })
+          })
+        } else {
+          None
+        }
         daily_row(list, r.title, press, fn(gl) {
           if status == "invited" {
             let _ = comma_ui::icon_node(gl, ic("InviteIcon"), 14.0, fn() { comma_ui::colors().fg_warning_primary })
@@ -1328,7 +1489,7 @@ fn collabs_group(g : view::View, f : Frame, collabs : () -> Array[DailyCollab]) 
           } else {
             let _ = status_glyph_node(gl, comma_app_state::TaskState::InProgress, 14.0, spins=false)
           }
-        }, r.title, r.meta, "")
+        }, r.title, meta_text, "", meta_view~)
       }
     })
   })

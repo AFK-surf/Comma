@@ -6,6 +6,7 @@
 # Husky generates hook shims here during local installs.
 
 # Build outputs and caches
+/output/
 **/dist/
 # Release archives build:native fetches and verifies (synchronicity).
 **/.native-cache/
@@ -23,6 +24,10 @@
 **/test-results/
 clients/packages/i18n/src/paraglide/
 clients/packages/i18n/.paraglide-*/
+# Native capability artifacts: made from capability-leaves.ts before every
+# build, test and typecheck (clients/scripts/native-capability-artifacts.mjs).
+clients/packages/native-bridge/src/generated/native-capability-artifacts.ts
+clients/apps/electron/src/main/generated/native-capability-main-artifacts.ts
 # Electron release packaging output (electron-release-*.yml stages files in
 # clients/artifacts/). Keep this path-scoped: bare "artifacts/" would also
 # swallow Elixir source under systems/**/artifacts/.

@@ -17,6 +17,11 @@ defmodule SalixSignal.CallMedia.ConnectionTest do
   @pg SalixVoice.PG
   @call_id 0x0123456789ABCDEF
 
+  defmodule OrdinaryGroupDirectory do
+    @moduledoc false
+    def get_group(group_id), do: {:ok, %{"group_id" => group_id}}
+  end
+
   setup do
     S3.delete(Keys.ctl_system_voice())
 
@@ -27,7 +32,12 @@ defmodule SalixSignal.CallMedia.ConnectionTest do
         "max_calls_per_node" => 50
       })
 
-    env = [model_mod: Fake, fake_model_observer: SystemsRuntime.Proc.self(), metering_mod: nil]
+    env = [
+      model_mod: Fake,
+      fake_model_observer: SystemsRuntime.Proc.self(),
+      metering_mod: nil,
+      group_directory_mod: OrdinaryGroupDirectory
+    ]
 
     previous =
       Enum.map(env, fn {key, _} -> {key, SystemsRuntime.fetch_env(:salix_voice, key)} end)

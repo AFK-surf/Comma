@@ -18,9 +18,7 @@ import {
 } from "@comma/ui/components/portal";
 import { Toaster } from "@comma/ui/components/toast";
 import {
-  Suspense,
   useCallback,
-  lazy,
   useContext,
   useEffect,
   useLayoutEffect,
@@ -114,25 +112,9 @@ const SettingsRouteComponent =
     ? RecommendationMockDebugSettingsRoute
     : AppSettingsRoute;
 
-const CommaNavTraceRoot = import.meta.env.DEV
-  ? lazy(() =>
-      import("../devtools/CommaNavTraceRoot").then((module) => ({
-        default: module.CommaNavTraceRoot,
-      }))
-    )
-  : null;
-
-const DevLayoutInspector = import.meta.env.DEV
-  ? lazy(() =>
-      import("@comma/layout-inspector").then((module) => ({
-        default: module.LayoutInspector,
-      }))
-    )
-  : null;
-
 // Root layout: resolve native info once and expose it. The route hierarchy
-// decides workbench vs the authenticated product session. Settings is a
-// location of that session, not a competing layout.
+// decides the authenticated product session. Settings is a location of that
+// session, not a competing layout.
 export function CommaRootLayout() {
   const nativeInfo = useNativeInfo();
 
@@ -150,16 +132,6 @@ export function CommaRootLayout() {
           `overflow: hidden` ancestor can clip the card or its shadow. */}
       <Toaster />
       <DesktopAppPromptHost />
-      {CommaNavTraceRoot ? (
-        <Suspense fallback={null}>
-          <CommaNavTraceRoot />
-        </Suspense>
-      ) : null}
-      {DevLayoutInspector ? (
-        <Suspense fallback={null}>
-          <DevLayoutInspector />
-        </Suspense>
-      ) : null}
     </NativeInfoContext.Provider>
   );
 }
@@ -719,21 +691,6 @@ function useSettledElementWidth(element: HTMLElement | null) {
     };
   }, [element]);
   return width;
-}
-
-// Bare host for the dev-only runtime workbench: no auth gate, no shell chrome.
-export function CommaWorkbenchHost({ children }: { children: ReactNode }) {
-  const nativeInfo = useContext(NativeInfoContext);
-
-  return (
-    <main
-      className="comma-runtime-workbench-host h-screen min-h-0 w-full min-w-0"
-      data-os={nativeInfo.os}
-      data-platform={nativeInfo.platform}
-    >
-      {children}
-    </main>
-  );
 }
 
 function useNativeInfo() {

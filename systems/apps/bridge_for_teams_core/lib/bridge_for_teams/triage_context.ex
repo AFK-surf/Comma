@@ -11,20 +11,20 @@ defmodule BridgeForTeams.TriageContext do
   production owners; ordinary fixture mode may still inject its closed ports.
   """
 
+  import SalixIM.Triage.LinkProjection,
+    only: [project_links: 3, project_link_refs: 2, raw_message_links: 1]
+
   require Logger
 
   alias BridgeForTeams.{Agents, Meetings, Memberships, Projects}
   alias BridgeForTeams.SourcedContext.Grounding
+  alias SalixIM.CredentialRedaction
   alias SalixIM.ProviderConnects
   alias SalixIM.Provider.Slack.Addressee
 
-  alias SalixIM.Triage.{
-    CanonicalJSON,
-    ExpressionContext,
-    FileAttachments,
-    IdentityContract,
-    IdentityFenceHandle
-  }
+  alias SalixIM.Triage.{FileAttachments, IdentityContract, IdentityFenceHandle}
+  alias SalixIM.CanonicalJSON
+  alias SalixIM.ExpressionContext
 
   @required_authority ~w(connect_id connect_generation workspace_id channel_id thread_ts)
   @identity_option_keys ~w(
@@ -60,11 +60,10 @@ defmodule BridgeForTeams.TriageContext do
     self_agent_identity_revision_sha256
     source_origin_sha256
   )
-  alias SalixIM.Triage.{ChannelBatch, ClickHouseReader}
+  alias SalixIM.Triage.ChannelBatch
+  alias SalixIM.SlackMessageMirror.Reader
 
   @sha256 ~r/\A[0-9a-f]{64}\z/
-  @raw_uri ~r/\b[a-z][a-z0-9+.-]*:\/\/[^\s<>"']+/i
-  @slack_mrkdwn_link ~r/<(https?:\/\/[^>|]+)(?:\|[^>]*)?>/i
 
   @spec freeze(map(), keyword()) :: {:ok, map()} | {:error, term()}
   def freeze(%{"source_authority" => authority} = input, opts) when is_map(authority) do
@@ -540,19 +539,23 @@ defmodule BridgeForTeams.TriageContext do
     if valid?, do: :ok, else: {:error, :invalid_identity_profile}
   end
 
+  # The `module` labels are part of the persisted v4/v5 private-bundle
+  # contract (`IdentityContract.valid_source_observation?/2`). The label of
+  # `SalixIM.ExpressionContext` keeps its pre-move name so stored bundles and
+  # nodes of either version accept the same observation.
   defp source_observation do
     [
-      __MODULE__,
-      @identity_product_source,
-      SalixIM.ProviderConnects,
-      SalixIM.Triage.ExpressionContext,
-      @identity_thread_reader
+      {__MODULE__, Atom.to_string(__MODULE__)},
+      {@identity_product_source, Atom.to_string(@identity_product_source)},
+      {SalixIM.ProviderConnects, "Elixir.SalixIM.ProviderConnects"},
+      {SalixIM.ExpressionContext, "Elixir.SalixIM.Triage.ExpressionContext"},
+      {@identity_thread_reader, Atom.to_string(@identity_thread_reader)}
     ]
-    |> Enum.reduce_while({:ok, []}, fn module, {:ok, observations} ->
+    |> Enum.reduce_while({:ok, []}, fn {module, label}, {:ok, observations} ->
       case :code.get_object_code(module) do
         {^module, object_code, _path} when is_binary(object_code) ->
           observation = %{
-            "module" => Atom.to_string(module),
+            "module" => label,
             "object_code_sha256" => CanonicalJSON.sha256(object_code)
           }
 
@@ -1450,7 +1453,7 @@ defmodule BridgeForTeams.TriageContext do
     do: {:error, :identity_projection_invalid}
 
   defp source_messages_deleted?(events, authority, connect) do
-    reader = ClickHouseReader.impl()
+    reader = Reader.impl()
     keys = events |> Enum.map(&ChannelBatch.micros(&1["message_ts"])) |> Enum.uniq()
 
     scope = %{
@@ -1558,63 +1561,6 @@ defmodule BridgeForTeams.TriageContext do
   defp valid_projected_reactions?(_reactions), do: false
 
   defp project_provider_safe_text(text, _registry), do: trim(text)
-
-  defp project_links(messages, projected, registry) do
-    registry.links
-    |> Enum.sort_by(fn {_raw, ref} -> ref end)
-    |> Enum.map(fn {raw, ref} ->
-      occurrences =
-        messages
-        |> Enum.with_index()
-        |> Enum.filter(fn {message, _index} -> raw in extract_raw_links(message["text"]) end)
-        |> Enum.map(fn {_message, index} -> Enum.at(projected, index) end)
-
-      %{
-        "link_ref" => ref,
-        "display_alias" => link_display_alias(ref),
-        "message_refs" => occurrences |> Enum.map(& &1["message_ref"]) |> Enum.uniq(),
-        "source_refs" => occurrences |> Enum.map(& &1["source_ref"]) |> Enum.uniq()
-      }
-    end)
-  end
-
-  defp project_link_refs(text, registry) do
-    text
-    |> extract_raw_links()
-    |> Enum.map(&registry.links[&1])
-    |> Enum.filter(&present?/1)
-    |> Enum.uniq()
-    |> Enum.sort()
-  end
-
-  defp raw_message_links(messages) do
-    messages
-    |> Enum.flat_map(&extract_raw_links(&1["text"]))
-    |> Enum.uniq()
-    |> Enum.sort()
-  end
-
-  defp extract_raw_links(text) when is_binary(text) do
-    slack_links =
-      @slack_mrkdwn_link
-      |> Regex.scan(text, capture: :all_but_first)
-      |> Enum.map(&hd/1)
-
-    generic_links =
-      Regex.replace(@slack_mrkdwn_link, text, " ")
-      |> then(&Regex.scan(@raw_uri, &1, capture: :first))
-      |> Enum.map(&hd/1)
-
-    (slack_links ++ generic_links)
-    |> Enum.map(&String.replace(&1, ~r/[.,;:!?\)\]\}]+$/, ""))
-    |> Enum.reject(&(&1 == ""))
-    |> Enum.uniq()
-  end
-
-  defp extract_raw_links(_text), do: []
-
-  defp link_display_alias("link://run/" <> suffix), do: "@link:#{suffix}"
-  defp link_display_alias(_ref), do: "@link:l000"
 
   defp nonempty_or("", fallback), do: fallback
   defp nonempty_or(value, _fallback), do: value
@@ -2242,7 +2188,7 @@ defmodule BridgeForTeams.TriageContext do
              is_binary(value) and is_binary(source_ref) and count > 0 ->
         text = retained_context_text(kind, subject, value, entry)
 
-        if IdentityContract.redact_untrusted_text(text) == text do
+        if CredentialRedaction.redact_untrusted_text(text) == text do
           [
             %{
               "kind" => "retained_#{kind}",

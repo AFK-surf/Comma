@@ -112,7 +112,7 @@ defmodule SalixIM.PrivacyCftRouter do
   defp reply_to_bot?(provider, connect, parent_id) do
     case api(provider).get(connect, "/im/v1/messages/#{URI.encode_www_form(parent_id)}") do
       {:ok, %{"items" => [%{"sender" => %{} = sender} | _]}} ->
-        text(sender["sender_type"]) == "app" and
+        text(sender["sender_type"]) in ["app", "bot"] and
           text(sender["id"]) in Enum.reject(
             [text(connect["bot_open_id"]), text(connect["app_id"])],
             &(&1 == "")
@@ -127,7 +127,7 @@ defmodule SalixIM.PrivacyCftRouter do
     ids = map(sender["sender_id"])
     id = [text(ids["open_id"]), text(ids["app_id"])] |> Enum.find("", &(&1 != ""))
 
-    text(sender["sender_type"]) == "app" and id != "" and
+    text(sender["sender_type"]) in ["app", "bot"] and id != "" and
       id in [text(connect["bot_open_id"]), text(connect["app_id"])]
   end
 

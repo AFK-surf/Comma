@@ -9,7 +9,8 @@ defmodule SalixIM.LineProviderTest do
 
   alias SalixIM.{LineInbound, Provider, ProviderConnects, ProviderHTTP}
   alias SalixIM.TestSupport.BanditServer
-  alias SalixStore.{CasRecord, Ids, Keys, S3}
+  alias SalixIM.TestSupport.RouterFixture
+  alias SalixStore.S3
 
   @secret "8c570fa6dd201bb328f1c1eac23a96d8"
   @token "line-channel-access-token"
@@ -69,6 +70,12 @@ defmodule SalixIM.LineProviderTest do
     defp answer(_method, _path, _body, _conn), do: {404, %{"message" => "Not found"}}
   end
 
+  defmodule PausedSwarm do
+    @moduledoc "An AI colleague whose lead paused it (`SalixIM.Ports.CmftVoice`)."
+    def triage_voice(_group_id), do: {:ok, :paused}
+    def swarm_paused?(_group_id), do: {:ok, true}
+  end
+
   setup do
     previous = %{
       s3: SystemsRuntime.get_env(:salix_store, :s3_backend),
@@ -78,7 +85,7 @@ defmodule SalixIM.LineProviderTest do
     SystemsRuntime.put_env(:salix_store, :s3_backend, S3.Fake)
     start_supervised!(S3.Fake)
     SalixAgent.TestSupport.configure_control_fixtures!()
-    SystemsRuntime.put_env(:salix_im, :line_api_base_url, BanditServer.serve!(API))
+    SystemsRuntime.put_env(:salix_im, :line_api_base_url, BanditServer.serve_shared_plug!(API))
     SystemsRuntime.put_env(:salix_im, :line_test_pid, SystemsRuntime.Proc.self())
 
     on_exit(fn ->
@@ -88,7 +95,7 @@ defmodule SalixIM.LineProviderTest do
     end)
 
     tenant = SalixAgent.TestSupport.new_tenant_id()
-    {group_id, router_id} = group_with_router(tenant)
+    {group_id, router_id} = RouterFixture.group_with_router(tenant)
     suffix = Integer.to_string(SystemsRuntime.Proc.unique_integer([:positive]))
 
     {:ok, connect} =
@@ -112,28 +119,23 @@ defmodule SalixIM.LineProviderTest do
     }
   end
 
-  defp restore(app, key, nil), do: SystemsRuntime.delete_env(app, key)
-  defp restore(app, key, value), do: SystemsRuntime.put_env(app, key, value)
+  # The Group is an AI colleague's, and its lead paused it.
+  defp pause!(group_id) do
+    previous = SystemsRuntime.get_env(:salix_im, :cmft_voice_mod)
+    SystemsRuntime.put_env(:salix_im, :cmft_voice_mod, PausedSwarm)
+    ExUnit.Callbacks.on_exit(fn -> restore(:salix_im, :cmft_voice_mod, previous) end)
 
-  defp group_with_router(tenant) do
-    group_id = Ids.new_group_id(tenant)
-
-    router =
-      SalixAgent.TestSupport.create_control_agent!(Ids.new_agent_id(group_id), %{
-        "tenant_id" => tenant,
-        "group_id" => group_id,
-        "name" => "Router",
-        "role" => "router"
-      })
-
-    {:ok, _} =
-      CasRecord.update(
-        Keys.ctl_group(group_id),
-        &Map.put(&1, "router_agent_id", router["agent_id"])
+    {:ok, _group} =
+      SalixStore.CasRecord.update(
+        SalixStore.Keys.ctl_group(group_id),
+        &Map.put(&1, "operator", true)
       )
 
-    {group_id, router["agent_id"]}
+    :ok
   end
+
+  defp restore(app, key, nil), do: SystemsRuntime.delete_env(app, key)
+  defp restore(app, key, value), do: SystemsRuntime.put_env(app, key, value)
 
   defp drain do
     receive do
@@ -219,7 +221,7 @@ defmodule SalixIM.LineProviderTest do
     refute inspect(ctx.connect) =~ @token
 
     # The product account serves many Groups, one LINE user each.
-    {other_group, _router} = group_with_router(ctx.tenant)
+    {other_group, _router} = RouterFixture.group_with_router(ctx.tenant)
 
     assert {:ok, %{"managed_peer_id" => @stranger, "disabled_at" => disabled_at}} =
              ProviderConnects.ensure_managed_line_im_connect(ctx.tenant, other_group, %{
@@ -266,6 +268,14 @@ defmodule SalixIM.LineProviderTest do
 
     assert router_inputs(ctx.group_id, "im_provider:line:#{ctx.connect["connect_id"]}:100001") ==
              []
+  end
+
+  # An error asks LINE to deliver the whole request again, and stops the
+  # events after it (`CommaWeb.LineIntegration.handle_webhook/3`).
+  test "a paused AI colleague's Group takes a person's message without a retry", ctx do
+    pause!(ctx.group_id)
+    assert :ok = deliver(ctx, [message_event("700", "are you there?", private_source())])
+    assert router_inputs(ctx.group_id, "im_provider:line:#{ctx.connect["connect_id"]}:700") == []
   end
 
   test "a private message reaches the Router Conversation once", ctx do

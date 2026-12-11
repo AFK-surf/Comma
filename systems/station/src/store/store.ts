@@ -622,8 +622,11 @@ export class Store {
     claimToken: string;
     inviteId?: string;
     taskElsewhere?: { station: string; task: string };
+    /// Written in the same transaction, after the rest (a proactive launch's use of its generation,
+    /// tasks/proactive-local-cli.ts): if it throws, nothing of the Session stays.
+    alsoInTransaction?: () => void;
   }): ThreadRow {
-    const { session, existingThreadId, newThread, connect, slot, isPrimary, answered, claimToken, inviteId, taskElsewhere } = params;
+    const { session, existingThreadId, newThread, connect, slot, isPrimary, answered, claimToken, inviteId, taskElsewhere, alsoInTransaction } = params;
     return this.#with((changes) => {
       const { thread, added, createdThread } = this.#tx(() => {
         this.#run(
@@ -728,6 +731,7 @@ export class Store {
           );
         }
 
+        alsoInTransaction?.();
         return { thread: resolved, added: joined, createdThread: madeNew };
       });
 

@@ -1,4 +1,4 @@
-import type { BrowserContext, Frame, Page } from "@playwright/test";
+import type { Page } from "@playwright/test";
 
 /**
  * One test clock for the pages of a Chromium or Electron browser context.
@@ -93,111 +93,6 @@ declare global {
     commaNativeFrame?: typeof requestAnimationFrame;
     commaAnimationFrame?: () => void;
   }
-}
-
-export async function installVirtualTime(
-  page: Page,
-  { start = Date.UTC(2026, 0, 1) }: { start?: number } = {}
-): Promise<VirtualTime> {
-  const context = page.context();
-  const loaded = () => context.pages().filter((each) => each.url() !== "about:blank");
-  // Keep the real frame callback before Playwright's clock replaces it.
-  await context.addInitScript(keepNativeFrame);
-  await context.addInitScript(trackPageMessages);
-  for (const each of loaded()) {
-    await each.evaluate(keepNativeFrame);
-    await each.evaluate(trackPageMessages);
-  }
-  await context.clock.install({ time: start });
-  await stopClock(context, start);
-  await context.addInitScript(runFramesOnTestClock);
-  for (const each of loaded()) await each.evaluate(runFramesOnTestClock);
-
-  const attached = new Map<Page, { detach(): Promise<void> }>();
-  const render = async (force = false) => {
-    for (const each of attached.keys()) {
-      if (each.isClosed()) attached.delete(each);
-      else
-        await each.evaluate((always) => window.commaVirtualTime?.render(always), force);
-    }
-  };
-  const run = async (ms: number) => {
-    for (let remaining = ms; remaining > 0; remaining -= virtualFrameMs) {
-      await context.clock.runFor(Math.min(virtualFrameMs, remaining));
-      await render();
-    }
-  };
-  // What the test did before a step renders first: a scroll, an input, a
-  // render React has not committed yet.
-  const advance = async (ms: number) => {
-    await render(true);
-    await run(ms);
-  };
-  const time: VirtualTime = {
-    advance,
-    // Any 16 ms span holds one frame.
-    advanceFrames: (count) => advance(count * virtualFrameMs),
-    async advanceUntil(condition, { frames = 120, page: target = page } = {}) {
-      await render(true);
-      for (let frame = 0; frame <= frames; frame += 1) {
-        if (await target.evaluate(condition)) return frame;
-        if (frame < frames) await run(virtualFrameMs);
-      }
-      throw new Error(`The page condition did not hold within ${frames} frames`);
-    },
-    async attach(target) {
-      attached.set(target, await attachPage(target));
-    },
-    async release() {
-      for (const [each, { detach }] of attached) if (!each.isClosed()) await detach();
-      attached.clear();
-      await context.clock.resume();
-    },
-    now: () =>
-      page.evaluate(() => performance.now() - (window.commaVirtualTime?.start ?? 0)),
-  };
-  await time.attach(page);
-  return time;
-}
-
-/**
- * Stops a just-installed clock. On a loaded page it already runs, so it stops
- * a moment ahead of `start`; timers due in that moment run first.
- */
-async function stopClock(context: BrowserContext, start: number) {
-  for (let ahead = 0; ; ahead = Math.max(100, ahead * 4)) {
-    try {
-      await context.clock.pauseAt(start + ahead);
-      return;
-    } catch (error) {
-      if (!String(error).includes("to the past") || ahead > 60_000) throw error;
-    }
-  }
-}
-
-async function attachPage(page: Page) {
-  const session = await page.context().newCDPSession(page);
-  const setTimelineRate = async (playbackRate: number) => {
-    await session.send("Animation.enable");
-    await session.send("Animation.setPlaybackRate", { playbackRate });
-  };
-  await setTimelineRate(0);
-  await page.addInitScript(markAttached, true);
-  if (page.url() !== "about:blank") await page.evaluate(markAttached, true);
-  // A new document starts its timeline at the normal rate.
-  const onNavigated = (frame: Frame) => {
-    if (frame === page.mainFrame()) void setTimelineRate(0).catch(() => undefined);
-  };
-  page.on("framenavigated", onNavigated);
-  return {
-    async detach() {
-      page.off("framenavigated", onNavigated);
-      await page.addInitScript(markAttached, false);
-      await page.evaluate(markAttached, false);
-      await setTimelineRate(1);
-      await session.detach();
-    },
-  };
 }
 
 export function markAttached(attached: boolean) {

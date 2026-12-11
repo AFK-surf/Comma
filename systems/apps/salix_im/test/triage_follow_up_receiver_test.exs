@@ -50,7 +50,14 @@ defmodule SalixIM.Triage.FollowUpReceiverTest do
       start_supervised!(S3.Fake)
     end
 
-    Repo.query!("TRUNCATE schedule_runs, schedules, triage_context_entries CASCADE")
+    Repo.query!("""
+    DO $$
+    BEGIN
+      DELETE FROM schedule_runs;
+      DELETE FROM schedules;
+      DELETE FROM triage_context_entries;
+    END $$;
+    """)
 
     # The deployment's review Runtime, which a follow-up re-enters: the test node runs none of its own.
     start_supervised!(

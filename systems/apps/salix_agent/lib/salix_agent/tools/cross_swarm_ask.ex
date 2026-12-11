@@ -162,9 +162,11 @@ defmodule SalixAgent.Tools.CrossSwarmAsk do
     do:
       "#{tool} is only for people on this Swarm's inbound whitelist: someone in this turn is not on it"
 
-  defp pick(_tool, [{_id, principal, origin}], ""), do: {principal, origin}
+  @doc false
+  # The one person's message a tool acts for (also `SalixAgent.Tools.OperatorProbation`).
+  def pick(_tool, [{_id, principal, origin}], ""), do: {principal, origin}
 
-  defp pick(tool, people, "") do
+  def pick(tool, people, "") do
     if people |> Enum.map(&elem(&1, 1)) |> Enum.uniq() |> length() == 1 and
          people |> Enum.map(&chat(elem(&1, 2))) |> Enum.uniq() |> length() == 1 do
       {_id, principal, origin} = List.last(people)
@@ -175,7 +177,7 @@ defmodule SalixAgent.Tools.CrossSwarmAsk do
     end
   end
 
-  defp pick(tool, people, wanted) do
+  def pick(tool, people, wanted) do
     case Enum.find(people, fn {id, _principal, _origin} -> id == wanted end) do
       {_id, principal, origin} -> {principal, origin}
       nil -> raise "#{tool}: source_message_id is not a message of this turn"
@@ -190,7 +192,8 @@ defmodule SalixAgent.Tools.CrossSwarmAsk do
   # `[{source_message_id, encoded principal, origin}]` for every asking input
   # of the turn, `[]` when it has none, or `:not_people` when any of them is
   # not a person's own provider message.
-  defp asking_people(ctx) do
+  @doc false
+  def asking_people(ctx) do
     context_only = ids(Map.get(ctx, :context_only_source_message_ids))
 
     asking =

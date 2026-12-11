@@ -154,6 +154,20 @@ const dropdownOptions = () =>
   within(document.querySelector<HTMLElement>('[data-slot="dropdown-popover"]')!);
 
 // The category the Settings modal was raised on (`openSettings(category)`), where a test sets one.
+/** Lane F's state as Main reports it, with today's count of suggestions shown. */
+function suggestionState(shownCount: number) {
+  return {
+    sensorStatus: "running" as const,
+    accessibilityGranted: true,
+    filesAndFoldersScope: "electron_main" as const,
+    screenRecordingRequested: false,
+    mutedApps: [],
+    allowlistedPasteApps: [],
+    todayStats: { shownCount, dailyShowLimit: 8, t1Calls: 0, dailyT1Limit: 120 },
+    authEpoch: 1,
+  };
+}
+
 const raisedOn = vi.hoisted(() => ({ category: undefined as string | undefined }));
 vi.mock("../components/settingsOverlay", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../components/settingsOverlay")>();
@@ -1467,6 +1481,47 @@ describe("AppSettingsRoute", () => {
     expect(readStoredClientSettings().openCommaShortcut).toEqual(openCommaShortcut);
   });
 
+  it("offers the Proactivity page only while the server's flag is on for the account", async () => {
+    installNativeBridgeMock({ platform: "electron", os: "macos" });
+    let offered = false;
+    const core = createScriptedCore({
+      values: (topic) =>
+        topic.topic === "workspaces"
+          ? {
+              status: "ready",
+              workspaces: [
+                { id: "ws_own", groupId: "grp_own", name: "Own", kind: "standard" },
+              ],
+              ...(offered ? { proactivityEnabled: true } : {}),
+            }
+          : undefined,
+    });
+    raisedOn.category = "recommendations";
+    try {
+      renderSettings(defaultAuth(), undefined, core);
+      await flush();
+      expect(
+        screen.queryByRole("button", { name: /^Proactive suggestions$/ })
+      ).not.toBeInTheDocument();
+      expect(
+        document.querySelector('[data-setting-id="proactivity.files.sensor"]')
+      ).toBeNull();
+
+      offered = true;
+      act(() => core.changed("workspaces"));
+      await flush();
+      // Merged into Recommendations: no duplicate standalone Proactivity item in the sidebar.
+      expect(
+        screen.queryByRole("button", { name: /^Proactive suggestions$/ })
+      ).not.toBeInTheDocument();
+      expect(
+        document.querySelector('[data-setting-id="proactivity.files.sensor"]')
+      ).not.toBeNull();
+    } finally {
+      raisedOn.category = undefined;
+    }
+  });
+
   it("shows no Permissions where the app has nothing to grant (outside macOS)", async () => {
     renderSettings();
 
@@ -1629,6 +1684,243 @@ describe("AppSettingsRoute", () => {
       window.dispatchEvent(new Event("focus"));
     });
     expect(getPermissions).toHaveBeenCalledTimes(2);
+  });
+
+  it("draws this Mac's coding tools and remembered choice from Main's snapshot, reads the drafts, and acts on them", async () => {
+    const drafts = [
+      {
+        draftId: "draft_q4",
+        draftRev: 2,
+        rootKey: "root_q4",
+        mailKey: "mail:q4",
+        title: "Q4 Review PRD",
+        expiresAtMs: Date.UTC(2026, 11, 11, 9, 0),
+      },
+    ];
+    const proactivity = {
+      listDrafts: vi.fn(async () => ({ ok: true, drafts })),
+      previewDraft: vi.fn(async () => ({ ok: true })),
+      // Main's local run snapshot for the scope it is in, and the commands that name it.
+      localRun: createNativeStateBridgeMock(() => ({
+        scope: {
+          workspaceId: "ws-2",
+          deviceId: "dev-mac",
+          userId: "ada@example.com",
+          scopeEpoch: 1,
+          userDisplay: "Ada",
+          workspaceName: "Ada",
+          deviceName: "Ada’s MacBook Air",
+        },
+        status: "ready" as const,
+        preferences: [
+          {
+            runtime: "codex" as const,
+            enabled: false,
+            available: true,
+            accountSource: "local_cli" as const,
+            updatedAtMs: 0,
+          },
+          {
+            runtime: "dsh" as const,
+            enabled: true,
+            available: true,
+            accountSource: "workspace" as const,
+            updatedAtMs: 0,
+          },
+        ],
+        choice: { runtime: "dsh" as const, targetDir: "/Users/ada/code/acme" },
+        revision: 3,
+      })),
+      refreshLocalRun: vi.fn(async () => ({ ok: true })),
+      setLocalCliPreference: vi.fn(async () => ({ ok: true })),
+      saveLocalCliChoice: vi.fn(async () => ({ ok: true })),
+      clearLocalCliChoice: vi.fn(async () => ({ ok: true })),
+    };
+    installNativeBridgeMock({
+      platform: "electron",
+      os: "macos",
+      self: { role: "main-window", windowId: "win_main" },
+      connectorRuntime: {
+        state: createNativeStateBridgeMock(() => ({
+          revision: 1,
+          scopes: [
+            {
+              workspaceId: "ws-2",
+              available: true,
+              scope: "" as const,
+              deviceId: "dev-mac",
+            },
+          ],
+        })),
+      },
+      proactivity,
+    });
+    // The server's flag offers Proactivity to the account: without it the page and its reads are not there.
+    const core = createScriptedCore({
+      values: (topic) =>
+        topic.topic === "workspace"
+          ? resolvedWorkspace("ws-2")
+          : topic.topic === "workspaces"
+            ? {
+                status: "ready",
+                workspaces: [
+                  { id: "ws-2", groupId: "grp-2", name: "Ada", kind: "standard" },
+                ],
+                proactivityEnabled: true,
+              }
+            : topic.topic === "devices"
+              ? {
+                  loading: false,
+                  failed: false,
+                  hasMore: false,
+                  workspace: "ws-2",
+                  cloud: null,
+                  checks: {},
+                  devices: [
+                    {
+                      device_id: "dev-mac",
+                      name: "Ada’s MacBook Air",
+                      online: true,
+                      platform: "macos",
+                      agents: [],
+                      access: "full",
+                    },
+                  ],
+                }
+              : undefined,
+    });
+    // On a Mac, where the page works (jsdom's own user agent names the host's system).
+    vi.spyOn(window.navigator, "platform", "get").mockReturnValue("MacIntel");
+    // Legacy deep link "proactivity" normalizes to "recommendations".
+    raisedOn.category = "proactivity";
+    try {
+      renderSettings(undefined, undefined, core);
+      await flush();
+
+      expect(
+        screen.queryByRole("button", { name: /^Proactive suggestions$/ })
+      ).not.toBeInTheDocument();
+      expect(proactivity.listDrafts).toHaveBeenCalledWith({ workspaceId: "ws-2" });
+      // Opening the page has Main read this Mac's again, for the scope it is in.
+      const scope = {
+        workspaceId: "ws-2",
+        deviceId: "dev-mac",
+        userId: "ada@example.com",
+        scopeEpoch: 1,
+      };
+      expect(proactivity.refreshLocalRun).toHaveBeenCalledWith(scope);
+      // Tool switches moved to Devices → This Mac; Recommendations keeps default tool + folder.
+      expect(
+        document.querySelector('[data-setting-id="proactivity.local-cli.codex"]')
+      ).toBeNull();
+      const choice = setting("proactivity.local-cli.choice");
+      expect(choice.getByRole("button", { name: /Default tool/i })).toHaveTextContent(
+        "DeepSeek"
+      );
+      const folder = setting("proactivity.local-cli.folder");
+      expect(folder.getByText("~/code/acme")).toBeInTheDocument();
+      await user.click(folder.getByRole("button", { name: "Change folder" }));
+      const dialog = screen.getByRole("dialog", { name: "Run on Ada’s MacBook Air" });
+      await user.click(within(dialog).getByRole("button", { name: "Save" }));
+      await vi.waitFor(() => {
+        expect(
+          screen.queryByRole("dialog", { name: "Run on Ada’s MacBook Air" })
+        ).toBeNull();
+      });
+      expect(proactivity.saveLocalCliChoice).toHaveBeenCalledWith({
+        ...scope,
+        runtime: "dsh",
+        targetDir: "/Users/ada/code/acme",
+        revision: 3,
+      });
+
+      // The draft whose row left opens in its preview from here.
+      await user.click(
+        setting("proactivity.ready-drafts.draft_q4").getByRole("button", {
+          name: "View Q4 Review PRD",
+        })
+      );
+      expect(proactivity.previewDraft).toHaveBeenCalledWith({
+        workspaceId: "ws-2",
+        draftId: "draft_q4",
+        draftRev: 2,
+      });
+
+      // Jump to Devices → This Mac to toggle local coding tools.
+      await user.click(
+        setting("proactivity.local-cli.manage").getByRole("button", {
+          name: "Open Devices",
+        })
+      );
+      await flush();
+      await user.click(screen.getByRole("button", { name: /Ada’s MacBook Air/ }));
+      await flush();
+      expect(setting("proactivity.local-cli.dsh").getByRole("switch")).toBeChecked();
+      await user.click(setting("proactivity.local-cli.codex").getByRole("switch"));
+      expect(proactivity.setLocalCliPreference).toHaveBeenCalledWith({
+        ...scope,
+        runtime: "codex",
+        enabled: true,
+        revision: 3,
+      });
+    } finally {
+      raisedOn.category = undefined;
+    }
+  });
+
+  it("keeps the newest suggestion state when an older answer about it lands later", async () => {
+    // A read of the state is answered only after a newer one came.
+    let answer: ((snapshot: ReturnType<typeof suggestionState>) => void) | undefined;
+    let live: ((snapshot: ReturnType<typeof suggestionState>) => void) | undefined;
+    const state = {
+      get: vi.fn(
+        () =>
+          new Promise<ReturnType<typeof suggestionState>>((resolve) => {
+            answer = resolve;
+          })
+      ),
+      subscribe: vi.fn(
+        (listener: (snapshot: ReturnType<typeof suggestionState>) => void) => {
+          live = listener;
+          return () => {
+            live = undefined;
+          };
+        }
+      ),
+    };
+    installNativeBridgeMock({
+      platform: "electron",
+      os: "macos",
+      proactivity: { state } as never,
+    });
+    const core = createScriptedCore({
+      values: (topic) =>
+        topic.topic === "workspace"
+          ? resolvedWorkspace("ws-2")
+          : topic.topic === "workspaces"
+            ? {
+                status: "ready",
+                workspaces: [
+                  { id: "ws-2", groupId: "grp-2", name: "Ada", kind: "standard" },
+                ],
+                proactivityEnabled: true,
+              }
+            : undefined,
+    });
+    vi.spyOn(window.navigator, "platform", "get").mockReturnValue("MacIntel");
+    raisedOn.category = "proactivity";
+    try {
+      renderSettings(undefined, undefined, core);
+      await flush();
+      act(() => live?.(suggestionState(3)));
+      await act(async () => answer?.(suggestionState(1)));
+      await flush();
+      expect(
+        screen.getByText("Up to 8 suggestions a day, 3 so far today.")
+      ).toBeInTheDocument();
+    } finally {
+      raisedOn.category = undefined;
+    }
   });
 
   it("loads and updates the native application preferences on macOS", async () => {

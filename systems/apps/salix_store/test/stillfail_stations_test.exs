@@ -8,7 +8,7 @@ defmodule SalixStore.StillfailStationsTest do
   @other_group "grp1_sf_dir_test_2"
 
   setup do
-    Repo.query!("TRUNCATE salix_stillfail_stations")
+    Repo.query!("DELETE FROM salix_stillfail_stations")
     :ok
   end
 

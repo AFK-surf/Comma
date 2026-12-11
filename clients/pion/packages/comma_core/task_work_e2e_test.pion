@@ -209,12 +209,14 @@ test "task work e2e: a Task the account joined waits for its memberships, then i
   h.cmd(CoreCmd::OpenTaskIn("g_h", "t9"))
   debug_assert(!h.has_request("GET", "/v1/comma/groups/g_h/"), "not the host's Group's route")
   debug_assert(h.respond("GET", "/v1/comma/collaborations?workspace_id=ws_1", 200, TW_MEMBERSHIPS), "the memberships read first")
-  debug_assert(h.respond("GET", "/v1/comma/collaborations/g_h/t9/messages?limit=50", 200, "{\"data\":[],\"has_more\":false}"), "read as a member")
+  debug_assert(h.answer_detail("g_h", "t9", "{\"data\":[],\"has_more\":false}"), "read as a member")
   debug_assert(h.stream_open("/v1/comma/collaborations/g_h/t9/events"), "followed as a member")
   debug_assert(h.core.together_role("t9") == "member" && h.core.joined_task("g_h", "t9"), "a member")
   debug_assert(h.stream_accept("/v1/comma/collaborations/g_h/t9/events", 200, ""), "open")
-  debug_assert(h.stream_push("/v1/comma/collaborations/g_h/t9/events", "event: message\ndata: {\"type\":\"conversation_list_invalidated\",\"group_id\":\"g_h\",\"version\":\"2\"}\n\n"), "it changed")
-  debug_assert(h.respond("GET", "/v1/comma/collaborations/g_h/t9/messages?limit=50", 200, "{\"data\":[],\"has_more\":false}"), "read again")
+  debug_assert(h.stream_push("/v1/comma/collaborations/g_h/t9/events", "event: message\ndata: {\"type\":\"conversation_list_invalidated\",\"group_id\":\"g_h\",\"kind\":\"agent_task\",\"version\":\"2\"}\n\n"), "it changed")
+  // (its detail, after what is held: here nothing, conversationChannel.ts `pollDetail`)
+  debug_assert(tw_detail_asked(h), "read again")
+  debug_assert(h.respond("GET", "/v1/comma/collaborations/g_h/t9", 200, "{\"group_id\":\"g_h\",\"id\":\"t9\",\"kind\":\"agent_task\",\"status\":\"active\",\"title\":\"Trip\",\"messages\":[]}"), "its detail answered")
   h.cmd(CoreCmd::SetComposer("t9", "On it"))
   h.cmd(CoreCmd::Send("t9"))
   debug_assert(h.has_request("POST", "/v1/comma/collaborations/g_h/t9/messages"), "written as a member")
@@ -256,37 +258,72 @@ test "task work e2e: a member's stream of a joined Task gives its Worker's statu
   let h = tw_host()
   h.cmd(CoreCmd::OpenTaskIn("g_h", "t9"))
   debug_assert(h.respond("GET", "/v1/comma/collaborations?workspace_id=ws_1", 200, TW_MEMBERSHIPS), "the memberships read first")
-  debug_assert(h.respond("GET", "/v1/comma/collaborations/g_h/t9/messages?limit=50", 200, "{\"data\":[],\"has_more\":false}"), "read as a member")
+  debug_assert(h.answer_detail("g_h", "t9", "{\"data\":[],\"has_more\":false}"), "read as a member")
   debug_assert(h.stream_accept("/v1/comma/collaborations/g_h/t9/events", 200, ""), "followed as a member")
   debug_assert(tw_line(h) == "", "no one reports yet")
   debug_assert(h.stream_push("/v1/comma/collaborations/g_h/t9/events", tw_statuses("active")), "the Worker works")
   debug_assert(tw_line(h) == "w_1:active", "the line has the Worker at work: \{tw_line(h)}")
   debug_assert(h.core.task_participants("t9").length() == 1, "its participants kept as the host's are")
-  debug_assert(!h.has_request("GET", "/v1/comma/collaborations/g_h/t9/messages"), "a status is no change of the Task's messages")
+  debug_assert(!h.has_request("GET", "/v1/comma/collaborations/g_h/t9/messages") && !tw_detail_asked(h), "a status is no change of the Task's messages")
   debug_assert(h.stream_push("/v1/comma/collaborations/g_h/t9/events", tw_statuses("")), "the Worker idle")
   debug_assert(tw_line(h) == "", "the line empty again: \{tw_line(h)}")
   debug_assert(h.stream_push("/v1/comma/collaborations/g_h/t9/events", tw_statuses_of("g_other", "t9", [("w_1", "active")])), "another Group's frame")
   debug_assert(tw_line(h) == "", "another Group's frame changes nothing: \{tw_line(h)}")
-  debug_assert(h.stream_push("/v1/comma/collaborations/g_h/t9/events", "event: message\ndata: {\"type\":\"conversation_list_invalidated\",\"group_id\":\"g_h\",\"version\":\"2\"}\n\n"), "it changed")
-  debug_assert(h.has_request("GET", "/v1/comma/collaborations/g_h/t9/messages"), "a change is read")
+  debug_assert(h.stream_push("/v1/comma/collaborations/g_h/t9/events", "event: message\ndata: {\"type\":\"conversation_list_invalidated\",\"group_id\":\"g_h\",\"kind\":\"agent_task\",\"version\":\"2\"}\n\n"), "it changed")
+  debug_assert(tw_detail_asked(h), "a change is read")
 }
 
-test "task work e2e: the host's open Task's line follows its participants, from the Tasks stream and its Worker's feed; a stopped bound Worker gives the line to the one at work" {
+// (Task t9's detail asked for as a member, after what is held or from nothing)
+fn tw_detail_asked(h : FakeHost) -> Bool {
+  for r in h.waiting() {
+    if r.req.method == "GET" && (r.req.path == "/v1/comma/collaborations/g_h/t9" || r.req.path.starts_with("/v1/comma/collaborations/g_h/t9?")) {
+      return true
+    }
+  }
+  false
+}
+
+test "task work e2e: the host's open Task's line follows its participants from its conversation's stream alone; a stopped bound Worker gives the line to the one at work" {
+  // Old: the Tasks stream and the Worker's feed both wrote the open Task's line. New: while the Task's conversation
+  // follows it, its own stream (conversationChannel.ts `streamTaskInvalidations` `onParticipantStatuses`) is the one
+  // writer; the Tasks stream and the feed write it only when no open conversation follows the Task.
   let h = tw_host()
-  debug_assert(h.stream_accept("/v1/comma/groups/g_1/conversations/events", 200, ""), "the Tasks stream")
+  let tasks = "/v1/comma/groups/g_1/conversations/events?with="
+  debug_assert(h.stream_accept(tasks, 200, ""), "the Tasks stream")
   h.cmd(CoreCmd::OpenTaskIn("g_1", "t1"))
+  debug_assert(h.answer_detail("g_1", "t1", "{\"data\":[]}"), "its detail")
+  let own_path = "/v1/comma/groups/g_1/conversations/events?wait=30000&conversation_id=t1"
+  let mut own = -1
+  for r in h.sent {
+    if r.req.path == own_path {
+      own = r.id
+    }
+  }
+  debug_assert(own >= 0, "its conversation's stream")
   debug_assert(tw_line(h, conv="t1") == "", "no one reports yet")
-  debug_assert(h.stream_push("/v1/comma/groups/g_1/conversations/events", tw_statuses_of("g_1", "t1", [("w_1", "active")])), "the Worker works")
-  debug_assert(tw_line(h, conv="t1") == "w_1:active", "the Tasks stream gives the line: \{tw_line(h, conv="t1")}")
-  debug_assert(h.stream_push("/v1/comma/groups/g_1/conversations/events", tw_statuses_of("g_1", "t1", [("w_1", "stopped"), ("r_1", "active")])), "the Worker stopped, the Router at work")
+  h.stream_push_id(own, tw_statuses_of("g_1", "t1", [("w_1", "active")]))
+  debug_assert(tw_line(h, conv="t1") == "w_1:active", "its stream gives the line: \{tw_line(h, conv="t1")}")
+  h.stream_push_id(own, tw_statuses_of("g_1", "t1", [("w_1", "stopped"), ("r_1", "active")]))
   debug_assert(tw_line(h, conv="t1") == "r_1:active", "the one at work has the line: \{tw_line(h, conv="t1")}")
+  // (an older word of the Tasks stream or of the Worker's feed does not take the line back)
+  debug_assert(h.stream_push(tasks, tw_statuses_of("g_1", "t1", [])), "the Tasks stream's")
   h.cmd(CoreCmd::WatchActiveTaskWorker("t1"))
-  let feed = "/v1/comma/groups/g_1/conversations/events?wait=30000&conversation_id=t1"
-  debug_assert(h.stream_accept(feed, 200, ""), "the Worker's feed")
-  debug_assert(h.stream_push(feed, tw_statuses_of("g_1", "t1", [("w_1", "error")])), "the Worker stopped on an error")
-  debug_assert(tw_line(h, conv="t1") == "w_1:error", "the feed gives the line: \{tw_line(h, conv="t1")}")
-  debug_assert(h.stream_push(feed, tw_statuses_of("g_1", "t1", [])), "no one reports")
+  let mut feed = -1
+  for r in h.sent {
+    if r.req.path == own_path && r.id != own {
+      feed = r.id
+    }
+  }
+  debug_assert(feed >= 0, "the Worker's feed")
+  h.stream_push_id(feed, tw_statuses_of("g_1", "t1", [("w_1", "error")]))
+  debug_assert(tw_line(h, conv="t1") == "r_1:active", "its stream's word stands: \{tw_line(h, conv="t1")}")
+  h.stream_push_id(own, tw_statuses_of("g_1", "t1", []))
   debug_assert(tw_line(h, conv="t1") == "", "the line empty: \{tw_line(h, conv="t1")}")
+  // (closed and let go 30 s on: the list's word, the feed's, is read again)
+  h.cmd(CoreCmd::CloseChat("t1"))
+  h.advance(30000L)
+  h.stream_push_id(feed, tw_statuses_of("g_1", "t1", [("w_1", "error")]))
+  debug_assert(h.core.task_participants("t1").length() == 1, "the feed's word once nothing else follows it")
 }
 
 test "task work e2e: a Task's file stored for a message; an email's and a still.fail chat's preview read as link-previews.ts reads them, another kind none a tab shows" {

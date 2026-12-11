@@ -64,8 +64,6 @@ function setup(
         bytes: Uint8Array
       ): void;
     };
-    /** False: the run is not played again (a test where the computer sleeps, which a replay's clock cannot). */
-    replays?: boolean;
   } = {}
 ) {
   const host = new FakeHost();
@@ -127,7 +125,7 @@ function setup(
   const station = options.unreached
     ? (null as unknown as ReturnType<typeof stations.station>)
     : stations.station(STATION, WS);
-  const core = startTestCore(host, options.replays === false ? { replays: false } : {});
+  const core = startTestCore(host);
   const client = new CoreClient(inProcessOpener(core, host), {
     schedule: () => undefined,
   });
@@ -882,10 +880,7 @@ describe("a screen's view over the mesh", () => {
   });
 
   it("keeps the connection of a view after this computer slept: the silence counts again from waking", async () => {
-    // The wall clock jumps while no timer runs: a replay's clock cannot sleep through it.
-    const { client, station, stations, host, until, settled } = setup({
-      replays: false,
-    });
+    const { client, station, stations, host, until, settled } = setup();
     const view = screens(station);
     await settled();
     const { events, answer } = open(client);

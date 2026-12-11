@@ -40,6 +40,17 @@ pub fn run_net(w : World, calls : Channel[comma_net::NetEvent], sink : Sink, pla
   })
 }
 
+///|
+/// The secret store a `Place` keeps its credential vault in: the login Keychain under its service on macOS, else the
+/// sealed file in its directory (comma_net's secret.pion).
+pub fn open_secret_store(place : Place) -> dyn comma_net::SecretStore {
+  if comma_net::keychain_available() {
+    comma_net::KeychainSecretStore::new(place.keychain_service)
+  } else {
+    comma_net::FileSecretStore::new(place.dir)
+  }
+}
+
 fn open_stores(w : World, place : Place) -> (dyn comma_net::SecretStore, dyn comma_store::KvStore) {
   if place.memory {
     let s : dyn comma_net::SecretStore = comma_net::MemorySecretStore::new()
@@ -47,15 +58,8 @@ fn open_stores(w : World, place : Place) -> (dyn comma_net::SecretStore, dyn com
     return (s, k)
   }
   let _ = fs_mkdir_p(w, place.dir)
-  let secrets : dyn comma_net::SecretStore = if comma_net::keychain_available() {
-    comma_net::KeychainSecretStore::new(place.keychain_service)
-  } else {
-    comma_net::FileSecretStore::new(place.dir)
-  }
-  let store : dyn comma_store::KvStore = match comma_store::SqliteStore::open(place.dir + "/cache.sqlite") {
-    Ok(s) => s
-    // (an unreadable cache only costs the cold start: the app reads everything from the server again)
-    Err(_) => comma_store::MemoryStore::new()
-  }
-  (secrets, store)
+  let secrets = open_secret_store(place)
+  // (a cache that does not open only costs the cold start: the app reads everything from the server again, and the core
+  // is told its start is not the cache's whole and that no write was kept: `comma_store::open_cache`)
+  (secrets, comma_store::open_cache(place.dir + "/cache.sqlite"))
 }

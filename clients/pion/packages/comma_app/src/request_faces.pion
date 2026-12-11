@@ -54,6 +54,29 @@ pub fn recipient_avatar_of_key(key : String) -> Option[(String, String, String)]
 }
 
 ///|
+/// The media key of a collaboration participant's avatar (`collab-avatar`: group, task, user, revision); "" where any
+/// field is missing.
+pub fn collab_avatar_key(group : String, task : String, user : String, revision : String) -> String {
+  if group == "" || task == "" || user == "" || revision == "" {
+    return ""
+  }
+  "collab-avatar:" + group + ":" + task + ":" + user + ":" + revision
+}
+
+///|
+/// The group, task, user and revision a `collab_avatar_key` names; None for another key.
+pub fn collab_avatar_of_key(key : String) -> Option[(String, String, String, String)] {
+  if !key.starts_with("collab-avatar:") {
+    return None
+  }
+  let parts = key_parts(key.slice(14, key.length()).to_string())
+  if parts.length() != 4 || parts[0] == "" || parts[1] == "" || parts[2] == "" || parts[3] == "" {
+    return None
+  }
+  Some((parts[0], parts[1], parts[2], parts[3]))
+}
+
+///|
 /// Where the avatar of someone the account works with is read, by User id (usePersonName.ts `usePeopleAvatars`): the
 /// account's own, else People's; "" for anyone else (their initials).
 pub fn people_avatar_of(m : comma_app_state::AppModel, id : String) -> String {

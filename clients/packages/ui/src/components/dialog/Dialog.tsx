@@ -90,7 +90,7 @@ const useDialogEnterShortcut = (
         const action = actions?.find(
           (candidate) => resolveShortcut(candidate) === "mod+enter"
         );
-        if (!action || action.disabled) return;
+        if (!action || action.disabled || action.pending) return;
         event.preventDefault();
         if (action.onPress) action.onPress();
         else close();
@@ -102,7 +102,7 @@ const useDialogEnterShortcut = (
       const action = actions?.find(
         (candidate) => resolveShortcut(candidate) === "enter"
       );
-      if (!action || action.disabled) return;
+      if (!action || action.disabled || action.pending) return;
 
       event.preventDefault();
       if (action.onPress) action.onPress();

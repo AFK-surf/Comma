@@ -3,7 +3,15 @@ defmodule SalixStore.BrowserSettingsTest do
   alias SalixStore.{BrowserSettings, BrowserBindings, BrowserStorage, Repo}
 
   setup do
-    Repo.query!("TRUNCATE browser_bindings, browser_settings, group_browser_storage")
+    Repo.query!("""
+    DO $$
+    BEGIN
+      DELETE FROM browser_bindings;
+      DELETE FROM browser_settings;
+      DELETE FROM group_browser_storage;
+    END $$;
+    """)
+
     old = SystemsRuntime.get_env(:salix_store, :compute_workload_credential_secret)
 
     SystemsRuntime.put_env(

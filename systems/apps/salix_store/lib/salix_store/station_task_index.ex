@@ -287,6 +287,32 @@ defmodule SalixStore.StationTaskIndex do
     {Enum.take(rows, limit), length(rows) > limit}
   end
 
+  @doc """
+  The still.fail rows of Group `group_id` still on Slack thread `root` of
+  `channel_id` (`in_progress` or `needs_review`), newest first, at most
+  `limit` (50). A still.fail chat names the thread `SLACK/<channel>/<root>`
+  or `<channel>/<root>`, after a prefix or not, with `@<station>` when it
+  runs on another station. Reads the Group's status index, not the whole
+  Group.
+  """
+  @spec list_group_slack_thread(String.t(), String.t(), String.t(), pos_integer()) :: [map()]
+  def list_group_slack_thread(group_id, channel_id, root, limit \\ 50)
+      when is_binary(group_id) and is_binary(channel_id) and is_binary(root) do
+    key = like_escape(channel_id <> "/" <> root)
+
+    from([r, s, f] in active(),
+      where:
+        r.group_id == ^group_id and not is_nil(f.id) and
+          r.status in ["in_progress", "needs_review"] and
+          (like(r.thread, ^key) or like(r.thread, ^("%/" <> key)) or
+             like(r.thread, ^(key <> "@%")) or like(r.thread, ^("%/" <> key <> "@%"))),
+      order_by: [desc: r.last_activity_at],
+      limit: ^min(max(limit, 1), 50),
+      select: map(r, [:thread, :status, :attention, :labels])
+    )
+    |> Repo.all()
+  end
+
   defp page_filter(query, opts) do
     Enum.reduce(opts, query, fn
       {:source, "stillfail"}, q ->

@@ -128,7 +128,7 @@ defmodule SalixIM.SlackMessageMirrorBackfillTest do
   @now_us 1_787_100_000_000_000
 
   setup do
-    Repo.query!("TRUNCATE slack_mirror_channel_watermarks")
+    Repo.query!("DELETE FROM slack_mirror_channel_watermarks")
 
     on_exit(fn ->
       SystemsRuntime.delete_env(:salix_im, :backfill_test_slack)

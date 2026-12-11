@@ -1,0 +1,66 @@
+// Home's calendars to connect through the whole chain (HomeCalendarConnectMenu.tsx `install({ pluginId, workspaceId })`
+// → the core's `plugin.install`): picked on Home, never having opened Plugins, the install's POST goes to the workspace it
+// was picked in.
+
+test "Home calendar e2e: Google Calendar picked on Home, Plugins never opened, posts its install to the workspace" {
+  // (the menu opens fading in as one over the daily lists under it, as the shared menu (`comma_ui::menu_node`) and
+  // Electron's MenuPopover do)
+  ui::words_over_known([("", 2)])
+  let host = comma_core::FakeHost::new(test_info())
+  let sig = comma_core::CoreSignals::new(host.core)
+  let opened : Array[String] = []
+  let ports = BridgePorts::{
+    core: host.core,
+    signals: sig,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      host.cmd(c)
+      let _ = sig.apply(host.core)
+    },
+    open_url: fn(u : String) { opened.push(u) },
+    platform: comma_app_state::Platform::Linux,
+    traffic_lights: false,
+  }
+  let b = Bridge::new(ports)
+  let settle = fn() {
+    for _ in 0..<8 {
+      let _ = sig.apply(host.core)
+      b.sync()
+    }
+  }
+  host.start()
+  host.cmd(comma_core::CoreCmd::RequestEmailCode("lin@example.com"))
+  debug_assert(host.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_1\"}"), "login")
+  host.cmd(comma_core::CoreCmd::VerifyEmailCode("123456"))
+  debug_assert(host.respond("POST", "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_1\",\"token\":\"t-1\",\"user\":{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}}"), "verify")
+  debug_assert(host.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\",\"locale\":\"en\"}"), "profile")
+  debug_assert(host.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"group_id\":\"g_a\",\"id\":\"ws_a\",\"name\":\"WS A\",\"kind\":\"standard\",\"status\":\"ready\"}]}"), "workspaces")
+  settle()
+  let t = ui::Tester::tree(fn(root : view::View) { render_app(root, b) }, w=1440.0, h=900.0, dark=false, theme=comma_ui::ui_theme, platform=0)
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+  settle()
+  // (no calendar read: no meetings, none connected)
+  let meetings = comma_protocol::upcoming_meetings_path("g_a")
+  if host.has_request("GET", meetings) {
+    debug_assert(host.respond("GET", meetings, 200, "{\"calendarConnected\":false,\"meetings\":[]}"), "no meetings")
+  }
+  let rec = "/v1/comma/workspaces/ws_a/recommendations"
+  if host.has_request("GET", rec) {
+    debug_assert(host.respond("GET", rec, 200, br_rec_envelope(0, 1)), "the briefing")
+  }
+  settle()
+  t.run_shown(400.0)
+  let plugins = "/v1/comma/workspaces/ws_a/plugins"
+  debug_assert(!host.has_request("GET", plugins), "Plugins never opened: its catalog never asked for")
+  t.click(view::Role::Button, label=comma_app::msg("home_daily_meetings_connect"))
+  t.run_shown(300.0)
+  let (x, y, w, h) = t.get(view::Role::MenuItem, has=comma_app::msg("home_daily_calendar_google")).rect
+  t.tap(x + w / 2.0, y + h / 2.0)
+  settle()
+  t.run_shown(100.0)
+  let install = plugins + "/google/install"
+  debug_assert(host.has_request("POST", install), "the install's POST to ws_a")
+  debug_assert(host.respond("POST", install, 200, "{\"plugin\":{\"id\":\"google\",\"name\":\"Google Calendar\",\"summary\":\"s\",\"category\":\"calendar\",\"installed\":false,\"locked\":false,\"mcps\":[],\"skills\":[]},\"authorization\":{\"authorizationUrl\":\"https://accounts.google.example/auth\",\"state\":\"g_1\"}}"), "its sign-in")
+  settle()
+  debug_assert(opened == ["https://accounts.google.example/auth"], "its sign-in page opened: " + opened.join(","))
+  t.dispose()
+}

@@ -35,10 +35,14 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#endif
+#if !defined(_WIN32) && !defined(__APPLE__)
+#include <sys/syscall.h>
 #endif
 
 #ifdef __APPLE__
@@ -1520,6 +1524,7 @@ static void comma_proc_lock(void) {
 static void comma_proc_unlock(void) { LeaveCriticalSection(&comma_proc_cs); }
 
 int32_t comma_proc_pid(void) { return (int32_t)GetCurrentProcessId(); }
+int32_t comma_proc_uid(void) { return -1; }
 
 static void comma_win_append_quoted(wchar_t **buf, size_t *len, size_t *cap, const wchar_t *arg) {
   size_t alen = wcslen(arg);
@@ -1561,7 +1566,8 @@ static void comma_win_append_quoted(wchar_t **buf, size_t *len, size_t *cap, con
 }
 
 int32_t comma_proc_spawn(
-    const char *exe, const char *argv_nul, int32_t argc, const char *env_nul, int32_t envc, const char *cwd) {
+    const char *exe, const char *argv_nul, int32_t argc, const char *env_nul, int32_t envc, const char *cwd,
+    const char *out_log) {
   if (!exe || !*exe || argc < 0 || envc < 0) return -1;
   wchar_t *wexe = bi_wide(exe);
   if (!wexe) return -1;
@@ -1649,13 +1655,48 @@ int32_t comma_proc_spawn(
     }
   }
 
-  STARTUPINFOW si;
+  STARTUPINFOEXW si;
   PROCESS_INFORMATION pi;
   memset(&si, 0, sizeof si);
-  si.cb = sizeof si;
+  si.StartupInfo.cb = sizeof si;
   memset(&pi, 0, sizeof pi);
   DWORD flags = CREATE_NO_WINDOW | (env_block ? CREATE_UNICODE_ENVIRONMENT : 0);
-  BOOL ok = CreateProcessW(wexe, cmdline, NULL, NULL, FALSE, flags, env_block, wcwd, &si, &pi);
+  /* (the child's output, appended to out_log when given, as Electron's station.ts keeps station.log; the log handle is
+   * the only one the child inherits: PROC_THREAD_ATTRIBUTE_HANDLE_LIST) */
+  HANDLE lh = INVALID_HANDLE_VALUE;
+  LPPROC_THREAD_ATTRIBUTE_LIST attrs = NULL;
+  if (out_log && *out_log) {
+    wchar_t *wlog = bi_wide(out_log);
+    if (wlog) {
+      SECURITY_ATTRIBUTES sa = {sizeof sa, NULL, TRUE};
+      lh = CreateFileW(wlog, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, &sa, OPEN_ALWAYS,
+                       FILE_ATTRIBUTE_NORMAL, NULL);
+      free(wlog);
+    }
+    SIZE_T asz = 0;
+    if (lh != INVALID_HANDLE_VALUE) {
+      (void)InitializeProcThreadAttributeList(NULL, 1, 0, &asz);
+      attrs = (LPPROC_THREAD_ATTRIBUTE_LIST)malloc(asz);
+      if (attrs && InitializeProcThreadAttributeList(attrs, 1, 0, &asz) &&
+          UpdateProcThreadAttribute(attrs, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, &lh, sizeof lh, NULL, NULL)) {
+        si.lpAttributeList = attrs;
+        si.StartupInfo.dwFlags |= STARTF_USESTDHANDLES;
+        si.StartupInfo.hStdInput = NULL;
+        si.StartupInfo.hStdOutput = lh;
+        si.StartupInfo.hStdError = lh;
+        flags |= EXTENDED_STARTUPINFO_PRESENT;
+      } else if (attrs) {
+        free(attrs);
+        attrs = NULL;
+      }
+    }
+  }
+  BOOL ok = CreateProcessW(wexe, cmdline, NULL, NULL, attrs ? TRUE : FALSE, flags, env_block, wcwd, &si.StartupInfo, &pi);
+  if (attrs) {
+    DeleteProcThreadAttributeList(attrs);
+    free(attrs);
+  }
+  if (lh != INVALID_HANDLE_VALUE) CloseHandle(lh);
   free(wexe);
   free(cmdline);
   free(wcwd);
@@ -1739,7 +1780,16 @@ int32_t comma_fs_mkdir_private(const char *path) {
   return 0;
 }
 
-int32_t comma_fs_write_atomic(const char *path, const uint8_t *data, int32_t len, int32_t mode_0600) {
+/* (the last failure of comma_fs_write_atomic / comma_fs_write_journal on this thread: its stage, 1 the temporary file
+ * made, 2 written, 3 put in place, and the system's error code; 0 none) */
+static _Thread_local int32_t comma_fs_err_stage = 0;
+static _Thread_local int32_t comma_fs_err_code = 0;
+int32_t comma_fs_last_error_stage(void) { return comma_fs_err_stage; }
+int32_t comma_fs_last_error_code(void) { return comma_fs_err_code; }
+
+static int32_t comma_fs_write_atomic_impl(const char *path, const uint8_t *data, int32_t len, int32_t mode_0600, int32_t retries) {
+  comma_fs_err_stage = 0;
+  comma_fs_err_code = 0;
   if (!path || !*path || len < 0) return -1;
   static volatile LONG tmp_seq = 0;
   LONG seq = InterlockedIncrement(&tmp_seq);
@@ -1769,6 +1819,8 @@ int32_t comma_fs_write_atomic(const char *path, const uint8_t *data, int32_t len
       FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
   if (sd) LocalFree(sd);
   if (hf == INVALID_HANDLE_VALUE) {
+    comma_fs_err_stage = 1;
+    comma_fs_err_code = (int32_t)GetLastError();
     free(wtmp);
     free(wdst);
     return -1;
@@ -1783,8 +1835,28 @@ int32_t comma_fs_write_atomic(const char *path, const uint8_t *data, int32_t len
     }
     off += wr;
   }
+  if (!ok) {
+    comma_fs_err_stage = 2;
+    comma_fs_err_code = (int32_t)GetLastError();
+  }
   CloseHandle(hf);
-  if (!ok || !MoveFileExW(wtmp, wdst, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+  /* (put in place; a reader that opened the file without FILE_SHARE_DELETE (an antivirus, an indexer) refuses it for a
+   * moment: `retries` more tries, 200 ms apart, for those refusals only) */
+  int placed = 0;
+  if (ok) {
+    for (int32_t i = 0;; i++) {
+      if (MoveFileExW(wtmp, wdst, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        placed = 1;
+        break;
+      }
+      DWORD e = GetLastError();
+      comma_fs_err_stage = 3;
+      comma_fs_err_code = (int32_t)e;
+      if (i >= retries || (e != ERROR_SHARING_VIOLATION && e != ERROR_ACCESS_DENIED && e != ERROR_LOCK_VIOLATION)) break;
+      Sleep(200);
+    }
+  }
+  if (!placed) {
     DeleteFileW(wtmp);
     free(wtmp);
     free(wdst);
@@ -1792,7 +1864,15 @@ int32_t comma_fs_write_atomic(const char *path, const uint8_t *data, int32_t len
   }
   free(wtmp);
   free(wdst);
+  comma_fs_err_stage = 0;
+  comma_fs_err_code = 0;
   return 0;
+}
+int32_t comma_fs_write_atomic(const char *path, const uint8_t *data, int32_t len, int32_t mode_0600) {
+  return comma_fs_write_atomic_impl(path, data, len, mode_0600, 0);
+}
+int32_t comma_fs_write_journal(const char *path, const uint8_t *data, int32_t len, int32_t mode_0600, int32_t retries) {
+  return comma_fs_write_atomic_impl(path, data, len, mode_0600, retries < 0 ? 0 : retries);
 }
 #else
 #include <pthread.h>
@@ -1808,9 +1888,11 @@ static pthread_mutex_t comma_proc_mu = PTHREAD_MUTEX_INITIALIZER;
 static comma_proc_t *comma_proc_slots[COMMA_PROC_MAX + 1];
 
 int32_t comma_proc_pid(void) { return (int32_t)getpid(); }
+int32_t comma_proc_uid(void) { return (int32_t)getuid(); }
 
 int32_t comma_proc_spawn(
-    const char *exe, const char *argv_nul, int32_t argc, const char *env_nul, int32_t envc, const char *cwd) {
+    const char *exe, const char *argv_nul, int32_t argc, const char *env_nul, int32_t envc, const char *cwd,
+    const char *out_log) {
   if (!exe || !*exe || argc < 0 || envc < 0) return -1;
   char **argv = (char **)calloc((size_t)argc + 2, sizeof(char *));
   if (!argv) return -1;
@@ -1865,8 +1947,12 @@ int32_t comma_proc_spawn(
   }
   envp[out_n] = NULL;
 
+  /* (the child's output, appended to out_log when given, as Electron's station.ts keeps station.log: opened before
+   * fork() so the child only dup2()s) */
+  int lf = (out_log && *out_log) ? open(out_log, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600) : -1;
   pid_t pid = fork();
   if (pid < 0) {
+    if (lf >= 0) close(lf);
     free(envp);
     free(ov_ptrs);
     free(argv);
@@ -1876,8 +1962,8 @@ int32_t comma_proc_spawn(
     int dn = open("/dev/null", O_RDWR);
     if (dn >= 0) {
       (void)dup2(dn, STDIN_FILENO);
-      (void)dup2(dn, STDOUT_FILENO);
-      (void)dup2(dn, STDERR_FILENO);
+      (void)dup2(lf >= 0 ? lf : dn, STDOUT_FILENO);
+      (void)dup2(lf >= 0 ? lf : dn, STDERR_FILENO);
       if (dn > 2) close(dn);
     }
     if (cwd && *cwd) {
@@ -1886,6 +1972,7 @@ int32_t comma_proc_spawn(
     execve(exe, argv, envp);
     _exit(127);
   }
+  if (lf >= 0) close(lf);
   free(envp);
   free(ov_ptrs);
   free(argv);
@@ -1990,7 +2077,14 @@ int32_t comma_fs_mkdir_private(const char *path) {
   return 0;
 }
 
+static _Thread_local int32_t comma_fs_err_stage = 0;
+static _Thread_local int32_t comma_fs_err_code = 0;
+int32_t comma_fs_last_error_stage(void) { return comma_fs_err_stage; }
+int32_t comma_fs_last_error_code(void) { return comma_fs_err_code; }
+
 int32_t comma_fs_write_atomic(const char *path, const uint8_t *data, int32_t len, int32_t mode_0600) {
+  comma_fs_err_stage = 0;
+  comma_fs_err_code = 0;
   if (!path || !*path || len < 0) return -1;
   static uint64_t tmp_seq = 0;
   uint64_t seq = __sync_add_and_fetch(&tmp_seq, 1);
@@ -2001,6 +2095,8 @@ int32_t comma_fs_write_atomic(const char *path, const uint8_t *data, int32_t len
   mode_t mode = mode_0600 ? 0600 : 0644;
   int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, mode);
   if (fd < 0) {
+    comma_fs_err_stage = 1;
+    comma_fs_err_code = errno;
     free(tmp);
     return -1;
   }
@@ -2015,15 +2111,29 @@ int32_t comma_fs_write_atomic(const char *path, const uint8_t *data, int32_t len
     }
     off += (int32_t)wr;
   }
+  if (!ok) {
+    comma_fs_err_stage = 2;
+    comma_fs_err_code = errno;
+  }
   if (ok && mode_0600) (void)fchmod(fd, 0600);
   close(fd);
-  if (!ok || rename(tmp, path) != 0) {
+  if (ok && rename(tmp, path) != 0) {
+    comma_fs_err_stage = 3;
+    comma_fs_err_code = errno;
+    ok = 0;
+  }
+  if (!ok) {
     (void)unlink(tmp);
     free(tmp);
     return -1;
   }
   free(tmp);
   return 0;
+}
+/* (a rename here is refused only for what a retry does not change) */
+int32_t comma_fs_write_journal(const char *path, const uint8_t *data, int32_t len, int32_t mode_0600, int32_t retries) {
+  (void)retries;
+  return comma_fs_write_atomic(path, data, len, mode_0600);
 }
 #endif
 
@@ -2100,6 +2210,97 @@ uint8_t *comma_packed_identity(int64_t *out_len) {
 #else
   uint8_t *out = (uint8_t *)malloc(1);
   return out;
+#endif
+}
+
+// An exclusive lock on the file at `path` (made if missing), as the station's launcher takes `run/station.lock`
+// (systems/station/native/launcher/src/data.rs `lock`: flock, or LockFileEx on the whole file): > 0 a handle this
+// process holds until comma_fs_unlock (or it ends), 0 another holds it, < 0 the file does not open.
+int64_t comma_fs_try_lock(const char *path) {
+  if (!path || !*path) return -1;
+#ifdef _WIN32
+  wchar_t *wpath = bi_wide(path);
+  if (!wpath) return -1;
+  HANDLE h = CreateFileW(wpath, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                         OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+  free(wpath);
+  if (h == INVALID_HANDLE_VALUE) return -1;
+  OVERLAPPED ov;
+  memset(&ov, 0, sizeof ov);
+  if (!LockFileEx(h, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, MAXDWORD, MAXDWORD, &ov)) {
+    DWORD e = GetLastError();
+    CloseHandle(h);
+    return (e == ERROR_LOCK_VIOLATION || e == ERROR_IO_PENDING) ? 0 : -1;
+  }
+  return (int64_t)(intptr_t)h;
+#else
+  int fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+  if (fd < 0) return -1;
+  if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+    int e = errno;
+    close(fd);
+    return e == EWOULDBLOCK ? 0 : -1;
+  }
+  return (int64_t)fd + 1;
+#endif
+}
+
+void comma_fs_unlock(int64_t h) {
+  if (h <= 0) return;
+#ifdef _WIN32
+  CloseHandle((HANDLE)(intptr_t)h);
+#else
+  close((int)(h - 1));
+#endif
+}
+
+// Gives the file at `to` the modification time of the one at `from` (tests: a replacement that keeps its size and time).
+int comma_fs_copy_mtime(const char *from, const char *to) {
+  if (!from || !to) return -1;
+#ifdef _WIN32
+  wchar_t *wf = bi_wide(from);
+  wchar_t *wt = bi_wide(to);
+  int rc = -1;
+  if (wf && wt) {
+    WIN32_FILE_ATTRIBUTE_DATA fad;
+    if (GetFileAttributesExW(wf, GetFileExInfoStandard, &fad)) {
+      HANDLE h = CreateFileW(wt, FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
+      if (h != INVALID_HANDLE_VALUE) {
+        rc = SetFileTime(h, NULL, NULL, &fad.ftLastWriteTime) ? 0 : -1;
+        CloseHandle(h);
+      }
+    }
+  }
+  free(wf);
+  free(wt);
+  return rc;
+#else
+  struct stat st;
+  if (stat(from, &st) != 0) return -1;
+  struct timespec ts[2];
+#if defined(__APPLE__)
+  ts[0] = st.st_atimespec;
+  ts[1] = st.st_mtimespec;
+#else
+  ts[0] = st.st_atim;
+  ts[1] = st.st_mtim;
+#endif
+  return utimensat(AT_FDCWD, to, ts, 0) == 0 ? 0 : -1;
+#endif
+}
+
+// Removes the directory at `path` only if it is empty (rmdir, RemoveDirectoryW: both refuse one with anything in it):
+// 0 removed, -1 not.
+int comma_fs_rmdir_empty(const char *path) {
+  if (!path || !*path) return -1;
+#ifdef _WIN32
+  wchar_t *wpath = bi_wide(path);
+  if (!wpath) return -1;
+  BOOL ok = RemoveDirectoryW(wpath);
+  free(wpath);
+  return ok ? 0 : -1;
+#else
+  return rmdir(path) == 0 ? 0 : -1;
 #endif
 }
 
@@ -2197,6 +2398,33 @@ int32_t comma_fs_rename(const char *src, const char *dst) {
 #endif
 }
 
+/* A folder moved to `dst` only where nothing is there: 0 moved, else the system's error code (Windows GetLastError,
+ * elsewhere errno; -1 a bad argument). Never replaces what is at `dst`. */
+int32_t comma_fs_rename_dir(const char *src, const char *dst) {
+  if (!src || !*src || !dst || !*dst) return -1;
+#ifdef _WIN32
+  wchar_t *wsrc = bi_wide(src);
+  wchar_t *wdst = bi_wide(dst);
+  if (!wsrc || !wdst) {
+    free(wsrc);
+    free(wdst);
+    return -1;
+  }
+  BOOL ok = MoveFileExW(wsrc, wdst, 0);
+  int32_t e = ok ? 0 : (int32_t)GetLastError();
+  free(wsrc);
+  free(wdst);
+  return ok ? 0 : (e == 0 ? -1 : e);
+#elif defined(__APPLE__)
+  return renamex_np(src, dst, RENAME_EXCL) == 0 ? 0 : (errno == 0 ? -1 : errno);
+#else
+  /* (renameat2's RENAME_NOREPLACE; where the kernel or the file system has none (ENOSYS, EINVAL), that error: nothing
+   * moved, both kept, never a look then a rename that something at the target in between would lose) */
+  if (syscall(SYS_renameat2, AT_FDCWD, src, AT_FDCWD, dst, 1u) == 0) return 0;
+  return errno == 0 ? -1 : errno;
+#endif
+}
+
 char *comma_fs_list_dir(const char *dir, int64_t *out_len) {
   if (out_len) *out_len = 0;
   if (!dir || !*dir) return NULL;
@@ -2272,6 +2500,77 @@ char *comma_fs_list_dir(const char *dir, int64_t *out_len) {
   return buf;
 }
 
+// The names in `dir`, each followed by a NUL, all or nothing: NULL when the directory does not open, or any entry or
+// the listing itself fails part way (never a partial list taken for the whole). *out_len the bytes; an empty directory
+// gives a non-NULL buffer and 0.
+char *comma_fs_list_dir_whole(const char *dir, int64_t *out_len) {
+  if (out_len) *out_len = 0;
+  if (!dir || !*dir) return NULL;
+  size_t cap = 4096;
+  size_t len = 0;
+  char *buf = (char *)malloc(cap);
+  if (!buf) return NULL;
+#ifdef _WIN32
+  size_t dlen = strlen(dir);
+  char *pat = (char *)malloc(dlen + 4);
+  if (!pat) { free(buf); return NULL; }
+  memcpy(pat, dir, dlen);
+  pat[dlen] = '\\';
+  pat[dlen + 1] = '*';
+  pat[dlen + 2] = '\0';
+  wchar_t *wpat = bi_wide(pat);
+  free(pat);
+  if (!wpat) { free(buf); return NULL; }
+  WIN32_FIND_DATAW fd;
+  HANDLE h = FindFirstFileW(wpat, &fd);
+  free(wpat);
+  if (h == INVALID_HANDLE_VALUE) { free(buf); return NULL; }
+  int ok = 1;
+  do {
+    if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+    int need = WideCharToMultiByte(CP_UTF8, 0, fd.cFileName, -1, NULL, 0, NULL, NULL);
+    if (need <= 1) { ok = 0; break; }
+    if (len + (size_t)need + 1 > cap) {
+      size_t ncap = (cap * 2) + (size_t)need + 64;
+      char *nb = (char *)realloc(buf, ncap);
+      if (!nb) { ok = 0; break; }
+      buf = nb;
+      cap = ncap;
+    }
+    WideCharToMultiByte(CP_UTF8, 0, fd.cFileName, -1, buf + len, need, NULL, NULL);
+    len += (size_t)need;  // (its NUL kept)
+  } while (FindNextFileW(h, &fd));
+  if (ok && GetLastError() != ERROR_NO_MORE_FILES) ok = 0;
+  FindClose(h);
+  if (!ok) { free(buf); return NULL; }
+#else
+  DIR *dp = opendir(dir);
+  if (!dp) { free(buf); return NULL; }
+  struct dirent *de;
+  int ok = 1;
+  for (;;) {
+    errno = 0;
+    de = readdir(dp);
+    if (!de) { if (errno != 0) ok = 0; break; }
+    if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+    size_t nlen = strlen(de->d_name);
+    if (len + nlen + 1 > cap) {
+      size_t ncap = (cap * 2) + nlen + 64;
+      char *nb = (char *)realloc(buf, ncap);
+      if (!nb) { ok = 0; break; }
+      buf = nb;
+      cap = ncap;
+    }
+    memcpy(buf + len, de->d_name, nlen + 1);
+    len += nlen + 1;
+  }
+  closedir(dp);
+  if (!ok) { free(buf); return NULL; }
+#endif
+  if (out_len) *out_len = (int64_t)len;
+  return buf;
+}
+
 int32_t comma_fs_chmod_exec(const char *path) {
   if (!path || !*path) return -1;
 #ifdef _WIN32
@@ -2306,4 +2605,145 @@ void comma_sleep_ms(int32_t ms) {
   req.tv_nsec = (long)(ms % 1000) * 1000000L;
   while (nanosleep(&req, &req) != 0 && errno == EINTR) {}
 #endif
+}
+
+// What is at `path`, the link itself never followed: 0 nothing, 1 a plain file, 2 a directory, 3 anything else (a
+// link, a junction, a device), -1 it could not be told (a lookup that failed other than for a missing path). For a plain
+// file *out_vol and *out_id are its identity: the volume and the file's number on it (POSIX st_dev and st_ino; Windows
+// the volume serial and the NTFS file index), which a rename keeps and a new file by the same name does not have.
+int comma_fs_kind(const char *path, int64_t *out_vol, int64_t *out_id) {
+  if (out_vol) *out_vol = -1;
+  if (out_id) *out_id = -1;
+  if (!path || !*path) return 0;
+#ifdef _WIN32
+  wchar_t *wpath = bi_wide(path);
+  if (!wpath) return -1;
+  WIN32_FILE_ATTRIBUTE_DATA fad;
+  if (!GetFileAttributesExW(wpath, GetFileExInfoStandard, &fad)) {
+    DWORD e = GetLastError();
+    free(wpath);
+    return (e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND) ? 0 : -1;
+  }
+  if (fad.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) { free(wpath); return 3; }
+  if (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) { free(wpath); return 2; }
+  HANDLE h = CreateFileW(wpath, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
+                         FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, NULL);
+  free(wpath);
+  if (h == INVALID_HANDLE_VALUE) return -1;
+  BY_HANDLE_FILE_INFORMATION info;
+  BOOL ok = GetFileInformationByHandle(h, &info);
+  CloseHandle(h);
+  if (!ok) return -1;
+  if (out_vol) *out_vol = (int64_t)info.dwVolumeSerialNumber;
+  if (out_id) *out_id = ((int64_t)info.nFileIndexHigh << 32) | (int64_t)info.nFileIndexLow;
+  return 1;
+#else
+  struct stat st;
+  if (lstat(path, &st) != 0) return (errno == ENOENT || errno == ENOTDIR) ? 0 : -1;
+  if (S_ISDIR(st.st_mode)) return 2;
+  if (!S_ISREG(st.st_mode)) return 3;
+  if (out_vol) *out_vol = (int64_t)st.st_dev;
+  if (out_id) *out_id = (int64_t)st.st_ino;
+  return 1;
+#endif
+}
+
+/* --- A path asked as Node asks it (the Electron app's `fs.access` and `fs.readFile`: links followed), for what the
+ * Electron app counted (analytics_launch.pion) ---
+ * Missing is what Node calls ENOENT (on Windows libuv's uv_translate_sys_error: a file or path not found, an invalid
+ * name, path or drive); anything else is an error, never missing. */
+#ifdef _WIN32
+static int bi_win_missing(DWORD e) {
+  return e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND || e == ERROR_INVALID_NAME || e == ERROR_BAD_PATHNAME ||
+         e == ERROR_INVALID_DRIVE || e == ERROR_INVALID_REPARSE_DATA;
+}
+#endif
+
+/* `fs.access(path)`: 1 there, 0 missing, -1 any other error (POSIX access(2) follows a link and fails ENOTDIR through a
+ * file; Windows libuv asks GetFileAttributesW, which answers for a link itself). */
+int comma_fs_access(const char *path) {
+  if (!path || !*path) return 0;
+#ifdef _WIN32
+  wchar_t *wpath = bi_wide(path);
+  if (!wpath) return -1;
+  DWORD attr = GetFileAttributesW(wpath);
+  DWORD e = attr == INVALID_FILE_ATTRIBUTES ? GetLastError() : 0;
+  free(wpath);
+  if (attr != INVALID_FILE_ATTRIBUTES) return 1;
+  return bi_win_missing(e) ? 0 : -1;
+#else
+  if (access(path, F_OK) == 0) return 1;
+  return errno == ENOENT ? 0 : -1;
+#endif
+}
+
+/* `fs.readFile(path)`: the file's bytes (malloc'ed, comma_browser_free), a link followed; NULL with *out_len -2 when it
+ * is missing, -1 for any other error (a directory, a named pipe or other file that is not a plain one, a path through a
+ * file on POSIX, more than 1 MiB: where Node reads any size, a record that large counts nothing here). */
+uint8_t *comma_fs_read_follow(const char *path, int64_t *out_len) {
+  if (out_len) *out_len = -1;
+  if (!path || !*path) return NULL;
+  const int64_t cap = 1024 * 1024;
+  uint8_t *buf = NULL;
+  size_t total = 0;
+#ifdef _WIN32
+  wchar_t *wpath = bi_wide(path);
+  if (!wpath) return NULL;
+  HANDLE h = CreateFileW(wpath, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
+                         FILE_ATTRIBUTE_NORMAL, NULL);
+  DWORD e = h == INVALID_HANDLE_VALUE ? GetLastError() : 0;
+  free(wpath);
+  if (h == INVALID_HANDLE_VALUE) {
+    if (out_len && bi_win_missing(e)) *out_len = -2;
+    return NULL;
+  }
+  LARGE_INTEGER sz;
+  if (!GetFileSizeEx(h, &sz) || sz.QuadPart < 0 || sz.QuadPart > cap) {
+    CloseHandle(h);
+    return NULL;
+  }
+  total = (size_t)sz.QuadPart;
+  buf = (uint8_t *)malloc(total + 1);
+  size_t off = 0;
+  while (buf && off < total) {
+    DWORD got = 0;
+    if (!ReadFile(h, buf + off, (DWORD)(total - off), &got, NULL) || got == 0) {
+      free(buf);
+      buf = NULL;
+      break;
+    }
+    off += got;
+  }
+  CloseHandle(h);
+#else
+  /* (O_NONBLOCK: a named pipe with no writer is opened at once, then refused as no plain file, never waited on) */
+  int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+  if (fd < 0) {
+    if (out_len && errno == ENOENT) *out_len = -2;
+    return NULL;
+  }
+  struct stat st;
+  if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 || (int64_t)st.st_size > cap) {
+    close(fd);
+    return NULL;
+  }
+  total = (size_t)st.st_size;
+  buf = (uint8_t *)malloc(total + 1);
+  size_t off = 0;
+  while (buf && off < total) {
+    ssize_t r = read(fd, buf + off, total - off);
+    if (r < 0 && errno == EINTR) continue;
+    if (r <= 0) {
+      free(buf);
+      buf = NULL;
+      break;
+    }
+    off += (size_t)r;
+  }
+  close(fd);
+#endif
+  if (!buf) return NULL;
+  buf[total] = 0;
+  if (out_len) *out_len = (int64_t)total;
+  return buf;
 }

@@ -268,7 +268,12 @@ defmodule SalixWeb.Dashboard.RoutingLiveTest do
         "api_key" => "fixture-browser-deepseek-key-0000000000"
       })
 
-    server = start_supervised!({Bandit, plug: SalixWeb.DashboardEndpoint, port: 0})
+    server =
+      start_supervised!(
+        {Bandit,
+         plug: SalixWeb.DashboardEndpoint, port: 0, thousand_island_options: [num_acceptors: 2]}
+      )
+
     {:ok, {_, port}} = ThousandIsland.listener_info(server)
     script = Path.expand("../assets/routing_transfer_browser.mjs", __DIR__)
 

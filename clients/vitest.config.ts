@@ -17,6 +17,7 @@ import {
   playwrightWithParseFailureWatch,
 } from "./vite/parse-failure-watch";
 import localGroupSelectors from "./vite/comma-tailwind";
+import { nativeCapabilityArtifacts } from "./vite/native-capability-artifacts";
 import { browserCommands } from "./packages/test-utils/src/browser-commands";
 import { browserTestFiles } from "./e2e/app-shell/browser-files.mjs";
 import { nodeRealmCommands } from "./e2e/ui-runtime/node-realm-host";
@@ -25,7 +26,7 @@ import { workerPreludeParameter } from "./e2e/ui-runtime/realm-names";
 type OxcConfig = Exclude<UserConfig["oxc"], false | undefined>;
 
 const testTransform = {
-  plugins: [commaLogoAnimationMarkupPlugin()],
+  plugins: [nativeCapabilityArtifacts(), commaLogoAnimationMarkupPlugin()],
   resolve: {
     alias: {
       "@comma/app/api": resolve(import.meta.dirname, "packages/app/src/api/index.ts"),
@@ -102,10 +103,6 @@ const testTransform = {
       "@comma/i18n/react": resolve(import.meta.dirname, "packages/i18n/src/react.tsx"),
       "@comma/i18n/vite": resolve(import.meta.dirname, "packages/i18n/src/vite.ts"),
       "@comma/i18n": resolve(import.meta.dirname, "packages/i18n/src/index.ts"),
-      "@comma/layout-inspector": resolve(
-        import.meta.dirname,
-        "packages/layout-inspector/src/index.ts"
-      ),
       "@comma/native-bridge": resolve(
         import.meta.dirname,
         "packages/native-bridge/src/index.ts"
@@ -588,12 +585,8 @@ const servedWebApp = (prefix: string) => ({
 
 /** What a page needs of the shipped web build's index.html to load the app as it does. */
 async function webAppDocument() {
-  const { readdir, readFile } = await import("node:fs/promises");
+  const { readFile } = await import("node:fs/promises");
   const html = await readFile(resolve(webAppDist, "index.html"), "utf8");
-  const coreWorker = (await readdir(resolve(webAppDist, "assets"))).find((name) =>
-    /^core\.worker-.*\.js$/.test(name)
-  );
-  if (!coreWorker) throw new Error("The web build has no core worker in assets/.");
   const script = /<script type="module"[^>]* src="([^"]+)"/.exec(html)?.[1];
   if (!script) throw new Error("The web build's index.html names no module script.");
   return {
@@ -608,8 +601,6 @@ async function webAppDocument() {
         (match) => [match[1]!, match[2]!]
       )
     ),
-    // The client core's worker, for a spec that runs the core alone.
-    coreWorker: `/assets/${coreWorker}`,
   };
 }
 

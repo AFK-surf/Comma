@@ -65,6 +65,7 @@ defmodule Salix.Bindings.AgentMeetingCommaTest do
   setup do
     envs = [
       {:salix_store, :s3_backend, S3.Fake},
+      {:salix_agent, :llm, SalixAgent.LLM.Mock},
       {:salix_meet, :runtime_driver, RuntimeDriver},
       {:salix_meet, :agent_runtime_mod, SalixMeet.TestAgentRuntime},
       {:salix_meet, :comma_chat_mod, RecordingCommaChat},
@@ -82,6 +83,7 @@ defmodule Salix.Bindings.AgentMeetingCommaTest do
 
     if is_nil(SystemsRuntime.Proc.whereis(S3.Fake)), do: start_supervised!(S3.Fake)
     S3.Fake.reset()
+    start_supervised!(SalixAgent.LLM.Mock)
     SalixAgent.TestSupport.stop_all_agents()
     start_supervised!(RuntimeDriver)
     start_supervised!(RecordingCommaChat)

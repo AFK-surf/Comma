@@ -7,8 +7,6 @@ defmodule SalixIM.TriageIdentityFenceTest do
 
   alias SalixIM.Triage.{
     Bucketing,
-    CanonicalJSON,
-    ExpressionContext,
     IdentityContract,
     IdentityFenceHandle,
     Pipeline,
@@ -16,6 +14,9 @@ defmodule SalixIM.TriageIdentityFenceTest do
     RunFence,
     Runtime
   }
+
+  alias SalixIM.CanonicalJSON
+  alias SalixIM.ExpressionContext
 
   alias SalixStore.{CasRecord, Keys, ULID}
 

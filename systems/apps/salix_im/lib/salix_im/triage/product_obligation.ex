@@ -10,11 +10,11 @@ defmodule SalixIM.Triage.ProductObligation do
   It performs no provider or context mutation.
   """
 
+  alias SalixIM.CredentialRedaction
   alias SalixIM.Triage.ChannelBatch
-  alias SalixIM.Triage.CanonicalJSON
-  alias SalixIM.Triage.ExpressionContext
+  alias SalixIM.CanonicalJSON
+  alias SalixIM.ExpressionContext
   alias SalixIM.Triage.FileAttachments
-  alias SalixIM.Triage.IdentityContract
   alias SalixIM.Triage.ProductDecision
   alias SalixIM.Triage.RunFence.AuthorizedProductEffects
 
@@ -679,7 +679,7 @@ defmodule SalixIM.Triage.ProductObligation do
   defp source_excerpt(text) do
     text =
       text
-      |> IdentityContract.redact_untrusted_text()
+      |> CredentialRedaction.redact_untrusted_text()
       |> String.split()
       |> Enum.join(" ")
 
@@ -720,7 +720,7 @@ defmodule SalixIM.Triage.ProductObligation do
 
   defp source_file_attachments(message, catalogue) do
     if FileAttachments.valid?(catalogue) do
-      projected = FileAttachments.project(catalogue, &IdentityContract.redact_untrusted_text/1)
+      projected = FileAttachments.project(catalogue, &CredentialRedaction.redact_untrusted_text/1)
       {:ok, Map.put(message, "file_attachments", projected)}
     else
       :error

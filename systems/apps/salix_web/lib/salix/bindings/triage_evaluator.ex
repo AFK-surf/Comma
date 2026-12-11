@@ -19,14 +19,17 @@ defmodule Salix.Bindings.TriageEvaluator do
   alias SalixAgent.LLM.Error, as: LLMError
   alias Salix.Bindings.TriageSlackRead
 
+  alias SalixIM.CredentialRedaction
+
   alias SalixIM.Triage.{
-    CanonicalJSON,
     IdentityContract,
     IdentityFence,
     IdentityFenceHandle,
     WorkerSelection,
     ProductDecision
   }
+
+  alias SalixIM.CanonicalJSON
 
   @base_prompt """
   You are Comma's ambient Triage decision boundary. Read the immutable JSON context.
@@ -1404,7 +1407,7 @@ defmodule Salix.Bindings.TriageEvaluator do
 
     sanitized_content =
       if is_binary(content) do
-        IdentityContract.redact_untrusted_text(content)
+        CredentialRedaction.redact_untrusted_text(content)
       else
         content
       end
@@ -2129,7 +2132,7 @@ defmodule Salix.Bindings.TriageEvaluator do
 
   defp product_reaction_emojis(model_input) do
     case product_expression_context(model_input) do
-      %{} = context -> SalixIM.Triage.ExpressionContext.allowed_emojis(context)
+      %{} = context -> SalixIM.ExpressionContext.allowed_emojis(context)
       _missing -> ProductDecision.reaction_emojis()
     end
   end

@@ -313,8 +313,8 @@ defmodule SalixIM.Triage.RunFenceTest do
 
   defp canonical_sha256(value) do
     value
-    |> SalixIM.Triage.CanonicalJSON.encode!()
-    |> SalixIM.Triage.CanonicalJSON.sha256()
+    |> SalixIM.CanonicalJSON.encode!()
+    |> SalixIM.CanonicalJSON.sha256()
   end
 
   defp identity_receipt do

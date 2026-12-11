@@ -97,7 +97,10 @@ defmodule SalixIM.LarkSuiteBackfillGateTest do
     :ok = SalixStore.S3.Fake.reset()
     on_exit(fn -> SystemsRuntime.put_env(:salix_store, :s3_backend, prev_backend) end)
 
-    Repo.query!("TRUNCATE feishu_mirror_containers, lark_mirror_containers")
+    Repo.query!(
+      "WITH _f AS (DELETE FROM feishu_mirror_containers) DELETE FROM lark_mirror_containers"
+    )
+
     SystemsRuntime.Test.put_env(:salix_im, :gate_test_pid, SystemsRuntime.Proc.self())
     SystemsRuntime.Test.put_env(:salix_im, :feishu_message_mirror_mod, Writer)
     SystemsRuntime.Test.put_env(:salix_im, :lark_message_record_mod, Writer)

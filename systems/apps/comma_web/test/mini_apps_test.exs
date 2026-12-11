@@ -264,15 +264,10 @@ defmodule CommaWeb.MiniAppsTest do
     member!(workspace, bob, "member")
     other = workspace!(cat, other_tenant, other_group)
 
-    server =
-      start_supervised!(
-        {Bandit, plug: CommaWeb.Router, ip: {127, 0, 0, 1}, port: 0, startup_log: false}
-      )
-
-    {:ok, {_, port}} = ThousandIsland.listener_info(server)
+    base = SalixIM.TestSupport.BanditServer.serve_shared!(CommaWeb.Router)
 
     %{
-      base: "http://127.0.0.1:#{port}",
+      base: base,
       tmp: tmp_dir,
       workspace: workspace,
       other: other,
@@ -594,7 +589,7 @@ defmodule CommaWeb.MiniAppsTest do
     bundle = "/v1/comma/workspaces/#{ws}/apps/#{app["id"]}/versions/1/bundle"
 
     # Private: only its creator reads it.
-    assert %{status: 200, body: tar} = req(ctx, :get, bundle, ctx.ann)
+    assert %{status: 200, body: tar} = bandit_req(ctx, :get, bundle, ctx.ann)
     assert {:ok, [{~c"index.html", _}, _]} = :erl_tar.extract({:binary, tar}, [:memory])
     assert %{status: 404} = req(ctx, :get, bundle, ctx.bob)
 
@@ -628,7 +623,7 @@ defmodule CommaWeb.MiniAppsTest do
 
     refute Map.has_key?(shared, "repo")
 
-    link_bundle = req(ctx, :get, "/v1/comma/apps/links/#{token}/bundle", ctx.cat)
+    link_bundle = bandit_req(ctx, :get, "/v1/comma/apps/links/#{token}/bundle", ctx.cat)
     assert link_bundle.status == 200
     assert [digest] = Req.Response.get_header(link_bundle, "x-comma-bundle-digest")
     assert digest == :crypto.hash(:sha256, link_bundle.body) |> Base.encode16(case: :lower)
@@ -2185,7 +2180,13 @@ defmodule CommaWeb.MiniAppsTest do
     end
 
     server =
-      start_supervised!({Bandit, plug: plug, ip: {127, 0, 0, 1}, port: 0, startup_log: false},
+      start_supervised!(
+        {Bandit,
+         plug: plug,
+         ip: {127, 0, 0, 1},
+         port: 0,
+         startup_log: false,
+         thousand_island_options: [num_acceptors: 2]},
         id: :search_provider
       )
 
@@ -2200,7 +2201,12 @@ defmodule CommaWeb.MiniAppsTest do
   defp decision_provider! do
     server =
       start_supervised!(
-        {Bandit, plug: {DecideFixture, self()}, ip: {127, 0, 0, 1}, port: 0, startup_log: false},
+        {Bandit,
+         plug: {DecideFixture, self()},
+         ip: {127, 0, 0, 1},
+         port: 0,
+         startup_log: false,
+         thousand_island_options: [num_acceptors: 2]},
         id: :decision_provider
       )
 
@@ -2498,7 +2504,18 @@ defmodule CommaWeb.MiniAppsTest do
     })
   end
 
-  defp req(ctx, method, path, {_user, session}, body \\ nil, headers \\ []) do
+  defp req(_ctx, method, path, {_user, session}, body \\ nil, headers \\ []) do
+    CommaWeb.TestSupport.RouterClient.request!(
+      method,
+      path,
+      [
+        headers: [{"authorization", "Bearer " <> session["token"]} | headers],
+        retry: false
+      ] ++ if(body, do: [json: body], else: [])
+    )
+  end
+
+  defp bandit_req(ctx, method, path, {_user, session}, body \\ nil, headers \\ []) do
     Req.request!(
       [
         method: method,
@@ -2509,10 +2526,10 @@ defmodule CommaWeb.MiniAppsTest do
     )
   end
 
-  defp raw(ctx, method, path, {_user, session}, body, headers) do
-    Req.request!(
-      method: method,
-      url: ctx.base <> path,
+  defp raw(_ctx, method, path, {_user, session}, body, headers) do
+    CommaWeb.TestSupport.RouterClient.request!(
+      method,
+      path,
       headers: [{"authorization", "Bearer " <> session["token"]} | headers],
       body: body,
       retry: false

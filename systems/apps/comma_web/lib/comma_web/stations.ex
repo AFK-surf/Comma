@@ -25,7 +25,7 @@ defmodule CommaWeb.Stations do
     * the station, which must be listed for that Group by
       `CommaWeb.Stations.Directory`.
 
-  It then forwards the op through `CommaWeb.Stations.Gateway` with the §8
+  It then forwards the op through `CommaWeb.StationTools` with the §8
   context `{workspace, user_id, user_email, agent, conversation}`, where
   `workspace` is the workspace id the Group's stations are told
   (`SalixStore.Stations.workspace_id/2`). A `viewer` member may use
@@ -36,13 +36,13 @@ defmodule CommaWeb.Stations do
 
   @behaviour SalixAgent.Stations
 
-  alias CommaWeb.Stations.{Directory, Gateway}
+  alias CommaWeb.Stations.Directory
 
   @read_ops ~w(fs.read fs.list fs.stat runtime.probe process.list process.tail session.status)
   @requester_ops ~w(session.start session.say)
 
   @impl true
-  def configured?, do: Gateway.configured?()
+  def configured?, do: Comma.Stations.Config.enabled?()
 
   # One indexed read of the Group's stations per disclosure, and of its
   # still.fail stations when it has none: `station.list` is how an agent finds
@@ -129,7 +129,7 @@ defmodule CommaWeb.Stations do
          {:ok, scope} <- scope(ctx, requester),
          :ok <- authorize_op(scope.role, op),
          :ok <- ensure_station(scope, station_id) do
-      Gateway.call(station_id, %{
+      CommaWeb.StationTools.call(station_id, %{
         "op" => op,
         "id" => request_id(ctx),
         "args" => requester_args(op, args || %{}, scope),

@@ -6,25 +6,25 @@ defmodule SalixIM.GroupTriage.Knowledge do
   * Read side: queries active `project`-scoped `project_fact` and `decision`
     entries (SQL-filtered before `LIMIT`, excluding `person` and `follow_up`
     entries) and drops any entry whose subject, value, or concatenated
-    `"subject: value"` triggers `SalixIM.Triage.IdentityContract` credential
+    `"subject: value"` triggers `SalixIM.CredentialRedaction` credential
     detection.
   * Write side: grounds `context_candidates` strictly against the message IDs
     actually passed to the evaluator (`batch.messages_json`), withholds
-    standalone `Bearer` spans via `IdentityContract.withhold_bearer_credentials/1`,
+    standalone `Bearer` spans via `CredentialRedaction.withhold_bearer_credentials/1`,
     and rejects any candidate whose subject, value, or concatenated
-    `"subject: value"` triggers `IdentityContract.redact_untrusted_text/1`
+    `"subject: value"` triggers `CredentialRedaction.redact_untrusted_text/1`
     (literal API keys, credential URLs, or known credential header/field
     assignments).
   * Persistence: called only after `SalixStore.GroupTriage.complete_batch/4`
     confirms batch lease ownership; explicit non-conflicting candidates
-    activate automatically under the project's canonical `subject_key`, while
-    inferred or conflicting candidates land as `proposed`.
+    activate automatically under the project's canonical `subject_key`, and
+    inferred or conflicting candidates are not kept.
   """
 
   require Logger
 
+  alias SalixIM.CredentialRedaction
   alias SalixIM.Ports.GroupTriageScope
-  alias SalixIM.Triage.IdentityContract
   alias SalixStore.TriageProductRuntime
 
   @context_kinds ~w(project_fact decision)
@@ -265,7 +265,7 @@ defmodule SalixIM.GroupTriage.Knowledge do
   defp sanitize_field(raw, max_chars) when is_binary(raw) do
     sanitized =
       raw
-      |> IdentityContract.withhold_bearer_credentials()
+      |> CredentialRedaction.withhold_bearer_credentials()
       |> text()
 
     cond do
@@ -275,7 +275,7 @@ defmodule SalixIM.GroupTriage.Knowledge do
       String.length(sanitized) > max_chars ->
         :rejected
 
-      IdentityContract.redact_untrusted_text(sanitized) != sanitized ->
+      CredentialRedaction.redact_untrusted_text(sanitized) != sanitized ->
         :rejected
 
       true ->
@@ -289,9 +289,9 @@ defmodule SalixIM.GroupTriage.Knowledge do
   defp credential_clean?(subject, value) do
     combined = "#{subject}: #{value}"
 
-    IdentityContract.redact_untrusted_text(subject) == subject and
-      IdentityContract.redact_untrusted_text(value) == value and
-      IdentityContract.redact_untrusted_text(combined) == combined
+    CredentialRedaction.redact_untrusted_text(subject) == subject and
+      CredentialRedaction.redact_untrusted_text(value) == value and
+      CredentialRedaction.redact_untrusted_text(combined) == combined
   end
 
   defp format_sent_at(ms) when is_integer(ms) and ms > 0 do

@@ -2,6 +2,7 @@ defmodule SalixAgent.AccountPool do
   @moduledoc "Salix-owned subscription accounts and SDK dispatch."
   alias SalixAgent.SubscriptionStore, as: Store
   alias SalixAgent.SubscriptionLog, as: Log
+  alias SalixAgent.Profiles
 
   # The Claude Code version Salix's runtimes run. Claude's usage endpoint lists
   # an account's limit resets only to Claude Code of a version that has them,
@@ -579,7 +580,11 @@ defmodule SalixAgent.AccountPool do
            "expires_at",
            "cooldown_until",
            "refresh_deadline",
-           "reset_attempt"
+           "reset_attempt",
+           "models",
+           "model_info",
+           "models_checked_at",
+           "models_revision"
          ])
        end}
     end
@@ -1123,9 +1128,181 @@ defmodule SalixAgent.AccountPool do
   end
 
   defp profile_model_discovery(tenant, record) do
-    with {:ok, _record, credentials} <- prepare(tenant, record) do
-      adapter(tenant, "/models", %{"provider" => record["source"], "credentials" => credentials})
+    case discover_subscription_models(tenant, record) do
+      {:ok, _prepared, body} -> {:ok, body}
+      {:error, reason, _prepared} -> {:error, reason}
+      other -> other
     end
+  end
+
+  defp discover_subscription_models(tenant, record) do
+    with {:ok, prepared, credentials} <- prepare(tenant, record) do
+      case adapter(tenant, "/models", %{
+             "provider" => prepared["source"],
+             "credentials" => credentials
+           }) do
+        {:ok, body} -> {:ok, prepared, body}
+        {:error, reason} -> {:error, reason, prepared}
+      end
+    end
+  end
+
+  # How long a subscription Profile's listed models stand before its source is asked again.
+  @models_ttl_seconds 3600
+  # A listing past this many is rejected (clients read at most 500 per Profile):
+  # the Profile keeps its last valid listing rather than clearing it.
+  @listed_limit 500
+
+  @doc """
+  Asks a ChatGPT or Claude subscription Profile's source which models it serves
+  and keeps them on the Profile as `models` (provider ids) and `model_info`,
+  with `models_checked_at` and `models_revision`.
+
+  A failed, truncated, oversized (>500), or empty-after-sanitization listing
+  changes nothing: the Profile keeps its last valid list.
+  """
+  def refresh_models(tenant, id) do
+    case do_refresh_models(tenant, id) do
+      {:ok, saved} -> {:ok, saved}
+      {:error, reason, _record} -> {:error, reason}
+      {:error, _} = error -> error
+    end
+  end
+
+  defp do_refresh_models(tenant, id) do
+    with :ok <- connection(tenant),
+         true <- tenant != platform_tenant(),
+         {:ok, record} <- Store.get(tenant, id),
+         true <- listable?(record),
+         {:ok, prepared, listing} <- list_models(tenant, record),
+         {:ok, saved} <-
+           Store.apply_background(
+             tenant,
+             id,
+             &listing_still_current?(&1, prepared),
+             &put_listing(&1, listing)
+           ) do
+      {:ok, saved}
+    else
+      false -> {:error, :invalid_input}
+      other -> other
+    end
+  end
+
+  # A listing read with `prepared`'s credentials is still current only while no
+  # reauthorization, token refresh, or newer model listing landed in between.
+  defp listing_still_current?(current, prepared) do
+    current["source"] == prepared["source"] and
+      same_credentials?(current, prepared) and
+      current["models_revision"] == prepared["models_revision"]
+  end
+
+  @doc "Lists a subscription Profile's models (`refresh_models/2`) when due (`models_due?/1`)."
+  # A failed listing waits the hour too, keeping the Profile's last valid list.
+  def refresh_due_models(tenant, id) do
+    with {:ok, record} <- Store.get(tenant, id),
+         true <- models_due?(record) do
+      case do_refresh_models(tenant, id) do
+        {:ok, _} = ok ->
+          ok
+
+        {:error, :conflict} = conflict ->
+          conflict
+
+        {:error, reason, prepared} ->
+          mark_models_checked(tenant, id, prepared)
+          {:error, reason}
+
+        {:error, _} = error ->
+          mark_models_checked(tenant, id, record)
+          error
+      end
+    else
+      false -> :ok
+      other -> other
+    end
+  end
+
+  defp mark_models_checked(tenant, id, record) do
+    Store.apply_background(
+      tenant,
+      id,
+      &listing_still_current?(&1, record),
+      &Map.put(&1, "models_checked_at", SystemsClock.system_time(:second))
+    )
+  end
+
+  @doc "Whether a subscription Profile's listed models are older than an hour, or it has none."
+  def models_due?(record) do
+    listable?(record) and
+      case record["models_checked_at"] do
+        at when is_integer(at) ->
+          SystemsClock.system_time(:second) - at >= @models_ttl_seconds
+
+        _ ->
+          true
+      end
+  end
+
+  defp listable?(%{"disabled" => false, "credential" => "subscription"} = record),
+    do: record["source"] in ["codex", "claude"] and record["managed_by"] != "cmft_station"
+
+  defp listable?(_record), do: false
+
+  defp list_models(tenant, %{"credential" => "subscription"} = record) do
+    case discover_subscription_models(tenant, record) do
+      {:ok, prepared, %{"truncated" => true}} ->
+        {:error, :model_discovery_too_large, prepared}
+
+      {:ok, prepared, %{"data" => data}} when is_list(data) ->
+        case normalize_listing(data) do
+          {:ok, listing} -> {:ok, prepared, listing}
+          {:error, reason} -> {:error, reason, prepared}
+        end
+
+      {:ok, prepared, _} ->
+        {:error, :model_discovery_invalid_response, prepared}
+
+      other ->
+        other
+    end
+  end
+
+  defp list_models(_tenant, _record), do: {:error, :model_discovery_unsupported}
+
+  defp normalize_listing(data) do
+    listing =
+      for %{"id" => id} = model <- data,
+          is_binary(id) and id != "" and byte_size(id) <= 200 do
+        %{
+          "id" => id,
+          "images" => model["supports_images"],
+          "efforts" => model["reasoning_efforts"]
+        }
+      end
+      |> Enum.uniq_by(& &1["id"])
+
+    cond do
+      listing == [] -> {:error, :model_discovery_invalid_response}
+      length(listing) > @listed_limit -> {:error, :model_discovery_too_large}
+      true -> {:ok, listing}
+    end
+  end
+
+  defp put_listing(record, listing) do
+    models = Enum.map(listing, & &1["id"])
+
+    info =
+      model_info(
+        Map.new(listing, &{&1["id"], Map.take(&1, ~w(images efforts))}),
+        models
+      )
+
+    record
+    |> Map.put("models", models)
+    |> Map.put("model_info", info)
+    |> Map.put("models_checked_at", SystemsClock.system_time(:second))
+    |> Map.put("models_revision", Store.id())
   end
 
   def begin_oauth(tenant, attrs) do
@@ -1381,7 +1558,39 @@ defmodule SalixAgent.AccountPool do
   def dispatch(opts, call, started? \\ fn -> false end, identity \\ []) do
     if catalog_route?(opts),
       do: dispatch_catalog(opts, call, started?, identity),
-      else: dispatch_pool(opts, call, started?, identity)
+      else: opts |> dispatch_pool(call, started?, identity) |> report_model_not_found(opts)
+  end
+
+  # `llm_model_not_found` for a route that is not a catalog route (a catalog
+  # route logs each attempt in `run_attempts/5`). A subscription pool route is
+  # the product's; a Tenant key with its own route is the member's to fix.
+  defp report_model_not_found(result, opts) do
+    if SalixAgent.LLM.ModelNotFound.answered?(result) do
+      config = Map.new(opts, fn {key, value} -> {to_string(key), value} end)
+
+      cond do
+        owns_route?(config) ->
+          SalixAgent.LLM.ModelNotFound.log(
+            result,
+            config["model"],
+            route_provider(config),
+            "tenant"
+          )
+
+        config["credential_scope"] == "tenant" ->
+          :ok
+
+        true ->
+          SalixAgent.LLM.ModelNotFound.log(
+            result,
+            config["model"],
+            SalixAgent.LLMProvider.provider(config) || config["provider"],
+            "platform"
+          )
+      end
+    end
+
+    result
   end
 
   # Subscription plans whose accounts the worker executes, by catalog source.
@@ -1422,7 +1631,14 @@ defmodule SalixAgent.AccountPool do
             received = SystemsRuntime.Atomics.new(1, [])
             on_received = fn -> SystemsRuntime.Atomics.put(received, 1, 1) end
             started? = fn -> started?.() or SystemsRuntime.Atomics.get(received, 1) == 1 end
-            run_attempts(attempts, {call, on_received}, started?, identity, unavailable(model))
+
+            run_attempts(
+              attempts,
+              {call, on_received, model},
+              started?,
+              identity,
+              unavailable(model)
+            )
           end
         else
           {:error, :not_configured} ->
@@ -1602,7 +1818,7 @@ defmodule SalixAgent.AccountPool do
     case Store.get(tenant, id) do
       {:ok, %{"credential" => "subscription", "source" => provider} = record}
       when provider in @pool_sources ->
-        match?({:ok, _}, plan_route(model, provider)) and not excluded?(record, model)
+        plan_serves?(record, model)
 
       {:ok, %{"credential" => "api_key"} = record} ->
         match?({:ok, _, _}, key_route(record, model))
@@ -1631,11 +1847,10 @@ defmodule SalixAgent.AccountPool do
 
       _unpinned ->
         with :ok <- connection(tenant),
-             {:ok, %{profiles: profiles}} <- Store.serving_profiles(tenant),
-             {:ok, _route} <- plan_route(model, "codex") do
+             {:ok, %{profiles: profiles}} <- Store.serving_profiles(tenant) do
           Enum.any?(profiles, fn profile ->
             profile["credential"] == "subscription" and profile["source"] == "codex" and
-              not excluded?(profile, model)
+              plan_serves?(profile, model)
           end)
         else
           _ -> false
@@ -1794,8 +2009,14 @@ defmodule SalixAgent.AccountPool do
           served_by(model["id"], plans, keys) != nil,
           do: model["id"]
 
+    # Only a Custom endpoint's own ids: a subscription lists its source's
+    # spellings, which the catalog models above already stand for.
     custom =
-      for id <- List.wrap(record["models"]), is_binary(id), not excluded?(record, id), do: id
+      for %{"source" => "custom"} <- [record],
+          id <- List.wrap(record["models"]),
+          is_binary(id),
+          not excluded?(record, id),
+          do: id
 
     Enum.uniq(catalog ++ custom)
   end
@@ -2023,10 +2244,9 @@ defmodule SalixAgent.AccountPool do
   defp served_by(model, plans, keys) do
     subscriptions =
       plans
-      |> Enum.reject(&excluded?(&1, model))
+      |> Enum.filter(&plan_serves?(&1, model))
       |> Enum.map(& &1["source"])
       |> Enum.uniq()
-      |> Enum.filter(&match?({:ok, _}, plan_route(model, &1)))
 
     key_sources =
       keys
@@ -2095,6 +2315,45 @@ defmodule SalixAgent.AccountPool do
       {:ok, route}
     else
       _ -> :error
+    end
+  end
+
+  # Whether one plan account serves a catalog model: its plan routes it and the
+  # account did not turn it off. Baseline `routes` stay servable (additive-only
+  # so clients not yet reading per-account listings never hit model_not_served);
+  # a `listed_only` route needs a listing that includes its provider model id.
+  defp plan_serves?(record, model) do
+    case plan_route(model, record["source"]) do
+      {:ok, %{"model" => request} = route} ->
+        not excluded?(record, model) and
+          (route["listed_only"] != true or
+             (match?([_ | _], record["models"]) and listed?(record, request)))
+
+      _ ->
+        false
+    end
+  end
+
+  defp listed?(%{"models" => [_ | _] = models}, request) do
+    request in models or MapSet.member?(listed_keys(models), Profiles.model_key(request))
+  end
+
+  defp listed?(_record, _request), do: false
+
+  # Keyed directly by the `models` list (no hash collisions) with a bounded size.
+  @listed_cache {__MODULE__, :listed_keys}
+  defp listed_keys(models) do
+    cache = Process.get(@listed_cache, %{})
+
+    case cache do
+      %{^models => keys} ->
+        keys
+
+      _ ->
+        keys = MapSet.new(models, &Profiles.model_key/1)
+        cache = if map_size(cache) >= 16, do: %{}, else: cache
+        Process.put(@listed_cache, Map.put(cache, models, keys))
+        keys
     end
   end
 
@@ -2550,7 +2809,7 @@ defmodule SalixAgent.AccountPool do
 
   defp run_attempts(
          [{kind, funding, prepare} | rest],
-         {call, on_received} = calls,
+         {call, on_received, model} = calls,
          started?,
          identity,
          last
@@ -2591,6 +2850,8 @@ defmodule SalixAgent.AccountPool do
                   else: result
             end
 
+          report_attempt_model_not_found(result, kind, funding, opts, model)
+
           case tag_funding(result, funding) do
             {:error, meta} = error ->
               # Keep the first answer that another Profile could not change.
@@ -2602,6 +2863,21 @@ defmodule SalixAgent.AccountPool do
               tag_served(ok, served)
           end
         end
+    end
+  end
+
+  # Each attempt that the provider answers "model not found", so a retired
+  # route shows even when another Profile then serves the request. The source
+  # is the route that answered: the platform key's own source, else the
+  # Profile's. A model or endpoint only the member configured (a `custom`
+  # Profile, a model the product does not list) is the member's to fix.
+  defp report_attempt_model_not_found(result, kind, funding, opts, model) do
+    provider = if kind == :platform_key, do: opts["provider"], else: funding["source"]
+
+    if SalixAgent.LLM.ModelNotFound.answered?(result) and provider != "custom" and
+         match?({:ok, _}, SalixAgent.Models.get(model)) do
+      funded_by = if kind == :platform_key, do: "platform", else: "tenant"
+      SalixAgent.LLM.ModelNotFound.log(result, model, provider, funded_by)
     end
   end
 
@@ -2769,6 +3045,12 @@ defmodule SalixAgent.AccountPool do
                 end
               end
 
+              budget =
+                case config["max_account_attempts"] do
+                  n when is_integer(n) and n > 0 -> min(n, @account_attempts)
+                  _ -> @account_attempts
+                end
+
               execute_candidates(
                 tenant,
                 provider,
@@ -2780,7 +3062,7 @@ defmodule SalixAgent.AccountPool do
                 %{
                   tried: [],
                   refill: refill,
-                  budget: @account_attempts,
+                  budget: budget,
                   refreshed: [],
                   catalog_model: catalog_model
                 }

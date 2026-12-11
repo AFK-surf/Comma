@@ -96,8 +96,6 @@ export type AdminWorkspaceBilling = typeof S.AdminWorkspaceBilling.Type;
 export type AdminWorkspaceSignalNumber = typeof S.AdminWorkspaceSignalNumber.Type;
 export type AdminWorkspaceSandboxLimit = typeof S.AdminWorkspaceSandboxLimit.Type;
 export type AdminWorkspaceAlwaysOn = typeof S.AdminWorkspaceAlwaysOn.Type;
-export type AdminWorkspaceAlwaysOnWorkload =
-  AdminWorkspaceAlwaysOn["workloads"][number];
 export type AdminWorkspaceAlwaysOnLimit = typeof S.AdminWorkspaceAlwaysOnLimit.Type;
 export type AdminWorkspaceAlwaysOnRelease = typeof S.AdminWorkspaceAlwaysOnRelease.Type;
 export type AdminWorkspaceAgentRole = typeof S.AdminWorkspaceAgentRole.Type;
@@ -261,7 +259,6 @@ export interface CreateCmftSandboxInput {
   readonly size?: string;
 }
 
-export type CmftProvider = "anthropic" | "openai" | "gemini";
 export type CmftAuthKind = "oauth_token" | "api_key" | "session_json";
 
 export interface CreateCmftAccountInput {

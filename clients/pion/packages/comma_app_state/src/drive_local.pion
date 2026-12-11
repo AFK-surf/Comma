@@ -115,6 +115,10 @@ pub struct DriveLocalState {
   file_versions : Array[(String, Array[DriveFileVersion])]
   sync_history : Array[DriveSyncHistoryEntry]
   space_paths : Array[(String, String)]
+  // The zone that names this device's node ("": named by its key, or not known yet: `synch id`'s `named by`), and the
+  // device's name (`hostname()` without `.local`): what its enrollment in the Workspace's network is made of.
+  domain : String
+  device_name : String
 }
 
 ///|
@@ -132,6 +136,8 @@ pub fn drive_local_off() -> DriveLocalState {
     file_versions: [],
     sync_history: [],
     space_paths: [],
+    domain: "",
+    device_name: "",
   }
 }
 
@@ -321,5 +327,7 @@ pub fn fixture_drive_local() -> DriveLocalState {
       ("s-smoke", "/Users/lin/Comma Drive"),
       ("s-docs", "/Users/lin/Documents"),
     ],
+    domain: "",
+    device_name: "Lin's MacBook Pro",
   }
 }

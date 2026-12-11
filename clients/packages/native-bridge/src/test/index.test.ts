@@ -20,6 +20,7 @@ import {
   generatedNativeStateManifest,
   generatedNativeWebFallbacks,
   getNativeBridge,
+  isValidDemoHtml,
   fileDownloadMaxBytes,
   fileDownloadMaxFileNameBytes,
   filesSaveDownloadInputSchema,
@@ -36,6 +37,8 @@ import {
   localFilesPreviewResultSchema,
   nativePeerPortChannel,
   peersConnectContract,
+  proactiveDraftPreviewSchema,
+  proactivityListDraftsCapability,
   recommendationMediaLoadInputSchema,
   recommendationMediaLoadResultSchema,
   surfacesStateContract,
@@ -691,6 +694,8 @@ describe("native bridge contracts", () => {
       "voiceCall.audio",
       "meetingPresence.state.changed",
       "proactivity.state.changed",
+      "proactivity.activePreview.changed",
+      "proactivity.localRun.changed",
       "surfaces.windowResizeSettled",
       "airDrop.state.changed",
       "nearby.state.changed",
@@ -835,6 +840,18 @@ describe("native bridge contracts", () => {
         target: { type: "all" },
       },
       {
+        channel: "comma:proactivity:active-preview-changed",
+        id: "proactivity.activePreview.changed",
+        permission: "proactivity.proposals",
+        target: { type: "all" },
+      },
+      {
+        channel: "comma:proactivity:local-run-changed",
+        id: "proactivity.localRun.changed",
+        permission: "proactivity.proposals",
+        target: { type: "all" },
+      },
+      {
         channel: "comma:surfaces:window-resize-settled",
         id: "surfaces.windowResizeSettled",
         permission: "surfaces.state.read",
@@ -899,6 +916,8 @@ describe("native bridge contracts", () => {
       "audioCapture.state",
       "meetingPresence.state",
       "proactivity.state",
+      "proactivity.activePreview",
+      "proactivity.localRun",
       "airDrop.state",
       "nearby.state",
     ]);
@@ -1151,6 +1170,42 @@ describe("native bridge contracts", () => {
           channel: "comma:proactivity:state-changed",
           id: "proactivity.state.changed",
           permission: "proactivity.read",
+          target: { type: "all" },
+        },
+      },
+      {
+        bridge: { method: "activePreview", namespace: "proactivity" },
+        get: {
+          channel: "comma:proactivity:active-preview",
+          id: "proactivity.activePreview",
+          permission: "proactivity.proposals",
+          sessionAdmission: "local_only",
+          sessionAdmissionRationale:
+            "Reads the draft preview Main holds in memory for the preview window; nothing is read from disk or the session store.",
+        },
+        id: "proactivity.activePreview",
+        subscribe: {
+          channel: "comma:proactivity:active-preview-changed",
+          id: "proactivity.activePreview.changed",
+          permission: "proactivity.proposals",
+          target: { type: "all" },
+        },
+      },
+      {
+        bridge: { method: "localRun", namespace: "proactivity" },
+        get: {
+          channel: "comma:proactivity:local-run",
+          id: "proactivity.localRun",
+          permission: "proactivity.proposals",
+          sessionAdmission: "local_only",
+          sessionAdmissionRationale:
+            "Reads Main's in-memory snapshot of the current local run scope (switches, remembered choice); nothing is read from disk or the session store.",
+        },
+        id: "proactivity.localRun",
+        subscribe: {
+          channel: "comma:proactivity:local-run-changed",
+          id: "proactivity.localRun.changed",
+          permission: "proactivity.proposals",
           target: { type: "all" },
         },
       },
@@ -1618,5 +1673,93 @@ describe("external application URLs", () => {
     ]) {
       expect(shellOpenExternalInputSchema.safeParse({ url }).success).toBe(false);
     }
+  });
+});
+
+describe("proactivity draft schemas (B1, S3)", () => {
+  const baseDemoPreview = {
+    draftId: "draft-demo",
+    draftRev: 2,
+    rowGeneration: 1,
+    rootKey: "rk1:0123456789abcdef0123456789abcdef",
+    mailKey: "mail-demo",
+    intentEpoch: "ie-demo",
+    title: "Demo",
+    bodyMarkdown: "Caption",
+    artifactKind: "demo" as const,
+    artifactMime: "text/html" as const,
+    demoHtml: "<p>📊</p>",
+    evidenceRev: "ev-1",
+    validUntilMs: 1_060_000,
+    expiresAtMs: 4_600_000,
+    snapshotAtMs: 1_000_000,
+    staleUnverified: false,
+    discussionUpdated: false,
+    contributingSources: [],
+  };
+
+  it("B1: accepts 80x 📊 (160 UTF-16 code units) and rejects 81x 📊 (162) in preview and listActiveDrafts schemas", () => {
+    const title80 = "📊".repeat(80);
+    const title81 = "📊".repeat(81);
+    expect(title80.length).toBe(160);
+    expect(title81.length).toBe(162);
+
+    expect(
+      proactiveDraftPreviewSchema.safeParse({ ...baseDemoPreview, title: title80 })
+        .success
+    ).toBe(true);
+    expect(
+      proactiveDraftPreviewSchema.safeParse({ ...baseDemoPreview, title: title81 })
+        .success
+    ).toBe(false);
+
+    expect(
+      proactivityListDraftsCapability.output.safeParse({
+        ok: true,
+        drafts: [
+          {
+            draftId: "draft-1",
+            draftRev: 1,
+            rootKey: "rk1:0123456789abcdef0123456789abcdef",
+            mailKey: "mail-1",
+            title: title80,
+            expiresAtMs: 2_000_000,
+          },
+        ],
+      }).success
+    ).toBe(true);
+    expect(
+      proactivityListDraftsCapability.output.safeParse({
+        ok: true,
+        drafts: [
+          {
+            draftId: "draft-1",
+            draftRev: 1,
+            rootKey: "rk1:0123456789abcdef0123456789abcdef",
+            mailKey: "mail-1",
+            title: title81,
+            expiresAtMs: 2_000_000,
+          },
+        ],
+      }).success
+    ).toBe(false);
+  });
+
+  it("S3: rejects lone UTF-16 surrogates in demoHtml while allowing supplementary-plane UTF-8", () => {
+    const loneHigh = JSON.parse('"<p>\\uD800</p>"') as string;
+    const loneLow = JSON.parse('"<p>\\uDC00</p>"') as string;
+    expect(isValidDemoHtml(loneHigh)).toBe(false);
+    expect(isValidDemoHtml(loneLow)).toBe(false);
+    expect(
+      proactiveDraftPreviewSchema.safeParse({ ...baseDemoPreview, demoHtml: loneHigh })
+        .success
+    ).toBe(false);
+    expect(
+      proactiveDraftPreviewSchema.safeParse({ ...baseDemoPreview, demoHtml: loneLow })
+        .success
+    ).toBe(false);
+
+    expect(isValidDemoHtml("<p>📊</p>")).toBe(true);
+    expect(proactiveDraftPreviewSchema.safeParse(baseDemoPreview).success).toBe(true);
   });
 });

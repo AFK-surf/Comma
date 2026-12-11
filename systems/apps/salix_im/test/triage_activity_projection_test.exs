@@ -1,7 +1,8 @@
 defmodule SalixIM.Triage.ActivityProjectionTest do
   use SystemsClock.Case, async: false
 
-  alias SalixIM.Triage.{ActivityProjection, CanonicalJSON}
+  alias SalixIM.Triage.ActivityProjection
+  alias SalixIM.CanonicalJSON
   alias SalixStore.{CasRecord, S3, TriageKeys, ULID}
 
   @max_activity_created_at 9_999_999_999_999

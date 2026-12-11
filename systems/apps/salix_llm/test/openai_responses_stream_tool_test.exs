@@ -13,7 +13,11 @@ defmodule SalixLlm.OpenAIResponsesStreamToolTest do
 
   setup do
     start_supervised!(MockSSEServer)
-    port = start_bandit_retry!(fn p -> {Bandit, plug: MockSSEServer, port: p} end)
+
+    port =
+      start_bandit_retry!(fn p ->
+        {Bandit, plug: MockSSEServer, port: p, thousand_island_options: [num_acceptors: 2]}
+      end)
 
     llm_opts = %{
       "protocol" => "responses",

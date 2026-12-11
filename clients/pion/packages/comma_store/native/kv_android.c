@@ -358,6 +358,11 @@ int64_t comma_kv_open(const char *path) {
   return -3;
 }
 
+// The Android store is always its file on disk (`comma_kv_open`): 1, or -1 for no such handle.
+int32_t comma_kv_on_disk(int64_t h) {
+    return db_of(h) ? 1 : -1;
+}
+
 int32_t comma_kv_close(int64_t h) {
   uint32_t idx = (uint32_t)(h & 0xffffffff);
   pthread_mutex_lock(&g_lock);

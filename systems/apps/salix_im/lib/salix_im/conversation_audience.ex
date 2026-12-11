@@ -103,24 +103,49 @@ defmodule SalixIM.ConversationAudience do
   # Slack
   # ---------------------------------------------------------------------------
 
-  defp slack(connect, "@" <> user_id), do: slack_people(connect, [user_id])
+  defp slack(connect, "@" <> user_id),
+    do: slack_people([user_id], &slack_placement(connect, &1))
 
-  defp slack(connect, channel_id) do
-    case slack_channel(connect, channel_id) do
+  defp slack(connect, channel_id), do: verify_slack_channel(connect, channel_id)
+
+  @doc """
+  The audience of Slack conversation `channel_id` of `connect`, by the rules
+  above, from live reads. `opts`: `:channels_only` (a direct or group direct
+  message is `:unknown`), and the reads themselves for a caller that makes
+  its own calls: `:fetch_channel` (`fn -> channel map | nil end`),
+  `:fetch_members` (`fn -> {:ok, ids} | other end`) and `:lookup_user`
+  (`fn user_id -> :internal | :external | other end`, by default
+  `AudiencePlacement.lookup_user/2` with its one-minute cache).
+  """
+  @spec verify_slack_channel(map(), String.t(), keyword()) :: audience()
+  def verify_slack_channel(connect, channel_id, opts \\ []) do
+    fetch_channel =
+      Keyword.get(opts, :fetch_channel, fn -> slack_channel(connect, channel_id) end)
+
+    fetch_members =
+      Keyword.get(opts, :fetch_members, fn -> slack_members(connect, channel_id) end)
+
+    lookup_user = Keyword.get(opts, :lookup_user, &slack_placement(connect, &1))
+
+    case fetch_channel.() do
       %{"id" => _} = channel ->
         cond do
           Enum.any?(~w(is_shared is_ext_shared is_org_shared), &(channel[&1] == true)) ->
             :external_or_mixed
 
+          Keyword.get(opts, :channels_only, false) and
+              (channel["is_im"] == true or channel["is_mpim"] == true) ->
+            :unknown
+
           channel["is_im"] == true ->
             case channel["user"] do
-              user when is_binary(user) -> slack_people(connect, [user])
+              user when is_binary(user) -> slack_people([user], lookup_user)
               _no_person -> :unknown
             end
 
           true ->
-            case slack_members(connect, channel_id) do
-              {:ok, [_ | _] = members} -> slack_people(connect, members)
+            case fetch_members.() do
+              {:ok, [_ | _] = members} -> slack_people(members, lookup_user)
               _incomplete_or_failed -> :unknown
             end
         end
@@ -130,13 +155,13 @@ defmodule SalixIM.ConversationAudience do
     end
   end
 
-  defp slack_people(connect, user_ids) do
+  defp slack_people(user_ids, lookup_user) do
     users = Enum.uniq(user_ids)
 
     if users == [] or length(users) > @slack_user_limit or not Enum.all?(users, &present?/1) do
       :unknown
     else
-      placements = Enum.map(users, &slack_placement(connect, &1))
+      placements = Enum.map(users, lookup_user)
 
       cond do
         :external in placements -> :external_or_mixed

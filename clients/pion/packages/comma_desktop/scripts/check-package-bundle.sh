@@ -145,6 +145,10 @@ if [ -d "$bundle/Contents/Resources" ]; then
     check_exec "$res/native/darwin/$arch/synch" "synch ($arch)"
     check_exec "$res/native/darwin/$arch/opendropkit" "opendropkit ($arch)"
     check_exec "$res/native/macos/CommaSleepGuard" "CommaSleepGuard daemon"
+    # (the clients' iroh: package.sh carries it for arm64, the build that reaches stations)
+    if [ "$arch" = "arm64" ]; then
+      check_file_nonempty "$res/native/darwin/$arch/libcomma_mesh.dylib" "mesh library ($arch)"
+    fi
     sg_plist="$(find "$bundle/Contents/Library/LaunchDaemons" -maxdepth 1 -type f -name '*.plist' 2>/dev/null | head -n 1 || true)"
     if [ -z "$sg_plist" ]; then
       err "SleepGuard LaunchDaemon plist missing under $bundle/Contents/Library/LaunchDaemons"
@@ -174,7 +178,53 @@ elif win_exe="$(for n in Comma.exe comma.exe comma-staging.exe; do [ -f "$bundle
   if [ -n "$notch_hits" ]; then
     err "forbidden legacy Swift UI NotchHost found in bundle: $notch_hits"
   fi
-  if [ "$staging_full" -eq 1 ]; then
+  # An inheriting build (build.json `identity`) takes the Electron app's place, `current\`: Windows Firewall keeps a
+  # program's allow rule by its path, so each program the Electron app carried is at the Electron app's path, character
+  # for character, and none at this package's own place (where the one that runs could be the other copy).
+  win_identity="own"
+  if grep -Eq '"identity"[[:space:]]*:[[:space:]]*"inherit"' "$res/build.json" 2>/dev/null; then win_identity="inherit"; fi
+  if [ "$win_identity" = "inherit" ]; then
+    # (relative to the package root; the Electron app's resources are `dist/native` as `resources/native`,
+    # clients/apps/electron/forge.config.ts:199-200)
+    electron_paths=(
+      # synchronicity-paths.ts:17-25: resources/native/<platform>/<arch>/synch.exe
+      "resources/native/win32/x64/synch.exe"
+      # connector.ts:579-591 (stationLauncherPath, resolveStationDir), systems/station/scripts/bundle.sh:47,36
+      "resources/native/station/mesh/target/release/comma-station.exe"
+      "resources/native/station/mesh/target/release/comma-station-w.exe"
+      # bundle.sh:33-34 (the launcher's Node, bundle.sh:12-13)
+      "resources/native/station/node/node.exe"
+      # bundle.sh:48,50-52
+      "resources/native/station/station/comma-runner.exe"
+      "resources/native/station/station/comma-desktop-screen.exe"
+      "resources/native/station/station/main.js"
+      # bundle.sh:48,58-61: Station's own mesh module (not the client's comma_mesh.dll), its read worker, its module type
+      "resources/native/station/station/mesh.node"
+      "resources/native/station/station/read/worker.js"
+      "resources/native/station/station/package.json"
+      # bundle.sh:55-57: the Android screen's server, beside main.js (src/screens/android.ts)
+      "resources/native/station/station/scrcpy-server"
+      # connector.ts:599-606 (resolveComputerUseHelperApp), build-native.ts:707, cua-driver-release.ts:48-52
+      "resources/native/win32/x64/native/windows/cua-driver.exe"
+      "resources/native/win32/x64/native/windows/cua-driver-uia.exe"
+      "resources/native/win32/x64/native/windows/cua-cursor-theme.exe"
+      "resources/native/win32/x64/native/windows/cursor-themes/comma.brand.cua-theme"
+    )
+    own_paths=(
+      "resources/mesh" "resources/node" "resources/station" "resources/bin" "resources/VERSION"
+      "resources/native/win32/x64/cua-driver.exe" "resources/native/win32/x64/cua-driver-uia.exe"
+      "resources/native/win32/x64/cua-cursor-theme.exe" "resources/native/win32/x64/cursor-themes"
+    )
+    for p in "${own_paths[@]}"; do
+      if [ -e "$bundle/$p" ]; then err "inheriting build has $p, this package's own place: the Electron app's is the only one"; fi
+    done
+    if [ "$staging_full" -eq 1 ]; then
+      for p in "${electron_paths[@]}"; do check_file_nonempty "$bundle/$p" "inheriting build: $p (the Electron app's path)"; done
+      # bundle.sh:60: Station's skills, a directory
+      [ -d "$bundle/resources/native/station/station/skills" ] || err "inheriting build: resources/native/station/station/skills missing (the Electron app's path)"
+      check_file_nonempty "$res/native/win32/x64/comma_mesh.dll" "mesh library comma_mesh.dll (x64)"
+    fi
+  elif [ "$staging_full" -eq 1 ]; then
     check_file_nonempty "$res/mesh/target/release/comma-station.exe" "comma-station launcher (win)"
     check_file_nonempty "$res/node/node.exe" "comma-station bundled node.exe"
     check_file_nonempty "$res/station/main.js" "comma-station main.js"
@@ -183,6 +233,7 @@ elif win_exe="$(for n in Comma.exe comma.exe comma-staging.exe; do [ -f "$bundle
     check_file_nonempty "$res/native/win32/$arch/cua-driver-uia.exe" "cua-driver-uia.exe ($arch)"
     check_file_nonempty "$res/native/win32/$arch/cua-cursor-theme.exe" "cua-cursor-theme.exe ($arch)"
     check_file_nonempty "$res/native/win32/$arch/cursor-themes/comma.brand.cua-theme" "comma.brand.cua-theme ($arch)"
+    check_file_nonempty "$res/native/win32/$arch/comma_mesh.dll" "mesh library comma_mesh.dll ($arch)"
   fi
 else
   kind="linux"
@@ -207,6 +258,10 @@ else
     check_exec "$res/mesh/target/release/comma-station" "comma-station launcher"
     check_exec "$res/node/bin/node" "comma-station bundled node"
     check_file_nonempty "$res/station/main.js" "comma-station main.js"
+    # (the clients' iroh: package.sh carries it for x64, the build that reaches stations)
+    if [ "$arch" = "x64" ]; then
+      check_file_nonempty "$res/native/linux/$arch/libcomma_mesh.so" "mesh library ($arch)"
+    fi
   fi
 fi
 

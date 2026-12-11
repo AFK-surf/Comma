@@ -1,6 +1,6 @@
 // An Agent's Markdown in its bubble: a line ended inside a paragraph stays a line break (MarkdownStream.tsx draws text
-// `whitespace-pre-wrap`); a written link keeps its whole target. (Bare addresses are still the parser's GFM literals
-// here; reading them as the client core's `bareUrl` waits for the parser's inline rules.)
+// `whitespace-pre-wrap`); a written link keeps its whole target. Read as the chat reads a message
+// (`comma_ui::parse_chat_markdown`).
 
 import "comma_tokens"
 import "comma_ui"
@@ -10,7 +10,7 @@ import "text"
 // (a one-paragraph reply's runs, as its bubble draws them)
 fn cml_runs(src : String) -> Array[text::Run] {
   let out : Array[text::Run] = []
-  for b in markdown::parse_document(src, comma_ui::markdown_options()).blocks {
+  for b in comma_ui::parse_chat_markdown(src).blocks {
     match b {
       markdown::Block::Paragraph(inl) => inline_runs(inl, out, comma_tokens::weight_regular, false, false)
       _ => ()
@@ -44,4 +44,112 @@ test "Chat Markdown: an address inside code or a written link is left as written
   debug_assert(code.length() == 1 && code[0].code && code[0].link == "", "code keeps no link")
   let url = "https://example.org/说明"
   debug_assert(cml_said(cml_runs("[" + url + "](" + url + ")")) == "[" + url + "](" + url + ")", "the written link whole")
+}
+
+test "Chat Markdown: a bare address is a link where it starts, right after CJK text and full-width punctuation too" {
+  let said = cml_said(cml_runs("原视频链接：https://x.com/a。见 www.example.org，"))
+  debug_assert(said == "原视频链接：[https://x.com/a](https://x.com/a)。见 [www.example.org](http://www.example.org)，", said)
+}
+
+test "Chat Markdown: a link opens for HTTP(S) and mailto in any case, as written; other schemes never" {
+  for h in ["https://x.test/a", "HTTPS://X.TEST/UP", "Http://x.test", "mailto:lin@example.com", "MAILTO:lin@example.com"] {
+    debug_assert(link_scheme_ok(h), h)
+  }
+  for h in ["javascript:alert(1)", "file:///etc/passwd", "ftp://x.test", "https:/x.test", ""] {
+    debug_assert(!link_scheme_ok(h), h)
+  }
+}
+
+test "the user's own words: bare HTTP(S) addresses are links, ending at CJK text; code and other schemes as written" {
+  let said = fn(w : String) { cml_said(plain_url_runs(w)) }
+  debug_assert(said("看https://x.test/a后续") == "看[https://x.test/a](https://x.test/a)后续", said("看https://x.test/a后续"))
+  debug_assert(said("see (https://x.test/a). **b**") == "see ([https://x.test/a](https://x.test/a)). **b**", said("see (https://x.test/a). **b**"))
+  debug_assert(said("`https://x.test/a` and\n```\nhttps://x.test/b\n```\nhttps://x.test/c") == "`https://x.test/a` and\n```\nhttps://x.test/b\n```\n[https://x.test/c](https://x.test/c)", "code left alone")
+  debug_assert(said("www.x.test ftp://x.test xhttps://x.test") == "www.x.test ftp://x.test xhttps://x.test", "HTTP(S) only, never after a letter")
+}
+
+// (bare addresses, as Electron reads them: `MarkdownAstBuilder` for an Agent's Markdown, `plainTextWithLinks` for the
+// person's own words; each `(input, Agent Markdown, person's bubble)`, a link `[text](href)`)
+let bare_address_cases : Array[(String, String, String)] = [
+  ("看https://x.test/a，后续", "看[https://x.test/a](https://x.test/a)，后续", "看[https://x.test/a](https://x.test/a)，后续"),
+  ("见 https://x.test/a。下一句", "见 [https://x.test/a](https://x.test/a)。下一句", "见 [https://x.test/a](https://x.test/a)。下一句"),
+  ("参考（https://x.test/a）后续", "参考（[https://x.test/a](https://x.test/a)）后续", "参考（[https://x.test/a](https://x.test/a)）后续"),
+  ("看https://x.test/a后续", "看[https://x.test/a](https://x.test/a)后续", "看[https://x.test/a](https://x.test/a)后续"),
+  ("see https://x.test/a）后续", "see [https://x.test/a](https://x.test/a)）后续", "see [https://x.test/a](https://x.test/a)）后续"),
+  ("(see https://x.test/a)", "(see [https://x.test/a](https://x.test/a))", "(see [https://x.test/a](https://x.test/a))"),
+  ("https://x.test/wiki/A_(b)", "[https://x.test/wiki/A_(b)](https://x.test/wiki/A_(b))", "[https://x.test/wiki/A_(b)](https://x.test/wiki/A_(b))"),
+  ("End at https://x.test/a.", "End at [https://x.test/a](https://x.test/a).", "End at [https://x.test/a](https://x.test/a)."),
+  ("打开 https://x.test/a, 然后", "打开 [https://x.test/a](https://x.test/a), 然后", "打开 [https://x.test/a](https://x.test/a), 然后"),
+  ("go to www.example.org/path now", "go to [www.example.org/path](http://www.example.org/path) now", "go to www.example.org/path now"),
+  ("mail lin@example.org please", "mail [lin@example.org](mailto:lin@example.org) please", "mail lin@example.org please"),
+  ("code `https://x.test/a` here", "code https://x.test/a here", "code `https://x.test/a` here"),
+  ("https://x.test/a?q=1&lang=en#h", "[https://x.test/a?q=1&lang=en#h](https://x.test/a?q=1&lang=en#h)", "[https://x.test/a?q=1&lang=en#h](https://x.test/a?q=1&lang=en#h)"),
+  ("[文档](https://x.test/doc)后续", "[文档](https://x.test/doc)后续", "[文档]([https://x.test/doc](https://x.test/doc))后续"),
+]
+
+test "Chat Markdown: a bare address in an Agent's Markdown ends where Electron's does (CJK, full-width punctuation, brackets)" {
+  for c in bare_address_cases {
+    let said = cml_said(cml_runs(c.0))
+    debug_assert(said == c.1, "\{c.0}:\n got  \{said}\n want \{c.1}")
+  }
+  let code = cml_runs("code `https://x.test/a` here")
+  debug_assert(code.length() == 3 && code[1].code && code[1].link == "", "an address in inline code stays code")
+}
+
+test "the person's own words: a bare address ends where Electron's does (CJK, full-width punctuation, brackets, code)" {
+  for c in bare_address_cases {
+    let said = cml_said(plain_url_runs(c.0))
+    debug_assert(said == c.2, "\{c.0}:\n got  \{said}\n want \{c.2}")
+  }
+}
+
+// (the person's own words where Electron's `plainTextWithLinks` declines: an address `new URL` refuses, and one inside
+// a code block as markdown-it's block lexer ends it, line ends `\n`, `\r\n` or a lone `\r`; each `(input, bubble)`)
+let plain_declined_cases : Array[(String, String)] = [
+  ("https://example.org:notes/a x", "https://example.org:notes/a x"),
+  ("https://example.org:99999 x", "https://example.org:99999 x"),
+  ("https://example.org:8443/a x", "[https://example.org:8443/a](https://example.org:8443/a) x"),
+  ("https://example.org:65535/a https://example.org:65536/a", "[https://example.org:65535/a](https://example.org:65535/a) https://example.org:65536/a"),
+  ("~~~\n~~~ still code\nhttps://example.org/a\n~~~", "~~~\n~~~ still code\nhttps://example.org/a\n~~~"),
+  ("~~~\r~~~ still code\rhttps://example.org/a\r~~~", "~~~\r~~~ still code\rhttps://example.org/a\r~~~"),
+  ("a\r```\rhttps://example.org/a\r```\rhttps://example.org/b", "a\r```\rhttps://example.org/a\r```\r[https://example.org/b](https://example.org/b)"),
+  ("a\r\n```\r\nhttps://example.org/u\r\n```\r\nhttps://example.org/v", "a\r\n```\r\nhttps://example.org/u\r\n```\r\n[https://example.org/v](https://example.org/v)"),
+  ("https://example.org/p\n```\ncode\n```", "[https://example.org/p](https://example.org/p)\n```\ncode\n```"),
+  ("```https://example.org/i\ncode\n```", "```https://example.org/i\ncode\n```"),
+  ("~~~https://example.org/i\n~~~\nhttps://example.org/w", "~~~https://example.org/i\n~~~\n[https://example.org/w](https://example.org/w)"),
+  ("> ~~~https://example.org/i\n> ~~~\nhttps://example.org/w", "> ~~~https://example.org/i\n> ~~~\n[https://example.org/w](https://example.org/w)"),
+  ("- ```https://example.org/i\n  ```\nhttps://example.org/w", "- ```https://example.org/i\n  ```\n[https://example.org/w](https://example.org/w)"),
+  ("```\ncode\n```\n```\nhttps://example.org/v", "```\ncode\n```\n```\nhttps://example.org/v"),
+  ("~~~https://example.org/info", "~~~https://example.org/info"),
+  ("> ~~~https://example.org/info\nhttps://example.org/next", "> ~~~https://example.org/info\n[https://example.org/next](https://example.org/next)"),
+  ("a https://example.org/p\n```\n```\nhttps://example.org/w", "a [https://example.org/p](https://example.org/p)\n```\n```\n[https://example.org/w](https://example.org/w)"),
+  ("~~~\n~~~\nhttps://example.org/w\n\n    https://example.org/c", "~~~\n~~~\n[https://example.org/w](https://example.org/w)\n\n    https://example.org/c"),
+  ("> ```\n> code\nhttps://example.org/x", "> ```\n> code\n[https://example.org/x](https://example.org/x)"),
+  ("- ```\n  code\nhttps://example.org/z", "- ```\n  code\n[https://example.org/z](https://example.org/z)"),
+  ("> ```\n> ```\nhttps://example.org/r", "> ```\n> ```\n[https://example.org/r](https://example.org/r)"),
+  ("> ```\n> https://example.org/q\n> ```\nhttps://example.org/r", "> ```\n> https://example.org/q\n> ```\n[https://example.org/r](https://example.org/r)"),
+  ("    https://example.org/ind\n\nhttps://example.org/s", "    https://example.org/ind\n\n[https://example.org/s](https://example.org/s)"),
+  ("para\n    https://example.org/notind", "para\n    [https://example.org/notind](https://example.org/notind)"),
+  ("- item\n\n      https://example.org/listcode\n\nhttps://example.org/t", "- item\n\n      https://example.org/listcode\n\n[https://example.org/t](https://example.org/t)"),
+]
+
+test "the person's own words: no link where Electron's declines (an invalid address, an address in a code block)" {
+  for c in plain_declined_cases {
+    let runs = plain_url_runs(c.0)
+    let said = cml_said(runs)
+    debug_assert(said == c.1, "\{c.0}:\n got  \{said}\n want \{c.1}")
+    let sb = StringBuilder::new()
+    for r in runs {
+      sb.write_string(r.text)
+    }
+    debug_assert(sb.to_string() == c.0, "every character kept: " + c.0)
+  }
+}
+
+test "Chat Markdown: inline math is not read here; it stays the text it is today" {
+  let said = cml_said(cml_runs("价格 $5 和 $10，公式 $x^2$ 与 \\(y\\)"))
+  debug_assert(said == "价格 $5 和 $10，公式 $x^2$ 与 (y)", said)
+  for r in cml_runs("$x^2$") {
+    debug_assert(!r.code && r.link == "", "no code look, no link: " + r.text)
+  }
 }

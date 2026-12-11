@@ -39,17 +39,14 @@ describe("RightSidebar", () => {
     ).toBeInTheDocument();
     const chatTab = screen.getByRole("tab", { name: "Chat" });
     expect(chatTab).toHaveAttribute("aria-selected", "true");
-    expect(chatTab).toHaveClass("comma-right-sidebar-tab-selected");
     expect(screen.getByRole("tabpanel", { name: "Chat panel" })).toBeVisible();
 
     const browserTab = screen.getByRole("tab", { name: "Browser" });
-    expect(browserTab).toHaveClass("bg-transparent", "text-quaternary");
-    expect(browserTab).not.toHaveClass("comma-right-sidebar-tab-selected");
+    expect(browserTab).toHaveAttribute("aria-selected", "false");
     fireEvent.click(browserTab);
 
     expect(browserTab).toHaveAttribute("aria-selected", "true");
-    expect(browserTab).toHaveClass("comma-right-sidebar-tab-selected");
-    expect(chatTab).not.toHaveClass("comma-right-sidebar-tab-selected");
+    expect(chatTab).toHaveAttribute("aria-selected", "false");
     expect(screen.getByRole("tabpanel", { name: "Browser panel" })).toBeVisible();
 
     fireEvent.keyDown(browserTab, { key: "ArrowLeft" });
@@ -68,7 +65,6 @@ describe("RightSidebar", () => {
     const expandButton = screen.getByRole("button", {
       name: "Open chat in main view",
     });
-    expect(expandButton.parentElement).toHaveClass("pr-8");
     fireEvent.click(expandButton);
     expect(handleExpand).toHaveBeenCalledOnce();
   });
@@ -252,17 +248,10 @@ describe("RightSidebar", () => {
     const tab = screen.getByRole("tab", {
       name: "New tab New tab New tab New tab New tab",
     });
-    expect(tab).toHaveClass("max-w-[180px]", "gap-xs");
-    expect(tab).not.toHaveClass("min-w-[100px]");
-    expect(tab).not.toHaveClass("gap-md");
-    const label = tab.querySelector(".truncate");
-    expect(label).not.toBeNull();
-    expect(label).not.toHaveClass("flex-1");
 
     const closeControl = screen.getByRole("button", {
       name: "Close New tab New tab New tab New tab New tab",
     });
-    expect(closeControl).toHaveClass("absolute", "right-xs");
     expect(closeControl).toHaveAttribute("tabindex", "0");
     expect(tab).not.toContainElement(closeControl);
     expect(tab.parentElement).toBe(closeControl.parentElement);
@@ -272,7 +261,6 @@ describe("RightSidebar", () => {
     expect(handleTabClose).toHaveBeenCalledWith("long");
 
     const addTabButton = screen.getByRole("button", { name: "New tab" });
-    expect(addTabButton).toHaveClass("size-7");
     fireEvent.click(addTabButton);
     expect(handleAddTab).toHaveBeenCalledOnce();
   });

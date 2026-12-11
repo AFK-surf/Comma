@@ -66,7 +66,7 @@ defmodule SalixIM.SlackMessageMirrorBackfillRunnerTest do
   end
 
   setup do
-    Repo.query!("TRUNCATE slack_mirror_channel_watermarks")
+    Repo.query!("DELETE FROM slack_mirror_channel_watermarks")
     previous_mirror = SystemsRuntime.get_env(:salix_im, :slack_message_mirror_mod)
     SystemsRuntime.put_env(:salix_im, :slack_message_mirror_mod, EnabledMirror)
 

@@ -236,6 +236,8 @@ test "about update ready shows toast Restart now and clicking it emits ApplyUpda
   let (m, t) = sms_setup(comma_app_state::SettingsTab::About)
   let fx : Array[comma_app_state::Effect] = []
   m.on_effect(fn(e : comma_app_state::Effect) { fx.push(e) })
+  // (a check asked for: its download's progress is said, an automatic one's is not)
+  let _ = m.dispatch(comma_app_state::AppAction::CheckUpdates)
   let _ = m.dispatch(comma_app_state::AppAction::UpdateState(comma_app_state::UpdateView::Downloading("0.2.0", 42)))
   t.run_for(200.0)
   debug_assert(shows(t, "Downloading update… 42%"), "downloading progress shown in toast")
@@ -303,6 +305,82 @@ test "plugins personal source shows ready account labels" {
   let t = page(m)
   t.run_for(300.0)
   debug_assert(shows(t, msg("plugins_personal_source_ready") + " · lin@example.com"), "ready personal source shows account label")
+  t.dispose()
+}
+
+test "plugins multi-account personal sources hide redundant ready subtitle and route actions through overflow menu" {
+  set_locale(comma_i18n::Locale::En)
+  let google = comma_app_state::Plugin::{
+    id: "google",
+    name: "Google Workspace",
+    summary: "Gmail & Calendar",
+    description: "Gmail & Calendar",
+    icon: "brand:google",
+    kind: comma_app_state::PluginKind::Mcp,
+    category: "plugins_category_integrations",
+    status: comma_app_state::PluginStatus::Connected, installed: true,
+    tools: [],
+    mcp_ids: [],
+    skills: [],
+    stations: false,
+    tool_groups: false,
+    locked: false,
+    credential: "",
+  }
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Plugins), plugins=[google], w=1440.0, h=900.0)
+  let fx : Array[comma_app_state::Effect] = []
+  m.on_effect(fn(e : comma_app_state::Effect) { fx.push(e) })
+  let _ = m.dispatch(comma_app_state::AppAction::OpenPlugin(Some("google")))
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::PluginDetail(comma_app_state::PluginDetailFeed::{
+    plugin_id: "google",
+    stations: [],
+    stations_loaded: true,
+    stations_error: "",
+    stations_busy: false,
+    tool_groups: [],
+    tool_groups_error: "",
+    tool_groups_busy: false,
+    sources: [comma_app_state::PluginSourceRow::{
+      connection_id: "conn-gmail",
+      binding_id: "",
+      toolkit: "gmail",
+      kind: "composio",
+      state: "ready",
+      selected_account_id: "ca_work",
+      account_labels: ["work@example.com", "personal@example.com"],
+      accounts: [
+        comma_app_state::PluginSourceAccountRow::{ id: "ca_work", label: "work@example.com", state: "ready" },
+        comma_app_state::PluginSourceAccountRow::{ id: "ca_personal", label: "personal@example.com", state: "needs_reauthorization" },
+      ],
+      candidates: [],
+      mcp_ids: [],
+      missing_scopes: [],
+      ccu_balance: None,
+      active_vm_count: 0,
+    }],
+    sources_error: "",
+    sources_busy: "",
+    confirmation: None,
+    sources_pending: None,
+  }))))
+  let t = page(m)
+  t.run_for(300.0)
+  debug_assert(shows(t, "work@example.com") && shows(t, "personal@example.com"), "shows all connected accounts")
+  debug_assert(!shows(t, msg("plugins_personal_source_ready")), "omits redundant Ready subtitle when accounts are listed")
+  debug_assert(t.query(view::Role::Button, label=msg("plugins_reconnect_named", args=[("name", "work@example.com")])) is None, "ready account has no inline Reconnect button")
+  debug_assert(t.query(view::Role::Button, label=msg("plugins_reconnect_named", args=[("name", "personal@example.com")])) is Some(_), "expired account keeps inline Reconnect button")
+  t.click(view::Role::Button, label=msg("plugins_station_more", args=[("name", "work@example.com")]))
+  t.run_for(300.0)
+  debug_assert(t.query(view::Role::MenuItem, label=msg("plugins_reconnect")) is Some(_) && t.query(view::Role::MenuItem, label=msg("plugins_remove_account")) is Some(_), "ready account overflow menu offers Reconnect and Remove")
+  t.act(view::Role::MenuItem, view::Action::Activate, label=msg("plugins_reconnect"))
+  t.run_for(300.0)
+  debug_assert(fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::RepairPluginSourceAccount("", "google", "conn-gmail", "ca_work"))), "overflow Reconnect dispatches RepairPluginSourceAccount")
+  t.click(view::Role::Button, label=msg("plugins_station_more", args=[("name", "personal@example.com")]))
+  t.run_for(300.0)
+  debug_assert(t.query(view::Role::MenuItem, label=msg("plugins_reconnect")) is None && t.query(view::Role::MenuItem, label=msg("plugins_remove_account")) is Some(_), "expired account overflow menu offers Remove only")
+  t.act(view::Role::MenuItem, view::Action::Activate, label=msg("plugins_remove_account"))
+  t.run_for(300.0)
+  debug_assert(fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::RemovePluginSourceAccount("", "google", "gmail", "ca_personal"))), "overflow Remove dispatches RemovePluginSourceAccount")
   t.dispose()
 }
 

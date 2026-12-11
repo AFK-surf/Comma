@@ -65,7 +65,6 @@
 		1B611053C408554345FE5317 /* DictationGlassControl.swift in Sources */ = {isa = PBXBuildFile; fileRef = 56C2A1010DE567A86F57863C /* DictationGlassControl.swift */; };
 		1C8E0E0F270D1CC4B76DBC12 /* ShareCardText.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8F031F32B69F6AC6C5505233 /* ShareCardText.swift */; };
 		1D1467D9A2E0ECBC4A3F31EB /* ConversationPane+Draft.swift in Sources */ = {isa = PBXBuildFile; fileRef = BBE0F09B3B366A02B80DB702 /* ConversationPane+Draft.swift */; };
-		1D9899B0E7CBE7E8BFA84721 /* ThinkingBubble.swift in Sources */ = {isa = PBXBuildFile; fileRef = AD3CA1BD0941557B5E1739B2 /* ThinkingBubble.swift */; };
 		1EB5853BD7CD14974DA82CD3 /* CommaStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2D01E74814C157F5907D97D9 /* CommaStore.swift */; };
 		2065FC4FBF2887D376AF2A82 /* MapAppLink.swift in Sources */ = {isa = PBXBuildFile; fileRef = 797E665B87A03750298BA22E /* MapAppLink.swift */; };
 		20FA4922FC97255F2EA45283 /* TriggerButtons.swift in Sources */ = {isa = PBXBuildFile; fileRef = 53BDE9ED32A30D45EF36A653 /* TriggerButtons.swift */; };
@@ -332,6 +331,7 @@
 		A1DF91C9A6295295AA683389 /* TaskClientPlatform.swift in Sources */ = {isa = PBXBuildFile; fileRef = B36312629C340A80B4E26287 /* TaskClientPlatform.swift */; };
 		A24FF56E0A63741A5B76F31B /* TriggerMenuModelTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F2C17D265A69B360276CB905 /* TriggerMenuModelTests.swift */; };
 		A2B4D397AD44F8CF827C26E1 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = B4326F993F90AE7A48E47397 /* Assets.xcassets */; };
+		A2BAD227170EF05B1C103BC8 /* ThinkingBubble.swift in Sources */ = {isa = PBXBuildFile; fileRef = 865CFF7316DBE674CF72849F /* ThinkingBubble.swift */; };
 		A2F2D26F860C90FC9C7EE6FF /* LoginTransitions.swift in Sources */ = {isa = PBXBuildFile; fileRef = B2D08A9542F58F74C11886B9 /* LoginTransitions.swift */; };
 		A3CB2937B03EB3F407E7EF50 /* TranscriptTailTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = FCA0963D8550A8F1256D5DB8 /* TranscriptTailTests.swift */; };
 		A3E9A46F76E958F937FED56A /* InboxMarks.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0137D6C0FC272B1F3989BCA2 /* InboxMarks.swift */; };
@@ -914,7 +914,6 @@
 		AB797CC4214F2FFB7634C686 /* AttachmentDownload.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AttachmentDownload.swift; sourceTree = "<group>"; };
 		AC0104E737F8D7A730C71F36 /* MapAppLinkTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MapAppLinkTests.swift; sourceTree = "<group>"; };
 		ACF6ED9357CCF85C4427B2C5 /* StoreKitPurchases.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StoreKitPurchases.swift; sourceTree = "<group>"; };
-		AD3CA1BD0941557B5E1739B2 /* ThinkingBubble.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ThinkingBubble.swift; sourceTree = "<group>"; };
 		AD6ABD340CA8CAB18D09CF74 /* UserAvatar.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UserAvatar.swift; sourceTree = "<group>"; };
 		AD82139F940F9276309B8B37 /* PhoneRoutinesSettingsModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhoneRoutinesSettingsModel.swift; sourceTree = "<group>"; };
 		ADC0322C25C98E03C95D4D56 /* SourceReveal.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SourceReveal.swift; sourceTree = "<group>"; };
@@ -1666,7 +1665,6 @@
 				B211A9CF54D512793DFE682E /* QuestionCard.swift */,
 				D03133F946CA5D5AE786C81D /* TaskReferenceLabel.swift */,
 				7FB7FE4B57E839BBEA3E995F /* TaskStatusPresentation.swift */,
-				AD3CA1BD0941557B5E1739B2 /* ThinkingBubble.swift */,
 			);
 			path = Rendering;
 			sourceTree = "<group>";
@@ -2892,7 +2890,7 @@
 				93E42746425D8977D3A88F78 /* TaskStatusPresentation.swift in Sources */,
 				BE51AD3D471101103DDA8F4B /* TaskStatusSwitcher.swift in Sources */,
 				257BF71566E604C6A0724696 /* TaskSummary.swift in Sources */,
-				1D9899B0E7CBE7E8BFA84721 /* ThinkingBubble.swift in Sources */,
+				A2BAD227170EF05B1C103BC8 /* ThinkingBubble.swift in Sources */,
 				9AFDC9C337D92F4704147B9C /* ToastCenter.swift in Sources */,
 				59C2936AEF8C0A259B969976 /* ToastStage.swift in Sources */,
 				47593103287948924FBFCD42 /* ToolbarAxis.swift in Sources */,

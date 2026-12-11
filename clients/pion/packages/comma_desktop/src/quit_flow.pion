@@ -1,0 +1,106 @@
+// The quit as a state the window's loop follows (main.pion): entered once, what it does on entering run then and
+// never again; on each frame after, the window kept hidden (a second launch has the host bring it back, with the
+// keyboard's focus, before it tells the app: hidden again here, on the next frame), and once the quit's waiter says
+// the services are done or the time is up, the process ended, once.
+
+pub struct QuitFlow {
+  mut quitting : Bool
+  mut done : Bool
+}
+
+pub fn QuitFlow::new() -> QuitFlow {
+  QuitFlow::{ quitting: false, done: false }
+}
+
+pub fn QuitFlow::quitting(self : QuitFlow) -> Bool {
+  self.quitting
+}
+
+/// Enters the quit and runs `enter`; false, and nothing run, if it was entered already.
+pub fn QuitFlow::begin(self : QuitFlow, enter : () -> Unit) -> Bool {
+  if self.quitting {
+    return false
+  }
+  self.quitting = true
+  enter()
+  true
+}
+
+/// A frame while quitting: `hide` every time; once `ready` (the services stopped or the time up), `end`, once.
+pub fn QuitFlow::frame(self : QuitFlow, ready : Bool, hide : () -> Unit, end : () -> Unit) -> Unit {
+  if !self.quitting {
+    return
+  }
+  hide()
+  if ready && !self.done {
+    self.done = true
+    end()
+  }
+}
+
+///|
+/// A built-in update to apply as the quit ends (Windows' own installer, its "Restart now": the quit stops what runs
+/// beside the app first, as the tray's Quit does, and the installer starts after). Asked once with its version. The
+/// process's end is claimed once: by the loop's thread (its last frame, or the code after the loop), which then hands
+/// the update to the host and says when that call has returned (`handed`: returned, the installer started or refused);
+/// or by the quit's waiter, whose last resort ends the process without it (the update left for the next start). While
+/// the loop holds the end, the waiter waits for `handed` up to its own limit (main.pion's UPDATE_HAND_OVER_LIMIT_MS);
+/// past that it ends the process even inside the hand-over, the installer then maybe not started: a plain quit.
+pub struct UpdateAtQuit {
+  asked : Mutex[Array[String]]
+  claimed : AtomicInt
+  handed : AtomicInt
+}
+
+pub fn UpdateAtQuit::new() -> UpdateAtQuit {
+  UpdateAtQuit::{ asked: Mutex::new([]), claimed: AtomicInt::new(0), handed: AtomicInt::new(0) }
+}
+
+/// The update `version` applied as the quit ends; a later ask is not taken (the first stands).
+pub fn UpdateAtQuit::ask(self : UpdateAtQuit, version : String) -> Unit {
+  self.asked.with_lock(fn(xs : Array[String]) -> Unit {
+    if xs.length() == 0 {
+      xs.push(version)
+    }
+  })
+}
+
+/// "Restart now" with the built-in updater: the quit entered (`begin`, what the tray's Quit enters) with `version` to
+/// apply as it ends. False, and nothing asked, when a quit is already under way: it ends as it would, the update left
+/// ready for the next start.
+pub fn UpdateAtQuit::quit_for(self : UpdateAtQuit, quit : QuitFlow, version : String, begin : () -> Bool) -> Bool {
+  if quit.quitting() {
+    return false
+  }
+  self.ask(version)
+  begin()
+}
+
+fn UpdateAtQuit::asked_version(self : UpdateAtQuit) -> Option[String] {
+  self.asked.with_lock(fn(xs : Array[String]) -> Option[String] { if xs.length() == 0 { None } else { Some(xs[0]) } })
+}
+
+/// The loop's end: `apply` given the asked version when this side claims the end first, then said handed over.
+pub fn UpdateAtQuit::apply_once(self : UpdateAtQuit, apply : (String) -> Unit) -> Unit {
+  match self.asked_version() {
+    Some(v) => if self.claimed.fetch_add(1) == 0 {
+      apply(v)
+      self.handed.store(1)
+    }
+    None => ()
+  }
+}
+
+/// The waiter's last resort: true when it may end the process now (no update asked, or it claimed the end first);
+/// false while the loop's side holds the end (`handed` says when its call has returned).
+pub fn UpdateAtQuit::force_end_now(self : UpdateAtQuit) -> Bool {
+  match self.asked_version() {
+    Some(_) => self.claimed.fetch_add(1) == 0
+    None => true
+  }
+}
+
+/// The loop's side has handed the update to the host (its call returned).
+pub fn UpdateAtQuit::handed(self : UpdateAtQuit) -> Bool {
+  self.handed.load() == 1
+}

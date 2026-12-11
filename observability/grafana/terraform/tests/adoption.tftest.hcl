@@ -45,6 +45,7 @@ run "active_staging_alerts" {
         "comma-stg-meeting-runtime-lost",
         "comma-stg-meeting-stuck",
         "comma-stg-meeting-delivery-error",
+        "comma-stg-proactive-tr-accept-rate",
       ] &&
       alltrue([
         for rule in grafana_rule_group.comma_business_slo.rule :
@@ -57,7 +58,7 @@ run "active_staging_alerts" {
         length(rule.record) == 0
       ])
     )
-    error_message = "Activation must contain exactly the five reviewed active staging P2 rules."
+    error_message = "Activation must contain exactly the six reviewed active staging P2 rules."
   }
 
   assert {

@@ -19,6 +19,7 @@ defmodule SalixIM.LarkProviderTest do
   alias SalixIM.Provider.Lark.DirectorySnapshot
   alias SalixIM.Provider.LarkSuite.Emojis
   alias SalixIM.TestSupport.BanditServer
+  alias SalixIM.TestSupport.RouterFixture
   alias SalixStore.{CasRecord, Ids, Keys, S3}
 
   @secret "lark-app-secret"
@@ -511,12 +512,19 @@ defmodule SalixIM.LarkProviderTest do
     defdelegate read_upload(agent_id, path, title), to: SalixIM.TestSupport.AgentWorkspace
   end
 
+  defmodule PausedSwarm do
+    @moduledoc "An AI colleague whose lead paused it (`SalixIM.Ports.CmftVoice`)."
+    def triage_voice(_group_id), do: {:ok, :paused}
+    def swarm_paused?(_group_id), do: {:ok, true}
+  end
+
   setup do
     previous = %{
       s3: SystemsRuntime.get_env(:salix_store, :s3_backend),
       api: SystemsRuntime.get_env(:salix_im, :lark_api_base_url),
       sink: SystemsRuntime.get_env(:salix_im, :diagnostic_sink),
       workspace: SystemsRuntime.get_env(:salix_im, :agent_workspace_mod),
+      delivery: SystemsRuntime.get_env(:salix_im, :agent_delivery_mod),
       writer: SystemsRuntime.get_env(:salix_im, :lark_message_record_mod),
       reader: SystemsRuntime.get_env(:salix_im, :lark_message_record_reader_mod)
     }
@@ -529,17 +537,18 @@ defmodule SalixIM.LarkProviderTest do
     SystemsRuntime.put_env(
       :salix_im,
       :lark_api_base_url,
-      BanditServer.serve!(API) <> "/open-apis"
+      BanditServer.serve_shared_plug!(API) <> "/open-apis"
     )
 
     SystemsRuntime.put_env(:salix_im, :agent_workspace_mod, Workspace)
+    SystemsRuntime.put_env(:salix_im, :agent_delivery_mod, SalixIM.TestSupport.NoopAgentDelivery)
     SystemsRuntime.put_env(:salix_im, :lark_message_record_mod, RecordStore)
     SystemsRuntime.put_env(:salix_im, :lark_message_record_reader_mod, RecordStore)
     SystemsRuntime.put_env(:salix_im, :lark_test_pid, SystemsRuntime.Proc.self())
     SalixIM.Provider.Lark.API.reset_token_cache()
 
     SalixStore.Repo.query!(
-      "TRUNCATE lark_mirror_outbox, lark_mirror_containers, feishu_mirror_outbox"
+      "WITH _lo AS (DELETE FROM lark_mirror_outbox), _fo AS (DELETE FROM feishu_mirror_outbox) DELETE FROM lark_mirror_containers"
     )
 
     on_exit(fn ->
@@ -547,6 +556,7 @@ defmodule SalixIM.LarkProviderTest do
       restore(:salix_im, :lark_api_base_url, previous.api)
       restore(:salix_im, :diagnostic_sink, previous.sink)
       restore(:salix_im, :agent_workspace_mod, previous.workspace)
+      restore(:salix_im, :agent_delivery_mod, previous.delivery)
       restore(:salix_im, :lark_message_record_mod, previous.writer)
       restore(:salix_im, :lark_message_record_reader_mod, previous.reader)
       SystemsRuntime.delete_env(:salix_im, :lark_test_pid)
@@ -558,7 +568,7 @@ defmodule SalixIM.LarkProviderTest do
     end)
 
     tenant = SalixAgent.TestSupport.new_tenant_id()
-    {group_id, router_id} = group_with_router(tenant)
+    {group_id, router_id} = RouterFixture.group_with_router(tenant)
     app_id = "cli_#{SystemsRuntime.Proc.unique_integer([:positive])}"
     {:ok, connect} = ProviderConnects.create_lark_im_connect(tenant, group_id, attrs(app_id))
 
@@ -578,28 +588,23 @@ defmodule SalixIM.LarkProviderTest do
     )
   end
 
-  defp restore(app, key, nil), do: SystemsRuntime.delete_env(app, key)
-  defp restore(app, key, value), do: SystemsRuntime.put_env(app, key, value)
+  # The Group is an AI colleague's, and its lead paused it.
+  defp pause!(group_id) do
+    previous = SystemsRuntime.get_env(:salix_im, :cmft_voice_mod)
+    SystemsRuntime.put_env(:salix_im, :cmft_voice_mod, PausedSwarm)
+    ExUnit.Callbacks.on_exit(fn -> restore(:salix_im, :cmft_voice_mod, previous) end)
 
-  defp group_with_router(tenant) do
-    group_id = Ids.new_group_id(tenant)
-
-    router =
-      SalixAgent.TestSupport.create_control_agent!(Ids.new_agent_id(group_id), %{
-        "tenant_id" => tenant,
-        "group_id" => group_id,
-        "name" => "Router",
-        "role" => "router"
-      })
-
-    {:ok, _} =
-      CasRecord.update(
-        Keys.ctl_group(group_id),
-        &Map.put(&1, "router_agent_id", router["agent_id"])
+    {:ok, _group} =
+      SalixStore.CasRecord.update(
+        SalixStore.Keys.ctl_group(group_id),
+        &Map.put(&1, "operator", true)
       )
 
-    {group_id, router["agent_id"]}
+    :ok
   end
+
+  defp restore(app, key, nil), do: SystemsRuntime.delete_env(app, key)
+  defp restore(app, key, value), do: SystemsRuntime.put_env(app, key, value)
 
   # One message of a chat's history as Lark lists it.
   defp history_item(message_id, sender, text),
@@ -810,7 +815,7 @@ defmodule SalixIM.LarkProviderTest do
           do: refute(inspect(ctx.connect) =~ secret)
 
       # One Lark app serves one Group.
-      {other_group, _router} = group_with_router(ctx.tenant)
+      {other_group, _router} = RouterFixture.group_with_router(ctx.tenant)
 
       assert {:error, {:bad_request, message}} =
                ProviderConnects.create_lark_im_connect(ctx.tenant, other_group, attrs(ctx.app_id))
@@ -930,6 +935,15 @@ defmodule SalixIM.LarkProviderTest do
                "message_id" => "om_private",
                "sender_open_id" => @user
              }
+    end
+
+    # A paused AI colleague hears no person, and Lark is answered as for any
+    # ignored event: a 5xx would make Lark deliver the message again.
+    test "a paused AI colleague's Group takes a person's message without a retry", ctx do
+      pause!(ctx.group_id)
+      event = message_event("om_paused", @private, "p2p", "are you there?")
+      assert {:ok, %{"ok" => true}} = deliver(ctx, event)
+      assert router_inputs(ctx, "om_paused") == []
     end
 
     test "a delivery that failed is handled when Lark delivers it again", ctx do
@@ -1533,7 +1547,7 @@ defmodule SalixIM.LarkProviderTest do
 
   describe "an app made by a scan" do
     setup ctx do
-      {group_id, _router} = group_with_router(ctx.tenant)
+      {group_id, _router} = RouterFixture.group_with_router(ctx.tenant)
       app_id = "cli_scan_#{SystemsRuntime.Proc.unique_integer([:positive])}"
 
       {:ok, connect} =
@@ -1928,7 +1942,7 @@ defmodule SalixIM.LarkProviderTest do
       # A new scan of the same app (`clientID`) answers that app: the connect
       # is the same one, with the scopes the scan gave and a new secret.
       SystemsRuntime.put_env(:salix_im, :lark_registration_base_urls, %{
-        "lark" => BanditServer.serve!(__MODULE__.Registration, ctx.socket_ctx.app_id)
+        "lark" => BanditServer.serve_plug!(__MODULE__.Registration, ctx.socket_ctx.app_id)
       })
 
       on_exit(fn -> SystemsRuntime.delete_env(:salix_im, :lark_registration_base_urls) end)
@@ -3488,7 +3502,7 @@ defmodule SalixIM.LarkProviderTest do
                call(ctx, "lark.list_chat_files", %{"chat_id" => @group})
 
       # Another Lark app of the same tenant, with the same App Secret.
-      {other_group, other_router} = group_with_router(ctx.tenant)
+      {other_group, other_router} = RouterFixture.group_with_router(ctx.tenant)
       other_app = "cli_other#{SystemsRuntime.Proc.unique_integer([:positive])}"
 
       {:ok, other_connect} =

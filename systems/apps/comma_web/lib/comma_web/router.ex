@@ -3623,7 +3623,10 @@ defmodule CommaWeb.Router do
             "data" => Enum.map(workspaces, &Comma.Workspaces.public/1),
             # The Team Workspace flag (`Comma.TeamWorkspaces.Availability`):
             # whether this User may create a Team Workspace.
-            "can_create_team_workspace" => Comma.TeamWorkspaces.Availability.enabled_for?(user)
+            "can_create_team_workspace" => Comma.TeamWorkspaces.Availability.enabled_for?(user),
+            # The Proactivity flag (`Comma.Proactivity.Availability`): whether
+            # this User's clients offer Proactivity at all.
+            "proactivity_enabled" => Comma.Proactivity.Availability.enabled_for?(user)
           })
 
         {:error, reason} ->
@@ -5145,6 +5148,40 @@ defmodule CommaWeb.Router do
     with_user(conn, fn user, session ->
       CommaWeb.ProactiveFileDecideEndpoints.decide(conn, user, session)
     end)
+  end
+
+  # Desktop T/R proposals of a personal Workspace's sole member
+  # (`CommaWeb.ProactiveTrEndpoints`).
+  post "/v1/comma/proactive/anchor-trigger" do
+    with_user(conn, &CommaWeb.ProactiveTrEndpoints.trigger(conn, &1, &2))
+  end
+
+  post "/v1/comma/proactive/proposals/claim" do
+    with_user(conn, &CommaWeb.ProactiveTrEndpoints.claim(conn, &1, &2))
+  end
+
+  post "/v1/comma/proactive/proposals/:key/apply" do
+    with_user(conn, &CommaWeb.ProactiveTrEndpoints.apply(conn, &1, &2, key))
+  end
+
+  post "/v1/comma/proactive/proposals/:key/dismiss" do
+    with_user(conn, &CommaWeb.ProactiveTrEndpoints.dismiss(conn, &1, &2, key))
+  end
+
+  get "/v1/comma/proactive/drafts" do
+    with_user(conn, &CommaWeb.ProactiveTrEndpoints.list_drafts(conn, &1, &2))
+  end
+
+  get "/v1/comma/proactive/drafts/:id/preview" do
+    with_user(conn, &CommaWeb.ProactiveTrEndpoints.preview(conn, &1, &2, id))
+  end
+
+  post "/v1/comma/proactive/drafts/:id/discard" do
+    with_user(conn, &CommaWeb.ProactiveTrEndpoints.discard(conn, &1, &2, id))
+  end
+
+  post "/v1/comma/proactive/drafts/:id/undo-discard" do
+    with_user(conn, &CommaWeb.ProactiveTrEndpoints.undo_discard(conn, &1, &2, id))
   end
 
   # The owner's automatic proactive messages, shown in Routine settings.

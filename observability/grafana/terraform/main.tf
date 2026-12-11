@@ -80,8 +80,8 @@ resource "grafana_rule_group" "comma_business_slo" {
     }
 
     precondition {
-      condition     = length(local.alerting.rules) == 5 && alltrue([for rule in local.alerting.rules : !rule.is_paused])
-      error_message = "The activated Terraform rollout must contain exactly five active staging rules."
+      condition     = length(local.alerting.rules) == 6 && alltrue([for rule in local.alerting.rules : !rule.is_paused])
+      error_message = "The activated Terraform rollout must contain exactly six active staging rules."
     }
   }
 }

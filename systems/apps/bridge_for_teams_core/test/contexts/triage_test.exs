@@ -459,6 +459,43 @@ defmodule BridgeForTeams.TriageTest do
     assert audit.metadata["group_id"] == group
   end
 
+  # The older Slack triage does not serve an AI colleague's Swarm: turning it
+  # on there is refused before Salix is called; turning it off is not.
+  test "the older Slack triage is not turned on for an AI colleague's Swarm", %{
+    org: org,
+    project: project,
+    owner: owner
+  } do
+    group = project.salix_group_id
+
+    {1, _} =
+      BridgeForTeams.Repo.update_all(
+        Ecto.Query.from(p in BridgeForTeams.Schema.Project, where: p.id == ^project.id),
+        set: [operator_role_template: "customer_support"]
+      )
+
+    use_stub(%{{:posture, group} => {:ok, [posture("mine", %{triage_enabled: true})]}})
+
+    for action <- [:enable, {:provision, "C1"}, {:set_channel, "C1", true}] do
+      assert {:error, :ai_colleague} =
+               Triage.set_connect_triage(org, owner, %{connect_id: "mine"}, action)
+    end
+
+    assert Stub.calls({:set_enabled, group, "mine", true}) == 0
+    assert Stub.calls({:provision, group, "mine", "C1"}) == 0
+
+    assert [audit] =
+             Observability.list_audit_logs(org.id, action: "integration.slack.triage_enabled")
+
+    assert audit.result == "failed"
+    assert audit.reason_class == "ai_colleague"
+
+    assert {:ok, _posture} =
+             Triage.set_connect_triage(org, owner, %{connect_id: "mine"}, :disable)
+
+    assert Stub.calls({:set_enabled, group, "mine", false}) == 1
+  end
+
   test "an org member is denied, the denial is audited, and Salix is never called", %{
     org: org,
     project: project

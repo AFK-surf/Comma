@@ -4,7 +4,7 @@
 
 import "comma_protocol"
 
-fn wx_host(kept~ : Array[(String, String)] = []) -> FakeHost {
+fn wx_host(kept~ : Array[(String, String)] = [], kind~ : String = "") -> FakeHost {
   let h = FakeHost::new(test_host_info())
   for e in kept {
     h.store.set(e.0, e.1)
@@ -15,10 +15,40 @@ fn wx_host(kept~ : Array[(String, String)] = []) -> FakeHost {
   h.cmd(CoreCmd::VerifyEmailCode("123456"))
   debug_assert(h.respond("POST", "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_1\",\"token\":\"bearer-1\",\"user\":{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}}"), "verify asked")
   debug_assert(h.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\",\"locale\":\"en\"}"), "profile asked")
-  debug_assert(h.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Lin's workspace\",\"status\":\"ready\"}]}"), "workspaces asked")
+  let k = if kind == "" { "" } else { ",\"kind\":\"" + kind + "\"" }
+  debug_assert(h.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Lin's workspace\",\"status\":\"ready\"" + k + "}]}"), "workspaces asked")
   debug_assert(h.respond("POST", "/v1/comma/me/bootstrap", 200, "{\"status\":\"ready\",\"workspace\":{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Lin's workspace\"}}"), "bootstrap asked")
   debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations?archive=include", 200, "{\"data\":[]}"), "task list asked")
   h
+}
+
+// One read of a workspace's (ws_1's) Requests page answered (task_requests.pion): each list it asked, those not given empty (an own
+// request mode of `review`). False where a list was not asked.
+fn rq_page(
+  h : FakeHost,
+  ws~ : String = "ws_1",
+  incoming~ : String = "{\"data\":[]}",
+  grants~ : String = "[]",
+  targets~ : String = "{\"data\":[]}",
+  sent~ : String = "{\"data\":[]}",
+  links~ : String = "{\"data\":[]}",
+  own~ : String = "{\"mode\":\"review\"}",
+) -> Bool {
+  let parts = [
+    ("/v1/comma/workspaces/" + ws + "/task-requests?status=all", incoming),
+    ("/v1/comma/workspaces/" + ws + "/task-request-grants", grants),
+    ("/v1/comma/task-request-targets?workspace_id=" + ws, targets),
+    ("/v1/comma/sent-task-requests?workspace_id=" + ws, sent),
+    ("/v1/comma/provider-links", links),
+    ("/v1/comma/workspaces/" + ws + "/task-request-own", own),
+  ]
+  let mut all = true
+  for p in parts {
+    if !h.respond("GET", p.0, 200, p.1) {
+      all = false
+    }
+  }
+  all
 }
 
 fn wx_body(h : FakeHost, method : String, prefix : String) -> String {
@@ -128,7 +158,6 @@ test "settings e2e: Usage & billing reads the balance and plans; the portal's pa
   debug_assert(h.respond("GET", "/v1/comma/billing/plans", 200, "{\"data\":[{\"plan_key\":\"pro\",\"package_code\":\"pro\",\"package_version\":\"1\",\"mode\":\"subscription\",\"name\":\"Pro\",\"currency\":\"usd\",\"amount_minor\":2000,\"grant_credits\":20000}]}"), "plans")
   let v = h.core.extra()
   debug_assert(v.summary.unwrap_or(WX_NO_SUMMARY).current_credits == 1200L && v.plans.length() == 1 && v.team, "balance (digits), plans, a Team workspace")
-  debug_assert(h.has_request("GET", "/v1/comma/workspaces/ws_1/task-request-blocks"), "a Team workspace's blocked people are read")
   h.cmd(wx(ExtraCmd::OpenBillingPortal))
   debug_assert(wx_body(h, "POST", "/v1/comma/workspaces/ws_1/billing/portal").contains("/v1/comma/billing/stripe/checkout/return?environment="), "the return page")
   debug_assert(h.respond("POST", "/v1/comma/workspaces/ws_1/billing/portal", 200, "{\"id\":\"b\",\"provider\":\"stripe\",\"url\":\"https://billing.example.com/p\"}"), "portal")
@@ -141,15 +170,18 @@ test "settings e2e: Usage & billing reads the balance and plans; the portal's pa
 
 test "settings e2e: People merge grants and targets; a mode change, a revoke and a request go on their paths" {
   let h = wx_host()
-  h.cmd(wx(ExtraCmd::Open("people")))
-  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/task-request-grants", 200, "[{\"id\":\"gr1\",\"status\":\"active\",\"mode\":\"review\",\"daily_limit\":1,\"pending_limit\":1,\"grantee\":{\"id\":\"u_kai\",\"name\":\"Kai\",\"email\":\"kai@example.com\"},\"created_at\":1},{\"id\":\"gr0\",\"status\":\"revoked\",\"mode\":\"review\",\"daily_limit\":1,\"pending_limit\":1,\"grantee\":{\"id\":\"u_x\",\"name\":\"X\",\"email\":null},\"created_at\":1}]"), "grants")
-  debug_assert(h.respond("GET", "/v1/comma/task-request-targets?workspace_id=ws_1", 200, "{\"data\":[{\"grant_id\":\"gt1\",\"workspace\":{\"id\":\"w2\",\"name\":\"Kai's\",\"owner\":{\"id\":\"u_kai\",\"name\":\"Kai\",\"email\":\"kai@example.com\"}},\"mode\":\"review\",\"daily_limit\":1,\"pending_limit\":1,\"sent_today\":0,\"pending\":0}]}"), "targets")
+  // (People shows the current workspace's Requests page: its grants and targets come with its one read, task-requests.ts
+  // `#read`; before: the People area read them itself)
+  h.cmd(wx(ExtraCmd::RequestsWatch("")))
+  debug_assert(rq_page(h, grants="[{\"id\":\"gr1\",\"status\":\"active\",\"mode\":\"review\",\"daily_limit\":1,\"pending_limit\":1,\"grantee\":{\"id\":\"u_kai\",\"name\":\"Kai\",\"email\":\"kai@example.com\"},\"created_at\":1},{\"id\":\"gr0\",\"status\":\"revoked\",\"mode\":\"review\",\"daily_limit\":1,\"pending_limit\":1,\"grantee\":{\"id\":\"u_x\",\"name\":\"X\",\"email\":null},\"created_at\":1}]", targets="{\"data\":[{\"grant_id\":\"gt1\",\"workspace\":{\"id\":\"w2\",\"name\":\"Kai's\",\"owner\":{\"id\":\"u_kai\",\"name\":\"Kai\",\"email\":\"kai@example.com\"}},\"mode\":\"review\",\"daily_limit\":1,\"pending_limit\":1,\"sent_today\":0,\"pending\":0}]}"), "the page")
   let cs = h.core.extra().contacts.unwrap_or([])
   debug_assert(cs.length() == 1 && cs[0].sends == Some(("gr1", false)) && cs[0].receives == Some("gt1"), "one person, both ways; a revoked grant is no one")
   h.cmd(wx(ExtraCmd::SetRequestMode("gr1", true)))
   debug_assert(wx_body(h, "PATCH", "/v1/comma/workspaces/ws_1/task-request-grants/gr1") == "{\"mode\":\"auto_accept\"}", "mode body")
   debug_assert(h.respond("PATCH", "/v1/comma/workspaces/ws_1/task-request-grants/gr1", 200, "{}"), "mode saved")
   debug_assert(h.has_request("GET", "/v1/comma/workspaces/ws_1/task-request-grants"), "people read again")
+  // (each change under its key is done once the page it reads again is)
+  debug_assert(rq_page(h), "the page read again")
   h.cmd(wx(ExtraCmd::SendRequest("gt1", "key-1", "Please review the deck")))
   debug_assert(wx_body(h, "POST", "/v1/comma/task-request-targets/gt1/requests") == "{\"content\":\"Please review the deck\",\"client_request_id\":\"key-1\",\"sender_workspace_id\":\"ws_1\"}", "request body")
   h.cmd(wx(ExtraCmd::RevokeGrant("gr1")))
@@ -245,19 +277,22 @@ test "settings e2e: Devices enrollment creates a command, clears on dismiss, and
 
 test "settings e2e: Incoming task requests load, accept, decline, and reload on settle" {
   let h = wx_host()
-  h.cmd(wx(ExtraCmd::Open("task_requests")))
-  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/task-requests?status=all", 200, "{\"data\":[{\"id\":\"rq_1\",\"sender\":{\"id\":\"u2\",\"name\":\"Kai\",\"email\":\"kai@example.com\"},\"title\":\"Review spec\",\"content\":\"Please review\",\"status\":\"pending\",\"task\":null,\"created_at\":1719990000}]}"), "loaded incoming requests")
+  h.cmd(wx(ExtraCmd::RequestsWatch("")))
+  debug_assert(rq_page(h, incoming="{\"data\":[{\"id\":\"rq_1\",\"sender\":{\"id\":\"u2\",\"name\":\"Kai\",\"email\":\"kai@example.com\"},\"title\":\"Review spec\",\"content\":\"Please review\",\"status\":\"pending\",\"task\":null,\"created_at\":1719990000}]}"), "loaded incoming requests")
   let rows = h.core.extra().incoming_requests.unwrap_or([])
   debug_assert(rows.length() == 1 && rows[0].id == "rq_1" && rows[0].status == "pending", "decoded pending request")
-  h.cmd(wx(ExtraCmd::AcceptTaskRequest("rq_1")))
+  h.cmd(wx(ExtraCmd::AcceptTaskRequest("rq_1", "")))
   debug_assert(h.core.extra().busy.contains("task_request:rq_1"), "busy while accepting")
   debug_assert(wx_body(h, "POST", "/v1/comma/workspaces/ws_1/task-requests/rq_1/accept") == "{\"to\":\"task\"}", "accept body")
   debug_assert(h.respond("POST", "/v1/comma/workspaces/ws_1/task-requests/rq_1/accept", 200, "{\"id\":\"rq_1\",\"sender\":null,\"title\":\"Review spec\",\"content\":\"Please review\",\"status\":\"accepted\",\"task\":{\"id\":\"t1\",\"group_id\":\"g_1\"},\"created_at\":1719990000}"), "accept ok")
-  debug_assert(!h.core.extra().busy.contains("task_request:rq_1") && h.has_request("GET", "/v1/comma/workspaces/ws_1/task-requests?status=all"), "busy cleared and list refreshed")
+  // (task-requests.ts `change`: the accept is done once the page it reads again is; before: at its answer)
+  debug_assert(h.core.extra().busy.contains("task_request:rq_1") && h.has_request("GET", "/v1/comma/workspaces/ws_1/task-requests?status=all"), "the page read again, the accept still under way")
+  debug_assert(rq_page(h), "the page read")
+  debug_assert(!h.core.extra().busy.contains("task_request:rq_1"), "busy cleared once the page is read")
   h.cmd(wx(ExtraCmd::DeclineTaskRequest("rq_2", "Not now")))
   debug_assert(wx_body(h, "POST", "/v1/comma/workspaces/ws_1/task-requests/rq_2/decline") == "{\"reason\":\"Not now\"}", "decline body")
   debug_assert(h.respond("POST", "/v1/comma/workspaces/ws_1/task-requests/rq_2/decline", 500, "{\"error\":{\"code\":\"server_error\"}}"), "decline fail")
-  debug_assert(h.core.extra().failed == Some(("task_request:rq_2", "server_error")), "decline failure recorded")
+  debug_assert(h.core.extra().request_failed("task_request:rq_2") == Some("server_error"), "decline failure recorded")
 }
 
 test "settings e2e: Voice preferences, custom voice, preview, 2-step SMS verify, PIN, and API key CRUD" {

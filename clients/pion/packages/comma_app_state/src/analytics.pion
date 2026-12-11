@@ -1,0 +1,436 @@
+// Product analytics as the desktop app reports them (clients/packages/app/src/analytics/client.ts): what may leave
+// for PostHog and in what shape, by the same allowlists (`sanitizeCommaAnalyticsEvent`), the route a place reports
+// (`commaAnalyticsRoute`), where billing was opened from (`billingEntry`) and how a launch of this local profile is
+// counted (apps/electron/src/main/analytics-launch.ts `observeDesktopLaunch`). Nothing here sends: the events are made
+// whole here and carried by the host.
+
+import "json"
+
+///|
+/// One event: its name and its properties in order.
+pub struct AnalyticsEvent {
+  pub name : String
+  pub props : Array[(String, json::Json)]
+}
+
+// (client.ts:31-59 `eventNames`)
+let analytics_event_names : Array[String] = [
+  "$exception", "comma_client_ready", "comma_conversation_ready", "comma_reply_first_visible", "comma_reply_wait_timed_out",
+  "comma_connection_state_changed", "comma_participant_failed", "$identify", "$pageview", "comma_client_opened",
+  "comma_desktop_launched", "comma_session_state_changed", "comma_message_send_requested", "comma_message_send_accepted",
+  "comma_message_send_failed", "comma_recording_transcribe_failed", "comma_widget_failed", "comma_billing_opened",
+  "comma_checkout_requested", "comma_checkout_open_failed", "comma_billing_returned", "comma_channels_opened",
+  "comma_im_claim_viewed", "comma_im_claim_login_started", "comma_im_claim_confirmed", "comma_im_claim_succeeded",
+  "comma_im_claim_failed",
+]
+
+// (client.ts:63-108 `propertyNames`)
+let analytics_property_names : Array[String] = [
+  "token", "distinct_id", "$anon_distinct_id", "$device_id", "$session_id", "$window_id", "$is_identified_id",
+  "$process_person_profile", "$lib", "$lib_version", "$browser", "$browser_version", "$os", "$os_version",
+  "$device_type", "$screen_height", "$screen_width", "$viewport_height", "$viewport_width", "$insert_id", "$time",
+  "$geoip_disable", "runtime", "channel", "window_role", "route", "phase", "surface", "duration_ms", "boundary",
+  "app_version", "build_sha", "state", "error_kind", "error_detail", "severity", "login_error_code", "source_message_id",
+  "launch_kind", "widget_reason", "plan_key", "billing_entry", "provider", "claim_outcome",
+  // (not in client.ts: this app's own mark, design v3.1 D3)
+  "client_engine",
+]
+
+// (client.ts:110-122)
+let im_claim_providers : Array[String] = ["imessage", "telegram"]
+let im_claim_outcomes : Array[String] = [
+  "valid", "invalid", "unavailable", "connected", "already_redeemed", "channel_already_linked", "guest_forbidden",
+  "forbidden", "busy", "signed_out",
+]
+
+// (client.ts:813-819 `loginFailureCodes`)
+let login_failure_codes : Array[String] = [
+  "network_unavailable", "provider_unavailable", "protocol_mismatch", "credential_store_unavailable",
+  "credential_mutation_uncertain",
+]
+
+// (client.ts:770-791 `errorDetails`: what is known of an error without its text, and why the core's channel failed)
+let error_details : Array[String] = [
+  "resize_observer_loop", "cross_origin_script", "non_error_undefined", "non_error_null", "non_error_string",
+  "non_error_number", "non_error_boolean", "non_error_event", "non_error_object", "non_error_other", "worker_load",
+  "worker_exception", "process_exit", "core_fatal", "channel_open", "channel",
+]
+
+// (client.ts:563-611 `widgetReasons` and the reasons of `widgetReasonClasses`)
+let widget_reasons : Array[String] = [
+  "A UI supports at most eight charts", "A linked item cannot contain other interactive controls",
+  "Images require alt text", "Inline script elements are unavailable; use the script field", "Invalid CSS class name",
+  "Invalid UI payload", "Invalid UI update", "UI needs a newer runtime", "Invalid chart data",
+  "Invalid follow-up request", "Invalid or duplicate element id",
+  "Invalid table data. Use up to 6 column labels and 24 rows of plain values.", "Invalid text update", "Invalid timer",
+  "Invalid value update", "Invalid visibility update", "Links require an HTTPS URL without credentials",
+  "Only stylesheet links are supported", "Resource URLs must use HTTPS without credentials",
+  "Saved UI state could not be read", "UI could not start", "UI exceeds 256 KiB", "UI failed",
+  "UI message budget exceeded", "UI script timed out", "UI startup timed out", "UI state could not be saved",
+  "UI stopped", "UI tree exceeds its budget", "UI tree exceeds its depth budget", "UI tree exceeds its node budget",
+  "UI update rate exceeded", "UI update target is no longer present", "Unsupported Comma icon",
+  "Unsupported UI attribute", "Unsupported UI operation", "Unsupported input type", "Unsupported resource attribute",
+  "comma.card needs the id of an element in html",
+  "comma.text accepts plain text, not table rows. Use comma.table on a table element.",
+]
+let widget_reason_classes : Array[String] = ["UI script failed", "Unsupported UI element", "Card data invalid"]
+
+// (client.ts:642-651 `billingEntryNames`)
+let billing_entry_names : Array[String] = [
+  "settings", "out_of_credits", "credit_warning", "failed_delivery", "funding_stop", "website", "menu_bar",
+  "billing_return",
+]
+
+// (packages/analytics/src/index.ts:3-36: the website's first-touch keys and its public pages)
+let attribution_keys : Array[String] = [
+  "initial_utm_source", "initial_utm_medium", "initial_utm_campaign", "initial_referrer_host", "initial_landing_page",
+]
+let public_pages : Array[String] = [
+  "/", "/app", "/agent", "/pricing", "/enterprise", "/download", "/mobile", "/mentions", "/messages", "/proactive",
+  "/automations", "/support", "/integrations", "/docs", "/blog", "/self-host", "/security", "/data-use", "/privacy",
+  "/terms", "/contact", "/teams",
+]
+
+fn an_code(s : String, i : Int) -> Int {
+  s.code_unit_at(i).to_int()
+}
+
+fn an_lower_digit(c : Int) -> Bool {
+  (c >= 97 && c <= 122) || (c >= 48 && c <= 57)
+}
+
+// (`/^[a-zA-Z0-9_.-]{1,64}$/`)
+fn an_slug(s : String) -> Bool {
+  if s.length() < 1 || s.length() > 64 {
+    return false
+  }
+  for i in 0..<s.length() {
+    let c = an_code(s, i)
+    if !(an_lower_digit(c) || (c >= 65 && c <= 90) || c == 95 || c == 46 || c == 45) {
+      return false
+    }
+  }
+  true
+}
+
+// (`value.length <= 253 && /^[a-z0-9.-]+$/`)
+fn an_host(s : String) -> Bool {
+  if s.length() < 1 || s.length() > 253 {
+    return false
+  }
+  for i in 0..<s.length() {
+    let c = an_code(s, i)
+    if !(an_lower_digit(c) || c == 46 || c == 45) {
+      return false
+    }
+  }
+  true
+}
+
+// (`/^[a-z0-9][a-z0-9_.-]{0,63}$/`)
+fn an_plan_key(s : String) -> Bool {
+  if s.length() < 1 || s.length() > 64 || !an_lower_digit(an_code(s, 0)) {
+    return false
+  }
+  for i in 1..<s.length() {
+    let c = an_code(s, i)
+    if !(an_lower_digit(c) || c == 95 || c == 46 || c == 45) {
+      return false
+    }
+  }
+  true
+}
+
+// (`/^msg1_[0-9]{19}$/`)
+fn an_message_id(s : String) -> Bool {
+  if s.length() != 24 || !s.starts_with("msg1_") {
+    return false
+  }
+  for i in 5..<24 {
+    let c = an_code(s, i)
+    if c < 48 || c > 57 {
+      return false
+    }
+  }
+  true
+}
+
+// (`isPublicRoute`: a public page, or `/^\/(?:docs|blog|alternatives|integrations)(?:\/[a-z0-9-]{1,64}){1,3}$/`)
+fn an_public_route(route : String) -> Bool {
+  if public_pages.contains(route) {
+    return true
+  }
+  let parts : Array[String] = []
+  for p in route.split("/") {
+    parts.push(p.to_string())
+  }
+  // ("", section, 1 to 3 segments)
+  if parts.length() < 3 || parts.length() > 5 || parts[0] != "" {
+    return false
+  }
+  if !["docs", "blog", "alternatives", "integrations"].contains(parts[1]) {
+    return false
+  }
+  for i in 2..<parts.length() {
+    let seg = parts[i]
+    if seg.length() < 1 || seg.length() > 64 {
+      return false
+    }
+    for j in 0..<seg.length() {
+      let c = an_code(seg, j)
+      if !(an_lower_digit(c) || c == 45) {
+        return false
+      }
+    }
+  }
+  true
+}
+
+fn an_str(v : json::Json) -> Option[String] {
+  match v {
+    json::Json::Str(s) => Some(s)
+    _ => None
+  }
+}
+
+fn an_get(props : Array[(String, json::Json)], key : String) -> Option[json::Json] {
+  for p in props {
+    if p.0 == key {
+      return Some(p.1)
+    }
+  }
+  None
+}
+
+fn an_set(props : Array[(String, json::Json)], key : String, v : json::Json) -> Unit {
+  for i, p in props {
+    if p.0 == key {
+      props[i] = (key, v)
+      return
+    }
+  }
+  props.push((key, v))
+}
+
+fn an_delete(props : Array[(String, json::Json)], key : String) -> Array[(String, json::Json)] {
+  let out : Array[(String, json::Json)] = []
+  for p in props {
+    if p.0 != key {
+      out.push(p)
+    }
+  }
+  out
+}
+
+///|
+/// The website's first-touch values that may travel with an event (packages/analytics `sanitizeAttribution`): a
+/// campaign slug, a referring host, a public landing page; anything else is left out.
+pub fn analytics_attribution(props : Array[(String, json::Json)]) -> Array[(String, json::Json)] {
+  let out : Array[(String, json::Json)] = []
+  for p in props {
+    let ok = match an_str(p.1) {
+      Some(v) =>
+        if p.0 == "initial_landing_page" {
+          an_public_route(v) || v == "/other"
+        } else if p.0 == "initial_referrer_host" {
+          an_host(v)
+        } else {
+          (p.0 == "initial_utm_source" || p.0 == "initial_utm_medium" || p.0 == "initial_utm_campaign") && an_slug(v)
+        }
+      None => false
+    }
+    if ok && attribution_keys.contains(p.0) {
+      out.push(p)
+    }
+  }
+  out
+}
+
+fn an_widget_reason(v : json::Json) -> Bool {
+  match an_str(v) {
+    Some(s) => s == "other" || widget_reasons.contains(s) || widget_reason_classes.contains(s)
+    None => false
+  }
+}
+
+fn an_in(v : Option[json::Json], allowed : Array[String]) -> Bool {
+  match v {
+    Some(json::Json::Str(s)) => allowed.contains(s)
+    _ => false
+  }
+}
+
+
+///|
+/// What of `e` may leave for PostHog (client.ts `sanitizeCommaAnalyticsEvent`): None for an event not on the list;
+/// else only the listed properties, each value one its rule allows. (`$exception`'s stack is never made here: the
+/// desktop app reports no script errors; its list is not a listed property and is left out.)
+pub fn analytics_sanitize(e : AnalyticsEvent) -> Option[AnalyticsEvent] {
+  if !analytics_event_names.contains(e.name) {
+    return None
+  }
+  let mut props : Array[(String, json::Json)] = []
+  for p in e.props {
+    if analytics_property_names.contains(p.0) {
+      props.push(p)
+    }
+  }
+  for a in analytics_attribution(e.props) {
+    an_set(props, a.0, a.1)
+  }
+  if e.name == "$identify" {
+    match an_get(e.props, "$set_once") {
+      Some(json::Json::Object(o)) => {
+        let pairs : Array[(String, json::Json)] = []
+        for k in o.keys() {
+          match o.get(k) {
+            Some(v) => pairs.push((k, v))
+            None => ()
+          }
+        }
+        let first = analytics_attribution(pairs)
+        if first.length() > 0 {
+          an_set(props, "$set_once", json::Json::obj(first))
+        }
+      }
+      _ => ()
+    }
+  }
+  if !an_in(an_get(props, "login_error_code"), login_failure_codes) {
+    props = an_delete(props, "login_error_code")
+  }
+  if !an_in(an_get(props, "error_detail"), error_details) {
+    props = an_delete(props, "error_detail")
+  }
+  match an_get(props, "widget_reason") {
+    Some(v) if an_widget_reason(v) => ()
+    _ => props = an_delete(props, "widget_reason")
+  }
+  match an_get(props, "plan_key") {
+    Some(json::Json::Str(k)) if an_plan_key(k) => ()
+    _ => props = an_delete(props, "plan_key")
+  }
+  if !an_in(an_get(props, "billing_entry"), billing_entry_names) {
+    props = an_delete(props, "billing_entry")
+  }
+  if !an_in(an_get(props, "provider"), im_claim_providers) {
+    props = an_delete(props, "provider")
+  }
+  if !an_in(an_get(props, "claim_outcome"), im_claim_outcomes) {
+    props = an_delete(props, "claim_outcome")
+  }
+  if e.name == "$pageview" {
+    // (a stable product route, never a filesystem URL or a URL with OAuth handles)
+    let route = match an_get(props, "route") {
+      Some(json::Json::Str(r)) => r
+      _ => "undefined"
+    }
+    an_set(props, "$current_url", json::Json::Str("comma://client" + route))
+    match an_get(props, "route") {
+      Some(r) => an_set(props, "$pathname", r)
+      None => ()
+    }
+  }
+  match an_get(props, "source_message_id") {
+    Some(json::Json::Str(id)) if e.name == "comma_reply_first_visible" && an_message_id(id) => ()
+    _ => props = an_delete(props, "source_message_id")
+  }
+  Some(AnalyticsEvent::{ name: e.name, props })
+}
+
+///|
+/// The route a place reports (client.ts `commaAnalyticsRoute`), from its hash: the rail's own places as they are, an
+/// IM claim and an open Task or notification without their ids, any other place `/other`.
+pub fn analytics_route(hash : String) -> String {
+  let bare = if hash.starts_with("#") { hash.slice(1, hash.length()).to_string() } else { hash }
+  let mut end = bare.length()
+  for i in 0..<bare.length() {
+    let c = an_code(bare, i)
+    if c == 63 || c == 35 {
+      end = i
+      break
+    }
+  }
+  let path = if end == 0 { "/" } else { bare.slice(0, end).to_string() }
+  if ["/", "/inbox", "/tasks", "/plugins", "/settings"].contains(path) {
+    return path
+  }
+  let parts : Array[String] = []
+  for p in path.split("/") {
+    parts.push(p.to_string())
+  }
+  // (a trailing slash leaves one empty part at the end)
+  let n = if parts.length() > 1 && parts[parts.length() - 1] == "" { parts.length() - 1 } else { parts.length() }
+  let filled = fn(from : Int) -> Bool {
+    for i in from..<n {
+      if parts[i] == "" {
+        return false
+      }
+    }
+    true
+  }
+  if parts.length() > 0 && parts[0] == "" && n == 3 && parts[1] == "im-claim" && filled(2) {
+    return "/im-claim/:token"
+  }
+  if parts.length() > 0 && parts[0] == "" && n == 5 && (parts[1] == "inbox" || parts[1] == "tasks") && filled(2) {
+    return "/" + parts[1] + "/:workspaceId/:groupId/:conversationId"
+  }
+  "/other"
+}
+
+///|
+/// Where the Usage & billing page was opened from (client.ts `billingEntry`): a listed entry, else Settings itself.
+pub fn analytics_billing_entry(from : Option[String]) -> String {
+  match from {
+    Some(v) if billing_entry_names.contains(v) => v
+    _ => "settings"
+  }
+}
+
+///|
+/// What reading a profile's launch record gave: none there, one that could not be read, or its text.
+pub enum LaunchRecord {
+  LaunchMissing
+  LaunchUnreadable
+  LaunchText(String)
+}
+
+///|
+/// How a launch of this local profile counts (analytics-launch.ts `observeDesktopLaunch`), from its launch record, whether
+/// any data of an earlier install is there (`priorProfile`) and this version: `returning` (the same version), `version_changed`,
+/// `existing_profile` (no record, earlier data), `new_profile`; None when the record is unreadable or names no version
+/// (never a new profile made up). The record is then saved with this version; a save that fails counts nothing either.
+pub fn analytics_launch_kind(record : LaunchRecord, prior_profile : Bool, app_version : String) -> Option[String] {
+  let previous = match record {
+    LaunchRecord::LaunchUnreadable => return None
+    LaunchRecord::LaunchMissing => None
+    LaunchRecord::LaunchText(t) =>
+      match json::parse(t) {
+        Ok(json::Json::Object(o)) =>
+          match o.get("appVersion") {
+            Some(json::Json::Str(v)) if v != "" => Some(v)
+            _ => return None
+          }
+        // (JSON that is no object has no `appVersion` either)
+        Ok(_) => return None
+        Err(_) => return None
+      }
+  }
+  match previous {
+    Some(v) => Some(if v == app_version { "returning" } else { "version_changed" })
+    None => Some(if prior_profile { "existing_profile" } else { "new_profile" })
+  }
+}
+
+fn an_text(v : json::Json) -> String {
+  match json::stringify(v) {
+    Ok(t) => t
+    Err(_) => "null"
+  }
+}
+
+///|
+/// The launch record saved after a launch (`{"appVersion": …}`).
+pub fn analytics_launch_record(app_version : String) -> String {
+  "{\"appVersion\":" + an_text(json::Json::Str(app_version)) + "}"
+}

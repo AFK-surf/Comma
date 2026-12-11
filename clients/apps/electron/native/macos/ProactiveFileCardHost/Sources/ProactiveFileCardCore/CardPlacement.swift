@@ -81,6 +81,39 @@ public enum CardPlacementSolver {
         return .success(CardPlacement(cardFrame: cardFrame, opensUpward: opensUpward, anchorUnitX: anchorUnitX))
     }
 
+    /// How far inside a mail body the card keeps from its edges (as the T and R cards keep from a window's).
+    public static let insideInset: CGFloat = 16
+    /// How far the card keeps from the text already in a mail body.
+    public static let textClearance: CGFloat = 8
+
+    /// The content inside a mail body: its bottom-right corner, or its top-right one when the text reaches down
+    /// there, never over the text (`avoid`) and never over anything outside the body (the format bar, the header
+    /// fields). Skipped (`no_room`) when both corners would cover the text or the body's visible part is too small.
+    /// On the bottom the field's short side faces up, toward the text; on the top it faces down.
+    public static func placeInside(
+        cardSize: CGSize,
+        box: CGRect,
+        avoid: CGRect?,
+        screens: [(frame: CGRect, visibleFrame: CGRect)]
+    ) -> Result<CardPlacement, CardSkipReason> {
+        guard box.width > 0, box.height > 0,
+              box.origin.x.isFinite, box.origin.y.isFinite, box.width.isFinite, box.height.isFinite,
+              let screen = screen(for: box, among: screens)
+        else { return .failure(.noScreen) }
+        let shown = box.intersection(screen.visibleFrame.insetBy(dx: screenInset, dy: screenInset))
+        guard !shown.isNull else { return .failure(.noRoom) }
+        let area = shown.insetBy(dx: insideInset, dy: insideInset)
+        guard area.width >= cardSize.width, area.height >= cardSize.height else { return .failure(.noRoom) }
+        let text = avoid.map { $0.insetBy(dx: -textClearance, dy: -textClearance) }
+        let x = area.maxX - cardSize.width
+        for (y, opensUpward) in [(area.minY, false), (area.maxY - cardSize.height, true)] {
+            let frame = CGRect(x: x, y: y, width: cardSize.width, height: cardSize.height)
+            if let text, frame.intersects(text) { continue }
+            return .success(CardPlacement(cardFrame: frame, opensUpward: opensUpward, anchorUnitX: 1))
+        }
+        return .failure(.noRoom)
+    }
+
     /// The display holding most of the box; the nearest one when the box is on none.
     static func screen(
         for anchor: CGRect,

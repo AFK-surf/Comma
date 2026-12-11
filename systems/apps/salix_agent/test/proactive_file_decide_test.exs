@@ -63,6 +63,19 @@ defmodule SalixAgent.ProactiveFileDecideTest do
     assert response.session_id == ctx.session_id
   end
 
+  test "a platform-borne system call records its usage without charging", %{ctx: ctx} do
+    assert {:ok, _answer} =
+             Decide.system_call(args(), ctx,
+               entrypoint: "proactive_tr_evaluate",
+               settlement: "record"
+             )
+
+    settle_receive({:decision_meter_before, before})
+    assert before.entrypoint == "proactive_tr_evaluate"
+    assert before.actor_type == "system"
+    assert before.settlement == "record"
+  end
+
   test "a budget under 150 ms is never sent upstream or extended", %{ctx: ctx} do
     assert {:error, "budget_exhausted"} =
              Decide.proactive_file_decide_call(args(), ctx, remaining_budget_ms: 80)

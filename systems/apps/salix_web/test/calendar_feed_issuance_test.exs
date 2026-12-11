@@ -32,7 +32,7 @@ defmodule Salix.Bindings.CalendarFeedIssuanceTest do
     :ok = SystemsClock.manual(epoch: @now)
     on_exit(&SystemsClock.reset/0)
     S3.Fake.reset()
-    Repo.query!("TRUNCATE calendar_feed_subscriptions")
+    Repo.query!("DELETE FROM calendar_feed_subscriptions")
 
     tenant_id = Ids.new_tenant_id()
     group_id = Ids.new_group_id(tenant_id)

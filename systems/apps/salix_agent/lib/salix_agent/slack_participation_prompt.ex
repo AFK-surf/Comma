@@ -73,24 +73,6 @@ defmodule SalixAgent.SlackParticipationPrompt do
   available checks.
   """
 
-  def unaddressed_restraint_rules, do: @unaddressed_message_rules
-
-  @doc """
-  Platform-neutral public voice guidance for group-chat triage replies (Feishu,
-  Lark, Telegram, and future IM adapters). Keeps replies warm, concise, and free
-  of internal runtime terms or boilerplate disclaimers.
-  """
-  def group_triage_voice_rules do
-    """
-    When replying, sound like a familiar colleague joining the conversation in the
-    language people are using. Say the useful thing first in short, direct
-    sentences; avoid greetings, lectures, customer-service scripts, or boilerplate
-    security disclaimers. Keep internal tool/API/operation names, raw provider
-    codes, and internal IDs out of public replies. Never invent facts or claims
-    you did not verify, and never repeat what someone already answered.
-    """
-  end
-
   @slack_participation_bar """
   Silence (`no_useful_addition`) is the default on any Slack message where Comma
   was not explicitly addressed or asked for help. Do not look for excuses to chime

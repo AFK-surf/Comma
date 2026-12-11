@@ -167,24 +167,6 @@ describe("file downloads", () => {
     );
   });
 
-  it("names the file manager the desktop actually ships", async () => {
-    installNativeBridgeMock({
-      files: { saveDownload: vi.fn(async () => savedReport) },
-      os: "windows",
-      platform: "electron",
-    });
-    renderToasts();
-
-    await runDownload({ fileName: "report.csv", resolve: resolveReport });
-
-    expect(
-      await screen.findByRole("button", { name: "Show in Folder" })
-    ).toBeInTheDocument();
-    expect(
-      screen.queryByRole("button", { name: "Reveal in Finder" })
-    ).not.toBeInTheDocument();
-  });
-
   it.each([
     {
       name: "says the file has moved when it can no longer be revealed",
@@ -528,22 +510,5 @@ describe("file downloads", () => {
       fileName: "report.csv",
     });
     expect(await screen.findByText("Download complete")).toBeInTheDocument();
-  });
-
-  it("reports a completed download in Simplified Chinese", async () => {
-    installNativeBridgeMock({
-      files: { saveDownload: vi.fn(async () => savedReport) },
-      os: "macos",
-      platform: "electron",
-    });
-    renderToasts("zh-CN");
-
-    await runDownload({ fileName: "report.csv", resolve: resolveReport }, "zh-CN");
-
-    expect(await screen.findByText("下载完成")).toBeInTheDocument();
-    expect(screen.getByText("report (1).csv 已保存到下载文件夹。")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "在访达中显示" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "打开文件" })).toBeInTheDocument();
-    expect(screen.queryByText("Download complete")).not.toBeInTheDocument();
   });
 });

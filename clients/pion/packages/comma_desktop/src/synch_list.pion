@@ -1,0 +1,452 @@
+// The local Drive node's files as Electron's core lists them (packages/core/src/drive/index.ts `#listNode`,
+// `#listSpace`; node-files.ts `entryToFile`): through `synch mcp`, the node's MCP server on stdio (synch v0.1.20), one
+// child for one refresh, every space paged through its `synch_list` tool, then its stdin closed. Each path comes with
+// its full content root, its time and the origin whose version was chosen, which `synch ls` does not print.
+// What is logged of a listing is its counts, its space ids and why it failed, never a path in the person's Drive.
+
+import "comma_app_state"
+import "comma_protocol"
+import "json"
+import "proc"
+
+///|
+/// Paths per `synch_list` page (drive/index.ts `PAGE`).
+pub let SYNCH_LIST_PAGE : Int = 500
+
+///|
+/// Files listed over all spaces in one refresh (drive/index.ts `MAX_FILES`): the listing stops there, without an error.
+pub let SYNCH_LIST_MAX_FILES : Int = 50000
+
+///|
+/// One call's deadline (control-client.ts `DEFAULT_CALL_TIMEOUT_MS`).
+pub let SYNCH_MCP_CALL_TIMEOUT_MS : Int64 = 30000L
+
+///|
+/// One path a `synch_list` page gave (its `entries[]`).
+#derive(Eq, Debug)
+pub struct SynchListEntry {
+  pub kind : String // "file" | "dir" | "symlink" | "tombstone" | "socket"
+  pub size : Int64
+  pub versions : Int
+  pub rel_path : String
+  pub modified_ms : Int64
+  // (the content root, 64 hex; "" when the path has none)
+  pub root : String
+  // (the origin whose version the policy chose)
+  pub origin : String
+}
+
+///|
+/// A `synch_list` result's `structuredContent`: its paths (one that is not a safe relative path left out) and the next
+/// page's cursor ("" at the end).
+pub fn parse_synch_list_page(v : json::Json) -> Result[(Array[SynchListEntry], String), String] {
+  let rows = match v.get_array("entries") {
+    Some(xs) => xs
+    None => return Err("bad_response")
+  }
+  let out : Array[SynchListEntry] = []
+  for it in rows {
+    match validate_ls_rel_path(it.get_str("path").unwrap_or("")) {
+      Some(rel_path) => {
+        let size = it.get_i64("size").unwrap_or(0L)
+        let versions = it.get_i64("versions").unwrap_or(1L).to_int()
+        let ns = it.get_i64("mtime_ns").unwrap_or(0L)
+        out.push(SynchListEntry::{
+          kind: it.get_str("kind").unwrap_or(""),
+          size: if size > 0L { size } else { 0L },
+          versions: if versions > 1 { versions } else { 1 },
+          rel_path,
+          // (node-files.ts `mtimeMs`)
+          modified_ms: if ns > 0L { ns / 1000000L } else { 0L },
+          root: it.get_str("content_root").unwrap_or(""),
+          origin: it.get_str("origin").unwrap_or(""),
+        })
+      }
+      None => ()
+    }
+  }
+  let next = match v.get("next_cursor") {
+    Some(json::Json::Str(s)) => s
+    _ => ""
+  }
+  Ok((out, next))
+}
+
+///|
+/// Every space's paths, `call` making one `synch_list` call (its arguments to its `structuredContent`, or why it failed),
+/// paged as drive/index.ts `#listSpace` pages them: 500 a page until a page gives no cursor, a cursor the space already
+/// gave in this listing an error (so pages that go round, `x → y → x`, never pass for an end), and files (`kind` "file") over all spaces at most `SYNCH_LIST_MAX_FILES` (the rest left out, no error).
+/// `policy` is the tool's own ("newest", "origin=<id>"); `strict` keeps only the paths whose devices agree.
+/// Fails as a whole: one space that cannot be listed fails the listing, `list failed for <space>: <why>`.
+pub fn synch_list_spaces(
+  spaces : Array[String],
+  policy : String,
+  strict : Bool,
+  call : (json::Json) -> Result[json::Json, String],
+) -> Result[Array[(String, Array[SynchListEntry])], String] {
+  let out : Array[(String, Array[SynchListEntry])] = []
+  let mut files = 0
+  for space in spaces {
+    let kept : Array[SynchListEntry] = []
+    let mut cursor = ""
+    let seen : Map[String, Bool] = Map::new()
+    while files < SYNCH_LIST_MAX_FILES {
+      let args : Array[(String, json::Json)] = [
+        ("space", comma_protocol::jstr(space)),
+        ("policy", comma_protocol::jstr(policy)),
+        ("limit", json::Json::Int(SYNCH_LIST_PAGE.to_int64())),
+      ]
+      if cursor != "" {
+        args.push(("cursor", comma_protocol::jstr(cursor)))
+      }
+      let page = match call(comma_protocol::jobj(args)) {
+        Ok(v) => v
+        Err(e) => return Err("list failed for " + space + ": " + e)
+      }
+      let (entries, next) = match parse_synch_list_page(page) {
+        Ok(p) => p
+        Err(e) => return Err("list failed for " + space + ": " + e)
+      }
+      for e in entries {
+        if strict && e.versions > 1 {
+          continue
+        }
+        if e.kind == "file" {
+          if files >= SYNCH_LIST_MAX_FILES {
+            continue
+          }
+          files = files + 1
+        }
+        kept.push(e)
+      }
+      // (the listing ends with no cursor; a short page may still have more behind it)
+      if next == "" {
+        break
+      }
+      if seen.get(next) is Some(_) {
+        return Err("list failed for " + space + ": The node repeated a listing cursor.")
+      }
+      seen.set(next, true)
+      cursor = next
+    }
+    out.push((space, kept))
+  }
+  Ok(out)
+}
+
+///|
+/// The files one refresh lists, as `synch_list_spaces` says, through one `synch mcp` child of `synch_bin` on `data_dir`:
+/// each call given `timeout_ms`, all of it given up the moment `abort` is set. The child is this refresh's alone and
+/// ends with it: its stdin closed when the listing is done, its tree ended if it is still there after or the listing
+/// failed. A child that exits or closes its output before the listing is done fails it, never a shorter list.
+pub fn synch_mcp_list(
+  w : World,
+  synch_bin : String,
+  data_dir : String,
+  spaces : Array[String],
+  policy : String,
+  strict : Bool,
+  timeout_ms : Int64,
+  abort : AtomicInt,
+) -> Result[Array[(String, Array[SynchListEntry])], String] {
+  let mcp = match SynchMcp::open(w, synch_bin, data_dir, timeout_ms, abort) {
+    Ok(m) => m
+    Err(e) => return Err("list failed: " + e)
+  }
+  let r = synch_list_spaces(spaces, policy, strict, fn(args : json::Json) {
+    mcp.tool(w, "synch_list", args, timeout_ms, abort)
+  })
+  mcp.close(w, r is Ok(_) && abort.load() == 0)
+  r
+}
+
+///|
+/// The files `synch_list` gave of `space_id` as Drive's rows (folders above them made, a Markdown or code file's text
+/// read where it is in this device's folder `root`), and of each file row its origin and content root by its id in
+/// `said`. A deleted path, a link and a socket are not rows.
+pub fn project_synch_list_files(
+  w : World,
+  space_id : String,
+  root : String,
+  entries : Array[SynchListEntry],
+  said : Map[String, (String, String)],
+) -> Array[comma_app_state::DriveFile] {
+  let out : Array[comma_app_state::DriveFile] = []
+  let seen_dirs : Array[String] = []
+  for e in entries {
+    if e.kind != "file" && e.kind != "dir" {
+      continue
+    }
+    let parts : Array[String] = []
+    for seg in e.rel_path.split("/") {
+      if seg != "" && seg != "." && seg != ".." {
+        parts.push(seg)
+      }
+    }
+    if parts.length() == 0 {
+      continue
+    }
+    // (the folders above a path, so a path only another device holds can be reached)
+    let mut prefix : Array[String] = []
+    for i in 0..<(parts.length() - 1) {
+      let dir_name = parts[i]
+      let dir_rel = comma_app_state::drive_rel_path(prefix, dir_name)
+      if !seen_dirs.contains(dir_rel) {
+        seen_dirs.push(dir_rel)
+        out.push(comma_app_state::DriveFile::{
+          id: "synch:" + space_id + ":" + dir_rel,
+          space: space_id,
+          path: prefix.copy(),
+          name: dir_name,
+          folder: true,
+          size: 0L,
+          modified_ms: 0L,
+          versions: 1,
+          kind: comma_app_state::FileKind::KindOther,
+          body: "",
+        })
+      }
+      prefix.push(dir_name)
+    }
+    let name = parts[parts.length() - 1]
+    let rel_str = comma_app_state::drive_rel_path(prefix, name)
+    let id = "synch:" + space_id + ":" + rel_str
+    if e.kind == "dir" {
+      if !seen_dirs.contains(rel_str) {
+        seen_dirs.push(rel_str)
+        out.push(comma_app_state::DriveFile::{
+          id,
+          space: space_id,
+          path: prefix,
+          name,
+          folder: true,
+          size: 0L,
+          modified_ms: e.modified_ms,
+          versions: 1,
+          kind: comma_app_state::FileKind::KindOther,
+          body: "",
+        })
+      }
+      continue
+    }
+    let kind = comma_app_state::kind_of_name(name)
+    let mut body = ""
+    if root != "" && (kind == comma_app_state::FileKind::KindMarkdown || kind == comma_app_state::FileKind::KindCode) && e.size <= 262144L {
+      let local_abs = root + "/" + rel_str
+      if fs_exists(w, local_abs) && !is_symlink_path(w, local_abs) && !fs_is_dir(w, local_abs) {
+        body = fs_read(w, local_abs).unwrap_or("")
+      }
+    }
+    out.push(comma_app_state::DriveFile::{
+      id,
+      space: space_id,
+      path: prefix,
+      name,
+      folder: false,
+      size: e.size,
+      modified_ms: e.modified_ms,
+      versions: e.versions,
+      kind,
+      body,
+    })
+    if e.origin != "" || e.root != "" {
+      said.set(id, (e.origin, e.root))
+    }
+  }
+  out
+}
+
+///|
+/// One `synch mcp` child, this refresh's alone: one request at a time, its answer the line that carries its JSON-RPC
+/// id (any other line, a notification or something not JSON, passed over).
+struct SynchMcp {
+  child : proc::Child
+  mut next_id : Int64
+  // (its output read and not yet taken as lines, in order; its bytes; how many of its first chunks hold no newline)
+  held : Array[Bytes]
+  mut held_len : Int
+  mut held_clean : Int
+}
+
+// (a line past 64 MiB is no answer: the child is given up)
+let SYNCH_MCP_MAX_LINE : Int = 67108864
+
+///|
+/// `synch --data-dir <data_dir> mcp` started and its MCP session opened (`initialize`, `notifications/initialized`).
+fn SynchMcp::open(w : World, synch_bin : String, data_dir : String, timeout_ms : Int64, abort : AtomicInt) -> Result[SynchMcp, String] {
+  if synch_bin == "" || !fs_exists(w, synch_bin) || fs_is_dir(w, synch_bin) {
+    return Err("unavailable: synch binary not found")
+  }
+  // (as `synch_cli_bounded`: no shell, its tree ended with it, on Windows its Job Object)
+  let child = match proc::child_spawn(w, [synch_bin, "--data-dir", data_dir, "mcp"], proc::spawn_options()) {
+    Ok(c) => c
+    Err(_) => return Err("spawn failed")
+  }
+  let mcp = SynchMcp::{ child, next_id: 1L, held: [], held_len: 0, held_clean: 0 }
+  let init = comma_protocol::jobj([
+    ("protocolVersion", comma_protocol::jstr("2025-06-18")),
+    ("capabilities", comma_protocol::jobj([])),
+    ("clientInfo", comma_protocol::jobj([("name", comma_protocol::jstr("comma")), ("version", comma_protocol::jstr("1"))])),
+  ])
+  match mcp.call(w, "initialize", init, timeout_ms, abort) {
+    Ok(m) if m.get("result") is Some(_) => ()
+    Ok(_) => {
+      mcp.close(w, false)
+      return Err("initialize refused")
+    }
+    Err(e) => {
+      mcp.close(w, false)
+      return Err(e)
+    }
+  }
+  let _ = proc::child_write_stdin_str(w, child, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
+  Ok(mcp)
+}
+
+///|
+/// One `tools/call`: the tool's `structuredContent`, or why not (the tool's own error code, never its words, which may
+/// name a path).
+fn SynchMcp::tool(self : SynchMcp, w : World, name : String, args : json::Json, timeout_ms : Int64, abort : AtomicInt) -> Result[json::Json, String] {
+  let params = comma_protocol::jobj([("name", comma_protocol::jstr(name)), ("arguments", args)])
+  let m = match self.call(w, "tools/call", params, timeout_ms, abort) {
+    Ok(m) => m
+    Err(e) => return Err(e)
+  }
+  let result = match m.get("result") {
+    Some(r) => r
+    None => return Err("rpc error")
+  }
+  let content = result.get("structuredContent")
+  if result.get_bool("isError").unwrap_or(false) {
+    let code = match content {
+      Some(c) => c.get_str("code").unwrap_or("")
+      None => ""
+    }
+    return Err("tool error" + (if code != "" { " " + code } else { "" }))
+  }
+  match content {
+    Some(c) => Ok(c)
+    None => Err("bad_response")
+  }
+}
+
+///|
+/// One request and the message that answers it: "timed out" past `timeout_ms`, "closed" once `abort` is set, "exited"
+/// when the child ends or closes its output first.
+fn SynchMcp::call(self : SynchMcp, w : World, method : String, params : json::Json, timeout_ms : Int64, abort : AtomicInt) -> Result[json::Json, String] {
+  let id = self.next_id
+  self.next_id = id + 1L
+  let req = comma_protocol::jobj([
+    ("jsonrpc", comma_protocol::jstr("2.0")),
+    ("id", json::Json::Int(id)),
+    ("method", comma_protocol::jstr(method)),
+    ("params", params),
+  ])
+  match proc::child_write_stdin_str(w, self.child, comma_protocol::encode(req) + "\n") {
+    Ok(_) => ()
+    Err(_) => return Err("exited")
+  }
+  let began = clock_now_ms(w)
+  while true {
+    // (every whole line read so far, in the order it came, before anything more is read)
+    while true {
+      match self.take_line() {
+        Some(line) =>
+          match json::parse(line) {
+            Ok(m) if m.get_i64("id") == Some(id) => return Ok(m)
+            _ => ()
+          }
+        None => break
+      }
+    }
+    if self.held_len > SYNCH_MCP_MAX_LINE {
+      return Err("bad_response")
+    }
+    if abort.load() != 0 {
+      return Err("closed")
+    }
+    if clock_now_ms(w) - began >= timeout_ms {
+      return Err("timed out")
+    }
+    // (its stderr read and let go, so a full pipe never stops it)
+    let _ = proc::child_read_stderr_timeout(w, self.child, 65536, 0)
+    match proc::child_read_stdout_timeout(w, self.child, 65536, 20) {
+      Ok(proc::ReadChunk::Data(b)) => {
+        self.held.push(b)
+        self.held_len = self.held_len + b.length()
+      }
+      Ok(proc::ReadChunk::Timeout) => {
+        match proc::child_try_wait(w, self.child) {
+          Ok(None) => ()
+          _ => return Err("exited")
+        }
+      }
+      _ => return Err("exited")
+    }
+  }
+  Err("exited")
+}
+
+// (the first whole line held, taken out of it without its newline; None while none is whole, each chunk looked
+// through once)
+fn SynchMcp::take_line(self : SynchMcp) -> Option[String] {
+  for k in self.held_clean..<self.held.length() {
+    let h = self.held[k]
+    for i in 0..<h.length() {
+      if h[i].to_int() == 0x0A {
+        let mut n = i
+        for j in 0..<k {
+          n = n + self.held[j].length()
+        }
+        let line = Bytes::new(n)
+        let mut at = 0
+        for j in 0..<k {
+          self.held[j].blit_to(line, 0, at, self.held[j].length())
+          at = at + self.held[j].length()
+        }
+        h.blit_to(line, 0, at, i)
+        let rest : Array[Bytes] = []
+        if i + 1 < h.length() {
+          rest.push(h.as_view().subview(i + 1, h.length()).to_bytes())
+        }
+        for j in (k + 1)..<self.held.length() {
+          rest.push(self.held[j])
+        }
+        self.held.clear()
+        self.held_len = 0
+        for r in rest {
+          self.held.push(r)
+          self.held_len = self.held_len + r.length()
+        }
+        self.held_clean = 0
+        return Some(line.to_string())
+      }
+    }
+  }
+  self.held_clean = self.held.length()
+  None
+}
+
+///|
+/// The child let go: given `wait`, its stdin closed and up to 2 s for it to end on its own (the MCP server ends when its
+/// input does); its tree ended if it is still there.
+fn SynchMcp::close(self : SynchMcp, w : World, wait : Bool) -> Unit {
+  proc::child_close_stdin(w, self.child)
+  let mut ended = false
+  if wait {
+    let began = clock_now_ms(w)
+    while !ended && clock_now_ms(w) - began < 2000L {
+      let _ = proc::child_read_stdout_timeout(w, self.child, 65536, 0)
+      let _ = proc::child_read_stderr_timeout(w, self.child, 65536, 0)
+      match proc::child_try_wait(w, self.child) {
+        Ok(None) => sleep_ms(w, 10)
+        _ => ended = true
+      }
+    }
+  }
+  if !ended {
+    let _ = proc::child_kill_tree(w, self.child)
+    let _ = proc::child_wait(w, self.child)
+  }
+  proc::child_close(w, self.child)
+}

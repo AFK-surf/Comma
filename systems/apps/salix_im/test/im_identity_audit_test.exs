@@ -97,12 +97,7 @@ defmodule SalixIM.IMIdentityAuditTest do
 
   defp identity_key(app_id), do: Keys.ctl_im_provider_identity("slack", app_id)
 
-  defp statuses(report) do
-    Map.new(report.certified ++ report.deprecated, &{&1.key, &1.status})
-  end
-
-  test "materialization persists auth.test username when reusing a legacy OAuth-complete connect",
-       %{tenant: tenant, group_id: group_id} do
+  defp router_with_slack_auth_api!(tenant, group_id) do
     agent_id = SalixStore.Ids.new_agent_id(group_id)
 
     agent =
@@ -122,7 +117,10 @@ defmodule SalixIM.IMIdentityAuditTest do
     {:ok, port} = :inet.port(socket)
     :ok = :gen_tcp.close(socket)
 
-    start_supervised!({Bandit, plug: MockSlackAuthAPI, port: port})
+    start_supervised!(
+      {Bandit, plug: MockSlackAuthAPI, port: port, thousand_island_options: [num_acceptors: 2]}
+    )
+
     previous_base = SystemsRuntime.get_env(:salix_im, :slack_api_base_url)
     SystemsRuntime.put_env(:salix_im, :slack_api_base_url, "http://127.0.0.1:#{port}/api")
 
@@ -132,6 +130,17 @@ defmodule SalixIM.IMIdentityAuditTest do
         value -> SystemsRuntime.put_env(:salix_im, :slack_api_base_url, value)
       end
     end)
+
+    agent
+  end
+
+  defp statuses(report) do
+    Map.new(report.certified ++ report.deprecated, &{&1.key, &1.status})
+  end
+
+  test "materialization persists auth.test username when reusing a legacy OAuth-complete connect",
+       %{tenant: tenant, group_id: group_id} do
+    agent = router_with_slack_auth_api!(tenant, group_id)
 
     attrs = %{
       "app_id" => "A-LEGACY-USERNAME",
@@ -443,35 +452,7 @@ defmodule SalixIM.IMIdentityAuditTest do
        %{tenant: tenant, group_id: group_id} do
     # Full domain E2E of the round-12 witness: materializing the lying
     # identity must NOT write OAuth data into the innocent sibling.
-    agent_id = SalixStore.Ids.new_agent_id(group_id)
-
-    agent =
-      SalixAgent.TestSupport.create_control_agent!(agent_id, %{
-        "tenant_id" => tenant,
-        "group_id" => group_id,
-        "name" => "Router",
-        "role" => "router"
-      })
-
-    {:ok, _group} =
-      SalixStore.CasRecord.update(Keys.ctl_group(group_id), fn rec ->
-        Map.put(rec, "router_agent_id", agent["agent_id"])
-      end)
-
-    {:ok, socket} = :gen_tcp.listen(0, [])
-    {:ok, port} = :inet.port(socket)
-    :ok = :gen_tcp.close(socket)
-
-    start_supervised!({Bandit, plug: MockSlackAuthAPI, port: port})
-    prev_base = SystemsRuntime.get_env(:salix_im, :slack_api_base_url)
-    SystemsRuntime.put_env(:salix_im, :slack_api_base_url, "http://127.0.0.1:#{port}/api")
-
-    on_exit(fn ->
-      case prev_base do
-        nil -> SystemsRuntime.delete_env(:salix_im, :slack_api_base_url)
-        value -> SystemsRuntime.put_env(:salix_im, :slack_api_base_url, value)
-      end
-    end)
+    agent = router_with_slack_auth_api!(tenant, group_id)
 
     b = seed_connect!(tenant, group_id, "B-INNOCENT", %{"oauth_completed_at" => 0})
     physical_a = Keys.ctl_im_connect(group_id, "conn-lying")
@@ -537,7 +518,10 @@ defmodule SalixIM.IMIdentityAuditTest do
     {:ok, port} = :inet.port(socket)
     :ok = :gen_tcp.close(socket)
 
-    start_supervised!({Bandit, plug: MockSlackAuthAPI, port: port})
+    start_supervised!(
+      {Bandit, plug: MockSlackAuthAPI, port: port, thousand_island_options: [num_acceptors: 2]}
+    )
+
     prev_base = SystemsRuntime.get_env(:salix_im, :slack_api_base_url)
     SystemsRuntime.put_env(:salix_im, :slack_api_base_url, "http://127.0.0.1:#{port}/api")
 
@@ -645,7 +629,10 @@ defmodule SalixIM.IMIdentityAuditTest do
       {:ok, port} = :inet.port(socket)
       :ok = :gen_tcp.close(socket)
 
-      start_supervised!({Bandit, plug: MockSlackAuthAPI, port: port})
+      start_supervised!(
+        {Bandit, plug: MockSlackAuthAPI, port: port, thousand_island_options: [num_acceptors: 2]}
+      )
+
       prev_base = SystemsRuntime.get_env(:salix_im, :slack_api_base_url)
       SystemsRuntime.put_env(:salix_im, :slack_api_base_url, "http://127.0.0.1:#{port}/api")
 
@@ -754,7 +741,10 @@ defmodule SalixIM.IMIdentityAuditTest do
     {:ok, port} = :inet.port(socket)
     :ok = :gen_tcp.close(socket)
 
-    start_supervised!({Bandit, plug: MockSlackAuthAPI, port: port})
+    start_supervised!(
+      {Bandit, plug: MockSlackAuthAPI, port: port, thousand_island_options: [num_acceptors: 2]}
+    )
+
     prev_base = SystemsRuntime.get_env(:salix_im, :slack_api_base_url)
     SystemsRuntime.put_env(:salix_im, :slack_api_base_url, "http://127.0.0.1:#{port}/api")
 
@@ -858,35 +848,7 @@ defmodule SalixIM.IMIdentityAuditTest do
     # Round-11 witness: a reusable pending reservation whose key the
     # audit deprecates. Reuse must keep working THROUGH the fix (scan
     # fallback), and the retry must re-certify the key.
-    agent_id = SalixStore.Ids.new_agent_id(group_id)
-
-    agent =
-      SalixAgent.TestSupport.create_control_agent!(agent_id, %{
-        "tenant_id" => tenant,
-        "group_id" => group_id,
-        "name" => "Router",
-        "role" => "router"
-      })
-
-    {:ok, _group} =
-      SalixStore.CasRecord.update(Keys.ctl_group(group_id), fn rec ->
-        Map.put(rec, "router_agent_id", agent["agent_id"])
-      end)
-
-    {:ok, socket} = :gen_tcp.listen(0, [])
-    {:ok, port} = :inet.port(socket)
-    :ok = :gen_tcp.close(socket)
-
-    start_supervised!({Bandit, plug: MockSlackAuthAPI, port: port})
-    prev_base = SystemsRuntime.get_env(:salix_im, :slack_api_base_url)
-    SystemsRuntime.put_env(:salix_im, :slack_api_base_url, "http://127.0.0.1:#{port}/api")
-
-    on_exit(fn ->
-      case prev_base do
-        nil -> SystemsRuntime.delete_env(:salix_im, :slack_api_base_url)
-        value -> SystemsRuntime.put_env(:salix_im, :slack_api_base_url, value)
-      end
-    end)
+    agent = router_with_slack_auth_api!(tenant, group_id)
 
     attrs = %{
       "app_id" => "A-MAT",

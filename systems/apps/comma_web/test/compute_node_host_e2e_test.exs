@@ -111,7 +111,11 @@ defmodule CommaWeb.ComputeNodeHostE2ETest do
 
     listener =
       start_supervised!(
-        {Bandit, plug: CommaWeb.ComputeNodeHostE2ETest.Router, port: 0, ip: {127, 0, 0, 1}}
+        {Bandit,
+         plug: CommaWeb.ComputeNodeHostE2ETest.Router,
+         port: 0,
+         ip: {127, 0, 0, 1},
+         thousand_island_options: [num_acceptors: 2]}
       )
 
     {:ok, {_, control_port}} = ThousandIsland.listener_info(listener)

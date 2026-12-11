@@ -12,7 +12,7 @@ defmodule CommaWeb.SlackLocalMirror do
   """
 
   alias SalixIM.SlackMessageMirror
-  alias SalixIM.Triage.ClickHouseReader
+  alias SalixIM.SlackMessageMirror.Reader
   alias SalixStore.SlackMirrorBackfillLedger
 
   @cache_table :comma_slack_local_mirror_cache
@@ -505,7 +505,7 @@ defmodule CommaWeb.SlackLocalMirror do
       when is_binary(tenant_id) and tenant_id != "" and is_binary(workspace_id) and
              workspace_id != "" and is_binary(user_id) and user_id != "" and
              is_binary(channel_name) and channel_name != "" do
-    reader = ClickHouseReader.impl()
+    reader = Reader.impl()
 
     with true <- SlackMessageMirror.enabled?(),
          true <- reader_ready?(reader, :search, 2),
@@ -563,7 +563,7 @@ defmodule CommaWeb.SlackLocalMirror do
   defp fetch_replies(tenant_id, workspace_id, params) do
     channel = params["channel"]
     root_ts = params["ts"]
-    reader = ClickHouseReader.impl()
+    reader = Reader.impl()
 
     with true <- public_channel?(channel) and is_binary(root_ts) and root_ts != "",
          true <- reader_ready?(reader, :replies, 3),
@@ -592,7 +592,7 @@ defmodule CommaWeb.SlackLocalMirror do
   defp fetch_history(tenant_id, workspace_id, params) do
     channel = params["channel"]
     oldest = params["oldest"]
-    reader = ClickHouseReader.impl()
+    reader = Reader.impl()
 
     with true <- public_channel?(channel) and is_binary(oldest) and oldest != "",
          true <- reader_ready?(reader, :history, 2),

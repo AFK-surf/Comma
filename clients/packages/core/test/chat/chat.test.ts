@@ -47,9 +47,9 @@ const nextLeaseUuid = (host: FakeHost): string => {
   return `00000000-0000-4000-8000-${String(next).padStart(12, "0")}`;
 };
 
-function setup(host = new FakeHost(), surface = "win_main", replays = true) {
+function setup(host = new FakeHost(), surface = "win_main") {
   host.api.onStream(events).onStream(feed);
-  const core = startTestCore(host, { replays });
+  const core = startTestCore(host);
   const client = new CoreClient(inProcessOpener(core, host, surface), {
     schedule: () => undefined,
   });
@@ -180,7 +180,7 @@ describe("a conversation kept on the device", () => {
 
     host.api.on("GET", base, offline());
     // Its run starts from what was written outside a core (as an earlier one wrote it): it is not played again.
-    const again = setup(host, "win_main", false);
+    const again = setup(host);
     again.core.observeSession(signedIn());
     await again.client.call("chat.retain", again.lease);
     await again.time.pass(100);

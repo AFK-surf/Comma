@@ -5,7 +5,7 @@
 test "e2e: an Activity frame is the chat's live activity till its round's idle frame; the participant's wait comes with its status" {
   let h = signed_in_host()
   h.cmd(CoreCmd::OpenChat(GROUP, CONV))
-  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations/cnv_1/messages?limit=50", 200, "{\"data\":[" + msg("m1", 1, "user", "find pion", "") + "],\"has_older\":false}"), "history page")
+  debug_assert(h.answer_detail("g_1", "cnv_1", "{\"data\":[" + msg("m1", 1, "user", "find pion", "") + "],\"has_older\":false}", kind="user_chat"), "history page")
   let path = "/v1/comma/groups/g_1/conversations/cnv_1/events"
   debug_assert(h.stream_accept(path + "?message_limit=24", 200, ""), "events stream")
   let _ = h.stream_push(path, "event: snapshot\ndata: {\"type\":\"snapshot\",\"messages\":[]}\n\n")

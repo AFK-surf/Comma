@@ -38,6 +38,7 @@ defmodule SalixIM.WeComInbound do
   @max_attachments 4
   @working "正在处理…"
   @not_taken "这条消息没能交给处理流程，请稍后再发一次。"
+  @paused "已暂停工作，暂不处理消息。"
   @context_chars 8_000
 
   @doc """
@@ -110,26 +111,57 @@ defmodule SalixIM.WeComInbound do
       |> Map.new()
       |> ProviderRecipientIdentity.put(connect)
 
-    # The working line goes out before the Router has the message, so no
-    # answer can go out before it.
-    stream = open_stream(connect, req_id, message_id)
+    source_message_id = "im_provider:wecom:#{connect["connect_id"]}:#{message_id}"
 
-    ProviderConnects.enqueue_group_router_im_provider_message(
-      connect["group_id"],
-      content(body, typed),
-      metadata,
-      "im_provider:wecom:#{connect["connect_id"]}:#{message_id}",
-      trusted_source_text: typed,
-      attachments: attachments(connect, body, message_id)
-    )
-    |> case do
-      {:error, reason} when reason in [:duplicate, :already_delivered] ->
+    case SalixIM.OperatorAudience.admit_connect_inbound(connect, metadata, source_message_id) do
+      :ok ->
+        # The working line goes out before the Router has the message, so no
+        # answer can go out before it.
+        stream = open_stream(connect, req_id, message_id)
+
+        ProviderConnects.enqueue_group_router_im_provider_message(
+          connect["group_id"],
+          content(body, typed),
+          metadata,
+          source_message_id,
+          trusted_source_text: typed,
+          attachments: attachments(connect, body, message_id)
+        )
+        |> case do
+          {:error, reason} when reason in [:duplicate, :already_delivered] ->
+            :ok
+
+          # A paused AI colleague takes the message and drops it: the working
+          # line ends saying it is paused, not asking for the message again.
+          {:error, {:ignored, _reason}} ->
+            end_stream(connect, req_id, message_id, stream, @paused)
+
+          {:error, reason} ->
+            # Nobody will answer this message: the working line says so.
+            close_stream(connect, req_id, stream)
+
+            if permanent?(reason) do
+              Logger.warning("wecom_inbound_refused", reason: inspect(reason))
+              :ok
+            else
+              Logger.warning("wecom_inbound_failed",
+                connect_id: connect["connect_id"],
+                reason: inspect(reason)
+              )
+
+              {:error, reason}
+            end
+
+          _admitted ->
+            :ok
+        end
+
+      # Audience refusal happens before `open_stream`: protocol ACK only, no
+      # working line and no "paused" message.
+      {:error, {:ignored, _reason}} ->
         :ok
 
       {:error, reason} ->
-        # Nobody will answer this message: the working line says so.
-        close_stream(connect, req_id, stream)
-
         if permanent?(reason) do
           Logger.warning("wecom_inbound_refused", reason: inspect(reason))
           :ok
@@ -141,9 +173,6 @@ defmodule SalixIM.WeComInbound do
 
           {:error, reason}
         end
-
-      _admitted ->
-        :ok
     end
   end
 
@@ -158,6 +187,20 @@ defmodule SalixIM.WeComInbound do
   end
 
   defp close_stream(_connect, _req_id, _stream), do: :ok
+
+  defp end_stream(connect, req_id, message_id, :opened, line) do
+    _ =
+      WeComSocket.request(
+        connect["connect_id"],
+        "aibot_respond_msg",
+        req_id,
+        WeComSocket.stream_frame("comma_" <> message_id, true, line)
+      )
+
+    :ok
+  end
+
+  defp end_stream(_connect, _req_id, _message_id, _stream, _line), do: :ok
 
   # The person sees at once that the message was taken: a stream reply with
   # a "working" line, which the answer later finishes in place

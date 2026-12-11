@@ -163,4 +163,35 @@ defmodule SalixIM.GroupTriage.KnowledgeTest do
     assert opts[:kinds] == ["project_fact", "decision"]
     assert opts[:knowledge_scopes] == ["project"]
   end
+
+  test "the knowledge query includes the message a short reply quotes" do
+    parent = self()
+
+    reader = fn _project_id, opts ->
+      send(parent, {:knowledge_query, opts[:query]})
+      {:ok, []}
+    end
+
+    batch = %{
+      @batch
+      | messages_json: [
+          %{
+            "message_id" => "63",
+            "text" => "同问",
+            "reply_to" => %{"message_id" => "9", "text" => "充值以后余额没变"}
+          }
+        ]
+    }
+
+    assert [] =
+             Knowledge.read_for_batch(
+               {:ok, %{project_id: "prj_1", agent_id: "agt_1"}},
+               batch,
+               context_reader: reader
+             )
+
+    assert_received {:knowledge_query, query}
+    assert query =~ "充值以后余额没变"
+    assert query =~ "同问"
+  end
 end

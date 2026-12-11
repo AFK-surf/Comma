@@ -116,7 +116,8 @@ pub enum RichCardAct {
   // Dismiss a personal workspace credit warning.
   DismissCreditWarning
   // Open Settings › Usage & billing from a credit warning toast (dismisses personal warning first).
-  OpenBillingFromCreditWarning
+  // (with where it was opened from: `out_of_credits` for the credits run out, `credit_warning` for one low)
+  OpenBillingFromCreditWarning(String)
   // Start (true) or stop (false) watching credit warnings for the active workspace.
   WatchCreditWarning(Bool)
   // Refresh billing summary on window focus.
@@ -457,7 +458,7 @@ fn AppModel::apply_rich(self : AppModel, act : RichCardAct) -> Array[Effect] {
                 "",
                 said="billing_out_of_credits_title",
                 tone=NoticeTone::NoticeFailed,
-                actions=[("chat_add_credits", AppAction::Rich(RichCardAct::OpenBillingFromCreditWarning))],
+                actions=[("chat_add_credits", AppAction::Rich(RichCardAct::OpenBillingFromCreditWarning("out_of_credits")))],
                 key="out-of-credits",
                 stays=true,
               )
@@ -469,7 +470,7 @@ fn AppModel::apply_rich(self : AppModel, act : RichCardAct) -> Array[Effect] {
                 said="billing_low_credits_title",
                 said_args=[("percent", w.percent.to_string())],
                 tone~,
-                actions=[(action_key, AppAction::Rich(RichCardAct::OpenBillingFromCreditWarning))],
+                actions=[(action_key, AppAction::Rich(RichCardAct::OpenBillingFromCreditWarning("credit_warning")))],
                 key="out-of-credits",
                 stays=true,
               )
@@ -490,7 +491,7 @@ fn AppModel::apply_rich(self : AppModel, act : RichCardAct) -> Array[Effect] {
         _ => none
       }
     }
-    RichCardAct::OpenBillingFromCreditWarning => {
+    RichCardAct::OpenBillingFromCreditWarning(entry) => {
       let fx : Array[Effect] = []
       match signals::untracked(fn() { self.rich.credit_warning.get() }) {
         Some(w) if w.exhaustion_scope == "" => {
@@ -500,7 +501,7 @@ fn AppModel::apply_rich(self : AppModel, act : RichCardAct) -> Array[Effect] {
         }
         _ => ()
       }
-      for e in self.apply(AppAction::OpenSettings(SettingsTab::UsageBilling)) {
+      for e in self.apply(AppAction::OpenBilling(entry)) {
         fx.push(e)
       }
       fx

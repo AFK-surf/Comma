@@ -560,26 +560,28 @@ defmodule CommaWeb.CollaborationGuestTest do
     dl_path =
       "/v1/comma/public/collaborations/task/files/download?path=#{URI.encode_www_form(uploaded_path)}&token=#{URI.encode_www_form(guest_token)}"
 
-    full_dl = public_req(:get, dl_path)
+    full_dl = bandit_http([], :get, dl_path, [])
     assert full_dl.status == 200
     assert full_dl.body == file_body
     assert Req.Response.get_header(full_dl, "accept-ranges") == ["bytes"]
     assert Req.Response.get_header(full_dl, "x-content-type-options") == ["nosniff"]
 
-    partial_dl = http([{"range", "bytes=0-4"}], :get, dl_path, [])
+    partial_dl = bandit_http([{"range", "bytes=0-4"}], :get, dl_path, [])
     assert partial_dl.status == 206
     assert partial_dl.body == "abcde"
     assert Req.Response.get_header(partial_dl, "content-range") == ["bytes 0-4/20"]
 
-    bad_range = http([{"range", "bytes=100-200"}], :get, dl_path, [])
+    bad_range = bandit_http([{"range", "bytes=100-200"}], :get, dl_path, [])
     assert bad_range.status == 416
     assert Req.Response.get_header(bad_range, "content-range") == ["bytes */20"]
 
     # SSE stream emits resync frame and closes with event: revoked on host removal
     sse_resp =
-      public_req(
+      bandit_http(
+        [],
         :get,
-        "/v1/comma/public/collaborations/task/events?token=#{URI.encode_www_form(guest_token)}&wait=50"
+        "/v1/comma/public/collaborations/task/events?token=#{URI.encode_www_form(guest_token)}&wait=50",
+        []
       )
 
     assert sse_resp.status == 200
@@ -903,6 +905,14 @@ defmodule CommaWeb.CollaborationGuestTest do
     do: http([], method, path, opts)
 
   defp http(headers, method, path, opts) do
+    CommaWeb.TestSupport.RouterClient.request!(
+      method,
+      path,
+      [headers: headers, retry: false] ++ opts
+    )
+  end
+
+  defp bandit_http(headers, method, path, opts) do
     Req.request!(
       [
         method: method,

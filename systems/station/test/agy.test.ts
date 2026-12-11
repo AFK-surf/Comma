@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { after, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { AgyDriver, agyCatalog, agyLinuxKeyring, agyVariant, agyTranscript, noticeFailure, toolName } from "../src/agents/agy.ts";
+import { AgyDriver, agyCatalog, agyCredentialIn, agyLinuxKeyring, agySignedIn, agyVariant, agyTranscript, noticeFailure, rfc3339Ms, toolName } from "../src/agents/agy.ts";
 import type { AgentSession, OpenOptions, RuntimeEvent } from "../src/agents/runtime.ts";
 import { readTimeline } from "../src/read/transcript.ts";
 
@@ -273,6 +273,77 @@ describe("agy models and notices", () => {
     asked.length = 0;
     assert.equal(await agyLinuxKeyring(run({ "secret-tool": { ok: true, stdout: "{...}" } })), true);
     assert.deepEqual(asked[1], ["secret-tool", "lookup", "service", "gemini", "username", "antigravity"]);
+  });
+
+  test("its sign-in file counts only while it holds a credential; an empty or other file is as none, and the keyring is asked", { skip: process.platform !== "darwin" && process.platform !== "linux" }, async () => {
+    const home = mkdtempSync(join(tmpdir(), "agy-signin-"));
+    try {
+      const env = { HOME: home, USERPROFILE: home };
+      const file = join(home, ".gemini", "antigravity-cli", "antigravity-oauth-token");
+      mkdirSync(dirname(file), { recursive: true });
+      // The OS keyring as the station asks it here (macOS `security`, the Linux Secret Service over D-Bus).
+      const keyring = (has: boolean) => async (command: string) =>
+        command === "security" ? { ok: has, stdout: "" } : command === "python3" ? { ok: true, stdout: has ? "1\n" : "0\n" } : { ok: false, stdout: "" };
+      const signedIn = async (text: string | null, has = false) => {
+        rmSync(file, { force: true });
+        if (text !== null) writeFileSync(file, text);
+        return agySignedIn(env, keyring(has));
+      };
+      assert.equal(await signedIn(null), null);
+      assert.equal(await signedIn(""), null);
+      assert.equal(await signedIn("not json"), null);
+      assert.equal(await signedIn(JSON.stringify({ auth_method: "consumer", id_token_email: "lin@example.com", token: { token_type: "Bearer" } })), null);
+      assert.deepEqual(
+        await signedIn(JSON.stringify({ auth_method: "consumer", id_token_email: "lin@example.com", token: { access_token: "a", token_type: "Bearer" } })),
+        { email: "lin@example.com" },
+      );
+      assert.deepEqual(await signedIn("", true), { email: null });
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  test("a sign-in file holds a credential only while its access token may still work, by the time it was read; its expiry is read as a real RFC 3339 time", () => {
+    const now = Date.UTC(2026, 11, 11, 10, 0, 0);
+    const file = (token: unknown) => JSON.stringify({ id_token_email: "lin@example.com", token });
+    // No access token, or only white space.
+    for (const token of [undefined, null, "a", [], {}, { access_token: "" }, { access_token: "   " }, { access_token: "\t\n" }, { access_token: 1 }])
+      assert.equal(agyCredentialIn(file(token), now), false, JSON.stringify(token));
+    assert.equal(agyCredentialIn("not json", now), false);
+    // A refresh token renews it, whatever its expiry; a blank one renews nothing.
+    assert.equal(agyCredentialIn(file({ access_token: "a", refresh_token: "r", expiry: "2026-01-01T00:00:00Z" }), now), true);
+    assert.equal(agyCredentialIn(file({ access_token: "a", refresh_token: " ", expiry: "2026-01-01T00:00:00Z" }), now), false);
+    // Without one: no expiry said (none, or Go's zero time), or one still ahead.
+    for (const expiry of [undefined, null, "", "0001-01-01T00:00:00Z", "2026-12-11T10:00:00.001Z", "2026-12-11T19:00:01+09:00"])
+      assert.equal(agyCredentialIn(file({ access_token: "a", expiry }), now), true, String(expiry));
+    for (const expiry of ["1970-01-01T00:00:00Z", "2026-12-11T10:00:00Z", "2026-12-11T09:59:59.999999999Z", "2027-02-30T00:00:00Z", "2026-13-01T00:00:00Z", "2027-01-01", "tomorrow", 1_900_000_000_000, {}])
+      assert.equal(agyCredentialIn(file({ access_token: "a", expiry }), now), false, String(expiry));
+    // Read as RFC 3339: leap days, offsets and fractions as they are; anything out of range is no time.
+    assert.equal(rfc3339Ms("2028-02-29T00:00:00Z"), Date.UTC(2028, 1, 29));
+    assert.equal(rfc3339Ms("2100-02-29T00:00:00Z"), null);
+    assert.equal(rfc3339Ms("2000-02-29T00:00:00Z"), Date.UTC(2000, 1, 29));
+    assert.equal(rfc3339Ms("2026-12-11T19:00:00.5+09:00"), Date.UTC(2026, 11, 11, 10, 0, 0, 500));
+    assert.equal(rfc3339Ms("2026-12-11T05:30:00-04:30"), Date.UTC(2026, 11, 11, 10, 0, 0));
+    assert.equal(rfc3339Ms("0001-01-01T00:00:00Z"), -62_135_596_800_000);
+    for (const text of ["2026-12-11T24:00:00Z", "2026-12-11T10:60:00Z", "2026-12-11T10:00:60Z", "2026-12-11T10:00:00+24:00", "2026-12-11T10:00:00+01:60", "2026-12-11 10:00:00Z", "2026-12-11T10:00:00", "2026-04-31T00:00:00Z"])
+      assert.equal(rfc3339Ms(text), null, text);
+  });
+
+  test("its sign-in file is read asynchronously, and checked at the time the read ended", async () => {
+    const env = { HOME: join(tmpdir(), "agy-home-never-made"), USERPROFILE: join(tmpdir(), "agy-home-never-made") };
+    const noItem = async () => ({ ok: false, stdout: "" });
+    const at = Date.UTC(2026, 11, 11, 10, 0, 0);
+    let clock = at - 1;
+    const read = Promise.withResolvers<string>();
+    const paths: string[] = [];
+    const signedIn = agySignedIn(env, noItem, (path) => (paths.push(path), read.promise), () => clock);
+    // Asked for, not yet read: by the time it is, its expiry has passed.
+    assert.deepEqual(paths, [join(env.HOME, ".gemini", "antigravity-cli", "antigravity-oauth-token")]);
+    clock = at;
+    read.resolve(JSON.stringify({ id_token_email: "lin@example.com", token: { access_token: "a", expiry: "2026-12-11T10:00:00Z" } }));
+    assert.equal(await signedIn, null);
+    const text = JSON.stringify({ id_token_email: "lin@example.com", token: { access_token: "a", expiry: "2026-12-11T10:00:00Z" } });
+    assert.deepEqual(await agySignedIn(env, noItem, async () => text, () => at - 1), { email: "lin@example.com" });
   });
 
   test("only the CLI's own last-line notices fail a turn", () => {

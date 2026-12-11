@@ -77,8 +77,23 @@ defmodule SalixAgent.SessionWorkRecoveryTest do
     end)
 
     SalixStore.RepoTestSetup.exclusively(fn ->
-      Repo.query!("TRUNCATE salix_agents CASCADE")
-      Repo.query!("TRUNCATE salix_capability_requests")
+      Repo.query!("""
+      DO $$
+      BEGIN
+        UPDATE salix_sessions SET context_revision = NULL WHERE context_revision IS NOT NULL;
+        DELETE FROM salix_session_archives;
+        DELETE FROM salix_session_contexts;
+        DELETE FROM salix_session_handoffs;
+        DELETE FROM salix_session_input_dedupe;
+        DELETE FROM salix_session_inputs;
+        DELETE FROM salix_session_records;
+        DELETE FROM salix_session_sources;
+        DELETE FROM salix_sessions;
+        DELETE FROM salix_agents;
+      END $$;
+      """)
+
+      Repo.query!("DELETE FROM salix_capability_requests")
       agent = "recovery-agent"
       session = "ses1_0000000000000000091"
 

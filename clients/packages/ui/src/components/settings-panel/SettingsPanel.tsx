@@ -217,6 +217,12 @@ export interface SettingsPanelItem {
   };
   description?: string;
   descriptionLoading?: boolean;
+  /**
+   * Shows the description whole: a row's description is otherwise cut to two lines. For copy
+   * the reader must have in full, such as what a feature reads or sends. A word longer than
+   * the line (a folder's path) breaks where it must, not past the row's edge.
+   */
+  wholeDescription?: boolean;
   errorMessage?: string;
   /**
    * Current state of the thing the row is about, reported as a dot in the
@@ -1049,7 +1055,12 @@ const SettingsRowView = ({
             <p className="truncate text-primary">{item.title}</p>
           )}
           {item.description && (
-            <p className="line-clamp-2 text-pretty text-quaternary">
+            <p
+              className={cx(
+                item.wholeDescription ? "[overflow-wrap:anywhere]" : "line-clamp-2",
+                "text-pretty text-quaternary"
+              )}
+            >
               {item.descriptionLoading ? (
                 <LoadingIndicator label={item.description ?? item.title} />
               ) : (

@@ -37,6 +37,7 @@ defmodule BridgeForTeamsWeb.DashboardAPIController do
     DashboardMeetings,
     DashboardMembers,
     DashboardModelAccounts,
+    DashboardOperators,
     DashboardOnboardingWizard,
     DashboardPersonalLinks,
     DashboardPlugins,
@@ -457,7 +458,9 @@ defmodule BridgeForTeamsWeb.DashboardAPIController do
            "status" => project.status,
            "created_at" => project.created_at,
            "created_by" => creator_label(project.created_by_user_id),
-           "role" => role
+           "role" => role,
+           "kind" => project.kind,
+           "operator_role_template" => project.operator_role_template
          },
          "usage" => project_usage(snapshot),
          "recent_conversations" => recent_conversations(org, project, snapshot),
@@ -1352,6 +1355,38 @@ defmodule BridgeForTeamsWeb.DashboardAPIController do
       DashboardProjects.create(org, user, params)
     end)
   end
+
+  # ---- AI colleagues (Operators) ----
+
+  def operator_hire_options(conn, %{"org" => slug}),
+    do:
+      org_action(conn, slug, 200, fn org, user, _role ->
+        DashboardOperators.hire_options(org, user)
+      end)
+
+  def hire_operator(conn, %{"org" => slug} = params),
+    do:
+      org_action(conn, slug, 201, fn org, user, _role ->
+        DashboardOperators.hire(org, user, params)
+      end)
+
+  def project_operator(conn, %{"org" => slug, "id" => id}),
+    do:
+      swarm_action(conn, slug, id, fn org, user, project, _role ->
+        DashboardOperators.show(org, user, project)
+      end)
+
+  def update_project_operator(conn, %{"org" => slug, "id" => id} = params),
+    do:
+      swarm_action(conn, slug, id, fn org, user, project, _role ->
+        DashboardOperators.update(org, user, project, params)
+      end)
+
+  def pause_project_operator(conn, %{"org" => slug, "id" => id} = params),
+    do:
+      swarm_action(conn, slug, id, fn org, user, project, _role ->
+        DashboardOperators.pause(org, user, project, params)
+      end)
 
   # ---- Agent Swarm creation requests (strict Swarm governance) ----
 

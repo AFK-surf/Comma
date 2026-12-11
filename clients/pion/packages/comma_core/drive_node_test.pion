@@ -1,0 +1,82 @@
+// This device's Drive node enrolled in the Workspace's network (src/drive_node.pion) over a scripted server: the
+// label as `clients/packages/core/test/drive.test.ts` has it, and the enrollment as `drive-files.test.ts` "enrolls a
+// node named by its key once" does: the network read, the device put, the zone handed on once; a network not ready
+// puts nothing; a try is not made again for the same account, and is for the next one.
+
+let DN_STATUS : String = "/v1/comma/me/synchronicity/status"
+
+let DN_DEVICE : String = "/v1/comma/me/synchronicity/devices/current"
+
+let DN_NK : String = "ybndrfg8ejkmcpqxot1uwisza345h769ybndrfg8ejkmcpqxot1u"
+
+fn dn_sent(h : FakeHost, method : String, path : String) -> Array[String] {
+  let out : Array[String] = []
+  for r in h.sent {
+    if r.req.method == method && r.req.path == path {
+      out.push(r.req.body.unwrap_or(""))
+    }
+  }
+  out
+}
+
+test "drive node: its label is DNS-safe, from the device's name and the node's key (drive.test.ts)" {
+  debug_assert(drive_node_label("Zanwei's MacBook Pro.local", DN_NK) == "zanwei-s-macbook-pro-local-ybndrfg8ejkm", drive_node_label("Zanwei's MacBook Pro.local", DN_NK))
+  debug_assert(drive_node_label("工作电脑", DN_NK) == "comma-desktop-ybndrfg8ejkm", drive_node_label("工作电脑", DN_NK))
+  let long = StringBuilder::new()
+  for _i in 0..<80 {
+    long.write_string("x")
+  }
+  debug_assert(drive_node_label(long.to_string(), DN_NK).length() == 63, "at most 63")
+  debug_assert(drive_node_label("", "") == "comma-desktop-node", drive_node_label("", ""))
+}
+
+test "drive node: a node named by its key is enrolled once; the zone the server answers is handed on once" {
+  let h = signed_in_host()
+  h.cmd(CoreCmd::DriveNodeReady("key:" + DN_NK, "", "Lin's Mac"))
+  debug_assert(h.respond("GET", DN_STATUS, 200, "{\"status\":\"ready\",\"configured\":true,\"provisioned\":true}"), "the network read")
+  let puts = dn_sent(h, "PUT", DN_DEVICE)
+  debug_assert(puts.length() == 1 && puts[0].contains("\"label\":\"lin-s-mac-ybndrfg8ejkm\"") && puts[0].contains("\"nk\":\"" + DN_NK + "\""), "the device put: " + puts.join(" | "))
+  debug_assert(h.core.take_drive_node_zone() is None, "no zone before the answer")
+  debug_assert(h.respond("PUT", DN_DEVICE, 200, "{\"domain\":\"w1.sync.test\"}"), "the put answered")
+  debug_assert(h.core.take_drive_node_zone() == Some("w1.sync.test"), "the zone handed on")
+  debug_assert(h.core.take_drive_node_zone() is None, "once")
+  h.cmd(CoreCmd::DriveNodeReady("key:" + DN_NK, "", "Lin's Mac"))
+  debug_assert(dn_sent(h, "GET", DN_STATUS).length() == 1, "not tried again for this account")
+}
+
+test "drive node: a network not ready puts nothing and hands on no zone; a failed read is not tried again" {
+  let h = signed_in_host()
+  h.cmd(CoreCmd::DriveNodeReady("key:" + DN_NK, "", "Lin's Mac"))
+  debug_assert(h.respond("GET", DN_STATUS, 200, "{\"status\":\"provisioning\",\"configured\":true,\"provisioned\":false}"), "the network read")
+  debug_assert(dn_sent(h, "PUT", DN_DEVICE).length() == 0, "nothing put while the network is not ready")
+  debug_assert(h.core.take_drive_node_zone() is None, "no zone")
+  h.cmd(CoreCmd::DriveNodeReady("key:" + DN_NK, "", "Lin's Mac"))
+  debug_assert(dn_sent(h, "GET", DN_STATUS).length() == 1, "not tried again while this account is signed in")
+
+  let h2 = signed_in_host()
+  h2.cmd(CoreCmd::DriveNodeReady("key:" + DN_NK, "", "Lin's Mac"))
+  debug_assert(h2.respond("GET", DN_STATUS, 500, "{\"error\":\"internal\"}"), "the network read fails")
+  h2.cmd(CoreCmd::DriveNodeReady("key:" + DN_NK, "", "Lin's Mac"))
+  debug_assert(dn_sent(h2, "GET", DN_STATUS).length() == 1 && h2.core.take_drive_node_zone() is None, "a failure is not tried again")
+}
+
+test "drive node: signed out and in again, the account's node is tried afresh" {
+  let h = signed_in_host()
+  h.cmd(CoreCmd::DriveNodeReady("key:" + DN_NK, "", "Lin's Mac"))
+  debug_assert(h.respond("GET", DN_STATUS, 200, "{\"status\":\"provisioning\"}"), "the network read")
+  h.cmd(CoreCmd::SignOut)
+  h.cmd(CoreCmd::RequestEmailCode("lin@example.com"))
+  debug_assert(h.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_2\",\"expires_in\":600}"), "login asked")
+  h.cmd(CoreCmd::VerifyEmailCode("123456"))
+  debug_assert(h.respond("POST", "/v1/comma/auth/email/verify", 200, session_json("s_2", "bearer-2")), "verify asked")
+  h.cmd(CoreCmd::DriveNodeReady("key:" + DN_NK, "", "Lin's Mac"))
+  debug_assert(dn_sent(h, "GET", DN_STATUS).length() == 2, "tried again for the account signed in anew")
+}
+
+test "drive node: a node named by a zone the first time it is ready uses up this sign-in's look (drive/index.ts:969-971, 1013)" {
+  let h = signed_in_host()
+  h.cmd(CoreCmd::DriveNodeReady("studio@w1.sync.test", "w1.sync.test", "Lin's Mac"))
+  debug_assert(h.core.drive_node_looked_at(), "looked at")
+  h.cmd(CoreCmd::DriveNodeReady("key:" + DN_NK, "", "Lin's Mac"))
+  debug_assert(dn_sent(h, "GET", DN_STATUS).length() == 0, "nothing asked this sign-in")
+}

@@ -95,7 +95,12 @@ defmodule SalixAgent.ModelDiscoveryTest do
 
     server =
       start_supervised!(
-        {Bandit, plug: {Provider, state}, ip: {127, 0, 0, 1}, port: 0, startup_log: false}
+        {Bandit,
+         plug: {Provider, state},
+         ip: {127, 0, 0, 1},
+         port: 0,
+         startup_log: false,
+         thousand_island_options: [num_acceptors: 2]}
       )
 
     {:ok, {_, port}} = ThousandIsland.listener_info(server)

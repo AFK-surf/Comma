@@ -386,7 +386,14 @@ defmodule SalixAgent.BrowserDriverTest do
     tab: tab
   } do
     server =
-      start_supervised!({Bandit, plug: Page, ip: {127, 0, 0, 1}, port: 0, startup_log: false})
+      start_supervised!(
+        {Bandit,
+         plug: Page,
+         ip: {127, 0, 0, 1},
+         port: 0,
+         startup_log: false,
+         thousand_island_options: [num_acceptors: 2]}
+      )
 
     {:ok, {_, port}} = ThousandIsland.listener_info(server)
 
@@ -413,7 +420,14 @@ defmodule SalixAgent.BrowserDriverTest do
     tab: tab
   } do
     server =
-      start_supervised!({Bandit, plug: Page, ip: {127, 0, 0, 1}, port: 0, startup_log: false})
+      start_supervised!(
+        {Bandit,
+         plug: Page,
+         ip: {127, 0, 0, 1},
+         port: 0,
+         startup_log: false,
+         thousand_island_options: [num_acceptors: 2]}
+      )
 
     {:ok, {_, port}} = ThousandIsland.listener_info(server)
 
@@ -598,7 +612,14 @@ defmodule SalixAgent.BrowserDriverTest do
     tab: tab
   } do
     server =
-      start_supervised!({Bandit, plug: Page, ip: {127, 0, 0, 1}, port: 0, startup_log: false})
+      start_supervised!(
+        {Bandit,
+         plug: Page,
+         ip: {127, 0, 0, 1},
+         port: 0,
+         startup_log: false,
+         thousand_island_options: [num_acceptors: 2]}
+      )
 
     {:ok, {_, port}} = ThousandIsland.listener_info(server)
 
@@ -775,7 +796,14 @@ defmodule SalixAgent.BrowserDriverTest do
     tab: tab
   } do
     server =
-      start_supervised!({Bandit, plug: Page, ip: {127, 0, 0, 1}, port: 0, startup_log: false})
+      start_supervised!(
+        {Bandit,
+         plug: Page,
+         ip: {127, 0, 0, 1},
+         port: 0,
+         startup_log: false,
+         thousand_island_options: [num_acceptors: 2]}
+      )
 
     {:ok, {_, port}} = ThousandIsland.listener_info(server)
     set_content(driver, tab, "<button>Old</button>")
@@ -926,7 +954,14 @@ defmodule SalixAgent.BrowserDriverTest do
     tab: tab
   } do
     server =
-      start_supervised!({Bandit, plug: Page, ip: {127, 0, 0, 1}, port: 0, startup_log: false})
+      start_supervised!(
+        {Bandit,
+         plug: Page,
+         ip: {127, 0, 0, 1},
+         port: 0,
+         startup_log: false,
+         thousand_island_options: [num_acceptors: 2]}
+      )
 
     {:ok, {_, port}} = ThousandIsland.listener_info(server)
     base = "http://127.0.0.1:#{port}"
@@ -1062,7 +1097,14 @@ defmodule SalixAgent.BrowserDriverTest do
 
     # Multi-page full HTTP navigation inside repeat_until settles automatically.
     server =
-      start_supervised!({Bandit, plug: Page, ip: {127, 0, 0, 1}, port: 0, startup_log: false})
+      start_supervised!(
+        {Bandit,
+         plug: Page,
+         ip: {127, 0, 0, 1},
+         port: 0,
+         startup_log: false,
+         thousand_island_options: [num_acceptors: 2]}
+      )
 
     {:ok, {_, port}} = ThousandIsland.listener_info(server)
 
@@ -1151,7 +1193,14 @@ defmodule SalixAgent.BrowserDriverTest do
 
     # Navigating inside actions(diff: true) crosses a document generation so diff falls back to full.
     server =
-      start_supervised!({Bandit, plug: Page, ip: {127, 0, 0, 1}, port: 0, startup_log: false})
+      start_supervised!(
+        {Bandit,
+         plug: Page,
+         ip: {127, 0, 0, 1},
+         port: 0,
+         startup_log: false,
+         thousand_island_options: [num_acceptors: 2]}
+      )
 
     {:ok, {_, port}} = ThousandIsland.listener_info(server)
 

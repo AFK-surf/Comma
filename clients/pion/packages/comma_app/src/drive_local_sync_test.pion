@@ -2,6 +2,8 @@
 // DriveSyncHistoryDialog, DriveVersionsPanel, and local Drive file/folder CRUD actions.
 
 import "comma_app_state"
+import "comma_i18n"
+import "comma_ui"
 import "ui"
 import "view"
 
@@ -127,7 +129,7 @@ test "drive local snapshot merge preserves loaded remote spaces and remote files
     id: "synch:comma-drive:readme.md", space: "comma-drive", path: [], name: "readme.md", folder: false,
     size: 256L, modified_ms: 200L, versions: 2, kind: comma_app_state::FileKind::KindMarkdown, body: "# hi",
   }
-  let _ = m.dispatch(comma_app_state::AppAction::DriveLocalSpacesLoaded([local_sp], [local_f]))
+  let _ = m.dispatch(comma_app_state::AppAction::DriveLocalSpacesLoaded([local_sp], [local_f], []))
   let spaces = m.drive_spaces.get()
   let files = m.files.get()
   debug_assert(spaces.length() == 2, "both local and remote spaces present")
@@ -139,4 +141,243 @@ test "drive local snapshot merge preserves loaded remote spaces and remote files
     if f.id == "synch:comma-drive:readme.md" && f.versions == 2 { has_local = true }
   }
   debug_assert(has_remote && has_local, "remote file preserved across local snapshot merge")
+}
+
+// (this device's node as Drive shows it: `DriveRoute.tsx` `localSyncAvailable={nodeReady}`, `DriveFileList.tsx`
+// `DriveNodeState` over an empty list and its bar over a list that shows files)
+fn drive_node_setup(node : comma_app_state::DriveNodeStatus, files~ : Bool = true) -> (comma_app_state::AppModel, Array[comma_app_state::Effect], ui::Tester) {
+  let m = comma_app_state::AppModel::new(
+    route=comma_app_state::Route::Place(comma_app_state::Nav::Drive),
+    w=1440.0,
+    h=900.0,
+    clock=comma_app_state::fixture_now_ms,
+  )
+  let spaces = [comma_app_state::DriveSpace::{ id: "s-smoke", name: "Comma Drive", remote: false, synced: true, writable: true }]
+  let _ = m.dispatch(comma_app_state::AppAction::DriveLoaded(spaces, if files { comma_app_state::fixture_files() } else { [] }))
+  let loc = comma_app_state::DriveLocalState::{ ..comma_app_state::fixture_drive_local(), local_sync_enabled: true, node }
+  let _ = m.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DriveLocalUpdated(loc)))
+  let fx = effects_of(m)
+  let t = page(m, w=1440.0, h=900.0)
+  m.act(comma_app_state::AppAction::Resized(1440.0, 900.0, 0.0))
+  t.run_for(400.0)
+  (m, fx, t)
+}
+
+fn dn_retries(fx : Array[comma_app_state::Effect]) -> Int {
+  let mut n = 0
+  for e in fx {
+    if e == comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::LocalDriveRestart) {
+      n = n + 1
+    }
+  }
+  n
+}
+
+fn dn_shows(t : ui::Tester, part : String) -> Bool {
+  for d in t.drawn() {
+    if d.words.contains(part) && d.alpha > 0.5 {
+      return true
+    }
+  }
+  false
+}
+
+test "the sync pill is there only while this device's node is ready" {
+  for node in [
+    comma_app_state::DriveNodeStatus::NodeStarting,
+    comma_app_state::DriveNodeStatus::NodeError("synch daemon start timed out"),
+    comma_app_state::DriveNodeStatus::NodeUnavailable("synch binary path is not configured."),
+  ] {
+    let (_, _, t) = drive_node_setup(node)
+    debug_assert(dg_drawn(t, msg("drive_sync_on")) is None, "no sync pill while the node is not ready")
+  }
+  let (_, _, t) = drive_node_setup(comma_app_state::DriveNodeStatus::NodeReady)
+  debug_assert(dg_drawn(t, msg("drive_sync_on")) is Some(_), "the sync pill once the node is ready")
+}
+
+test "an empty folder over a starting node says Drive is starting, not that the folder is empty" {
+  let (_, _, t) = drive_node_setup(comma_app_state::DriveNodeStatus::NodeStarting, files=false)
+  debug_assert(dg_drawn(t, msg("drive_node_starting_description")) is Some(_), "the starting words")
+  debug_assert(dg_drawn(t, msg("drive_node_retry")) is None, "nothing to try again while it starts")
+}
+
+test "a node that could not start says why in a person's words, and Try again starts it without stopping it" {
+  let (m, fx, t) = drive_node_setup(comma_app_state::DriveNodeStatus::NodeError("synch daemon start exited with 1: /home/lin/.comma/synch/data: permission denied"), files=false)
+  debug_assert(dg_drawn(t, msg("drive_node_error_title")) is Some(_), "the error title")
+  debug_assert(dg_drawn(t, msg("drive_node_reason_other")) is Some(_), "why, in words")
+  debug_assert(!dn_shows(t, "/home/lin") && !dn_shows(t, "exited with"), "no path or command shown")
+  t.click(view::Role::Button, label=msg("drive_node_retry"))
+  t.run_for(400.0)
+  debug_assert(dn_retries(fx) == 1, "Try again asks the node to start once")
+  debug_assert(m.ui.drive_local.get().node == comma_app_state::DriveNodeStatus::NodeStarting, "the node shown starting at once")
+  debug_assert(dg_drawn(t, msg("drive_node_starting_description")) is Some(_), "the starting words after Try again")
+}
+
+test "a list that shows files keeps them, the node's state in a bar above with Try again" {
+  let (_, fx, t) = drive_node_setup(comma_app_state::DriveNodeStatus::NodeUnavailable("synch binary was not found at /opt/comma/resources/synch."))
+  debug_assert(dg_drawn(t, msg("drive_node_error_banner", args=[("title", msg("drive_node_error_title")), ("reason", msg("drive_node_reason_missing"))])) is Some(_), "the bar's words")
+  debug_assert(!dn_shows(t, "/opt/comma"), "no path shown")
+  debug_assert(dg_drawn(t, "smoke-brief.md") is Some(_), "the list stays")
+  t.click(view::Role::Button, label=msg("drive_node_retry"))
+  t.run_for(400.0)
+  debug_assert(dn_retries(fx) == 1, "the bar's Try again asks the node to start")
+  let (_, _, s) = drive_node_setup(comma_app_state::DriveNodeStatus::NodeStarting)
+  debug_assert(dg_drawn(s, msg("drive_node_starting_description")) is Some(_), "a starting node's bar over the list")
+  debug_assert(dg_drawn(s, msg("drive_node_retry")) is None, "no Try again while it starts")
+}
+
+test "every reason the desktop gives is said without its path, command or exit" {
+  set_locale(comma_i18n::Locale::En)
+  debug_assert(msg("drive_node_error_banner", args=[("title", msg("drive_node_error_title")), ("reason", msg("drive_node_reason_missing"))]) == "Drive couldn’t start. The sync component is missing. Reinstall Comma to restore it.", "the bar's words in English")
+  debug_assert(drive_node_reason_words("synch daemon status timed out") == "The sync service did not respond in time.", "a reason in English")
+  set_locale(comma_i18n::Locale::ZhCn)
+  debug_assert(msg("drive_node_error_banner", args=[("title", msg("drive_node_error_title")), ("reason", msg("drive_node_reason_other"))]) == "云盘无法启动。同步服务未能就绪。", "the bar's words in Chinese")
+  set_locale(comma_i18n::Locale::En)
+  let cases : Array[(String, String)] = [
+    ("synch binary path is not configured.", "drive_node_reason_missing"),
+    ("synch binary was not found at /opt/comma/synch.", "drive_node_reason_missing"),
+    ("synch binary not found", "drive_node_reason_missing"),
+    ("synch daemon status timed out", "drive_node_reason_timeout"),
+    ("synch daemon start timed out", "drive_node_reason_timeout"),
+    ("synch init exited with 2: error: /home/lin/.synch: read-only file system", "drive_node_reason_other"),
+    ("synch daemon start exited with 1: Another daemon or CAS migration owns this data directory", "drive_node_reason_other"),
+    ("synch id did not report this device's origin", "drive_node_reason_other"),
+    ("ctl-1 has not named this device after 5 minutes. Its enrollment record may be missing; try again, or re-enroll this device.", "drive_node_reason_not_admitted"),
+    ("ls failed for s-smoke: synch ls timed out", "drive_node_reason_unreadable"),
+    ("ls failed for s-smoke: unavailable: control socket not found at /run/user/1000/synch.sock", "drive_node_reason_unreadable"),
+    ("", "drive_node_reason_other"),
+  ]
+  for c in cases {
+    debug_assert(drive_node_reason_words(c.0) == msg(c.1), "reason '" + c.0 + "' said as " + c.1)
+  }
+}
+
+// (the Comma mark on the starting page: its box `size-8`, and the pictures drawn in it at full or partial opacity)
+fn dn_mark_ink(t : ui::Tester) -> (Int, String) {
+  let side = comma_ui::tw(8.0)
+  let marks : Array[view::Drawn] = []
+  for d in t.drawn() {
+    if d.clips && d.w == side && d.h == side {
+      marks.push(d)
+    }
+  }
+  if marks.length() == 0 {
+    return (-1, "no mark")
+  }
+  let m = marks[0]
+  let mut n = 0
+  let parts : Array[String] = []
+  for d in t.drawn() {
+    match d.image {
+      Some(_) =>
+        if d.tint == comma_ui::colors().text_disabled && d.alpha > 0.05 && d.x < m.x + m.w && d.x + d.w > m.x && d.y < m.y + m.h && d.y + d.h > m.y {
+          n = n + 1
+          parts.push("(" + d.x.to_string() + "," + d.y.to_string() + " " + d.w.to_string() + "x" + d.h.to_string() + " a" + d.alpha.to_string() + ")")
+        }
+      None => ()
+    }
+  }
+  (n, "mark at " + m.x.to_string() + "," + m.y.to_string() + ": " + parts.join(" "))
+}
+
+test "the starting page's Comma mark is drawn from its first frame and through its whole cycle" {
+  let (_, _, t) = drive_node_setup(comma_app_state::DriveNodeStatus::NodeStarting, files=false)
+  let (n0, s0) = dn_mark_ink(t)
+  debug_assert(n0 > 0, "first frame: " + s0)
+  for step in [300.0, 600.0, 900.0, 1200.0, 1500.0, 1800.0, 2100.0, 2400.0, 2700.0, 3000.0, 3300.0] {
+    t.run_for(300.0)
+    let (n, s) = dn_mark_ink(t)
+    debug_assert(n > 0, "at +" + step.to_string() + " ms: " + s)
+  }
+}
+
+fn dn_count(t : ui::Tester, words : String) -> Int {
+  let mut n = 0
+  for d in t.drawn() {
+    if d.words == words && d.alpha > 0.5 {
+      n = n + 1
+    }
+  }
+  n
+}
+
+fn dn_node(m : comma_app_state::AppModel, node : comma_app_state::DriveNodeStatus) -> Unit {
+  let loc = comma_app_state::DriveLocalState::{ ..m.ui.drive_local.get(), node }
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DriveLocalUpdated(loc)))
+}
+
+test "the node's bar and its page go by the open space's files alone: an empty space beside one with files shows one Try again" {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Drive), w=1440.0, h=900.0, clock=comma_app_state::fixture_now_ms)
+  let spaces = [
+    comma_app_state::DriveSpace::{ id: "s-smoke", name: "Comma Drive", remote: false, synced: true, writable: true },
+    comma_app_state::DriveSpace::{ id: "s-docs", name: "Documents", remote: false, synced: true, writable: true },
+  ]
+  let docs : Array[comma_app_state::DriveFile] = []
+  for f in comma_app_state::fixture_files() {
+    if f.space == "s-docs" {
+      docs.push(f)
+    }
+  }
+  let _ = m.dispatch(comma_app_state::AppAction::DriveLoaded(spaces, docs))
+  let loc = comma_app_state::DriveLocalState::{ ..comma_app_state::fixture_drive_local(), local_sync_enabled: true, node: comma_app_state::DriveNodeStatus::NodeError("synch daemon start timed out") }
+  let _ = m.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DriveLocalUpdated(loc)))
+  let t = page(m, w=1440.0, h=900.0)
+  m.act(comma_app_state::AppAction::Resized(1440.0, 900.0, 0.0))
+  t.run_for(400.0)
+  debug_assert(m.drive.get().space == "s-smoke", "the empty space is open: " + m.drive.get().space)
+  debug_assert(dg_drawn(t, msg("drive_node_error_title")) is Some(_), "the page says the node could not start")
+  debug_assert(dn_count(t, msg("drive_node_retry")) == 1, "one Try again: " + dn_count(t, msg("drive_node_retry")).to_string())
+}
+
+test "a sync panel open when the node stops being ready is gone closed, and the pill comes back alone" {
+  let (m, _, t) = drive_node_setup(comma_app_state::DriveNodeStatus::NodeReady)
+  t.click(view::Role::Button, label=msg("drive_sync_on"))
+  t.run_for(400.0)
+  debug_assert(dg_drawn(t, msg("drive_sync_panel_title")) is Some(_), "the panel open")
+  dn_node(m, comma_app_state::DriveNodeStatus::NodeStarting)
+  t.run_for(400.0)
+  debug_assert(dg_drawn(t, msg("drive_sync_panel_title")) is None && dg_drawn(t, msg("drive_sync_on")) is None, "no pill, no panel while starting")
+  dn_node(m, comma_app_state::DriveNodeStatus::NodeReady)
+  t.run_for(600.0)
+  debug_assert(dg_drawn(t, msg("drive_sync_on")) is Some(_), "the pill again")
+  debug_assert(dg_drawn(t, msg("drive_sync_panel_title")) is None, "not reopened when ready")
+}
+
+test "System Files shows the node's state as any space does: its files kept under the bar, Try again restarting the node once" {
+  let (m, fx, t) = drive_node_setup(comma_app_state::DriveNodeStatus::NodeStarting)
+  t.tap_text(msg("drive_system_files_space"))
+  t.run_for(300.0)
+  dg_sys_feed(m, comma_app_state::SystemFilesFeed::{ ..comma_app_state::system_files_none, files: [dg_sys_row("/Instructions.md")] })
+  t.run_for(300.0)
+  debug_assert(dg_drawn(t, "Instructions.md") is Some(_), "its files kept")
+  debug_assert(dg_drawn(t, msg("drive_node_starting_description")) is Some(_) && dn_count(t, msg("drive_node_retry")) == 0, "the starting bar, no Try again")
+  dn_node(m, comma_app_state::DriveNodeStatus::NodeError("synch daemon start timed out"))
+  t.run_for(300.0)
+  debug_assert(dg_drawn(t, "Instructions.md") is Some(_) && dn_count(t, msg("drive_node_retry")) == 1, "its files and one Try again")
+  t.click(view::Role::Button, label=msg("drive_node_retry"))
+  t.run_for(300.0)
+  debug_assert(dn_retries(fx) == 1, "Try again restarts the node once: " + dn_retries(fx).to_string())
+}
+
+test "a Drive node held while this computer's data moves over is no failure here: no failure words, no Try again, no pill" {
+  for files in [false, true] {
+    let (m, _, t) = drive_node_setup(comma_app_state::DriveNodeStatus::NodeUnavailable("deferred:synch-held"), files~)
+    // (both held: the station's and Drive's)
+    m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::LocalHold("deferred:station-held", "deferred:synch-held", "1796900000000")))
+    t.run_for(400.0)
+    debug_assert(dn_count(t, msg("drive_node_retry")) == 0, "no Try again")
+    debug_assert(dg_drawn(t, msg("drive_node_error_title")) is None && dg_drawn(t, msg("drive_node_reason_other")) is None, "no failure words")
+    debug_assert(dg_drawn(t, msg("drive_sync_on")) is None, "no pill")
+    if files {
+      debug_assert(dg_drawn(t, "smoke-brief.md") is Some(_), "the list without a bar")
+    }
+  }
+}
+
+test "the station alone held (its connection files in the way) leaves Drive's node running: its own failure said, with one Try again" {
+  let (m, _, t) = drive_node_setup(comma_app_state::DriveNodeStatus::NodeError("synch daemon status timed out"), files=false)
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::LocalHold("deferred:quarantine", "", "1796900000000")))
+  t.run_for(400.0)
+  debug_assert(dn_count(t, msg("drive_node_retry")) == 1, "one Try again: " + dn_count(t, msg("drive_node_retry")).to_string())
+  debug_assert(dg_drawn(t, msg("drive_node_reason_timeout")) is Some(_), "why")
 }

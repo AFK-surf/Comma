@@ -205,6 +205,35 @@ defmodule Comma.MemberSourceConsents do
     |> Map.new()
   end
 
+  @doc """
+  The member's consent receipts updated at or after `since`, newest first.
+  Used by proactive screening to recognize provider security alerts triggered
+  by Comma's own recent OAuth connections.
+  """
+  def recent_receipts(workspace_id, user_id, since, limit \\ 20)
+
+  def recent_receipts(workspace_id, user_id, %DateTime{} = since, limit)
+      when is_binary(workspace_id) and is_binary(user_id) and is_integer(limit) and limit > 0 do
+    from(receipt in MemberSourceConsent,
+      where:
+        receipt.workspace_id == ^workspace_id and receipt.user_id == ^user_id and
+          receipt.updated_at >= ^since,
+      order_by: [desc: receipt.updated_at, asc: receipt.connection_id],
+      limit: ^limit
+    )
+    |> Repo.all()
+    |> Enum.map(fn receipt ->
+      %{
+        "toolkit" => receipt.toolkit,
+        "account" => label(receipt.provider_subject),
+        "connectedAt" => DateTime.to_iso8601(receipt.updated_at),
+        "updated_at" => receipt.updated_at
+      }
+    end)
+  end
+
+  def recent_receipts(_workspace_id, _user_id, _since, _limit), do: []
+
   @doc "Whether another member of `workspace_id` holds a consent receipt for `connection_id`."
   def other_member_consented?(workspace_id, user_id, connection_id)
       when is_binary(workspace_id) and is_binary(user_id) and is_binary(connection_id) do

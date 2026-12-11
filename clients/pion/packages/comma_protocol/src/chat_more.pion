@@ -9,6 +9,7 @@
 // - a Task together: its people (`collaborations.ts` add :297, remove :261, resend :346, answer :399, the roster
 //   `rosterSchema`), and sending one Message into one (`collaboration-forwards.ts`: targets :156, forward :196).
 
+import "url"
 import "json"
 
 // --- Chat files --------------------------------------------------------------------------------------------------------
@@ -298,15 +299,15 @@ pub let WEB_IMAGE_MAX : Int = 8388608
 // How many web pictures are read at once; the rest wait their turn.
 pub let WEB_IMAGE_CONCURRENCY : Int = 4
 
-// How long a web picture's read may take, and how many redirects it follows.
+// How long a web picture's read may take, all its hops together, and how many redirects it follows.
 pub let WEB_IMAGE_TIMEOUT_MS : Int64 = 30000L
 pub let WEB_IMAGE_REDIRECTS : Int = 3
 
 ///|
-/// The address a web picture is read from, or None where it may not be read: `https://` (`http://` only on the API's own
-/// origin `api_base`, the loopback stand-in a test or the dev channel runs), at most 2048 bytes, a host and no user in
+/// The address a web picture is read from, or None where it may not be read: `https://` only (no origin of Comma's own
+/// lends it its reach: the host checks every hop's host where it dials it), at most 2048 bytes, a host and no user in
 /// it, no space, quote, angle bracket or control character; its fragment dropped.
-pub fn web_image_address(url : String, api_base : String) -> Option[String] {
+pub fn web_image_address(url : String) -> Option[String] {
   let hash = url.index_of("#")
   let u = if hash >= 0 { url.slice(0, hash) } else { url }
   if u.length() == 0 || u.length() > 2048 {
@@ -320,8 +321,6 @@ pub fn web_image_address(url : String, api_base : String) -> Option[String] {
   }
   let rest = if u.starts_with("https://") {
     u.slice(8, u.length())
-  } else if u.starts_with("http://") && api_base.starts_with("http://") && (u == api_base || u.starts_with(api_base + "/")) {
-    u.slice(7, u.length())
   } else {
     return None
   }
@@ -341,25 +340,26 @@ pub fn web_image_address(url : String, api_base : String) -> Option[String] {
 }
 
 ///|
-/// Where a web picture's redirect `location` leads from `from`, or None where it may not be followed (not https, or
-/// not an address of its own).
-pub fn web_image_redirect(from : String, location : String, api_base : String) -> Option[String] {
+/// Where a web picture's redirect `location` leads from `from`, as a browser resolves it against the hop it came from
+/// (WHATWG URL, the Electron app's `new URL(location, url)`: absolute, scheme-relative, origin-relative, query-only and
+/// path-relative locations, dot segments normalized), or None where it may not be followed (not an address
+/// `web_image_address` lets be read). Its host is checked again where the next hop is dialed.
+pub fn web_image_redirect(from : String, location : String) -> Option[String] {
   let loc = location.trim(" ").to_string()
-  if loc.starts_with("https://") || loc.starts_with("http://") {
-    return web_image_address(loc, api_base)
+  match url::Url::parse(from) {
+    Ok(base) =>
+      match base.join(loc) {
+        Ok(u) => web_image_address(u.href())
+        Err(_) => None
+      }
+    Err(_) => None
   }
-  if loc.starts_with("/") && !loc.starts_with("//") {
-    // (on the same origin: the scheme and authority of `from`)
-    let scheme_end = from.index_of("://")
-    if scheme_end < 0 {
-      return None
-    }
-    let after = from.slice(scheme_end + 3, from.length())
-    let slash = after.index_of("/")
-    let origin = if slash >= 0 { from.slice(0, scheme_end + 3 + slash) } else { from }
-    return web_image_address(origin + loc, api_base)
-  }
-  None
+}
+
+///|
+/// Whether a web picture's answer `status` is a redirect it follows: 301, 302, 303, 307 and 308.
+pub fn web_image_redirect_status(status : Int) -> Bool {
+  status == 301 || status == 302 || status == 303 || status == 307 || status == 308
 }
 
 ///|

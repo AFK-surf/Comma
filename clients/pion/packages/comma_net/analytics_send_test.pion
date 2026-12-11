@@ -1,0 +1,60 @@
+// Usage analytics' sender's request (design v3.1 §6.3): only PostHog's capture path on an https host, a POST with
+// content-type alone, no query, no credential.
+
+test "analytics send: an https host's capture path, and nothing else" {
+  match analytics_target("https://ph.example.test/") {
+    Ok((o, path)) => {
+      debug_assert(path == "/i/v0/e/", "the capture path")
+      let req = analytics_request(o, path, "{\"event\":\"x\"}").unwrap_or("")
+      debug_assert(req.starts_with("POST /i/v0/e/ HTTP/1.1\r\n") && req.contains("content-type: application/json"), req)
+      for h in ["uthorization", "ookie", "eferer", "rigin:", "-comma", "-Comma"] {
+        debug_assert(!req.contains(h), "no credential, cookie, referrer or Comma header: " + req)
+      }
+    }
+    Err(e) => debug_assert(false, "https host: " + e)
+  }
+  debug_assert(analytics_target("http://ph.example.test") is Err(_), "not https")
+  debug_assert(analytics_target("https://ph.example.test/x") is Err(_), "a path")
+  debug_assert(analytics_target("https://ph.example.test?q=1") is Err(_), "a query")
+}
+
+
+fn queue_item(gen : Int, bytes : Int, at : Int64) -> AnalyticsItem {
+  let sb = StringBuilder::new()
+  for _ in 0..<bytes {
+    sb.write_string("x")
+  }
+  AnalyticsItem::{ gen, origin: Origin::{ scheme: "https", host: "ph.example.test", port: 443 }, request: sb.to_string(), queued_us: at }
+}
+
+test "analytics send: the waiting events bounded by count and bytes, the oldest dropped" {
+  let q = AnalyticsQueue::new()
+  let mut dropped = 0
+  for i in 0..<(ANALYTICS_QUEUE_MAX + 5) {
+    dropped = dropped + q.push(queue_item(0, 10, i.to_int64()))
+  }
+  debug_assert(q.length() == ANALYTICS_QUEUE_MAX && dropped == 5, "count: the oldest dropped")
+  match q.next(0L, 0) {
+    Some(it) => debug_assert(it.queued_us == 5L, "the oldest left is the sixth")
+    None => debug_assert(false, "one left")
+  }
+  let b = AnalyticsQueue::new()
+  let _ = b.push(queue_item(0, ANALYTICS_QUEUE_BYTES / 2, 1L))
+  let _ = b.push(queue_item(0, ANALYTICS_QUEUE_BYTES / 2, 2L))
+  debug_assert(b.length() == 2, "at the bound: both")
+  let n = b.push(queue_item(0, 1, 3L))
+  debug_assert(n == 1 && b.length() == 2, "past the bytes: the oldest dropped")
+  debug_assert(b.push(queue_item(0, ANALYTICS_QUEUE_BYTES + 1, 4L)) == 3 && b.length() == 0, "one bigger than the bound alone: dropped too")
+}
+
+test "analytics send: an older generation's or one waiting past an hour is never next" {
+  let q = AnalyticsQueue::new()
+  let _ = q.push(queue_item(0, 1, 0L))
+  let _ = q.push(queue_item(1, 1, 0L))
+  let _ = q.push(queue_item(1, 1, ANALYTICS_MAX_AGE_US))
+  match q.next(ANALYTICS_MAX_AGE_US + 1L, 1) {
+    Some(it) => debug_assert(it.gen == 1 && it.queued_us == ANALYTICS_MAX_AGE_US, "the old generation and the expired skipped")
+    None => debug_assert(false, "one fresh left")
+  }
+  debug_assert(q.next(ANALYTICS_MAX_AGE_US + 1L, 1) is None && q.length() == 0, "nothing left")
+}

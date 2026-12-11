@@ -96,6 +96,41 @@ defmodule BridgeForTeamsWeb.DashboardAPIGroupCoverageTest do
              data(member_conn, org, "/projects/#{visible.id}/overview")["group_coverage"]
   end
 
+  test "Feishu and Lark group names appear to authorized admins without leaking unauthorized swarms",
+       %{org: org, conn: owner_conn} do
+    key = :group_coverage_dashboard_names_since
+    since = SystemsRuntime.get_env(:salix_im, key)
+    SystemsRuntime.put_env(:salix_im, key, nil)
+    on_exit(fn -> SystemsRuntime.put_env(:salix_im, key, since) end)
+
+    visible = project(org, "Support")
+    hidden = project(org, "Executive")
+
+    lark = fixture_lark_suite_connect(org, visible, "lark")
+    feishu = fixture_lark_suite_connect(org, visible, "feishu")
+    secret = fixture_lark_suite_connect(org, hidden, "lark")
+
+    observe_lark_suite(lark, "oc_lark_visible", "Acme Support Group", "internal")
+    observe_lark_suite(feishu, "oc_feishu_visible", "Feishu Ops Group", "external")
+    observe_lark_suite(secret, "oc_lark_hidden", "Secret Board Room", "internal")
+
+    owner_items = data(owner_conn, org, "/group-coverage/chats")["items"]
+    owner_names = owner_items |> Enum.map(& &1["name"]) |> Enum.sort()
+    assert owner_names == ["Acme Support Group", "Feishu Ops Group", "Secret Board Room"]
+    refute Jason.encode!(owner_items) =~ "oc_"
+
+    swarm_admin = user_fixture()
+    {:ok, _} = Memberships.put_org_member(org.id, swarm_admin.id, "member")
+    {:ok, _} = Memberships.put_project_member(visible.id, swarm_admin.id, "admin")
+    swarm_admin_conn = log_in_user(build_conn(), swarm_admin)
+
+    scoped_items = data(swarm_admin_conn, org, "/group-coverage/chats")["items"]
+    scoped_names = scoped_items |> Enum.map(& &1["name"]) |> Enum.sort()
+    assert scoped_names == ["Acme Support Group", "Feishu Ops Group"]
+    refute Jason.encode!(scoped_items) =~ "Secret Board Room"
+    refute Jason.encode!(scoped_items) =~ "oc_"
+  end
+
   test "org owner and admin share one refresh cooldown and audit",
        %{org: org, user: owner, conn: owner_conn} do
     project = project(org, "Engineering")
@@ -247,6 +282,43 @@ defmodule BridgeForTeamsWeb.DashboardAPIGroupCoverageTest do
 
     assert {:ok, _} = CasRecord.create(Keys.ctl_im_connect(project.salix_group_id, id), record)
     record
+  end
+
+  defp fixture_lark_suite_connect(org, project, provider) do
+    id = Ids.new_connect_id()
+
+    record = %{
+      "tenant_id" => org.salix_tenant_id,
+      "group_id" => project.salix_group_id,
+      "connect_id" => id,
+      "provider" => provider,
+      "status" => "connected",
+      "connect_generation" => "current",
+      "app_id" => "cli_#{id}",
+      "tenant_key" => "tenant_fixture",
+      "member_scope" => "organization"
+    }
+
+    assert {:ok, _} = CasRecord.create(Keys.ctl_im_connect(project.salix_group_id, id), record)
+    record
+  end
+
+  defp observe_lark_suite(connect, id, name, boundary) do
+    {:ok, scope} = ChatPresence.cft_scope(connect)
+
+    assert :ok =
+             ChatPresence.observe(
+               scope,
+               %{
+                 "chat_id" => id,
+                 "dedupe_key" => "#{connect["provider"]}:#{connect["tenant_key"]}:#{id}",
+                 "dedupe_scope" => "provider_tenant",
+                 "name" => name,
+                 "observed_boundary" => boundary,
+                 "boundary_basis" => "platform_flag_org_connect"
+               },
+               SystemsClock.system_time(:microsecond)
+             )
   end
 
   defp observe(connect, id, name, boundary) do

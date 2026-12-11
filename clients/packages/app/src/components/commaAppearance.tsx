@@ -55,12 +55,6 @@ const legacyThemeAliases = {
   ink: "dark",
 } as const;
 
-export const commaFontSizeScale = {
-  small: 0.9,
-  default: 1,
-  large: 1.1,
-} as const satisfies Record<CommaFontSizePreference, number>;
-
 /**
  * How much of the macOS window material shows through the window color, as a
  * percentage. Only the element that tints the window holds it, and it is

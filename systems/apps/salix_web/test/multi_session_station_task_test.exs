@@ -175,10 +175,7 @@ defmodule SalixWeb.MultiSessionStationTaskTest do
 
   test "capability gate returns :station_outdated before any RPC when multi_session_tasks is absent",
        ctx do
-    SystemsRuntime.put_env(:salix_web, :station_tasks,
-      connector: FakeConnector,
-      conversations: FakeConversations
-    )
+    fake_station_tasks()
 
     register_device(ctx, "run_old", %{"tasks" => 2})
 
@@ -258,10 +255,7 @@ defmodule SalixWeb.MultiSessionStationTaskTest do
         messages: []
       )
 
-    SystemsRuntime.put_env(:salix_web, :station_tasks,
-      connector: FakeConnector,
-      conversations: FakeConversations
-    )
+    fake_station_tasks()
 
     register_device(ctx, "run_1", %{"tasks" => 2, "multi_session_tasks" => true})
 
@@ -410,10 +404,7 @@ defmodule SalixWeb.MultiSessionStationTaskTest do
         ]
       )
 
-    SystemsRuntime.put_env(:salix_web, :station_tasks,
-      connector: FakeConnector,
-      conversations: FakeConversations
-    )
+    fake_station_tasks()
 
     :ok =
       StationTaskSessions.join(%{
@@ -472,29 +463,20 @@ defmodule SalixWeb.MultiSessionStationTaskTest do
   test "CodingSandboxes.usage_part and monotonic remember/4 preserve usage across single-slot view, replacement, and partial data",
        ctx do
     {:ok, _} =
-      SalixStore.CodingSandboxes.create(%{
-        tenant_id: ctx.tenant,
-        group_id: ctx.group,
-        conversation_id: ctx.conv,
-        workspace: "ws_1",
-        repo: nil,
-        agent_id: ctx.agent,
-        start: %{"requester" => "u1"},
-        starts: [
-          %{
-            "slot" => "lead",
-            "is_primary" => true,
-            "agent_id" => ctx.agent,
-            "start" => %{"slot" => "lead"}
-          },
-          %{
-            "slot" => "reviewer",
-            "is_primary" => false,
-            "agent_id" => ctx.agent,
-            "start" => %{"slot" => "reviewer"}
-          }
-        ]
-      })
+      create_sandbox(ctx, ctx.conv, "ws_1", [
+        %{
+          "slot" => "lead",
+          "is_primary" => true,
+          "agent_id" => ctx.agent,
+          "start" => %{"slot" => "lead"}
+        },
+        %{
+          "slot" => "reviewer",
+          "is_primary" => false,
+          "agent_id" => ctx.agent,
+          "start" => %{"slot" => "reviewer"}
+        }
+      ])
 
     t0 = SystemsClock.utc_now()
 
@@ -728,23 +710,14 @@ defmodule SalixWeb.MultiSessionStationTaskTest do
   test "R1 regressions: CodingSandboxes.add_session_start on ready sandbox does not destroy healthy sandbox on refusal",
        ctx do
     {:ok, w} =
-      SalixStore.CodingSandboxes.create(%{
-        tenant_id: ctx.tenant,
-        group_id: ctx.group,
-        conversation_id: ctx.conv,
-        workspace: "ws_1",
-        repo: nil,
-        agent_id: ctx.agent,
-        start: %{"requester" => "u1"},
-        starts: [
-          %{
-            "slot" => "lead",
-            "is_primary" => true,
-            "agent_id" => ctx.agent,
-            "start" => %{"slot" => "lead"}
-          }
-        ]
-      })
+      create_sandbox(ctx, ctx.conv, "ws_1", [
+        %{
+          "slot" => "lead",
+          "is_primary" => true,
+          "agent_id" => ctx.agent,
+          "start" => %{"slot" => "lead"}
+        }
+      ])
 
     sbx_device = w.spec["device_id"]
     ctx_sbx = %{ctx | device: sbx_device}
@@ -806,10 +779,7 @@ defmodule SalixWeb.MultiSessionStationTaskTest do
         ]
       )
 
-    SystemsRuntime.put_env(:salix_web, :station_tasks,
-      connector: FakeConnector,
-      conversations: FakeConversations
-    )
+    fake_station_tasks()
 
     register_device(ctx, "partial_join", %{"tasks" => 2, "multi_session_tasks" => true})
 
@@ -874,10 +844,7 @@ defmodule SalixWeb.MultiSessionStationTaskTest do
         messages: []
       )
 
-    SystemsRuntime.put_env(:salix_web, :station_tasks,
-      connector: FakeConnector,
-      conversations: FakeConversations
-    )
+    fake_station_tasks()
 
     register_device(ctx, "resume_vm", %{"tasks" => 2, "multi_session_tasks" => true})
 
@@ -967,38 +934,9 @@ defmodule SalixWeb.MultiSessionStationTaskTest do
         "created_at" => now,
         "updated_at" => now,
         "participants" => [
-          %{
-            "actor_type" => "agent",
-            "agent_id" => router,
-            "role_label" => "router",
-            "state" => "active",
-            "payload" => %{"session_id" => Ids.new_session_id()},
-            "notification_filter" => %{"messages" => "all", "statuses" => "all"},
-            "joined_at" => now,
-            "updated_at" => now
-          },
-          %{
-            "actor_type" => "agent",
-            "agent_id" => ctx.agent,
-            "role_label" => "worker",
-            "target_key" => nil,
-            "state" => "active",
-            "payload" => %{"session_id" => Ids.new_session_id()},
-            "notification_filter" => %{"messages" => "none", "statuses" => "none"},
-            "joined_at" => now,
-            "updated_at" => now
-          },
-          %{
-            "actor_type" => "agent",
-            "agent_id" => ctx.agent,
-            "role_label" => "worker",
-            "target_key" => "reviewer",
-            "state" => "active",
-            "payload" => %{"session_id" => Ids.new_session_id()},
-            "notification_filter" => %{"messages" => "none", "statuses" => "none"},
-            "joined_at" => now,
-            "updated_at" => now
-          }
+          agent_participant(router, "router", :omit, "all", now),
+          agent_participant(ctx.agent, "worker", nil, "none", now),
+          agent_participant(ctx.agent, "worker", "reviewer", "none", now)
         ]
       },
       "worker_agent_id" => ctx.agent
@@ -1142,38 +1080,9 @@ defmodule SalixWeb.MultiSessionStationTaskTest do
         "created_at" => now,
         "updated_at" => now,
         "participants" => [
-          %{
-            "actor_type" => "agent",
-            "agent_id" => router,
-            "role_label" => "router",
-            "state" => "active",
-            "payload" => %{"session_id" => Ids.new_session_id()},
-            "notification_filter" => %{"messages" => "all", "statuses" => "all"},
-            "joined_at" => now,
-            "updated_at" => now
-          },
-          %{
-            "actor_type" => "agent",
-            "agent_id" => ctx.agent,
-            "role_label" => "worker",
-            "target_key" => nil,
-            "state" => "active",
-            "payload" => %{"session_id" => Ids.new_session_id()},
-            "notification_filter" => %{"messages" => "none", "statuses" => "none"},
-            "joined_at" => now,
-            "updated_at" => now
-          },
-          %{
-            "actor_type" => "agent",
-            "agent_id" => ctx.agent,
-            "role_label" => "worker",
-            "target_key" => "reviewer",
-            "state" => "active",
-            "payload" => %{"session_id" => Ids.new_session_id()},
-            "notification_filter" => %{"messages" => "none", "statuses" => "none"},
-            "joined_at" => now,
-            "updated_at" => now
-          }
+          agent_participant(router, "router", :omit, "all", now),
+          agent_participant(ctx.agent, "worker", nil, "none", now),
+          agent_participant(ctx.agent, "worker", "reviewer", "none", now)
         ]
       },
       "worker_agent_id" => ctx.agent
@@ -1268,38 +1177,9 @@ defmodule SalixWeb.MultiSessionStationTaskTest do
         "created_at" => now,
         "updated_at" => now,
         "participants" => [
-          %{
-            "actor_type" => "agent",
-            "agent_id" => router,
-            "role_label" => "router",
-            "state" => "active",
-            "payload" => %{"session_id" => Ids.new_session_id()},
-            "notification_filter" => %{"messages" => "all", "statuses" => "all"},
-            "joined_at" => now,
-            "updated_at" => now
-          },
-          %{
-            "actor_type" => "agent",
-            "agent_id" => ctx.agent,
-            "role_label" => "worker",
-            "target_key" => nil,
-            "state" => "active",
-            "payload" => %{"session_id" => Ids.new_session_id()},
-            "notification_filter" => %{"messages" => "none", "statuses" => "none"},
-            "joined_at" => now,
-            "updated_at" => now
-          },
-          %{
-            "actor_type" => "agent",
-            "agent_id" => ctx.agent,
-            "role_label" => "worker",
-            "target_key" => "reviewer",
-            "state" => "active",
-            "payload" => %{"session_id" => Ids.new_session_id()},
-            "notification_filter" => %{"messages" => "none", "statuses" => "none"},
-            "joined_at" => now,
-            "updated_at" => now
-          }
+          agent_participant(router, "router", :omit, "all", now),
+          agent_participant(ctx.agent, "worker", nil, "none", now),
+          agent_participant(ctx.agent, "worker", "reviewer", "none", now)
         ]
       },
       "worker_agent_id" => ctx.agent
@@ -1405,23 +1285,14 @@ defmodule SalixWeb.MultiSessionStationTaskTest do
        ctx do
     # Item 13: Out-of-order usage merge (t0: A=10 -> t1: B=5 -> t0(late): A=10 => total 15, by_slot stays B!)
     {:ok, _} =
-      SalixStore.CodingSandboxes.create(%{
-        tenant_id: ctx.tenant,
-        group_id: ctx.group,
-        conversation_id: ctx.conv,
-        workspace: "ws_ooo",
-        repo: nil,
-        agent_id: ctx.agent,
-        start: %{"requester" => "u1"},
-        starts: [
-          %{
-            "slot" => "reviewer",
-            "is_primary" => false,
-            "agent_id" => ctx.agent,
-            "start" => %{"slot" => "reviewer"}
-          }
-        ]
-      })
+      create_sandbox(ctx, ctx.conv, "ws_ooo", [
+        %{
+          "slot" => "reviewer",
+          "is_primary" => false,
+          "agent_id" => ctx.agent,
+          "start" => %{"slot" => "reviewer"}
+        }
+      ])
 
     t0 = SystemsClock.utc_now()
     t1 = DateTime.add(t0, 5, :second)
@@ -1467,10 +1338,7 @@ defmodule SalixWeb.MultiSessionStationTaskTest do
     assert kept_ooo["by_slot"]["reviewer"]["session"] == "ses_B"
 
     # Item 16: ask_invite rejects missing/mismatched slot echo on multi_session/join
-    SystemsRuntime.put_env(:salix_web, :station_tasks,
-      connector: FakeConnector,
-      conversations: FakeConversations
-    )
+    fake_station_tasks()
 
     register_device(ctx, "slot_echo", %{"tasks" => 2, "multi_session_tasks" => true})
 
@@ -1668,38 +1536,9 @@ defmodule SalixWeb.MultiSessionStationTaskTest do
         "created_at" => now,
         "updated_at" => now,
         "participants" => [
-          %{
-            "actor_type" => "agent",
-            "agent_id" => router,
-            "role_label" => "router",
-            "state" => "active",
-            "payload" => %{"session_id" => Ids.new_session_id()},
-            "notification_filter" => %{"messages" => "all", "statuses" => "all"},
-            "joined_at" => now,
-            "updated_at" => now
-          },
-          %{
-            "actor_type" => "agent",
-            "agent_id" => ctx.agent,
-            "role_label" => "worker",
-            "target_key" => nil,
-            "state" => "active",
-            "payload" => %{"session_id" => Ids.new_session_id()},
-            "notification_filter" => %{"messages" => "none", "statuses" => "none"},
-            "joined_at" => now,
-            "updated_at" => now
-          },
-          %{
-            "actor_type" => "agent",
-            "agent_id" => ctx.agent,
-            "role_label" => "worker",
-            "target_key" => "reviewer",
-            "state" => "active",
-            "payload" => %{"session_id" => Ids.new_session_id()},
-            "notification_filter" => %{"messages" => "none", "statuses" => "none"},
-            "joined_at" => now,
-            "updated_at" => now
-          }
+          agent_participant(router, "router", :omit, "all", now),
+          agent_participant(ctx.agent, "worker", nil, "none", now),
+          agent_participant(ctx.agent, "worker", "reviewer", "none", now)
         ]
       },
       "worker_agent_id" => ctx.agent
@@ -1818,23 +1657,14 @@ defmodule SalixWeb.MultiSessionStationTaskTest do
 
     # R2-10: Flat single-session usage (12) -> partial multi-session sample (lead unreadable, rev=2) MUST NOT shrink below 12!
     {:ok, _} =
-      SalixStore.CodingSandboxes.create(%{
-        tenant_id: ctx.tenant,
-        group_id: ctx.group,
-        conversation_id: ctx.conv,
-        workspace: "ws_floor",
-        repo: nil,
-        agent_id: ctx.agent,
-        start: %{"requester" => "u1"},
-        starts: [
-          %{
-            "slot" => "lead",
-            "is_primary" => true,
-            "agent_id" => ctx.agent,
-            "start" => %{"slot" => "lead"}
-          }
-        ]
-      })
+      create_sandbox(ctx, ctx.conv, "ws_floor", [
+        %{
+          "slot" => "lead",
+          "is_primary" => true,
+          "agent_id" => ctx.agent,
+          "start" => %{"slot" => "lead"}
+        }
+      ])
 
     t0 = SystemsClock.utc_now()
     flat = %{"modelCalls" => 1, "inputTokens" => 12, "cachedTokens" => 0, "outputTokens" => 4}
@@ -1914,10 +1744,7 @@ defmodule SalixWeb.MultiSessionStationTaskTest do
         ]
       )
 
-    SystemsRuntime.put_env(:salix_web, :station_tasks,
-      connector: FakeConnector,
-      conversations: FakeConversations
-    )
+    fake_station_tasks()
 
     run_id = register_device(ctx, "r2_checks", %{"tasks" => 2, "multi_session_tasks" => true})
 
@@ -2015,16 +1842,7 @@ defmodule SalixWeb.MultiSessionStationTaskTest do
        ctx do
     # R3-C3: Flat single-session 12 -> partial multi-session (lead unreadable, reviewer 2) totals 14 (not 12)!
     {:ok, _} =
-      SalixStore.CodingSandboxes.create(%{
-        tenant_id: ctx.tenant,
-        group_id: ctx.group,
-        conversation_id: ctx.conv,
-        workspace: "ws_r3_c3",
-        repo: nil,
-        agent_id: ctx.agent,
-        start: %{"requester" => "u1"},
-        starts: []
-      })
+      create_sandbox(ctx, ctx.conv, "ws_r3_c3", [])
 
     t0 = SystemsClock.utc_now()
     t1 = DateTime.add(t0, 5, :second)
@@ -2099,10 +1917,7 @@ defmodule SalixWeb.MultiSessionStationTaskTest do
         ]
       )
 
-    SystemsRuntime.put_env(:salix_web, :station_tasks,
-      connector: FakeConnector,
-      conversations: FakeConversations
-    )
+    fake_station_tasks()
 
     run_id = register_device(ctx, "r3_a1_single", %{"tasks" => 2, "multi_session_tasks" => true})
 
@@ -2152,38 +1967,9 @@ defmodule SalixWeb.MultiSessionStationTaskTest do
         "created_at" => now,
         "updated_at" => now,
         "participants" => [
-          %{
-            "actor_type" => "agent",
-            "agent_id" => router,
-            "role_label" => "router",
-            "state" => "active",
-            "payload" => %{"session_id" => Ids.new_session_id()},
-            "notification_filter" => %{"messages" => "all", "statuses" => "all"},
-            "joined_at" => now,
-            "updated_at" => now
-          },
-          %{
-            "actor_type" => "agent",
-            "agent_id" => ctx.agent,
-            "role_label" => "worker",
-            "target_key" => nil,
-            "state" => "active",
-            "payload" => %{"session_id" => Ids.new_session_id()},
-            "notification_filter" => %{"messages" => "none", "statuses" => "none"},
-            "joined_at" => now,
-            "updated_at" => now
-          },
-          %{
-            "actor_type" => "agent",
-            "agent_id" => ctx.agent,
-            "role_label" => "worker",
-            "target_key" => "reviewer",
-            "state" => "active",
-            "payload" => %{"session_id" => Ids.new_session_id()},
-            "notification_filter" => %{"messages" => "none", "statuses" => "none"},
-            "joined_at" => now,
-            "updated_at" => now
-          }
+          agent_participant(router, "router", :omit, "all", now),
+          agent_participant(ctx.agent, "worker", nil, "none", now),
+          agent_participant(ctx.agent, "worker", "reviewer", "none", now)
         ]
       },
       "worker_agent_id" => ctx.agent
@@ -2297,10 +2083,7 @@ defmodule SalixWeb.MultiSessionStationTaskTest do
         ]
       )
 
-    SystemsRuntime.put_env(:salix_web, :station_tasks,
-      connector: FakeConnector,
-      conversations: FakeConversations
-    )
+    fake_station_tasks()
 
     run_a = register_device(ctx, "r4_run_a", %{"tasks" => 2, "multi_session_tasks" => true})
 
@@ -2363,16 +2146,7 @@ defmodule SalixWeb.MultiSessionStationTaskTest do
     conv_cap = Ids.new_conversation_id()
 
     {:ok, _} =
-      SalixStore.CodingSandboxes.create(%{
-        tenant_id: ctx.tenant,
-        group_id: ctx.group,
-        conversation_id: conv_cap,
-        workspace: "ws_cap",
-        repo: nil,
-        agent_id: ctx.agent,
-        start: %{"requester" => "u1"},
-        starts: []
-      })
+      create_sandbox(ctx, conv_cap, "ws_cap", [])
 
     t0 = SystemsClock.utc_now()
     t1 = DateTime.add(t0, 5, :second)
@@ -2456,38 +2230,9 @@ defmodule SalixWeb.MultiSessionStationTaskTest do
         "created_at" => now,
         "updated_at" => now,
         "participants" => [
-          %{
-            "actor_type" => "agent",
-            "agent_id" => router,
-            "role_label" => "router",
-            "state" => "active",
-            "payload" => %{"session_id" => Ids.new_session_id()},
-            "notification_filter" => %{"messages" => "all", "statuses" => "all"},
-            "joined_at" => now,
-            "updated_at" => now
-          },
-          %{
-            "actor_type" => "agent",
-            "agent_id" => ctx.agent,
-            "role_label" => "worker",
-            "target_key" => nil,
-            "state" => "active",
-            "payload" => %{"session_id" => Ids.new_session_id()},
-            "notification_filter" => %{"messages" => "none", "statuses" => "none"},
-            "joined_at" => now,
-            "updated_at" => now
-          },
-          %{
-            "actor_type" => "agent",
-            "agent_id" => ctx.agent,
-            "role_label" => "worker",
-            "target_key" => "reviewer",
-            "state" => "active",
-            "payload" => %{"session_id" => Ids.new_session_id()},
-            "notification_filter" => %{"messages" => "none", "statuses" => "none"},
-            "joined_at" => now,
-            "updated_at" => now
-          }
+          agent_participant(router, "router", :omit, "all", now),
+          agent_participant(ctx.agent, "worker", nil, "none", now),
+          agent_participant(ctx.agent, "worker", "reviewer", "none", now)
         ]
       },
       "worker_agent_id" => ctx.agent
@@ -2617,10 +2362,7 @@ defmodule SalixWeb.MultiSessionStationTaskTest do
         ]
       )
 
-    SystemsRuntime.put_env(:salix_web, :station_tasks,
-      connector: FakeConnector,
-      conversations: FakeConversations
-    )
+    fake_station_tasks()
 
     run_b_live =
       register_device(ctx, "r5_rebind_b", %{"tasks" => 2, "multi_session_tasks" => true})
@@ -2760,10 +2502,7 @@ defmodule SalixWeb.MultiSessionStationTaskTest do
         ]
       )
 
-    SystemsRuntime.put_env(:salix_web, :station_tasks,
-      connector: FakeConnector,
-      conversations: FakeConversations
-    )
+    fake_station_tasks()
 
     for {case_tag, rev_run_id} <- [{:before_hello, run_b_live}, {:after_hello, "run_old_a"}] do
       conv_case = "#{conv_p1}_#{case_tag}"
@@ -3044,28 +2783,8 @@ defmodule SalixWeb.MultiSessionStationTaskTest do
         "updated_at" => now_p3,
         "metadata" => %{"runs_on" => %{"kind" => "device", "device_id" => ctx.device}},
         "participants" => [
-          %{
-            "actor_type" => "agent",
-            "agent_id" => ctx.agent,
-            "role_label" => "worker",
-            "target_key" => nil,
-            "state" => "active",
-            "payload" => %{"session_id" => Ids.new_session_id()},
-            "notification_filter" => %{"messages" => "none", "statuses" => "none"},
-            "joined_at" => now_p3,
-            "updated_at" => now_p3
-          },
-          %{
-            "actor_type" => "agent",
-            "agent_id" => ctx.agent,
-            "role_label" => "worker",
-            "target_key" => "reviewer",
-            "state" => "active",
-            "payload" => %{"session_id" => Ids.new_session_id()},
-            "notification_filter" => %{"messages" => "none", "statuses" => "none"},
-            "joined_at" => now_p3,
-            "updated_at" => now_p3
-          }
+          agent_participant(ctx.agent, "worker", nil, "none", now_p3),
+          agent_participant(ctx.agent, "worker", "reviewer", "none", now_p3)
         ]
       }
     }
@@ -3137,10 +2856,7 @@ defmodule SalixWeb.MultiSessionStationTaskTest do
     )
 
     on_exit(fn ->
-      SystemsRuntime.put_env(:salix_web, :station_tasks,
-        connector: FakeConnector,
-        conversations: FakeConversations
-      )
+      fake_station_tasks()
     end)
 
     FakeConnector.on("task.invite", fn _ -> {:error, "refused by policy"} end)
@@ -3207,10 +2923,7 @@ defmodule SalixWeb.MultiSessionStationTaskTest do
         ]
       )
 
-    SystemsRuntime.put_env(:salix_web, :station_tasks,
-      connector: FakeConnector,
-      conversations: FakeConversations
-    )
+    fake_station_tasks()
 
     # ── R8 P0-1: Multi-session task.put ACK WITHOUT present_slots (even with matching run_id)
     #            must call task.status {all: true} and NEVER advance absent reviewer's sent! ──
@@ -3370,10 +3083,7 @@ defmodule SalixWeb.MultiSessionStationTaskTest do
         ]
       )
 
-    SystemsRuntime.put_env(:salix_web, :station_tasks,
-      connector: FakeConnector,
-      conversations: FakeConversations
-    )
+    fake_station_tasks()
 
     # ── R8 P1-4: Deterministic SystemsClock wakeup retries backed-off secondary with NO new message / reconnect ──
     conv_wake = Ids.new_conversation_id()
@@ -3588,10 +3298,7 @@ defmodule SalixWeb.MultiSessionStationTaskTest do
         ]
       )
 
-    SystemsRuntime.put_env(:salix_web, :station_tasks,
-      connector: FakeConnector,
-      conversations: FakeConversations
-    )
+    fake_station_tasks()
 
     conv_leg = Ids.new_conversation_id()
 
@@ -3656,28 +3363,8 @@ defmodule SalixWeb.MultiSessionStationTaskTest do
         "updated_at" => now_tok,
         "metadata" => %{"runs_on" => %{"kind" => "device", "device_id" => ctx.device}},
         "participants" => [
-          %{
-            "actor_type" => "agent",
-            "agent_id" => ctx.agent,
-            "role_label" => "worker",
-            "target_key" => nil,
-            "state" => "active",
-            "payload" => %{"session_id" => Ids.new_session_id()},
-            "notification_filter" => %{"messages" => "none", "statuses" => "none"},
-            "joined_at" => now_tok,
-            "updated_at" => now_tok
-          },
-          %{
-            "actor_type" => "agent",
-            "agent_id" => ctx.agent,
-            "role_label" => "worker",
-            "target_key" => "reviewer",
-            "state" => "active",
-            "payload" => %{"session_id" => Ids.new_session_id()},
-            "notification_filter" => %{"messages" => "none", "statuses" => "none"},
-            "joined_at" => now_tok,
-            "updated_at" => now_tok
-          }
+          agent_participant(ctx.agent, "worker", nil, "none", now_tok),
+          agent_participant(ctx.agent, "worker", "reviewer", "none", now_tok)
         ]
       }
     }
@@ -3846,10 +3533,7 @@ defmodule SalixWeb.MultiSessionStationTaskTest do
         ]
       )
 
-    SystemsRuntime.put_env(:salix_web, :station_tasks,
-      connector: FakeConnector,
-      conversations: FakeConversations
-    )
+    fake_station_tasks()
 
     conv_leg = Ids.new_conversation_id()
 
@@ -3902,28 +3586,8 @@ defmodule SalixWeb.MultiSessionStationTaskTest do
         "updated_at" => now_dup,
         "metadata" => %{"runs_on" => %{"kind" => "device", "device_id" => ctx.device}},
         "participants" => [
-          %{
-            "actor_type" => "agent",
-            "agent_id" => ctx.agent,
-            "role_label" => "worker",
-            "target_key" => nil,
-            "state" => "active",
-            "payload" => %{"session_id" => Ids.new_session_id()},
-            "notification_filter" => %{"messages" => "none", "statuses" => "none"},
-            "joined_at" => now_dup,
-            "updated_at" => now_dup
-          },
-          %{
-            "actor_type" => "agent",
-            "agent_id" => ctx.agent,
-            "role_label" => "worker",
-            "target_key" => "reviewer",
-            "state" => "active",
-            "payload" => %{"session_id" => Ids.new_session_id()},
-            "notification_filter" => %{"messages" => "none", "statuses" => "none"},
-            "joined_at" => now_dup,
-            "updated_at" => now_dup
-          }
+          agent_participant(ctx.agent, "worker", nil, "none", now_dup),
+          agent_participant(ctx.agent, "worker", "reviewer", "none", now_dup)
         ]
       }
     }
@@ -4089,29 +3753,15 @@ defmodule SalixWeb.MultiSessionStationTaskTest do
     conv_sbx = Ids.new_conversation_id()
 
     {:ok, w} =
-      SalixStore.CodingSandboxes.create(%{
-        tenant_id: ctx.tenant,
-        group_id: ctx.group,
-        conversation_id: conv_sbx,
-        workspace: "ws_r10",
-        repo: nil,
-        agent_id: ctx.agent,
-        start: %{"requester" => "u1"},
-        starts: [
-          %{
-            "slot" => "lead",
-            "is_primary" => true,
-            "agent_id" => ctx.agent,
-            "start" => %{"slot" => "lead", "is_primary" => true}
-          },
-          %{
-            "slot" => "reviewer",
-            "is_primary" => false,
-            "agent_id" => ctx.agent,
-            "start" => %{"slot" => "reviewer", "is_primary" => false}
-          }
-        ]
-      })
+      create_sandbox(ctx, conv_sbx, "ws_r10", [
+        lead_start(ctx),
+        %{
+          "slot" => "reviewer",
+          "is_primary" => false,
+          "agent_id" => ctx.agent,
+          "start" => %{"slot" => "reviewer", "is_primary" => false}
+        }
+      ])
 
     sbx_device = w.spec["device_id"]
     sbx_transport = SalixStore.CodingSandboxes.transport_id(conv_sbx)
@@ -4232,10 +3882,7 @@ defmodule SalixWeb.MultiSessionStationTaskTest do
         ]
       )
 
-    SystemsRuntime.put_env(:salix_web, :station_tasks,
-      connector: FakeConnector,
-      conversations: FakeConversations
-    )
+    fake_station_tasks()
 
     conv_single = Ids.new_conversation_id()
 
@@ -4371,28 +4018,8 @@ defmodule SalixWeb.MultiSessionStationTaskTest do
         "updated_at" => now_cas,
         "metadata" => %{"runs_on" => %{"kind" => "device", "device_id" => ctx.device}},
         "participants" => [
-          %{
-            "actor_type" => "agent",
-            "agent_id" => ctx.agent,
-            "role_label" => "worker",
-            "target_key" => nil,
-            "state" => "active",
-            "payload" => %{"session_id" => Ids.new_session_id()},
-            "notification_filter" => %{"messages" => "none", "statuses" => "none"},
-            "joined_at" => now_cas,
-            "updated_at" => now_cas
-          },
-          %{
-            "actor_type" => "agent",
-            "agent_id" => ctx.agent,
-            "role_label" => "worker",
-            "target_key" => "reviewer",
-            "state" => "active",
-            "payload" => %{"session_id" => Ids.new_session_id()},
-            "notification_filter" => %{"messages" => "none", "statuses" => "none"},
-            "joined_at" => now_cas,
-            "updated_at" => now_cas
-          }
+          agent_participant(ctx.agent, "worker", nil, "none", now_cas),
+          agent_participant(ctx.agent, "worker", "reviewer", "none", now_cas)
         ]
       }
     }
@@ -4554,29 +4181,15 @@ defmodule SalixWeb.MultiSessionStationTaskTest do
     conv_rp = Ids.new_conversation_id()
 
     {:ok, w_rp} =
-      SalixStore.CodingSandboxes.create(%{
-        tenant_id: ctx.tenant,
-        group_id: ctx.group,
-        conversation_id: conv_rp,
-        workspace: "ws_r11_rp",
-        repo: nil,
-        agent_id: ctx.agent,
-        start: %{"requester" => "u1"},
-        starts: [
-          %{
-            "slot" => "lead",
-            "is_primary" => true,
-            "agent_id" => ctx.agent,
-            "start" => %{"slot" => "lead", "is_primary" => true}
-          },
-          %{
-            "slot" => "qa",
-            "is_primary" => false,
-            "agent_id" => ctx.agent,
-            "start" => %{"slot" => "qa", "is_primary" => false}
-          }
-        ]
-      })
+      create_sandbox(ctx, conv_rp, "ws_r11_rp", [
+        lead_start(ctx),
+        %{
+          "slot" => "qa",
+          "is_primary" => false,
+          "agent_id" => ctx.agent,
+          "start" => %{"slot" => "qa", "is_primary" => false}
+        }
+      ])
 
     rp_device = w_rp.spec["device_id"]
     rp_transport = SalixStore.CodingSandboxes.transport_id(conv_rp)
@@ -4690,10 +4303,7 @@ defmodule SalixWeb.MultiSessionStationTaskTest do
         ]
       )
 
-    SystemsRuntime.put_env(:salix_web, :station_tasks,
-      connector: FakeConnector,
-      conversations: FakeConversations
-    )
+    fake_station_tasks()
 
     conv_vis = Ids.new_conversation_id()
 
@@ -4754,28 +4364,8 @@ defmodule SalixWeb.MultiSessionStationTaskTest do
         "updated_at" => now_rb,
         "metadata" => %{"runs_on" => %{"kind" => "device", "device_id" => ctx.device}},
         "participants" => [
-          %{
-            "actor_type" => "agent",
-            "agent_id" => ctx.agent,
-            "role_label" => "worker",
-            "target_key" => nil,
-            "state" => "active",
-            "payload" => %{"session_id" => Ids.new_session_id()},
-            "notification_filter" => %{"messages" => "none", "statuses" => "none"},
-            "joined_at" => now_rb,
-            "updated_at" => now_rb
-          },
-          %{
-            "actor_type" => "agent",
-            "agent_id" => ctx.agent,
-            "role_label" => "worker",
-            "target_key" => "reviewer",
-            "state" => "active",
-            "payload" => %{"session_id" => Ids.new_session_id()},
-            "notification_filter" => %{"messages" => "none", "statuses" => "none"},
-            "joined_at" => now_rb,
-            "updated_at" => now_rb
-          }
+          agent_participant(ctx.agent, "worker", nil, "none", now_rb),
+          agent_participant(ctx.agent, "worker", "reviewer", "none", now_rb)
         ]
       }
     }
@@ -4844,29 +4434,15 @@ defmodule SalixWeb.MultiSessionStationTaskTest do
     conv_p12 = Ids.new_conversation_id()
 
     {:ok, w_p12} =
-      SalixStore.CodingSandboxes.create(%{
-        tenant_id: ctx.tenant,
-        group_id: ctx.group,
-        conversation_id: conv_p12,
-        workspace: "ws_r12_p12",
-        repo: nil,
-        agent_id: ctx.agent,
-        start: %{"requester" => "u1"},
-        starts: [
-          %{
-            "slot" => "lead",
-            "is_primary" => true,
-            "agent_id" => ctx.agent,
-            "start" => %{"slot" => "lead", "is_primary" => true}
-          },
-          %{
-            "slot" => "reviewer",
-            "is_primary" => false,
-            "agent_id" => ctx.agent,
-            "start" => %{"slot" => "reviewer", "is_primary" => false}
-          }
-        ]
-      })
+      create_sandbox(ctx, conv_p12, "ws_r12_p12", [
+        lead_start(ctx),
+        %{
+          "slot" => "reviewer",
+          "is_primary" => false,
+          "agent_id" => ctx.agent,
+          "start" => %{"slot" => "reviewer", "is_primary" => false}
+        }
+      ])
 
     p12_dev = w_p12.spec["device_id"]
     p12_tr = SalixStore.CodingSandboxes.transport_id(conv_p12)
@@ -4930,34 +4506,20 @@ defmodule SalixWeb.MultiSessionStationTaskTest do
     conv_p13 = Ids.new_conversation_id()
 
     {:ok, w_p13} =
-      SalixStore.CodingSandboxes.create(%{
-        tenant_id: ctx.tenant,
-        group_id: ctx.group,
-        conversation_id: conv_p13,
-        workspace: "ws_r12_p13",
-        repo: nil,
-        agent_id: ctx.agent,
-        start: %{"requester" => "u1"},
-        starts: [
-          %{
-            "slot" => "lead",
-            "is_primary" => true,
-            "agent_id" => ctx.agent,
-            "start" => %{"slot" => "lead", "is_primary" => true}
-          },
-          %{
+      create_sandbox(ctx, conv_p13, "ws_r12_p13", [
+        lead_start(ctx),
+        %{
+          "slot" => "reviewer",
+          "is_primary" => false,
+          "agent_id" => ctx.agent,
+          "participant_id" => "ptp_old_rev",
+          "start" => %{
             "slot" => "reviewer",
             "is_primary" => false,
-            "agent_id" => ctx.agent,
-            "participant_id" => "ptp_old_rev",
-            "start" => %{
-              "slot" => "reviewer",
-              "is_primary" => false,
-              "participant_id" => "ptp_old_rev"
-            }
+            "participant_id" => "ptp_old_rev"
           }
-        ]
-      })
+        }
+      ])
 
     p13_dev = w_p13.spec["device_id"]
     p13_tr = SalixStore.CodingSandboxes.transport_id(conv_p13)
@@ -5143,28 +4705,8 @@ defmodule SalixWeb.MultiSessionStationTaskTest do
         "updated_at" => now_ab,
         "metadata" => %{"runs_on" => %{"kind" => "device", "device_id" => ctx.device}},
         "participants" => [
-          %{
-            "actor_type" => "agent",
-            "agent_id" => ctx.agent,
-            "role_label" => "worker",
-            "target_key" => nil,
-            "state" => "active",
-            "payload" => %{"session_id" => Ids.new_session_id()},
-            "notification_filter" => %{"messages" => "none", "statuses" => "none"},
-            "joined_at" => now_ab,
-            "updated_at" => now_ab
-          },
-          %{
-            "actor_type" => "agent",
-            "agent_id" => ctx.agent,
-            "role_label" => "worker",
-            "target_key" => "reviewer",
-            "state" => "active",
-            "payload" => %{"session_id" => Ids.new_session_id()},
-            "notification_filter" => %{"messages" => "none", "statuses" => "none"},
-            "joined_at" => now_ab,
-            "updated_at" => now_ab
-          }
+          agent_participant(ctx.agent, "worker", nil, "none", now_ab),
+          agent_participant(ctx.agent, "worker", "reviewer", "none", now_ab)
         ]
       }
     }
@@ -5217,35 +4759,21 @@ defmodule SalixWeb.MultiSessionStationTaskTest do
     conv_ver = Ids.new_conversation_id()
 
     {:ok, w_ver} =
-      SalixStore.CodingSandboxes.create(%{
-        tenant_id: ctx.tenant,
-        group_id: ctx.group,
-        conversation_id: conv_ver,
-        workspace: "ws_r13_ver",
-        repo: nil,
-        agent_id: ctx.agent,
-        start: %{"requester" => "u1"},
-        starts: [
-          %{
-            "slot" => "lead",
-            "is_primary" => true,
-            "agent_id" => ctx.agent,
-            "start" => %{"slot" => "lead", "is_primary" => true}
-          },
-          %{
+      create_sandbox(ctx, conv_ver, "ws_r13_ver", [
+        lead_start(ctx),
+        %{
+          "slot" => "reviewer",
+          "is_primary" => false,
+          "agent_id" => ctx.agent,
+          "participant_id" => "ptp_same_rev",
+          "start_seq" => 1,
+          "start" => %{
             "slot" => "reviewer",
             "is_primary" => false,
-            "agent_id" => ctx.agent,
-            "participant_id" => "ptp_same_rev",
-            "start_seq" => 1,
-            "start" => %{
-              "slot" => "reviewer",
-              "is_primary" => false,
-              "participant_id" => "ptp_same_rev"
-            }
+            "participant_id" => "ptp_same_rev"
           }
-        ]
-      })
+        }
+      ])
 
     ver_dev = w_ver.spec["device_id"]
     ver_tr = SalixStore.CodingSandboxes.transport_id(conv_ver)
@@ -5363,28 +4891,8 @@ defmodule SalixWeb.MultiSessionStationTaskTest do
         "updated_at" => now_so,
         "metadata" => %{"runs_on" => %{"kind" => "device", "device_id" => ctx.device}},
         "participants" => [
-          %{
-            "actor_type" => "agent",
-            "agent_id" => ctx.agent,
-            "role_label" => "worker",
-            "target_key" => nil,
-            "state" => "active",
-            "payload" => %{"session_id" => Ids.new_session_id()},
-            "notification_filter" => %{"messages" => "none", "statuses" => "none"},
-            "joined_at" => now_so,
-            "updated_at" => now_so
-          },
-          %{
-            "actor_type" => "agent",
-            "agent_id" => ctx.agent,
-            "role_label" => "worker",
-            "target_key" => "reviewer",
-            "state" => "active",
-            "payload" => %{"session_id" => Ids.new_session_id()},
-            "notification_filter" => %{"messages" => "none", "statuses" => "none"},
-            "joined_at" => now_so,
-            "updated_at" => now_so
-          }
+          agent_participant(ctx.agent, "worker", nil, "none", now_so),
+          agent_participant(ctx.agent, "worker", "reviewer", "none", now_so)
         ]
       }
     }
@@ -5497,23 +5005,7 @@ defmodule SalixWeb.MultiSessionStationTaskTest do
     seq_rev_pid = Enum.find(seq_parts, &(&1["target_key"] == "reviewer"))["participant_id"]
 
     {:ok, w_seq} =
-      SalixStore.CodingSandboxes.create(%{
-        tenant_id: ctx.tenant,
-        group_id: ctx.group,
-        conversation_id: conv_seq,
-        workspace: "ws_r14_seq",
-        repo: nil,
-        agent_id: ctx.agent,
-        start: %{"requester" => "u1"},
-        starts: [
-          %{
-            "slot" => "lead",
-            "is_primary" => true,
-            "agent_id" => ctx.agent,
-            "start" => %{"slot" => "lead", "is_primary" => true}
-          }
-        ]
-      })
+      create_sandbox(ctx, conv_seq, "ws_r14_seq")
 
     seq_dev = w_seq.spec["device_id"]
     seq_tr = SalixStore.CodingSandboxes.transport_id(conv_seq)
@@ -5659,23 +5151,7 @@ defmodule SalixWeb.MultiSessionStationTaskTest do
     conv_rev2 = Ids.new_conversation_id()
 
     {:ok, w_rev2} =
-      SalixStore.CodingSandboxes.create(%{
-        tenant_id: ctx.tenant,
-        group_id: ctx.group,
-        conversation_id: conv_rev2,
-        workspace: "ws_r15_rev2",
-        repo: nil,
-        agent_id: ctx.agent,
-        start: %{"requester" => "u1"},
-        starts: [
-          %{
-            "slot" => "lead",
-            "is_primary" => true,
-            "agent_id" => ctx.agent,
-            "start" => %{"slot" => "lead", "is_primary" => true}
-          }
-        ]
-      })
+      create_sandbox(ctx, conv_rev2, "ws_r15_rev2")
 
     r2_dev = w_rev2.spec["device_id"]
     r2_tr = SalixStore.CodingSandboxes.transport_id(conv_rev2)
@@ -5861,28 +5337,8 @@ defmodule SalixWeb.MultiSessionStationTaskTest do
           "updated_at" => now_r16,
           "metadata" => %{"runs_on" => %{"kind" => "device", "device_id" => ctx.device}},
           "participants" => [
-            %{
-              "actor_type" => "agent",
-              "agent_id" => ctx.agent,
-              "role_label" => "worker",
-              "target_key" => nil,
-              "state" => "active",
-              "payload" => %{"session_id" => Ids.new_session_id()},
-              "notification_filter" => %{"messages" => "none", "statuses" => "none"},
-              "joined_at" => now_r16,
-              "updated_at" => now_r16
-            },
-            %{
-              "actor_type" => "agent",
-              "agent_id" => ctx.agent,
-              "role_label" => "worker",
-              "target_key" => "reviewer",
-              "state" => "active",
-              "payload" => %{"session_id" => Ids.new_session_id()},
-              "notification_filter" => %{"messages" => "none", "statuses" => "none"},
-              "joined_at" => now_r16,
-              "updated_at" => now_r16
-            }
+            agent_participant(ctx.agent, "worker", nil, "none", now_r16),
+            agent_participant(ctx.agent, "worker", "reviewer", "none", now_r16)
           ]
         }
       }
@@ -5977,30 +5433,16 @@ defmodule SalixWeb.MultiSessionStationTaskTest do
              )
 
     {:ok, w_p02} =
-      SalixStore.CodingSandboxes.create(%{
-        tenant_id: ctx.tenant,
-        group_id: ctx.group,
-        conversation_id: conv_p02,
-        workspace: "ws_r16_p02",
-        repo: nil,
-        agent_id: ctx.agent,
-        start: %{"requester" => "u1"},
-        starts: [
-          %{
-            "slot" => "lead",
-            "is_primary" => true,
-            "agent_id" => ctx.agent,
-            "start" => %{"slot" => "lead", "is_primary" => true}
-          },
-          %{
-            "slot" => "reviewer",
-            "is_primary" => false,
-            "agent_id" => ctx.agent,
-            "start_seq" => 2,
-            "start" => %{"slot" => "reviewer", "is_primary" => false}
-          }
-        ]
-      })
+      create_sandbox(ctx, conv_p02, "ws_r16_p02", [
+        lead_start(ctx),
+        %{
+          "slot" => "reviewer",
+          "is_primary" => false,
+          "agent_id" => ctx.agent,
+          "start_seq" => 2,
+          "start" => %{"slot" => "reviewer", "is_primary" => false}
+        }
+      ])
 
     dev_p02 = w_p02.spec["device_id"]
     tr_p02 = SalixStore.CodingSandboxes.transport_id(conv_p02)
@@ -6104,23 +5546,7 @@ defmodule SalixWeb.MultiSessionStationTaskTest do
     conv_p11 = Ids.new_conversation_id()
 
     {:ok, w_p11} =
-      SalixStore.CodingSandboxes.create(%{
-        tenant_id: ctx.tenant,
-        group_id: ctx.group,
-        conversation_id: conv_p11,
-        workspace: "ws_r16_p11",
-        repo: nil,
-        agent_id: ctx.agent,
-        start: %{"requester" => "u1"},
-        starts: [
-          %{
-            "slot" => "lead",
-            "is_primary" => true,
-            "agent_id" => ctx.agent,
-            "start" => %{"slot" => "lead", "is_primary" => true}
-          }
-        ]
-      })
+      create_sandbox(ctx, conv_p11, "ws_r16_p11")
 
     dev_p11 = w_p11.spec["device_id"]
     tr_p11 = SalixStore.CodingSandboxes.transport_id(conv_p11)
@@ -6352,28 +5778,8 @@ defmodule SalixWeb.MultiSessionStationTaskTest do
           "updated_at" => now_r17,
           "metadata" => %{"runs_on" => %{"kind" => "device", "device_id" => dev_id}},
           "participants" => [
-            %{
-              "actor_type" => "agent",
-              "agent_id" => ctx.agent,
-              "role_label" => "worker",
-              "target_key" => nil,
-              "state" => "active",
-              "payload" => %{"session_id" => Ids.new_session_id()},
-              "notification_filter" => %{"messages" => "none", "statuses" => "none"},
-              "joined_at" => now_r17,
-              "updated_at" => now_r17
-            },
-            %{
-              "actor_type" => "agent",
-              "agent_id" => ctx.agent,
-              "role_label" => "worker",
-              "target_key" => "reviewer",
-              "state" => "active",
-              "payload" => %{"session_id" => Ids.new_session_id()},
-              "notification_filter" => %{"messages" => "none", "statuses" => "none"},
-              "joined_at" => now_r17,
-              "updated_at" => now_r17
-            }
+            agent_participant(ctx.agent, "worker", nil, "none", now_r17),
+            agent_participant(ctx.agent, "worker", "reviewer", "none", now_r17)
           ]
         }
       }
@@ -6427,23 +5833,7 @@ defmodule SalixWeb.MultiSessionStationTaskTest do
     conv_p03 = Ids.new_conversation_id()
 
     {:ok, w_p03} =
-      SalixStore.CodingSandboxes.create(%{
-        tenant_id: ctx.tenant,
-        group_id: ctx.group,
-        conversation_id: conv_p03,
-        workspace: "ws_r17_p03",
-        repo: nil,
-        agent_id: ctx.agent,
-        start: %{"requester" => "u1"},
-        starts: [
-          %{
-            "slot" => "lead",
-            "is_primary" => true,
-            "agent_id" => ctx.agent,
-            "start" => %{"slot" => "lead", "is_primary" => true}
-          }
-        ]
-      })
+      create_sandbox(ctx, conv_p03, "ws_r17_p03")
 
     dev_p03 = w_p03.spec["device_id"]
 
@@ -6710,73 +6100,13 @@ defmodule SalixWeb.MultiSessionStationTaskTest do
 
     now_r18 = SystemsClock.system_time(:millisecond)
 
-    make_r18_spec = fn conv_id, title, dev_id ->
-      %{
-        "group_id" => ctx.group,
-        "conversation_id" => conv_id,
-        "title" => title,
-        "creator_user_id" => "usr_owner",
-        "status" => "active",
-        "runs_on" => %{"kind" => "device", "device_id" => dev_id},
-        "worker_agent_id" => ctx.agent,
-        "conversation" => %{
-          "conversation_id" => conv_id,
-          "group_id" => ctx.group,
-          "type" => "task",
-          "title" => title,
-          "status" => "active",
-          "created_at" => now_r18,
-          "updated_at" => now_r18,
-          "metadata" => %{"runs_on" => %{"kind" => "device", "device_id" => dev_id}},
-          "participants" => [
-            %{
-              "actor_type" => "agent",
-              "agent_id" => ctx.agent,
-              "role_label" => "worker",
-              "target_key" => nil,
-              "state" => "active",
-              "payload" => %{"session_id" => Ids.new_session_id()},
-              "notification_filter" => %{"messages" => "none", "statuses" => "none"},
-              "joined_at" => now_r18,
-              "updated_at" => now_r18
-            },
-            %{
-              "actor_type" => "agent",
-              "agent_id" => ctx.agent,
-              "role_label" => "worker",
-              "target_key" => "reviewer",
-              "state" => "active",
-              "payload" => %{"session_id" => Ids.new_session_id()},
-              "notification_filter" => %{"messages" => "none", "statuses" => "none"},
-              "joined_at" => now_r18,
-              "updated_at" => now_r18
-            }
-          ]
-        }
-      }
-    end
+    make_r18_spec = &device_task_spec(ctx, &1, &2, &3, now_r18)
 
     # ── 1. R18 P0-1 (main case): A(1) in-flight -> B(2) permanently refused (leaves starts reviewer(2) because A(1) still in req_seqs) -> A(1) returns {:ok, SA} -> MUST return {:error, :stale_slot_binding}, clean orphaned starts, deactivate participant, 0 DB reviewer rows! ──
     conv_1a = Ids.new_conversation_id()
 
     {:ok, w_1a} =
-      SalixStore.CodingSandboxes.create(%{
-        tenant_id: ctx.tenant,
-        group_id: ctx.group,
-        conversation_id: conv_1a,
-        workspace: "ws_r18_1a",
-        repo: nil,
-        agent_id: ctx.agent,
-        start: %{"requester" => "u1"},
-        starts: [
-          %{
-            "slot" => "lead",
-            "is_primary" => true,
-            "agent_id" => ctx.agent,
-            "start" => %{"slot" => "lead", "is_primary" => true}
-          }
-        ]
-      })
+      create_sandbox(ctx, conv_1a, "ws_r18_1a")
 
     dev_1a = w_1a.spec["device_id"]
 
@@ -6885,23 +6215,7 @@ defmodule SalixWeb.MultiSessionStationTaskTest do
     conv_1b = Ids.new_conversation_id()
 
     {:ok, w_1b} =
-      SalixStore.CodingSandboxes.create(%{
-        tenant_id: ctx.tenant,
-        group_id: ctx.group,
-        conversation_id: conv_1b,
-        workspace: "ws_r18_1b",
-        repo: nil,
-        agent_id: ctx.agent,
-        start: %{"requester" => "u1"},
-        starts: [
-          %{
-            "slot" => "lead",
-            "is_primary" => true,
-            "agent_id" => ctx.agent,
-            "start" => %{"slot" => "lead", "is_primary" => true}
-          }
-        ]
-      })
+      create_sandbox(ctx, conv_1b, "ws_r18_1b")
 
     dev_1b = w_1b.spec["device_id"]
 
@@ -7005,23 +6319,7 @@ defmodule SalixWeb.MultiSessionStationTaskTest do
     conv_2 = Ids.new_conversation_id()
 
     {:ok, w_2} =
-      SalixStore.CodingSandboxes.create(%{
-        tenant_id: ctx.tenant,
-        group_id: ctx.group,
-        conversation_id: conv_2,
-        workspace: "ws_r18_2",
-        repo: nil,
-        agent_id: ctx.agent,
-        start: %{"requester" => "u1"},
-        starts: [
-          %{
-            "slot" => "lead",
-            "is_primary" => true,
-            "agent_id" => ctx.agent,
-            "start" => %{"slot" => "lead", "is_primary" => true}
-          }
-        ]
-      })
+      create_sandbox(ctx, conv_2, "ws_r18_2")
 
     dev_2 = w_2.spec["device_id"]
 
@@ -7288,81 +6586,23 @@ defmodule SalixWeb.MultiSessionStationTaskTest do
 
     now_r19 = SystemsClock.system_time(:millisecond)
 
-    make_r19_spec = fn conv_id, title, dev_id ->
-      %{
-        "group_id" => ctx.group,
-        "conversation_id" => conv_id,
-        "title" => title,
-        "creator_user_id" => "usr_owner",
-        "status" => "active",
-        "runs_on" => %{"kind" => "device", "device_id" => dev_id},
-        "worker_agent_id" => ctx.agent,
-        "conversation" => %{
-          "conversation_id" => conv_id,
-          "group_id" => ctx.group,
-          "type" => "task",
-          "title" => title,
-          "status" => "active",
-          "created_at" => now_r19,
-          "updated_at" => now_r19,
-          "metadata" => %{"runs_on" => %{"kind" => "device", "device_id" => dev_id}},
-          "participants" => [
-            %{
-              "actor_type" => "agent",
-              "agent_id" => ctx.agent,
-              "role_label" => "worker",
-              "target_key" => nil,
-              "state" => "active",
-              "payload" => %{"session_id" => Ids.new_session_id()},
-              "notification_filter" => %{"messages" => "none", "statuses" => "none"},
-              "joined_at" => now_r19,
-              "updated_at" => now_r19
-            },
-            %{
-              "actor_type" => "agent",
-              "agent_id" => ctx.agent,
-              "role_label" => "worker",
-              "target_key" => "reviewer",
-              "state" => "active",
-              "payload" => %{"session_id" => Ids.new_session_id()},
-              "notification_filter" => %{"messages" => "none", "statuses" => "none"},
-              "joined_at" => now_r19,
-              "updated_at" => now_r19
-            }
-          ]
-        }
-      }
-    end
+    make_r19_spec = &device_task_spec(ctx, &1, &2, &3, now_r19)
 
     # ── Test 1 (R19 P0-1): DB already has SA(1); online B(2) is in-flight -> reconcile_invites MUST NOT
     # confirm seq=2 or clear B(2)'s request_id using old SA(1), and B(2) hitting stale MUST NOT fake :ok from SA(1)! ──
     conv_t1 = Ids.new_conversation_id()
 
     {:ok, w_t1} =
-      SalixStore.CodingSandboxes.create(%{
-        tenant_id: ctx.tenant,
-        group_id: ctx.group,
-        conversation_id: conv_t1,
-        workspace: "ws_r19_t1",
-        repo: nil,
-        agent_id: ctx.agent,
-        start: %{"requester" => "u1"},
-        starts: [
-          %{
-            "slot" => "lead",
-            "is_primary" => true,
-            "agent_id" => ctx.agent,
-            "start" => %{"slot" => "lead", "is_primary" => true}
-          },
-          %{
-            "slot" => "reviewer",
-            "is_primary" => false,
-            "agent_id" => ctx.agent,
-            "start_seq" => 1,
-            "start" => %{"slot" => "reviewer", "is_primary" => false}
-          }
-        ]
-      })
+      create_sandbox(ctx, conv_t1, "ws_r19_t1", [
+        lead_start(ctx),
+        %{
+          "slot" => "reviewer",
+          "is_primary" => false,
+          "agent_id" => ctx.agent,
+          "start_seq" => 1,
+          "start" => %{"slot" => "reviewer", "is_primary" => false}
+        }
+      ])
 
     dev_t1 = w_t1.spec["device_id"]
 
@@ -7503,23 +6743,7 @@ defmodule SalixWeb.MultiSessionStationTaskTest do
     conv_t3 = Ids.new_conversation_id()
 
     {:ok, w_t3} =
-      SalixStore.CodingSandboxes.create(%{
-        tenant_id: ctx.tenant,
-        group_id: ctx.group,
-        conversation_id: conv_t3,
-        workspace: "ws_r19_t3",
-        repo: nil,
-        agent_id: ctx.agent,
-        start: %{"requester" => "u1"},
-        starts: [
-          %{
-            "slot" => "lead",
-            "is_primary" => true,
-            "agent_id" => ctx.agent,
-            "start" => %{"slot" => "lead", "is_primary" => true}
-          }
-        ]
-      })
+      create_sandbox(ctx, conv_t3, "ws_r19_t3")
 
     dev_t3 = w_t3.spec["device_id"]
 
@@ -7760,51 +6984,7 @@ defmodule SalixWeb.MultiSessionStationTaskTest do
 
     now_r20 = SystemsClock.system_time(:millisecond)
 
-    make_r20_spec = fn conv_id, title, dev_id ->
-      %{
-        "group_id" => ctx.group,
-        "conversation_id" => conv_id,
-        "title" => title,
-        "creator_user_id" => "usr_owner",
-        "status" => "active",
-        "runs_on" => %{"kind" => "device", "device_id" => dev_id},
-        "worker_agent_id" => ctx.agent,
-        "conversation" => %{
-          "conversation_id" => conv_id,
-          "group_id" => ctx.group,
-          "type" => "task",
-          "title" => title,
-          "status" => "active",
-          "created_at" => now_r20,
-          "updated_at" => now_r20,
-          "metadata" => %{"runs_on" => %{"kind" => "device", "device_id" => dev_id}},
-          "participants" => [
-            %{
-              "actor_type" => "agent",
-              "agent_id" => ctx.agent,
-              "role_label" => "worker",
-              "target_key" => nil,
-              "state" => "active",
-              "payload" => %{"session_id" => Ids.new_session_id()},
-              "notification_filter" => %{"messages" => "none", "statuses" => "none"},
-              "joined_at" => now_r20,
-              "updated_at" => now_r20
-            },
-            %{
-              "actor_type" => "agent",
-              "agent_id" => ctx.agent,
-              "role_label" => "worker",
-              "target_key" => "reviewer",
-              "state" => "active",
-              "payload" => %{"session_id" => Ids.new_session_id()},
-              "notification_filter" => %{"messages" => "none", "statuses" => "none"},
-              "joined_at" => now_r20,
-              "updated_at" => now_r20
-            }
-          ]
-        }
-      }
-    end
+    make_r20_spec = &device_task_spec(ctx, &1, &2, &3, now_r20)
 
     # ── 1. R20 P0-1: DB has SA(1), B(2) in-flight -> background reconcile_invites gets permanent refusal
     # (:station_refused) -> Actor returns :already_bound (for SA(1)), min_seq=2 rejects SA(1) so
@@ -7812,30 +6992,16 @@ defmodule SalixWeb.MultiSessionStationTaskTest do
     conv_p01 = Ids.new_conversation_id()
 
     {:ok, w_p01} =
-      SalixStore.CodingSandboxes.create(%{
-        tenant_id: ctx.tenant,
-        group_id: ctx.group,
-        conversation_id: conv_p01,
-        workspace: "ws_r20_p01",
-        repo: nil,
-        agent_id: ctx.agent,
-        start: %{"requester" => "u1"},
-        starts: [
-          %{
-            "slot" => "lead",
-            "is_primary" => true,
-            "agent_id" => ctx.agent,
-            "start" => %{"slot" => "lead", "is_primary" => true}
-          },
-          %{
-            "slot" => "reviewer",
-            "is_primary" => false,
-            "agent_id" => ctx.agent,
-            "start_seq" => 1,
-            "start" => %{"slot" => "reviewer", "is_primary" => false}
-          }
-        ]
-      })
+      create_sandbox(ctx, conv_p01, "ws_r20_p01", [
+        lead_start(ctx),
+        %{
+          "slot" => "reviewer",
+          "is_primary" => false,
+          "agent_id" => ctx.agent,
+          "start_seq" => 1,
+          "start" => %{"slot" => "reviewer", "is_primary" => false}
+        }
+      ])
 
     dev_p01 = w_p01.spec["device_id"]
 
@@ -7962,30 +7128,16 @@ defmodule SalixWeb.MultiSessionStationTaskTest do
     conv_p03 = Ids.new_conversation_id()
 
     {:ok, w_p03} =
-      SalixStore.CodingSandboxes.create(%{
-        tenant_id: ctx.tenant,
-        group_id: ctx.group,
-        conversation_id: conv_p03,
-        workspace: "ws_r20_p03",
-        repo: nil,
-        agent_id: ctx.agent,
-        start: %{"requester" => "u1"},
-        starts: [
-          %{
-            "slot" => "lead",
-            "is_primary" => true,
-            "agent_id" => ctx.agent,
-            "start" => %{"slot" => "lead", "is_primary" => true}
-          },
-          %{
-            "slot" => "reviewer",
-            "is_primary" => false,
-            "agent_id" => ctx.agent,
-            "start_seq" => 2,
-            "start" => %{"slot" => "reviewer", "is_primary" => false}
-          }
-        ]
-      })
+      create_sandbox(ctx, conv_p03, "ws_r20_p03", [
+        lead_start(ctx),
+        %{
+          "slot" => "reviewer",
+          "is_primary" => false,
+          "agent_id" => ctx.agent,
+          "start_seq" => 2,
+          "start" => %{"slot" => "reviewer", "is_primary" => false}
+        }
+      ])
 
     dev_p03 = w_p03.spec["device_id"]
 
@@ -8159,73 +7311,13 @@ defmodule SalixWeb.MultiSessionStationTaskTest do
 
     now_r21 = SystemsClock.system_time(:millisecond)
 
-    make_r21_spec = fn conv_id, title, dev_id ->
-      %{
-        "group_id" => ctx.group,
-        "conversation_id" => conv_id,
-        "title" => title,
-        "creator_user_id" => "usr_owner",
-        "status" => "active",
-        "runs_on" => %{"kind" => "device", "device_id" => dev_id},
-        "worker_agent_id" => ctx.agent,
-        "conversation" => %{
-          "conversation_id" => conv_id,
-          "group_id" => ctx.group,
-          "type" => "task",
-          "title" => title,
-          "status" => "active",
-          "created_at" => now_r21,
-          "updated_at" => now_r21,
-          "metadata" => %{"runs_on" => %{"kind" => "device", "device_id" => dev_id}},
-          "participants" => [
-            %{
-              "actor_type" => "agent",
-              "agent_id" => ctx.agent,
-              "role_label" => "worker",
-              "target_key" => nil,
-              "state" => "active",
-              "payload" => %{"session_id" => Ids.new_session_id()},
-              "notification_filter" => %{"messages" => "none", "statuses" => "none"},
-              "joined_at" => now_r21,
-              "updated_at" => now_r21
-            },
-            %{
-              "actor_type" => "agent",
-              "agent_id" => ctx.agent,
-              "role_label" => "worker",
-              "target_key" => "reviewer",
-              "state" => "active",
-              "payload" => %{"session_id" => Ids.new_session_id()},
-              "notification_filter" => %{"messages" => "none", "statuses" => "none"},
-              "joined_at" => now_r21,
-              "updated_at" => now_r21
-            }
-          ]
-        }
-      }
-    end
+    make_r21_spec = &device_task_spec(ctx, &1, &2, &3, now_r21)
 
     # ── 1. R21 P0-1 (a): Inactive participant rejected by reserve_task_participant_session BEFORE allocating seq! ──
     conv_1a = Ids.new_conversation_id()
 
     {:ok, w_1a} =
-      SalixStore.CodingSandboxes.create(%{
-        tenant_id: ctx.tenant,
-        group_id: ctx.group,
-        conversation_id: conv_1a,
-        workspace: "ws_r21_1a",
-        repo: nil,
-        agent_id: ctx.agent,
-        start: %{"requester" => "u1"},
-        starts: [
-          %{
-            "slot" => "lead",
-            "is_primary" => true,
-            "agent_id" => ctx.agent,
-            "start" => %{"slot" => "lead", "is_primary" => true}
-          }
-        ]
-      })
+      create_sandbox(ctx, conv_1a, "ws_r21_1a")
 
     dev_1a = w_1a.spec["device_id"]
 
@@ -8297,30 +7389,16 @@ defmodule SalixWeb.MultiSessionStationTaskTest do
     conv_1b = Ids.new_conversation_id()
 
     {:ok, w_1b} =
-      SalixStore.CodingSandboxes.create(%{
-        tenant_id: ctx.tenant,
-        group_id: ctx.group,
-        conversation_id: conv_1b,
-        workspace: "ws_r21_1b",
-        repo: nil,
-        agent_id: ctx.agent,
-        start: %{"requester" => "u1"},
-        starts: [
-          %{
-            "slot" => "lead",
-            "is_primary" => true,
-            "agent_id" => ctx.agent,
-            "start" => %{"slot" => "lead", "is_primary" => true}
-          },
-          %{
-            "slot" => "reviewer",
-            "is_primary" => false,
-            "agent_id" => ctx.agent,
-            "start_seq" => 2,
-            "start" => %{"slot" => "reviewer", "is_primary" => false}
-          }
-        ]
-      })
+      create_sandbox(ctx, conv_1b, "ws_r21_1b", [
+        lead_start(ctx),
+        %{
+          "slot" => "reviewer",
+          "is_primary" => false,
+          "agent_id" => ctx.agent,
+          "start_seq" => 2,
+          "start" => %{"slot" => "reviewer", "is_primary" => false}
+        }
+      ])
 
     dev_1b = w_1b.spec["device_id"]
 
@@ -8663,51 +7741,7 @@ defmodule SalixWeb.MultiSessionStationTaskTest do
 
     now_r22 = SystemsClock.system_time(:millisecond)
 
-    make_r22_spec = fn conv_id, title, dev_id ->
-      %{
-        "group_id" => ctx.group,
-        "conversation_id" => conv_id,
-        "title" => title,
-        "creator_user_id" => "usr_owner",
-        "status" => "active",
-        "runs_on" => %{"kind" => "device", "device_id" => dev_id},
-        "worker_agent_id" => ctx.agent,
-        "conversation" => %{
-          "conversation_id" => conv_id,
-          "group_id" => ctx.group,
-          "type" => "task",
-          "title" => title,
-          "status" => "active",
-          "created_at" => now_r22,
-          "updated_at" => now_r22,
-          "metadata" => %{"runs_on" => %{"kind" => "device", "device_id" => dev_id}},
-          "participants" => [
-            %{
-              "actor_type" => "agent",
-              "agent_id" => ctx.agent,
-              "role_label" => "worker",
-              "target_key" => nil,
-              "state" => "active",
-              "payload" => %{"session_id" => Ids.new_session_id()},
-              "notification_filter" => %{"messages" => "none", "statuses" => "none"},
-              "joined_at" => now_r22,
-              "updated_at" => now_r22
-            },
-            %{
-              "actor_type" => "agent",
-              "agent_id" => ctx.agent,
-              "role_label" => "worker",
-              "target_key" => "reviewer",
-              "state" => "active",
-              "payload" => %{"session_id" => Ids.new_session_id()},
-              "notification_filter" => %{"messages" => "none", "statuses" => "none"},
-              "joined_at" => now_r22,
-              "updated_at" => now_r22
-            }
-          ]
-        }
-      }
-    end
+    make_r22_spec = &device_task_spec(ctx, &1, &2, &3, now_r22)
 
     # ── 1. R22 P0-1: Empty-binding 2-slot sandbox whose primary first task.invite hits
     # SQLite `database is locked` ({:station_transient, _}) MUST NOT stop the sandbox;
@@ -8715,29 +7749,15 @@ defmodule SalixWeb.MultiSessionStationTaskTest do
     conv_1 = Ids.new_conversation_id()
 
     {:ok, w_1} =
-      SalixStore.CodingSandboxes.create(%{
-        tenant_id: ctx.tenant,
-        group_id: ctx.group,
-        conversation_id: conv_1,
-        workspace: "ws_r22_1",
-        repo: nil,
-        agent_id: ctx.agent,
-        start: %{"requester" => "u1"},
-        starts: [
-          %{
-            "slot" => "lead",
-            "is_primary" => true,
-            "agent_id" => ctx.agent,
-            "start" => %{"slot" => "lead", "is_primary" => true}
-          },
-          %{
-            "slot" => "reviewer",
-            "is_primary" => false,
-            "agent_id" => ctx.agent,
-            "start" => %{"slot" => "reviewer", "is_primary" => false}
-          }
-        ]
-      })
+      create_sandbox(ctx, conv_1, "ws_r22_1", [
+        lead_start(ctx),
+        %{
+          "slot" => "reviewer",
+          "is_primary" => false,
+          "agent_id" => ctx.agent,
+          "start" => %{"slot" => "reviewer", "is_primary" => false}
+        }
+      ])
 
     dev_1 = w_1.spec["device_id"]
 
@@ -8822,23 +7842,7 @@ defmodule SalixWeb.MultiSessionStationTaskTest do
     conv_2 = Ids.new_conversation_id()
 
     {:ok, w_2} =
-      SalixStore.CodingSandboxes.create(%{
-        tenant_id: ctx.tenant,
-        group_id: ctx.group,
-        conversation_id: conv_2,
-        workspace: "ws_r22_2",
-        repo: nil,
-        agent_id: ctx.agent,
-        start: %{"requester" => "u1"},
-        starts: [
-          %{
-            "slot" => "lead",
-            "is_primary" => true,
-            "agent_id" => ctx.agent,
-            "start" => %{"slot" => "lead", "is_primary" => true}
-          }
-        ]
-      })
+      create_sandbox(ctx, conv_2, "ws_r22_2")
 
     dev_2 = w_2.spec["device_id"]
 
@@ -9119,51 +8123,7 @@ defmodule SalixWeb.MultiSessionStationTaskTest do
 
     now_r23 = SystemsClock.system_time(:millisecond)
 
-    make_r23_spec = fn conv_id, title, dev_id ->
-      %{
-        "group_id" => ctx.group,
-        "conversation_id" => conv_id,
-        "title" => title,
-        "creator_user_id" => "usr_owner",
-        "status" => "active",
-        "runs_on" => %{"kind" => "device", "device_id" => dev_id},
-        "worker_agent_id" => ctx.agent,
-        "conversation" => %{
-          "conversation_id" => conv_id,
-          "group_id" => ctx.group,
-          "type" => "task",
-          "title" => title,
-          "status" => "active",
-          "created_at" => now_r23,
-          "updated_at" => now_r23,
-          "metadata" => %{"runs_on" => %{"kind" => "device", "device_id" => dev_id}},
-          "participants" => [
-            %{
-              "actor_type" => "agent",
-              "agent_id" => ctx.agent,
-              "role_label" => "worker",
-              "target_key" => nil,
-              "state" => "active",
-              "payload" => %{"session_id" => Ids.new_session_id()},
-              "notification_filter" => %{"messages" => "none", "statuses" => "none"},
-              "joined_at" => now_r23,
-              "updated_at" => now_r23
-            },
-            %{
-              "actor_type" => "agent",
-              "agent_id" => ctx.agent,
-              "role_label" => "worker",
-              "target_key" => "reviewer",
-              "state" => "active",
-              "payload" => %{"session_id" => Ids.new_session_id()},
-              "notification_filter" => %{"messages" => "none", "statuses" => "none"},
-              "joined_at" => now_r23,
-              "updated_at" => now_r23
-            }
-          ]
-        }
-      }
-    end
+    make_r23_spec = &device_task_spec(ctx, &1, &2, &3, now_r23)
 
     # ── 1. R23 P0: Concurrent replays holding refused A (invite_id_A) -> replay 2 removes A ->
     # device offline & new request B (invite_id_B) persists -> replay 1 calls remove & backoff with
@@ -9251,23 +8211,7 @@ defmodule SalixWeb.MultiSessionStationTaskTest do
     conv_2 = Ids.new_conversation_id()
 
     {:ok, w_2} =
-      SalixStore.CodingSandboxes.create(%{
-        tenant_id: ctx.tenant,
-        group_id: ctx.group,
-        conversation_id: conv_2,
-        workspace: "ws_r23_2",
-        repo: nil,
-        agent_id: ctx.agent,
-        start: %{"requester" => "u1"},
-        starts: [
-          %{
-            "slot" => "lead",
-            "is_primary" => true,
-            "agent_id" => ctx.agent,
-            "start" => %{"slot" => "lead", "is_primary" => true}
-          }
-        ]
-      })
+      create_sandbox(ctx, conv_2, "ws_r23_2")
 
     dev_2 = w_2.spec["device_id"]
 
@@ -9313,23 +8257,7 @@ defmodule SalixWeb.MultiSessionStationTaskTest do
     conv_3 = Ids.new_conversation_id()
 
     {:ok, w_3} =
-      SalixStore.CodingSandboxes.create(%{
-        tenant_id: ctx.tenant,
-        group_id: ctx.group,
-        conversation_id: conv_3,
-        workspace: "ws_r23_3",
-        repo: nil,
-        agent_id: ctx.agent,
-        start: %{"requester" => "u1"},
-        starts: [
-          %{
-            "slot" => "lead",
-            "is_primary" => true,
-            "agent_id" => ctx.agent,
-            "start" => %{"slot" => "lead", "is_primary" => true}
-          }
-        ]
-      })
+      create_sandbox(ctx, conv_3, "ws_r23_3")
 
     dev_3 = w_3.spec["device_id"]
 
@@ -9475,51 +8403,7 @@ defmodule SalixWeb.MultiSessionStationTaskTest do
 
     now_r24 = SystemsClock.system_time(:millisecond)
 
-    make_r24_spec = fn conv_id, title, dev_id ->
-      %{
-        "group_id" => ctx.group,
-        "conversation_id" => conv_id,
-        "title" => title,
-        "creator_user_id" => "usr_owner",
-        "status" => "active",
-        "runs_on" => %{"kind" => "device", "device_id" => dev_id},
-        "worker_agent_id" => ctx.agent,
-        "conversation" => %{
-          "conversation_id" => conv_id,
-          "group_id" => ctx.group,
-          "type" => "task",
-          "title" => title,
-          "status" => "active",
-          "created_at" => now_r24,
-          "updated_at" => now_r24,
-          "metadata" => %{"runs_on" => %{"kind" => "device", "device_id" => dev_id}},
-          "participants" => [
-            %{
-              "actor_type" => "agent",
-              "agent_id" => ctx.agent,
-              "role_label" => "worker",
-              "target_key" => nil,
-              "state" => "active",
-              "payload" => %{"session_id" => Ids.new_session_id()},
-              "notification_filter" => %{"messages" => "none", "statuses" => "none"},
-              "joined_at" => now_r24,
-              "updated_at" => now_r24
-            },
-            %{
-              "actor_type" => "agent",
-              "agent_id" => ctx.agent,
-              "role_label" => "worker",
-              "target_key" => "reviewer",
-              "state" => "active",
-              "payload" => %{"session_id" => Ids.new_session_id()},
-              "notification_filter" => %{"messages" => "none", "statuses" => "none"},
-              "joined_at" => now_r24,
-              "updated_at" => now_r24
-            }
-          ]
-        }
-      }
-    end
+    make_r24_spec = &device_task_spec(ctx, &1, &2, &3, now_r24)
 
     # ── 1. R24 P0-1: Stale deactivation for invite A MUST abort with :superseded after invite B
     # takes the slot for the same participant; B's participant stays active, B's pending stays
@@ -9687,30 +8571,16 @@ defmodule SalixWeb.MultiSessionStationTaskTest do
     conv_3 = Ids.new_conversation_id()
 
     {:ok, w_3} =
-      SalixStore.CodingSandboxes.create(%{
-        tenant_id: ctx.tenant,
-        group_id: ctx.group,
-        conversation_id: conv_3,
-        workspace: "ws_r24_3",
-        repo: nil,
-        agent_id: ctx.agent,
-        start: %{"requester" => "u1"},
-        starts: [
-          %{
-            "slot" => "lead",
-            "is_primary" => true,
-            "agent_id" => ctx.agent,
-            "start" => %{"slot" => "lead", "is_primary" => true}
-          },
-          %{
-            "slot" => "reviewer",
-            "is_primary" => false,
-            "agent_id" => ctx.agent,
-            "start_seq" => 1,
-            "start" => %{"slot" => "reviewer", "is_primary" => false, "model" => "m1"}
-          }
-        ]
-      })
+      create_sandbox(ctx, conv_3, "ws_r24_3", [
+        lead_start(ctx),
+        %{
+          "slot" => "reviewer",
+          "is_primary" => false,
+          "agent_id" => ctx.agent,
+          "start_seq" => 1,
+          "start" => %{"slot" => "reviewer", "is_primary" => false, "model" => "m1"}
+        }
+      ])
 
     dev_3 = w_3.spec["device_id"]
 
@@ -9833,17 +8703,7 @@ defmodule SalixWeb.MultiSessionStationTaskTest do
           "updated_at" => now_r25,
           "metadata" => %{"runs_on" => %{"kind" => "device", "device_id" => dev_id}},
           "participants" => [
-            %{
-              "actor_type" => "agent",
-              "agent_id" => ctx.agent,
-              "role_label" => "worker",
-              "target_key" => nil,
-              "state" => "active",
-              "payload" => %{"session_id" => Ids.new_session_id()},
-              "notification_filter" => %{"messages" => "none", "statuses" => "none"},
-              "joined_at" => now_r25,
-              "updated_at" => now_r25
-            }
+            agent_participant(ctx.agent, "worker", nil, "none", now_r25)
           ]
         }
       }
@@ -10029,30 +8889,16 @@ defmodule SalixWeb.MultiSessionStationTaskTest do
     conv_4 = Ids.new_conversation_id()
 
     {:ok, w_4} =
-      SalixStore.CodingSandboxes.create(%{
-        tenant_id: ctx.tenant,
-        group_id: ctx.group,
-        conversation_id: conv_4,
-        workspace: "ws_r25_4",
-        repo: nil,
-        agent_id: ctx.agent,
-        start: %{"requester" => "u1"},
-        starts: [
-          %{
-            "slot" => "lead",
-            "is_primary" => true,
-            "agent_id" => ctx.agent,
-            "start" => %{"slot" => "lead", "is_primary" => true}
-          },
-          %{
-            "slot" => "reviewer",
-            "is_primary" => false,
-            "agent_id" => ctx.agent,
-            "start_seq" => 1,
-            "start" => %{"slot" => "reviewer", "is_primary" => false}
-          }
-        ]
-      })
+      create_sandbox(ctx, conv_4, "ws_r25_4", [
+        lead_start(ctx),
+        %{
+          "slot" => "reviewer",
+          "is_primary" => false,
+          "agent_id" => ctx.agent,
+          "start_seq" => 1,
+          "start" => %{"slot" => "reviewer", "is_primary" => false}
+        }
+      ])
 
     dev_4 = w_4.spec["device_id"]
 
@@ -10098,51 +8944,7 @@ defmodule SalixWeb.MultiSessionStationTaskTest do
 
     now_r26 = SystemsClock.system_time(:millisecond)
 
-    make_r26_spec = fn conv_id, title, dev_id ->
-      %{
-        "group_id" => ctx.group,
-        "conversation_id" => conv_id,
-        "title" => title,
-        "creator_user_id" => "usr_owner",
-        "status" => "active",
-        "runs_on" => %{"kind" => "device", "device_id" => dev_id},
-        "worker_agent_id" => ctx.agent,
-        "conversation" => %{
-          "conversation_id" => conv_id,
-          "group_id" => ctx.group,
-          "type" => "task",
-          "title" => title,
-          "status" => "active",
-          "created_at" => now_r26,
-          "updated_at" => now_r26,
-          "metadata" => %{"runs_on" => %{"kind" => "device", "device_id" => dev_id}},
-          "participants" => [
-            %{
-              "actor_type" => "agent",
-              "agent_id" => ctx.agent,
-              "role_label" => "worker",
-              "target_key" => nil,
-              "state" => "active",
-              "payload" => %{"session_id" => Ids.new_session_id()},
-              "notification_filter" => %{"messages" => "none", "statuses" => "none"},
-              "joined_at" => now_r26,
-              "updated_at" => now_r26
-            },
-            %{
-              "actor_type" => "agent",
-              "agent_id" => ctx.agent,
-              "role_label" => "worker",
-              "target_key" => "reviewer",
-              "state" => "active",
-              "payload" => %{"session_id" => Ids.new_session_id()},
-              "notification_filter" => %{"messages" => "none", "statuses" => "none"},
-              "joined_at" => now_r26,
-              "updated_at" => now_r26
-            }
-          ]
-        }
-      }
-    end
+    make_r26_spec = &device_task_spec(ctx, &1, &2, &3, now_r26)
 
     tr_1 = "tr_r26_p01"
 
@@ -10270,23 +9072,7 @@ defmodule SalixWeb.MultiSessionStationTaskTest do
     conv_2 = Ids.new_conversation_id()
 
     {:ok, w_2} =
-      SalixStore.CodingSandboxes.create(%{
-        tenant_id: ctx.tenant,
-        group_id: ctx.group,
-        conversation_id: conv_2,
-        workspace: "ws_r26_2",
-        repo: nil,
-        agent_id: ctx.agent,
-        start: %{"requester" => "u1"},
-        starts: [
-          %{
-            "slot" => "lead",
-            "is_primary" => true,
-            "agent_id" => ctx.agent,
-            "start" => %{"slot" => "lead", "is_primary" => true}
-          }
-        ]
-      })
+      create_sandbox(ctx, conv_2, "ws_r26_2")
 
     dev_2 = w_2.spec["device_id"]
 
@@ -10429,10 +9215,7 @@ defmodule SalixWeb.MultiSessionStationTaskTest do
         messages: [%{"seq" => 1, "content" => "hi", "actor_type" => "user", "user_id" => "u1"}]
       )
 
-    SystemsRuntime.put_env(:salix_web, :station_tasks,
-      connector: FakeConnector,
-      conversations: FakeConversations
-    )
+    fake_station_tasks()
 
     tr_1 = "tr_r27_p1_3_#{SystemsRuntime.Proc.unique_integer([:positive])}"
 
@@ -10616,10 +9399,7 @@ defmodule SalixWeb.MultiSessionStationTaskTest do
     # to confirm X, marks claim_confirmed: true, and reconciles same-slot pending Y by invite_id! ──
     {:ok, _} = FakeConversations.start_link(messages: [])
 
-    SystemsRuntime.put_env(:salix_web, :station_tasks,
-      connector: FakeConnector,
-      conversations: FakeConversations
-    )
+    fake_station_tasks()
 
     tr_1 = "tr_r28_p1_2_#{SystemsRuntime.Proc.unique_integer([:positive])}"
 
@@ -10938,10 +9718,7 @@ defmodule SalixWeb.MultiSessionStationTaskTest do
        ctx do
     {:ok, _} = FakeConversations.start_link(messages: [])
 
-    SystemsRuntime.put_env(:salix_web, :station_tasks,
-      connector: FakeConnector,
-      conversations: FakeConversations
-    )
+    fake_station_tasks()
 
     tr_1 = "tr_r29_#{SystemsRuntime.Proc.unique_integer([:positive])}"
 
@@ -11133,10 +9910,7 @@ defmodule SalixWeb.MultiSessionStationTaskTest do
 
     # ── 4. R29 P1-5: session-less {slot, "", inv_A} orphan leave recorded atomically on remove
     # drains cleanly on reconnect with claim_token: inv_A! ──
-    SystemsRuntime.put_env(:salix_web, :station_tasks,
-      connector: FakeConnector,
-      conversations: FakeConversations
-    )
+    fake_station_tasks()
 
     conv_3 = Ids.new_conversation_id()
 
@@ -11206,10 +9980,7 @@ defmodule SalixWeb.MultiSessionStationTaskTest do
     # keep pending_orphan_leaves with backoff, and drain cleanly once compatible Station connects! ──
     {:ok, _} = FakeConversations.start_link(messages: [])
 
-    SystemsRuntime.put_env(:salix_web, :station_tasks,
-      connector: FakeConnector,
-      conversations: FakeConversations
-    )
+    fake_station_tasks()
 
     tr_old = "tr_r30_old_#{SystemsRuntime.Proc.unique_integer([:positive])}"
 
@@ -11881,10 +10652,7 @@ defmodule SalixWeb.MultiSessionStationTaskTest do
     # {ok: true, removed: false, kept: false} from a missing-thread compatible Station! ──
     {:ok, _} = FakeConversations.start_link(messages: [])
 
-    SystemsRuntime.put_env(:salix_web, :station_tasks,
-      connector: FakeConnector,
-      conversations: FakeConversations
-    )
+    fake_station_tasks()
 
     conv_4 = Ids.new_conversation_id()
 
@@ -12182,10 +10950,7 @@ defmodule SalixWeb.MultiSessionStationTaskTest do
         end
       )
 
-    SystemsRuntime.put_env(:salix_web, :station_tasks,
-      connector: FakeConnector,
-      conversations: FakeConversations
-    )
+    fake_station_tasks()
 
     put_log_1 = Agent.start_link(fn -> [] end) |> elem(1)
     on_exit(fn -> stop_if_alive(put_log_1) end)
@@ -12515,10 +11280,7 @@ defmodule SalixWeb.MultiSessionStationTaskTest do
 
     {:ok, _} = FakeConversations.start_link(messages: msgs_201)
 
-    SystemsRuntime.put_env(:salix_web, :station_tasks,
-      connector: FakeConnector,
-      conversations: FakeConversations
-    )
+    fake_station_tasks()
 
     # ── (a) vm_ready arrives BEFORE hello(run_B): must NOT stamp run_B onto run_A's sent=100
     # and must NOT send 101..200 to run_B; once hello(run_B, fetched: 0) arrives, delivers 1..100 first! ──
@@ -12812,10 +11574,7 @@ defmodule SalixWeb.MultiSessionStationTaskTest do
         ]
       )
 
-    SystemsRuntime.put_env(:salix_web, :station_tasks,
-      connector: FakeConnector,
-      conversations: FakeConversations
-    )
+    fake_station_tasks()
 
     conv = Ids.new_conversation_id()
 
@@ -12944,10 +11703,7 @@ defmodule SalixWeb.MultiSessionStationTaskTest do
         ]
       )
 
-    SystemsRuntime.put_env(:salix_web, :station_tasks,
-      connector: FakeConnector,
-      conversations: FakeConversations
-    )
+    fake_station_tasks()
 
     register_device(ctx, "sandbox_notice_dual", %{"tasks" => 2, "multi_session_tasks" => true})
 
@@ -12988,6 +11744,75 @@ defmodule SalixWeb.MultiSessionStationTaskTest do
            ] = put_params["messages"]
 
     assert Enum.sort(slots) == ["lead", "reviewer"]
+  end
+
+  defp fake_station_tasks do
+    SystemsRuntime.put_env(:salix_web, :station_tasks,
+      connector: FakeConnector,
+      conversations: FakeConversations
+    )
+  end
+
+  defp device_task_spec(ctx, conv_id, title, dev_id, now) do
+    %{
+      "group_id" => ctx.group,
+      "conversation_id" => conv_id,
+      "title" => title,
+      "creator_user_id" => "usr_owner",
+      "status" => "active",
+      "runs_on" => %{"kind" => "device", "device_id" => dev_id},
+      "worker_agent_id" => ctx.agent,
+      "conversation" => %{
+        "conversation_id" => conv_id,
+        "group_id" => ctx.group,
+        "type" => "task",
+        "title" => title,
+        "status" => "active",
+        "created_at" => now,
+        "updated_at" => now,
+        "metadata" => %{"runs_on" => %{"kind" => "device", "device_id" => dev_id}},
+        "participants" => [
+          agent_participant(ctx.agent, "worker", nil, "none", now),
+          agent_participant(ctx.agent, "worker", "reviewer", "none", now)
+        ]
+      }
+    }
+  end
+
+  defp agent_participant(agent_id, role_label, target_key, notify, now) do
+    %{
+      "actor_type" => "agent",
+      "agent_id" => agent_id,
+      "role_label" => role_label,
+      "state" => "active",
+      "payload" => %{"session_id" => Ids.new_session_id()},
+      "notification_filter" => %{"messages" => notify, "statuses" => notify},
+      "joined_at" => now,
+      "updated_at" => now
+    }
+    |> then(&if(target_key == :omit, do: &1, else: Map.put(&1, "target_key", target_key)))
+  end
+
+  defp create_sandbox(ctx, conversation_id, workspace, starts \\ nil) do
+    SalixStore.CodingSandboxes.create(%{
+      tenant_id: ctx.tenant,
+      group_id: ctx.group,
+      conversation_id: conversation_id,
+      workspace: workspace,
+      repo: nil,
+      agent_id: ctx.agent,
+      start: %{"requester" => "u1"},
+      starts: starts || [lead_start(ctx)]
+    })
+  end
+
+  defp lead_start(ctx) do
+    %{
+      "slot" => "lead",
+      "is_primary" => true,
+      "agent_id" => ctx.agent,
+      "start" => %{"slot" => "lead", "is_primary" => true}
+    }
   end
 
   defp stop_if_alive(pid) when is_pid(pid) do

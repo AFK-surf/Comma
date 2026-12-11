@@ -265,6 +265,7 @@ defmodule BridgeForTeams.ProjectIMConnects do
         case result do
           {:ok, connect} ->
             sync_inbound_principals(project, provider)
+            operator_reachable(project, provider)
 
             maybe_record_project_im_audit(
               project_im_action(provider, connect_action(connect, "updated")),
@@ -1294,6 +1295,23 @@ defmodule BridgeForTeams.ProjectIMConnects do
   end
 
   defp sync_inbound_principals(_project, _provider), do: :ok
+
+  # A Feishu or Lark app is ready once connected; a Slack connect only once
+  # its OAuth install completes in Salix (`Salix.Bindings.Operators`).
+  defp operator_reachable(project, provider) when provider in ["feishu", "lark"] do
+    case BridgeForTeams.Operators.Reachability.connect_ready(project, provider) do
+      :ok ->
+        :ok
+
+      {:error, reason} ->
+        Logger.warning("operator_reachable_enqueue_failed",
+          project_id: project.id,
+          reason: inspect(reason)
+        )
+    end
+  end
+
+  defp operator_reachable(_project, _provider), do: :ok
 
   defp validate_provider_for_kind(%Project{kind: kind}, provider)
        when kind in ["cxo", "privacy"] and provider not in ["feishu", "lark"],

@@ -59,7 +59,7 @@ defmodule SalixIM.SlackMessageMirror.Row do
   """
 
   alias SalixIM.SlackMessageMirror.{BlockPayload, BlockText}
-  alias SalixIM.Triage.CanonicalJSON
+  alias SalixIM.CanonicalJSON
 
   # `payload` is the source of truth; `blocks` is the same object for the
   # search/index path. Truncated JSON is not JSON, and an empty payload would

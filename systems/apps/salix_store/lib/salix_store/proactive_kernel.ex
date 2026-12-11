@@ -1013,4 +1013,423 @@ defmodule SalixStore.ProactiveKernel do
   end
 
   defp cited_refs(_other, _items_by_ref), do: []
+
+  # ---------------------------------------------------------------------------
+  # 7. Desktop T/R anchors: strict grammar, stable root identity, evidence edges
+  # ---------------------------------------------------------------------------
+
+  @anchor_types ~w(slack github github_run linear notion drive)
+  @document_anchor_types ~w(notion drive)
+  @ticket_anchor_types ~w(github linear)
+  @max_evidence_edges 4
+  @max_anchor_url_bytes 2_048
+
+  @slack_host ~r/^([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)\.slack\.com$/
+  @slack_channel ~r/^C[A-Z0-9]{6,}$/
+  @slack_ts ~r/^\d{1,12}\.\d{6}$/
+  @github_owner ~r/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/
+  @github_repo ~r/^[A-Za-z0-9._-]{1,100}$/
+  @positive_int ~r/^[1-9]\d{0,19}$/
+  @linear_slug ~r/^[a-z0-9][a-z0-9-]{0,63}$/
+  @linear_ident ~r/^([A-Za-z][A-Za-z0-9]{0,9})-([1-9]\d{0,8})$/
+  @notion_path ~r<^/(?:[^/?#]+/)*[^/?#]*?([0-9a-fA-F]{32})$>
+  @drive_id ~r/^[A-Za-z0-9_-]{20,128}$/
+
+  @anchor_keys %{
+    "slack" =>
+      ~r<^slack:([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)/(C[A-Z0-9]{6,})/(\d{1,12}\.\d{6})$>,
+    "github" =>
+      ~r<^github:([a-z0-9](?:[a-z0-9-]{0,38}))/([a-z0-9._-]{1,100})/(pull|issues)/([1-9]\d{0,19})$>,
+    "github_run" =>
+      ~r<^github_run:([a-z0-9](?:[a-z0-9-]{0,38}))/([a-z0-9._-]{1,100})/([1-9]\d{0,19})$>,
+    "linear" => ~r<^linear:([a-z0-9][a-z0-9-]{0,63})/([A-Z][A-Z0-9]{0,9})-([1-9]\d{0,8})$>,
+    "notion" => ~r<^notion:([0-9a-f]{32})$>,
+    "drive" => ~r<^drive:([A-Za-z0-9_-]{20,128})$>
+  }
+
+  @doc "The six strong desktop anchor types (`REQ-TR-01`)."
+  def anchor_types, do: @anchor_types
+
+  @doc """
+  Whether `type` is a document anchor (`notion`, `drive`). A document never
+  carries a root identity, never carries a dismissal and never claims a draft.
+  """
+  def document_anchor?(type), do: type in @document_anchor_types
+
+  @doc "Whether `type` is a ticket anchor (`github`, `linear`)."
+  def ticket_anchor?(type), do: type in @ticket_anchor_types
+
+  @doc """
+  Parses one strong anchor URL with `URI.new/1` and the closed per-type path
+  grammar. Only `https` on the default port, with no userinfo, on the exact
+  provider host. Slack accepts only `C` channels: `D` and `G` channels are
+  out of V1 scope (`:dm_or_private_group_out_of_scope`).
+
+  Returns `{:ok, %{"type", "key", ...}}` with the canonical `anchor_key`, or
+  `{:error, reason}`.
+  """
+  def anchor(url) when is_binary(url) and byte_size(url) <= @max_anchor_url_bytes do
+    with {:ok, %URI{scheme: "https", userinfo: nil, host: host, path: path} = uri}
+         when is_binary(host) and is_binary(path) <- URI.new(url),
+         true <- uri.port in [nil, 443] and not String.contains?(url, ["\\", " "]) do
+      parse_anchor(String.downcase(host), path, uri.query)
+    else
+      _ -> {:error, :invalid_anchor}
+    end
+  end
+
+  def anchor(_url), do: {:error, :invalid_anchor}
+
+  defp parse_anchor(host, path, query) do
+    cond do
+      match = Regex.run(@slack_host, host) -> slack_anchor(Enum.at(match, 1), path, query)
+      host == "github.com" -> github_anchor(String.split(path, "/"))
+      host == "linear.app" -> linear_anchor(String.split(path, "/"))
+      host in ["notion.so", "www.notion.so"] -> notion_anchor(path)
+      host == "docs.google.com" -> drive_anchor(:docs, String.split(path, "/"))
+      host == "drive.google.com" -> drive_anchor(:drive, String.split(path, "/"))
+      true -> {:error, :invalid_anchor}
+    end
+  end
+
+  defp slack_anchor(workspace_host, path, query) do
+    with ["", "archives", channel, "p" <> digits] <- String.split(path, "/"),
+         true <- Regex.match?(~r/^\d{7,20}$/, digits),
+         :ok <- slack_channel(channel),
+         {:ok, thread_ts} <- slack_thread_ts(query, digits) do
+      {seconds, micros} = String.split_at(digits, -6)
+
+      {:ok,
+       %{
+         "type" => "slack",
+         "key" => "slack:#{workspace_host}/#{channel}/#{thread_ts}",
+         "workspace_host" => workspace_host,
+         "channel" => channel,
+         "thread_ts" => thread_ts,
+         "message_ts" => seconds <> "." <> micros
+       }}
+    else
+      {:error, _} = error -> error
+      _ -> {:error, :invalid_anchor}
+    end
+  end
+
+  defp slack_channel(<<first, _::binary>>) when first in [?D, ?G],
+    do: {:error, :dm_or_private_group_out_of_scope}
+
+  defp slack_channel(channel) do
+    if Regex.match?(@slack_channel, channel), do: :ok, else: {:error, :invalid_anchor}
+  end
+
+  defp slack_thread_ts(query, digits) do
+    case (query && URI.decode_query(query)["thread_ts"]) || nil do
+      nil ->
+        {seconds, micros} = String.split_at(digits, -6)
+        {:ok, seconds <> "." <> micros}
+
+      ts when is_binary(ts) ->
+        if Regex.match?(@slack_ts, ts), do: {:ok, ts}, else: {:error, :invalid_anchor}
+    end
+  rescue
+    _ -> {:error, :invalid_anchor}
+  end
+
+  defp github_anchor(["", owner, repo, kind, number]) when kind in ["pull", "issues"] do
+    with :ok <- github_repo(owner, repo),
+         true <- Regex.match?(@positive_int, number) do
+      {:ok,
+       %{
+         "type" => "github",
+         "key" => "github:#{String.downcase(owner)}/#{String.downcase(repo)}/#{kind}/#{number}",
+         "owner" => String.downcase(owner),
+         "repo" => String.downcase(repo),
+         "kind" => kind,
+         "number" => number
+       }}
+    else
+      _ -> {:error, :invalid_anchor}
+    end
+  end
+
+  defp github_anchor(["", owner, repo, "actions", "runs", number]) do
+    with :ok <- github_repo(owner, repo),
+         true <- Regex.match?(@positive_int, number) do
+      {:ok,
+       %{
+         "type" => "github_run",
+         "key" => "github_run:#{String.downcase(owner)}/#{String.downcase(repo)}/#{number}",
+         "owner" => String.downcase(owner),
+         "repo" => String.downcase(repo),
+         "number" => number
+       }}
+    else
+      _ -> {:error, :invalid_anchor}
+    end
+  end
+
+  defp github_anchor(_segments), do: {:error, :invalid_anchor}
+
+  defp github_repo(owner, repo) do
+    if Regex.match?(@github_owner, owner) and Regex.match?(@github_repo, repo) and
+         repo not in [".", ".."],
+       do: :ok,
+       else: :error
+  end
+
+  defp linear_anchor(["", slug, "issue", ident | _rest]) do
+    slug = String.downcase(slug)
+
+    with true <- Regex.match?(@linear_slug, slug),
+         [_, team, number] <- Regex.run(@linear_ident, ident) do
+      id = String.upcase(team) <> "-" <> number
+
+      {:ok,
+       %{
+         "type" => "linear",
+         "key" => "linear:#{slug}/#{id}",
+         "workspace_slug" => slug,
+         "identifier" => id
+       }}
+    else
+      _ -> {:error, :invalid_anchor}
+    end
+  end
+
+  defp linear_anchor(_segments), do: {:error, :invalid_anchor}
+
+  defp notion_anchor(path) do
+    case Regex.run(@notion_path, path) do
+      [_, hex] ->
+        hex = String.downcase(hex)
+        {:ok, %{"type" => "notion", "key" => "notion:" <> hex, "page_id" => hex}}
+
+      _ ->
+        {:error, :invalid_anchor}
+    end
+  end
+
+  defp drive_anchor(:docs, ["", kind, "d", id | _rest])
+       when kind in ["document", "spreadsheets", "presentation"],
+       do: drive_file(id)
+
+  defp drive_anchor(:drive, ["", "file", "d", id | _rest]), do: drive_file(id)
+  defp drive_anchor(_host, _segments), do: {:error, :invalid_anchor}
+
+  defp drive_file(id) do
+    if Regex.match?(@drive_id, id),
+      do: {:ok, %{"type" => "drive", "key" => "drive:" <> id, "file_id" => id}},
+      else: {:error, :invalid_anchor}
+  end
+
+  @doc """
+  Validates a client-supplied canonical `anchor_key` of `type` against the
+  same grammar `anchor/1` produces. Returns `{:ok, anchor}` with the parsed
+  parts, or `{:error, :invalid_anchor}`.
+  """
+  def anchor_from_key(type, key) when is_binary(type) and is_binary(key) do
+    with %Regex{} = regex <- Map.get(@anchor_keys, type),
+         [_ | parts] <- Regex.run(regex, key) do
+      {:ok, Map.merge(%{"type" => type, "key" => key}, anchor_parts(type, parts))}
+    else
+      _ -> {:error, :invalid_anchor}
+    end
+  end
+
+  def anchor_from_key(_type, _key), do: {:error, :invalid_anchor}
+
+  defp anchor_parts("slack", [host, channel, ts]),
+    do: %{"workspace_host" => host, "channel" => channel, "thread_ts" => ts, "message_ts" => ts}
+
+  defp anchor_parts("github", [owner, repo, kind, number]),
+    do: %{"owner" => owner, "repo" => repo, "kind" => kind, "number" => number}
+
+  defp anchor_parts("github_run", [owner, repo, number]),
+    do: %{"owner" => owner, "repo" => repo, "number" => number}
+
+  defp anchor_parts("linear", [slug, team, number]),
+    do: %{"workspace_slug" => slug, "identifier" => team <> "-" <> number}
+
+  defp anchor_parts("notion", [hex]), do: %{"page_id" => hex}
+  defp anchor_parts("drive", [id]), do: %{"file_id" => id}
+
+  @doc """
+  The immutable server-owned root key of a discussion root:
+  `rk1:` and the first 32 hex digits of the SHA-256 of the canonical JSON
+  `[owner_id, workspace_id, source_account_subject, root_anchor_key]`
+  (36 bytes). It never changes when later messages add links.
+  """
+  def root_key(owner_id, workspace_id, subject, anchor_key)
+      when is_binary(owner_id) and is_binary(workspace_id) and is_binary(subject) and
+             is_binary(anchor_key) do
+    digest =
+      [owner_id, workspace_id, subject, anchor_key]
+      |> Jason.encode!()
+      |> then(&:crypto.hash(:sha256, &1))
+      |> Base.encode16(case: :lower)
+      |> binary_part(0, 32)
+
+    "rk1:" <> digest
+  end
+
+  @doc """
+  The depth-1 evidence edges a root names: `urls` are the links its own
+  messages carry, in message order. At most four distinct strong anchors
+  other than the root, in order of first mention. Each edge is `document` (Notion, Drive), `ticket` (GitHub issue or
+  pull request, Linear), `run` (GitHub Actions) or `thread` (another Slack
+  thread). Edges are never followed further and never join two roots.
+  """
+  def evidence_edges(root_key, urls) when is_binary(root_key) and is_list(urls) do
+    urls
+    |> Enum.flat_map(fn url ->
+      case anchor(url) do
+        {:ok, %{"key" => key} = edge} when key != root_key -> [Map.put(edge, "url", url)]
+        _ -> []
+      end
+    end)
+    |> Enum.uniq_by(& &1["key"])
+    |> Enum.take(@max_evidence_edges)
+    |> Enum.map(&Map.put(&1, "kind", edge_kind(&1["type"])))
+  end
+
+  defp edge_kind(type) when type in @document_anchor_types, do: "document"
+  defp edge_kind(type) when type in @ticket_anchor_types, do: "ticket"
+  defp edge_kind("github_run"), do: "run"
+  defp edge_kind("slack"), do: "thread"
+
+  @doc """
+  Whether a ticket edge joins the root's context: only when the root names the
+  ticket and the ticket names the root back (mutual explicit reference). A
+  document edge, or a one-way reference, never joins.
+  """
+  def mutual_ticket_edge?(root_anchor_key, edge, edge_reference_keys)
+      when is_binary(root_anchor_key) and is_map(edge) do
+    ticket_anchor?(edge["type"]) and root_anchor_key in List.wrap(edge_reference_keys)
+  end
+
+  @doc """
+  The legacy strong key (`keys/1`) of a strictly parsed anchor, so a T/R root
+  meets the active station worker anchors that `keys/1` produces
+  (`github:<owner>/<repo>/<num>`, `github-run:<owner>/<repo>/<num>`,
+  `linear:<KEY>-<num>`, `slack:<channel>/<thread_ts>`, `notion:<hex>`,
+  `drive:<id>`). GitHub keys are lowercased; compare them with
+  `legacy_key_normal/1` of the worker side.
+  """
+  def worker_match_key(%{"type" => "github", "owner" => o, "repo" => r, "number" => n}),
+    do: String.downcase("github:#{o}/#{r}/#{n}")
+
+  def worker_match_key(%{"type" => "github_run", "owner" => o, "repo" => r, "number" => n}),
+    do: String.downcase("github-run:#{o}/#{r}/#{n}")
+
+  def worker_match_key(%{"type" => "linear", "identifier" => id}), do: "linear:" <> id
+
+  def worker_match_key(%{"type" => "slack", "channel" => c, "thread_ts" => ts}),
+    do: "slack:#{c}/#{ts}"
+
+  def worker_match_key(%{"type" => "notion", "page_id" => hex}), do: "notion:" <> hex
+  def worker_match_key(%{"type" => "drive", "file_id" => id}), do: "drive:" <> id
+  def worker_match_key(_anchor), do: nil
+
+  @doc "A legacy strong key in the form `worker_match_key/1` compares (GitHub keys lowercased)."
+  def legacy_key_normal("github:" <> _ = key), do: String.downcase(key)
+  def legacy_key_normal("github-run:" <> _ = key), do: String.downcase(key)
+  def legacy_key_normal(key), do: key
+
+  @doc """
+  The normalized evidence revision of an anchored read (`REQ-TR-03`):
+  `ev1:` and the SHA-256 of the canonical JSON of the root identity, the
+  source subjects, the human messages in the anchored window (`id`,
+  `author_id`, `edited_ts`, `text`, the owner's own included) and the evidence
+  edges (`id`, `normalized_content`). Bot messages, link unfurls, join and
+  leave notices and reactions are excluded before hashing, so they never
+  change it.
+  """
+  def evidence_rev(%{} = read) do
+    # The digest of a message's whole text (`text_sha256`) and of an edge's
+    # whole human content (`content_sha256`) count too: an edit past the
+    # prompt's cut still changes the revision.
+    messages =
+      for %{} = m <- List.wrap(read["messages"]), human_message?(m) do
+        [to_string(m["id"]), to_string(m["author_id"]), m["edited_ts"], m["text"] || ""] ++
+          List.wrap(m["text_sha256"])
+      end
+
+    edges =
+      for %{} = e <- List.wrap(read["edges"]),
+          do: [to_string(e["key"]), e["normalized_content"]] ++ List.wrap(e["content_sha256"])
+
+    payload = [
+      to_string(read["root_key"]),
+      Enum.sort(Enum.map(List.wrap(read["source_subjects"]), &to_string/1)),
+      messages,
+      Enum.sort(edges)
+    ]
+
+    "ev1:" <>
+      (payload
+       |> Jason.encode!()
+       |> then(&:crypto.hash(:sha256, &1))
+       |> Base.encode16(case: :lower))
+  end
+
+  @non_human_subtypes ~w(bot_message channel_join channel_leave group_join group_leave
+    channel_topic channel_purpose channel_name pinned_item unpinned_item)
+
+  @doc "Whether a normalized message is a person's message (not a bot or system notice)."
+  def human_message?(%{} = m) do
+    m["bot"] != true and m["subtype"] not in @non_human_subtypes and is_binary(m["text"])
+  end
+
+  def human_message?(_m), do: false
+
+  @doc """
+  Arbitrates one T/R evaluation of a root at the owner's breakpoint
+  (`REQ-TR-04`), pure over the stored T/R state of the root's Home matter:
+
+    * an accepted proposal (`task_id` or an acceptance receipt) absorbs both
+      lanes (`:already_accepted`);
+    * a dismissal holds both lanes at its `intent_epoch` (`:already_handled`);
+    * a draft that is ready or a delivered proposal at this epoch is not
+      offered again (`:already_handled`);
+    * R needs the owner's verifiable responsibility, a complete anchored
+      window and the R bar; it wins over T;
+    * T needs the T bar; in place of an R that failed at this epoch it is
+      offered only at the anchor (`{:lane, "T", :fallback}`).
+  """
+  def tr_lane(%{} = attrs) do
+    tr = attrs[:tr] || %{}
+    epoch = attrs[:intent_epoch]
+
+    r_ready? =
+      attrs[:r?] == true and attrs[:owner_responsible?] == true and attrs[:complete?] == true
+
+    r_failed? = not is_nil(tr["r_failed"]) and tr["r_failed"] == epoch
+
+    cond do
+      attrs[:accepted?] == true ->
+        {:skip, :already_accepted}
+
+      tr["dismissed"] != nil and tr["dismissed"] == epoch ->
+        {:skip, :already_handled}
+
+      is_map(tr["draft"]) ->
+        {:skip, :already_handled}
+
+      tr["delivered"] == epoch and tr["lane"] == "T" ->
+        {:skip, :already_handled}
+
+      r_ready? and not r_failed? ->
+        {:lane, "R"}
+
+      # T in place of an R that failed at this epoch: only while the owner
+      # pauses at the anchor, and marked so the client checks it again.
+      r_ready? and attrs[:t?] == true ->
+        if attrs[:at_anchor?] == true, do: {:lane, "T", :fallback}, else: {:skip, :abstain}
+
+      attrs[:t?] == true ->
+        {:lane, "T"}
+
+      true ->
+        {:skip, :abstain}
+    end
+  end
 end

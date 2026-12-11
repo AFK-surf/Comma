@@ -27,7 +27,8 @@ defmodule SalixAgent.BrowserConnectionTest do
          plug: {Endpoint, SystemsRuntime.Proc.self()},
          ip: {127, 0, 0, 1},
          port: 0,
-         startup_log: false}
+         startup_log: false,
+         thousand_island_options: [num_acceptors: 2]}
       )
 
     {:ok, {_, port}} = ThousandIsland.listener_info(server)
@@ -38,7 +39,7 @@ defmodule SalixAgent.BrowserConnectionTest do
       )
 
     ready = SystemsRuntime.Task.async(fn -> Connection.command(conn, "Browser.getVersion") end)
-    assert_receive {:command, socket, %{"id" => id, "method" => "Browser.getVersion"}}
+    settle_receive({:command, socket, %{"id" => id, "method" => "Browser.getVersion"}})
     SystemsRuntime.Proc.send(socket, {:reply, %{"id" => id, "result" => %{}}})
     assert SystemsRuntime.Task.await(ready, :infinity) == {:ok, %{}}
     %{conn: conn}
@@ -46,14 +47,14 @@ defmodule SalixAgent.BrowserConnectionTest do
 
   test "correlates replies while keeping provider errors out of results", %{conn: conn} do
     first = SystemsRuntime.Task.async(fn -> Connection.command(conn, "Target.getTargets") end)
-    assert_receive {:command, socket, %{"id" => first_id}}
+    settle_receive({:command, socket, %{"id" => first_id}})
 
     second =
       SystemsRuntime.Task.async(fn ->
         Connection.command(conn, "Page.navigate", %{url: "https://example.com"}, "tab")
       end)
 
-    assert_receive {:command, ^socket, %{"id" => second_id, "sessionId" => "tab"}}
+    settle_receive({:command, ^socket, %{"id" => second_id, "sessionId" => "tab"}})
 
     SystemsRuntime.Proc.send(
       socket,
@@ -75,12 +76,12 @@ defmodule SalixAgent.BrowserConnectionTest do
         Connection.command(conn, "Input.insertText", %{text: "once"}, "tab")
       end)
 
-    assert_receive {:command, socket, %{"method" => "Input.insertText"}}
+    settle_receive({:command, socket, %{"method" => "Input.insertText"}})
     monitor = SystemsRuntime.Proc.monitor(conn)
     SystemsRuntime.Proc.send(socket, :disconnect)
     assert SystemsRuntime.Task.await(pending, :infinity) == {:error, :browser_outcome_unknown}
-    assert_receive {:DOWN, ^monitor, :process, ^conn, :normal}
-    refute_receive {:command, _, _}, 100
+    settle_receive({:DOWN, ^monitor, :process, ^conn, :normal})
+    settle_refute_receive({:command, _, _}, 100)
   end
 
   test "distinguishes pre-execution stale context errors from mid-execution destruction", %{

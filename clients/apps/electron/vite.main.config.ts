@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { defineConfig } from "vite";
+import { nativeCapabilityArtifacts } from "../../vite/native-capability-artifacts";
 import { resolveElectronDisplayVersion } from "./src/app-version";
 import { getCommaReleaseConfig } from "./src/release-config";
 
@@ -15,6 +16,7 @@ const displayVersion = resolveElectronDisplayVersion({
 });
 
 export default defineConfig({
+  plugins: [nativeCapabilityArtifacts()],
   define: {
     COMMA_DEFINED_BUILD_FLAVOR: JSON.stringify(releaseConfig.flavor),
     COMMA_DEFINED_DISPLAY_VERSION: JSON.stringify(displayVersion),

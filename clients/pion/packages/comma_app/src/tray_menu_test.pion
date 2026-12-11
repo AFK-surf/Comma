@@ -78,12 +78,8 @@ fn tray_test_extras() -> TrayMenuExtras {
     open_keys: "Alt+,",
     quick_chat_enabled: true,
     quick_chat_hint: tray_shortcut_display("tap:meta", comma_app_state::Platform::MacOS),
-    can_meeting: true,
     usage_refreshing: false,
     usage_refresh_failed: false,
-    awake_while_working: true,
-    has_last_download: false,
-    has_desk: true,
     now_ms: comma_app_state::fixture_now_ms,
   }
 }
@@ -132,8 +128,8 @@ test "tray snapshot: 1:1 Electron sections, critical <10% meter, duplicate accou
   // Invariant: no leading, trailing, or consecutive Separator rows
   debug_assert(snap.rows.length() > 10, "populated tray snapshot")
   match snap.rows[0] {
-    TrayRowKind::BrandHeader(t, sub, s, rec) => debug_assert(t == "Lin's Workspace" && sub == "lin@example.com" && s && !rec, "brand header")
-    _ => debug_assert(false, "first row must be BrandHeader")
+    TrayRowKind::ActionRow(_, _, act, _, _, _, _, _, _) => debug_assert(act == TrayMenuAction::OpenComma, "Open Comma first, no header above it")
+    _ => debug_assert(false, "first row must be Open Comma")
   }
   let mut prev_sep = false
   let mut saw_monthly = false
@@ -227,11 +223,11 @@ test "tray UI: renders light & dark, dispatches real actions, Esc dismisses, and
     platform=0,
   )
   t.run_shown(300.0)
-  debug_assert(shows(t, "Lin's Workspace"), "shows workspace header, got: \{joined(drawn_words(t))}")
+  debug_assert(!shows(t, "Lin's Workspace") && !shows(t, "lin@example.com"), "no workspace header (the old tray had none), got: \{joined(drawn_words(t))}")
   debug_assert(shows(t, msg("electron_tray_usage_monthly_credits")), "shows Monthly credits meter")
   debug_assert(shows(t, msg("electron_tray_usage_5h")), "shows 5-hour limit meter")
   debug_assert(shows(t, msg("electron_tray_usage_refresh")), "shows Refresh row")
-  debug_assert(shows(t, "Record Meeting"), "shows Record Meeting row")
+  debug_assert(!shows(t, "Record Meeting") && !shows(t, "New Task") && !shows(t, msg("nav_sign_out")), "no row the old tray had not")
 
   // Click real action rows
   t.tap_text(msg("electron_tray_usage_refresh"))
@@ -242,16 +238,16 @@ test "tray UI: renders light & dark, dispatches real actions, Esc dismisses, and
   t.run_shown(200.0)
   debug_assert(fired.contains(TrayMenuAction::OpenTask("t-q4")), "In-progress task clicked")
 
-  t.tap_text("Record Meeting")
+  t.tap_text(msg("electron_tray_more_tasks"))
   t.run_shown(200.0)
-  debug_assert(fired.contains(TrayMenuAction::ToggleMeeting), "Record Meeting clicked")
+  debug_assert(fired.contains(TrayMenuAction::MoreTasks), "More tasks clicked")
 
   // Switch to dark theme and active recording state — exercises reactive tree update under motion judge
   comma_ui::set_dark(Some(true))
   let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::StartManual(comma_app_state::fixture_now_ms))))
   extras.set(TrayMenuExtras::{ ..tray_test_extras(), usage_refreshing: true })
   t.run_shown(300.0)
-  debug_assert(shows(t, "Stop Meeting Recording") && shows(t, "REC"), "dark mode shows Stop Meeting Recording + REC")
+  debug_assert(!shows(t, "Stop Meeting Recording") && !shows(t, "REC"), "recording shows nothing in the menu (the old tray showed nothing)")
   debug_assert(shows(t, msg("electron_tray_usage_updating")), "shows Updating… capsule while refreshing")
 
   // Escape dismisses the popover
@@ -260,28 +256,6 @@ test "tray UI: renders light & dark, dispatches real actions, Esc dismisses, and
   debug_assert(fired.contains(TrayMenuAction::Dismiss), "Escape dispatches Dismiss")
   t.dispose()
   comma_ui::set_dark(None)
-}
-
-test "tray R1 probe 1 (P1 #5): header reflects live active workspace from m.ui.workspaces" {
-  set_locale(comma_i18n::Locale::En)
-  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Login)
-  let _ = m.dispatch(comma_app_state::AppAction::SignedIn)
-  let acc = m.account.get()
-  let _ = m.dispatch(comma_app_state::AppAction::AccountLoaded(comma_app_state::Account::{ ..acc, name: "Alice", email: "alice@example.com" }))
-  let ws_list = [
-    comma_app_state::WorkspaceRef::{ id: "ws_a", name: "Research", kind: "standard", org_name: "", icon_hash: "", status: "", org_status: None },
-    comma_app_state::WorkspaceRef::{ id: "ws_b", name: "Design", kind: "team", org_name: "Acme", icon_hash: "", status: "", org_status: None },
-  ]
-  let _ = m.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded(ws_list, "ws_a")))
-  match tray_menu_snapshot(m, tray_test_extras()).rows[0] {
-    TrayRowKind::BrandHeader(title, sub, _, _) => debug_assert(title == "Research" && sub == "alice@example.com", "active workspace Research, actual: \{title}")
-    _ => debug_assert(false, "missing header")
-  }
-  let _ = m.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded(ws_list, "ws_b")))
-  match tray_menu_snapshot(m, tray_test_extras()).rows[0] {
-    TrayRowKind::BrandHeader(title, _, _, _) => debug_assert(title == "Design", "switched workspace Design, actual: \{title}")
-    _ => debug_assert(false, "missing header after switch")
-  }
 }
 
 test "tray R1 probe 2 (P1 #3): Refresh remains clickable mid-flight to queue follow-up" {
@@ -314,7 +288,7 @@ test "tray R1 probes 3-5 (P2 #6): Down+Enter from fresh window and keyboard focu
   debug_assert(fired1.contains(TrayMenuAction::OpenComma), "Down + Enter from fresh window, fired=\{fired1.length()}")
   t1.dispose()
 
-  // Probe 4: Down + Down (NewTask) survives refresh settling (Updating -> Updated 8m ago) without losing focus
+  // Probe 4: Down + Down (Quick Chat) survives refresh settling (Updating -> Updated 8m ago) without losing focus
   let m2 = tray_test_model()
   let working = signals::signal(TrayMenuExtras::{ ..tray_test_extras(), usage_refreshing: true })
   let fired2 : Array[TrayMenuAction] = []
@@ -326,7 +300,7 @@ test "tray R1 probes 3-5 (P2 #6): Down+Enter from fresh window and keyboard focu
   t2.run_for(100.0)
   t2.key(ui::key_enter)
   t2.run_for(100.0)
-  debug_assert(fired2.contains(TrayMenuAction::NewTask), "Enter on selected New Task after refresh settles, actions=\{fired2.length()}")
+  debug_assert(fired2.contains(TrayMenuAction::QuickChat), "Enter on selected Quick Chat after refresh settles, actions=\{fired2.length()}")
   t2.dispose()
 
   // Probe 5: control two Down presses with stable snapshot
@@ -339,7 +313,7 @@ test "tray R1 probes 3-5 (P2 #6): Down+Enter from fresh window and keyboard focu
   t3.run_for(100.0)
   t3.key(ui::key_enter)
   t3.run_for(100.0)
-  debug_assert(fired3.contains(TrayMenuAction::NewTask), "same keys with stable snapshot")
+  debug_assert(fired3.contains(TrayMenuAction::QuickChat), "same keys with stable snapshot")
   t3.dispose()
 }
 
@@ -389,20 +363,12 @@ test "tray R2 probe 1 (P1): cold subscription arrival keeps keyboard focus on ch
   t.run_for(100.0)
   t.key(ui::key_enter)
   t.run_for(100.0)
-  debug_assert(fired.contains(TrayMenuAction::NewTask), "cold profile arrival; Enter on New Task, actions=\{fired.length()}")
+  debug_assert(fired.contains(TrayMenuAction::QuickChat), "cold profile arrival; Enter on Quick Chat, actions=\{fired.length()}")
   t.dispose()
 }
 
-test "tray R2 probes 2-3 (P2): cold signed-in header never leaks Smoke Workspace; checking profiles excluded" {
+test "tray R2 probe 3 (P2): checking profiles excluded" {
   set_locale(comma_i18n::Locale::En)
-  // Probe 2: cold signed-in session before workspace list arrival must never show fixture "Smoke Workspace"
-  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Login)
-  let _ = m.dispatch(comma_app_state::AppAction::SignedIn)
-  let _ = m.dispatch(comma_app_state::AppAction::AccountLoaded(comma_app_state::Account::{ ..m.account.get(), name: "Alice", email: "alice@example.com" }))
-  match tray_menu_snapshot(m, tray_test_extras()).rows[0] {
-    TrayRowKind::BrandHeader(title, _, _, _) => debug_assert(title != "Smoke Workspace" && title == "Alice", "signed in before workspace list; heading=\{title}")
-    _ => debug_assert(false, "brand header missing")
-  }
 
   // Probe 3: status="checking" subscription is excluded (only active/connected pass profile_ok)
   let checking = comma_app_state::ProfileRow::{ ..comma_app_state::profile_row_empty, id: "p1", source: "claude", subscription: true, status: "checking", windows: [comma_app_state::QuotaRow::{ period: "5h", model: "", percent: 65, reset_at: "" }] }
@@ -438,7 +404,7 @@ fn tray_r3_update_pointer(change : Bool) -> Unit {
   }
   t.tap(x + w / 2.0, y + h / 2.0)
   t.run_shown(100.0)
-  debug_assert(actions == [TrayMenuAction::CheckUpdates], "Check for Updates stayed under pointer without misclicking SignOut: count=\{actions.length()}")
+  debug_assert(actions == [TrayMenuAction::CheckUpdates], "Check for Updates stayed under pointer without misclicking another row: count=\{actions.length()}")
   if change {
     // Closing and reopening (bumping open_rev while hidden) applies the deferred task removal cleanly
     t.frames_unjudged(true)
@@ -603,7 +569,7 @@ test "tray warm reopen: reuses view tree when shape is unchanged, resets focus, 
   let (_, y1, _, _) = t.rect_of(msg("electron_tray_check_updates")).unwrap_or((0.0, 0.0, 0.0, 0.0))
   debug_assert(y1 > 0.0 && shows(t, "Updated 8m ago"), "initial open renders 8m ago capsule")
 
-  // Move keyboard focus down to New Task before closing/reopening
+  // Move keyboard focus down to Quick Chat before closing/reopening
   t.key(ui::key_code_down)
   t.key(ui::key_code_down)
   t.run_shown(50.0)
@@ -692,4 +658,35 @@ test "Cycle 15 parity: zero-alloc tray_lower_ascii/tray_upper_ascii and hidden-g
   debug_assert(shows(t, "Updated 15m ago"), "reopening visible tray reflects latest capsule immediately")
   debug_assert(!t.wanted_after().is_finite(), "reopened visible tray settles to 0 FPS: why=\{t.wanted_why()}")
   t.dispose()
+}
+
+test "tray rows: the old tray's in its order (status-tray.ts :360-450), from Open Comma at the top: Open, Quick Chat, In progress and More tasks, the usage, Settings, the version, Check for Updates, Quit; nothing else" {
+  set_locale(comma_i18n::Locale::En)
+  let snap = tray_menu_snapshot(tray_test_model(), tray_test_extras())
+  let ids : Array[String] = []
+  for id in snap.row_ids {
+    if id == "" || id.starts_with("task:") || (id.starts_with("usage:") && id != "usage:comma:header") {
+      continue
+    }
+    ids.push(id)
+  }
+  debug_assert(ids == ["action:open", "action:quick-chat", "tasks:header", "action:more-tasks", "usage:comma:header", "action:refresh", "action:usage-settings", "action:settings", "version:header", "action:check-updates", "action:quit"], "rows: " + ids.join(","))
+}
+
+test "tray: Quit shows ⌘Q on the Mac and no shortcut on Windows, where Ctrl+Q quits nothing (Electron's quit role)" {
+  set_locale(comma_i18n::Locale::En)
+  let hint = fn(m : comma_app_state::AppModel) -> String {
+    let snap = tray_menu_snapshot(m, tray_test_extras())
+    let mut out = "missing"
+    for r in snap.rows {
+      match r {
+        TrayRowKind::ActionRow(_, h, act, _, _, _, _, _, _) => if act == TrayMenuAction::Quit { out = h }
+        _ => ()
+      }
+    }
+    out
+  }
+  debug_assert(hint(tray_test_model()) == "⌘ Q", "the Mac: ⌘Q")
+  let win = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, platform=comma_app_state::Platform::Windows)
+  debug_assert(hint(win) == "", "Windows: none: \{hint(win)}")
 }

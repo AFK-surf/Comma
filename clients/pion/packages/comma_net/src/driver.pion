@@ -11,8 +11,8 @@
 //   `CloseStream` fires: the socket is shut down, so a stream blocked in a read ends at once.
 // - A download (`Effect::Download`) runs as a request does, its body written where downloads go as it arrives (at
 //   most `DOWNLOAD_FLUSH_BYTES` held at once) under a `.part` name, then given a free name; never held whole.
-// - Timers: one clock thread wakes every `TICK_MS` and reports due timers (the core's own deadlines; a cancelled one is
-//   ignored by the core).
+// - Timers: one clock thread (clock.pion) sleeps until the nearest due timer, or until it is told of one set or
+//   cancelled, and reports each due timer (the core's own deadlines; a cancelled one is ignored by the core).
 // - The credential vault (vault.pion) and the cache store run on the host's thread; the vault attaches bearers and
 //   refuses requests of a lease its gate does not hold, before anything is sent.
 // - Google sign-in: a loopback listener thread, the system browser opened by whoever runs the host (`OpenBrowser`),
@@ -22,8 +22,6 @@ import "comma_core"
 import "comma_protocol"
 import "comma_store"
 import "comma_tls"
-
-pub let TICK_MS : Int = 10
 
 // A download's bytes are written out each time this many have come (and at its end).
 pub let DOWNLOAD_FLUSH_BYTES : Int = 1048576
@@ -52,8 +50,8 @@ pub enum HostCall {
   HttpFile(Int, WireRequest, String, Int64, Int, Int64)
   // id, request, the file's name (`Effect::Download`)
   Download(Int, WireRequest, String)
-  // id, a picture's web address, the most bytes kept, the API origin (`Effect::WebGet`)
-  WebGet(Int, String, Int, String)
+  // id, a picture's web address, the most bytes kept (`Effect::WebGet`)
+  WebGet(Int, String, Int)
   // `Abort` and `CloseStream`: stop it now.
   Cancel(Int)
   SetTimer(Int, Int64)
@@ -69,15 +67,24 @@ pub enum HostCall {
   StoreDelete(String)
   StoreDeletePrefix(String)
   StoreBatch(ImmArray[comma_core::StoreOp])
+  StoreKeep(Int, ImmArray[comma_core::StoreOp])
   VoiceCallOpen(Int, Int, String, String, String)
   VoiceCallSend(Int, String)
   VoiceCallClose(Int, Bool)
   // id, key (hex), relays, route policy (`Effect::MeshOpen`)
   MeshOpen(Int, String, ImmArray[String], String)
-  // id, link, station, relays, ips, credential, method, path, headers, body ("" none), timeout (`Effect::MeshAsk`)
-  MeshAsk(Int, String, String, ImmArray[String], ImmArray[String], String, String, String, ImmArray[(String, String)], String, Int)
+  // id, link, station, relays, ips, credential, method, path, headers, body ("" none), timeout, a stream
+  // (`Effect::MeshAsk`, `Effect::MeshStream`)
+  MeshAsk(Int, String, String, ImmArray[String], ImmArray[String], String, String, String, ImmArray[(String, String)], String, Int, Bool)
   MeshCancel(Int)
   MeshReset
+  // A socket through Salix (`Effect::MeshCarry`): id, URL, single-use ticket; its close.
+  MeshCarry(Int, String, String)
+  MeshUncarry(Int)
+  // Usage analytics (analytics_send.pion): one event's body to send to `<base>/i/v0/e/` under consent generation `gen`;
+  // and the consent turned off, its new generation: what is queued or under way of an older one is dropped.
+  AnalyticsCapture(Int, String, String)
+  AnalyticsStop(Int)
 }
 
 pub fn host_call(base : String, e : comma_core::Effect) -> HostCall {
@@ -87,7 +94,7 @@ pub fn host_call(base : String, e : comma_core::Effect) -> HostCall {
     comma_core::Effect::HttpFile(id, r, f, _) => HostCall::HttpFile(id, wire(base, r), f.path, f.offset, f.length, f.size)
     comma_core::Effect::Abort(id) => HostCall::Cancel(id)
     comma_core::Effect::Download(id, r, name) => HostCall::Download(id, wire(base, r), name)
-    comma_core::Effect::WebGet(id, url, max) => HostCall::WebGet(id, url, max, base)
+    comma_core::Effect::WebGet(id, url, max) => HostCall::WebGet(id, url, max)
     comma_core::Effect::CloseStream(id) => HostCall::Cancel(id)
     comma_core::Effect::SetTimer(id, at) => HostCall::SetTimer(id, at)
     comma_core::Effect::CancelTimer(id) => HostCall::CancelTimer(id)
@@ -101,14 +108,19 @@ pub fn host_call(base : String, e : comma_core::Effect) -> HostCall {
     comma_core::Effect::StoreDelete(k) => HostCall::StoreDelete(k)
     comma_core::Effect::StoreDeletePrefix(p) => HostCall::StoreDeletePrefix(p)
     comma_core::Effect::StoreBatch(ops) => HostCall::StoreBatch(ops)
+    comma_core::Effect::StoreKeep(id, ops) => HostCall::StoreKeep(id, ops)
     comma_core::Effect::VoiceCallOpen(id, gen, url, key, first) => HostCall::VoiceCallOpen(id, gen, url, key, first)
     comma_core::Effect::VoiceCallSend(id, text) => HostCall::VoiceCallSend(id, text)
     comma_core::Effect::VoiceCallClose(id, graceful) => HostCall::VoiceCallClose(id, graceful)
     comma_core::Effect::MeshOpen(id, key, relays, policy) => HostCall::MeshOpen(id, key, relays.to_imm(), policy)
     comma_core::Effect::MeshAsk(id, r, timeout) =>
-    HostCall::MeshAsk(id, r.link, r.station, r.relays.to_imm(), r.ips.to_imm(), r.credential, r.method, r.path, r.headers.to_imm(), r.body.unwrap_or(""), timeout)
+    HostCall::MeshAsk(id, r.link, r.station, r.relays.to_imm(), r.ips.to_imm(), r.credential, r.method, r.path, r.headers.to_imm(), r.body.unwrap_or(""), timeout, false)
+    comma_core::Effect::MeshStream(id, r, timeout) =>
+    HostCall::MeshAsk(id, r.link, r.station, r.relays.to_imm(), r.ips.to_imm(), r.credential, r.method, r.path, r.headers.to_imm(), r.body.unwrap_or(""), timeout, true)
     comma_core::Effect::MeshCancel(id) => HostCall::MeshCancel(id)
     comma_core::Effect::MeshReset => HostCall::MeshReset
+    comma_core::Effect::MeshCarry(id, url, ticket) => HostCall::MeshCarry(id, url, ticket)
+    comma_core::Effect::MeshUncarry(id) => HostCall::MeshUncarry(id)
   }
 }
 
@@ -182,6 +194,8 @@ pub enum NetEvent {
   // The host is up: what the cache store kept (the core's `Start`), and the host's wall clock (ms since the epoch) at
   // a moment of the monotonic clock (µs), so a core on another thread keeps the host's time without a `World`.
   Kept(ImmArray[(String, String)], Int64, Int64)
+  // A `StoreKeep`'s answer: its id, and whether that batch was kept on the device.
+  StoreKept(Int, Bool)
   Http(Int, Int, ImmArray[(String, String)], String)
   HttpFailed(Int, String)
   StreamHead(Int, Int, String)
@@ -210,6 +224,14 @@ pub enum NetEvent {
   MeshOpened(Int, Bool, String, String, String)
   // A request to a station: id, how it ended (0 answered, 1 refused, 2 failed), status, headers, body, code, words.
   MeshDone(Int, Int, Int, ImmArray[(String, String)], String, String, String)
+  // A stream from a station, before it ends (`MeshDone`): its head (id, status, headers), each piece of its body.
+  MeshHead(Int, Int, ImmArray[(String, String)])
+  MeshData(Int, String)
+  // A socket through Salix: registered or not (id, registered, why: never its URL or ticket), then closed.
+  MeshCarried(Int, Bool, String)
+  MeshCarryEnded(Int)
+  // A usage analytics event's end (analytics_send.pion): its generation and status (0 not sent: dropped or failed).
+  AnalyticsDone(Int, Int)
   Quit
 }
 
@@ -217,6 +239,7 @@ pub enum NetEvent {
 pub fn to_input(ev : NetEvent) -> Option[comma_core::Input] {
   match ev {
     NetEvent::Kept(entries, _, _) => Some(comma_core::Input::Start(entries.to_array()))
+    NetEvent::StoreKept(id, ok) => Some(comma_core::Input::StoreKept(id, ok))
     NetEvent::Http(id, status, hs, body) =>
     Some(comma_core::Input::HttpDone(id, comma_core::HttpResult::Answered(status, hs.to_array(), body.to_bytes())))
     NetEvent::HttpFailed(id, why) => Some(comma_core::Input::HttpDone(id, comma_core::HttpResult::Failed(why)))
@@ -250,12 +273,12 @@ pub fn to_input(ev : NetEvent) -> Option[comma_core::Input] {
     } else {
       comma_core::MeshResult::MeshFailed(code, words)
     }))
+    NetEvent::MeshHead(id, status, hs) => Some(comma_core::Input::MeshHead(id, status, hs.to_array()))
+    NetEvent::MeshData(id, data) => Some(comma_core::Input::MeshChunk(id, data.to_bytes()))
+    NetEvent::MeshCarried(id, ok, why) => Some(comma_core::Input::MeshCarried(id, if ok { Ok(()) } else { Err(why) }))
+    NetEvent::MeshCarryEnded(id) => Some(comma_core::Input::MeshCarryEnded(id))
     _ => None
   }
-}
-
-struct Timers {
-  due : Mutex[Array[(Int, Int64)]]
 }
 
 pub struct NetHost {
@@ -271,8 +294,8 @@ pub struct NetHost {
   google_locales : Map[Int, String]
   // Requests made without a lease (auth endpoints), with their audience: their answers may carry a bearer to take out.
   auth_requests : Map[Int, String]
-  timers : Timers
-  quit : AtomicInt
+  // The clock's inbox (clock.pion): the core's timers set and cancelled.
+  clock : Channel[ClockOp]
   // Where downloads go ("": this host keeps none).
   mut downloads : String
   // Desktop voice call WebSocket (`comma.voice.v1`, voice_ws.pion).
@@ -282,11 +305,20 @@ pub struct NetHost {
   mut mesh : Option[Channel[MeshJob]]
   // Where stations are known to be when the host knows (an end-to-end run's loopback station): id → `ip:port`s.
   mut mesh_peers : ImmArray[(String, ImmArray[String])]
+  // An end-to-end run's web picture hosts (web_pin.pion): what a host resolves to (an entry `@wait:<ms>` first: it
+  // answers that late), where an address is served on this machine (its loopback port; its certificate checked as
+  // any, against the trust the process has), and how many hops were dialed. Empty: the system's resolver.
+  mut web_hosts : ImmArray[(String, ImmArray[String])]
+  mut web_serve : ImmArray[(String, Int)]
+  web_dials : AtomicInt
+  // Usage analytics' sends (analytics_send.pion).
+  analytics : AnalyticsSends
+  // An end-to-end run's capture server (`set_analytics_fixture`): where events go whatever host they name.
+  mut analytics_fixture : Option[Origin]
 }
 
 // `events` is the host's one inbox: the calls sent to it and the results its threads post.
 pub fn NetHost::new(events : Channel[NetEvent], secrets : dyn SecretStore, store : dyn comma_store::KvStore) -> NetHost {
-  let empty : Array[(Int, Int64)] = []
   NetHost::{
     vault: CredentialVault::open(secrets),
     store,
@@ -296,14 +328,44 @@ pub fn NetHost::new(events : Channel[NetEvent], secrets : dyn SecretStore, store
     google_locales: Map::new(),
     google_listeners: Map::new(),
     auth_requests: Map::new(),
-    timers: Timers::{ due: Mutex::new(empty) },
-    quit: AtomicInt::new(0),
+    clock: Channel::new(256),
     downloads: "",
     voice_ws: VoiceSocketManager::new(),
     mesh_lib: "",
     mesh: None,
     mesh_peers: [].to_imm(),
+    web_hosts: [].to_imm(),
+    web_serve: [].to_imm(),
+    web_dials: AtomicInt::new(0),
+    analytics: AnalyticsSends::new(),
+    analytics_fixture: None,
   }
+}
+
+///|
+/// An end-to-end run's usage analytics capture server (plain HTTP on this machine): every event goes there, its path
+/// and body as for the host it names.
+pub fn NetHost::set_analytics_fixture(self : NetHost, origin : Origin) -> Unit {
+  self.analytics_fixture = Some(origin)
+}
+
+///|
+/// An end-to-end run's web picture hosts: what each host resolves to (instead of the system resolver), and the
+/// addresses served on this machine (dialed at that loopback port, the certificate verified as always). Hops are
+/// counted as they are dialed (`web_dials`).
+pub fn NetHost::set_web_fixture(self : NetHost, hosts : Array[(String, Array[String])], serve : Array[(String, Int)]) -> Unit {
+  let out : Array[(String, ImmArray[String])] = []
+  for h in hosts {
+    out.push((h.0, h.1.to_imm()))
+  }
+  self.web_hosts = out.to_imm()
+  self.web_serve = serve.to_imm()
+}
+
+///|
+/// How many web picture hops this host has dialed.
+pub fn NetHost::web_dialed(self : NetHost) -> Int {
+  self.web_dials.load()
 }
 
 ///|
@@ -354,37 +416,18 @@ pub fn NetHost::run(self : NetHost, w : World, deliver : (NetEvent) -> Bool) -> 
 
 fn NetHost::serve(self : NetHost, w : World, s : Scope, deliver : (NetEvent) -> Bool) -> Unit {
   let events = self.events
-  let timers = self.timers
-  let quit = self.quit
-  if !deliver(NetEvent::Kept(self.store.entries().to_imm(), clock_now_ms(w), clock_monotonic_us())) {
+  // (a store that does not read whole starts the core with nothing of it, and says so: never a part for all)
+  let kept = match self.store.entries() {
+    Ok(es) => es
+    Err(_) => [(comma_core::STORE_UNREAD_ENTRY, "1")]
+  }
+  if !deliver(NetEvent::Kept(kept.to_imm(), clock_now_ms(w), clock_monotonic_us())) {
     self.shut(w)
     return
   }
   // The clock.
-  spawn(s, fn() -> Unit {
-    while quit.load() == 0 {
-      sleep_ms(w, TICK_MS)
-      let now = clock_now_ms(w)
-      let fire : Array[Int] = []
-      timers.due.with_lock(fn(due : Array[(Int, Int64)]) -> Unit {
-        let keep : Array[(Int, Int64)] = []
-        for t in due {
-          if t.1 <= now {
-            fire.push(t.0)
-          } else {
-            keep.push(t)
-          }
-        }
-        due.clear()
-        for k in keep {
-          due.push(k)
-        }
-      })
-      for id in fire {
-        events.send(NetEvent::Timer(id))
-      }
-    }
-  })
+  let clock = self.clock
+  spawn(s, fn() -> Unit { run_clock(w, clock, events) })
   while true {
     match events.recv() {
       None => break
@@ -398,7 +441,9 @@ fn NetHost::serve(self : NetHost, w : World, s : Scope, deliver : (NetEvent) -> 
 
 // Ends what is under way: every request and stream (its socket shut down now), every Google sign-in.
 fn NetHost::shut(self : NetHost, w : World) -> Unit {
-  self.quit.store(1)
+  let _ = self.clock.send(ClockOp::Stop)
+  // (usage analytics: nothing waiting or under way is sent, or tried again, once the host ends)
+  self.analytics.stop(ANALYTICS_ENDED)
   for id in self.cancels.keys() {
     match self.cancels.get(id) {
       Some(c) => c.fire()
@@ -419,7 +464,7 @@ fn NetHost::shut(self : NetHost, w : World) -> Unit {
   self.held.clear()
   self.voice_ws.close_call(false)
   match self.mesh {
-    Some(j) => j.send(MeshJob::Stop)
+    Some(j) => send_mesh_job(j, MeshJob::Stop)
     None => ()
   }
 }
@@ -474,25 +519,10 @@ pub fn NetHost::call(self : NetHost, w : World, s : Scope, c : HostCall) -> Unit
     HostCall::Http(id, req, stream) => self.start_exchange(w, s, id, req, stream)
     HostCall::HttpFile(id, req, path, offset, length, size) => self.start_exchange(w, s, id, req, false, slice=Some((path, offset, length, size)))
     HostCall::Download(id, req, name) => self.start_download(w, s, id, req, name)
-    HostCall::WebGet(id, url, max, base) => self.start_web_get(w, s, id, url, max, base)
+    HostCall::WebGet(id, url, max) => self.start_web_get(w, s, id, url, max)
     HostCall::Cancel(id) => self.cancel(id)
-    HostCall::SetTimer(id, at) => {
-      let item = (id, at)
-      self.timers.due.with_lock(fn(due : Array[(Int, Int64)]) -> Unit { due.push(item) })
-    }
-    HostCall::CancelTimer(id) =>
-    self.timers.due.with_lock(fn(due : Array[(Int, Int64)]) -> Unit {
-      let keep : Array[(Int, Int64)] = []
-      for t in due {
-        if t.0 != id {
-          keep.push(t)
-        }
-      }
-      due.clear()
-      for k in keep {
-        due.push(k)
-      }
-    })
+    HostCall::SetTimer(id, at) => { let _ = self.clock.send(ClockOp::Set(id, at)) }
+    HostCall::CancelTimer(id) => { let _ = self.clock.send(ClockOp::Cancel(id)) }
     HostCall::ReadVault(id) => events.send(NetEvent::VaultRead(id, reply_of_vault(self.vault.read())))
     HostCall::ChangeVault(id, change) => events.send(NetEvent::VaultChanged(id, reply_of_answer(self.vault.change(change))))
     HostCall::Gate(lease) => self.vault.set_gate(lease)
@@ -506,24 +536,32 @@ pub fn NetHost::call(self : NetHost, w : World, s : Scope, c : HostCall) -> Unit
       }
       None => ()
     }
-    HostCall::StorePut(_, _) | HostCall::StoreDelete(_) | HostCall::StoreDeletePrefix(_) | HostCall::StoreBatch(_) =>
+    HostCall::StorePut(_, _) | HostCall::StoreDelete(_) | HostCall::StoreDeletePrefix(_) | HostCall::StoreBatch(_) | HostCall::StoreKeep(_, _) =>
     self.apply_store_call(c)
     HostCall::VoiceCallOpen(id, gen, url, key, first) => self.voice_ws.open(w, s, events, id, gen, url, key, first)
     HostCall::VoiceCallSend(id, text) => self.voice_ws.send_text(id, text)
     HostCall::VoiceCallClose(_, graceful) => self.voice_ws.close_call(graceful)
-    HostCall::MeshOpen(id, key, relays, policy) => self.mesh_jobs(s).send(MeshJob::Open(id, key, relays, policy))
-    HostCall::MeshAsk(id, link, station, relays, ips, cred, method, path, hs, body, timeout) =>
-    self.mesh_jobs(s).send(MeshJob::Ask(id, link, station, relays, ips, cred, method, path, hs, body, timeout))
+    HostCall::MeshOpen(id, key, relays, policy) => send_mesh_job(self.mesh_jobs(s), MeshJob::Open(id, key, relays, policy))
+    HostCall::MeshAsk(id, link, station, relays, ips, cred, method, path, hs, body, timeout, stream) =>
+    send_mesh_job(self.mesh_jobs(s), MeshJob::Ask(id, link, station, relays, ips, cred, method, path, hs, body, timeout, stream))
     HostCall::MeshCancel(id) =>
     match self.mesh {
-      Some(j) => j.send(MeshJob::Cancel(id))
+      Some(j) => send_mesh_job(j, MeshJob::Cancel(id))
       None => ()
     }
     HostCall::MeshReset =>
     match self.mesh {
-      Some(j) => j.send(MeshJob::Reset)
+      Some(j) => send_mesh_job(j, MeshJob::Reset)
       None => ()
     }
+    HostCall::MeshCarry(id, url, ticket) => send_mesh_job(self.mesh_jobs(s), MeshJob::Carry(id, url, ticket))
+    HostCall::MeshUncarry(id) =>
+    match self.mesh {
+      Some(j) => send_mesh_job(j, MeshJob::Uncarry(id))
+      None => ()
+    }
+    HostCall::AnalyticsCapture(gen, base, body) => self.analytics_capture(w, s, gen, base, body)
+    HostCall::AnalyticsStop(gen) => self.analytics_stop(gen)
   }
 }
 
@@ -532,20 +570,29 @@ fn NetHost::apply_store_call(self : NetHost, call : HostCall) -> Unit {
     HostCall::StorePut(k, v) => { let _ = self.store.put(k, v) }
     HostCall::StoreDelete(k) => { let _ = self.store.delete(k) }
     HostCall::StoreDeletePrefix(p) => { let _ = self.store.delete_prefix(p) }
-    HostCall::StoreBatch(ops) => {
-      let writes : Array[comma_store::StoreWrite] = []
-      for op in ops {
-        match op {
-          comma_core::StoreOp::Put(k, v) => writes.push(comma_store::StoreWrite::Put(k, v))
-          comma_core::StoreOp::PutIfExists(k, v) => writes.push(comma_store::StoreWrite::PutIfExists(k, v))
-          comma_core::StoreOp::Delete(k) => writes.push(comma_store::StoreWrite::Delete(k))
-          comma_core::StoreOp::DeletePrefix(p) => writes.push(comma_store::StoreWrite::DeletePrefix(p))
-        }
-      }
-      let _ = self.store.batch(writes)
+    HostCall::StoreBatch(ops) => { let _ = self.store.batch(store_writes(ops)) }
+    // (this batch alone, answered by its id: kept only if the store wrote it on the device)
+    // (kept only where the store writes on the device: one in memory alone, as a native host given no disk, keeps
+    // the batch for this run and answers no)
+    HostCall::StoreKeep(id, ops) => {
+      let written = self.store.batch(store_writes(ops)) is Ok(_)
+      self.events.send(NetEvent::StoreKept(id, written && self.store.on_device()))
     }
     _ => ()
   }
+}
+
+fn store_writes(ops : ImmArray[comma_core::StoreOp]) -> Array[comma_store::StoreWrite] {
+  let writes : Array[comma_store::StoreWrite] = []
+  for op in ops {
+    match op {
+      comma_core::StoreOp::Put(k, v) => writes.push(comma_store::StoreWrite::Put(k, v))
+      comma_core::StoreOp::PutIfExists(k, v) => writes.push(comma_store::StoreWrite::PutIfExists(k, v))
+      comma_core::StoreOp::Delete(k) => writes.push(comma_store::StoreWrite::Delete(k))
+      comma_core::StoreOp::DeletePrefix(p) => writes.push(comma_store::StoreWrite::DeletePrefix(p))
+    }
+  }
+  writes
 }
 
 fn NetHost::cancel(self : NetHost, id : Int) -> Unit {
@@ -712,11 +759,12 @@ fn NetHost::start_exchange(self : NetHost, w : World, s : Scope, id : Int, wr : 
   })
 }
 
-// A picture of the web read whole (`Effect::WebGet`): a GET to its own origin with no credential and no cookie (the
-// vault is never asked), `accept: image/*`; stopped at one byte past `max` (failed `too_large`). Its host may not be
-// this machine's or a private network's (`web_host_refused`) unless it is the API's own origin (the loopback stand-in).
-// Redirects come back to the core as they are, which follows only those `web_image_redirect` allows.
-fn NetHost::start_web_get(self : NetHost, w : World, s : Scope, id : Int, url : String, max : Int, base : String) -> Unit {
+// A picture of the web read whole (`Effect::WebGet`): a GET with no credential and no cookie (the vault is never
+// asked), `accept: image/*`, stopped at one byte past `max` (failed `too_large`). Its host is checked where it is
+// dialed (web_pin.pion): a name that is this machine's or a private network's (`web_host_refused`), then every address
+// it resolves to, and only a public one is dialed, by its number, on a connection of its own. Redirects come back to
+// the core as they are, which follows only those `web_image_redirect` allows, each one checked here again.
+fn NetHost::start_web_get(self : NetHost, w : World, s : Scope, id : Int, url : String, max : Int) -> Unit {
   let events = self.events
   let (origin, path) = match web_target(url) {
     Ok(t) => t
@@ -725,11 +773,11 @@ fn NetHost::start_web_get(self : NetHost, w : World, s : Scope, id : Int, url : 
       return
     }
   }
-  if web_host_refused(origin, base) {
+  if web_host_refused(origin) {
     events.send(NetEvent::HttpFailed(id, "refused"))
     return
   }
-  let encoded = match encode_request(origin, "GET", path, [("accept", "image/*")], None, None, keep_alive=true) {
+  let encoded = match encode_request(origin, "GET", path, [("accept", "image/*")], None, None, keep_alive=false) {
     Ok(b) => b.to_string()
     Err(why) => {
       events.send(NetEvent::HttpFailed(id, why))
@@ -738,18 +786,65 @@ fn NetHost::start_web_get(self : NetHost, w : World, s : Scope, id : Int, url : 
   }
   let intr = comma_tls::Interrupt::new()
   self.cancels.set(id, intr)
+  let hosts = self.web_hosts
+  let serve = self.web_serve
+  let dials = self.web_dials
   spawn(s, fn() -> Unit {
+    let mut fixture : Option[ImmArray[String]] = None
+    for h in hosts {
+      if h.0 == origin.host {
+        fixture = Some(h.1)
+      }
+    }
+    let resolved : Result[Array[(Int, String)], String] = match fixture {
+      Some(addrs) => {
+        let out : Array[(Int, String)] = []
+        for a in addrs {
+          if a.starts_with("@wait:") {
+            sleep_ms(w, a.slice(6, a.length()).to_int().unwrap_or(0))
+          } else {
+            out.push((if a.contains(":") { 6 } else { 4 }, a))
+          }
+        }
+        Ok(out)
+      }
+      None => comma_tls::resolve_all(w, origin.host, WEB_RESOLVE_TIMEOUT_MS)
+    }
+    // (given up while it resolved: nothing is dialed, whatever it resolved to)
+    if intr.fired() {
+      return
+    }
+    let address = match web_pin_target(resolved) {
+      Ok(a) => a
+      Err(_) => {
+        events.send(NetEvent::HttpFailed(id, "refused"))
+        return
+      }
+    }
+    let mut served = -1
+    for v in serve {
+      if v.0 == address {
+        served = v.1
+      }
+    }
+    let _ = dials.fetch_add(1)
     let mut status = 0
     let hs_box : Array[(String, String)] = Array::with_capacity(12)
     let body = StringBuilder::new()
     let mut body_len = 0
     let mut over = false
-    let r = exchange_pooled(w, origin, encoded, intr, fn(ev : ResponseEvent) -> Bool {
+    let mut redirected = false
+    let on_event = fn(ev : ResponseEvent) -> Bool {
       match ev {
         ResponseEvent::Head(st, hs) => {
           status = st
           for h in hs {
             hs_box.push(h)
+          }
+          // (a redirect the core follows: its body is not read, the connection let go at once)
+          if comma_protocol::web_image_redirect_status(st) && comma_protocol::header_value(hs_box, "location") is Some(_) {
+            redirected = true
+            return false
           }
         }
         ResponseEvent::Body(b) =>
@@ -763,12 +858,21 @@ fn NetHost::start_web_get(self : NetHost, w : World, s : Scope, id : Int, url : 
         ResponseEvent::End => ()
       }
       !intr.fired()
-    })
+    }
+    let r = if served > 0 {
+      exchange_pinned(w, Origin::{ scheme: origin.scheme, host: origin.host, port: served }, "127.0.0.1", encoded, intr, WEB_CONNECT_TIMEOUT_MS, on_event)
+    } else {
+      exchange_pinned(w, origin, address, encoded, intr, WEB_CONNECT_TIMEOUT_MS, on_event)
+    }
     if intr.fired() {
       return
     }
     if over {
       events.send(NetEvent::HttpFailed(id, "too_large"))
+      return
+    }
+    if redirected {
+      events.send(NetEvent::Http(id, status, hs_box.to_imm(), ""))
       return
     }
     match r {
@@ -801,18 +905,16 @@ pub fn web_target(url : String) -> Result[(Origin, String), String] {
 }
 
 ///|
-/// Whether a web picture's host may not be read: this machine (`localhost`, a loopback address), a private, link-local
-/// or shared network's address, a bare number, or plain http, unless it is the API's own origin `base`.
-pub fn web_host_refused(o : Origin, base : String) -> Bool {
-  match parse_origin(base) {
-    Ok(b) => if b.scheme == o.scheme && comma_protocol::ascii_lower(b.host) == comma_protocol::ascii_lower(o.host) && b.port == o.port { return false }
-    Err(_) => ()
-  }
+/// Whether a web picture's host may not be read by its name alone: this machine (`localhost`, a loopback address), a
+/// private, link-local or shared network's address, `home.arpa`, a bare number, or plain http; whoever's origin it is
+/// (no origin of Comma's own lends a picture its reach). What it resolves to is checked where it is dialed (web_pin.pion).
+pub fn web_host_refused(o : Origin) -> Bool {
   if o.scheme != "https" {
     return true
   }
   let h = comma_protocol::ascii_lower(o.host)
-  if h == "localhost" || h.ends_with(".localhost") || h.ends_with(".local") || h.ends_with(".internal") || h.contains(":") {
+  if h == "localhost" || h.ends_with(".localhost") || h.ends_with(".local") || h.ends_with(".internal") || h == "home.arpa" ||
+    h.ends_with(".home.arpa") || h.contains(":") {
     return true
   }
   // (a dotted or bare number: an IPv4 address in any of its spellings)

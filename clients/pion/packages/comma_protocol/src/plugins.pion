@@ -55,27 +55,41 @@ pub fn plugin_reauthorize_path(workspace : String, plugin : String) -> String {
   plugin_path(workspace, plugin) + "/reauthorize"
 }
 
+// A reconnect (`#ask` for `reauthorize`, plugins.ts:1171-1183; plugin_connections.ex:579-631, snake_case): each field
+// only where it is given, its connection and its binding both allowed, the credential typed last.
 pub fn plugin_reauthorize_body(
-  connection_id : String,
-  binding_id : Option[String],
-  mode : Option[String] = None,
-  account_id : Option[String] = None
+  connection~ : String = "",
+  binding~ : String = "",
+  attempt_id~ : String = "",
+  mode~ : String = "",
+  account_id~ : String = "",
+  config_values~ : Array[(String, String)] = [],
 ) -> json::Json {
-  // Matches `clients/packages/core/src/plugins.ts:1162-1165` & `plugin_connections.ex:579-631` (snake_case).
-  let pairs : Array[(String, json::Json)] = [("connection_id", jstr(connection_id))]
-  match binding_id {
-    Some(b) => if b != "" { pairs.push(("binding_id", jstr(b))) }
-    None => ()
-  }
-  match mode {
-    Some(m) => if m != "" { pairs.push(("mode", jstr(m))) }
-    None => ()
-  }
-  match account_id {
-    Some(a) => if a != "" { pairs.push(("account_id", jstr(a))) }
-    None => ()
+  let pairs : Array[(String, json::Json)] = []
+  let given = fn(k : String, x : String) { if x != "" { pairs.push((k, jstr(x))) } }
+  given("connection_id", connection)
+  given("binding_id", binding)
+  given("attempt_id", attempt_id)
+  given("mode", mode)
+  given("account_id", account_id)
+  if config_values.length() > 0 {
+    pairs.push(("config_values", config_pairs(config_values)))
   }
   jobj(pairs)
+}
+
+fn config_pairs(values : Array[(String, String)]) -> json::Json {
+  let out : Array[(String, json::Json)] = []
+  for kv in values {
+    out.push((kv.0, jstr(kv.1)))
+  }
+  jobj(out)
+}
+
+// The authorize step of a server from before the one install (`#legacyInstall`, plugins.ts:1228): its answer is the
+// page and its state (`pluginAuthorizationSchema`, comma/schemas.ts:102).
+pub fn plugin_authorize_path(workspace : String, plugin : String) -> String {
+  plugin_path(workspace, plugin) + "/authorize"
 }
 
 // `pluginToolGroupsSchema` (comma/schemas.ts:208).
@@ -237,17 +251,22 @@ pub fn decode_plugin_account_confirmation(v : json::Json, path : String) -> Resu
   })
 }
 
-// The install body without a credential, a device or a verification (plugins.ts:1170).
-pub fn plugin_install_body() -> json::Json {
-  jobj([("contract", jstr("unified_v1"))])
-}
-
-// The install with the credential the person typed (plugins.ts:1180 `config_values`; `attempt_id` the setup's, if any).
-pub fn plugin_install_config_body(key : String, value : String, attempt_id : String) -> json::Json {
-  let pairs : Array[(String, json::Json)] = [("contract", jstr("unified_v1")), ("config_values", jobj([(key, jstr(value))]))]
-  if attempt_id != "" {
-    pairs.push(("attempt_id", jstr(attempt_id)))
+// The install (`#ask`, plugins.ts:1188-1199): `contract`, then each field only where it is given: the credential typed
+// (`config_values`), the setup's attempt, the mode and the device it installs on (Mac apps, Blender).
+pub fn plugin_install_body(
+  config_values~ : Array[(String, String)] = [],
+  attempt_id~ : String = "",
+  mode~ : String = "",
+  device_id~ : String = "",
+) -> json::Json {
+  let pairs : Array[(String, json::Json)] = [("contract", jstr("unified_v1"))]
+  if config_values.length() > 0 {
+    pairs.push(("config_values", config_pairs(config_values)))
   }
+  let given = fn(k : String, x : String) { if x != "" { pairs.push((k, jstr(x))) } }
+  given("attempt_id", attempt_id)
+  given("mode", mode)
+  given("device_id", device_id)
   jobj(pairs)
 }
 
@@ -263,26 +282,15 @@ pub fn plugin_install_scan_body(registration : String) -> json::Json {
   jobj([("contract", jstr("unified_v1")), ("registration", jstr(registration))])
 }
 
-// A reconnect sent back with the credential it asked for (pluginInstall.tsx:369 `plugin.reauthorize` with
-// `configValues`; plugins.ts:1160-1168): its connection, binding and attempt where it has them, and the value typed.
-pub fn plugin_reauthorize_config_body(connection_id : String, binding_id : String, key : String, value : String, attempt_id : String) -> json::Json {
+// A reconnect's check (plugins.ts:1171-1183 with `verify`): its connection where it has one.
+pub fn plugin_reauthorize_verify_body(connection_id : String, state : String) -> json::Json {
   let pairs : Array[(String, json::Json)] = []
   if connection_id != "" {
     pairs.push(("connection_id", jstr(connection_id)))
   }
-  if binding_id != "" {
-    pairs.push(("binding_id", jstr(binding_id)))
-  }
-  if attempt_id != "" {
-    pairs.push(("attempt_id", jstr(attempt_id)))
-  }
-  pairs.push(("config_values", jobj([(key, jstr(value))])))
+  pairs.push(("authorization_state", jstr(state)))
+  pairs.push(("verify_only", json::Json::Bool(true)))
   jobj(pairs)
-}
-
-// A reconnect's (plugins.ts:1158; plugin_connections.ex:599).
-pub fn plugin_reauthorize_verify_body(connection_id : String, state : String) -> json::Json {
-  jobj([("connection_id", jstr(connection_id)), ("authorization_state", jstr(state)), ("verify_only", json::Json::Bool(true))])
 }
 
 // `failureReason` (plugins.ts:184): why an install was refused, by the server's code, else by the status.
@@ -521,6 +529,15 @@ pub struct PluginInstallAnswer {
   pub registration : Option[PluginRegistration]
   // True when a personal-source reconnect completed and replaced/verified the grant (#6811).
   pub reauthorized : Bool
+  // The plugin alone (`"plugin" in answer` false, plugins.ts:1201): a server from before the one install, whose
+  // authorize step the core takes itself (`#legacyInstall`).
+  pub legacy : Bool
+}
+
+pub fn decode_plugin_authorization(a : json::Json, path : String) -> Result[PluginAuthorization, DecodeError] {
+  let _ = obj_of(a, path)?
+  let state = req_str_bounded(a, "state", path, 1, 1000000)?
+  Ok(PluginAuthorization::{ authorization_url: opt_str(a, "authorizationUrl", path)?, state })
 }
 
 pub fn decode_plugin_install(v : json::Json, path : String) -> Result[PluginInstallAnswer, DecodeError] {
@@ -529,21 +546,16 @@ pub fn decode_plugin_install(v : json::Json, path : String) -> Result[PluginInst
     Some(p) => {
       let authorization = match v.get("authorization") {
         Some(json::Json::Null) => None
-        Some(a) => {
-          let ap = path + ".authorization"
-          let _ = obj_of(a, ap)?
-          let state = req_str_bounded(a, "state", ap, 1, 1000000)?
-          Some(PluginAuthorization::{ authorization_url: opt_str(a, "authorizationUrl", ap)?, state })
-        }
+        Some(a) => Some(decode_plugin_authorization(a, path + ".authorization")?)
         None => return Err(DecodeError::new(path + ".authorization", "expected object or null"))
       }
       let registration = match v.get("registration") {
         Some(r) => Some(decode_registration(r, path + ".registration")?)
         None => None
       }
-      Ok(PluginInstallAnswer::{ plugin: decode_plugin(p, path + ".plugin")?, authorization, configuration: opt_credential_setup(v, "configuration", path)?, registration, reauthorized: opt_bool(v, "reauthorized", path)?.unwrap_or(false) })
+      Ok(PluginInstallAnswer::{ plugin: decode_plugin(p, path + ".plugin")?, authorization, configuration: opt_credential_setup(v, "configuration", path)?, registration, reauthorized: opt_bool(v, "reauthorized", path)?.unwrap_or(false), legacy: false })
     }
-    None => Ok(PluginInstallAnswer::{ plugin: decode_plugin(v, path)?, authorization: None, configuration: None, registration: None, reauthorized: false })
+    None => Ok(PluginInstallAnswer::{ plugin: decode_plugin(v, path)?, authorization: None, configuration: None, registration: None, reauthorized: false, legacy: true })
   }
 }
 

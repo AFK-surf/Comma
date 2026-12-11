@@ -937,7 +937,7 @@ defmodule Salix.Bindings.TriageNativeIdentityTest do
         Map.put(
           input,
           "canonical_snapshot_bytes",
-          SalixIM.Triage.CanonicalJSON.encode!(input["snapshot"])
+          SalixIM.CanonicalJSON.encode!(input["snapshot"])
         )
       end)
 
@@ -1068,7 +1068,8 @@ defmodule Salix.Bindings.TriageNativeIdentityTest do
       Bandit.start_link(
         plug: {ReadPagePlug, SystemsRuntime.Proc.self()},
         port: 0,
-        startup_log: false
+        startup_log: false,
+        thousand_island_options: [num_acceptors: 2]
       )
 
     {:ok, {_address, port}} = ThousandIsland.listener_info(server)
@@ -1468,7 +1469,7 @@ defmodule Salix.Bindings.TriageNativeIdentityTest do
 
     input
     |> Map.put("snapshot", snapshot)
-    |> Map.put("canonical_snapshot_bytes", SalixIM.Triage.CanonicalJSON.encode!(snapshot))
+    |> Map.put("canonical_snapshot_bytes", SalixIM.CanonicalJSON.encode!(snapshot))
     |> Map.update!("source_refs", &Enum.sort(["source://run/worker001" | &1]))
     |> phase_input_hashes()
   end
@@ -1478,7 +1479,7 @@ defmodule Salix.Bindings.TriageNativeIdentityTest do
 
     input
     |> Map.put("snapshot", snapshot)
-    |> Map.put("canonical_snapshot_bytes", SalixIM.Triage.CanonicalJSON.encode!(snapshot))
+    |> Map.put("canonical_snapshot_bytes", SalixIM.CanonicalJSON.encode!(snapshot))
     |> phase_input_hashes()
   end
 
@@ -1487,7 +1488,7 @@ defmodule Salix.Bindings.TriageNativeIdentityTest do
     |> Map.put("canonical_snapshot_sha256", sha256(input["canonical_snapshot_bytes"]))
     |> Map.put(
       "source_refs_sha256",
-      sha256(SalixIM.Triage.CanonicalJSON.encode!(input["source_refs"]))
+      sha256(SalixIM.CanonicalJSON.encode!(input["source_refs"]))
     )
   end
 
@@ -1530,7 +1531,8 @@ defmodule Salix.Bindings.TriageNativeIdentityTest do
           {PhaseResponsePlug,
            %{owner: SystemsRuntime.Proc.self(), script: script, protocol: protocol}},
         port: 0,
-        startup_log: false
+        startup_log: false,
+        thousand_island_options: [num_acceptors: 2]
       )
 
     {:ok, {_address, port}} = ThousandIsland.listener_info(server)
@@ -1577,7 +1579,7 @@ defmodule Salix.Bindings.TriageNativeIdentityTest do
     %{
       "schema" => "comma.triage-model-input.v2",
       "snapshot" => snapshot,
-      "canonical_snapshot_bytes" => SalixIM.Triage.CanonicalJSON.encode!(snapshot),
+      "canonical_snapshot_bytes" => SalixIM.CanonicalJSON.encode!(snapshot),
       "source_refs" => identity_context["source_refs"]
     }
   end
@@ -1593,7 +1595,7 @@ defmodule Salix.Bindings.TriageNativeIdentityTest do
     %{
       "schema" => "comma.triage-model-input.v3",
       "snapshot" => snapshot,
-      "canonical_snapshot_bytes" => SalixIM.Triage.CanonicalJSON.encode!(snapshot),
+      "canonical_snapshot_bytes" => SalixIM.CanonicalJSON.encode!(snapshot),
       "source_refs" => identity_context["source_refs"]
     }
   end
@@ -1611,7 +1613,7 @@ defmodule Salix.Bindings.TriageNativeIdentityTest do
 
     model_input
     |> Map.put("snapshot", snapshot)
-    |> Map.put("canonical_snapshot_bytes", SalixIM.Triage.CanonicalJSON.encode!(snapshot))
+    |> Map.put("canonical_snapshot_bytes", SalixIM.CanonicalJSON.encode!(snapshot))
   end
 
   defp clickhouse_product_model_input_v3 do
@@ -1624,7 +1626,7 @@ defmodule Salix.Bindings.TriageNativeIdentityTest do
 
     model_input
     |> Map.put("snapshot", snapshot)
-    |> Map.put("canonical_snapshot_bytes", SalixIM.Triage.CanonicalJSON.encode!(snapshot))
+    |> Map.put("canonical_snapshot_bytes", SalixIM.CanonicalJSON.encode!(snapshot))
     |> product_target("human", "none")
   end
 
@@ -1657,7 +1659,7 @@ defmodule Salix.Bindings.TriageNativeIdentityTest do
 
     model_input
     |> Map.put("snapshot", snapshot)
-    |> Map.put("canonical_snapshot_bytes", SalixIM.Triage.CanonicalJSON.encode!(snapshot))
+    |> Map.put("canonical_snapshot_bytes", SalixIM.CanonicalJSON.encode!(snapshot))
   end
 
   defp tool_required_model_input_v3 do
@@ -1684,7 +1686,7 @@ defmodule Salix.Bindings.TriageNativeIdentityTest do
 
     model_input
     |> Map.put("snapshot", snapshot)
-    |> Map.put("canonical_snapshot_bytes", SalixIM.Triage.CanonicalJSON.encode!(snapshot))
+    |> Map.put("canonical_snapshot_bytes", SalixIM.CanonicalJSON.encode!(snapshot))
   end
 
   defp projected_identity_context do
@@ -1777,7 +1779,8 @@ defmodule Salix.Bindings.TriageNativeIdentityTest do
         {Bandit,
          plug: {SlackPermalinkPlug, {SystemsRuntime.Proc.self(), options}},
          port: 0,
-         startup_log: false}
+         startup_log: false,
+         thousand_island_options: [num_acceptors: 2]}
       )
 
     {:ok, {_address, port}} = ThousandIsland.listener_info(server)

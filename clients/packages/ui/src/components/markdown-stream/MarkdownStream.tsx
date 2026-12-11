@@ -1,7 +1,6 @@
 import { SegmentedIndicator, useSegmentedIndicator } from "../Button";
 import { copyWithFeedback } from "../toast";
 import type {
-  ComponentProps,
   CSSProperties,
   ElementType,
   MutableRefObject,
@@ -21,17 +20,18 @@ import {
   useRef,
   useState,
 } from "react";
+import { renderToString as renderKatexToString } from "katex";
+import "katex/contrib/mhchem";
 import { flushSync } from "react-dom";
 import {
-  MathBlockNode,
-  MathInlineNode,
+  MarkdownDocumentRenderer,
   setCustomComponents,
+  type BaseNode,
   type NodeComponentProps,
   type NodeRendererProps,
   type RenderContext,
   type RenderNodeFn,
-} from "markstream-react";
-import type { BaseNode } from "stream-markdown-parser";
+} from "./MarkdownDocumentRenderer";
 import { scheduleLayoutRead, uiClock, type CancelUiTimer } from "../../clock";
 import { componentsDark } from "../../tokens/colors";
 import { Button } from "../Button";
@@ -49,7 +49,6 @@ import {
   type ShikiHighlightResult,
   type ShikiHighlightToken,
 } from "./shikiHighlightTokens";
-import { MarkdownDocumentRenderer } from "./MarkdownDocumentRenderer";
 import type { MarkdownBlockPresentation } from "./blockPresentation";
 import { createCoalescedAsyncRender } from "./coalescedAsyncRender";
 import {
@@ -72,8 +71,6 @@ type MarkdownNode = {
 type CommaNodeProps<TNode extends MarkdownNode = MarkdownNode> =
   NodeComponentProps<TNode>;
 
-type MathBlockRenderNode = ComponentProps<typeof MathBlockNode>["node"];
-type MathInlineRenderNode = ComponentProps<typeof MathInlineNode>["node"];
 type MermaidMode = "preview" | "source";
 type MermaidRenderResult = {
   svg?: string;
@@ -2688,6 +2685,18 @@ function CommaVmrContainerNode(props: CommaNodeProps<MarkdownNode>) {
 
 const mathBlockContentStyle: CSSProperties = { minWidth: "100%" };
 
+function renderKatexHtml(content: string, displayMode: boolean): string | null {
+  try {
+    return renderKatexToString(content, {
+      displayMode,
+      throwOnError: false,
+      strict: "ignore",
+    });
+  } catch {
+    return null;
+  }
+}
+
 const MemoMathInlineNode = memo(
   function MemoMathInlineNode({
     content,
@@ -2700,18 +2709,23 @@ const MemoMathInlineNode = memo(
     loading: boolean;
     markup: string | undefined;
   }) {
-    const node = useMemo(
-      () =>
-        ({
-          type: "math_inline",
-          content,
-          raw,
-          loading,
-          ...(markup !== undefined ? { markup } : {}),
-        }) as MathInlineRenderNode,
-      [content, raw, loading, markup]
+    const displayMode = markup === "$$";
+    const html = useMemo(
+      () => renderKatexHtml(content, displayMode),
+      [content, displayMode]
     );
-    return <MathInlineNode node={node} />;
+    if (html === null) {
+      return (
+        <span className="math-inline-wrapper">
+          <span className="math-inline">{loading ? raw : content}</span>
+        </span>
+      );
+    }
+    return (
+      <span className="math-inline-wrapper">
+        <span className="math-inline" dangerouslySetInnerHTML={{ __html: html }} />
+      </span>
+    );
   },
   (prev, next) =>
     prev.content === next.content &&
@@ -2730,17 +2744,20 @@ const MemoMathBlockNode = memo(
     raw: string;
     loading: boolean;
   }) {
-    const node = useMemo(
-      () =>
-        ({
-          type: "math_block",
-          content,
-          raw,
-          loading,
-        }) as MathBlockRenderNode,
-      [content, raw, loading]
+    const html = useMemo(() => renderKatexHtml(content, true), [content]);
+    if (html === null) {
+      return (
+        <div className="math-block text-center overflow-x-auto relative min-h-[40px]">
+          {loading ? raw : content}
+        </div>
+      );
+    }
+    return (
+      <div
+        className="math-block text-center overflow-x-auto relative min-h-[40px]"
+        dangerouslySetInnerHTML={{ __html: html }}
+      />
     );
-    return <MathBlockNode node={node} />;
   },
   (prev, next) =>
     prev.content === next.content &&

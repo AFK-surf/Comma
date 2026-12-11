@@ -142,8 +142,9 @@ defmodule SalixIM.FeishuDocsTest do
 
     start_supervised!(FakeFeishu)
     start_supervised!(FakeWorkspace)
-    port = BanditServer.start!(fn p -> {Bandit, plug: FakeFeishu, port: p} end)
-    SystemsRuntime.put_env(:salix_im, :feishu_api_base_url, "http://127.0.0.1:#{port}/open-apis")
+    SalixIM.Provider.Feishu.API.reset_token_cache()
+    base_url = BanditServer.serve_shared_plug!(FakeFeishu)
+    SystemsRuntime.put_env(:salix_im, :feishu_api_base_url, base_url <> "/open-apis")
     SystemsRuntime.put_env(:salix_im, :agent_workspace_mod, FakeWorkspace)
     SystemsRuntime.put_env(:salix_im, :provider_app_store_mod, FakeAppStore)
 

@@ -343,7 +343,7 @@ defmodule CommaWeb.TaskFeedApiTest do
     user_req(session["token"], :get, path <> "?attention=maybe") |> expect_status(400)
 
     # Unauthenticated request returns 401
-    assert Req.get!(base() <> path).status == 401
+    assert CommaWeb.TestSupport.RouterClient.request!(:get, path).status == 401
 
     # Guest routes are fail-closed for task-feed
     refute CommaWeb.GuestRoutes.allowed?("GET", path)
@@ -497,15 +497,13 @@ defmodule CommaWeb.TaskFeedApiTest do
   defp req(token, method, path, opts) do
     headers = [{"authorization", "Bearer " <> token} | Keyword.get(opts, :headers, [])]
     opts = Keyword.put(opts, :headers, headers)
-    Req.request!([method: method, url: base() <> path] ++ opts)
+    CommaWeb.TestSupport.RouterClient.request!(method, path, opts)
   end
 
   defp expect_status(resp, status) do
     assert resp.status == status, inspect(resp.body)
     resp
   end
-
-  defp base, do: CommaWeb.Application.base_url()
 
   defp restore_env(app, key, nil), do: SystemsRuntime.delete_env(app, key)
   defp restore_env(app, key, value), do: SystemsRuntime.put_env(app, key, value)

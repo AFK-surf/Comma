@@ -114,6 +114,10 @@ const registry = createSettingsRegistry({
   Restart for a choice that applies when the app next starts. It sits before
   the control at the same height, radius, border and text size as the row's
   dropdown. Say what waits in the row's `description`.
+- A row's `description` shows at most two lines. A row the reader must read
+  whole, such as one that says what a feature reads, keeps or sends, sets
+  `wholeDescription`: its description then shows at any length, and a word
+  longer than the line, such as a folder's path, breaks inside the row.
 - Use a row's `content` for full-width content that belongs to that setting,
   such as a live preview under its switch. Pass `null` while it is hidden, so
   the slot folds open and shut instead of jumping the page.

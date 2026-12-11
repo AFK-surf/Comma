@@ -23,6 +23,7 @@ defmodule SalixIM.GroupTriage.Telegram do
 
   alias SalixIM.{GroupTriage, ProviderConnects, ProviderObservations, ProviderRecipientIdentity}
   alias SalixIM.Provider.Telegram, as: Provider
+  alias SalixStore.GroupTriage, as: Store
 
   @chat_id ~r/\A-[0-9]{1,20}\z/
   @chat_list_limit 100
@@ -139,7 +140,7 @@ defmodule SalixIM.GroupTriage.Telegram do
     |> Enum.reject(&MapSet.member?(batch_ids, &1["message_id"]))
     |> Enum.uniq_by(& &1["message_id"])
     |> Enum.map(&Map.take(&1, ~w(message_id sender_name text sent_at_ms)))
-    |> Enum.sort_by(&{&1["sent_at_ms"] || 0, &1["message_id"]})
+    |> Enum.sort_by(&Store.message_order(batch.provider, &1))
     |> Enum.take(-@max_context_messages)
   end
 
@@ -294,6 +295,15 @@ defmodule SalixIM.GroupTriage.Telegram do
 
     call(batch, connect, "send_message", params, opts)
   end
+
+  # A Telegram group has no organization boundary: anyone may be in it.
+  @impl true
+  def external_chat?(_batch, _connect, _opts), do: true
+
+  # The Bot API reads no chat history: the batches the store holds
+  # (`SalixStore.GroupTriage.superseded?/1`) stand for the chat.
+  @impl true
+  def current?(_batch, _connect, _opts), do: true
 
   @impl true
   def escalate(batch, connect, decision, opts) do

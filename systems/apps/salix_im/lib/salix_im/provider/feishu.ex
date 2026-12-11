@@ -926,7 +926,7 @@ defmodule SalixIM.Provider.Feishu do
       sender_id = str(sender["id"])
       sender_type = str(sender["sender_type"])
 
-      if sender_type == "app" and sender_id != "" and sender_id in bot_ids(connect) do
+      if sender_type in ["app", "bot"] and sender_id != "" and sender_id in bot_ids(connect) do
         :ok
       else
         {:error, "Feishu message is not authored by this bot"}

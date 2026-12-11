@@ -1,0 +1,212 @@
+// This computer's Drive for an Agent by its workspace's kind, as Electron gives it (`localDrive`,
+// workspace-capabilities.ts; electron-main.module.ts:1371-1378): a person's own workspace (`standard`, or no kind from
+// an older server) has `electron.env.SYNCH_DATA_DIR` and `bin/synch`; a guest's, a Team Workspace and a kind this build
+// does not know have neither (connector-runtime/index.ts:1098,1164), and a `synch` left in its `bin` is removed. Each
+// write follows the core's workspace list as it is when the write is made, as Electron reads the grant at each write.
+// Through the host, its station worker and the core's answers from a fake server, the step of the core run as the
+// desktop runs it (`main.pion`: `NetApp::on_step` → `LocalStationHost::core_stepped`).
+
+import "comma_bridge"
+import "comma_core"
+import "comma_net"
+import "comma_protocol"
+import "json"
+import "signals"
+import "ui"
+
+struct LdRig {
+  fake : comma_core::FakeHost
+  b : comma_bridge::Bridge
+  host : LocalStationHost
+  st : StationWorkerState
+  tmp : String
+  sw : ui::Worker[StationCmd, StationEv]
+  aw : ui::Worker[StationAuxCmd, StationEv]
+  // (after the core's step: as `NetApp::on_step` runs it on the desktop)
+  step : () -> Unit
+}
+
+fn ld_list(kinds : Array[String]) -> String {
+  let rows : Array[String] = []
+  for i in 0..<kinds.length() {
+    let k = kinds[i]
+    let n = (i + 1).to_string()
+    let kind = if k == "" { "" } else { "\"kind\":\"" + k + "\"," }
+    rows.push("{\"group_id\":\"g_" + n + "\",\"id\":\"ws_" + n + "\",\"name\":\"W" + n + "\"," + kind + "\"status\":\"ready\"}")
+  }
+  "{\"data\":[" + rows.join(",") + "]}"
+}
+
+fn ld_rig(kinds : Array[String]) -> LdRig {
+  let tmp = "/tmp/comma-drive-" + comma_net::os_random_i64().abs().to_string()
+  let _ = fs_mkdir_private(tmp)
+  // (a `synch` put in each workspace's `bin` before: one the grant does not give is removed)
+  for i in 0..<kinds.length() {
+    let dir = connector_workspace_state_dir(tmp, "ws_" + (i + 1).to_string())
+    let _ = fs_mkdir_private(dir)
+    let _ = fs_mkdir_private(dir + "/bin")
+    let _ = fs_write_atomic(dir + "/bin/synch", "#!/bin/sh\nexec /old/synch \"$@\"\n", mode_0600=true)
+  }
+  let grants : Mutex[Array[String]] = Mutex::new([])
+  let st = StationWorkerState::new(tmp, tmp, tmp, desktop_os(), synch_bin=tmp + "/synch-real", drive_grants=grants)
+  let (fake, b, settle) = r14_quick_host(ld_list(kinds))
+  let sw : ui::Worker[StationCmd, StationEv] = ui::Worker::inline(fn(cmd : StationCmd, emit : (StationEv) -> Unit) { station_step_at(1000L, "", st, cmd, emit) })
+  let aw : ui::Worker[StationAuxCmd, StationEv] = ui::Worker::inline(fn(_c : StationAuxCmd, _e : (StationEv) -> Unit) { () })
+  let host = LocalStationHost::new(b, sw, aw, drive_grants=grants)
+  let step = fn() {
+    host.core_stepped()
+    settle()
+  }
+  step()
+  LdRig::{ fake, b, host, st, tmp, sw, aw, step }
+}
+
+// (a frame's delivery of what the station worker said to the host: a credential asked for goes to the core)
+fn LdRig::events(self : LdRig) -> Unit {
+  let _ = self.sw.drain(fn(ev : StationEv) { self.host.on_event(ev) })
+}
+
+// (the server answers the core's credential request the worker asked for, if it asked; then the core's step)
+fn LdRig::credential(self : LdRig, ws : String) -> Bool {
+  let asked = self.fake.respond("POST", "/v1/comma/workspaces/" + ws + "/connector-token", 200, "{\"token\":\"ct_" + ws + "\",\"server\":\"wss://salix.example/ws\",\"device_id\":\"dev_" + ws + "\",\"expires_at\":2000000000}")
+  (self.step)()
+  asked
+}
+
+// (the list read again with these kinds: a team left asks for it, as any change of the list does; only the core's steps
+// run, no frame; `stepped` false: its answer waits for the core's next step)
+fn LdRig::relist(self : LdRig, kinds : Array[String], stepped~ : Bool = true) -> Unit {
+  self.fake.cmd(comma_core::CoreCmd::Team(comma_core::TeamCmd::LeaveTeam("ws_gone")))
+  (self.step)()
+  debug_assert(self.fake.respond("POST", "/v1/comma/workspaces/ws_gone/leave", 200, "{}"), "left")
+  (self.step)()
+  // (the list's own request: others under its path may wait before it)
+  let mut answered = false
+  for r in self.fake.waiting() {
+    if !answered && r.req.method == "GET" && r.req.path == comma_protocol::WORKSPACES_PATH {
+      self.fake.answer_id(r.id, 200, [], ld_list(kinds).to_bytes())
+      answered = true
+    }
+  }
+  debug_assert(answered, "the list read again")
+  if stepped {
+    (self.step)()
+  }
+}
+
+// (a connection's SYNCH_DATA_DIR ("" none), whether its `bin/synch` is there, whether its file is written)
+fn LdRig::conn(self : LdRig, ws : String) -> (String, Bool, Bool) {
+  let text = ls_fs_read_text(connector_instance_config_path(self.tmp + "/station", ws)).unwrap_or("")
+  (ld_synch_data_dir(text), ls_fs_exists(connector_workspace_state_dir(self.tmp, ws) + "/bin/synch"), text != "")
+}
+
+fn ld_synch_data_dir(text : String) -> String {
+  match json::parse(text) {
+    Ok(v) =>
+      match v.get("electron") {
+        Some(e) => match e.get("env") { Some(env) => env.get_str("SYNCH_DATA_DIR").unwrap_or(""); None => "" }
+        None => ""
+      }
+    Err(_) => ""
+  }
+}
+
+// (ws_1 of this kind ("" none said) worked in: what its connection has once its credential comes, whether one was
+// asked for, and what the core says of it)
+fn ld_given(kind : String) -> ((String, Bool, Bool), Bool, Bool) {
+  let r = ld_rig([kind])
+  r.host.sync_session()
+  r.events()
+  debug_assert(signals::untracked(fn() { r.b.model.ui.workspace_id.get() }) == "ws_1", "the workspace worked in")
+  let asked = r.credential("ws_1")
+  let out = (r.conn("ws_1"), asked, r.b.ports.core.workspace_local_drive("ws_1"))
+  r.sw.close()
+  r.aw.close()
+  out
+}
+
+test "local Drive: a person's own workspace, standard or of no kind, has SYNCH_DATA_DIR and synch" {
+  for kind in ["standard", ""] {
+    let (c, asked, said) = ld_given(kind)
+    debug_assert(asked && said && c.0.ends_with("/synchronicity") && c.1 && c.2, "both: \{kind}")
+  }
+}
+
+test "local Drive: a guest's workspace has neither, a stale synch removed; a Team Workspace and a kind not known neither" {
+  let (g, g_asked, g_said) = ld_given("guest")
+  debug_assert(g_asked && !g_said && g == ("", false, true), "guest: connected, neither")
+  // (a Team Workspace, and a kind this build does not know, which `Core::is_team_workspace` counts with them, have no
+  // connection on this computer at all: admission refuses it, as before)
+  for kind in ["team", "enterprise"] {
+    let (c, asked, said) = ld_given(kind)
+    debug_assert(!asked && !said && c.0 == "" && !c.2, "no connection, so neither: \{kind}")
+  }
+  let r = ld_rig(["standard"])
+  debug_assert(!r.b.ports.core.workspace_local_drive("ws_not_listed"), "a workspace not listed: no")
+  r.sw.close()
+  r.aw.close()
+}
+
+test "local Drive follows the workspace list at each write: a first credential after the list changed with no frame between, and a held connection not worked in" {
+  let r = ld_rig(["standard", "standard"])
+  r.host.sync_session()
+  r.events()
+  debug_assert(r.credential("ws_1"), "ws_1's credential asked for")
+  debug_assert(r.conn("ws_1").0.ends_with("/synchronicity") && r.conn("ws_1").1, "ws_1, a person's own: both")
+  // (ws_2 worked in: admitted at the frame, its credential asked for; then, before it comes and with no frame between,
+  // the list says both are guests')
+  r.fake.cmd(comma_core::CoreCmd::SelectWorkspace("ws_2"))
+  (r.step)()
+  debug_assert(signals::untracked(fn() { r.b.model.ui.workspace_id.get() }) == "ws_2", "ws_2 worked in")
+  r.host.sync_session()
+  r.events()
+  r.relist(["guest", "guest"])
+  debug_assert(r.credential("ws_2"), "ws_2's credential asked for")
+  debug_assert(r.conn("ws_2") == ("", false, true), "ws_2's first file and commands as the list says now: neither")
+  // (ws_1, held but not worked in: its next write follows the list too)
+  debug_assert(r.st.connector.follow_proxy(fn(_s : String) { Some("http://proxy-a.example:8080") }).length() == 2, "both written again")
+  debug_assert(r.conn("ws_1") == ("", false, true), "ws_1 written again: neither")
+  // (both listed as a person's own again: the next writes give both back)
+  r.relist(["standard", ""])
+  debug_assert(r.st.connector.follow_proxy(fn(_s : String) { Some("http://proxy-b.example:8080") }).length() == 2, "both written again")
+  debug_assert(r.conn("ws_1").0.ends_with("/synchronicity") && r.conn("ws_1").1, "ws_1: both again")
+  debug_assert(r.conn("ws_2").0.ends_with("/synchronicity") && r.conn("ws_2").1, "ws_2: both")
+  r.sw.close()
+  r.aw.close()
+}
+
+test "local Drive: the list's answer and the credential in one step of the core: the first write follows the new list" {
+  let r = ld_rig(["standard"])
+  r.host.sync_session()
+  r.events()
+  // (ws_1's credential asked for and not yet come; the list, read again, says it is a guest's; then the credential comes,
+  // and the core takes both in one step, the one where the bridge hands the credential over)
+  r.relist(["guest"], stepped=false)
+  debug_assert(r.credential("ws_1"), "ws_1's credential asked for")
+  debug_assert(r.conn("ws_1") == ("", false, true), "ws_1's first file and commands as the list says in that step: neither")
+  r.sw.close()
+  r.aw.close()
+}
+
+test "local Drive: a list change and a proxy rewrite meet: a write begun after the publish takes the new set, for the file and the commands" {
+  let tmp = "/tmp/comma-drive-tick-" + comma_net::os_random_i64().abs().to_string()
+  let _ = fs_mkdir_private(tmp)
+  let grants : Mutex[Array[String]] = Mutex::new([])
+  let st = StationWorkerState::new(tmp, tmp, tmp, desktop_os(), synch_bin=tmp + "/synch-real", drive_grants=grants)
+  let none = fn(_ : StationEv) { () }
+  publish_drive_grants(grants, ["ws_p"])
+  station_step_at(1000L, "", st, StationCmd::AdmitWorkspace("ws_p", false), none)
+  let tok = comma_protocol::ConnectorToken::{ token: "tok_p", server: "wss://example.invalid", connect_url: None, device_id: Some("dev_p"), name: None, alias: None, access_scope: None, expires_at: None, station_device_cutover: false, env: [].to_imm() }
+  station_step_at(1000L, "", st, StationCmd::TokenCreated("ws_p", Ok(tok)), none)
+  let cfg = connector_instance_config_path(tmp + "/station", "ws_p")
+  let bin = connector_workspace_state_dir(tmp, "ws_p") + "/bin/synch"
+  debug_assert(ld_synch_data_dir(ls_fs_read_text(cfg).unwrap_or("")) != "" && ls_fs_exists(bin), "granted: both")
+  // (the list no longer grants it, published; then the worker's tick, the system's proxy turned on: its rewrite)
+  publish_drive_grants(grants, [])
+  station_step_at(3000L, "", st, StationCmd::Tick, none, proxy=fn(_s : String) -> Option[String] { Some("http://proxy.example:8080") })
+  debug_assert(ld_synch_data_dir(ls_fs_read_text(cfg).unwrap_or("")) == "" && !ls_fs_exists(bin), "the rewrite begun after the publish: neither")
+  // (granted again: the next rewrite gives both back)
+  publish_drive_grants(grants, ["ws_p"])
+  station_step_at(5000L, "", st, StationCmd::Tick, none, proxy=fn(_s : String) -> Option[String] { None })
+  debug_assert(ld_synch_data_dir(ls_fs_read_text(cfg).unwrap_or("")) != "" && ls_fs_exists(bin), "granted again: both")
+}

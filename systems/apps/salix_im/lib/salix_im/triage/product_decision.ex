@@ -40,7 +40,7 @@ defmodule SalixIM.Triage.ProductDecision do
   @max_recheck_hours 24 * 30
   @emoji_name ~r/\A[a-z0-9][a-z0-9_+\-]{0,63}\z/
 
-  alias SalixIM.Triage.ExpressionContext
+  alias SalixIM.ExpressionContext
 
   @spec schema() :: String.t()
   def schema, do: @schema

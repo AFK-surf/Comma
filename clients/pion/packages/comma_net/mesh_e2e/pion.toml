@@ -5,8 +5,9 @@ version = "0.1.0"
 # The person's own computer reached end to end: the real core run by the real native driver, a scripted Comma API on
 # 127.0.0.1 (sign-in, the account, `stations/me`, `station-credential`), and the driver's mesh thread through the clients'
 # iroh (COMMA_MESH_LIB) to a loopback station that speaks comma/mesh/1 and a station's API
-# (clients/packages/mesh/native/examples/mesh_station.rs, COMMA_MESH_STATION_ID and COMMA_MESH_STATION_ADDR). run.sh
-# builds both and runs it. No outside network.
+# (clients/packages/mesh/native/examples/mesh_station.rs, COMMA_MESH_STATION_ID and COMMA_MESH_STATION_ADDR), and a
+# second one only the test's Comma client relay reaches (examples/salix_relay.rs, COMMA_SALIX_URL, COMMA_CARRIED_ID).
+# run.sh builds them and runs it. No outside network.
 [dependencies]
 comma_protocol = { path = "../../comma_protocol" }
 comma_core = { path = "../../comma_core" }

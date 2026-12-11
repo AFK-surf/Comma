@@ -138,7 +138,7 @@ defmodule SalixIM.SlackMessageMirrorTest do
     setup do
       previous_mirror = SystemsRuntime.get_env(:salix_im, :slack_message_mirror_mod)
       SystemsRuntime.put_env(:salix_im, :slack_message_mirror_mod, TestMirror)
-      Repo.query!("TRUNCATE slack_mirror_backfill_connects")
+      Repo.query!("DELETE FROM slack_mirror_backfill_connects")
 
       on_exit(fn -> restore_env(:salix_im, :slack_message_mirror_mod, previous_mirror) end)
       :ok
@@ -198,7 +198,7 @@ defmodule SalixIM.SlackMessageMirrorTest do
         do: S3.Fake.reset(),
         else: start_supervised!(S3.Fake)
 
-      Repo.query!("TRUNCATE slack_mirror_outbox")
+      Repo.query!("DELETE FROM slack_mirror_outbox")
 
       {:ok, connect: seed_connect!()}
     end

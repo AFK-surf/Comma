@@ -13,7 +13,7 @@
 #   document), so a shuffled order fails it.
 # Login, ConversationView: the same input modality decides whether a focused
 #   control shows data-focus-visible.
-# compute-node-recovery, ipc-gateway, driveStore, evidence-store,
+# compute-node-recovery, ipc-gateway, driveStore,
 #   conversationChannel, ended-test-timers: node tests read the machine's
 #   clock (Date): the node project has no test clock yet.
 # textReveal, ConversationThread.multimodal, Plugins: names from the
@@ -41,9 +41,7 @@ clients/packages/app/src/components/chat/thread/test/ConversationThread.multimod
 clients/packages/app/src/components/drive/test/driveStore.test.ts
 clients/packages/app/src/components/onboarding/test/OnboardingOverlay.test.tsx
 clients/packages/app/src/components/recommendations/test/RecommendationRail.test.tsx
-clients/packages/app/src/devtools/runtime-workbench/test/evidence-store.test.ts
 clients/packages/core/src/chat/model/test/conversationChannel.test.ts
-clients/packages/core/test/golden.test.ts
 clients/packages/mesh/test/iroh.test.ts
 clients/packages/native-bridge/src/test/index.test.ts
 clients/packages/test-utils/src/test/ended-test-timers.test.ts

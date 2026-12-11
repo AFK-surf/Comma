@@ -373,20 +373,6 @@ it("offers the rest from the line's menu: the changes, the branch on GitHub, its
   ]);
 });
 
-it("only shows the line where nothing can show the changes file by file", async () => {
-  const core = panelCore((name) => {
-    if (name === "coding.changes") return changes("sandbox");
-    if (name === "coding.history") return unavailableHistory;
-    return null;
-  });
-  renderPanel(core, "ready");
-  await flush();
-  await flush();
-  const section = within(screen.getByTestId("task-panel-changes"));
-  expect(section.getByTestId("task-panel-changes-summary")).toHaveTextContent("+15−1");
-  expect(section.queryByTestId("task-panel-changes-open")).toBeNull();
-});
-
 it("puts an ended session's line at the foot of its branch's menu", async () => {
   const core = panelCore((name) => {
     if (name === "coding.changes") return changes("github");

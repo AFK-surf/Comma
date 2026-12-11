@@ -1,0 +1,25 @@
+// The quit state (src/quit_flow.pion), as main.pion drives it: entered once from the tray's Quit, Velopack's restart
+// or a closed window; the window kept hidden; the end once the services' waiter is done.
+
+test "quitting: a second launch's showing the window is undone on the next frame; the end once, when ready" {
+  let q = QuitFlow::new()
+  let visible = [true]
+  let ended = [0]
+  let entered = [0]
+  let hide = fn() { visible[0] = false }
+  let end = fn() { ended[0] = ended[0] + 1 }
+  // (not quitting: a frame does nothing)
+  q.frame(true, hide, end)
+  debug_assert(visible[0] && ended[0] == 0, "not quitting: nothing")
+  debug_assert(q.begin(fn() { entered[0] = entered[0] + 1; visible[0] = false }), "entered")
+  debug_assert(!q.begin(fn() { entered[0] = entered[0] + 1 }), "entered once")
+  debug_assert(entered[0] == 1, "what entering does, once")
+  // (a second launch: the host brings the window back before the app hears of it)
+  visible[0] = true
+  q.frame(false, hide, end)
+  debug_assert(!visible[0], "hidden again on the next frame")
+  debug_assert(ended[0] == 0, "not ready: no end")
+  q.frame(true, hide, end)
+  q.frame(true, hide, end)
+  debug_assert(ended[0] == 1, "ready: the end, once")
+}

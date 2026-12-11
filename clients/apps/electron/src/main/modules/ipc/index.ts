@@ -22,8 +22,8 @@ export interface NativeCallerContext {
     | "site-permission-menu"
     | "meeting-recorder-window"
     | "main-window"
-    | "dev-workbench"
     | "onboarding-window"
+    | "proactive-preview-window"
     | "playground"
     | "panel"
     | "unknown";
@@ -597,10 +597,7 @@ function callerContextForRegistration(
 function rendererIdentityForRegistration(
   registration: WindowRegistration
 ): Pick<NativeCallerContext, "role" | "windowId"> {
-  const role =
-    registration.role === "dev-workbench" || registration.role === "main-window"
-      ? registration.role
-      : "unknown";
+  const role = registration.role === "main-window" ? registration.role : "unknown";
 
   return {
     role,

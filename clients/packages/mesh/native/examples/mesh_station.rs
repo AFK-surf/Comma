@@ -11,10 +11,23 @@
 //! - A station's API, as much as a new Task and its chat need, kept in memory for the run: `GET /overview` (one
 //!   profile), `POST /sessions` (a Task's chat, made once by its `idempotency-key`), `GET /threads/:id`,
 //!   `GET /threads/:id/entries` (`?after=`, `?before=`, `?limit=`), and `POST /threads/:id/messages` (a person's message,
-//!   once by its key, and the agent's answer `Echo: <text>` after it).
+//!   once by its key, and the agent's answer `Echo: <text>` after it), and `GET /chats` (a row for each chat).
+//! - `/events` answers an event stream: its head (with `comma-station-resumed: 1` when asked `?since=`), then two `chat`
+//!   events (`ab.2`, `ab.3`), and stays open until the client gives it up.
 //! - `/.mesh/ping` answers 204. `/fail` answers an `error` frame (`internal`). `/early` answers 413 before it reads the
-//!   body, and stops reading it. `/wait/…` answers as any other path, 300 ms after it read the request. `/big` answers 200 with 64 KiB of `a` in the frame's own packet and ends. Any other
+//!   body, and stops reading it. `/wait/…` answers as any other path, 300 ms after it read the request; `/hold/<ms>` the same, `<ms>` after. `/big` answers 200 with 64 KiB of `a` in the frame's own packet and ends. Any other
 //!   path answers 200 with a JSON body that says the method, the path, the headers and the request's body as text.
+//! - With `MESH_STATION_SALIX=<url>` (a test's Comma client relay, examples/salix_relay.rs) it is reachable through
+//!   Salix too: bound with the Salix transport, its packets carried on a socket there (ticket `station.<pid>`), as a
+//!   client's are (src/carry.rs); the line it prints then waits until that socket registered. `MESH_STATION_KEY=<n>`
+//!   binds it with another key (each of its 32 bytes `n`; 42 when not given).
+
+#[path = "../src/carry.rs"]
+#[allow(dead_code)]
+mod carry;
+#[path = "../../../../../systems/station/native/mesh/src/salix.rs"]
+#[allow(dead_code)]
+mod salix;
 
 use iroh::endpoint::{Connection, RecvStream, SendStream, presets::Minimal};
 use iroh::{Endpoint, RelayMode, SecretKey};
@@ -63,6 +76,11 @@ fn api(state: &Shared, method: &str, path: &str, req: &Value, body: &[u8]) -> Op
             let id = st.threads.len() as u64 + 1;
             st.threads.insert(id, Vec::new());
             json!({ "key": format!("sess_{id}"), "thread": { "id": id } })
+        }
+        ("GET", ["chats"]) => {
+            let mut ids: Vec<&u64> = st.threads.keys().collect();
+            ids.sort();
+            Value::Array(ids.into_iter().map(|id| json!({ "id": format!("sess_{id}"), "session": format!("sess_{id}"), "thread": id, "title": null, "agents": [], "last": null, "unread": false, "lastActiveAt": 0 })).collect())
         }
         ("GET", ["threads", id]) => {
             let entries = st.threads.get(&id.parse().ok()?)?;
@@ -182,6 +200,22 @@ async fn request(mut send: SendStream, mut recv: RecvStream, expired: Arc<Atomic
         let _ = send.stopped().await;
         return;
     }
+    if path == "/events" || path.starts_with("/events?") {
+        // An event stream: its head (resumed when asked from an event it gave), then two `chat` events a moment apart,
+        // open until the client gives it up.
+        let mut headers = vec![json!(["content-type", "text/event-stream"])];
+        if path.contains("since=") {
+            headers.push(json!(["comma-station-resumed", "1"]));
+        }
+        send_frame(&mut send, &json!({ "type": "response", "status": 200, "headers": headers })).await;
+        for n in [2u64, 3] {
+            let row = json!({ "id": format!("sess_{n}"), "session": format!("sess_{n}"), "thread": n });
+            let _ = send.write_all(format!("id: ab.{n}\nevent: chat\ndata: {row}\n\n").as_bytes()).await;
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let _ = send.stopped().await;
+        return;
+    }
     if path == "/big" {
         let head = json!({ "type": "response", "status": 200, "headers": [] });
         let body = serde_json::to_vec(&head).unwrap_or_default();
@@ -208,6 +242,9 @@ async fn request(mut send: SendStream, mut recv: RecvStream, expired: Arc<Atomic
     if path.starts_with("/wait/") {
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     }
+    if let Some(ms) = path.strip_prefix("/hold/").and_then(|ms| ms.parse::<u64>().ok()) {
+        tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+    }
     if path == "/.mesh/ping" {
         send_frame(&mut send, &json!({ "type": "response", "status": 204, "headers": [] })).await;
     } else if path == "/fail" {
@@ -223,8 +260,26 @@ async fn request(mut send: SendStream, mut recv: RecvStream, expired: Arc<Atomic
 
 fn main() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
-    let endpoint = runtime.block_on(async {
-        Endpoint::builder(Minimal).secret_key(SecretKey::from_bytes(&[42; 32])).alpns(vec![ALPN.to_vec()]).relay_mode(RelayMode::Disabled).bind().await.unwrap()
+    let salix_url = std::env::var("MESH_STATION_SALIX").unwrap_or_default();
+    // (a second station on the machine takes another key: `MESH_STATION_KEY`, one byte)
+    let key = SecretKey::from_bytes(&[std::env::var("MESH_STATION_KEY").ok().and_then(|k| k.parse().ok()).unwrap_or(42u8); 32]);
+    let (endpoint, _carried) = runtime.block_on(async {
+        let mut builder = Endpoint::builder(Minimal).secret_key(key.clone()).alpns(vec![ALPN.to_vec()]).relay_mode(RelayMode::Disabled);
+        let mut relay = None;
+        if !salix_url.is_empty() {
+            let (transport, queues) = salix::transport(key.public());
+            builder = builder.add_custom_transport(transport);
+            relay = Some(queues);
+        }
+        let endpoint = builder.bind().await.unwrap();
+        let carried = match relay {
+            Some(queues) => {
+                let carriers = carry::Carriers::start(queues, key.clone());
+                Some(carriers.carry(&salix_url, &format!("station.{}", std::process::id())).await.expect("the station's socket through Salix registered"))
+            }
+            None => None,
+        };
+        (endpoint, carried)
     });
     let port = endpoint.bound_sockets().iter().find(|a| a.is_ipv4()).unwrap().port();
     println!("{}", json!({ "id": hex::encode(endpoint.id().as_bytes()), "addr": format!("127.0.0.1:{port}") }));

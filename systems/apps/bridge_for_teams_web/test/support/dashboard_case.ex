@@ -39,11 +39,14 @@ defmodule BridgeForTeamsWeb.DashboardCase do
   alias BridgeForTeamsWeb.Dashboard.Auth, as: DashAuth
 
   setup tags do
-    bridge_owner =
-      Ecto.Adapters.SQL.Sandbox.start_owner!(BridgeForTeams.Repo, shared: not tags[:async])
+    # `@tag ownership_timeout: ms` lets one long test hold its connections
+    # that long; every other test keeps the sandbox default.
+    sandbox =
+      [shared: not tags[:async]] ++
+        if(tags[:ownership_timeout], do: [ownership_timeout: tags[:ownership_timeout]], else: [])
 
-    billing_owner =
-      Ecto.Adapters.SQL.Sandbox.start_owner!(BillingCore.Repo, shared: not tags[:async])
+    bridge_owner = Ecto.Adapters.SQL.Sandbox.start_owner!(BridgeForTeams.Repo, sandbox)
+    billing_owner = Ecto.Adapters.SQL.Sandbox.start_owner!(BillingCore.Repo, sandbox)
 
     on_exit(fn ->
       Ecto.Adapters.SQL.Sandbox.stop_owner(bridge_owner)

@@ -159,7 +159,7 @@ defmodule SalixIM.PrivateChatStatusTest do
       id: SalixIM.PrivateChatStatusTaskSupervisor
     )
 
-    port = SalixIM.TestSupport.BanditServer.start!(fn port -> {Bandit, plug: API, port: port} end)
+    port = SalixIM.TestSupport.BanditServer.start_plug!(API)
 
     env = %{
       private_chat_status: true,
@@ -611,6 +611,19 @@ defmodule SalixIM.PrivateChatStatusTest do
 
     assert {:error, {:retry_after, _}} =
              SalixIM.LineStatusTransport.send(c.connect, c.target, :typing, nil, "")
+  end
+
+  test "operator Group is refused by PrivateChatStatusActor with zero transport.send calls", c do
+    {:ok, _} =
+      CasRecord.update(Keys.ctl_group(c.connect["group_id"]), &Map.put(&1, "operator", true))
+
+    Runtime.put({:ok, active(c, "is thinking...")})
+    pid = start_actor(c)
+    ref = Process.monitor(pid)
+    PrivateChatStatusActor.activate(pid, c.source, c.session_id)
+
+    assert settle_receive({:DOWN, ^ref, :process, ^pid, :normal})
+    settle_refute_receive({:api, "sendChatAction", _}, 100)
   end
 
   defp start_actor(c, refresh_ms \\ 20),

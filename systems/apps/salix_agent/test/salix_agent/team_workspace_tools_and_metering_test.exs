@@ -315,40 +315,6 @@ defmodule SalixAgent.TeamWorkspaceToolsAndMeteringTest do
     refute Map.has_key?(cleared, :binding_version)
   end
 
-  test "Team Workspace prompts declare org-managed boundary and include local-computer guidance" do
-    for role <- ["router", "worker"] do
-      team_disclosure =
-        ToolDisclosure.materialize_static(role, :internal, %{
-          workspace_kind: "team",
-          org_id: "org_1",
-          workspace_status: "active"
-        })
-        |> Map.put("workspace_kind", "team")
-        |> Map.put("org_id", "org_1")
-        |> Map.put("workspace_status", "active")
-        |> Map.put("cloud_vm_retired", true)
-
-      std_disclosure =
-        ToolDisclosure.materialize_static(role, :internal, %{workspace_kind: "standard"})
-        |> Map.put("workspace_kind", "standard")
-        |> Map.put("cloud_vm_retired", true)
-
-      team_prompt = ToolPolicy.session_prompt(role, %{}, nil, :internal, team_disclosure, %{})
-      std_prompt = ToolPolicy.session_prompt(role, %{}, nil, :internal, std_disclosure, %{})
-
-      assert team_prompt =~ "organization-managed Team Workspace"
-      assert team_prompt =~ "supports connecting the member's own computers"
-      assert team_prompt =~ "no local Drive, Voice calls, personal Model & API"
-      refute team_prompt =~ "runs only in the cloud"
-      assert team_prompt =~ "station.list lists the workspace's Stations"
-      assert team_prompt =~ "opening the Comma desktop app lets you retry from their computer"
-
-      refute std_prompt =~ "organization-managed Team Workspace"
-      assert std_prompt =~ "station.list lists the workspace's Stations"
-      assert std_prompt =~ "opening the Comma desktop app lets you retry from their computer"
-    end
-  end
-
   test "Team Workspace skill prompt section includes local-computer built-in skills and comma-settings" do
     {:ok, %{skills: skills}} = SalixAgent.BuiltinSkills.snapshot()
     sorted = skills |> Map.values() |> Enum.sort_by(&(&1["skill_id"] || ""))

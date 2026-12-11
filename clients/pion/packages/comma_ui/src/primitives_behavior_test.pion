@@ -201,7 +201,7 @@ test "toast: 5s default auto-close, hover pauses timer, leading avatar, inline a
   t.move_to(10.0, 10.0)
   t.run_shown(6000.0)
   debug_assert(signals::untracked(fn() { toaster.shown.get() }).length() == 0, "resumes and auto-closes after pointer leaves")
-  // 2. Leading 20px avatar + inline action button
+  // 2. Leading 20px avatar + action button
   let undone = ui::ref_new(0)
   cause(fn() {
     toaster.show("Ada archived thread", avatar="Ada Park", actions=[("Undo", fn() { undone.v = undone.v + 1 })])

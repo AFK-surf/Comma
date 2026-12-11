@@ -263,13 +263,32 @@ defmodule CommaWeb.RecommendationGoogleMemberSourceTest do
           {@gmail <> "/threads/" <> id, thread(id, messages)}
         end)
 
-    assert {:ok, %{"messages" => messages}, _} = Source.read("gmail", request(routes), now)
+    assert {:ok, %{"messages" => messages} = data, subject} =
+             Source.read("gmail", request(routes), now)
 
     ids = Enum.map(messages, & &1["messageId"])
     assert length(ids) == 40
     assert hd(ids) == "p_old"
     assert "d1" in ids
     refute "d40" in ids
+
+    assert data[:source_truncated] == true
+
+    {:ok, fact, warnings} =
+      CommaWeb.RecommendationSourceCollector.member_fact(
+        %{
+          "appId" => "gmail",
+          "appName" => "Gmail",
+          "connectionId" => "src-gmail",
+          "toolkit" => "gmail"
+        },
+        data,
+        subject,
+        now
+      )
+
+    assert fact["bound"]["truncated"] == true
+    refute :member_source_truncated in warnings
   end
 
   test "Gmail distinguishes absent request context from genuinely empty mail" do

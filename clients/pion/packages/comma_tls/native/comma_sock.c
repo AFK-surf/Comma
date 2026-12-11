@@ -48,6 +48,7 @@ typedef struct {
     struct addrinfo *res;
     int rc;
     int done;
+    int flags; /* getaddrinfo's ai_flags */
     LONG refs;
 } CommaGaiWin;
 
@@ -67,7 +68,7 @@ static DWORD WINAPI comma_gai_win_thread(LPVOID arg) {
     memset(&hints, 0, sizeof hints);
     hints.ai_family = AF_UNSPEC;
     hints.ai_socktype = SOCK_STREAM;
-    hints.ai_flags = AI_ADDRCONFIG;
+    hints.ai_flags = req->flags;
     struct addrinfo *res = NULL;
     int rc = getaddrinfo(req->host, req->service, &hints, &res);
     EnterCriticalSection(&req->cs);
@@ -80,7 +81,9 @@ static DWORD WINAPI comma_gai_win_thread(LPVOID arg) {
     return 0;
 }
 
-static int comma_resolve_timeout(const char *host, const char *service, uint64_t deadline, struct addrinfo **out_res) {
+/* `ai_flags`: what getaddrinfo is asked with (AI_ADDRCONFIG to dial; 0 for every address there is, both families,
+ * whatever this machine's own interfaces). */
+static int comma_resolve_timeout(const char *host, const char *service, uint64_t deadline, int ai_flags, struct addrinfo **out_res) {
     *out_res = NULL;
     struct addrinfo num_hints;
     memset(&num_hints, 0, sizeof num_hints);
@@ -106,6 +109,7 @@ static int comma_resolve_timeout(const char *host, const char *service, uint64_t
         free(req);
         return -1;
     }
+    req->flags = ai_flags;
     req->refs = 2;
     HANDLE th = CreateThread(NULL, 0, comma_gai_win_thread, req, 0, NULL);
     if (!th) {
@@ -267,7 +271,7 @@ int32_t comma_sock_connect_timeout(const char *host, int32_t port, int32_t timeo
     uint64_t deadline = 0;
     if (timeout_ms > 0) {
         deadline = comma_now_ms() + (uint64_t)timeout_ms;
-        if (comma_resolve_timeout(host, service, deadline, &res) != 0 || !res) return -2;
+        if (comma_resolve_timeout(host, service, deadline, AI_ADDRCONFIG, &res) != 0 || !res) return -2;
     } else {
         struct addrinfo hints;
         memset(&hints, 0, sizeof hints);
@@ -325,6 +329,52 @@ int32_t comma_sock_connect_timeout(const char *host, int32_t port, int32_t timeo
 
 int32_t comma_sock_connect(const char *host, int32_t port) {
     return comma_sock_connect_timeout(host, port, 0);
+}
+
+/* Every address `host` resolves to (the system resolver, as `comma_sock_connect_timeout` asks it), within `timeout_ms`
+ * (<= 0: 5 s), one per line as "4 <IPv4>" or "6 <IPv6>" into `out` (NUL-terminated), for a caller that checks them all
+ * and then connects to one by its number. Returns how many; -2 when it does not resolve, or not in time (an answer
+ * that comes later is dropped, never used); -3 when they do not all fit in `cap` (never a part of them); -4 for an
+ * address of another family. */
+int32_t comma_sock_resolve(const char *host, int32_t timeout_ms, char *out, int32_t cap) {
+    if (!host || !*host || !out || cap <= 0) return -3;
+    out[0] = '\0';
+    if (!InitOnceExecuteOnce(&comma_wsa_once, comma_wsa_start, NULL, NULL)) return -2;
+    uint64_t deadline = comma_now_ms() + (uint64_t)(timeout_ms > 0 ? timeout_ms : 5000);
+    struct addrinfo *res = NULL;
+    if (comma_resolve_timeout(host, "443", deadline, 0, &res) != 0 || !res) return -2;
+    int32_t n = 0;
+    int32_t used = 0;
+    int32_t rc = 0;
+    for (struct addrinfo *a = res; a; a = a->ai_next) {
+        char buf[64];
+        const char *text = NULL;
+        int family = 0;
+        if (a->ai_family == AF_INET && a->ai_addr) {
+            family = 4;
+            text = inet_ntop(AF_INET, &((struct sockaddr_in *)a->ai_addr)->sin_addr, buf, sizeof buf);
+        } else if (a->ai_family == AF_INET6 && a->ai_addr) {
+            family = 6;
+            text = inet_ntop(AF_INET6, &((struct sockaddr_in6 *)a->ai_addr)->sin6_addr, buf, sizeof buf);
+        }
+        if (!text) {
+            rc = -4;
+            break;
+        }
+        int w = snprintf(out + used, (size_t)(cap - used), "%d %s\n", family, text);
+        if (w < 0 || w >= cap - used) {
+            rc = -3;
+            break;
+        }
+        used += w;
+        n++;
+    }
+    freeaddrinfo(res);
+    if (rc != 0) {
+        out[0] = '\0';
+        return rc;
+    }
+    return n;
 }
 
 /* --- Windows full-duplex stream (Plain TCP + Schannel TLS, slot-table handle 1..64) --- */
@@ -1024,6 +1074,7 @@ typedef struct {
     struct addrinfo *res;
     int rc;
     int done;
+    int flags; /* getaddrinfo's ai_flags */
     int refs;
 } CommaGaiPosix;
 
@@ -1043,7 +1094,7 @@ static void *comma_gai_posix_thread(void *arg) {
     memset(&hints, 0, sizeof hints);
     hints.ai_family = AF_UNSPEC;
     hints.ai_socktype = SOCK_STREAM;
-    hints.ai_flags = AI_ADDRCONFIG;
+    hints.ai_flags = req->flags;
     struct addrinfo *res = NULL;
     int rc = getaddrinfo(req->host, req->service, &hints, &res);
     pthread_mutex_lock(&req->mu);
@@ -1056,7 +1107,9 @@ static void *comma_gai_posix_thread(void *arg) {
     return NULL;
 }
 
-static int comma_resolve_timeout(const char *host, const char *service, uint64_t deadline, struct addrinfo **out_res) {
+/* `ai_flags`: what getaddrinfo is asked with (AI_ADDRCONFIG to dial; 0 for every address there is, both families,
+ * whatever this machine's own interfaces). */
+static int comma_resolve_timeout(const char *host, const char *service, uint64_t deadline, int ai_flags, struct addrinfo **out_res) {
     *out_res = NULL;
     struct addrinfo num_hints;
     memset(&num_hints, 0, sizeof num_hints);
@@ -1085,6 +1138,7 @@ static int comma_resolve_timeout(const char *host, const char *service, uint64_t
         free(req);
         return -1;
     }
+    req->flags = ai_flags;
     req->refs = 2;
     pthread_t th;
     if (pthread_create(&th, NULL, comma_gai_posix_thread, req) != 0) {
@@ -1279,7 +1333,7 @@ int32_t comma_sock_connect_timeout(const char *host, int32_t port, int32_t timeo
     uint64_t deadline = 0;
     if (timeout_ms > 0) {
         deadline = comma_now_ms() + (uint64_t)timeout_ms;
-        if (comma_resolve_timeout(host, service, deadline, &res) != 0 || !res) return -2;
+        if (comma_resolve_timeout(host, service, deadline, AI_ADDRCONFIG, &res) != 0 || !res) return -2;
     } else {
         struct addrinfo hints;
         memset(&hints, 0, sizeof hints);
@@ -1339,6 +1393,51 @@ int32_t comma_sock_connect_timeout(const char *host, int32_t port, int32_t timeo
 
 int32_t comma_sock_connect(const char *host, int32_t port) {
     return comma_sock_connect_timeout(host, port, 0);
+}
+
+/* Every address `host` resolves to (the system resolver, as `comma_sock_connect_timeout` asks it), within `timeout_ms`
+ * (<= 0: 5 s), one per line as "4 <IPv4>" or "6 <IPv6>" into `out` (NUL-terminated), for a caller that checks them all
+ * and then connects to one by its number. Returns how many; -2 when it does not resolve, or not in time (an answer
+ * that comes later is dropped, never used); -3 when they do not all fit in `cap` (never a part of them); -4 for an
+ * address of another family. */
+int32_t comma_sock_resolve(const char *host, int32_t timeout_ms, char *out, int32_t cap) {
+    if (!host || !*host || !out || cap <= 0) return -3;
+    out[0] = '\0';
+    uint64_t deadline = comma_now_ms() + (uint64_t)(timeout_ms > 0 ? timeout_ms : 5000);
+    struct addrinfo *res = NULL;
+    if (comma_resolve_timeout(host, "443", deadline, 0, &res) != 0 || !res) return -2;
+    int32_t n = 0;
+    int32_t used = 0;
+    int32_t rc = 0;
+    for (struct addrinfo *a = res; a; a = a->ai_next) {
+        char buf[64];
+        const char *text = NULL;
+        int family = 0;
+        if (a->ai_family == AF_INET && a->ai_addr) {
+            family = 4;
+            text = inet_ntop(AF_INET, &((struct sockaddr_in *)a->ai_addr)->sin_addr, buf, sizeof buf);
+        } else if (a->ai_family == AF_INET6 && a->ai_addr) {
+            family = 6;
+            text = inet_ntop(AF_INET6, &((struct sockaddr_in6 *)a->ai_addr)->sin6_addr, buf, sizeof buf);
+        }
+        if (!text) {
+            rc = -4;
+            break;
+        }
+        int w = snprintf(out + used, (size_t)(cap - used), "%d %s\n", family, text);
+        if (w < 0 || w >= cap - used) {
+            rc = -3;
+            break;
+        }
+        used += w;
+        n++;
+    }
+    freeaddrinfo(res);
+    if (rc != 0) {
+        out[0] = '\0';
+        return rc;
+    }
+    return n;
 }
 
 /* --- POSIX full-duplex stream (Plain TCP everywhere + OpenSSL TLS on Linux, slot-table handle 1..64) --- */

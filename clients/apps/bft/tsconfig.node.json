@@ -4,7 +4,12 @@
     "lib": ["ES2024", "DOM"],
     "tsBuildInfoFile": "../../../node_modules/.tmp/tsconfig.bft.node.tsbuildinfo"
   },
-  "include": ["vite.config.ts", "playwright.config.ts", "../../vite/comma-tailwind.ts"],
+  "include": [
+    "vite.config.ts",
+    "playwright.config.ts",
+    "../../vite/comma-tailwind.ts",
+    "../../vite/native-capability-artifacts.ts"
+  ],
   "exclude": ["**/*.test.*", "**/*.spec.*"],
   "references": [
     {

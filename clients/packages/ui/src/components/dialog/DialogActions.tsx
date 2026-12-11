@@ -1,7 +1,7 @@
 import { useContext } from "react";
 import { Button } from "../Button";
 import { OverlayTriggerStateContext } from "react-aria-components";
-import { XIcon } from "../icons";
+import { LoadingCircleIcon, XIcon } from "../icons";
 import { definedProps } from "../utils";
 import { DialogShortcutIcon } from "./DialogShortcutIcon";
 import {
@@ -34,6 +34,12 @@ const resolveShortcutTone = (action: DialogAction): DialogShortcutTone => {
     : "default";
 };
 
+/** An action on its way, as every pending button shows it: a spinner for its icon, and no press. */
+const pending = {
+  iconLeading: <LoadingCircleIcon className="motion-safe:animate-spin" />,
+  isPending: true,
+} as const;
+
 const DialogActionButton = ({ action }: { action: DialogAction }) => {
   const overlayState = useContext(OverlayTriggerStateContext);
   const shortcut = resolveShortcut(action);
@@ -53,6 +59,7 @@ const DialogActionButton = ({ action }: { action: DialogAction }) => {
       className={dialogActionButton}
       hierarchy={action.hierarchy ?? "secondary-gray"}
       size="md"
+      {...(action.pending ? pending : {})}
       {...definedProps({
         disabled: action.disabled,
         onPress: handlePress,

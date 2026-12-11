@@ -119,8 +119,8 @@ defmodule SalixIM.Provider.Internal do
 
   defp collaboration_ids(_params), do: []
 
-  # The Tasks together among `ids` closed to this Agent (all but to their own
-  # Worker), read in one query.
+  # The Tasks together and group triage investigations' Tasks among `ids`
+  # closed to this Agent (all but to their own Worker), read in one query.
   defp closed_collaborations(_scope, []), do: []
 
   defp closed_collaborations(scope, ids) do
@@ -129,7 +129,8 @@ defmodule SalixIM.Provider.Internal do
     case SalixIM.ConversationPGStore.read_many(scope.group_id, ids) do
       {:ok, records} ->
         for {id, conversation} <- records,
-            Conversations.collaboration_task?(conversation),
+            Conversations.collaboration_task?(conversation) or
+              Conversations.group_triage_task?(conversation),
             not (is_binary(agent_id) and agent_id == conversation["task_worker_agent_id"]),
             do: id
 
@@ -322,7 +323,7 @@ defmodule SalixIM.Provider.Internal do
          {:ok, id} <- required_string(params, "conversation_id"),
          :ok <- authorize_task_update(scope),
          {:ok, %{"kind" => "agent_task", "runs_on" => %{"kind" => "sandbox"}}} <-
-           get_conversation(scope.group_id, id),
+           visible_conversation(scope, id),
          :ok <- authorize_conversation_update(scope, id),
          {:ok, saved} <- SalixIM.Ports.TaskStations.update_github(scope.group_id, id, github) do
       {:ok,
@@ -973,7 +974,7 @@ defmodule SalixIM.Provider.Internal do
              "im_api.internal.update_conversation"
            ),
          {:ok, conversation_id} <- required_string(params, "conversation_id"),
-         {:ok, conversation} <- get_conversation(scope.group_id, conversation_id),
+         {:ok, conversation} <- visible_conversation(scope, conversation_id),
          :ok <- authorize_conversation_update(scope, conversation_id),
          {:ok, update} <-
            params
@@ -2427,7 +2428,7 @@ defmodule SalixIM.Provider.Internal do
         :not_created
 
       {:ok, %{"disposition" => "created", "conversation_id" => id}} ->
-        case get_conversation(scope.group_id, id) do
+        case visible_conversation(scope, id) do
           {:ok, %{"kind" => "agent_task"} = task} ->
             # The child's immutable record decides; a Task from before it, its
             # provenance refs.
@@ -2590,7 +2591,7 @@ defmodule SalixIM.Provider.Internal do
       end
 
     with true <- Ids.valid_conversation_id?(id),
-         {:ok, %{"kind" => "agent_task"} = task} <- get_conversation(scope.group_id, id),
+         {:ok, %{"kind" => "agent_task"} = task} <- visible_conversation(scope, id),
          true <- worker_of?(scope, id) do
       {:ok, id, task}
     else
@@ -2983,7 +2984,7 @@ defmodule SalixIM.Provider.Internal do
            ),
          {:ok, id} <- required_string(params, "conversation_id"),
          :ok <- authorize_task_update(scope),
-         {:ok, task} <- get_conversation(scope.group_id, id),
+         {:ok, task} <- visible_conversation(scope, id),
          :ok <- authorize_task_run_switch(scope, id, task),
          {:ok, runs_on} <- requested_switch_runs_on(params, task),
          {:ok, model} <- requested_switch_model(params),
@@ -3613,7 +3614,7 @@ defmodule SalixIM.Provider.Internal do
       # Reader reads messages -> re-reads conversation so any message written
       # after first secondary creation (or any read by a secondary) MUST see
       # multi_session == true before auth and visibility filtering.
-      get_conversation(scope.group_id, conversation_id)
+      visible_conversation(scope, conversation_id)
     end
   end
 
@@ -4152,7 +4153,7 @@ defmodule SalixIM.Provider.Internal do
          {:ok, message} <- validate_optional_string(params["message"], "message"),
          {:ok, group} <- GroupDirectory.get_group(scope.group_id),
          :ok <- authorize_add_session_router(scope, group),
-         {:ok, task} <- get_conversation(scope.group_id, conversation_id),
+         {:ok, task} <- visible_conversation(scope, conversation_id),
          :ok <- authorize_add_session_task(scope, task),
          worker_agent_id when is_binary(worker_agent_id) and worker_agent_id != "" <-
            task["task_worker_agent_id"],
@@ -4597,7 +4598,7 @@ defmodule SalixIM.Provider.Internal do
       |> then(&if(after_seq >= 0, do: Keyword.put(&1, :after_seq, after_seq), else: &1))
       |> then(&if(tail > 0, do: Keyword.put(&1, :tail, tail), else: &1))
 
-    with {:ok, conversation} <- get_conversation(scope.group_id, conversation_id),
+    with {:ok, conversation} <- visible_conversation(scope, conversation_id),
          {:ok, participants, participants_has_more?} <-
            list_conversation_participants_with_more(scope.group_id, conversation_id, []),
          {:ok, messages} <-
@@ -4691,7 +4692,7 @@ defmodule SalixIM.Provider.Internal do
     conversation_id = str(params["conversation_id"])
 
     with {:ok, opts} <- compact_read_options(params),
-         {:ok, conversation} <- get_conversation(scope.group_id, conversation_id),
+         {:ok, conversation} <- visible_conversation(scope, conversation_id),
          page =
            Conversations.list_group_conversation_message_page(
              scope.group_id,
@@ -5292,7 +5293,7 @@ defmodule SalixIM.Provider.Internal do
   defp task_archive_ids(_), do: {:error, "conversation_ids must be a non-empty array"}
 
   defp set_one_task_archived(scope, id, action) do
-    with {:ok, conversation} <- get_conversation(scope.group_id, id),
+    with {:ok, conversation} <- visible_conversation(scope, id),
          :ok <- authorize_conversation_update(scope, id),
          version when is_integer(version) and version > 0 <- conversation["updated_at"],
          {:ok, updated} <-
@@ -5369,6 +5370,17 @@ defmodule SalixIM.Provider.Internal do
         " More results remain; when more candidates are needed, call im_api.internal.task.list again with params.cursor=next_cursor and the same limit. Do not claim the list is exhaustive until has_more is false."
     else
       base
+    end
+  end
+
+  # A group triage investigation's Task is its Worker's alone: to any other
+  # Agent, the Router included, it does not exist (`SalixIM.GroupTriageTask`).
+  defp visible_conversation(scope, conversation_id) do
+    with {:ok, conversation} <- get_conversation(scope.group_id, conversation_id) do
+      if Conversations.group_triage_task?(conversation) and
+           conversation["task_worker_agent_id"] != scope.agent_id,
+         do: {:error, "conversation not found"},
+         else: {:ok, conversation}
     end
   end
 

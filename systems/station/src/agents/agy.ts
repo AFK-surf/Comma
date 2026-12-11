@@ -17,7 +17,8 @@
 //   is copied. Its own transcript is a database the station does not read, so the station keeps one
 //   (<home>/agy-sessions/<id>.jsonl, read/transcript.ts).
 import { execFile, spawn } from "node:child_process";
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { log } from "../ops/log.ts";
@@ -84,6 +85,56 @@ export function agyEmailIn(text: string): string | null {
   }
 }
 
+/// Whether a sign-in file's text holds a credential that may still work, at `now` (the machine's time when the file was
+/// read): JSON whose `token.access_token` is a string with more than white space, and either a `refresh_token` of the
+/// same kind (the CLI renews an expired access token itself), or no expiry said (none, or Go's zero time
+/// `0001-01-01T00:00:00Z`, which the CLI writes for none), or an RFC 3339 `expiry` after `now`. Anything else counts
+/// as none (an expiry that is not a real date and time, `1970-01-01T00:00:00Z` included, is past), so the OS keyring is
+/// asked. Nothing is asked of Google: whether the credential still works is for the opening of a Session to find.
+export function agyCredentialIn(text: string, now: number = wall.now()): boolean {
+  let token: Json;
+  try {
+    token = JSON.parse(text)?.token;
+  } catch {
+    return false;
+  }
+  if (token === null || typeof token !== "object" || Array.isArray(token)) return false;
+  const filled = (v: unknown) => typeof v === "string" && v.trim() !== "";
+  if (!filled(token.access_token)) return false;
+  if (filled(token.refresh_token)) return true;
+  const expiry: unknown = token.expiry;
+  if (expiry === undefined || expiry === null || expiry === "" || expiry === GO_ZERO_TIME) return true;
+  if (typeof expiry !== "string") return false;
+  const at = rfc3339Ms(expiry);
+  return at !== null && at > now;
+}
+
+/// Go's zero `time.Time` as it marshals to JSON: what `oauth2.Token` holds for an expiry that was never set.
+const GO_ZERO_TIME = "0001-01-01T00:00:00Z";
+const RFC3339 = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(Z|([+-])(\d{2}):(\d{2}))$/;
+
+/// An RFC 3339 date and time as milliseconds since the epoch; null unless every field is in range (a February 30th
+/// is no date, where `Date.parse` would take it for a day in March).
+export function rfc3339Ms(text: string): number | null {
+  const m = RFC3339.exec(text);
+  if (m === null) return null;
+  const [year, month, day, hour, minute, second] = [m[1], m[2], m[3], m[4], m[5], m[6]].map(Number) as [number, number, number, number, number, number];
+  const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+  const days = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month - 1];
+  if (days === undefined || day < 1 || day > days || hour > 23 || minute > 59 || second > 59) return null;
+  let offset = 0;
+  if (m[8] !== "Z") {
+    const [oh, om] = [Number(m[10]), Number(m[11])];
+    if (oh > 23 || om > 59) return null;
+    offset = (m[9] === "-" ? -1 : 1) * (oh * 60 + om) * 60_000;
+  }
+  const ms = Number((m[7] ?? "").padEnd(3, "0").slice(0, 3));
+  const utc = new Date(0);
+  utc.setUTCFullYear(year, month - 1, day);
+  utc.setUTCHours(hour, minute, second, ms);
+  return utc.getTime() - offset;
+}
+
 /// A command run to its end within five seconds: whether it exited 0, and what it wrote.
 export type KeyringRun = (file: string, args: string[]) => Promise<{ ok: boolean; stdout: string }>;
 
@@ -121,11 +172,19 @@ export async function agyLinuxKeyring(run: KeyringRun): Promise<boolean> {
   return looked.ok && looked.stdout !== "";
 }
 
-/// Whether the machine's `agy` is signed in, and as whom where that can be read: its sign-in file (with the account's
-/// email), else the OS keyring item it keeps it in on a desktop (only whether it is there). Null when neither is.
-export async function agySignedIn(env: Env, run: KeyringRun = keyringRun(env)): Promise<{ email: string | null } | null> {
+/// Whether the machine's `agy` is signed in, and as whom where that can be read: its sign-in file while it holds a
+/// credential (`agyCredentialIn` at `now()` once the file is read, with the account's email), else the OS keyring item
+/// it keeps it in on a desktop (only whether it is there). Null when neither is: an empty file, or one holding no
+/// credential, is as none. The file is read asynchronously (`readText`), so a slow disk holds up no other request.
+export async function agySignedIn(
+  env: Env,
+  run: KeyringRun = keyringRun(env),
+  readText: (path: string) => Promise<string> = (path) => readFile(path, "utf8"),
+  now: () => number = wall.now,
+): Promise<{ email: string | null } | null> {
   try {
-    return { email: agyEmailIn(readFileSync(agyTokenFile(env), "utf8")) };
+    const text = await readText(agyTokenFile(env));
+    if (agyCredentialIn(text, now())) return { email: agyEmailIn(text) };
   } catch {
     // Not in a file.
   }

@@ -85,12 +85,6 @@ defmodule SalixAgent.ToolsTest do
            "summary" => "Fake MCP tool used to verify dynamic tool cancelled status.",
            "manual" => "Fake MCP tool used to verify dynamic tool cancelled status.",
            "input_schema" => %{"type" => "object", "properties" => %{}}
-         },
-         %{
-           "name" => "mcp.discovery.crash_tool",
-           "summary" => "Fake MCP tool used to verify crashed tool timing.",
-           "manual" => "Fake MCP tool used to verify crashed tool timing.",
-           "input_schema" => %{"type" => "object", "properties" => %{}}
          }
        ]}
     end
@@ -120,11 +114,6 @@ defmodule SalixAgent.ToolsTest do
 
     def call_tool(_agent_id, "discovery", "cancelled_tool", _args, _ctx) do
       {:ok, %{"content" => "cancelled by host", "status" => "cancelled"}}
-    end
-
-    def call_tool(_agent_id, "discovery", "crash_tool", _args, _ctx) do
-      SystemsRuntime.Proc.sleep(200)
-      exit(:crash_tool_boom)
     end
   end
 
@@ -363,7 +352,12 @@ defmodule SalixAgent.ToolsTest do
 
     bandit =
       start_supervised!(
-        {Bandit, plug: SalixMedia.MockMedia, ip: {127, 0, 0, 1}, port: 0, startup_log: false}
+        {Bandit,
+         plug: SalixMedia.MockMedia,
+         ip: {127, 0, 0, 1},
+         port: 0,
+         startup_log: false,
+         thousand_island_options: [num_acceptors: 2]}
       )
 
     {:ok, {_address, port}} = ThousandIsland.listener_info(bandit)
@@ -525,19 +519,6 @@ defmodule SalixAgent.ToolsTest do
              } = image
 
       assert text == %{"type" => "text", "text" => "[Image: /src/cat.png, 4 bytes]"}
-    end
-
-    for {name, path, body, fragments} <- [
-          {"read_file on an unsupported binary returns an explicit unsupported-format error",
-           "/src/blob.bin", <<0xFF, 0xD8, 0, 16>>, ["unsupported bin file", "dedicated reader"]},
-          {"read_file does not decode framed content without a text extension", "/src/framed.bin",
-           <<1, 0, 0, 0, 0, 0, 0, 13, "looks textual">>, ["unsupported bin file"]},
-          {"read_file does not decode framed text with invalid UTF-8", "/src/framed-invalid.txt",
-           <<1, 0, 0, 0, 0, 0, 0, 1, 0xFF>>, ["unsupported txt file"]},
-          {"read_file does not decode framed text with a mismatched length",
-           "/src/framed-mismatch.txt", <<1, 0, 0, 0, 0, 0, 0, 4, "abc">>,
-           ["unsupported txt file"]}
-        ] do
     end
   end
 

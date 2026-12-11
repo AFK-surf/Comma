@@ -4,7 +4,11 @@
 import { createHash } from "node:crypto";
 
 import { FILE_EXTENSIONS_PATTERN, parseFileMention } from "./file-target";
-import type { SensorFocus, SensorVeto } from "./sensor-protocol";
+import {
+  ANCHOR_CARRYING_VETOES,
+  type SensorFocus,
+  type SensorVeto,
+} from "./sensor-protocol";
 
 /** Apps whose fields are never read for proactivity, whatever their role says. */
 export const BUILT_IN_BLOCKED_BUNDLE_IDS: readonly string[] = [
@@ -23,6 +27,24 @@ export const BUILT_IN_BLOCKED_BUNDLE_IDS: readonly string[] = [
  * gets this same list). Browsers wait until real-device AX data tells a web message composer from a code or document
  * editor; until then no origin, title or size rule admits one.
  */
+/**
+ * Browsers. The sensor reads their window's `AXDocument` (the page's address) for the person's site exclusions and
+ * lanes T and R's anchors, and no value in them: Main gives it no browser composer origin
+ * (`allowedBrowserOriginHosts` stays empty), so every field in a browser is vetoed before it is read.
+ */
+export const BROWSER_BUNDLE_IDS: readonly string[] = [
+  "com.apple.Safari",
+  "com.apple.SafariTechnologyPreview",
+  "com.google.Chrome",
+  "com.google.Chrome.canary",
+  "company.thebrowser.Browser",
+  "com.microsoft.edgemac",
+  "com.brave.Browser",
+  "org.mozilla.firefox",
+  "com.vivaldi.Vivaldi",
+  "com.operasoftware.Opera",
+];
+
 export const ALLOWED_COMPOSER_BUNDLE_IDS: ReadonlySet<string> = new Set([
   "com.apple.MobileSMS",
   "com.tinyspeck.slackmacgap",
@@ -39,8 +61,12 @@ export const ALLOWED_COMPOSER_BUNDLE_IDS: ReadonlySet<string> = new Set([
   "com.microsoft.Outlook",
   "com.linear",
 ]);
-/** Mail composers: a message body may be tall, so the tall-canvas rule does not apply to them. */
-const MAIL_BUNDLE_IDS: ReadonlySet<string> = new Set([
+/**
+ * Mail composers: a message body may be tall, so the tall-canvas rule does not apply to them. Their body may be a
+ * WebKit `AXWebArea` (Apple Mail's is, measured on a real Mac): the sensor reads one only in these apps
+ * (`webAreaComposerBundleIds` of its `configure`), never in a browser.
+ */
+export const MAIL_BUNDLE_IDS: ReadonlySet<string> = new Set([
   "com.apple.mail",
   "com.readdle.SparkDesktop",
   "com.microsoft.Outlook",
@@ -51,6 +77,8 @@ export const MAX_COMPOSER_HEIGHT_PT = 320;
 const NON_DRAFT_SUBROLES = new Set(["AXSearchField", "AXSecureTextField"]);
 /** Only genuine text input roles; AXComboBox (address bars / autocomplete) is excluded. */
 const EDITABLE_ROLES = new Set(["AXTextArea", "AXTextField"]);
+/** A WebKit editing view: text input only in `MAIL_BUNDLE_IDS`. */
+const WEB_AREA_ROLE = "AXWebArea";
 
 /** Minimum geometry for a message/draft composer: excludes tiny rename, tag, and toolbar filter fields. */
 const MIN_COMPOSER_WIDTH_PT = 140;
@@ -130,7 +158,13 @@ export function hardVeto(
   if (settings.blockedWindowPatterns.some((pattern) => windowExcluded(pattern, title)))
     return "user_blocked_window";
   if ((element.markedTextLength ?? 0) > 0) return "ime_composing";
-  if (!element.editable || !EDITABLE_ROLES.has(element.role ?? ""))
+  if (
+    !element.editable ||
+    !(
+      EDITABLE_ROLES.has(element.role ?? "") ||
+      (element.role === WEB_AREA_ROLE && MAIL_BUNDLE_IDS.has(app.bundleId))
+    )
+  )
     return "not_editable";
   if (NON_DRAFT_SUBROLES.has(element.subrole ?? "")) return "non_chat_field";
 
@@ -149,6 +183,32 @@ export function hardVeto(
   if (windowFrame && frame.y - windowFrame.y < TOP_CHROME_STRIP_PT)
     return "chrome_or_tiny_field";
   return null;
+}
+
+/**
+ * Whether a focus may name its anchor to lanes T and R (only its URL's strong anchor, never its text): the privacy
+ * vetoes of lane F without its composer checks, since a person reads a thread or an issue rather than types in it.
+ * Locked, inactive or shared screens, Comma's own and the person's excluded apps and windows, private windows,
+ * full-screen apps and secure fields name nothing.
+ */
+export function anchorVetoed(
+  focus: SensorFocus,
+  environment: DeviceEnvironment,
+  settings: VetoSettings
+): boolean {
+  if (environment.locked || !environment.sessionActive || environment.screenSharing)
+    return true;
+  if (focus.veto !== null && !ANCHOR_CARRYING_VETOES.has(focus.veto)) return true;
+  const app = focus.app;
+  if (!app) return true;
+  if (BUILT_IN_BLOCKED_BUNDLE_IDS.includes(app.bundleId)) return true;
+  if (settings.blockedAppBundleIds.includes(app.bundleId)) return true;
+  if (focus.window?.fullscreen) return true;
+  const title = (focus.window?.title ?? "").toLowerCase();
+  if (PRIVATE_WINDOW_MARKERS.some((marker) => title.includes(marker))) return true;
+  return settings.blockedWindowPatterns.some((pattern) =>
+    windowExcluded(pattern, title)
+  );
 }
 
 /** REQ-F-02: how long the text must stay unchanged. A CJK input source without `AXMarkedTextRange` waits longer. */
@@ -254,73 +314,76 @@ export class ContextTracker {
   }
 }
 
-/** Normalizes typographic quotes, apostrophes and dashes before checking negation markers. */
-function normalizeNegationText(text: string): string {
+/** Normalizes typographic quotes, apostrophes and dashes before checking refusal or cue markers. */
+function normalizeText(text: string): string {
   return text
     .replace(/[\u2018\u2019\u201B\u02BC\uFF07]/g, "'")
     .replace(/[\u201C\u201D\uFF02]/g, '"')
     .replace(/[\u2010-\u2015\u2212]/g, "-");
 }
 
+/** What reaches lane F's engine for a settled text (`laneFEntry`). */
+export type LaneFEntry =
+  | { kind: "length" }
+  | { kind: "refused" }
+  | { kind: "evaluate" };
+
 /**
- * REQ-F-01: explicit negation, refusal or exclusion markers. Because regex cannot prove negation scope across
- * arbitrary clauses (e.g. `Please don’t attach red.pdf`, `不要把 red.pdf 发给我`, `Please do not open red.pdf`,
- * `Please attach “blue.pdf”, not “red.pdf”`), any file-intent text carrying a clear negation or exclusion
- * marker fails closed and abstains/withdraws immediately. Used by both initial eligibility and keeping a shown
- * card on screen.
+ * Lane F's front entry: rejects out-of-range lengths and explicit refusals/deferrals/already-sent
+ * messages before any recall or outbound request; everything else goes to `LaneFEngine`.
  */
-const NEGATIVE_INTENT = new RegExp(
+export function laneFEntry(text: string): LaneFEntry {
+  const length = [...text.trim()].length;
+  if (length < MIN_TEXT_CHARS || length > MAX_TEXT_CHARS) return { kind: "length" };
+  if (hasHardRefusal(text)) return { kind: "refused" };
+  return { kind: "evaluate" };
+}
+
+/** A clause break: what a refusal and the send it refuses never cross. `.` is left out (file names hold it). */
+const CLAUSE = String.raw`[^，。！？；,!?;\n]`;
+/** What lies between a prohibition and the send it refuses: one clause, and no 了 (`不想再改了先发你` refuses an edit). */
+const REFUSED_SPAN = String.raw`[^，。！？；,!?;\n了]`;
+/**
+ * Outright refusals, deferrals and already-sent statements: refused text never leaves the Mac and
+ * never shows a local card.
+ */
+const HARD_REFUSAL = new RegExp(
   [
-    // English negation, refusal and contrast/exclusion markers (post apostrophe/quote normalization;
-    // apostrophe is optional in contractions so informal spellings like `dont`/`cant` also veto).
-    String.raw`\b(?:not|never|none|nothing|neither|nor|cannot|can'?t|won'?t|wouldn'?t|shouldn'?t|couldn'?t|mustn'?t|don'?t|doesn'?t|didn'?t|isn'?t|aren'?t|wasn'?t|weren'?t|haven'?t|hasn'?t|hadn'?t)\b`,
-    String.raw`\b(?:never\s*mind|cancel|skip|avoid|stop|without|except|instead\s+of|rather\s+than|other\s+than|forget\s+(?:it|that|about))\b`,
-    String.raw`\bno\s+(?:need|longer|attachment|file|pdf|image|screenshot|doc|more)\b`,
+    String.raw`(?:严禁|禁止|不\s*要|不用(?!谢)|不必|无需|无须|不需要|没必要|不能|不可以|不准|不许|切勿|先不|暂不|暂时不|不打算|不想|(?<![特分区级类个识差性])别(?![人处的]))${REFUSED_SPAN}{0,12}?(?:发|传|附|给|贴|分享|上传|转发|打开|同步)`,
+    String.raw`算了|取消|免了|不发了|不传了|不给了`,
+    String.raw`(?:明天|明早|明晚|后天|下周|下次)我?再(?:发|传|给)`,
+    String.raw`(?:回头|晚点|晚些|稍后|改天|过两天|待会|等会儿?)(?:再|我再|我)?(?:发|传|给)`,
+    String.raw`(?:之后|以后)再(?:发|传|给)`,
+    String.raw`等${CLAUSE}{1,12}?(?:以后|之后|再(?:发|传|给))`,
+    String.raw`(?:已经|刚才|刚刚|早就)(?:发|传|给)|(?:发|传)过(?:了|去了)`,
+    String.raw`\b(?:don'?t|do\s+not|never|no\s+need\s+to|stop|won'?t|will\s+not|shouldn'?t|can'?t|cannot)\s+(?:\w+\s+){0,2}?(?:send|attach|share|upload|forward|open|post|paste|give)\b`,
+    String.raw`\bnever\s*mind\b|\bcancel\b|\bforget\s+(?:it|that|about\s+it)\b`,
+    String.raw`\bnot\s+(?:sending|attaching|sharing|uploading)\b`,
+    String.raw`\balready\s+(?:sent|shared|attached|uploaded|forwarded)\b|\b(?:sent|shared)\s+(?:it\s+)?already\b`,
+    String.raw`\b(?:send|share|attach|forward)\b[^.!?;\n]{0,30}?\b(?:later|tomorrow|next\s+(?:week|time))(?=\s*(?:$|[.!?;,，。！？；]))`,
+    String.raw`\bnot\s+sure\s+(?:if|whether)\s+(?:i|we)\s+should\b`,
+    String.raw`\bno\s+(?:attachment|file|pdf|image|screenshot|doc)s?\b`,
     String.raw`\bno(?:\s*[,，;；!！]|\s+(?:["「\x60]|\S+\.(?:${FILE_EXTENSIONS_PATTERN})(?![A-Za-z0-9_])))`,
-    // Chinese negation, modal prohibition, refusal and contrast/exclusion markers
-    // (guarding non-negation words like 特别/别人/不用谢).
-    String.raw`(?:不\s*要|不能|不可(?:以)?|不得|不行|不许|不准|不该|不应该|不应|不用(?!谢)|不必|无需|无须|不需|不需要|没必要|不打算|不想|不再|不准备|不建议|先不|暂不|不\s*把|不\s*给|不发|不传|不附|不贴|不放|不看|不打开|不分享|不上传|不转发|不是|而不是|并非|而非|禁止|严禁|切勿|切忌|算了|取消|免了|免得|除了|排除|勿|莫)`,
-    String.raw`(?<![特分区级类个识差性])别(?![人处])`,
   ].join("|"),
   "iu"
 );
-export function hasNegativeIntent(text: string) {
-  return NEGATIVE_INTENT.test(normalizeNegationText(text));
+
+export function hasHardRefusal(text: string) {
+  return HARD_REFUSAL.test(normalizeText(text));
 }
 
-/** REQ-F-04 T0-A: an action verb. */
-const ACTION_VERB =
-  /(发(?=给|一下|个|下|过去|你|我|送|张|份|这|那|截|图|文|附|[a-z])|附上|传给|传一下|传过去|传个|贴一下|贴上|给你看|\bsend\b|\battach|\bshare\b|\bupload|\bforward\b)/i;
-/** REQ-F-04 T0-A: an explicit file object. */
-const FILE_NOUN =
-  /(截图|截屏|文件|附件|导出|pdf|图片|照片|图|表格|文档|screenshot|screen\s*shot|file|attachment|export|image|photo|picture|doc\b|deck|slides|spreadsheet)/i;
-export function hasActionVerb(text: string) {
-  return ACTION_VERB.test(text);
-}
-export function hasFileNoun(text: string) {
-  return FILE_NOUN.test(text);
-}
-/** An explicit file name, an extension or a quoted proper name: what lets the cold Spotlight lookup run. */
-export function hasExplicitFileReference(text: string) {
-  return parseFileMention(text).hasExplicitMention;
-}
 /**
- * REQ-F-02: the text may lead to a file suggestion: 2 to 500 characters, it names a file or a kind of file, and
- * nothing in it takes the wish back. The first decision and keeping a card on screen use this same test.
+ * Low-cost pre-filter for T1: avoids hitting the model on pure chitchat ("哈哈", "好的", "收到"),
+ * while letting send offers, deictic pointers ("这个", "那个", "给你看") and file/kind cues through.
  */
-export function isTextEligibleForFileSuggestion(text: string) {
-  const length = [...text.trim()].length;
-  return (
-    length >= MIN_TEXT_CHARS &&
-    length <= MAX_TEXT_CHARS &&
-    hasFileIntent(text) &&
-    !hasNegativeIntent(text)
-  );
-}
+const SEND_OR_FILE_CUE =
+  /([先再重]?发|传|附|贴|分享|上传|转发|同步|给你看|看下|看看|看一下|甩你|转你|转给|这个|那个|这份|那份|这张|那张|这版|那版|文件|附件|截图|截屏|图片|照片|视频|录屏|录音|音频|文档|表格|幻灯片|压缩包|资料|导出|草稿|报告|方案|合同|报价|发票|清单|纪要|复盘|预算|简历|账单|\b(?:send|sent|attach|share|sharing|upload|here(?:'s|\s+is|\s+are)|take\s+a\s+look|check\s+(?:this|that|it|out)|look\s+at|file|attachment|screenshot|image|photo|picture|video|audio|recording|voice\s*memo|doc|deck|slide|sheet|spreadsheet|archive|export|draft|report|contract|invoice|resume|budget|pdf|ppt|docx?|xlsx?|csv|zip|png|jpe?g|mov|mp4)s?\b|(?<!\blook(?:s|ed|ing)?\s+)\bforward)/i;
 
-/** REQ-F-02's intent filter: something in the text names a file or a kind of file. */
-export function hasFileIntent(text: string) {
-  return hasFileNoun(text) || hasExplicitFileReference(text);
+export function hasSendOrFileCue(text: string) {
+  return (
+    SEND_OR_FILE_CUE.test(normalizeText(text)) ||
+    parseFileMention(text).hasExplicitMention
+  );
 }
 
 /** REQ-F-02: the text lengths that may trigger recall. */

@@ -5,7 +5,9 @@ defmodule SalixIM.SlackTriageReceiptTest do
   alias SalixIM.Provider.Slack.EndpointRevision
   alias SalixIM.ProviderConnects
   alias SalixIM.TestSupport.HistoricalProviderReceipts, as: ProviderReceipts
-  alias SalixIM.Triage.{AddressingEvidence, Bucketing, CanonicalJSON}
+  alias SalixIM.Triage.Bucketing
+  alias SalixIM.AddressingEvidence
+  alias SalixIM.CanonicalJSON
   alias SalixStore.{CasRecord, Ids, Keys, Repo, S3, SlackTriageChannelCutover, ULID}
 
   defmodule ReceiptReadProbe do

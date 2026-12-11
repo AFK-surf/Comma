@@ -1986,17 +1986,255 @@ defmodule CommaWeb.ProactiveCheckTest do
     assert covered["id"] == "ical-1"
   end
 
-  test "RecommendationRenderer.attention_messages clarifies billing suspension/overdue and active-lockdown sign-in rules" do
-    [%{role: "system", content: system}, _user] =
-      CommaWeb.RecommendationRenderer.attention_messages(%{"candidates" => []}, "en", "UTC", @now)
+  test "decide/5 enforces closed quietReason for owned act briefings and preserves audit fields on server vetoes" do
+    schema_enum =
+      get_in(CommaWeb.RecommendationRenderer.attention_schema(), [
+        "properties",
+        "quietReason",
+        "enum"
+      ])
 
-    normalized = Regex.replace(~r/\s+/, system, " ")
+    assert Enum.sort(Enum.reject(schema_enum, &is_nil/1)) ==
+             Enum.sort(~w(portrait_muted ordinary_ci repeat tracked_future_due))
 
-    assert normalized =~ "new third-party account access alerts"
-    assert normalized =~ "active compromise or security lockdown"
-    assert normalized =~ "already suspended or disrupted for non-payment"
-    assert normalized =~ "unpaid invoice is already overdue or due before the next briefing"
-    assert normalized =~ "one-off declined charges or payment-method reminders"
+    matter = %{
+      "id" => "i-act-gate",
+      "toolkit" => "gmail",
+      "relationship" => "awaiting_your_reply",
+      "title" => "Action required: upload invoice for certificate order"
+    }
+
+    base_briefing = %{
+      "id" => "i-act-gate",
+      "decision" => "briefing",
+      "role" => "act",
+      "link" => "account",
+      "repeats" => false,
+      "code" => false,
+      "cost" => "Certificate issuance stays blocked",
+      "due" => nil,
+      "reversible" => true,
+      "reason" => "No explicit deadline stated",
+      "message" => ""
+    }
+
+    # Owned act + briefing with nil quietReason is rejected as invalid.
+    assert {:error, :invalid_attention_decision} =
+             ProactiveCheck.decide(Map.put(base_briefing, "quietReason", nil), matter, @now)
+
+    # tracked_future_due without a real due timestamp is rejected as invalid.
+    assert {:error, :invalid_attention_decision} =
+             ProactiveCheck.decide(
+               Map.put(base_briefing, "quietReason", "tracked_future_due"),
+               matter,
+               @now
+             )
+
+    # tracked_future_due WITH a real future due timestamp settles cleanly.
+    assert {:ok, {:settle, "briefing", tracked}} =
+             ProactiveCheck.decide(
+               Map.merge(base_briefing, %{
+                 "quietReason" => "tracked_future_due",
+                 "due" => "2026-09-20T18:00:00Z"
+               }),
+               matter,
+               @now
+             )
+
+    assert tracked["quiet_reason"] == "tracked_future_due"
+    assert tracked["due"] == "2026-09-20T18:00:00Z"
+
+    # Valid closed quiet reasons settle cleanly even without a due date.
+    for reason <- ~w(portrait_muted ordinary_ci repeat) do
+      assert {:ok, {:settle, "briefing", settled}} =
+               ProactiveCheck.decide(Map.put(base_briefing, "quietReason", reason), matter, @now)
+
+      assert settled["quiet_reason"] == reason
+    end
+
+    # Non-owned links and non-act roles may stay quiet with quietReason: nil.
+    assert {:ok, {:settle, "briefing", _}} =
+             ProactiveCheck.decide(
+               Map.merge(base_briefing, %{"role" => "reference", "quietReason" => nil}),
+               matter,
+               @now
+             )
+
+    assert {:ok, {:settle, "briefing", _}} =
+             ProactiveCheck.decide(
+               Map.merge(base_briefing, %{"link" => "subscribed", "quietReason" => nil}),
+               matter,
+               @now
+             )
+
+    # Server vetoes preserve model_decision and veto reason in assessment.
+    promo_matter = %{
+      "id" => "i-promo",
+      "toolkit" => "gmail",
+      "relationship" => "mentions_your_work",
+      "title" => "Release notes"
+    }
+
+    assert {:ok, {:settle, "briefing", promo_veto}} =
+             ProactiveCheck.decide(
+               %{
+                 "id" => "i-promo",
+                 "decision" => "interrupt",
+                 "role" => "act",
+                 "link" => "portrait",
+                 "message" => "Check this out"
+               },
+               promo_matter,
+               @now
+             )
+
+    assert promo_veto["model_decision"] == "interrupt"
+    assert promo_veto["veto"] == "signal_only"
+
+    assert {:ok, {:settle, "briefing", unroutable_veto}} =
+             ProactiveCheck.decide(
+               %{
+                 "id" => "i-act-gate",
+                 "decision" => "interrupt",
+                 "role" => "act",
+                 "link" => "subscribed",
+                 "message" => "FYI"
+               },
+               matter,
+               @now
+             )
+
+    assert unroutable_veto["model_decision"] == "interrupt"
+    assert unroutable_veto["veto"] == "unroutable"
+  end
+
+  test "decide/5 bounds handoff message by 900 Unicode characters rather than UTF-8 bytes" do
+    matter = %{
+      "id" => "i-cjk",
+      "toolkit" => "gmail",
+      "relationship" => "awaiting_your_reply",
+      "title" => "审批请求"
+    }
+
+    zh_850 = String.duplicate("请", 850)
+    assert byte_size(zh_850) == 2_550
+
+    answer = %{
+      "id" => "i-cjk",
+      "decision" => "interrupt",
+      "role" => "act",
+      "link" => "named",
+      "message" => zh_850
+    }
+
+    assert {:ok, {:handoff, _item, ^zh_850}} = ProactiveCheck.decide(answer, matter, @now)
+
+    too_long = Map.put(answer, "message", String.duplicate("请", 901))
+    assert {:error, :invalid_attention_decision} = ProactiveCheck.decide(too_long, matter, @now)
+  end
+
+  test "unaddressed_group allows grounded matchedPortraitTerms duty while vetoing link=named and ungrounded chatter" do
+    identity = %{
+      "name" => "Alex Chen",
+      "email" => "alex@example.com",
+      "accounts" => [%{"toolkit" => "slack", "userId" => "UOWNER", "name" => "alex"}]
+    }
+
+    grounded_matter = %{
+      "id" => "i-grounded-group",
+      "toolkit" => "slack",
+      "relationship" => "posted_where_your_work_is",
+      "recipient" => "UOWNER",
+      "title" => "Anyone seeing PinShot export crash on Windows?",
+      "excerpt" => "Anyone seeing PinShot export crash on Windows?",
+      "matchedPortraitTerms" => ["PinShot"]
+    }
+
+    grounded_answer = %{
+      "id" => "i-grounded-group",
+      "decision" => "interrupt",
+      "role" => "act",
+      "link" => "portrait",
+      "reversible" => true,
+      "due" => nil,
+      "cost" => "Teammate blocked on PinShot bug",
+      "message" => "Someone reported a PinShot export crash in the channel."
+    }
+
+    assert {:ok, {:handoff, _item, _msg}} =
+             ProactiveCheck.decide(grounded_answer, grounded_matter, @now, [],
+               member_identity: identity
+             )
+
+    # Claiming link="named" is still vetoed even when matchedPortraitTerms is populated.
+    assert {:ok, {:settle, "briefing", vetoed}} =
+             ProactiveCheck.decide(
+               Map.put(grounded_answer, "link", "named"),
+               grounded_matter,
+               @now,
+               [],
+               member_identity: identity
+             )
+
+    assert vetoed["veto"] == "unaddressed_group"
+    assert vetoed["model_decision"] == "interrupt"
+  end
+
+  test "notebook_for_items strips Latest briefing and pregate_notebook samples across active sections" do
+    notebook = """
+    # Comma notebook
+
+    ## Needs you
+    - Needs 1
+    - Needs 2
+    - Needs 3
+    - Needs 4
+    - Needs 5
+    - Needs 6
+    - Needs 7
+    - Needs 8
+
+    ## Latest briefing (12-11 08:00)
+    - Unpushed routine snapshot item
+
+    ## Coming up
+    - Vanta compliance due 12-23
+    - Certum order upload
+
+    ## What you may have left open (your open obligations and threads)
+    - Promised to send API docs
+
+    ## Did not interrupt you
+    - Quiet spam item
+    """
+
+    stripped = ProactiveCheck.notebook_for_items(notebook, [%{"id" => "i1"}])
+    refute stripped =~ "Latest briefing"
+    refute stripped =~ "Unpushed routine snapshot item"
+    assert stripped =~ "Vanta compliance due 12-23"
+
+    req = ProactiveCheck.pregate_request(%{"title" => "Check"}, [], notebook)
+    lines = req["state"]["notebook"]
+
+    refute Enum.any?(lines, &(&1 =~ "Unpushed routine snapshot item"))
+    refute Enum.any?(lines, &(&1 =~ "Quiet spam item"))
+    assert Enum.any?(lines, &(&1 =~ "Needs 1"))
+    assert Enum.any?(lines, &(&1 =~ "Vanta compliance due 12-23"))
+    assert Enum.any?(lines, &(&1 =~ "Promised to send API docs"))
+  end
+
+  test "time-gated deferrals (quiet_hours, in_meeting) preserve rechecks while budget deferrals increment" do
+    fresh = %{"record" => %MemberSourceItem{attention: %{}}}
+    prior2 = %{"record" => %MemberSourceItem{attention: %{"rechecks" => 2}}}
+
+    assert ProactiveCheck.next_rechecks(fresh, "quiet_hours") == 0
+    assert ProactiveCheck.next_rechecks(fresh, "in_meeting") == 0
+    assert ProactiveCheck.next_rechecks(prior2, "quiet_hours") == 2
+    assert ProactiveCheck.next_rechecks(prior2, "in_meeting") == 2
+
+    assert ProactiveCheck.next_rechecks(fresh, "notification_budget") == 1
+    assert ProactiveCheck.next_rechecks(prior2, "handoff_budget") == 3
+    assert ProactiveCheck.next_rechecks(prior2, "budgets") == 3
   end
 
   test "signal decisions cannot bypass started-calendar, routine-calendar-reminder, or named Slack bystander vetoes" do
@@ -2434,20 +2672,44 @@ defmodule CommaWeb.ProactiveCheckTest do
              midnight_sgt_ms
            ) == nil
 
-    # Pierce rules: live OTP codes, imminent meeting prep, due <= 2h, and irreversible emergencies.
+    # Strict night pierce rules: ONLY fresh non-junk OTP codes, non-junk/non-signal due <= 2h,
+    # and non-junk irreversible reserve emergencies pierce quiet hours.
+    fresh_code = %{
+      "arrivedAt" => DateTime.from_unix!(midnight_sgt_ms - 120_000, :millisecond),
+      "assessment" => %{"code" => true}
+    }
+
+    assert ProactiveCheck.quiet_hours_until_ms(
+             "Asia/Singapore",
+             fresh_code,
+             "code",
+             midnight_sgt_ms
+           ) == nil
+
+    # Unknown-age codes and junk codes MUST defer overnight.
     assert ProactiveCheck.quiet_hours_until_ms(
              "Asia/Singapore",
              next_day_due_item,
              "code",
              midnight_sgt_ms
-           ) == nil
+           ) == morning_sgt_ms
 
+    junk_fresh_code = Map.put(fresh_code, "relationship", "in_your_junk_folder")
+
+    assert ProactiveCheck.quiet_hours_until_ms(
+             "Asia/Singapore",
+             junk_fresh_code,
+             "code",
+             midnight_sgt_ms
+           ) == morning_sgt_ms
+
+    # Meeting prep defers overnight under strict night quiet hours.
     assert ProactiveCheck.quiet_hours_until_ms(
              "Asia/Singapore",
              next_day_due_item,
              "prep",
              midnight_sgt_ms
-           ) == nil
+           ) == morning_sgt_ms
 
     imminent_item = %{"assessment" => %{"due" => "2026-12-10T17:30:00Z", "reversible" => true}}
 
@@ -2457,6 +2719,21 @@ defmodule CommaWeb.ProactiveCheckTest do
              "reserve",
              midnight_sgt_ms
            ) == nil
+
+    # Junk and signal items never pierce quiet hours even with an imminent due timestamp.
+    assert ProactiveCheck.quiet_hours_until_ms(
+             "Asia/Singapore",
+             Map.put(imminent_item, "relationship", "in_your_junk_folder"),
+             "reserve",
+             midnight_sgt_ms
+           ) == morning_sgt_ms
+
+    assert ProactiveCheck.quiet_hours_until_ms(
+             "Asia/Singapore",
+             imminent_item,
+             "signal",
+             midnight_sgt_ms
+           ) == morning_sgt_ms
 
     irreversible_emergency = %{"assessment" => %{"due" => nil, "reversible" => false}}
 

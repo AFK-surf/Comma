@@ -572,13 +572,13 @@ test "Wave 6: Incoming task requests in Inbox & Settings, and Home Task Dock pop
   t.run_for(200.0)
   debug_assert(fx.contains(comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::DeclineTaskRequest("rq-1", ""))), "Decline declines it")
   // A refused answer is said once in a toast (before: inside the pinned card).
-  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, incoming_requests: Some(reqs), failed: Some(("task_request:rq-1", "server_error")) })))
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, incoming_requests: Some(reqs), request_results: [comma_app_state::RequestResultRow::{ id: 1, place: "", key: "task_request:rq-1", failed: "server_error", origins: [], invite: None }] })))
   t.run_for(200.0)
   debug_assert(fs_shows(t, msg("task_requests_failed")), "the Inbox says a refused answer")
   // Settings › Task requests shows both pending and accepted rows.
   m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::TaskRequests))
   t.run_for(300.0)
-  debug_assert(fs_shows(t, "Audit release notes") && fs_shows(t, "Old request"), "Settings Task requests shows full incoming list")
+  debug_assert(fs_shows(t, "Audit release notes") && !fs_shows(t, "Old request"), "Settings Task requests lists the waiting ones only (useTaskRequestsCategory.tsx `incomingRows` over `incoming`, pending)")
   m.act(comma_app_state::AppAction::CloseSettings)
   // Home Task Dock attention popover exposes Archive button for non-InProgress tasks.
   m.act(comma_app_state::AppAction::TasksLoaded([

@@ -175,6 +175,43 @@ test "image group: one picture keeps its ratio within 320, two or three are 3:4 
   t2.dispose()
 }
 
+test "image group: a lone picture's Copy toolbar comes with the mouse, copies the picture, says so 1.4 s; none for two" {
+  let asked : Array[String] = []
+  let ok = ui::ref_new(true)
+  let t = layered(fn(p : view::View, layer : Layer) {
+    let c = image_copy(p, fn(src : String, done : (Bool) -> Unit) { asked.push(src); done(ok.v) })
+    let _ = image_group_node(p, [group_image("pic", "Photo", width=400.0, height=300.0)], copy=c, layer~)
+  })
+  let (bx, by, bw, bh) = rect_of(t, view::Role::Button, "Copy image")
+  // (a finger never brings it: a tap where it lies copies nothing)
+  t.tap(bx + bw / 2.0, by + bh / 2.0)
+  t.run_shown(300.0)
+  debug_assert(asked.length() == 0, "hidden under a finger: \{asked.length()}")
+  let (cx, cy, cw, ch) = rect_of(t, view::Role::Button, "Photo")
+  t.move_to(cx + cw / 2.0, cy + ch / 2.0)
+  t.run_shown(300.0)
+  let (bx2, by2, bw2, bh2) = rect_of(t, view::Role::Button, "Copy image")
+  debug_assert(bx2 + bw2 <= cx + cw - comma_tokens::space_md && by2 >= cy + comma_tokens::space_md, "at the card's top end, md in")
+  t.click(view::Role::Button, label="Copy image")
+  t.run_shown(100.0)
+  debug_assert(asked == ["pic"], "the picture's own bytes asked for: \{asked.length()}")
+  debug_assert(t.query(view::Role::Button, label="Image copied") is Some(_), "copied, said")
+  t.run_shown(1500.0)
+  debug_assert(t.query(view::Role::Button, label="Copy image") is Some(_), "back after 1.4 s")
+  ok.v = false
+  t.click(view::Role::Button, label="Copy image")
+  t.run_shown(100.0)
+  debug_assert(t.query(view::Role::Button, label="Copy image failed. Try again") is Some(_), "a refusal said")
+  t.run_shown(2100.0)
+  debug_assert(t.query(view::Role::Button, label="Copy image") is Some(_), "back after 2 s")
+  t.dispose()
+  let t2 = layered(fn(p : view::View, layer : Layer) {
+    let _ = image_group_node(p, [group_image("a", "First"), group_image("b", "Second")], copy=image_copy(p, fn(_s : String, done : (Bool) -> Unit) { done(true) }), layer~)
+  })
+  debug_assert(t2.query(view::Role::Button, label="Copy image") is None, "two pictures: no toolbar")
+  t2.dispose()
+}
+
 test "lightbox: opens on a picture, ← → move and stop at the ends, Copy takes the one shown, Escape closes" {
   let open = signals::signal(false)
   let index = signals::signal(0)
@@ -182,7 +219,7 @@ test "lightbox: opens on a picture, ← → move and stop at the ends, Copy take
   let imgs = [group_image("a", "First"), group_image("b", "Second"), group_image("c", "Third")]
   let t = layered(fn(p : view::View, layer : Layer) {
     let _ = image_group_node(p, imgs, open=fn(i : Int) { cause(fn() { index.set(i); open.set(true) }) })
-    lightbox_node(layer, fn() { imgs }, open, index, title="Photos", copy=fn(i : Int) { copied.v = i })
+    lightbox_node(layer, fn() { imgs }, open, index, title="Photos", copy=image_copy(p, fn(src : String, done : (Bool) -> Unit) { copied.v = if src == "c" { 2 } else { 0 }; done(true) }))
   })
   t.click(view::Role::Button, label="Second")
   t.run_shown(400.0)
@@ -194,7 +231,12 @@ test "lightbox: opens on a picture, ← → move and stop at the ends, Copy take
   t.run_shown(100.0)
   debug_assert(index.get() == 2, "stops at the end: \{index.get()}")
   t.click(view::Role::Button, label="Copy image")
+  t.run_shown(100.0)
   debug_assert(copied.v == 2, "copies the one shown")
+  debug_assert(t.query(view::Role::Button, label="Image copied") is Some(_), "copied, said")
+  t.key(ui::key_code_left)
+  t.run_shown(100.0)
+  debug_assert(t.query(view::Role::Button, label="Copy image") is Some(_), "another in front lets go of it")
   debug_assert(lightbox_step(0, -1, 3) == 0, "stops at the start")
   t.key(ui::key_escape)
   t.run_shown(400.0)

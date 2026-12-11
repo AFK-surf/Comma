@@ -279,7 +279,30 @@ defmodule SalixIM.ProviderHTTP do
                :ok <- ensure_slack_provider_connect(connect),
                :ok <- verify_slack_app_address(interaction_envelope, connect),
                :ok <- verify_slack_signature(headers, raw_body, connect),
-               :ok <- verify_slack_team(interaction_envelope, connect) do
+               :ok <- verify_slack_team(interaction_envelope, connect),
+               :ok <-
+                 SalixIM.OperatorAudience.admit_connect_inbound(
+                   connect,
+                   %{
+                     "provider" => "slack",
+                     "connect_id" => connect["connect_id"],
+                     "channel_id" =>
+                       first_nonblank([
+                         at(payload, ["channel", "id"]),
+                         at(payload, ["container", "channel_id"])
+                       ]),
+                     "user_id" => trim(at(payload, ["user", "id"]))
+                   },
+                   "im_provider:slack:" <>
+                     connect["connect_id"] <>
+                     ":interaction:" <>
+                     first_nonblank([
+                       at(payload, ["trigger_id"]),
+                       at(payload, ["message", "ts"]),
+                       at(payload, ["container", "message_ts"]),
+                       "unknown"
+                     ])
+                 ) do
             # Routed after the same signature, app and team verification every
             # other interaction goes through.
             cond do
@@ -442,6 +465,8 @@ defmodule SalixIM.ProviderHTTP do
     started = SystemsClock.monotonic_time()
     deadline = SystemsClock.monotonic_time(:millisecond) + @slack_command_budget_ms
     context = SystemsObservability.Context.capture()
+    # 0 = ordinary/initial, 1 = operator authorization (pre-post), 2 = post stage.
+    phase = :atomics.new(1, signed: false)
 
     # One wall-clock deadline covers identity reads, Router checks, receipt CAS,
     # Slack publication, settlement and admission. Per-call transport budgets
@@ -452,7 +477,7 @@ defmodule SalixIM.ProviderHTTP do
       SystemsRuntime.Task.async(fn ->
         try do
           SystemsObservability.Context.run(context, fn ->
-            do_handle_slack_command(params, headers, raw_body, started, deadline)
+            do_handle_slack_command(params, headers, raw_body, started, deadline, phase)
           end)
         rescue
           _ -> {:error, :command_delivery_unavailable}
@@ -467,13 +492,18 @@ defmodule SalixIM.ProviderHTTP do
 
       _ ->
         SystemsRuntime.Task.shutdown(task, :brutal_kill)
-        {:error, :command_thread_pending}
+
+        if :atomics.get(phase, 1) == 1 do
+          {:error, {:ignored, :audience_unknown}}
+        else
+          {:error, :command_thread_pending}
+        end
     end
   end
 
   def handle_slack_command(_params, _headers, _raw_body), do: {:error, :invalid_envelope}
 
-  defp do_handle_slack_command(params, headers, raw_body, started, deadline) do
+  defp do_handle_slack_command(params, headers, raw_body, started, deadline, phase) do
     ReadScope.run(fn ->
       app_id = if is_binary(params["api_app_id"]), do: params["api_app_id"], else: ""
 
@@ -489,16 +519,39 @@ defmodule SalixIM.ProviderHTTP do
                :ok <- verify_slack_team(params, connect),
                :ok <- validate_slack_command(params),
                {:ok, prefix} <- SalixIM.SlackCommands.resolve(connect, params["command"]),
+               :ok <- :atomics.put(phase, 1, 1),
+               :ok <-
+                 SalixIM.OperatorAudience.admit_connect_inbound(
+                   connect,
+                   %{
+                     "provider" => "slack",
+                     "connect_id" => connect["connect_id"],
+                     "channel_id" => params["channel_id"],
+                     "user_id" => params["user_id"]
+                   },
+                   "im_provider:slack:" <>
+                     connect["connect_id"] <> ":slash:" <> params["trigger_id"],
+                   deadline_ms: deadline - 200,
+                   on_ordinary_group: fn -> :atomics.put(phase, 1, 0) end
+                 ),
                :ok <- slack_command_channel_access(connect, params["channel_id"], deadline),
                :ok <- ProviderConnects.validate_group_router(connect["group_id"]),
+               :ok <- :atomics.put(phase, 1, 2),
                {:ok, thread_ts} <-
                  SalixIM.SlackCommandThread.ensure(connect, params, fn ->
                    slack_command_timeout(deadline)
                  end) do
             enqueue_slack_command(connect, params, thread_ts, deadline, prefix)
           else
-            {:error, {:ignored, _reason}} -> {:error, :ignored}
-            other -> other
+            {:error, {:ignored, reason}} = ignored
+            when reason in [:external_chat, :audience_unknown] ->
+              ignored
+
+            {:error, {:ignored, _reason}} ->
+              {:error, :ignored}
+
+            other ->
+              other
           end
         end)
       end
@@ -961,15 +1014,24 @@ defmodule SalixIM.ProviderHTTP do
   # Triage content callbacks stop here: the CH patrol owns ambient receipts, and
   # it admits a bot root but no reply. Another app answering inside a thread this
   # app already speaks in is that reply, so it continues the existing lane
-  # instead of ending as observation. Everything else stays observation-only.
+  # instead of ending as observation. Everything else stays observation-only,
+  # and goes to Slack group triage for a tenant on it.
   defp consume_slack_thread_event(connect, envelope) do
     TriageCallbackRouter.route_agent_thread_continuation(
       connect,
       envelope,
       fn route -> consume_slack_thread_continuation(connect, envelope, route) end,
       fn ->
-        {:ok,
-         {:ignored, InboundEvent.provisioned_ignore_reason(connect, envelope["event"] || %{})}}
+        event = envelope["event"] || %{}
+        reason = InboundEvent.provisioned_ignore_reason(connect, event)
+
+        # An alert with its text only in attachments or blocks, or a
+        # `/me` message, is no Router content, but Slack group triage reads
+        # it (`observe_slack/2` filters every other shape itself).
+        if reason in [:triage_ambient_observation, :empty_message, :unsupported_event],
+          do: SalixIM.GroupTriage.Slack.observe_slack(connect, event)
+
+        {:ok, {:ignored, reason}}
       end
     )
   end
@@ -1654,7 +1716,10 @@ defmodule SalixIM.ProviderHTTP do
       InboundEvent.enqueueable_message?(event) ->
         process_slack_provider_event(connect, envelope, opts)
 
+      # No Router content (a `/me` message, say); Slack group triage may
+      # read it, for a tenant on it.
       true ->
+        SalixIM.GroupTriage.Slack.observe_slack(connect, event)
         {:error, {:ignored, :unsupported_event}}
     end
   end
@@ -1762,17 +1827,9 @@ defmodule SalixIM.ProviderHTTP do
                     metadata =
                       telegram_message_metadata(connect, update, message)
                       |> maybe_put_guest_signup_url(Keyword.get(opts, :guest_signup_url)),
-                    {:ok, :queued} <-
-                      enqueue_telegram_message(
-                        connect,
-                        telegram_message_content(connect, update, message),
-                        metadata,
-                        "im_provider:telegram:#{connect["connect_id"]}:#{event_id}",
-                        trusted_source_text: telegram_message_text(message),
-                        attachments: SalixIM.TelegramFiles.attachments(connect, message)
-                      ) do
-                 maybe_triage_telegram(connect, update, message)
-                 {:ok, :queued}
+                    {:ok, outcome} <-
+                      deliver_telegram_message(connect, update, message, metadata, event_id) do
+                 {:ok, outcome}
                end
              end
            ) do
@@ -1780,7 +1837,29 @@ defmodule SalixIM.ProviderHTTP do
         :duplicate -> {:ok, :duplicate}
         :queued -> {:ok, :queued}
         :ignored -> {:error, :ignored}
+        {:ignored, reason} -> {:error, {:ignored, reason}}
       end
+    end
+  end
+
+  defp deliver_telegram_message(connect, update, message, metadata, event_id) do
+    case enqueue_telegram_message(
+           connect,
+           telegram_message_content(connect, update, message),
+           metadata,
+           "im_provider:telegram:#{connect["connect_id"]}:#{event_id}",
+           trusted_source_text: telegram_message_text(message),
+           attachments: SalixIM.TelegramFiles.attachments(connect, message)
+         ) do
+      {:ok, :queued} ->
+        maybe_triage_telegram(connect, update, message)
+        {:ok, :queued}
+
+      {:error, {:ignored, reason}} ->
+        {:ok, {:ignored, reason}}
+
+      other ->
+        other
     end
   end
 
@@ -1816,18 +1895,20 @@ defmodule SalixIM.ProviderHTTP do
   end
 
   defp enqueue_telegram_message(connect, content, metadata, source_id, opts) do
-    case SalixIM.TelegramTaskTopics.append(connect, content, metadata, source_id, opts) do
-      :unbound ->
-        ProviderConnects.enqueue_group_router_im_provider_message(
-          connect["group_id"],
-          content,
-          metadata,
-          source_id,
-          opts
-        )
+    with :ok <- SalixIM.OperatorAudience.admit_connect_inbound(connect, metadata, source_id) do
+      case SalixIM.TelegramTaskTopics.append(connect, content, metadata, source_id, opts) do
+        :unbound ->
+          ProviderConnects.enqueue_group_router_im_provider_message(
+            connect["group_id"],
+            content,
+            metadata,
+            source_id,
+            opts
+          )
 
-      result ->
-        result
+        result ->
+          result
+      end
     end
   end
 
@@ -1878,11 +1959,22 @@ defmodule SalixIM.ProviderHTTP do
           )
       end
 
-    with :ok <- context_result,
-         {:ok, :queued} <- route_wechat_message(connect, message, event_id),
-         {:ok, _} <- ProviderReceipts.complete_wechat(connect["connect_id"], event_id) do
-      _ = SalixIM.WeChatMessages.remember(connect, original)
-      {:ok, :queued}
+    with :ok <- context_result do
+      case route_wechat_message(connect, message, event_id) do
+        {:ok, :queued} ->
+          with {:ok, _} <- ProviderReceipts.complete_wechat(connect["connect_id"], event_id) do
+            _ = SalixIM.WeChatMessages.remember(connect, original)
+            {:ok, :queued}
+          end
+
+        {:error, {:ignored, _reason}} = ignored ->
+          with {:ok, _} <- ProviderReceipts.complete_wechat(connect["connect_id"], event_id) do
+            ignored
+          end
+
+        other ->
+          other
+      end
     end
   end
 
@@ -3111,7 +3203,10 @@ defmodule SalixIM.ProviderHTTP do
       slack_misdirected_app_mention?(connect, event) ->
         {:error, {:ignored, :misdirected_app_mention}}
 
+      # An alert may carry its text only in attachments or blocks: no Router
+      # content, but Slack group triage reads it, for a tenant on it.
       not InboundEvent.has_deliverable_content?(event) ->
+        SalixIM.GroupTriage.Slack.observe_slack(connect, event)
         {:error, {:ignored, :empty_message}}
 
       true ->
@@ -3124,6 +3219,9 @@ defmodule SalixIM.ProviderHTTP do
                  slack_message_relevant?(connect, event) do
               enqueue_slack_relevant_event(connect, envelope)
             else
+              # No Router lane takes it: Slack group triage may, for a
+              # tenant on it.
+              SalixIM.GroupTriage.Slack.observe_slack(connect, event)
               {:error, {:ignored, :not_relevant}}
             end
 
@@ -3550,6 +3648,19 @@ defmodule SalixIM.ProviderHTTP do
           )
 
           :ok
+
+        # Policy refusal (external/unknown audience): return
+        # `{:ok, {:ignored, reason}}` so `with_event_receipt` keeps the receipt
+        # (preventing Slack retries) while `public_slack_event_result` still
+        # yields `{:error, :ignored}` (HTTP 200 ACK).
+        {:error, {:ignored, reason}} when reason in [:external_chat, :audience_unknown] ->
+          emit_slack_diagnostic(
+            connect,
+            envelope,
+            {:lifecycle, :delivery_failed, message.source_message_id, {:ignored, reason}}
+          )
+
+          {:ok, {:ignored, reason}}
 
         {:error, reason} = error ->
           emit_slack_diagnostic(
@@ -4246,26 +4357,40 @@ defmodule SalixIM.ProviderHTTP do
   defp observe_slack_conversation_message(_message, _result), do: :ok
 
   defp deliver_slack_provider_message(connect, %{"role" => role} = agent, message) do
-    case trim(role) do
-      "router" -> deliver_slack_provider_message_to_router(connect, agent, message)
-      "worker" -> deliver_slack_provider_message_to_worker(connect, agent, message)
-      role -> {:error, {:unsupported_inbound_agent_role, role}}
+    with :ok <-
+           SalixIM.OperatorAudience.admit_connect_inbound(
+             connect,
+             message.metadata,
+             message.source_message_id
+           ) do
+      case trim(role) do
+        "router" -> deliver_slack_provider_message_to_router(connect, agent, message)
+        "worker" -> deliver_slack_provider_message_to_worker(connect, agent, message)
+        role -> {:error, {:unsupported_inbound_agent_role, role}}
+      end
     end
   end
 
   defp deliver_slack_provider_message(connect, {:task, _binding}, message) do
-    SlackConversationIngress.append_task_thread_message(
-      connect,
-      slack_conversation_ingress_attrs(message)
-    )
-    |> case do
-      {:ok, result} ->
-        record_slack_worker_conversation_status(connect, message, result)
-        observe_slack_conversation_message(message, result)
-        :ok
+    with :ok <-
+           SalixIM.OperatorAudience.admit_connect_inbound(
+             connect,
+             message.metadata,
+             message.source_message_id
+           ) do
+      SlackConversationIngress.append_task_thread_message(
+        connect,
+        slack_conversation_ingress_attrs(message)
+      )
+      |> case do
+        {:ok, result} ->
+          record_slack_worker_conversation_status(connect, message, result)
+          observe_slack_conversation_message(message, result)
+          :ok
 
-      other ->
-        other
+        other ->
+          other
+      end
     end
   end
 
@@ -4850,7 +4975,7 @@ defmodule SalixIM.ProviderHTTP do
   defp feishu_left_thread_app_message?(connect, message, sender) do
     %{chat_id: chat_id, thread_id: thread_id, root_id: root_id} = feishu_address(message)
 
-    trim(sender["sender_type"]) == "app" and
+    trim(sender["sender_type"]) in ["app", "bot"] and
       ((thread_id != "" and feishu_participation(connect, chat_id, thread_id) == :left) or
          (thread_id == "" and root_id != "" and
             feishu_participation(connect, chat_id, root_id) == :left))
@@ -4967,7 +5092,7 @@ defmodule SalixIM.ProviderHTTP do
       [trim(connect["bot_open_id"]), trim(connect["app_id"])]
       |> Enum.reject(&(&1 == ""))
 
-    trim(sender["sender_type"]) == "app" and observed_id != "" and observed_id in bot_ids
+    trim(sender["sender_type"]) in ["app", "bot"] and observed_id != "" and observed_id in bot_ids
   end
 
   defp feishu_message_mentions_bot(connect, message) do
@@ -5022,7 +5147,7 @@ defmodule SalixIM.ProviderHTTP do
   # message must mention the bot; only a p2p chat, where there is nobody else
   # to address, needs no mention.
   #
-  # And a PERSON must have sent it: `sender_type` is `"app"` for bot-authored
+  # And a PERSON must have sent it: `sender_type` is `"app"` or `"bot"` for bot-authored
   # messages, whose text is written by whoever wrote the thing being relayed.
   # Blank fails closed.
   #
@@ -5093,7 +5218,9 @@ defmodule SalixIM.ProviderHTTP do
       end
     end)
     |> then(fn metadata ->
-      if sender_type == "app", do: Map.put(metadata, "app_authored", true), else: metadata
+      if sender_type in ["app", "bot"],
+        do: Map.put(metadata, "app_authored", true),
+        else: metadata
     end)
     |> ProviderRecipientIdentity.put(connect)
   end

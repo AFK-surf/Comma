@@ -100,7 +100,7 @@ defmodule SystemsObservability.DomainRuntimeMetricsTest do
       :timeout,
       :callback,
       :bft,
-      System.monotonic_time() - System.convert_time_unit(25, :millisecond, :native)
+      SystemsClock.monotonic_time() - System.convert_time_unit(25, :millisecond, :native)
     )
 
     SalixIM.Triage.Telemetry.emit_recovery_status(:buckets, :error, 1, 2)

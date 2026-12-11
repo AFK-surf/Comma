@@ -199,7 +199,7 @@ fn run_child(w : World, tag : Int, argv : Array[String], link : ChildLink, max_l
   let child = match proc::child_spawn(w, argv, proc::spawn_options()) {
     Ok(c) => c
     Err(e) => {
-      emit(NearbyEv::ChildEnded(tag, -1, e))
+      emit(NearbyEv::ChildEnded(tag, -1, e.message))
       return
     }
   }

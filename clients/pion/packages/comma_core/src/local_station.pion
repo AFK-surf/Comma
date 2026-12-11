@@ -70,6 +70,19 @@ pub fn Core::is_team_workspace(self : Core, ws : String) -> Bool {
   kind != "" && kind != "standard" && kind != "guest"
 }
 
+///|
+/// Whether workspace `ws` may use this computer's Drive (`localDrive`, workspace-capabilities.ts), as Electron gives a
+/// connection `SYNCH_DATA_DIR` and its `synch` (electron-main.module.ts:1371-1378, connector-runtime/index.ts:1098,1164):
+/// a listed workspace that is a person's own (`standard`), or one an older server names no kind of. A guest's, a Team
+/// Workspace, a kind this app does not know, a workspace not listed: no.
+pub fn Core::workspace_local_drive(self : Core, ws : String) -> Bool {
+  // (the kinds of the listed workspaces: one not listed has none)
+  match self.ws_meta.get(ws) {
+    Some((k, _, _)) => k == "" || k == "standard"
+    None => false
+  }
+}
+
 fn Core::push_host_rpc(self : Core, r : HostRpcResult) -> Unit {
   self.host_rpc.results.push(r)
   self.host_rpc.ver = self.host_rpc.ver + 1
@@ -168,12 +181,14 @@ fn Core::send_local_files(self : Core, conv : String, text : String, files : Arr
   if trimmed == "" && files.length() == 0 {
     return
   }
-  let crid = self.random_id("cr")
+  let crid = self.send_id()
+  self.note_send_made()
   if files.length() > 0 {
     self.host_rpc.local_file_sends.set(crid, files.copy())
   }
   let display = if trimmed != "" { trimmed } else { comma_protocol::ATTACHED_ONLY_TEXT }
   c.sends.push(PendingSend::{ client_request_id: crid, text: display, status: SendStatus::Sending, created_at: self.now, message_type: None })
+  self.await_reply(c, crid)
   match c.participant_status {
     Some(ps) if ps.state != "active" => c.participant_status = None
     _ => ()

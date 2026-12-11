@@ -9,13 +9,23 @@ import {
   useScreenListing,
 } from "../remote-screen/useScreenListing";
 import { useNavigate } from "@tanstack/react-router";
+import { spacedMessage } from "@comma/i18n";
 import { useCommaLocale, useCommaMessages } from "@comma/i18n/react";
 import { getNativeBridge } from "@comma/native-bridge";
 import {
+  localCliAccountLine,
+  LocalCliRuntimeIcon,
+  localCliRuntimeName,
+  localCliRuntimes,
+} from "@comma/ui/components/proactivity";
+import {
   DeviceSettings,
+  DeviceSettingsRow,
+  DeviceSettingsSection,
   type DeviceSettingsItem,
   type SettingsCategoryDefinition,
 } from "@comma/ui/components/settings";
+import { SettingsControlView } from "@comma/ui/components/settings-panel";
 import { Dialog } from "@comma/ui/components/dialog";
 import { uiClock } from "@comma/ui/clock";
 import {
@@ -43,9 +53,87 @@ import { ComputeSettingsView } from "../ComputeSettingsView";
 import { STATION_RUNTIME_NAMES } from "@comma/core/chat";
 import { deviceShortId } from "./deviceShortId";
 import { useSettingsSubpage } from "../settingsPageTrail";
+import {
+  localCliEnabled,
+  type LocalCliRuntime,
+  type LocalCliSettings,
+} from "../proactivity/proactivitySettingsTypes";
+
+/** Coding tools on this Mac, shown under Devices → This Mac. */
+export function DeviceLocalCliSection({ localCli }: { localCli: LocalCliSettings }) {
+  const m = useCommaMessages();
+  const cliLocked = localCli.preferences === undefined;
+  const listedTools: readonly LocalCliRuntime[] =
+    localCli.preferences !== undefined
+      ? localCli.preferences.map((each) => each.runtime)
+      : localCliRuntimes;
+  const cliError = (tool: LocalCliRuntime, index: number) =>
+    localCli.failed === tool
+      ? m.settings_proactivity_local_cli_save_failed()
+      : index === 0 && localCli.failure === "load"
+        ? m.settings_proactivity_local_cli_load_failed()
+        : undefined;
+  return (
+    <DeviceSettingsSection title={m.settings_proactivity_local_cli()} labelled>
+      <div className="compute-panel">
+        {listedTools.map((tool, index) => {
+          const error = cliError(tool, index);
+          const wanted = localCli.wanted?.[tool];
+          const preference = localCli.preferences?.find(
+            (each) => each.runtime === tool
+          );
+          const unavailable = preference?.available === false;
+          const checked = wanted ?? localCliEnabled(localCli.preferences, tool);
+          const title = localCliRuntimeName(tool);
+          const description = unavailable
+            ? m.settings_proactivity_local_cli_unavailable()
+            : localCliAccountLine(m, tool, preference?.accountSource);
+          return (
+            <DeviceSettingsRow
+              key={tool}
+              settingId={`proactivity.local-cli.${tool}`}
+              title={title}
+              description={description}
+              icon={<LocalCliRuntimeIcon runtime={tool} />}
+              action={
+                <SettingsControlView
+                  label={title}
+                  control={{
+                    type: "toggle",
+                    checked,
+                    disabled:
+                      cliLocked || wanted !== undefined || (unavailable && !checked),
+                    onChange: (event) => localCli.onChange(tool, event.target.checked),
+                  }}
+                />
+              }
+            >
+              {error ? (
+                <p className="text-xs text-error-primary" role="alert">
+                  {error}
+                </p>
+              ) : null}
+            </DeviceSettingsRow>
+          );
+        })}
+      </div>
+      <p className="compute-muted compute-note">
+        {localCli.deviceName
+          ? spacedMessage(m.settings_proactivity_local_cli_rule_device, {
+              device: localCli.deviceName,
+            })
+          : m.settings_proactivity_local_cli_rule()}
+      </p>
+    </DeviceSettingsSection>
+  );
+}
 
 export function useDeviceSettingsCategory(
-  enabled: boolean
+  enabled: boolean,
+  options?: {
+    localCli?: LocalCliSettings | undefined;
+    proactivitySupported?: boolean | undefined;
+  }
 ): SettingsCategoryDefinition {
   const m = useCommaMessages();
   const locale = useCommaLocale();
@@ -732,7 +820,14 @@ export function useDeviceSettingsCategory(
               loadingLabel={m.common_loading()}
               devices={items.map((item) => ({
                 ...item,
-                content: item.local ? host : undefined,
+                content: item.local ? (
+                  <>
+                    {host}
+                    {options?.proactivitySupported && options.localCli ? (
+                      <DeviceLocalCliSection localCli={options.localCli} />
+                    ) : null}
+                  </>
+                ) : undefined,
               }))}
               cloud={cloud ? card(cloud, false, true) : undefined}
               workloads={workloads}

@@ -72,6 +72,33 @@ fn Bridge::areas_from_model(self : Bridge, route : comma_app_state::Route) -> Un
 
 // --- Home's Router chat ------------------------------------------------------------------------------------------------
 
+// The Router's messages that arrived, each read's together, worded as Electron's core words them (chat/index.ts
+// `noticesFor`, `conversationName`): Home's chat titled Comma (`electron_notification_router_title`), a Task by its
+// title or else the product's name; each tagged by its message, so none replaces another, and opening the Router's
+// chat in its workspace (message-notifications.ts `#handleMessageClick`).
+fn Bridge::router_notices_from_core(self : Bridge) -> Unit {
+  // (one notification batch for each read that brought them: its first banner sounds, message-notifications.ts `show`)
+  for batch in self.ports.core.take_chat_notices() {
+    let out : Array[comma_app_state::RouterNotice] = []
+    for n in batch {
+      let title = if n.home {
+        comma_app::msg("electron_notification_router_title")
+      } else if n.title.trim() != "" {
+        n.title.trim().to_string()
+      } else {
+        self.ports.core.config().product_name
+      }
+      out.push(comma_app_state::RouterNotice::{
+        tag: "reply:" + n.message_id,
+        title,
+        body: n.preview,
+        opens: comma_app_state::router_notice_opens(n.workspace_id),
+      })
+    }
+    self.model_do(comma_app_state::AppAction::RouterSaid(out))
+  }
+}
+
 // Home's Router chat with its cards (question cards, generated UI, an Agent's requests), as a Task's chat has them;
 // what became of its cards; and its Agent's requests followed while Home shows it.
 fn Bridge::home_from_core(self : Bridge) -> Unit {
@@ -107,6 +134,9 @@ fn Bridge::home_from_core(self : Bridge) -> Unit {
   let th = if conv == "" || v.chat.is_none() { thread_of(v.chat) } else { self.chat_with_cards(conv, self.home_refs) }
   if th != self.home_seen {
     self.home_seen = th
+    if conv != "" {
+      self.sent_rows_to_model("home", conv)
+    }
     self.model_do(comma_app_state::AppAction::ChatLoaded("home", th))
   }
   if conv != "" {
@@ -532,22 +562,20 @@ fn Bridge::request_card(self : Bridge, r : comma_protocol::AgentRequest, cards :
     }
     comma_protocol::AgentRequestKind::PluginInstall(plugin, name, reason, workspace) => {
       // (the Plugins page's install of it, while the catalog shown is that workspace's: PluginRequestCard `row`)
+      // (what the install of this request's own workspace and plugin is at, and its scan's code: AgentRequestCard.tsx
+      // :1054-1068 follows them by the request's workspace, whatever catalog is shown)
       let view = self.ports.core.plugins()
-      let mut activity = "idle"
+      let activity = self.ports.core.plugin_activity(workspace, plugin)
       let mut brand = r.plugin_brand().unwrap_or("")
-      if view.workspace_id == Some(workspace) {
+      if brand == "" && view.workspace_id == Some(workspace) {
         for row in view.plugins {
           if row.plugin.id == plugin {
-            activity = row.activity
-            if brand == "" {
-              brand = row.plugin.brand.unwrap_or("")
-            }
+            brand = row.plugin.brand.unwrap_or("")
           }
         }
       }
-      // (an install by a scan: its code's step and link, as the Plugins page's scan dialog shows them)
       let scan = match self.ports.core.plugin_install() {
-        Some(i) if i.kind == "scan" && i.plugin == plugin && view.workspace_id == Some(workspace) => Some((i.step, i.url))
+        Some(i) if i.kind == "scan" && i.plugin == plugin && i.workspace == workspace => Some((i.step, i.url))
         _ => None
       }
       comma_app_state::AgentAsk::{
@@ -580,9 +608,6 @@ fn Bridge::request_card(self : Bridge, r : comma_protocol::AgentRequest, cards :
 // after the message its turn served. One still asked whose reply has not come is the newest turn's: a message of the
 // Agent's own at the thread's end. A finished one whose turn is not among the messages shows nowhere.
 fn Bridge::attach_requests(self : Bridge, msgs : Array[comma_app_state::Message], group : String, conv : String, cards : comma_core::ChatCards, refs : Map[String, CardRef]) -> Unit {
-  if self.ask_install != "" || self.ask_watch != "" {
-    self.ask_installs()
-  }
   if group == "" || cards.requests.length() == 0 {
     return
   }
@@ -616,38 +641,6 @@ fn Bridge::attach_requests(self : Bridge, msgs : Array[comma_app_state::Message]
   if tail.length() > 0 {
     let at = if msgs.length() > 0 { msgs[msgs.length() - 1].at_ms } else { 0L }
     msgs.push(comma_app_state::Message::{ id: "card:requests", from: "Comma", at_ms: at, parts: tail })
-  }
-}
-
-// The install a request's card asked for, carried out once the catalog lists the plugin (one the catalog does not
-// hold is dropped); then followed until it is over.
-fn Bridge::ask_installs(self : Bridge) -> Unit {
-  let view = self.ports.core.plugins()
-  if !view.loaded {
-    return
-  }
-  let activity = fn(id : String) -> Option[String] {
-    for row in view.plugins {
-      if row.plugin.id == id {
-        return Some(row.activity)
-      }
-    }
-    None
-  }
-  if self.ask_install != "" {
-    let id = self.ask_install
-    self.ask_install = ""
-    match activity(id) {
-      Some(_) => {
-        self.ask_watch = id
-        self.set_plugin(id, true)
-        return
-      }
-      None => ()
-    }
-  }
-  if self.ask_watch != "" && activity(self.ask_watch).unwrap_or("idle") == "idle" {
-    self.ask_watch = ""
   }
 }
 
@@ -718,21 +711,17 @@ fn Bridge::ask_effect(self : Bridge, fx : comma_app_state::AskFx) -> Unit {
         None => ()
       }
     }
-    // (the Plugins page's install, of the workspace worked in: a request of another workspace's plugin is added there)
-    comma_app_state::AskFx::Install(plugin, workspace) =>
-    if self.ports.core.current_workspace() == Some(workspace) {
-      // (the catalog may never have been read: no Plugins page was shown. It is read, and the install goes once it
-      // lists the plugin: `Bridge::ask_installs`)
-      self.plugins_opened = true
-      send(comma_core::CoreCmd::OpenPlugins)
-      self.ask_install = plugin
-      self.ask_installs()
+    // (the request's own workspace's install, at once, whatever catalog was read: AgentRequestCard.tsx:1107; the
+    // workspace worked in has its catalog read for the card's row)
+    comma_app_state::AskFx::Install(plugin, workspace) => {
+      if self.ports.core.current_workspace() == Some(workspace) {
+        self.plugins_opened = true
+        send(comma_core::CoreCmd::OpenPlugins)
+      }
+      send(comma_core::CoreCmd::InstallPlugin(comma_core::plugin_ask(workspace, plugin)))
     }
     // (its scan let go, as the scan dialog's Cancel: a plugin the scan already installed stays)
-    comma_app_state::AskFx::CancelInstall(plugin, workspace) =>
-    if self.ports.core.current_workspace() == Some(workspace) {
-      send(comma_core::CoreCmd::CancelPluginInstall(plugin))
-    }
+    comma_app_state::AskFx::CancelInstall(plugin, workspace) => send(comma_core::CoreCmd::CancelPluginInstall(workspace, plugin, None))
   }
 }
 
@@ -741,6 +730,23 @@ fn Bridge::ask_effect(self : Bridge, fx : comma_app_state::AskFx) -> Unit {
 /// `Bridge::located`. A host that gives none has none, and the card says so.
 pub fn Bridge::on_locate(self : Bridge, ask : (String, Bool) -> Unit) -> Unit {
   self.locate = Some(ask)
+}
+
+///|
+/// The host's way to open a plugin's sign-in page: false when it refused at once (an address or a scheme it will not
+/// open: nativePlatformActions.ts:117-121). A host that gives none opens it through `BridgePorts::open_url`.
+pub fn Bridge::on_open_page(self : Bridge, open : (String) -> Bool) -> Unit {
+  self.page_opener = Some(open)
+}
+
+fn Bridge::open_page(self : Bridge, url : String) -> Bool {
+  match self.page_opener {
+    Some(open) => open(url)
+    None => {
+      (self.ports.open_url)(url)
+      true
+    }
+  }
 }
 
 ///|
@@ -1216,7 +1222,8 @@ pub fn plugins_feed(v : comma_core::PluginsView) -> comma_app_state::PluginsFeed
     match row.activity {
       "installing" => acting.push((row.plugin.id, comma_app_state::PluginActivity::PluginInstalling))
       "uninstalling" => acting.push((row.plugin.id, comma_app_state::PluginActivity::PluginUninstalling))
-      "authorizing" => acting.push((row.plugin.id, comma_app_state::PluginActivity::PluginAuthorizing))
+      // (a check of the sign-in in flight still waits on the browser, as far as the row says)
+      "authorizing" | "verifying" => acting.push((row.plugin.id, comma_app_state::PluginActivity::PluginAuthorizing))
       _ => ()
     }
   }
@@ -1243,6 +1250,9 @@ fn reauthorized_connection_name(connection : String) -> String {
 // What an install or an uninstall ended with, as PluginNotices says it (pluginInstall.tsx:115 `sayNotice`, :70
 // `reasonDescription`): the toast's title and its words.
 fn plugin_notice_words(n : comma_core::PluginNotice, _plugins : Array[comma_core::PluginRow]) -> (String, String) {
+  if n.kind.starts_with("scan_") {
+    return scan_notice_words(n)
+  }
   match n.kind {
     "reauthorized" => {
       let name = reauthorized_connection_name(n.message)
@@ -1252,40 +1262,24 @@ fn plugin_notice_words(n : comma_core::PluginNotice, _plugins : Array[comma_core
         (comma_app::msg("plugins_reauthorized"), "")
       }
     }
-    "install_failed" => (comma_app::msg("plugins_install_failed"), comma_app::plugin_failure_words(n.reason))
+    "install_failed" => (comma_app::msg(if n.origin == "onboarding" { "plugins_install_failed_app" } else { "plugins_install_failed" }), comma_app::plugin_failure_words(n.reason))
     "reauthorize_failed" => (comma_app::msg("plugins_reauthorize_failed"), comma_app::plugin_failure_words(n.reason))
     // (PluginStations.tsx:47, PluginToolGroups.tsx:42)
     "station_disconnect_failed" => (comma_app::msg("plugins_station_disconnect_failed", args=[("name", if n.message == "" { comma_app::msg("plugins_station_unnamed") } else { n.message })]), "")
     "tool_group_save_failed" => (comma_app::msg("plugins_tool_group_save_failed", args=[("name", n.message)]), "")
-    "install_timed_out" => (comma_app::msg("plugins_install_request_timed_out"), "")
-    "authorization_timed_out" => (comma_app::msg("plugins_install_authorization_timed_out"), "")
+    "install_timed_out" => (comma_app::msg(if n.origin == "onboarding" { "plugins_install_request_timed_out_app" } else { "plugins_install_request_timed_out" }), "")
+    "authorization_timed_out" => (comma_app::msg(if n.origin == "onboarding" { "plugins_install_authorization_timed_out_app" } else { "plugins_install_authorization_timed_out" }), "")
     "not_personal" => (comma_app::msg("plugins_personal_source_not_personal"), "")
     _ => (comma_app::msg("plugins_uninstall_failed"), n.message)
   }
 }
 
-// Plugins, Settings (whose Plugins page installs too), or Desktop Onboarding's Connect Apps step shown:
-// the pages an install is started from (keeps OAuth completion polling active).
-fn Bridge::plugins_in_view(self : Bridge) -> Bool {
-  let onboarding_apps = match self.model.more.onboarding.get() {
-    Some(o) => o.phase == comma_app_state::OnboardingPhase::Conversation && o.card == Some("apps")
-    None => false
-  }
-  // (an install a request's card started is followed from the chat, as the Plugins page follows its own)
-  self.model.settings.get().is_some() || place_of(self.model.route.get()) == "plugins" || onboarding_apps || self.ask_watch != "" || self.ask_install != ""
-}
-
 fn Bridge::plugins_from_core(self : Bridge) -> Unit {
   let core = self.ports.core
-  if !self.plugins_opened {
-    return
-  }
-  // (a sign-in in the browser is checked only while one of those pages shows; another workspace's is let go)
-  let shown = self.plugins_in_view()
-  if core.sign_in_told(shown) {
-    (self.ports.dispatch)(comma_core::CoreCmd::PluginsShown(shown))
-  }
-  if core.version_plugins() == self.plugins_ver {
+  // (what an install or a reconnect ends with, and the page it waits on, whatever page shows: PluginNotices is the
+  // app's, AppLayout.tsx:220)
+  self.plugin_attempt_from_core()
+  if !self.plugins_opened || core.version_plugins() == self.plugins_ver {
     return
   }
   self.plugins_ver = core.version_plugins()
@@ -1300,31 +1294,73 @@ fn Bridge::plugins_from_core(self : Bridge) -> Unit {
     None => None
   }
   self.model_do(comma_app_state::AppAction::MacApps(comma_app_state::MacAppsAct::MacRow(mac_row)))
-  for n in core.take_plugin_notices() {
-    let (title, words) = plugin_notice_words(n, v.plugins)
-    let tone = if n.kind == "reauthorized" { comma_app_state::NoticeTone::NoticeDone } else { comma_app_state::NoticeTone::NoticeFailed }
-    self.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(title, words, tone)))
-  }
   // (the workspace's MCP servers: Plugins' MCPs tab)
   let servers : Array[comma_app_state::McpServerItem] = []
   for x in v.mcp_servers {
     servers.push(comma_app_state::McpServerItem::{ id: x.id, name: x.name, url: x.url.unwrap_or(""), status: x.status, tools: x.tools.to_int() })
   }
   self.model_do(comma_app_state::AppAction::McpServersLoaded(servers))
-  // (an install that waits on the provider's page: the page opens, once)
-  match v.authorization {
-    Some((_, page)) =>
-    if page != "" && page != self.auth_page_seen {
-      self.auth_page_seen = page
-      (self.ports.open_url)(page)
+}
+
+// What an install or a reconnect ended with, told once and in order (PluginNotices, pluginInstall.tsx:200-260), and
+// the page its sign-in waits on, opened once for each wait (its number: a new press, or the next account's state a
+// check found, even at the same address; a workspace switch is the same wait). A page the host refuses at once: the
+// press's own lets that attempt go by its state and says so (pluginInstall.tsx:59-70); the next account's is only said,
+// its sign-in going on (:185-198).
+// (PR D: a launch the host takes and fails later, its outcome told back by the press's open id, comes in here too.)
+fn Bridge::plugin_attempt_from_core(self : Bridge) -> Unit {
+  let core = self.ports.core
+  let told = core.take_plugin_notices()
+  if told.length() > 0 {
+    let rows = core.plugins().plugins
+    for n in told {
+      let (title, words) = plugin_notice_words(n, rows)
+      let tone = if n.kind == "reauthorized" { comma_app_state::NoticeTone::NoticeDone } else { comma_app_state::NoticeTone::NoticeFailed }
+      self.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(title, words, tone)))
+    }
+  }
+  match core.plugin_attempt() {
+    Some(a) => {
+      let seen = a.number.to_string()
+      if a.page != "" && seen != self.auth_page_seen {
+        self.auth_page_seen = seen
+        if !self.open_page(a.page) {
+          let app = a.origin == "onboarding"
+          let title = if !a.first || a.install {
+            comma_app::msg(if app { "plugins_install_failed_app" } else { "plugins_install_failed" })
+          } else {
+            comma_app::msg("plugins_reauthorize_failed")
+          }
+          if a.first {
+            (self.ports.dispatch)(comma_core::CoreCmd::CancelPluginInstall(a.workspace, a.plugin, Some(a.state)))
+          }
+          self.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(title, "", comma_app_state::NoticeTone::NoticeFailed)))
+        }
+      }
     }
     None => self.auth_page_seen = ""
   }
 }
 
-// A plugin added or taken out.
-fn Bridge::set_plugin(self : Bridge, id : String, on : Bool) -> Unit {
-  (self.ports.dispatch)(comma_core::CoreCmd::SetPluginEnabled(id, on))
+// (every act below names the workspace of the page that asked: none is taken from the catalog last read or the
+// workspace worked in, so an act whose page did not say is refused by the core: `start_plugin`, `uninstall_plugin`)
+
+// An install (`plugin.install`) in the workspace of the page that asked, and where it was asked from (plugins |
+// onboarding).
+fn Bridge::install_plugin(self : Bridge, id : String, origin : String, ws : String) -> Unit {
+  (self.ports.dispatch)(comma_core::CoreCmd::InstallPlugin(comma_core::plugin_ask(ws, id, origin~)))
+}
+
+// An uninstall (`plugin.uninstall`) in the workspace of the page that asked.
+fn Bridge::uninstall_plugin(self : Bridge, id : String, ws : String) -> Unit {
+  (self.ports.dispatch)(comma_core::CoreCmd::UninstallPlugin(ws, id))
+}
+
+// A source's Reconnect, Add account or Repair (PluginsRoute.tsx:298-310) in the workspace of the page that asked: a
+// confirmation open there is let go first, then a reconnect (`plugin.reauthorize`).
+fn Bridge::reauthorize_plugin(self : Bridge, ws : String, id : String, connection : String, binding~ : String = "", mode~ : String = "", account~ : String = "") -> Unit {
+  (self.ports.dispatch)(comma_core::CoreCmd::CancelPluginSource(ws, id))
+  (self.ports.dispatch)(comma_core::CoreCmd::ReauthorizePlugin(comma_core::PluginAsk::{ ..comma_core::plugin_ask(ws, id), connection, binding, mode, account }))
 }
 
 // --- A new Task --------------------------------------------------------------------------------------------------------
@@ -1341,9 +1377,10 @@ fn Bridge::new_task_from_core(self : Bridge) -> Unit {
   if open && !self.new_task_open {
     self.new_task_open = true
     (self.ports.dispatch)(comma_core::CoreCmd::ReadTaskModels)
+    // (nothing kept for the workspace: put back as such, the place then the first station reached, :1396-1397)
     match core.new_task_choice("") {
       Some((place, model)) => self.model_do(comma_app_state::AppAction::NewTaskRestore(place, model))
-      None => ()
+      None => self.model_do(comma_app_state::AppAction::NewTaskRestore("", ""))
     }
     let sf_runs = core.new_task_stillfail_runs("")
     if sf_runs.length() > 0 {

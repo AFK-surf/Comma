@@ -728,7 +728,12 @@ defmodule SalixMeet.SlackProviderTest do
 
     bandit =
       start_supervised!(
-        {Bandit, plug: MockSlack, ip: {127, 0, 0, 1}, port: 0, startup_log: false}
+        {Bandit,
+         plug: MockSlack,
+         ip: {127, 0, 0, 1},
+         port: 0,
+         startup_log: false,
+         thousand_island_options: [num_acceptors: 2]}
       )
 
     {:ok, {_ip, port}} = ThousandIsland.listener_info(bandit)
@@ -845,7 +850,7 @@ defmodule SalixMeet.SlackProviderTest do
   describe "public meeting preparation source boundary" do
     setup %{tenant_id: tenant_id, group_id: group_id} do
       previous_mirror = SystemsRuntime.get_env(:salix_im, :slack_message_mirror_mod)
-      previous_reader = SystemsRuntime.get_env(:salix_im, :slack_triage_clickhouse_reader_mod)
+      previous_reader = SystemsRuntime.get_env(:salix_im, :slack_message_mirror_reader_mod)
 
       SystemsRuntime.put_env(
         :salix_im,
@@ -855,7 +860,7 @@ defmodule SalixMeet.SlackProviderTest do
 
       on_exit(fn ->
         restore_env(:salix_im, :slack_message_mirror_mod, previous_mirror)
-        restore_env(:salix_im, :slack_triage_clickhouse_reader_mod, previous_reader)
+        restore_env(:salix_im, :slack_message_mirror_reader_mod, previous_reader)
       end)
 
       connect =
@@ -960,7 +965,7 @@ defmodule SalixMeet.SlackProviderTest do
       assert MockSlack.requests("conversations.replies") == []
 
       # recent_meetings checks visibility before and after reading and returns channel source_label
-      SalixStore.Repo.query!("TRUNCATE meeting_group_projections")
+      SalixStore.Repo.query!("DELETE FROM meeting_group_projections")
       :ok = SalixStore.MeetingGroupProjections.mark_ready(%{"mode" => "test"})
       :ok = SalixStore.MeetingGroupProjectionReadiness.refresh()
 
@@ -1102,7 +1107,7 @@ defmodule SalixMeet.SlackProviderTest do
 
       SystemsRuntime.put_env(
         :salix_im,
-        :slack_triage_clickhouse_reader_mod,
+        :slack_message_mirror_reader_mod,
         PreparationSearchReader
       )
 
@@ -1564,6 +1569,60 @@ defmodule SalixMeet.SlackProviderTest do
     assert :ignored = SalixMeet.FeishuProvider.handle_event(connect, envelope)
     assert RuntimeDriver.calls() == []
     assert {:ok, []} = Store.list()
+  end
+
+  test "Feishu and Lark name a guest join that Google Meet refused",
+       %{tenant_id: tenant_id, group_id: group_id} do
+    refused = %{"type" => "status", "status" => "error", "reason_code" => "meet-rejected"}
+
+    source = fn provider, connect, code ->
+      %{
+        "provider" => provider,
+        "connect_id" => connect["connect_id"],
+        "source_message_id" => "im_provider:#{provider}:refused-join",
+        "text" => "join https://meet.google.com/#{code}",
+        "metadata" => %{
+          "chat_id" => "oc_refused_#{provider}",
+          "chat_type" => "group",
+          "message_id" => "om_refused_#{provider}",
+          "sender_open_id" => "ou_refused_human",
+          "tenant_key" => "tenant-refused"
+        }
+      }
+    end
+
+    feishu =
+      seed_feishu_connect(group_id, %{
+        "tenant_id" => tenant_id,
+        "connect_id" => "feishu-refused",
+        "app_id" => "cli_feishu_refused",
+        "bot_open_id" => "ou_bot"
+      })
+
+    feishu_source = source.("feishu", feishu, "abc-defg-hij")
+
+    assert {:ok, %{"meeting_id" => feishu_id}} =
+             SalixMeet.FeishuProvider.join_from_router(feishu, feishu_source, %{})
+
+    assert {:ok, %{"state" => feishu_state}, _etag} = Store.get(feishu_id)
+    assert :ok = SalixMeet.FeishuProvider.notify_status(feishu_id, feishu_state, refused)
+
+    feishu_texts = Enum.map(RecordingFeishuDirectDelivery.records(), & &1["text"])
+    assert "Google Meet 拒绝访客加入。" in feishu_texts
+
+    lark =
+      seed_lark_connect(group_id, %{"tenant_id" => tenant_id, "connect_id" => "lark-refused"})
+
+    lark_source = source.("lark", lark, "xyz-abcd-efg")
+
+    assert {:ok, %{"meeting_id" => lark_id}} =
+             SalixMeet.LarkProvider.join_from_router(lark, lark_source, %{})
+
+    assert {:ok, %{"state" => lark_state}, _etag} = Store.get(lark_id)
+    assert :ok = SalixMeet.LarkProvider.notify_status(lark_id, lark_state, refused)
+
+    lark_texts = Enum.map(RecordingLarkDirectDelivery.records(), & &1["text"])
+    assert "Google Meet refused the guest join." in lark_texts
   end
 
   test "Slack posts one best-effort thread notice per runtime join status",
@@ -2030,7 +2089,12 @@ defmodule SalixMeet.SlackProviderTest do
 
     lark =
       start_supervised!(
-        {Bandit, plug: MockLarkAPI, ip: {127, 0, 0, 1}, port: 0, startup_log: false},
+        {Bandit,
+         plug: MockLarkAPI,
+         ip: {127, 0, 0, 1},
+         port: 0,
+         startup_log: false,
+         thousand_island_options: [num_acceptors: 2]},
         id: :mock_lark_api
       )
 

@@ -151,7 +151,11 @@ defmodule SalixLlm.ProviderTest do
 
     bandit =
       start_supervised!(
-        {Bandit, plug: MockServer, port: 0, startup_log: false},
+        {Bandit,
+         plug: MockServer,
+         port: 0,
+         startup_log: false,
+         thousand_island_options: [num_acceptors: 2]},
         id: :provider_test_mock_server
       )
 

@@ -1,16 +1,21 @@
 // The production wiring of lane F on macOS: the real sensor (through LaunchServices), the card host binary, the
 // file probes on Main's clock and the directory watchers. The composition root (`modules/electron-main.module.ts`)
-// gives it what only it has: the session, the native event bus, the Notch and the Computer Use permission flow.
+// gives it what only it has: the session, the native event bus and the Computer Use permission flow.
 import { execFile, spawn } from "node:child_process";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 
+import type { WorkspacesValue } from "@comma/core/contract";
 import type { ProactivityState } from "@comma/native-bridge";
 
 import type { MainClock } from "../clock";
-import { FileCardHostBridge, type FileCardShow } from "./file-card-host-bridge";
+import {
+  FileCardHostBridge,
+  type FileCardShow,
+  type SpawnFileCardHost,
+} from "./file-card-host-bridge";
 import {
   createRealpathProbe,
   createSpotlightProbe,
@@ -18,13 +23,34 @@ import {
   createThumbnailProbe,
 } from "./file-probes";
 import { watchFileIntents } from "./file-intent-watchers";
+import { prewarmRecentFiles, type MdfindRunner } from "./spotlight-prewarm";
 import type { FileDecidePort } from "./lane-f-engine";
 import type { ProactivityLabels } from "./proactivity-labels";
-import { ProactivityService } from "./proactivity-service";
-import { openSensorLauncher, SensorProcess } from "./sensor-bridge";
+import { ProactivityService, type ProactivityServiceDeps } from "./proactivity-service";
+import {
+  openSensorLauncher,
+  SensorProcess,
+  type LaunchSensor,
+  type OpenSensorListener,
+} from "./sensor-bridge";
 
-export { ProactivityService } from "./proactivity-service";
+export {
+  gatedProactivityProvider,
+  ProactivityService,
+  unavailableProactivityProvider,
+} from "./proactivity-service";
 export type { ProactivityProvider } from "./proactivity-service";
+
+/**
+ * The server's Proactivity feature flag as the client core's workspace list (`{ topic: "workspaces" }`) says it for
+ * the signed-in account: on only while a ready list says so, off while signed out, loading or failed. Every part of
+ * Proactivity in Main takes it (`ProactivityService.setFeatureEnabled`).
+ */
+export function proactivityFeatureEnabled(
+  workspaces: Pick<WorkspacesValue, "status" | "proactivityEnabled"> | null | undefined
+): boolean {
+  return workspaces?.status === "ready" && workspaces.proactivityEnabled === true;
+}
 
 export interface MacProactivityOptions {
   clock: MainClock;
@@ -53,10 +79,24 @@ export interface MacProactivityOptions {
   ) => Promise<{ isEmpty(): boolean; toPNG(): Buffer }>;
   copyFileFallback?: (path: string) => Promise<boolean>;
   fileDecide?: FileDecidePort | undefined;
-  collapseNotch: () => void;
   publish: (state: ProactivityState) => void;
   appearance?: () => FileCardShow["appearance"];
   labels?: () => ProactivityLabels;
+  /**
+   * What only an assembly test replaces, at the edge of the machine: the sensor's socket and launch (the sensor speaks
+   * its real protocol through them), the card host's process (its lines are the real bridge's), the directory
+   * watchers, Spotlight's `mdfind` (the warm-up reads its lines), and the file system's `realpath` and `stat`.
+   * Absent: the real ones.
+   */
+  machine?: {
+    openSensorListener?: OpenSensorListener;
+    launchSensor?: LaunchSensor;
+    spawnCardHost?: SpawnFileCardHost;
+    watchFiles?: ProactivityServiceDeps["watchFiles"];
+    mdfind?: MdfindRunner;
+    realpath?: ProactivityServiceDeps["realpath"];
+    statProbe?: ProactivityServiceDeps["statProbe"];
+  };
 }
 
 /** Installs (or finds) the standalone Computer Use helper app the sensor runs as, as the connector does. */
@@ -158,8 +198,8 @@ function execute(command: string, args: string[]) {
 export function createMacProactivityService(options: MacProactivityOptions) {
   const { clock } = options;
   const homeDirectory = homedir();
-  const statProbe = createStatProbe(clock);
-  const launch = openSensorLauncher(execute);
+  const statProbe = options.machine?.statProbe ?? createStatProbe(clock);
+  const launch = options.machine?.launchSensor ?? openSensorLauncher(execute);
   return new ProactivityService({
     clock,
     homeDirectory,
@@ -167,13 +207,26 @@ export function createMacProactivityService(options: MacProactivityOptions) {
     statProbe,
     spotlight: createSpotlightProbe(clock, { homeDirectory }),
     thumbnail: createThumbnailProbe(clock, options.createThumbnail),
-    realpath: createRealpathProbe(clock),
+    realpath: options.machine?.realpath ?? createRealpathProbe(clock),
     fileDecide: options.fileDecide,
-    watchFiles: (onFile, stamp) =>
-      watchFileIntents(
-        { homeDirectory, statProbe, now: () => clock.now() },
-        onFile,
-        stamp
+    watchFiles:
+      options.machine?.watchFiles ??
+      ((onFile, stamp) =>
+        watchFileIntents(
+          { homeDirectory, statProbe, now: () => clock.now() },
+          onFile,
+          stamp
+        )),
+    // Spotlight's 30-day record (spotlight-prewarm.ts), read when the service says files may enter the pool.
+    prewarmFiles: (onFile) =>
+      prewarmRecentFiles(
+        {
+          clock,
+          homeDirectory,
+          tmpDirectories: [tmpdir()],
+          ...(options.machine?.mdfind ? { run: options.machine.mdfind } : {}),
+        },
+        onFile
       ),
     createSensor: (events, onFailure) =>
       new SensorProcess({
@@ -183,9 +236,19 @@ export function createMacProactivityService(options: MacProactivityOptions) {
         socketParent: options.socketParent ?? tmpdir(),
         events,
         onFailure,
+        ...(options.machine?.openSensorListener
+          ? { openListener: options.machine.openSensorListener }
+          : {}),
       }),
     createCardHost: (onEvent) =>
-      new FileCardHostBridge({ executablePath: options.cardHostPath, onEvent }),
+      new FileCardHostBridge({
+        executablePath: options.cardHostPath,
+        onEvent,
+        nowMono: () => clock.monotonicNowMs?.() ?? clock.now(),
+        ...(options.machine?.spawnCardHost
+          ? { spawnHost: options.machine.spawnCardHost }
+          : {}),
+      }),
     // Accessibility only: the helper's own trust prompt and the Accessibility pane, never the Computer Use
     // permission window (which also asks for Screen Recording).
     openAccessibilityPermission: async () => {
@@ -212,7 +275,6 @@ export function createMacProactivityService(options: MacProactivityOptions) {
     ...(options.governanceStatePath
       ? { governanceStore: jsonStateFile(options.governanceStatePath) }
       : {}),
-    collapseNotch: options.collapseNotch,
     publish: options.publish,
     ...(options.copyFileFallback ? { copyFileFallback: options.copyFileFallback } : {}),
     ...(options.appearance ? { appearance: options.appearance } : {}),

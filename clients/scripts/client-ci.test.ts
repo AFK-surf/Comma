@@ -4,6 +4,7 @@ import {
   appleCiChanged,
   clientBuildChanged,
   clientCiChanged,
+  clientCiOutputs,
   computerUseCiChanged,
   electronBuildChanged,
   electronCiChanged,
@@ -15,6 +16,23 @@ import {
 } from "./client-ci-lib.mjs";
 
 describe("client CI CLI", () => {
+  it("selects every check when the pull request file list is incomplete", () => {
+    expect(
+      clientCiOutputs(["docs/testing.md"], { all: true, pullRequest: true })
+    ).toEqual({
+      client: true,
+      apple: true,
+      android: true,
+      computer_use: true,
+      electron: true,
+      synch: true,
+      raycast: true,
+      storybook: true,
+      workflows: true,
+      website: true,
+    });
+  });
+
   it("selects client-owned and build-input changes", () => {
     expect(clientCiChanged(["docs/testing.md", "clients/packages/ui/index.ts"])).toBe(
       true

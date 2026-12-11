@@ -1,26 +1,11 @@
 # Dashboard end-to-end tests (Playwright)
 
-Browser end-to-end tests of the BridgeForTeams dashboard. They drive the real
-dashboard (the React app served by Phoenix) on port 4101.
-
-## How auth works here
-
-The suite uses a **guarded dev-login route**, `GET /dev/login?email=...`, which
-mints a real `BridgeForTeams.Auth.Sessions` session. The route returns 404 unless
-`:dev_login` is set. `config/runtime.exs` sets it only for non-prod when
-`config.json` has `bridge_for_teams.dashboard.dev_login=true`. It is **never**
-active in prod.
-
-This "e2e mode" also injects OIDC and Feishu SSO provider fakes, so tests run
-without a live IdP.
-
-**Salix stays real.** The same `mix run` boots `salix_web`, so this run needs
-Postgres **and** MinIO.
+Drive the real BridgeForTeams dashboard on port 4101 with a real Salix (Postgres and MinIO required).
+Auth uses the guarded `GET /dev/login?email=...`, which returns 404 unless `:dev_login` is set; `config/runtime.exs` sets it only for non-prod with `bridge_for_teams.dashboard.dev_login=true`, never in prod. This mode also injects OIDC and Feishu SSO fakes.
 
 ## Run locally
 
-From the umbrella root (`systems/`), with Postgres reachable at
-`127.0.0.1:5432` (user/pass `postgres`) and MinIO at `:19000`:
+From `systems/` with Postgres at `127.0.0.1:5432` (`postgres`/`postgres`) and MinIO at `:19000`:
 
 ```sh
 jq -n '{
@@ -70,26 +55,15 @@ npx playwright install chromium
 npx playwright test            # E2E_BASE_URL defaults to http://127.0.0.1:4101
 ```
 
-CI runs the same flow in the `dashboard-e2e` job of
-`.github/workflows/systems-ci.yml`.
+CI: the `dashboard-e2e` job in `.github/workflows/systems-ci.yml`.
 
 ## Meeting preparation preview
 
-This runs the production Dashboard with local provider fixtures and labeled sample meetings:
+From `systems/` after building assets and `pnpm --dir clients --filter @comma/bft build`; uses dedicated `*_meeting_preview` loopback databases on port 4411 and creates no schedules, model runs, or provider messages:
 
 ```sh
 MIX_ENV=test MEETING_PREVIEW_DB_PORT=<local-postgres-port> \
   mix run --no-start apps/bridge_for_teams_web/e2e/meeting_preparation_preview.exs
-```
-
-Run this command from `systems/` after you build the Dashboard assets and the React
-dashboard (`pnpm --dir clients --filter @comma/bft build`). It creates dedicated
-`*_meeting_preview` databases on loopback and serves port 4411. Open the printed
-login URL. The preview creates no schedules, model runs, or provider messages.
-Set `MEETING_PREVIEW_LOCALE=en` to run the history browser test:
-
-```sh
+# from this directory, with MEETING_PREVIEW_LOCALE=en:
 MEETING_PREVIEW_URL="<printed login URL>" npx playwright test tests/meeting-history-preview.spec.ts
 ```
-
-Run the browser command from this `e2e/` directory. Stop the process to stop the preview.

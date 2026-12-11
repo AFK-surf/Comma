@@ -22,18 +22,27 @@ pub struct ExtraBridge {
   mut channels_ws : String
   mut people_seen : Bool
   mut inbox_seen : Bool
+  // Whether the sidebar watches the current workspace's Requests page (signed in with a workspace: its waiting count
+  // and arrivals, SidebarChrome.tsx:799-801).
+  mut requests_watched : Bool
   mut ver : Int
   mut tasks_ver : Int
   mut page_seen : Int
-  // How many accepted requests' Tasks were opened (the core counts them).
+  // The last Requests change's result looked at (its id): an accepted request's Task opens once.
   mut accepted_seen : Int
   // The waiting request open in the Inbox ("" none): its card's models are read as it opens.
   mut request_seen : String
   mut prefs_given : Bool
+  // (the preferences' read at start told the model, for usage analytics' consent)
+  mut prefs_read_told : Bool
+  // (the start's read found none kept and no import: the import's record is looked for as it comes)
+  mut prefs_import_awaited : Bool
   // The Router's stored name last told the model (None: none told for this workspace).
   mut router_named : Option[String]
   // The Tasks asked to be archived, not yet told how it went.
   archiving : Array[String]
+  // The view the Requests change being sent comes from (`SettingsCmd::RequestFrom`; "" none).
+  mut origin : String
   // The account changes and the refused names already told (the core counts them).
   mut account_note_seen : Int
   mut name_failures_seen : Int
@@ -48,18 +57,24 @@ pub struct ExtraBridge {
 }
 
 pub fn ExtraBridge::new() -> ExtraBridge {
-  ExtraBridge::{ tab_seen: None, channels_shown: [], channels_ws: "", people_seen: false, inbox_seen: false, ver: -1, tasks_ver: -1, page_seen: 0, accepted_seen: 0, request_seen: "", prefs_given: false, router_named: None, archiving: [], account_note_seen: 0, name_failures_seen: 0, net: NetBridge::new(), team_admin: TeamSettingsBridge::new(), devices: DevicesBridge::new(), local_models: LocalModelsBridge::new() }
+  ExtraBridge::{ tab_seen: None, channels_shown: [], channels_ws: "", people_seen: false, inbox_seen: false, requests_watched: false, ver: -1, tasks_ver: -1, page_seen: 0, accepted_seen: 0, request_seen: "", prefs_given: false, prefs_read_told: false, prefs_import_awaited: false, router_named: None, archiving: [], origin: "", account_note_seen: 0, name_failures_seen: 0, net: NetBridge::new(), team_admin: TeamSettingsBridge::new(), devices: DevicesBridge::new(), local_models: LocalModelsBridge::new() }
 }
 
 // The account changed or signed out: what is shown is read again for the next one.
 fn ExtraBridge::forget(self : ExtraBridge) -> Unit {
-  self.tab_seen = None
+  // (Settings › Requests stays counted as a view of the Requests page, which outlives the account and the workspace;
+  // its Unwatch comes when it is left)
+  self.tab_seen = match self.tab_seen {
+    Some(t) if t.area() == "task_requests" => Some(t)
+    _ => None
+  }
   self.channels_shown = []
   self.channels_ws = ""
   self.people_seen = false
   self.inbox_seen = false
   self.request_seen = ""
-  self.accepted_seen = 0
+  // (`accepted_seen` stays: the results are the core's, their ids counted up across accounts and workspaces, so one
+  // taken before is never taken again)
   self.router_named = None
   self.ver = -1
   self.tasks_ver = -1
@@ -76,8 +91,20 @@ fn extra(c : comma_core::ExtraCmd) -> comma_core::CoreCmd {
 
 // A `SettingsCmd` of the pages as the core's command.
 fn Bridge::settings_effect(self : Bridge, c : comma_app_state::SettingsCmd) -> Unit {
-  let send = self.ports.dispatch
+  let dispatch = self.ports.dispatch
+  // (a change asked from one view goes as that view's: its `busy` and result are its own)
+  let send = fn(cmd : comma_core::CoreCmd) {
+    match cmd {
+      comma_core::CoreCmd::Extra(x) if self.extra.origin != "" => dispatch(extra(comma_core::ExtraCmd::RequestFrom(self.extra.origin, x)))
+      _ => dispatch(cmd)
+    }
+  }
   match c {
+    comma_app_state::SettingsCmd::RequestFrom(origin, inner) => {
+      self.extra.origin = origin
+      self.settings_effect(inner)
+      self.extra.origin = ""
+    }
     comma_app_state::SettingsCmd::OpenArea(a) => send(extra(comma_core::ExtraCmd::Open(a)))
     comma_app_state::SettingsCmd::RevokeSession(id) => send(extra(comma_core::ExtraCmd::RevokeSession(id)))
     comma_app_state::SettingsCmd::RevokeOtherSessions => send(extra(comma_core::ExtraCmd::RevokeOtherSessions))
@@ -102,7 +129,10 @@ fn Bridge::settings_effect(self : Bridge, c : comma_app_state::SettingsCmd) -> U
     // (the profile is told; the core keeps it for this device once the profile has it, as `saveLocale` does)
     comma_app_state::SettingsCmd::SetLanguage(l) => send(extra(comma_core::ExtraCmd::SaveProfileLocale(l)))
     comma_app_state::SettingsCmd::OpenBillingPortal => send(extra(comma_core::ExtraCmd::OpenBillingPortal))
-    comma_app_state::SettingsCmd::Checkout(p) => send(extra(comma_core::ExtraCmd::Checkout(p)))
+    comma_app_state::SettingsCmd::Checkout(p) => {
+      self.analytics_checkout(p)
+      send(extra(comma_core::ExtraCmd::Checkout(p)))
+    }
     comma_app_state::SettingsCmd::Redeem(code) => send(extra(comma_core::ExtraCmd::Redeem(code)))
     comma_app_state::SettingsCmd::CreateLabel(n, col, d) => send(extra(comma_core::ExtraCmd::CreateLabel(n, col, d)))
     comma_app_state::SettingsCmd::UpdateLabel(id, n, col, d) => send(extra(comma_core::ExtraCmd::UpdateLabel(id, n, col, d)))
@@ -149,7 +179,7 @@ fn Bridge::settings_effect(self : Bridge, c : comma_app_state::SettingsCmd) -> U
     comma_app_state::SettingsCmd::Block(u) => send(extra(comma_core::ExtraCmd::Block(u)))
     comma_app_state::SettingsCmd::Unblock(u) => send(extra(comma_core::ExtraCmd::Unblock(u)))
     comma_app_state::SettingsCmd::SendRequest(g, k, w) => send(extra(comma_core::ExtraCmd::SendRequest(g, k, w)))
-    comma_app_state::SettingsCmd::AcceptTaskRequest(id) => send(extra(comma_core::ExtraCmd::AcceptTaskRequest(id)))
+    comma_app_state::SettingsCmd::AcceptTaskRequest(id, title) => send(extra(comma_core::ExtraCmd::AcceptTaskRequest(id, title)))
     comma_app_state::SettingsCmd::DeclineTaskRequest(id, reason) => send(extra(comma_core::ExtraCmd::DeclineTaskRequest(id, reason)))
     comma_app_state::SettingsCmd::AcceptTaskRequestOn(id, place) =>
     send(extra(comma_core::ExtraCmd::AcceptTaskRequestOn(id, match place {
@@ -180,8 +210,19 @@ fn Bridge::settings_effect(self : Bridge, c : comma_app_state::SettingsCmd) -> U
     comma_app_state::SettingsCmd::NearbyForget => send(extra(comma_core::ExtraCmd::NearbyForget))
     comma_app_state::SettingsCmd::Unlink(id) => send(extra(comma_core::ExtraCmd::Unlink(id)))
     comma_app_state::SettingsCmd::SetOwnAuto(on) => send(extra(comma_core::ExtraCmd::SetOwnAuto(on)))
+    comma_app_state::SettingsCmd::RequestsWatch(prefer) => send(extra(comma_core::ExtraCmd::RequestsWatch(prefer)))
+    comma_app_state::SettingsCmd::RequestsUnwatch(prefer) => send(extra(comma_core::ExtraCmd::RequestsUnwatch(prefer)))
     comma_app_state::SettingsCmd::UnlinkCft(org) => send(extra(comma_core::ExtraCmd::UnlinkCft(org)))
-    comma_app_state::SettingsCmd::SetPref(k, v) => send(extra(comma_core::ExtraCmd::SetPref(k, v)))
+    comma_app_state::SettingsCmd::SetPref(k, v) => {
+      send(extra(comma_core::ExtraCmd::SetPref(k, v)))
+      // (usage analytics' choice where this device's preferences are not written in this run: it holds till the app
+      // quits, and the log says so)
+      if k == comma_app_state::usage_analytics_pref && self.ports.core.prefs_text() is None {
+        (self.analytics.log)("usage analytics: the choice holds in this run only: this device's preferences are not written in it")
+      }
+    }
+    // (the model turns Settings' toggle into the preference's write; kept the same way should it reach here)
+    comma_app_state::SettingsCmd::SetUsageAnalytics(on) => send(extra(comma_core::ExtraCmd::SetPref(comma_app_state::usage_analytics_pref, if on { "true" } else { "false" })))
     comma_app_state::SettingsCmd::SetCondensedEnabled(on) => send(extra(comma_core::ExtraCmd::SetCondensedEnabled(on)))
     comma_app_state::SettingsCmd::AddCondensed(t) => send(extra(comma_core::ExtraCmd::AddCondensed(t)))
     comma_app_state::SettingsCmd::ReplaceCondensed(id, t) => send(extra(comma_core::ExtraCmd::ReplaceCondensed(id, t)))
@@ -268,13 +309,24 @@ fn Bridge::extra_from_model(self : Bridge) -> Unit {
   let tab = m.settings.get()
   if tab != x.tab_seen {
     // (the category left stops what it alone reads, as a page's topic stops with its last watcher)
+    // (Settings › Requests is a view of the current workspace's Requests page: counted, not read again)
     match x.tab_seen {
-      Some(t) => if t.area() != "" { (self.ports.dispatch)(extra(comma_core::ExtraCmd::Close(t.area()))) }
+      Some(t) =>
+        if t.area() == "task_requests" {
+          (self.ports.dispatch)(extra(comma_core::ExtraCmd::RequestsUnwatch("")))
+        } else if t.area() != "" {
+          (self.ports.dispatch)(extra(comma_core::ExtraCmd::Close(t.area())))
+        }
       None => ()
     }
     x.tab_seen = tab
     match tab {
-      Some(t) => if t.area() != "" { (self.ports.dispatch)(extra(comma_core::ExtraCmd::Open(t.area()))) }
+      Some(t) =>
+        if t.area() == "task_requests" {
+          (self.ports.dispatch)(extra(comma_core::ExtraCmd::RequestsWatch("")))
+        } else if t.area() != "" {
+          (self.ports.dispatch)(extra(comma_core::ExtraCmd::Open(t.area())))
+        }
       None => ()
     }
   }
@@ -283,11 +335,16 @@ fn Bridge::extra_from_model(self : Bridge) -> Unit {
   self.team_admin_from_model(tab)
   self.devices_from_model(tab)
   self.local_models_from_model(tab)
+  let watched = m.route.get() != comma_app_state::Route::Login && m.ui.workspace_id.get() != ""
+  if watched != x.requests_watched {
+    x.requests_watched = watched
+    (self.ports.dispatch)(extra(if watched { comma_core::ExtraCmd::RequestsWatch("") } else { comma_core::ExtraCmd::RequestsUnwatch("") }))
+  }
   let people = m.route.get() == comma_app_state::Route::Place(comma_app_state::Nav::People)
   if people != x.people_seen {
     x.people_seen = people
     if people {
-      (self.ports.dispatch)(extra(comma_core::ExtraCmd::Open("people")))
+      (self.ports.dispatch)(extra(comma_core::ExtraCmd::Open("people_page")))
     }
   }
   let in_inbox = match m.route.get() {
@@ -297,7 +354,7 @@ fn Bridge::extra_from_model(self : Bridge) -> Unit {
   if in_inbox != x.inbox_seen {
     x.inbox_seen = in_inbox
     if in_inbox {
-      (self.ports.dispatch)(extra(comma_core::ExtraCmd::Open("incoming_requests")))
+      (self.ports.dispatch)(extra(comma_core::ExtraCmd::Open("inbox_page")))
     }
   }
   // (a request opened in the Inbox: the models its Task can run on are read, as the New task window reads them)
@@ -516,12 +573,16 @@ fn targets_of(ts : Array[comma_protocol::RequestTarget]) -> Array[comma_app_stat
   out
 }
 
-// (the Tasks together others host, their active people's User ids and active/invited member names)
+// (the Tasks together others host, their active people's User ids and member faces (active only for active rows,
+// active/invited for invitations, including named/email guests with empty User id))
 fn collabs_of(cs : Array[comma_protocol::PersonCollab]) -> Array[comma_app_state::CollabRow] {
   let person_label = fn(p : comma_protocol::RequestPerson) -> String {
     match p.name {
-      Some(n) if n != "" => n
-      _ => p.email.unwrap_or("")
+      Some(n) => {
+        let trimmed = n.trim(" \t\r\n").to_string()
+        if trimmed != "" { trimmed } else { p.email.unwrap_or("").trim(" \t\r\n").to_string() }
+      }
+      None => p.email.unwrap_or("").trim(" \t\r\n").to_string()
     }
   }
   let out : Array[comma_app_state::CollabRow] = []
@@ -530,11 +591,15 @@ fn collabs_of(cs : Array[comma_protocol::PersonCollab]) -> Array[comma_app_state
     let member_people : Array[(String, String, String)] = []
     for mm in c.members {
       let (who, st) = mm
-      if st == "active" {
+      if st == "active" && who.id != "" {
         members.push(who.id)
       }
-      if st == "active" || st == "invited" {
-        member_people.push((who.id, person_label(who), who.avatar_id.unwrap_or("")))
+      let include_person = if c.status == "invited" { st == "active" || st == "invited" } else { st == "active" }
+      if include_person {
+        let lbl = person_label(who)
+        if who.id != "" || lbl != "" {
+          member_people.push((who.id, lbl, who.avatar_id.unwrap_or("")))
+        }
       }
     }
     let (host, host_name, host_avatar) = match c.host {
@@ -751,17 +816,34 @@ pub fn settings_feed_of(v : comma_core::ExtraView, tasks~ : Array[comma_protocol
       }
     },
     voice_failed: v.voice_error,
-    people: match v.contacts {
-      Some(cs) => {
-        let out : Array[comma_app_state::PersonRow] = []
-        for c in cs {
-          out.push(comma_app_state::PersonRow::{ id: c.id, name: c.name, email: c.email, sends: c.sends, receives: c.receives.unwrap_or(""), blocked: c.blocked, avatar: person_avatar_of(c) })
+    people: people_rows_of(v.contacts),
+    requests_pages: {
+      let out : Array[(String, comma_app_state::RequestsPageView)] = []
+      for p in v.requests_pages {
+        out.push((p.0, comma_app_state::RequestsPageView::{ workspace: p.1.workspace, people: people_rows_of(p.1.people) }))
+      }
+      out
+    },
+    people_failed: v.people_error.unwrap_or(""),
+    grants: match v.grants {
+      Some(gs) => {
+        let out : Array[comma_app_state::GrantRow] = []
+        for g in gs {
+          out.push(comma_app_state::GrantRow::{
+            id: g.id,
+            person: match g.grantee { Some(p) => p.id; None => "" },
+            name: person_name_of(g.grantee),
+            invited: g.invited,
+            invite_url: g.invite_url,
+            invite_expires_ms: match g.invite_expires_at { Some(at) => (at * 1000.0).to_int64(); None => 0L },
+            auto: g.auto,
+            daily_limit: g.daily_limit,
+          })
         }
         Some(out)
       }
       None => None
     },
-    people_failed: v.people_error.unwrap_or(""),
     targets: targets_of(v.targets),
     collabs: match v.collabs {
       Some(cs) => Some(collabs_of(cs))
@@ -886,11 +968,15 @@ pub fn settings_feed_of(v : comma_core::ExtraView, tasks~ : Array[comma_protocol
           ready: if kind == "invite" { v.invite_preview.is_some() } else { v.link_preview.is_some() },
           accepted,
           // (useTaskRequestsCategory.tsx: the inviter is the owner's name, else the workspace's)
-          inviter: match v.invite_preview { Some(p) => if p.owner_name != "" { p.owner_name } else { p.workspace_name }; None => "" },
+          // (useTaskRequestsCategory.tsx: the inviter is the owner's name or email (`personName`), else the workspace's)
+          inviter: match v.invite_preview { Some(p) => if p.owner_name != "" { p.owner_name } else if p.owner_email != "" { p.owner_email } else { p.workspace_name }; None => "" },
           workspace: match v.invite_preview { Some(p) => p.workspace_name; None => "" },
           own: match v.invite_preview { Some(p) => p.own; None => false },
           provider: match v.link_preview { Some((pr, _)) => pr; None => "" },
           account: match v.link_preview { Some((_, n)) => n; None => "" },
+          back: match v.invite_preview { Some(p) => match p.back { Some((_, name, auto)) => Some((name, auto)); None => None }; None => None },
+          reciprocal: v.entered_reciprocal,
+          read: v.entered_read,
         })
       None => None
     },
@@ -935,6 +1021,14 @@ pub fn settings_feed_of(v : comma_core::ExtraView, tasks~ : Array[comma_protocol
     busy: v.busy,
     quota_busy: v.quota_busy,
     failed: v.failed,
+    request_busy_origins: v.request_busy_origins,
+    request_results: {
+      let out : Array[comma_app_state::RequestResultRow] = []
+      for r in v.request_results {
+        out.push(comma_app_state::RequestResultRow::{ id: r.id, place: r.place, key: r.key, failed: r.failed.unwrap_or(""), origins: r.origins, invite: r.invite })
+      }
+      out
+    },
     quota_results: {
       let out : Array[comma_app_state::ProfileResultRow] = []
       for pr in v.quota_results {
@@ -967,6 +1061,7 @@ fn Bridge::extra_from_core(self : Bridge) -> Unit {
     x.prefs_given = true
     self.model_do(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::PrefsLoaded(v.prefs)))
   }
+
   self.account_told(v)
   // (the Router's name as the agent models read it: a failed read leaves the one shown)
   match v.models {
@@ -998,22 +1093,26 @@ fn Bridge::extra_from_core(self : Bridge) -> Unit {
     Some((n, url)) =>
       if n > x.page_seen {
         x.page_seen = n
-        (self.ports.open_url)(url)
+        // (a checkout's session that the host refused to open at once: useUsageBillingCategory.tsx:206-228's
+        // open_failed step)
+        if !self.open_page(url) && v.page_plan != "" {
+          self.analytics_checkout_open_failed(v.page_plan)
+        }
       }
     None => ()
   }
   // (a request accepted here became a Task: the Tasks are read again and the Task opens where the request was shown,
   // TaskRequestInbox.tsx `accepted`)
-  if v.accepted_count != x.accepted_seen {
-    let newer = v.accepted_count > x.accepted_seen
-    x.accepted_seen = v.accepted_count
-    match v.accepted_task {
-      Some((request, _group, task)) =>
-        if newer {
+  for r in v.request_results {
+    if r.id > x.accepted_seen {
+      x.accepted_seen = r.id
+      match r.accepted {
+        Some((request, _group, task)) => {
           (self.ports.dispatch)(comma_core::CoreCmd::RefreshTasks)
           self.model_do(comma_app_state::AppAction::InboxRequestAccepted(request, task))
         }
-      None => ()
+        None => ()
+      }
     }
   }
 }
@@ -1144,6 +1243,8 @@ pub struct DemoExtra {
   // The subscription's renewal cancelled; the avatar's revision ("" none).
   mut renewal_off : Bool
   mut avatar : String
+  // The account's language as last saved (`PATCH /me/profile`'s `locale`).
+  mut locale : String
 }
 
 pub fn DemoExtra::new() -> DemoExtra {
@@ -1169,6 +1270,7 @@ pub fn DemoExtra::new() -> DemoExtra {
     next: 0,
     renewal_off: false,
     avatar: "",
+    locale: "en",
   }
 }
 
@@ -1262,12 +1364,16 @@ pub fn DemoExtra::settle(self : DemoExtra, h : comma_core::FakeHost, g : String,
   answer("POST", "/v1/comma/me/email-change", "{\"user\":{\"id\":\"u_demo\",\"email\":\"lin.new@example.com\"}}")
   answer("POST", "/v1/comma/me/account-deletion", "{\"deleted\":true}")
   // Profile: the name saved; a picture sent becomes the avatar.
-  let profile = fn() { "{\"id\":\"u_demo\",\"email\":\"lin@example.com\",\"name\":" + js(self.name) + (if self.avatar == "" { "" } else { ",\"avatar_id\":" + js(self.avatar) }) + ",\"locale\":\"en\"}" }
+  let profile = fn() { "{\"id\":\"u_demo\",\"email\":\"lin@example.com\",\"name\":" + js(self.name) + (if self.avatar == "" { "" } else { ",\"avatar_id\":" + js(self.avatar) }) + ",\"locale\":" + js(self.locale) + "}" }
   match h.find("PATCH", "/v1/comma/me/profile") {
     Some(r) => {
       let n = body_str(r.req.body.unwrap_or(""), "name")
       if n != "" {
         self.name = n
+      }
+      let l = body_str(r.req.body.unwrap_or(""), "locale")
+      if l != "" {
+        self.locale = l
       }
       answer("PATCH", "/v1/comma/me/profile", profile())
     }
@@ -1484,6 +1590,14 @@ pub fn DemoExtra::settle(self : DemoExtra, h : comma_core::FakeHost, g : String,
     None => ()
   }
   answer("GET", "/v1/comma/task-request-targets?", "{\"data\":[{\"grant_id\":\"gt-mia\",\"workspace\":{\"id\":\"ws_mia\",\"name\":\"Mia's Workspace\",\"owner\":{\"id\":\"u_mia\",\"name\":\"Mia\",\"email\":\"mia@example.com\"}},\"mode\":\"review\",\"daily_limit\":20,\"pending_limit\":5,\"sent_today\":0,\"pending\":0}]}")
+  // (the rest of a Requests page's read: no linked chat account, requests reviewed, no Comma for Teams link, nobody
+  // blocked, no Swarm request or target)
+  answer("GET", "/v1/comma/provider-links", "{\"data\":[]}")
+  answer("GET", ws + "/task-request-own", "{\"mode\":\"review\"}")
+  answer("GET", "/v1/comma/me/cft-personal-links", "{\"links\":[]}")
+  answer("GET", ws + "/task-request-blocks", "{\"data\":[]}")
+  answer("GET", ws + "/swarm-requests", "{\"data\":[],\"next_cursor\":null}")
+  answer("GET", ws + "/cft-swarm-targets", "{\"data\":[]}")
   answer("POST", "/v1/comma/task-request-targets/", "{\"id\":\"rq_demo\",\"workspace\":null,\"title\":\"\",\"content\":\"\",\"status\":\"pending\",\"decline_reason\":null}")
   moved[0]
 }
@@ -1523,4 +1637,61 @@ fn upper_ascii(s : String) -> String {
     b.write_byte((if c >= 0x61 && c <= 0x7A { c - 32 } else { c }).to_byte())
   }
   b.to_string()
+}
+
+// (People's rows of a page's people, each avatar as a media key)
+fn people_rows_of(cs : Option[Array[comma_protocol::Contact]]) -> Option[Array[comma_app_state::PersonRow]] {
+  match cs {
+    Some(list) => {
+      let out : Array[comma_app_state::PersonRow] = []
+      for c in list {
+        out.push(comma_app_state::PersonRow::{ id: c.id, name: c.name, email: c.email, sends: c.sends, receives: c.receives.unwrap_or(""), blocked: c.blocked, avatar: person_avatar_of(c) })
+      }
+      Some(out)
+    }
+    None => None
+  }
+}
+
+// (usage analytics' consent, signed in or not: what the start's read said of it, told the model once the core has
+// started. The import of the old app's settings is merged in the same start (comma_core `legacy_settings`), so its
+// record is there at this read or not this launch at all)
+fn Bridge::analytics_prefs_from_core(self : Bridge) -> Unit {
+  if self.extra.prefs_read_told {
+    // (waiting on the old app's settings' import, whose record is published once its batch was kept: read again as it
+    // comes, two lookups a sync while waiting)
+    if self.extra.prefs_import_awaited {
+      let core = self.ports.core
+      let key = comma_app_state::usage_analytics_pref
+      if core.device_pref(comma_app_state::legacy_settings_done_pref) is Some(_) || core.device_pref(key) is Some(_) {
+        self.extra.prefs_import_awaited = false
+        self.model_do(comma_app_state::AppAction::AnalyticsImported(analytics_read_of(core)))
+      }
+    }
+    return
+  }
+  let core = self.ports.core
+  if !core.started() {
+    return
+  }
+  self.extra.prefs_read_told = true
+  let read = analytics_read_of(core)
+  self.extra.prefs_import_awaited = read == comma_app_state::AnalyticsRead::ReadAbsent(false)
+  self.model_do(comma_app_state::AppAction::AnalyticsPrefsRead(read))
+}
+
+// (what the core read of usage analytics' consent: what cannot be known is never none kept, comma_core
+// `device_pref_unreadable`)
+fn analytics_read_of(core : comma_core::Core) -> comma_app_state::AnalyticsRead {
+  let key = comma_app_state::usage_analytics_pref
+  if core.device_pref_unreadable(key) {
+    comma_app_state::AnalyticsRead::ReadUnreadable
+  } else {
+    match core.device_pref(key) {
+      Some("true") => comma_app_state::AnalyticsRead::ReadValue(true)
+      Some("false") => comma_app_state::AnalyticsRead::ReadValue(false)
+      Some(_) => comma_app_state::AnalyticsRead::ReadUnreadable
+      None => comma_app_state::AnalyticsRead::ReadAbsent(core.device_pref(comma_app_state::legacy_settings_done_pref) is Some(_))
+    }
+  }
 }

@@ -85,7 +85,23 @@ defmodule SalixIM.LarkMessageRecordTest do
   end
 
   setup do
-    Repo.query!("TRUNCATE lark_mirror_containers")
+    Repo.query!("DELETE FROM lark_mirror_containers")
+    SystemsRuntime.Test.put_env(:salix_store, :s3_backend, SalixStore.S3.Fake)
+
+    if SystemsRuntime.Proc.whereis(SalixStore.S3.Fake),
+      do: SalixStore.S3.Fake.reset(),
+      else: start_supervised!(SalixStore.S3.Fake)
+
+    tenant_id = SalixStore.Ids.new_tenant_id()
+    group_id = SalixStore.Ids.new_group_id(tenant_id)
+
+    {:ok, _} =
+      SalixStore.CasRecord.create(SalixStore.Keys.ctl_group(group_id), %{
+        "group_id" => group_id,
+        "tenant_id" => tenant_id,
+        "name" => "Lark Mirror Swarm",
+        "router_conversation_id" => "cnv1_router_" <> group_id
+      })
 
     # The runner works only while the record has a storage adapter.
     previous = SystemsRuntime.get_env(:salix_im, :lark_message_record_mod)
@@ -97,7 +113,7 @@ defmodule SalixIM.LarkMessageRecordTest do
         else: SystemsRuntime.delete_env(:salix_im, :lark_message_record_mod)
     end)
 
-    :ok
+    {:ok, connect: Map.put(@connect, "group_id", group_id)}
   end
 
   describe "Row" do
@@ -167,7 +183,9 @@ defmodule SalixIM.LarkMessageRecordTest do
   end
 
   describe "Backfill" do
-    test "walks chats and their threads newest first and commits only landed pages" do
+    test "walks chats and their threads newest first and commits only landed pages", %{
+      connect: connect
+    } do
       {:ok, _} = Writer.start()
 
       {:ok, _} =
@@ -189,10 +207,10 @@ defmodule SalixIM.LarkMessageRecordTest do
           }
         })
 
-      assert {:ok, :more} = Backfill.run_pass(@connect, reader: Reader, writer: Writer)
+      assert {:ok, :more} = Backfill.run_pass(connect, reader: Reader, writer: Writer)
       assert {:ok, {:incomplete, nil}} = LarkMirrorBackfillLedger.coverage(@scope, nil, 0)
 
-      assert {:ok, :idle} = Backfill.run_pass(@connect, reader: Reader, writer: Writer)
+      assert {:ok, :idle} = Backfill.run_pass(connect, reader: Reader, writer: Writer)
       assert {:ok, :complete} = LarkMirrorBackfillLedger.coverage(@scope, "oc_chat", 0)
 
       assert Enum.map(Writer.rows(), & &1["message_id"]) == ~w(om_2 om_1 om_r om_0)
@@ -206,7 +224,7 @@ defmodule SalixIM.LarkMessageRecordTest do
              ] = Reader.calls()
     end
 
-    test "a listing of chats longer than one pass goes on in the next pass" do
+    test "a listing of chats longer than one pass goes on in the next pass", %{connect: connect} do
       {:ok, _} = Writer.start()
       empty = [{:ok, %{"items" => [], "has_more" => false}}]
 
@@ -226,14 +244,14 @@ defmodule SalixIM.LarkMessageRecordTest do
       # The first pass lists one page of chats and walks what it found. The
       # second page is still to list: the pass is not idle, and neither the
       # app nor the unlisted chat is covered.
-      assert {:ok, :more} = Backfill.run_pass(@connect, opts)
+      assert {:ok, :more} = Backfill.run_pass(connect, opts)
       assert {:ok, {:unfinished, "c2"}} = LarkMirrorBackfillLedger.discovery(@scope)
       assert {:ok, :complete} = LarkMirrorBackfillLedger.coverage(@scope, "oc_one", 0)
       assert {:ok, {:incomplete, nil}} = LarkMirrorBackfillLedger.coverage(@scope, nil, 0)
       assert {:ok, :not_synced} = LarkMirrorBackfillLedger.coverage(@scope, "oc_two", 0)
 
       # The second pass goes on from the second page, not from the first.
-      assert {:ok, :idle} = Backfill.run_pass(@connect, opts)
+      assert {:ok, :idle} = Backfill.run_pass(connect, opts)
       assert [{:chats, nil}, {:messages, _, _, _}, {:chats, "c2"} | _walk] = Reader.calls()
       assert {:ok, :finished} = LarkMirrorBackfillLedger.discovery(@scope)
       assert {:ok, :complete} = LarkMirrorBackfillLedger.coverage(@scope, nil, 0)
@@ -241,13 +259,15 @@ defmodule SalixIM.LarkMessageRecordTest do
 
       # A later listing looks for new chats from the first page again, and the
       # app stays covered while it runs.
-      assert {:ok, :more} = Backfill.run_pass(@connect, opts)
+      assert {:ok, :more} = Backfill.run_pass(connect, opts)
       assert {:chats, nil} = Enum.at(Reader.calls(), -1)
       assert {:ok, {:unfinished, "c2"}} = LarkMirrorBackfillLedger.discovery(@scope)
       assert {:ok, :complete} = LarkMirrorBackfillLedger.coverage(@scope, nil, 0)
     end
 
-    test "a page the record did not take is not committed and is walked again" do
+    test "a page the record did not take is not committed and is walked again", %{
+      connect: connect
+    } do
       {:ok, _} = Writer.start([{:error, :clickhouse_down}])
 
       {:ok, _} =
@@ -261,16 +281,16 @@ defmodule SalixIM.LarkMessageRecordTest do
         })
 
       assert {:error, :clickhouse_down} =
-               Backfill.run_pass(@connect, reader: Reader, writer: Writer)
+               Backfill.run_pass(connect, reader: Reader, writer: Writer)
 
       assert {:ok, {:incomplete, nil}} = LarkMirrorBackfillLedger.coverage(@scope, nil, 0)
 
-      assert {:ok, :idle} = Backfill.run_pass(@connect, reader: Reader, writer: Writer)
+      assert {:ok, :idle} = Backfill.run_pass(connect, reader: Reader, writer: Writer)
       assert [%{"message_id" => "om_1"}] = Writer.rows()
       assert {:ok, :complete} = LarkMirrorBackfillLedger.coverage(@scope, nil, 0)
     end
 
-    test "a page Lark refused makes the pass a retry and keeps the watermark" do
+    test "a page Lark refused makes the pass a retry and keeps the watermark", %{connect: connect} do
       {:ok, _} = Writer.start()
 
       {:ok, _} =
@@ -294,13 +314,13 @@ defmodule SalixIM.LarkMessageRecordTest do
           }
         })
 
-      assert {:ok, :more} = Backfill.run_pass(@connect, reader: Reader, writer: Writer)
-      assert {:ok, :retry} = Backfill.run_pass(@connect, reader: Reader, writer: Writer)
+      assert {:ok, :more} = Backfill.run_pass(connect, reader: Reader, writer: Writer)
+      assert {:ok, :retry} = Backfill.run_pass(connect, reader: Reader, writer: Writer)
 
       assert {:ok, {:incomplete, 2_000_000}} =
                LarkMirrorBackfillLedger.coverage(@scope, "oc_chat", 0)
 
-      assert {:ok, :idle} = Backfill.run_pass(@connect, reader: Reader, writer: Writer)
+      assert {:ok, :idle} = Backfill.run_pass(connect, reader: Reader, writer: Writer)
       assert Enum.map(Writer.rows(), & &1["message_id"]) == ~w(om_2 om_1)
     end
   end
@@ -308,13 +328,15 @@ defmodule SalixIM.LarkMessageRecordTest do
   describe "BackfillRunner" do
     @installation %{"connect_id" => "lark-1", "tenant_id" => "tenant-a", "group_id" => "g1"}
 
-    test "a due installation is walked as its connect and put off when it is done" do
+    test "a due installation is walked as its connect and put off when it is done", %{
+      connect: connect
+    } do
       {:ok, _} = Writer.start()
 
       {:ok, _} =
         Connects.start(%{
           "lark-1" =>
-            Map.merge(@connect, %{"status" => "connected", "app_secret" => "lark-app-secret"})
+            Map.merge(connect, %{"status" => "connected", "app_secret" => "lark-app-secret"})
         })
 
       {:ok, _} =

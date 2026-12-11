@@ -44,6 +44,21 @@ defmodule BridgeForTeams.Schema.Project do
     # (`"auto_reply"`). Only a lead or an Organization owner changes them.
     field :cross_swarm_ask_enabled, :boolean, default: false
     field :cross_swarm_ask_reply_mode, :string, default: "lead_approval"
+    # The AI colleague profile (`BridgeForTeams.Operators`): set when the
+    # Swarm is hired or upgraded as an Operator, nil on every other Swarm.
+    # `operator_role_template` non-nil marks an Operator. The probation end is
+    # nil once the lead confirms it, or when it was hired with no probation.
+    field :operator_role_template, :string
+    field :operator_charter, :string
+    field :operator_probation_days, :integer
+    field :operator_probation_ends_at, :utc_datetime_usec
+    belongs_to :operator_lead_user, BridgeForTeams.Schema.User
+    # When Day 1 started (after the first ready chat connect); nil until
+    # then. It is the start of Day 1, not a delivered message.
+    field :operator_greeted_at, :utc_datetime_usec
+    # When the Operator was paused; nil while it works. Its schedules
+    # follow it.
+    field :operator_paused_at, :utc_datetime_usec
 
     belongs_to :org, BridgeForTeams.Schema.Organization
     belongs_to :department, BridgeForTeams.Schema.Department
@@ -126,6 +141,38 @@ defmodule BridgeForTeams.Schema.Project do
   @spec department_changeset(t(), Ecto.UUID.t() | nil) :: Ecto.Changeset.t()
   def department_changeset(%__MODULE__{} = project, department_id) do
     project |> change() |> put_department(department_id)
+  end
+
+  @operator_fields [
+    :operator_role_template,
+    :operator_charter,
+    :operator_probation_days,
+    :operator_probation_ends_at,
+    :operator_lead_user_id
+  ]
+
+  @doc """
+  Changeset for the AI colleague profile (`BridgeForTeams.Operators`), which
+  validates the values. `nil` leaves the changeset unchanged.
+  """
+  @spec put_operator(Ecto.Changeset.t(), map() | nil) :: Ecto.Changeset.t()
+  def put_operator(%Ecto.Changeset{} = changeset, nil), do: changeset
+
+  def put_operator(%Ecto.Changeset{} = changeset, attrs) when is_map(attrs) do
+    changeset
+    |> cast(attrs, @operator_fields)
+    # The lead goes nil when their account is deleted; the Swarm stays
+    # changeable until an admin names a new one.
+    |> validate_required([:operator_role_template, :operator_charter, :operator_probation_days])
+    |> validate_inclusion(:operator_role_template, BridgeForTeams.Operators.role_templates())
+    |> validate_length(:operator_charter, min: 1, max: 16_384, count: :bytes)
+    |> validate_number(:operator_probation_days,
+      greater_than_or_equal_to: 0,
+      less_than_or_equal_to: 90
+    )
+    |> check_constraint(:operator_role_template, name: :projects_operator_role_template_valid)
+    |> check_constraint(:operator_probation_days, name: :projects_operator_probation_days_valid)
+    |> foreign_key_constraint(:operator_lead_user_id)
   end
 
   @doc "Changeset for CMFT execution mode and configuration on a Project."

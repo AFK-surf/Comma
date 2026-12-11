@@ -49,12 +49,16 @@ defmodule SalixAnalytics.SlackMessageSearchTest do
 
         text ->
           if text == "held-query" do
+            owner_ref = SystemsRuntime.Proc.monitor(owner)
             SystemsRuntime.Proc.send(owner, {:embedding_request, SystemsRuntime.Proc.self()})
 
             SystemsRuntime.Proc.receive do
-              :complete_embedding -> :ok
-            after
-              2000 -> raise("test did not release embedding response")
+              :complete_embedding ->
+                SystemsRuntime.Proc.demonitor(owner_ref, [:flush])
+                :ok
+
+              {:DOWN, ^owner_ref, :process, ^owner, _} ->
+                :ok
             end
           end
 
@@ -153,9 +157,18 @@ defmodule SalixAnalytics.SlackMessageSearchTest do
   end
 
   setup do
-    Repo.query!(
-      "TRUNCATE slack_semantic.search_windows, slack_semantic.search_components, slack_semantic.search_sources, slack_semantic.search_files, slack_semantic.search_connects, slack_semantic.search_channels, slack_semantic.search_cursors"
-    )
+    Repo.query!("""
+    DO $$
+    BEGIN
+      DELETE FROM slack_semantic.search_windows;
+      DELETE FROM slack_semantic.search_components;
+      DELETE FROM slack_semantic.search_sources;
+      DELETE FROM slack_semantic.search_files;
+      DELETE FROM slack_semantic.search_connects;
+      DELETE FROM slack_semantic.search_channels;
+      DELETE FROM slack_semantic.search_cursors;
+    END $$;
+    """)
 
     if is_nil(SystemsRuntime.Proc.whereis(SalixStore.S3.Fake)),
       do: start_supervised!(SalixStore.S3.Fake)
@@ -183,7 +196,10 @@ defmodule SalixAnalytics.SlackMessageSearchTest do
     server =
       start_supervised!(
         {Bandit,
-         plug: {Encoder, {calls, SystemsRuntime.Proc.self()}}, ip: {127, 0, 0, 1}, port: 0}
+         plug: {Encoder, {calls, SystemsRuntime.Proc.self()}},
+         ip: {127, 0, 0, 1},
+         port: 0,
+         thousand_island_options: [num_acceptors: 2]}
       )
 
     {:ok, {_, port}} = ThousandIsland.listener_info(server)
@@ -735,7 +751,7 @@ defmodule SalixAnalytics.SlackMessageSearchTest do
     assert {:error, message} = search(ctx, %{"query" => "timeout", "mode" => "keyword"})
     assert message =~ "timed out"
     assert SystemsClock.monotonic_time(:millisecond) - started == 10_000
-    assert_receive {:search_waiting, worker}
+    assert_received {:search_waiting, worker}
     refute SystemsRuntime.Proc.alive?(worker)
   end
 
@@ -752,7 +768,7 @@ defmodule SalixAnalytics.SlackMessageSearchTest do
         "event" => %{"type" => "file_change", "file_id" => "FREFRESH"}
       })
 
-    Repo.query!("TRUNCATE slack_semantic.oban_jobs")
+    Repo.query!("DELETE FROM slack_semantic.oban_jobs")
 
     opts =
       SalixAnalytics.SlackSemanticQueue.oban_options()

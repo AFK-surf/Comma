@@ -301,4 +301,137 @@ defmodule SalixAgent.ProactiveHandoffGuardTest do
     refute refused?(done, multi_both)
     refute refused?(question_card_blocked, multi_both)
   end
+
+  test "stays active when prior-turn compaction precedes the new handoff message and guards multi-call/premature sends" do
+    # Reproduces real post-compaction session state: prior turn ack=10, trailing
+    # no_wake runtime message compacted at id=11 (compacted_through=11 > ack=10),
+    # and the new proactive handoff enters uncompacted at id=12.
+    handoff_12 =
+      Map.merge(@handoff, %{
+        "source_message_id" => "handoff-12",
+        "conversation_id" => "home-1",
+        "proactive_handoff_key" => "k12",
+        "proactive_handoff_generation" => 1
+      })
+
+    msg_12 = %{
+      id: 12,
+      role: "user",
+      source_message_id: "handoff-12",
+      trusted_origin: handoff_12
+    }
+
+    post_compaction =
+      InternalSession.open(%{
+        InternalSession.export(InternalSession.new("agent", @session_id))
+        | messages: [msg_12],
+          last_ack_message_id: 10,
+          compacted_through: 11,
+          next_message_id: 13
+      })
+
+    done = end_turn(%{"outcome" => "done", "no_reply" => true})
+    assert refused?(done, post_compaction)
+
+    # Once compaction reaches the handoff message itself (id=12), guard fails open.
+    compacted_handoff =
+      InternalSession.open(%{
+        InternalSession.export(InternalSession.new("agent", @session_id))
+        | messages: [msg_12],
+          last_ack_message_id: 10,
+          compacted_through: 12,
+          next_message_id: 13
+      })
+
+    refute refused?(done, compacted_handoff)
+
+    # Multi-call batch containing end_turn without proactive.act refuses end_turn.
+    multi_end =
+      {:assistant, "",
+       [
+         %{id: "r1", name: "call", args: %{"tool" => "proactive.state", "params" => %{}}},
+         %{id: "e1", name: "end_turn", args: %{"outcome" => "done", "no_reply" => true}}
+       ]}
+
+    {:assistant, "", [read_call, refused_end]} =
+      ProactiveHandoffGuard.guard(multi_end, post_compaction, "router")
+
+    assert read_call[:guidance_reason] == nil
+    assert refused_end[:guidance_reason] == "unrecorded_proactive_handoff"
+
+    # Premature direct Home or personal IM send before proactive.act is refused.
+    direct_home_send =
+      {:assistant, "",
+       [
+         %{
+           id: "s1",
+           name: "call",
+           args: %{
+             "tool" => "im_api.internal.send_message",
+             "params" => %{"connect_id" => "internal", "conversation_id" => "home-1"}
+           }
+         }
+       ]}
+
+    {:assistant, "", [refused_home]} =
+      ProactiveHandoffGuard.guard(direct_home_send, post_compaction, "router")
+
+    assert refused_home[:guidance_reason] == "unrecorded_proactive_handoff"
+    assert [%{name: "call"}] = ProactiveHandoffGuard.model_calls([refused_home])
+
+    direct_tg_send =
+      {:assistant, "",
+       [
+         %{
+           id: "s2",
+           name: "call",
+           args: %{
+             "tool" => "im_api.telegram.send_message",
+             "params" => %{"connect_id" => "tg1", "chat_id" => "1", "text" => "hi"}
+           }
+         }
+       ]}
+
+    {:assistant, "", [refused_tg]} =
+      ProactiveHandoffGuard.guard(direct_tg_send, post_compaction, "router")
+
+    assert refused_tg[:guidance_reason] == "unrecorded_proactive_handoff"
+
+    # Guard stays active during visible-reply repair (e.g., after a Turn-1 refusal or model-only tool failure).
+    {:assistant, "", [repair_refused_done]} =
+      ProactiveHandoffGuard.guard(done, post_compaction, "router", {:repair_required, 0})
+
+    assert repair_refused_done[:guidance_reason] == "unrecorded_proactive_handoff"
+
+    {:assistant, "", [repair_refused_send]} =
+      ProactiveHandoffGuard.guard(
+        direct_home_send,
+        post_compaction,
+        "router",
+        {:repair_required, 0}
+      )
+
+    assert repair_refused_send[:guidance_reason] == "unrecorded_proactive_handoff"
+
+    # A batch that calls proactive.act(notify) alongside send passes unchanged.
+    with_act =
+      {:assistant, "",
+       [
+         %{
+           id: "a1",
+           name: "call",
+           args: %{"tool" => "proactive.act", "params" => %{"action" => "notify", "key" => "k12"}}
+         },
+         %{
+           id: "s3",
+           name: "call",
+           args: %{
+             "tool" => "im_api.internal.send_message",
+             "params" => %{"connect_id" => "internal", "conversation_id" => "home-1"}
+           }
+         }
+       ]}
+
+    assert ^with_act = ProactiveHandoffGuard.guard(with_act, post_compaction, "router")
+  end
 end

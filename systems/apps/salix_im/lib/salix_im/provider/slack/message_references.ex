@@ -3,7 +3,7 @@ defmodule SalixIM.Provider.Slack.MessageReferences do
 
   alias SalixIM.Provider.Slack.TaskCards
   alias SalixIM.Provider.Util
-  alias SalixIM.Triage.CanonicalJSON
+  alias SalixIM.CanonicalJSON
 
   @max_references 3
   @max_nodes 64

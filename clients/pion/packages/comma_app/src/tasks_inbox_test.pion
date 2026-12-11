@@ -54,6 +54,8 @@ test "Tasks journey: Board/List toggle, reactive filter & live TasksLoaded, dire
   m.act(comma_app_state::AppAction::OpenNewTask)
   t.run_for(250.0)
   debug_assert(shows(t, msg("station_task_new")), "New Task dialog opens")
+  let message_focused = match t.focused() { Some(s) => s.role == view::Role::TextField && s.label == msg("station_task_first_message"); None => false }
+  debug_assert(message_focused, "the message has the keyboard as the dialog opens: " + t.focus_said())
   t.click(view::Role::Button, label=msg("station_task_create"))
   t.run_for(150.0)
   let mut started_count = 0

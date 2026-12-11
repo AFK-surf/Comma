@@ -75,7 +75,12 @@ defmodule SalixMedia.ImageGen do
     url = String.trim_trailing(provider.base_url, "/") <> path
 
     with {:ok, resp} <-
-           HTTP.post(url, body, provider: provider, auth: :bearer, transport: opts[:transport]) do
+           HTTP.post(
+             url,
+             body,
+             [provider: provider, auth: :bearer, transport: opts[:transport]] ++
+               Keyword.take(opts, [:retry, :redirect, :receive_timeout, :max_response_bytes])
+           ) do
       format = if is_map(resp), do: resp["output_format"], else: nil
       parse_openai(resp, format || Keyword.get(opts, :format, "jpeg"))
     end
@@ -111,7 +116,13 @@ defmodule SalixMedia.ImageGen do
       String.trim_trailing(provider.base_url, "/") <>
         "/models/" <> provider.model <> ":generateContent"
 
-    with {:ok, resp} <- HTTP.post(url, body, provider: provider, auth: :x_goog_api_key) do
+    with {:ok, resp} <-
+           HTTP.post(
+             url,
+             body,
+             [provider: provider, auth: :x_goog_api_key] ++
+               Keyword.take(opts, [:retry, :redirect, :receive_timeout, :max_response_bytes])
+           ) do
       parse_gemini(resp)
     end
   end

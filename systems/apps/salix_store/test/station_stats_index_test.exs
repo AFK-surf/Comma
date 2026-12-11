@@ -14,9 +14,14 @@ defmodule SalixStore.StationStatsIndexTest do
   @group "grp_stats_index"
 
   setup do
-    SalixStore.Repo.query!(
-      "TRUNCATE salix_stations, salix_station_stats_index, salix_stillfail_stations"
-    )
+    SalixStore.Repo.query!("""
+    DO $$
+    BEGIN
+      DELETE FROM salix_station_stats_index;
+      DELETE FROM salix_stations;
+      DELETE FROM salix_stillfail_stations;
+    END $$;
+    """)
 
     {:ok, _station, nil} = Stations.admit(@tenant, @group, id(1), %{name: "Mac"})
     {:ok, _station, nil} = Stations.admit(@tenant, @group, id(2), %{name: "Studio"})

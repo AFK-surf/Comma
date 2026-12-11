@@ -1,0 +1,96 @@
+// The reporter against what the desktop app's client.ts with the real posthog-js@1.426.2 sent to a local capture
+// server (design v3.1 §8.3; workspace fixture `sdk-capture`, Chromium, 2026-12-11): the same calls in the same order
+// (the bridge tells the place, then the session), the same events in the same order under the same identities: an
+// anonymous id per identity, `$identify` joining the one before it.
+
+fn oracle_rep() -> AnalyticsReporter {
+  AnalyticsReporter::new(1, 0, false, AnalyticsCommon::{ channel: "prod", app_version: "2.0.0", build_sha: "unknown" }, signals::ref_new(0))
+}
+
+// (each event as `name@who`: `u_a`, or `anon<n>` numbered by first use; `$identify` also `<-anon<n>` it joins)
+fn oracle_said(rs : Array[AnalyticsRecord]) -> String {
+  let anons : Array[Int] = []
+  let name_of = fn(n : Int) {
+    let mut i = -1
+    for j, x in anons {
+      if x == n && i < 0 {
+        i = j
+      }
+    }
+    if i < 0 {
+      anons.push(n)
+      i = anons.length() - 1
+    }
+    "anon" + i.to_string()
+  }
+  let out : Array[String] = []
+  for r in rs {
+    let who = match r.who {
+      AnalyticsWho::Identified(u) => u
+      AnalyticsWho::Anonymous(n) => name_of(n)
+    }
+    let joined = if r.event.name == "$identify" { "<-" + name_of(r.anon) } else { "" }
+    out.push(r.event.name + "@" + who + joined)
+  }
+  out.join(" ")
+}
+
+test "sdk oracle: anonymous, A, signed out, B, a send from Home accepted" {
+  let r = oracle_rep()
+  r.launched("new_profile")
+  r.ui_committed(1L)
+  r.navigated("home", "/")
+  r.session("signed_out", None, 2L)
+  r.session("signed_in", Some("u_a"), 3L)
+  r.navigated("inbox", "/inbox")
+  r.session("signed_out", None, 4L)
+  r.session("signed_in", Some("u_b"), 5L)
+  let a = r.send_requested("home", 6L)
+  r.send_result(a, true, "runtime", "", 7L)
+  let want = "comma_session_state_changed@anon0 comma_client_opened@anon0 comma_desktop_launched@anon0 $pageview@anon0 comma_client_ready@anon0 $identify@u_a<-anon0 comma_session_state_changed@u_a $pageview@u_a comma_session_state_changed@anon1 $identify@u_b<-anon1 comma_session_state_changed@u_b comma_message_send_requested@u_b comma_message_send_accepted@u_b"
+  let got = oracle_said(r.take())
+  debug_assert(got == want, "\n got: " + got + "\nwant: " + want)
+}
+
+// client.ts counts the earlier attempt's result for A signed in again (its user id alone compared); here it is
+// dropped, by the ruling recorded in design v3.1 §5: everything else as it sent.
+test "sdk oracle: A, re-authenticating, A again; the earlier attempt's result dropped" {
+  let r = oracle_rep()
+  r.navigated("home", "/")
+  r.session("signed_in", Some("u_a"), 1L)
+  let a = r.send_requested("route", 2L)
+  r.session("authenticating", None, 3L)
+  r.session("signed_in", Some("u_a"), 4L)
+  r.send_result(a, true, "runtime", "", 5L)
+  let want = "$identify@u_a<-anon0 comma_session_state_changed@u_a comma_client_opened@u_a $pageview@u_a comma_message_send_requested@u_a comma_session_state_changed@anon1 $identify@u_a<-anon1 comma_session_state_changed@u_a"
+  let got = oracle_said(r.take())
+  debug_assert(got == want, "\n got: " + got + "\nwant: " + want)
+}
+
+test "sdk oracle: a guest is anonymous, never identified" {
+  let r = oracle_rep()
+  r.navigated("home", "/")
+  r.session("signed_in", None, 1L)
+  r.navigated("inbox", "/inbox")
+  let want = "comma_session_state_changed@anon0 comma_client_opened@anon0 $pageview@anon0 $pageview@anon0"
+  let got = oracle_said(r.take())
+  debug_assert(got == want, "\n got: " + got + "\nwant: " + want)
+}
+
+// The person this device identified last is kept across launches (posthog-js keeps `distinct_id` in its storage): the
+// same person's next cold launch sends no `$identify`; signed out, it is let go (the SDK's `reset`), and the next
+// sign-in identifies again. As captured: user-cold-1/2, user-then-out-cold, user-back-cold.
+test "sdk oracle: the same person's next cold launch is not identified again; after a sign-out it is" {
+  let kept : signals::Ref[Option[String]] = signals::ref_new(None)
+  let launch = fn(user : Option[String]) {
+    let r = AnalyticsReporter::new(1, 0, false, AnalyticsCommon::{ channel: "prod", app_version: "2.0.0", build_sha: "unknown" }, signals::ref_new(0), identified=kept)
+    r.navigated("home", "/")
+    r.session(if user is Some(_) { "signed_in" } else { "signed_out" }, user, 1L)
+    oracle_said(r.take())
+  }
+  debug_assert(launch(Some("u_a")) == "$identify@u_a<-anon0 comma_session_state_changed@u_a comma_client_opened@u_a $pageview@u_a", "first: identified")
+  debug_assert(launch(Some("u_a")) == "comma_session_state_changed@u_a comma_client_opened@u_a $pageview@u_a", "the same person again: not identified")
+  debug_assert(launch(None) == "comma_session_state_changed@anon0 comma_client_opened@anon0 $pageview@anon0", "signed out")
+  debug_assert(kept.v is None, "let go")
+  debug_assert(launch(Some("u_a")).starts_with("$identify@u_a<-anon0"), "back: identified again")
+}

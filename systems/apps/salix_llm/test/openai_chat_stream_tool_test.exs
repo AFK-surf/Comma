@@ -15,7 +15,12 @@ defmodule SalixLlm.OpenAIChatStreamToolTest do
 
     bandit =
       start_supervised!(
-        {Bandit, plug: MockSSEServer, ip: {127, 0, 0, 1}, port: 0, startup_log: false}
+        {Bandit,
+         plug: MockSSEServer,
+         ip: {127, 0, 0, 1},
+         port: 0,
+         startup_log: false,
+         thousand_island_options: [num_acceptors: 2]}
       )
 
     {:ok, {_ip, port}} = ThousandIsland.listener_info(bandit)

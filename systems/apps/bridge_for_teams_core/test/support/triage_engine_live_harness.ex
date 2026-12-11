@@ -45,7 +45,8 @@ defmodule BridgeForTeams.TriageEngineLiveHarness do
 
   alias BridgeForTeams.TriageEngineFixture, as: Fixture
   alias SalixIM.Triage
-  alias SalixIM.Triage.{Bucketing, CanonicalJSON, Ledger, ProductDecision, RunFence}
+  alias SalixIM.Triage.{Bucketing, Ledger, ProductDecision, RunFence}
+  alias SalixIM.CanonicalJSON
   alias SalixStore.CasRecord
 
   @scenario_ids ~w(silence reply fast_path human_answered durable_decision alert_ongoing)

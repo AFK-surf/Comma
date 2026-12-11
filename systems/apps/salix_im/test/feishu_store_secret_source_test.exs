@@ -78,7 +78,11 @@ defmodule SalixIM.FeishuStoreSecretSourceTest do
     start_supervised!(FakeTenantAppStore)
     SystemsRuntime.put_env(:salix_im, :provider_app_store_mod, FakeTenantAppStore)
 
-    port = start_bandit_retry!(fn p -> {Bandit, plug: MockFeishuAPI, port: p} end)
+    port =
+      start_bandit_retry!(fn p ->
+        {Bandit, plug: MockFeishuAPI, port: p, thousand_island_options: [num_acceptors: 2]}
+      end)
+
     SystemsRuntime.put_env(:salix_im, :feishu_api_base_url, "http://127.0.0.1:#{port}/open-apis")
 
     prev_bot_name = SystemsRuntime.get_env(:salix_im, :feishu_test_bot_app_name)

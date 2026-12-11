@@ -48,7 +48,7 @@ fn r2_onboarding() -> PcbRun {
 test "R2 onboarding apps verifies the provider after opening its authorization page" {
   let r = r2_onboarding()
   r.answer("GET", PCB_AT, 200, pcb_catalog(false, true))
-  r.b.act(comma_app_state::AppAction::SetPlugin("github", true))
+  r.b.act(comma_app_state::AppAction::SetPlugin("github", true, r.b.model.ui.workspace_id.get()))
   r.answer("POST", PCB_AT + "/github/install", 200, "{\"plugin\":" + pcb_plugin("github", false) + ",\"authorization\":{\"authorizationUrl\":\"https://github.example/auth\",\"state\":\"st_1\"}}")
   debug_assert(r.opened == ["https://github.example/auth"] && r.status("github") == Some(comma_app_state::PluginStatus::NeedsSetup), "its page opened; waited on")
   r.wait(2000L)

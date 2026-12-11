@@ -1,0 +1,66 @@
+// The settings import as the app first shows it: the host hands what it read from the Electron app's file as a start
+// entry (comma_desktop main.pion `NetApp::add_start_entry`). The core holds it from the step that starts it, as it holds
+// what it kept; the window's first settings speak its language, and once signed in the pages have its preferences,
+// as they have kept ones.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_core"
+import "signals"
+
+fn ls_app(entry : String, applied : Array[comma_core::Settings]) -> Run {
+  let app = DemoApp::new(test_info(), fn(s : comma_core::Settings) { applied.push(s) })
+  if entry != "" {
+    app.host.store.set(comma_core::LEGACY_SETTINGS_ENTRY, entry)
+  }
+  let cmds : Array[String] = []
+  let opened : Array[String] = []
+  let ports = BridgePorts::{
+    core: app.host.core,
+    signals: app.signals,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      cmds.push(cmd_name(c))
+      app.dispatch(c)
+    },
+    open_url: fn(u : String) { opened.push(u) },
+    platform: comma_app_state::Platform::Linux,
+    traffic_lights: false,
+  }
+  let b = Bridge::new(ports)
+  app.on_step(fn() { b.sync() })
+  Run::{ app, b, cmds, opened }
+}
+
+fn ls_sign_in(r : Run) -> Unit {
+  r.b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  r.b.act(comma_app_state::AppAction::SubmitEmail)
+  r.b.act(comma_app_state::AppAction::TypeCode("424242"))
+}
+
+fn ls_me() -> String {
+  let first = ls_app("", [])
+  first.app.start()
+  ls_sign_in(first)
+  signals::untracked(fn() { first.b.model.user_id.get() })
+}
+
+fn ls_imported(applied : Array[comma_core::Settings]) -> Run {
+  let r = ls_app("{\"valid\":true,\"prefs\":[[\"theme\",\"dark\"],[\"railOrder\",\"nav_tasks,nav_home\"],[\"onboardingCompletedUserIds\",\"" + ls_me() + "\"]],\"locale\":\"zh\"}", applied)
+  r.app.start()
+  r
+}
+
+test "settings import: the first settings applied, and the theme, rail and introduction once signed in, are the imported ones" {
+  let applied : Array[comma_core::Settings] = []
+  let r = ls_imported(applied)
+  // (the window's first settings, before anyone signs in: the language)
+  debug_assert(applied.length() > 0 && applied[0].locale == comma_core::LocalePref::Zh, "the first settings applied speak Chinese")
+  debug_assert(r.app.host.core.extra().prefs.contains(("theme", "dark")), "the core holds the theme from the start")
+  // (this device's preferences reach the pages once signed in (`Bridge::sync`'s signed-in part), kept ones as imported
+  // ones: the first page shown after signing in has them)
+  ls_sign_in(r)
+  let m = r.b.model
+  debug_assert(signals::untracked(fn() { m.pref("theme", "") }) == "dark", "the theme")
+  debug_assert(signals::untracked(fn() { m.pref(comma_app::rail_order_pref, "") }) == "nav_tasks,nav_home", "the rail's order")
+  debug_assert(signals::untracked(fn() { comma_app::onboarding_completed(m) }), "the introduction done: not shown again")
+}

@@ -43,7 +43,6 @@ defmodule SalixIM.Triage.Runtime do
     Admission,
     AuthoritativeCommit,
     Bucketing,
-    CanonicalJSON,
     Correlation,
     IdentityFence,
     IdentityFenceHandle,
@@ -54,6 +53,8 @@ defmodule SalixIM.Triage.Runtime do
     RunFence,
     Telemetry
   }
+
+  alias SalixIM.CanonicalJSON
 
   alias SalixStore.{TriageRecordStore, ULID}
 

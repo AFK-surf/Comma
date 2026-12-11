@@ -165,39 +165,4 @@ describe("ChatLinkHoverCard", () => {
     );
     expect(asked).toHaveLength(1);
   });
-
-  it("keeps still.fail, Outlook, and Gmail anchors as plain links without inline pill wrappers", () => {
-    const stillfailHref = "https://app.youdid.wtf/o/ws/st-1/chat%3Ac-1";
-    const outlookHref = "https://outlook.live.com/owa/?ItemID=AAMk1";
-    const gmailHref = "https://mail.google.com/mail/u/0/#inbox/198f2ab4";
-    render(
-      <>
-        <ChatLinkHoverCard
-          anchor={<a href={stillfailHref}>John Blow 与合作者关系近况</a>}
-          href={stillfailHref}
-          workspaceId="wsp_1"
-        />
-        <ChatLinkHoverCard
-          anchor={<a href={outlookHref}>打开这封 Outlook 邮件</a>}
-          href={outlookHref}
-          workspaceId="wsp_1"
-        />
-        <ChatLinkHoverCard
-          anchor={<a href={gmailHref}>打开这封 Gmail 邮件</a>}
-          href={gmailHref}
-          workspaceId="wsp_1"
-        />
-      </>
-    );
-
-    for (const name of [
-      "John Blow 与合作者关系近况",
-      "打开这封 Outlook 邮件",
-      "打开这封 Gmail 邮件",
-    ]) {
-      const link = screen.getByRole("link", { name });
-      expect(link).not.toHaveClass("comma-inline-stillfail-link");
-      expect(link.querySelector("svg")).toBeNull();
-    }
-  });
 });

@@ -159,7 +159,7 @@ test "plugins: an installed plugin's page names its tools; Uninstall asks the ho
   debug_assert(shows(t, "Linear") && shows(t, "Search issues") && shows(t, "Create issue"), "its name and tools: \{joined(drawn_words(t))}")
   t.click(view::Role::Button, label=msg("plugins_uninstall"))
   t.run_for(300.0)
-  debug_assert(fx.contains(comma_app_state::Effect::SetPlugin("linear", false)), "uninstalled")
+  debug_assert(fx.contains(comma_app_state::Effect::UninstallPlugin("linear", "")), "uninstalled")
   t.dispose()
 }
 
@@ -346,7 +346,7 @@ test "plugins: an available plugin's page offers Add to Comma, which asks the ho
   debug_assert(t.query(view::Role::Button, label=msg("plugins_uninstall")) is None, "not installed: no Uninstall")
   t.click(view::Role::Button, label=msg("plugins_add_to_comma"))
   t.run_for(300.0)
-  debug_assert(fx.contains(comma_app_state::Effect::SetPlugin("notion", true)), "installed")
+  debug_assert(fx.contains(comma_app_state::Effect::InstallPlugin("notion", "plugins", "")), "installed")
   t.dispose()
 }
 
@@ -361,7 +361,7 @@ test "plugins: a catalog row's Add installs that plugin alone" {
   let mut installs = 0
   for e in fx {
     match e {
-      comma_app_state::Effect::SetPlugin(_, true) => installs += 1
+      comma_app_state::Effect::InstallPlugin(_, _, _) => installs += 1
       _ => ()
     }
   }

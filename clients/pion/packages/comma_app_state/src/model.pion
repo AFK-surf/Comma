@@ -203,8 +203,11 @@ pub enum Effect {
   FillRequest(String, Array[(String, String)])
   // What an Agent's request card asks of the host (surfaces.pion `AskFx`).
   Ask(AskFx)
-  // A plugin added (true) or taken out (false).
-  SetPlugin(String, Bool)
+  // A plugin installed (`plugin.install`, pluginInstall.tsx:76): the plugin, where it was asked from (plugins |
+  // onboarding) and the workspace of the page that asked.
+  InstallPlugin(String, String, String)
+  // A plugin taken out (`plugin.uninstall`): the plugin and its page's workspace.
+  UninstallPlugin(String, String)
   // A Mini App to run in its isolated web view (the host mounts it in the app's slot).
   RunApp(String)
   // A Drive file to show in the host's web view (PDF, Office).
@@ -219,10 +222,14 @@ pub enum Effect {
   CheckUpdates
   // Restart into the downloaded update.
   ApplyUpdate
-  // A system notification for a task that now needs review: its id and title.
-  NotifyReview(String, String)
-  // A system notification for a reply in the Router chat: its words (message-notifications.ts `show`).
-  NotifyRouter(String)
+  // System notifications for the Router's messages that arrived, one a message, in the order they came
+  // (message-notifications.ts `show`).
+  NotifyRouter(Array[RouterNotice])
+  // Task requests that arrived (one judgment for the in-app toasts and the system banners, `request_arrivals`): the
+  // host shows a banner each where the System notifications switch lets it and Comma is away, and sounds once where
+  // Request sound is on, with the banners or by itself, both switches as they are when it does
+  // (message-notifications.ts `showTaskRequests`, TaskRequestInbox.tsx `handledByDesktopNotification`).
+  RequestsArrived(Array[RequestArrival])
   // What a surface asks of the host (desk.pion).
   Surface(SurfaceFx)
   // Settings' and People's command for the host (settings_state.pion).
@@ -240,6 +247,8 @@ pub enum Effect {
   JoinPersonalMeeting(String, String)
   // Ask the personal meeting bot to leave an active meeting: meeting_id.
   LeavePersonalMeeting(String)
+  // The failed meeting the recorder shows put away: meeting_id.
+  DismissFailedMeeting(String)
   // Tasks narrowed to these facets; Tasks' next page.
   SetTaskFacets(TaskFacetChoice)
   LoadMoreTasks
@@ -291,8 +300,13 @@ pub enum AppAction {
   Back
   Forward
   OpenSettings(SettingsTab)
+  // Usage & billing opened from `entry` (one of client.ts `billingEntryNames`: where it was opened from, for usage
+  // analytics' `billing_entry`); OpenSettings(UsageBilling) alone is from Settings itself.
+  OpenBilling(String)
   CloseSettings
   Key(KeyPress, Double, Bool)
+  // A shortcut's Clear pressed while its keys are recorded (Settings › Keyboard shortcuts).
+  ClearShortcut(String)
   Resized(Double, Double, Double)
   ResizeSettled
   PointerDown
@@ -351,6 +365,14 @@ pub enum AppAction {
   LocalComputeRefresh
   // Device preferences have been loaded from the host store (guards first-run desktop onboarding auto-trigger).
   PrefsReady
+  // What the start's read of this device's preferences said of usage analytics' consent (`AnalyticsRead`), signed in or
+  // not (the preferences themselves come with the sign-in).
+  AnalyticsPrefsRead(AnalyticsRead)
+  // The old app's settings' import done after the start's read: the read again (`AnalyticsConsentState::imported`).
+  AnalyticsImported(AnalyticsRead)
+  // The host's word on whether this channel's old desktop app has a profile on this machine (usage analytics' consent:
+  // its settings' import decides it).
+  AnalyticsLegacyProfile(Bool)
   SignedIn
   SignedOut
   WorkspaceSwitched
@@ -360,6 +382,14 @@ pub enum AppAction {
   SignOut
   AccountLoaded(Account)
   ChatLoaded(String, Array[Message])
+  // The rows of a thread ("home" Home's Router chat, else a conversation's id) this device sent, as the core holds them:
+  // each row's message id, the `client_request_id` it was sent under (its pending row's, and the server's message that
+  // carries it once taken) and where that send is in the order of this device's sends (1 the first). What a thread's
+  // view follows as a turn sent there since it opened (chat.pion `thread_scroller`).
+  SentRows(String, Array[(String, String, Int)])
+  // How many sends this device made so far (the order of its newest, as SentRows gives it): what a view opened now
+  // takes as sent before it.
+  SendsMade(Int)
   // A conversation's title as loaded by the core (fallback when a deep-linked task is not in the paged task list).
   ThreadTitleLoaded(String, String)
   Clock(Int64)
@@ -394,9 +424,10 @@ pub enum AppAction {
   CardSkip(String)
   // What a person does on an Agent's request card, and the host's position for one (surfaces.pion `AskAct`).
   Ask(AskAct)
-  // Whether the workspace worked in is a Team Workspace, as the host knows it from the account's workspaces (told at
-  // start and on every switch, before any page reads its settings).
-  WorkspaceKind(Bool)
+  // Whether the workspace worked in is a Team Workspace, and whether it may use this computer's Drive (the core's
+  // `workspace_local_drive`), as the host knows them from the account's workspaces (told at start and on every switch,
+  // before any page reads its settings).
+  WorkspaceKind(Bool, Bool)
   // A request accepted in the Inbox became a Task (request, task): the Task opens in the request's place.
   InboxRequestAccepted(String, String)
   OpenDriveSpace(String)
@@ -405,7 +436,14 @@ pub enum AppAction {
   PreviewFile(Option[String])
   PluginsQuery(String)
   OpenPlugin(Option[String])
-  SetPlugin(String, Bool)
+  // The Plugins page's Add (true) or Uninstall (false): (plugin, on, the page's workspace).
+  SetPlugin(String, Bool, String)
+  // An install asked from a page of its own workspace: Onboarding's Connect (origin "onboarding", its workspace:
+  // useOnboardingPlugins.ts:34-47), Team settings' Install and Update key (the Team workspace:
+  // TeamSettingsPluginsTab.tsx:129-133): (plugin, origin, workspace).
+  InstallPlugin(String, String, String)
+  // Team settings' Uninstall: (plugin, workspace).
+  UninstallPlugin(String, String)
   AppsQuery(String)
   SetAppsView(AppsView)
   RunApp(Option[String])
@@ -434,8 +472,10 @@ pub enum AppAction {
   // A notice of the Inbox's that stays until it is taken away (useInboxSyncToasts.ts: its toast id, its title and
   // the words under it, a Retry that reads the next page again); no title: the one under that id taken away.
   InboxSaid(String, String, String, Bool)
-  // How many of Home's Router chat replies are unread.
+  // How many of Home's Router chat replies are unread (Home's count; no notification: the replies' own tell of them).
   RouterUnread(Int64)
+  // The Router's messages that arrived, as the host words their notifications (chat/index.ts `chatAppended`).
+  RouterSaid(Array[RouterNotice])
   // Where Home's Router chat is as the host resolves it ("loading", "provisioning", "ready", "failed"): said as
   // RouteScreens.tsx's feedback says it; Retry from that notice; the words sent before it was known, given back as it
   // failed (RouteScreens.tsx `setPendingDraft`).
@@ -447,10 +487,11 @@ pub enum AppAction {
   FilesHeld(Option[(Double, Double)])
   // What became of cards as the host knows it (answered, sent, skipped): an open card keeps its pick.
   CardsLoaded(Array[CardMark])
-  // Drive's spaces and entries as the host lists them.
+  // Drive's spaces and entries as the core lists them (the hosted space and Task Files): the node's stay (`show_drive`).
   DriveLoaded(Array[DriveSpace], Array[DriveFile])
-  // Local Synchronicity spaces and entries merged by space id without clearing loaded remote spaces/files.
-  DriveLocalSpacesLoaded(Array[DriveSpace], Array[DriveFile])
+  // This computer's node's spaces and entries, all of them, shown over the core's of the same space id (`show_drive`), with
+  // each listed file's origin and content root (file id, origin, root): what was said of the files before goes with them.
+  DriveLocalSpacesLoaded(Array[DriveSpace], Array[DriveFile], Array[(String, String, String)])
   // The plugins as the host lists them.
   PluginsLoaded(Array[Plugin])
   // The plugins with where their read is and what each is at, as the host knows them, taken at once (a plugin is never
@@ -513,6 +554,10 @@ pub enum AppAction {
   RecommendationsLoaded(RoutinesFeed)
   UpcomingMeetingsLoaded(UpcomingMeetingsFeed)
   PersonalMeetingBotsLoaded(Array[PersonalMeetingBot])
+  // The failed meeting the recorder shows (personal-meetings.ts `failedMeeting`), whether the meetings' last read failed
+  // (`meetingsError`), and whether the workspace worked in has the personal meeting bot (a listed personal one:
+  // workspace-capabilities.ts `personalMeetingBot`).
+  PersonalMeetingFailedLoaded(Option[PersonalMeetingBot], Bool, Bool)
   PersonalMeetingJoiningLoaded(Array[String])
   StartRecommendations
   RefreshRecommendations
@@ -535,6 +580,9 @@ pub enum AppAction {
   // Where the New task panel's Task runs; the devices it can run on.
   NewTaskSetTarget(NewTaskTarget)
   NewTaskDevicesLoaded(Array[NewTaskDevice])
+  // What the window's place depends on: the account's stations once its machines are known (None while they are read),
+  // each with whether it is reached now, and whether the still.fail devices are known (an answer came, empty or not).
+  NewTaskPlacesKnown(Option[Array[(String, Bool)]], Bool)
   // What can run a new Task on a computer, as its station said (`stations.profiles`); the one chosen (its key).
   NewTaskComputerRunsLoaded(NewTaskComputerRuns)
   NewTaskComputerRun(String)
@@ -637,9 +685,20 @@ pub struct AppModel {
   asks : signals::Signal[Array[(String, AskLocal)]]
   // The workspace worked in is a Team Workspace (`AppAction::WorkspaceKind`).
   workspace_team : signals::Signal[Bool]
-  // The host's local Drive node as it last said it (its state, its spaces and files): shown only in a Standard workspace
-  // (drive/index.ts:278-281: a Team Workspace's Drive has no node, `#useNode` false and `status: "off"`).
+  // The workspace worked in may use this computer's Drive (`AppAction::WorkspaceKind`, the core's
+  // `workspace_local_drive`): a person's own workspace; a guest's or a Team Workspace's Drive has no node, nor has one
+  // not listed yet (the app's start, after signing out or a switch, until the core says).
+  workspace_local_drive : signals::Signal[Bool]
+  // The host's local Drive node as it last said it (its state, its spaces and files): shown only where the workspace
+  // may use it (drive/index.ts:278-281: otherwise `#useNode` false and `status: "off"`).
   local_drive_said : signals::Ref[Option[(DriveLocalState, Array[DriveSpace], Array[DriveFile])]]
+  // Drive's spaces and files as the core last listed them (`DriveLoaded`: the hosted space and Task Files), kept apart
+  // from the node's as drive/index.ts keeps `#hosted` and `#taskFiles` apart from `#nodeSpaces` and `#nodeFiles`: both
+  // are shown through `show_drive` alone.
+  hosted_drive_said : signals::Ref[(Array[DriveSpace], Array[DriveFile])]
+  // Of each file the node listed, the origin whose copy was chosen and its content root, by the file's id
+  // (`DriveLocalSpacesLoaded`, which alone replaces it, whole, with the files).
+  local_node_said : signals::Signal[Map[String, (String, String)]]
   // The host's clock as last told for the request cards' countdowns (`AskAct::AskClock`; 0: not told).
   asks_now : signals::Signal[Int64]
   spaces : Array[DriveSpace]
@@ -664,6 +723,11 @@ pub struct AppModel {
   // tasks were loaded once (the first load notifies nothing).
   desktop : signals::Signal[DesktopPrefs]
   update : signals::Signal[UpdateView]
+  // (a check the person asked for, not over yet: its steps and outcome are said; an automatic one's are not, but an
+  // update it readies: AutomaticUpdates.tsx)
+  pub mut update_asked : Bool
+  // (each Check for Updates the person asks, a check under way joined too: what follows the updater says where it is)
+  pub update_asks : signals::Signal[Int]
   pub mut version : String
   mut link_held : Option[AppLink]
   mut tasks_known : Bool
@@ -672,8 +736,6 @@ pub struct AppModel {
   mut landing : Bool
   // The Drive files a sidebar tab held as the last action ended (`drive_follow`): one no tab holds now is let go.
   drive_held : Array[String]
-  // The Router chat's unread replies were counted once since sign-in (the first count notifies nothing).
-  mut router_known : Bool
   // The host's live Inbox (None: the Inbox lists the tasks), how often its next page was asked for, Home's Router
   // chat's unread replies, and Drive's spaces as a signal (`spaces` holds the same, for what reads it once).
   inbox_feed : signals::Signal[Option[InboxFeed]]
@@ -697,6 +759,9 @@ pub struct AppModel {
   // Settings › Devices as the core read it (devices_state.pion).
   devices : signals::Signal[DevicesFeed]
   local_models : signals::Signal[LocalModelsFeed]
+  // This computer's data not yet this app's this launch, as the desktop's host said it (local_hold.pion): the station's
+  // code and Drive's ("" each that runs), and when the host said it, as it writes it.
+  local_hold : signals::Signal[(String, String, String)]
   prefs : signals::Signal[Array[(String, String)]]
   pref_by : Map[String, signals::Signal[Option[String]]]
   settings_query : signals::Signal[String]
@@ -723,6 +788,9 @@ pub struct AppModel {
   recommendations : signals::Signal[RoutinesFeed]
   upcoming_meetings : signals::Signal[UpcomingMeetingsFeed]
   personal_meeting_bots : signals::Signal[Array[PersonalMeetingBot]]
+  personal_meeting_failed : signals::Signal[Option[PersonalMeetingBot]]
+  personal_meetings_stale : signals::Signal[Bool]
+  personal_meetings_here : signals::Signal[Bool]
   personal_meeting_joining_urls : signals::Signal[Array[String]]
   routines_hidden : Array[String]
   task_facets : signals::Signal[TaskFacetChoice]
@@ -731,7 +799,20 @@ pub struct AppModel {
   mcp_servers : signals::Signal[Array[McpServerItem]]
   task_paging : signals::Signal[TaskPaging]
   chat_loading : signals::Signal[Bool]
+  // This device's sent rows by thread (AppAction::SentRows): (thread, [(message id, client_request_id, send order)]).
+  sent_rows : signals::Signal[Array[(String, Array[(String, String, Int)])]]
+  // This device's sends so far (AppAction::SendsMade).
+  sends_made : signals::Signal[Int]
+  // This device's sends made when the floating Router was last opened (AppModel::set_router_open): the send that opens
+  // it, made after, is the one it keeps in view; one made before is not.
+  router_opened_at : signals::Signal[Int]
   new_task_devices : signals::Signal[Array[NewTaskDevice]]
+  // The account's stations (id, reached now), in their order, once its machines are known (None before); whether the
+  // still.fail devices are known; the place kept for the workspace while it is put back (None: settled, or chosen by
+  // the person). The window's place is read from them alone: `AppModel::new_task_place_now`.
+  new_task_roster : signals::Signal[Option[Array[(String, Bool)]]]
+  new_task_devices_known : signals::Signal[Bool]
+  new_task_kept : signals::Signal[Option[NewTaskKept]]
   // The computer's runs the window shows, and the one chosen ("" its first).
   new_task_computer : signals::Signal[NewTaskComputerRuns]
   new_task_computer_pick : signals::Signal[String]
@@ -766,6 +847,13 @@ pub struct AppModel {
   user_id : signals::Signal[String]
   // Whether device prefs have settled (guards P1-240 first-run auto-onboarding).
   prefs_ready : signals::Signal[Bool]
+  // Usage analytics' consent, its one owner (`AnalyticsConsentState`), and the reporter's gate across this run.
+  analytics_consent : AnalyticsConsentState
+  pub analytics_gate : AnalyticsGate
+  // Where Usage & billing was last opened from (`OpenBilling`; "settings" from Settings itself), and each return from a
+  // checkout counted with its state (`LinkBillingReturn`), for usage analytics.
+  pub billing_entry : signals::Ref[String]
+  pub billing_returns : signals::Ref[(Int, String)]
   // Assistant display name & PATCH save state (P1-6).
   assistant_name : signals::Signal[String]
   onboarding_name_saving : signals::Signal[Bool]
@@ -809,6 +897,9 @@ pub fn AppModel::new(
   update~ : UpdateView = UpdateView::UpdateIdle,
   spaces~ : Array[DriveSpace] = fixture_spaces(),
   people~ : Array[Person] = fixture_people(),
+  // (whether the workspace worked in may use this computer's Drive before the host says: the fixtures model a person's
+  // own workspace; the app (`Bridge::new`) starts with none, until the core lists the workspace)
+  local_drive~ : Bool = true,
 ) -> AppModel {
   app_model_seq.v = app_model_seq.v + 1
   let m = AppModel::{
@@ -860,7 +951,10 @@ pub fn AppModel::new(
     cards: signals::signal([]),
     asks: signals::signal([]),
     workspace_team: signals::signal(false),
+    workspace_local_drive: signals::signal(local_drive),
     local_drive_said: signals::ref_new(None),
+    hosted_drive_said: signals::ref_new((spaces.copy(), files)),
+    local_node_said: signals::signal_ref(Map::new()),
     asks_now: signals::signal(0L),
     spaces: spaces.copy(),
     known_people: people.copy(),
@@ -880,12 +974,13 @@ pub fn AppModel::new(
     sinks: [],
     desktop: signals::signal(desktop_prefs_default),
     update: signals::signal(update),
+    update_asked: false,
+    update_asks: signals::signal(0),
     version,
     link_held: None,
     tasks_known: false,
     landing: false,
     drive_held: [],
-    router_known: false,
     inbox_feed: signals::signal(None),
     inbox_more: signals::signal(0),
     router_unread: signals::signal(0L),
@@ -900,6 +995,7 @@ pub fn AppModel::new(
     settings_net: signals::signal(settings_net_empty),
     devices: signals::signal(devices_feed_empty),
     local_models: signals::signal(local_models_feed_empty),
+    local_hold: signals::signal(("", "", "")),
     prefs: signals::signal([]),
     pref_by: Map::new(),
     settings_query: signals::signal(""),
@@ -916,6 +1012,9 @@ pub fn AppModel::new(
     recommendations: signals::signal(routines_none),
     upcoming_meetings: signals::signal(upcoming_meetings_none),
     personal_meeting_bots: signals::signal([]),
+    personal_meeting_failed: signals::signal(None),
+    personal_meetings_stale: signals::signal(false),
+    personal_meetings_here: signals::signal(false),
     personal_meeting_joining_urls: signals::signal([]),
     routines_hidden: [],
     task_facets: signals::signal(task_facets_none),
@@ -924,7 +1023,13 @@ pub fn AppModel::new(
     mcp_servers: signals::signal([]),
     task_paging: signals::signal(TaskPaging::{ has_more: false, loading_more: false }),
     chat_loading: signals::signal(false),
+    sent_rows: signals::signal([]),
+    sends_made: signals::signal(0),
+    router_opened_at: signals::signal(0),
     new_task_devices: signals::signal([]),
+    new_task_roster: signals::signal(None),
+    new_task_devices_known: signals::signal(false),
+    new_task_kept: signals::signal(None),
     new_task_computer: signals::signal(new_task_computer_none),
     new_task_computer_pick: signals::signal(""),
     new_task_computer_devices: signals::signal([]),
@@ -946,6 +1051,10 @@ pub fn AppModel::new(
     forgetting_account: signals::signal(""),
     user_id: signals::signal(""),
     prefs_ready: signals::signal(false),
+    analytics_consent: AnalyticsConsentState::new(),
+    analytics_gate: AnalyticsGate::new(),
+    billing_entry: signals::ref_new("settings"),
+    billing_returns: signals::ref_new((0, "")),
     assistant_name: signals::signal(ASSISTANT_BRAND_NAME),
     onboarding_name_saving: signals::signal(false),
     onboarding_name_error: signals::signal(""),
@@ -1378,10 +1487,16 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
         None => none
       }
     }
+    AppAction::OpenBilling(entry) => {
+      let fx = self.apply(AppAction::OpenSettings(SettingsTab::UsageBilling))
+      self.billing_entry.v = entry
+      fx
+    }
     AppAction::OpenSettings(t) => {
       if signals::untracked(fn() { self.login.get() }) != LoginStage::SignedIn {
         return none
       }
+      self.billing_entry.v = "settings"
       let mut resolved = if signals::untracked(fn() { self.settings_feed.get().team }) {
         team_unavailable_redirect(t).unwrap_or(t)
       } else {
@@ -1424,6 +1539,7 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       }
       fx
     }
+    AppAction::ClearShortcut(target) => self.clear_shortcut(target)
     AppAction::Key(press, at, typing) => {
       if signals::untracked(fn() { self.login.get() }) != LoginStage::SignedIn {
         return none
@@ -1813,6 +1929,18 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       none
     }
     AppAction::LocalComputeRefresh => [Effect::LocalComputeRefresh]
+    AppAction::AnalyticsPrefsRead(r) => {
+      self.analytics_consent.read(r)
+      none
+    }
+    AppAction::AnalyticsLegacyProfile(there) => {
+      self.analytics_consent.legacy_profile(there)
+      none
+    }
+    AppAction::AnalyticsImported(r) => {
+      self.analytics_consent.imported(r)
+      none
+    }
     AppAction::PrefsReady => {
       if !signals::untracked(fn() { self.prefs_ready.get() }) {
         self.prefs_ready.set(true)
@@ -1827,7 +1955,6 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       self.google_retry.set(false)
       self.back_stack.clear()
       self.forward_stack.clear()
-      self.router_known = false
       // (this device's default Home view, once its preferences are known: now, or as they come)
       self.route.set(self.landing_route())
       self.landing = true
@@ -1855,7 +1982,6 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       self.quick_chat.forget()
       self.rich.forget()
       self.tasks_known = false
-      self.router_known = false
       self.landing = false
       self.link_held = None
       self.login.set(LoginStage::Email)
@@ -1898,6 +2024,10 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       self.cards.set([])
       self.asks.set([])
       self.workspace_team.set(false)
+      // (no grant until the core lists the workspace: the node's state shown off with it)
+      self.workspace_local_drive.set(false)
+      self.ui.drive_local.set(drive_local_off())
+      self.hosted_drive_said.v = ([], [])
       self.spaces.clear()
       self.drive_spaces.set([])
       self.files.set([])
@@ -1918,6 +2048,8 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       self.ui.review_snoozed.set([])
       self.ui.upcoming_dismissed.set([])
       self.personal_meeting_bots.set([])
+      self.personal_meeting_failed.set(None)
+      self.personal_meetings_stale.set(false)
       self.personal_meeting_joining_urls.set([])
       self.new_task_sandbox_run.set("")
       self.forget_deck()
@@ -1933,6 +2065,7 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       self.ui.notice_queue.set([])
       self.ui.notices_gone.set([])
       self.ui.sent_backfill_suppressed = []
+      self.ui.request_arrivals_seen = None
       self.ui.voice.set(VoiceState::VoiceIdle)
       self.keys.set(keys_idle)
       self.inbox_filters.set(inbox_unfiltered())
@@ -1958,7 +2091,6 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       self.station_choices.clear()
       self.ui.sent_backfill_suppressed = []
       self.tasks_known = false
-      self.router_known = false
       self.tasks.set([])
       self.chat.set([])
       self.threads.set([])
@@ -1970,6 +2102,10 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       self.cards.set([])
       self.asks.set([])
       self.workspace_team.set(false)
+      // (no grant until the core lists the workspace: the node's state shown off with it)
+      self.workspace_local_drive.set(false)
+      self.ui.drive_local.set(drive_local_off())
+      self.hosted_drive_said.v = ([], [])
       self.spaces.clear()
       self.drive_spaces.set([])
       self.files.set([])
@@ -1991,6 +2127,8 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       self.ui.review_done.set([])
       self.ui.review_snoozed.set([])
       self.personal_meeting_bots.set([])
+      self.personal_meeting_failed.set(None)
+      self.personal_meetings_stale.set(false)
       self.personal_meeting_joining_urls.set([])
       self.new_task_sandbox_run.set("")
       self.forget_deck()
@@ -2021,21 +2159,16 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       none
     }
     AppAction::TasksLoaded(ts) => {
-      // (each task that now needs review, and did not, is a notification and unread in the Inbox; the first load
-      // after sign-in only says what there is)
-      let fx : Array[Effect] = []
+      // (each task that now needs review, and did not, is unread in the Inbox; the first load after sign-in only says
+      // what there is. No system notification: the Electron app posts none for a Task's state, message-notifications.ts)
       if self.tasks_known {
-        let notify = self.notices_allowed(false)
         for t in review_arrivals(signals::untracked(fn() { self.tasks.get() }), ts) {
           self.mark(t.id, true)
-          if notify {
-            fx.push(Effect::NotifyReview(t.id, t.title))
-          }
         }
       }
       self.tasks_known = true
       self.tasks.set(ts)
-      fx
+      none
     }
     AppAction::SendTo(thread, words) => self.send_to_thread(thread, words)
     AppAction::SignOut => [Effect::SignOut]
@@ -2045,6 +2178,31 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
         self.ui.upcoming_dismissed.set([])
       }
       self.account.set(a)
+      none
+    }
+    AppAction::SendsMade(n) => {
+      if signals::untracked(fn() { self.sends_made.get() }) != n {
+        self.sends_made.set(n)
+      }
+      none
+    }
+    AppAction::SentRows(id, rows) => {
+      let now = signals::untracked(fn() { self.sent_rows.get() })
+      let next : Array[(String, Array[(String, String, Int)])] = []
+      let mut same = false
+      for t in now {
+        if t.0 == id {
+          same = t.1 == rows
+        } else {
+          next.push(t)
+        }
+      }
+      if !same {
+        if rows.length() > 0 {
+          next.push((id, rows))
+        }
+        self.sent_rows.set(next)
+      }
       none
     }
     AppAction::ChatLoaded(id, msgs) => {
@@ -2276,14 +2434,18 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       self.refold()
       none
     }
-    AppAction::WorkspaceKind(team) => {
+    AppAction::WorkspaceKind(team, local_drive) => {
       if signals::untracked(fn() { self.workspace_team.get() }) != team {
         self.workspace_team.set(team)
-        // (the node's spaces and state go with a Team Workspace and come back with a Standard one: drive/index.ts:787-790)
+      }
+      if signals::untracked(fn() { self.workspace_local_drive.get() }) != local_drive {
+        self.workspace_local_drive.set(local_drive)
+        // (the node's spaces and state go with a workspace that may not use it and come back with one that may:
+        // drive/index.ts:787-790)
         match self.local_drive_said.v {
-          Some((state, spaces, files)) => {
-            self.show_local_drive(spaces, files)
-            self.ui.drive_local.set(if team { drive_local_off() } else { state })
+          Some((state, _, _)) => {
+            self.show_drive()
+            self.ui.drive_local.set(if local_drive { state } else { drive_local_off() })
           }
           None => ()
         }
@@ -2417,8 +2579,18 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
     }
     // (the plugin stays where it is until the server answers: the host says what it is at, then lists it as it is)
     // (the Mac apps are the Mac's own: PluginsRoute.tsx `mutatePlugin`)
-    AppAction::SetPlugin(id, on) if id == mac_apps_plugin_id => self.mac_apps(if on { MacAppsAct::MacInstall } else { MacAppsAct::MacUninstall })
-    AppAction::SetPlugin(id, on) => if signals::untracked(fn() { self.plugins_feed.get() }).pending(id) { none } else { [Effect::SetPlugin(id, on)] }
+    AppAction::SetPlugin(id, on, ws) if id == mac_apps_plugin_id => self.mac_apps(if on { MacAppsAct::MacInstall } else { MacAppsAct::MacUninstall(ws) })
+    AppAction::SetPlugin(id, on, ws) =>
+      if signals::untracked(fn() { self.plugins_feed.get() }).pending(id) {
+        none
+      } else if on {
+        [Effect::InstallPlugin(id, "plugins", ws)]
+      } else {
+        [Effect::UninstallPlugin(id, ws)]
+      }
+    // (the same plugin may be under way in another workspace: the core keeps each apart)
+    AppAction::InstallPlugin(id, origin, ws) => [Effect::InstallPlugin(id, origin, ws)]
+    AppAction::UninstallPlugin(id, ws) => [Effect::UninstallPlugin(id, ws)]
     AppAction::AppsQuery(q) => {
       self.apps_query.set(q)
       none
@@ -2465,9 +2637,17 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
     }
     AppAction::CheckUpdates =>
       match signals::untracked(fn() { self.update.get() }) {
-        // (nothing to ask, or already asking or fetching)
-        UpdateView::NoFeed | UpdateView::Checking | UpdateView::Downloading(_, _) | UpdateView::ReadyOnRestart(_) => none
+        // (nothing to ask)
+        UpdateView::NoFeed | UpdateView::ReadyOnRestart(_) => none
+        // (an automatic check or its download going: asked, it is said from now on, as `appUpdate.check` joins it)
+        UpdateView::Checking | UpdateView::Downloading(_, _) => {
+          self.update_asked = true
+          self.update_asks.set(signals::untracked(fn() { self.update_asks.get() }) + 1)
+          none
+        }
         _ => {
+          self.update_asked = true
+          self.update_asks.set(signals::untracked(fn() { self.update_asks.get() }) + 1)
           self.update.set(UpdateView::Checking)
           [Effect::CheckUpdates]
         }
@@ -2481,16 +2661,35 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
         UpdateView::ReadyOnRestart(_) => [Effect::ApplyUpdate]
         _ => none
       }
+    AppAction::NoticeOpened(id) if id.starts_with(REQUEST_NOTICE) => {
+      // (a task request's notification: the Inbox's row of it, in the workspace shown (message-notifications.ts
+      // `task-request-clicked`, `/inbox/request/<id>`))
+      self.settings.set(None)
+      self.dispatch(AppAction::Navigate(Route::InboxOpen(inbox_request_id(id.slice(REQUEST_NOTICE.length(), id.length())))))
+    }
     AppAction::NoticeOpened(id) => {
       self.settings.set(None)
-      // (a Router reply's notification opens and expands the floating Router chat when enabled; else Home, #6911)
-      if id == ROUTER_NOTICE {
-        if signals::untracked(fn() { self.floating_router_on() }) {
-          self.set_router_open(true)
-          return self.apply_settings(SettingsAction::Do(SettingsCmd::SetPref(router_expanded_pref, "true")))
+      // (a Router message's notification, in the message's workspace (MessageNotificationSync.tsx): Settings closed, the
+      // floating Router chat opened and expanded where it is when enabled, else Home, #6911; Settings here is the
+      // overlay alone, `closeSettings`: there is no `/settings` page to come back from)
+      match router_notice_workspace(id) {
+        Some(ws) => {
+          let cur = signals::untracked(fn() { self.ui.workspace_id.get() })
+          let out : Array[Effect] = []
+          if ws != "" && ws != cur {
+            out.push(Effect::Surface(SurfaceFx::SelectWorkspace(ws)))
+          }
+          if signals::untracked(fn() { self.floating_router_on() }) {
+            self.set_router_open(true)
+            for e in self.apply_settings(SettingsAction::Do(SettingsCmd::SetPref(router_expanded_pref, "true"))) {
+              out.push(e)
+            }
+            return out
+          }
+          self.go(Route::Home)
+          return out
         }
-        self.go(Route::Home)
-        return none
+        None => ()
       }
       self.mark(id, false)
       self.go(Route::InboxOpen(id))
@@ -2578,19 +2777,13 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       none
     }
     AppAction::RouterUnread(n) => {
-      let was = signals::untracked(fn() { self.router_unread.get() })
-      if was != n {
+      if signals::untracked(fn() { self.router_unread.get() }) != n {
         self.router_unread.set(n)
       }
-      // (a new reply while signed in: a notification when this device allows Router messages)
-      let known = self.router_known
-      self.router_known = true
-      if known && n > was && self.notices_allowed(true) {
-        [Effect::NotifyRouter(last_agent_words(signals::untracked(fn() { self.chat.get() })))]
-      } else {
-        none
-      }
+      none
     }
+    // (each when this device allows Router messages; the host shows them only while the person is away)
+    AppAction::RouterSaid(ns) => if ns.length() > 0 && self.notices_allowed(true) { [Effect::NotifyRouter(ns)] } else { none }
     AppAction::CardsLoaded(marks) => {
       // (every mark in one change of the cards: several cards settled at once (two questions replaced by a third) tell
       // their readers once, not once a card)
@@ -2625,28 +2818,19 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       none
     }
     AppAction::DriveLoaded(spaces, files) => {
-      self.spaces.clear()
-      for sp in spaces {
-        self.spaces.push(sp)
-      }
-      self.drive_spaces.set(spaces)
-      self.files.set(files)
-      let at = signals::untracked(fn() { self.drive.get() })
-      let mut known = false
-      for sp in spaces {
-        if sp.id == at.space {
-          known = true
-        }
-      }
-      if !known && spaces.length() > 0 {
-        self.drive.set(DriveAt::{ ..at, space: spaces[0].id, path: [], preview: None })
-      }
+      self.hosted_drive_said.v = (spaces, files)
+      self.show_drive()
       none
     }
-    AppAction::DriveLocalSpacesLoaded(local_spaces, local_files) => {
+    AppAction::DriveLocalSpacesLoaded(local_spaces, local_files, said) => {
       let state = match self.local_drive_said.v { Some((st, _, _)) => st; None => drive_local_off() }
       self.local_drive_said.v = Some((state, local_spaces, local_files))
-      self.show_local_drive(local_spaces, local_files)
+      let by_id : Map[String, (String, String)] = Map::new()
+      for x in said {
+        by_id.set(x.0, (x.1, x.2))
+      }
+      self.local_node_said.set(by_id)
+      self.show_drive()
       none
     }
     AppAction::PluginsLoaded(ps) => {
@@ -2692,6 +2876,7 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
         model: None,
       }))
       self.new_task_open.set(true)
+      self.new_task_kept.set(None)
       none
     }
     AppAction::OpenCollaborationTask(workspace, person_id, person_name) => {
@@ -2718,6 +2903,7 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
     }
     AppAction::CloseNewTask => {
       self.new_task.set(None)
+      self.new_task_kept.set(None)
       self.new_task_open.set(false)
       // (its files go with the window)
       self.let_go_new_task_files()
@@ -2742,11 +2928,11 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
     AppAction::SuggestionsLoaded(_, _, _) | AppAction::AcceptSuggestion(_, _) | AppAction::ChooseSuggestion(_, _) |
     AppAction::SetReplyTarget(_) | AppAction::ClearReplyTarget | AppAction::RecommendationsLoaded(_) |
     AppAction::UpcomingMeetingsLoaded(_) |
-    AppAction::PersonalMeetingBotsLoaded(_) |
+    AppAction::PersonalMeetingBotsLoaded(_) | AppAction::PersonalMeetingFailedLoaded(_, _, _) |
     AppAction::PersonalMeetingJoiningLoaded(_) |
     AppAction::StartRecommendations | AppAction::RefreshRecommendations | AppAction::RevisitRecommendations | AppAction::HandleRecommendation(_) | AppAction::DismissRecommendation(_) | AppAction::RecommendationDismissSettled |
     AppAction::SetTaskFacets(_) | AppAction::TaskFacetHits(_) | AppAction::TaskFacetOptionsLoaded(_) | AppAction::McpServersLoaded(_) | AppAction::TasksPaging(_) | AppAction::LoadMoreTasks |
-    AppAction::ChatLoading(_) | AppAction::NewTaskSetTarget(_) | AppAction::NewTaskDevicesLoaded(_) |
+    AppAction::ChatLoading(_) | AppAction::NewTaskSetTarget(_) | AppAction::NewTaskDevicesLoaded(_) | AppAction::NewTaskPlacesKnown(_, _) |
     AppAction::NewTaskComputerRunsLoaded(_) | AppAction::NewTaskComputerRun(_) | AppAction::NewTaskComputerDevices(_) |
     AppAction::OauthHandleCaptured(_) => self.followups(a)
     AppAction::More(x) => self.apply_more(x)
@@ -2784,10 +2970,12 @@ fn AppModel::open_link(self : AppModel, l : AppLink) -> Array[Effect] {
       self.settings.set(Some(SettingsTab::Channels))
       return if there { [Effect::RefreshChannels] } else { [] }
     }
-    AppLink::LinkBillingReturn(_) => {
+    AppLink::LinkBillingReturn(st) => {
       // (already on Usage & billing, nothing else reads it again: read it now)
       let there = signals::untracked(fn() { self.settings.get() }) == Some(SettingsTab::UsageBilling)
       self.settings.set(Some(SettingsTab::UsageBilling))
+      self.billing_entry.v = "billing_return"
+      self.billing_returns.v = (self.billing_returns.v.0 + 1, st)
       return if there { [Effect::Settings(SettingsCmd::OpenArea("usage"))] } else { [] }
     }
     AppLink::LinkAuthorizationReturn => return []
@@ -2795,26 +2983,49 @@ fn AppModel::open_link(self : AppModel, l : AppLink) -> Array[Effect] {
   }
   self.settings.set(None)
   match l {
-    AppLink::LinkTask(ws, group, task) => {
+    AppLink::LinkTask(ws, _, _) | AppLink::LinkInbox(ws, _, _) => {
       let cur_ws = signals::untracked(fn() { self.ui.workspace_id.get() })
       if ws != "" && cur_ws != "" && cur_ws != ws {
-        self.more.pending_task_link = Some((ws, group, task, true))
+        self.more.pending_task_link = Some((l, true))
         return [Effect::Surface(SurfaceFx::SelectWorkspace(ws))]
       }
-      self.go(Route::Tasks(signals::untracked(fn() { self.tasks_view.get() }), None, Some(task)))
       if ws != "" && cur_ws == "" {
         // Defer OpenTaskIn until WorkspacesLoaded confirms or switches to the link's workspace (avoid double fetch).
-        self.more.pending_task_link = Some((ws, group, task, false))
+        // A task by its path waits for that workspace before it moves at all: the Inbox of another workspace never
+        // shows it, and one the account does not have leaves the page as it was.
+        if l is AppLink::LinkTask(_, _, _) {
+          self.go(l.route(view=signals::untracked(fn() { self.tasks_view.get() })))
+        }
+        self.more.pending_task_link = Some((l, false))
         return []
       }
       self.more.pending_task_link = None
-      return if group != "" { [Effect::More(MoreCmd::OpenTaskIn(group, task))] } else { [] }
+      return self.open_task_link(l)
     }
     _ => self.more.pending_task_link = None
   }
   self.go(l.route(view=signals::untracked(fn() { self.tasks_view.get() })))
   match l {
     AppLink::LinkMiniApp(token) => [Effect::OpenAppLink(token)]
+    AppLink::LinkCompose(words) => {
+      // (Home's Router composer holds the words after what it held, a blank line between, sent only by the person:
+      // AppLayout.tsx's route `draft`, ConversationView.tsx's draft request)
+      let kept = self.draft_for("home")
+      let next = if kept == "" { words } else { kept + "\n\n" + words }
+      self.ui.draft_queue.push(next)
+      self.ui.draft.set((self.ui.next(), next))
+      self.set_router_open(true)
+      []
+    }
+    _ => []
+  }
+}
+
+// (a task link in its workspace, shown now: its place, on the board or in the Inbox, and its Task opened in its group)
+fn AppModel::open_task_link(self : AppModel, l : AppLink) -> Array[Effect] {
+  self.go(l.route(view=signals::untracked(fn() { self.tasks_view.get() })))
+  match l {
+    AppLink::LinkTask(_, group, task) | AppLink::LinkInbox(_, group, task) => if group != "" { [Effect::More(MoreCmd::OpenTaskIn(group, task))] } else { [] }
     _ => []
   }
 }
@@ -2849,6 +3060,18 @@ pub fn set_act_within(f : (() -> Unit) -> Unit) -> Unit {
 pub fn AppModel::on_effect(self : AppModel, f : (Effect) -> Unit) -> Unit {
   self.sinks.clear()
   self.sinks.push(f)
+}
+
+///|
+/// The rows of thread `id` this device sent (AppAction::SentRows): each row's message id, the `client_request_id` it was
+/// sent under and that send's order. Read where it is called (tracked).
+pub fn AppModel::sent_rows_of(self : AppModel, id : String) -> Array[(String, String, Int)] {
+  for t in self.sent_rows.get() {
+    if t.0 == id {
+      return t.1
+    }
+  }
+  []
 }
 
 ///|
@@ -3180,8 +3403,38 @@ pub fn normalize_code(s : String) -> String {
 }
 
 ///|
-/// The tag a Router reply's notification opens with (`NoticeOpened`: Home's chat, not a Task).
+/// What a Router message's notification opens with (`NoticeOpened`: the Router's chat, not a Task); one for a message
+/// in a workspace is followed by its id (`router_notice_opens`).
 pub let ROUTER_NOTICE : String = "router:home"
+
+///|
+/// A Router message's notification as the host shows it (chat/index.ts `ChatNotice`): its tag (the message's own, so
+/// none replaces another), its title and words, what it opens (`router_notice_opens`).
+#derive(Eq, Debug)
+pub struct RouterNotice {
+  pub tag : String
+  pub title : String
+  pub body : String
+  pub opens : String
+}
+
+///|
+/// What a notification of a Router message in workspace `ws` opens: the Router's chat there.
+pub fn router_notice_opens(ws : String) -> String {
+  if ws == "" { ROUTER_NOTICE } else { ROUTER_NOTICE + "/" + ws }
+}
+
+///|
+/// The workspace a Router message's notification opens in ("" the current one), None for any other notification.
+pub fn router_notice_workspace(opens : String) -> Option[String] {
+  if opens == ROUTER_NOTICE {
+    Some("")
+  } else if opens.starts_with(ROUTER_NOTICE + "/") {
+    Some(opens.slice(ROUTER_NOTICE.length() + 1, opens.length()))
+  } else {
+    None
+  }
+}
 
 ///|
 /// Where this device's default Home view (General › Default Home view: `defaultHomeView`) lands after sign-in: home,
@@ -3257,79 +3510,77 @@ pub fn AppModel::inbox_narrowed(self : AppModel) -> Bool {
   self.inbox_filters.get().filtered() || self.inbox_unread_only.get()
 }
 
-// The newest agent words of a chat, at most 160 characters (a notification's body).
-fn last_agent_words(msgs : Array[Message]) -> String {
-  let mut i = msgs.length() - 1
-  while i >= 0 {
-    let m = msgs[i]
-    if m.from != "" {
-      for p in m.parts {
-        match p {
-          Part::Markdown(w) => {
-            let t = w.trim(" \n").to_string()
-            return if t.length() > 160 { t.slice(0, 157) + "..." } else { t }
-          }
-          _ => ()
-        }
-      }
-    }
-    i = i - 1
-  }
-  ""
-}
 
 ///|
-/// The host's local Drive spaces and files merged into Drive's, none of them in a Team Workspace (drive/index.ts
-/// `#useNode`): the workspace's own spaces kept, the space open kept where it still is.
-fn AppModel::show_local_drive(self : AppModel, said_spaces : Array[DriveSpace], said_files : Array[DriveFile]) -> Unit {
-  let team = signals::untracked(fn() { self.workspace_team.get() })
-  let local_spaces = if team { [] } else { said_spaces }
-  let local_files = if team { [] } else { said_files }
-  let existing_spaces = signals::untracked(fn() { self.drive_spaces.get() })
-  let existing_files = signals::untracked(fn() { self.files.get() })
-  let local_ids : Array[String] = []
-  for sp in local_spaces {
-    if !local_ids.contains(sp.id) {
-      local_ids.push(sp.id)
+/// Drive as shown: the node's spaces and files where the workspace may use this computer's Drive (drive/index.ts
+/// `#useNode`), then the core's whose space the node does not show (with a node, its space stands for the hosted one:
+/// `#value` reads `#nodeSpaces` instead of `#hosted`); the space open kept where it still is. The one writer of
+/// `spaces`, `drive_spaces` and `files`, so neither source's listing takes the other's away.
+fn AppModel::show_drive(self : AppModel) -> Unit {
+  let node = signals::untracked(fn() { self.workspace_local_drive.get() })
+  let (node_spaces, node_files) = match self.local_drive_said.v {
+    Some((_, sp, fl)) if node => (sp, fl)
+    _ => ([], [])
+  }
+  let (core_spaces, core_files) = self.hosted_drive_said.v
+  let node_ids : Array[String] = []
+  for sp in node_spaces {
+    if !node_ids.contains(sp.id) {
+      node_ids.push(sp.id)
     }
   }
-  for sp in existing_spaces {
-    if !sp.remote && !local_ids.contains(sp.id) {
-      local_ids.push(sp.id)
+  let shown_spaces : Array[DriveSpace] = []
+  for sp in node_spaces {
+    shown_spaces.push(sp)
+  }
+  for sp in core_spaces {
+    if !node_ids.contains(sp.id) {
+      shown_spaces.push(sp)
     }
   }
-  let merged_spaces : Array[DriveSpace] = []
-  for sp in local_spaces {
-    merged_spaces.push(sp)
+  let shown_files : Array[DriveFile] = []
+  for f in node_files {
+    shown_files.push(f)
   }
-  for sp in existing_spaces {
-    if sp.remote {
-      merged_spaces.push(sp)
+  for f in core_files {
+    if !node_ids.contains(f.space) {
+      shown_files.push(f)
     }
-  }
-  let merged_files : Array[DriveFile] = []
-  for f in existing_files {
-    if !local_ids.contains(f.space) {
-      merged_files.push(f)
-    }
-  }
-  for f in local_files {
-    merged_files.push(f)
   }
   self.spaces.clear()
-  for sp in merged_spaces {
+  for sp in shown_spaces {
     self.spaces.push(sp)
   }
-  self.drive_spaces.set(merged_spaces)
-  self.files.set(merged_files)
+  self.drive_spaces.set(shown_spaces)
+  self.files.set(shown_files)
   let at = signals::untracked(fn() { self.drive.get() })
   let mut known = false
-  for sp in merged_spaces {
+  for sp in shown_spaces {
     if sp.id == at.space {
       known = true
     }
   }
-  if !known && merged_spaces.length() > 0 {
-    self.drive.set(DriveAt::{ ..at, space: merged_spaces[0].id, path: [], preview: None })
+  if !known && shown_spaces.length() > 0 {
+    self.drive.set(DriveAt::{ ..at, space: shown_spaces[0].id, path: [], preview: None })
+  }
+}
+
+///|
+/// Whether Drive shows this space as the node's (`show_drive`): its listing is the node's, never read by the core.
+pub fn AppModel::drive_node_space(self : AppModel, id : String) -> Bool {
+  let _ = self.drive_spaces.get()
+  if !self.workspace_local_drive.get() {
+    return false
+  }
+  match self.local_drive_said.v {
+    Some((_, sp, _)) => {
+      for x in sp {
+        if x.id == id {
+          return true
+        }
+      }
+      false
+    }
+    None => false
   }
 }

@@ -738,6 +738,73 @@ defmodule SalixIM.ChatPresenceTest do
     refute Enum.any?(next.items, &(&1.name == "engineering-2"))
   end
 
+  for provider <- ["feishu", "lark"] do
+    test "#{provider} dashboard chat list shows group names without Slack env gate and across overlapping swarms",
+         ctx do
+      provider = unquote(provider)
+      key = :group_coverage_dashboard_names_since
+      since = SystemsRuntime.get_env(:salix_im, key)
+      SystemsRuntime.put_env(:salix_im, key, nil)
+      on_exit(fn -> SystemsRuntime.put_env(:salix_im, key, since) end)
+
+      second_group = Ids.new_group_id(ctx.tenant)
+
+      assert {:ok, _} =
+               CasRecord.create(Keys.ctl_group(second_group), %{
+                 "tenant_id" => ctx.tenant,
+                 "group_id" => second_group,
+                 "router_conversation_id" => "router-2"
+               })
+
+      first = connect(ctx, provider, %{"events" => "socket"})
+      second = connect(%{ctx | group: second_group}, provider, %{"events" => "socket"})
+
+      assert :ok = ChatPresence.register_connect(first)
+      assert {:ok, lease_a} = ChatPresence.claim_due()
+
+      stub_pages(%{
+        nil =>
+          page([
+            Map.put(chat("oc_named", false), "name", "  Product Ops  "),
+            Map.put(chat("oc_blank", false), "name", "   "),
+            Map.put(chat("oc_shared", false), "name", "Old Room Name")
+          ])
+      })
+
+      assert :ok = ChatPresence.reconcile(lease_a)
+
+      SystemsClock.advance(1_000)
+      dispatch(first, @join, "oc_joined", now_ms(), %{"name" => "Launch Room"})
+
+      SystemsClock.advance(1_000)
+      assert :ok = ChatPresence.register_connect(second)
+      assert {:ok, lease_b} = ChatPresence.claim_due()
+
+      stub_pages(%{
+        nil =>
+          page([
+            Map.put(chat("oc_shared", false), "name", "Renamed Room"),
+            Map.put(chat("oc_named", false), "name", "")
+          ])
+      })
+
+      assert :ok = ChatPresence.reconcile(lease_b)
+
+      filters = %{group_id: nil, provider: provider, boundary: nil, offset: 0}
+
+      assert {:ok, %{items: items}} =
+               Dashboard.chats(ctx.tenant, [ctx.group, second_group], filters)
+
+      names = Enum.map(items, & &1.name)
+      assert "Product Ops" in names
+      assert "Renamed Room" in names
+      assert "Launch Room" in names
+      assert Enum.count(names, &is_nil/1) == 1
+      refute "Old Room Name" in names
+      refute inspect(items) =~ "oc_"
+    end
+  end
+
   test "a warm coverage summary avoids S3 and tracks connect lifecycle changes", ctx do
     connect = slack_connect(ctx)
     groups = [ctx.group]
@@ -1674,7 +1741,7 @@ defmodule SalixIM.ChatPresenceTest do
 
   defp reply(conn, data), do: Req.Test.json(conn, %{"code" => 0, "data" => data})
 
-  defp dispatch(connect, type, chat, time) do
+  defp dispatch(connect, type, chat, time, extra \\ %{}) do
     envelope = %{
       "schema" => "2.0",
       "header" => %{
@@ -1684,7 +1751,7 @@ defmodule SalixIM.ChatPresenceTest do
         "event_type" => type,
         "create_time" => Integer.to_string(time)
       },
-      "event" => %{"chat_id" => chat, "external" => false}
+      "event" => Map.merge(%{"chat_id" => chat, "external" => false}, extra)
     }
 
     case connect["provider"] do

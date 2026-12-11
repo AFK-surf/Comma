@@ -1,7 +1,8 @@
 import { useCommaMessages } from "@comma/i18n/react";
 import { Button } from "@comma/ui/components/Button";
 import { Collapse, CollapseContent } from "@comma/ui/components/collapse";
-import { LoaderIcon } from "@comma/ui/components/icons";
+import { LoaderIcon, MoreHorizontalIcon } from "@comma/ui/components/icons";
+import { Menu, MenuItem, MenuPopover, MenuTrigger } from "@comma/ui/components/menu";
 import {
   PluginArtwork,
   PluginDetailSection,
@@ -96,7 +97,7 @@ export function PluginPersonalSources({
         </div>
       ) : null}
       {sources?.length ? (
-        <ul className="m-0 flex list-none flex-col gap-xs p-0">
+        <ul className="m-0 flex list-none flex-col gap-md p-0">
           {sources.map((source) => (
             <PersonalSourceRow
               key={source.bindingId ?? source.connectionId}
@@ -236,6 +237,8 @@ function PersonalSourceRow({
       : messages.plugins_personal_source_check_account();
   };
 
+  const showSubtitle = !(connectedAccounts && isReady);
+
   return (
     <li className="grid grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-x-md rounded-xl px-md py-sm">
       <PluginArtwork
@@ -248,15 +251,17 @@ function PersonalSourceRow({
         size="sm"
       />
       <span className="flex min-w-0 flex-col gap-xxs text-sm">
-        <span className="truncate text-primary">{name}</span>
-        <span className="text-pretty text-quaternary">
-          {sourceSubtitle(source, messages)}
-        </span>
+        <span className="truncate font-medium text-primary">{name}</span>
+        {showSubtitle ? (
+          <span className="text-pretty text-quaternary">
+            {sourceSubtitle(source, messages)}
+          </span>
+        ) : null}
       </span>
       <div className="flex items-center gap-xs">
         {candidates.map((candidate) => (
           <Button
-            className={rowActionClassName}
+            className="h-7 px-lg py-xs"
             hierarchy="secondary-gray"
             iconLeading={
               pending?.type === "prepare" && pending.accountId === candidate.id ? (
@@ -276,8 +281,8 @@ function PersonalSourceRow({
         {connectedAccounts ? (
           <Button
             aria-label={messages.plugins_add_account_named({ name })}
-            className={rowActionClassName}
-            hierarchy="secondary-gray"
+            className="h-7 px-lg py-xs"
+            hierarchy="tertiary-gray"
             iconLeading={
               reauthorizing ? <LoaderIcon className="animate-spin" /> : undefined
             }
@@ -324,7 +329,7 @@ function PersonalSourceRow({
         )}
       </div>
       {connectedAccounts ? (
-        <ul className="col-span-2 col-start-2 m-0 mt-xs flex list-none flex-col gap-xs p-0">
+        <ul className="col-span-2 col-start-2 m-0 mt-xxs flex list-none flex-col p-0">
           {connectedAccounts.map((account) => {
             const label =
               account.label?.trim() ||
@@ -334,13 +339,20 @@ function PersonalSourceRow({
             const accountNeedsReauth = account.state === "needs_reauthorization";
             const removing =
               pending?.type === "remove" && pending.accountId === account.id;
+            const repairAccount = () => {
+              cancel();
+              onReauthorize(source.connectionId, undefined, {
+                mode: "repair",
+                accountId: account.id,
+              });
+            };
             return (
               <li
-                className="flex items-center justify-between gap-md rounded-lg bg-secondary px-md py-xs text-sm"
+                className="flex items-center justify-between gap-md py-sm text-sm [&+&]:border-t-[0.5px] [&+&]:border-secondary"
                 key={account.id}
               >
-                <span className="flex min-w-0 flex-col gap-xxs">
-                  <span className="truncate text-primary">{label}</span>
+                <span className="flex min-w-0 flex-wrap items-baseline gap-x-md gap-y-xxs">
+                  <span className="truncate text-quaternary">{label}</span>
                   {accountNeedsReauth ? (
                     <span className="text-pretty text-xs text-error-primary">
                       {messages.plugins_personal_source_needs_reauthorization()}
@@ -348,37 +360,51 @@ function PersonalSourceRow({
                   ) : null}
                 </span>
                 <div className="flex shrink-0 items-center gap-xs">
-                  <Button
-                    aria-label={messages.plugins_reconnect_named({ name: label })}
-                    className={rowActionClassName}
-                    hierarchy={accountNeedsReauth ? "secondary-gray" : "tertiary-gray"}
-                    isDisabled={pending !== undefined || reauthorizing}
-                    onPress={() => {
-                      cancel();
-                      onReauthorize(source.connectionId, undefined, {
-                        mode: "repair",
-                        accountId: account.id,
-                      });
-                    }}
-                    size="sm"
-                  >
-                    {messages.plugins_reconnect()}
-                  </Button>
-                  <Button
-                    aria-label={messages.plugins_remove_account_named({
-                      account: label,
-                    })}
-                    className={rowActionClassName}
-                    hierarchy="tertiary-gray"
-                    iconLeading={
-                      removing ? <LoaderIcon className="animate-spin" /> : undefined
-                    }
-                    isDisabled={pending !== undefined || reauthorizing}
-                    onPress={() => void remove(source, account.id)}
-                    size="sm"
-                  >
-                    {messages.plugins_remove_account()}
-                  </Button>
+                  {accountNeedsReauth ? (
+                    <Button
+                      aria-label={messages.plugins_reconnect_named({ name: label })}
+                      className="h-7 px-lg py-xs"
+                      hierarchy="secondary-gray"
+                      isDisabled={pending !== undefined || reauthorizing}
+                      onPress={repairAccount}
+                      size="sm"
+                    >
+                      {messages.plugins_reconnect()}
+                    </Button>
+                  ) : null}
+                  <MenuTrigger>
+                    <Button
+                      aria-label={messages.plugins_station_more({ name: label })}
+                      className="h-7 w-7"
+                      hierarchy="tertiary-gray"
+                      iconLeading={
+                        removing ? (
+                          <LoaderIcon className="animate-spin" />
+                        ) : (
+                          <MoreHorizontalIcon />
+                        )
+                      }
+                      iconOnly
+                      isDisabled={pending !== undefined || reauthorizing}
+                      size="xs"
+                    />
+                    <MenuPopover placement="bottom end">
+                      <Menu>
+                        {accountNeedsReauth ? null : (
+                          <MenuItem id="reconnect" onAction={repairAccount}>
+                            {messages.plugins_reconnect()}
+                          </MenuItem>
+                        )}
+                        <MenuItem
+                          id="remove"
+                          onAction={() => void remove(source, account.id)}
+                          tone="destructive"
+                        >
+                          {messages.plugins_remove_account()}
+                        </MenuItem>
+                      </Menu>
+                    </MenuPopover>
+                  </MenuTrigger>
                 </div>
               </li>
             );

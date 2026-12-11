@@ -12,6 +12,7 @@
 import "comma_app_state"
 import "comma_bridge"
 import "comma_core"
+import "comma_net"
 import "comma_protocol"
 import "hostapi"
 import "signals"
@@ -22,6 +23,8 @@ pub enum StationCmd {
   Tick
   AdmitWorkspace(String, Bool)
   TokenCreated(String, Result[comma_protocol::ConnectorToken, (Int, String)])
+  // Whether the connections' files say `mesh` (the core's `own_computers()`), sent before each credential
+  DeviceMesh(Bool)
   SetScope(String, String)
   // (req_id, ws, conv, text, owner_user_id, [(source_path, display_name, media_type)])
   SnapshotLocalFiles(Int, String, String, String, String, ImmArray[(String, String, String)])
@@ -29,6 +32,8 @@ pub enum StationCmd {
   LocalFileRefResult(Int, String, Int, String)
   SignOut
   Shutdown
+  // This computer's `synch` found (a held Drive node let go within the launch): the Agents' `synch` written again
+  SynchFound(String)
 }
 
 ///|
@@ -41,6 +46,8 @@ pub enum StationAuxCmd {
 }
 
 pub enum StationEv {
+  // This app runs no station after all its tries (`LocalStation::unavailable`): why, for Settings › Devices
+  StationUnavailable(String)
   // Ask Core to mint a connector token: (ws, device_name, ttl_s, stable_device_id)
   NeedMintToken(String, String, Int64, Option[String])
   // Ask Core to revoke a connector token best-effort: (ws, token, timeout_ms)
@@ -58,6 +65,9 @@ pub enum StationEv {
   // All snapshots registered; ready to send chat message: (req_id, conv, text, [(ref_id, display_name, media_type, size)])
   LocalFilesReadyToSend(Int, String, String, ImmArray[(String, String, String, Int64)])
   LocalFilesFailed(Int, String, String)
+  // A workspace's connection, or its Agents' commands, not made: (workspace, why). `home_unavailable`: the system names no home for its `root`, and
+  // a connection never has a root that depends on how the app was started (Comma's data, `.`, a temporary folder).
+  ConnectorBlocked(String, String)
 }
 
 pub struct PendingSnapshotBatch {
@@ -80,27 +90,39 @@ pub struct StationWorkerState {
   pub snapshots : LocalFileSnapshotStore
   pub batches : Map[Int, PendingSnapshotBatch]
   pub local_files_ready : Map[String, Bool]
+  /// `StationUnavailable` told (once)
+  pub mut unavailable_said : Bool
 }
 
 pub fn StationWorkerState::new(
   app_dir : String,
   data_dir : String,
+  // The person's home (`user_home`): the connections' `root`, where an Agent's relative paths resolve and its commands
+  // start (Electron: `connectorFileRoot: app.getPath("home")`), never Comma's own data. "" when there is none.
+  home_dir : String,
   os : DesktopOs,
   bin_override~ : String = "",
   computer_use_helper_app~ : String = "",
+  resources~ : String = "",
+  inherit~ : Bool = false,
+  synch_bin~ : String = "",
+  drive_grants~ : Mutex[Array[String]] = Mutex::new([]),
 ) -> StationWorkerState {
   let station_data = data_dir + "/station"
+  // (the package's resources: `app_dir` is the station release's directory, which an inheriting Windows build keeps
+  // apart from them, `packaged_station_dir`)
   let cu_helper = if computer_use_helper_app != "" {
     computer_use_helper_app
   } else {
-    resolve_bundled_computer_use_helper(app_dir, os, ls_fs_exists)
+    resolve_bundled_computer_use_helper(if resources != "" { resources } else { app_dir }, os, ls_fs_exists, inherit~)
   }
   StationWorkerState::{
     station: LocalStation::new(app_dir, station_data, os, bin_override~),
-    connector: WorkspaceConnectorRuntime::new(data_dir, station_data, app_dir, data_dir, computer_use_helper_app=cu_helper),
+    connector: WorkspaceConnectorRuntime::new(data_dir, station_data, app_dir, home_dir, computer_use_helper_app=cu_helper, synch_bin~, synch_data_dir=data_dir + "/synchronicity", drive_grants~),
     snapshots: LocalFileSnapshotStore::new(data_dir),
     batches: Map::new(),
     local_files_ready: Map::new(),
+    unavailable_said: false,
   }
 }
 
@@ -211,11 +233,54 @@ fn StationWorkerState::resume_reconfiguring_batches(self : StationWorkerState, n
   }
 }
 
-pub fn station_step(w : World, state : StationWorkerState, cmd : StationCmd, emit : (StationEv) -> Unit) -> Unit {
-  station_step_at(clock_now_ms(w), augmented_station_path(w, state.station.os), state, cmd, emit)
+///|
+/// What the station worker's loop is handed: a command, nothing within the time asked, or the end.
+pub enum StationIn {
+  Cmd(StationCmd)
+  Idle
+  Closed
 }
 
-pub fn station_step_at(now : Int64, path_env : String, state : StationWorkerState, cmd : StationCmd, emit : (StationEv) -> Unit) -> Unit {
+///|
+/// The station worker's loop (Electron `connector-runtime/index.ts`'s `CREDENTIAL_WATCH_MS` timer on Main, never the
+/// window's frames): each command as it comes (`recv_within(ms)` waits at most that long), and between them its own
+/// tick every `CREDENTIAL_WATCH_MS` on the monotonic clock `mono_ms` (the station's supervision, expired tokens
+/// revoked, due tokens minted, local files' readiness, reconfiguring batches resumed: `StationCmd::Tick`). A tick is
+/// made only when due, never queued: one late behind a slow command is one tick, not a backlog. A wall clock set back
+/// or forward changes nothing here (credentials' expiries stay on the wall clock, in the step).
+pub fn station_serve(recv_within : (Int64) -> StationIn, mono_ms : () -> Int64, step : (StationCmd) -> Unit) -> Unit {
+  let mut next = mono_ms() + CREDENTIAL_WATCH_MS
+  while true {
+    if mono_ms() >= next {
+      step(StationCmd::Tick)
+      // (from the tick's end: a tick slower than the period still leaves a turn for the commands and the end)
+      next = mono_ms() + CREDENTIAL_WATCH_MS
+    }
+    let wait = next - mono_ms()
+    match recv_within(if wait > 0L { wait } else { 0L }) {
+      StationIn::Cmd(cmd) => step(cmd)
+      StationIn::Idle => ()
+      StationIn::Closed => return
+    }
+  }
+}
+
+pub fn station_step(w : World, state : StationWorkerState, cmd : StationCmd, emit : (StationEv) -> Unit) -> Unit {
+  station_step_at(clock_now_ms(w), augmented_station_path(w, state.station.os), state, cmd, emit, proxy=fn(server : String) {
+    connector_proxy(comma_net::current_proxy_settings(w), server)
+  })
+}
+
+// (`proxy`: the proxy the station dials a server through now, asked as a connection file is written for a new token,
+// and at each tick while its station is not connected)
+pub fn station_step_at(
+  now : Int64,
+  path_env : String,
+  state : StationWorkerState,
+  cmd : StationCmd,
+  emit : (StationEv) -> Unit,
+  proxy~ : (String) -> Option[String] = fn(_server : String) { None },
+) -> Unit {
   match cmd {
     StationCmd::Start => {
       for pair in state.connector.retire_leftovers() {
@@ -225,16 +290,25 @@ pub fn station_step_at(now : Int64, path_env : String, state : StationWorkerStat
     }
     StationCmd::Tick => {
       let _ = state.station.poll_and_supervise(now, path_env=path_env)
+      if state.station.unavailable != "" && !state.unavailable_said {
+        state.unavailable_said = true
+        emit(StationEv::StationUnavailable(state.station.unavailable))
+      }
       for pair in state.connector.drain_expired_retiring(now) {
         emit(StationEv::NeedRevokeToken(pair.0, pair.1, CONNECTOR_REVOKE_TIMEOUT_MS))
       }
       for ws in state.connector.due_mints(now) {
         state.request_mint(ws, emit)
       }
+      let _ = state.connector.follow_proxy(proxy)
       state.sync_local_files_readiness(emit)
       state.resume_reconfiguring_batches(now, emit)
     }
     StationCmd::AdmitWorkspace(ws, is_team) => {
+      if state.connector.root_dir == "" {
+        emit(StationEv::ConnectorBlocked(ws, "home_unavailable"))
+        return
+      }
       match state.connector.admit_workspace(ws, is_team, now) {
         Ok(evicted) => {
           for pair in evicted {
@@ -252,10 +326,11 @@ pub fn station_step_at(now : Int64, path_env : String, state : StationWorkerStat
         Err(_) => ()
       }
     }
+    StationCmd::DeviceMesh(on) => state.connector.mesh = on
     StationCmd::TokenCreated(ws, res) =>
       match res {
         Ok(tok) =>
-          match state.connector.apply_token(ws, tok, now) {
+          match state.connector.apply_token(ws, tok, now, proxy=proxy(tok.server)) {
             Ok(_) => {
               match tok.device_id {
                 Some(did) if did != "" => emit(StationEv::LocalDeviceUpdated(ws, did))
@@ -264,15 +339,24 @@ pub fn station_step_at(now : Int64, path_env : String, state : StationWorkerStat
               state.sync_local_files_readiness(emit)
               state.resume_reconfiguring_batches(now, emit)
             }
-            Err(_) => ()
+            Err(why) => {
+              // (a credential minted but never published: revoked, the reason said; the slot tries again later)
+              emit(StationEv::NeedRevokeToken(ws, tok.token, CONNECTOR_REVOKE_TIMEOUT_MS))
+              emit(StationEv::ConnectorBlocked(ws, why))
+            }
           }
         Err((status, code)) =>
           if state.connector.on_mint_error(ws, status, code, now) {
             state.request_mint(ws, emit)
           }
       }
+    StationCmd::SynchFound(bin) => {
+      for f in state.connector.set_synch_bin(bin) {
+        emit(StationEv::ConnectorBlocked(f.0, f.1))
+      }
+    }
     StationCmd::SetScope(ws, access_scope) => {
-      let res = state.connector.set_scope(ws, access_scope)
+      let res = if state.connector.root_dir == "" { Err("connector_home_unavailable") } else { state.connector.set_scope(ws, access_scope) }
       emit(StationEv::ScopeDone(ws, access_scope, res))
     }
     StationCmd::SnapshotLocalFiles(req_id, ws, conv, text, owner_user_id, files) => {
@@ -414,9 +498,24 @@ pub struct LocalStationHost {
   ready_workspaces : Map[String, Bool]
   mut last_session : String
   mut last_ws : String
+  // The workspaces that may use this computer's Drive, published for the station worker's writes
+  // (`publish_drive_grants`), and as last published (None: not yet)
+  drive_grants : Mutex[Array[String]]
+  mut drive_told : Option[Array[String]]
+  // why the station does not run this launch ("" it runs; electron_handoff.pion `handoff_views`): its worker is not
+  // started, and what asks for it is answered with this at once
+  mut held : String
+  /// The station given up after its HELD tries (`StationUnavailable`): why; the worker runs on
+  mut unavailable : String
 }
 
-pub fn LocalStationHost::new(bridge : comma_bridge::Bridge, worker : ui::Worker[StationCmd, StationEv], aux : ui::Worker[StationAuxCmd, StationEv]) -> LocalStationHost {
+pub fn LocalStationHost::new(
+  bridge : comma_bridge::Bridge,
+  worker : ui::Worker[StationCmd, StationEv],
+  aux : ui::Worker[StationAuxCmd, StationEv],
+  held~ : String = "",
+  drive_grants~ : Mutex[Array[String]] = Mutex::new([]),
+) -> LocalStationHost {
   let h = LocalStationHost::{
     bridge,
     worker,
@@ -427,20 +526,24 @@ pub fn LocalStationHost::new(bridge : comma_bridge::Bridge, worker : ui::Worker[
     ready_workspaces: Map::new(),
     last_session: "",
     last_ws: "",
+    drive_grants,
+    drive_told: None,
+    held,
+    unavailable: "",
   }
-  bridge.set_local_models_available(true)
+  bridge.set_local_models_available(held == "")
   bridge.on_local_connector_scope_async(fn(ws : String, sc : String) {
-    let _ = h.worker.send(StationCmd::SetScope(ws, sc))
+    if h.held != "" || h.unavailable != "" {
+      h.bridge.local_connector_scope_done(ws, sc, Err(if h.held != "" { h.held } else { h.unavailable }))
+    } else {
+      let _ = h.to_worker(StationCmd::SetScope(ws, sc))
+    }
   })
-  bridge.on_local_models_refresh(fn(ws : String) {
-    let _ = h.aux.send(StationAuxCmd::RefreshLocalModels(ws))
-  })
+  bridge.on_local_models_refresh(fn(ws : String) { let _ = h.to_aux(StationAuxCmd::RefreshLocalModels(ws)) })
   bridge.on_local_models_set_endpoint(fn(ws : String, rt : String, url : String, key : String) {
-    let _ = h.aux.send(StationAuxCmd::SetLocalModelEndpoint(ws, rt, url, key))
+    let _ = h.to_aux(StationAuxCmd::SetLocalModelEndpoint(ws, rt, url, key))
   })
-  bridge.on_local_models_disable(fn(ws : String, rt : String) {
-    let _ = h.aux.send(StationAuxCmd::DisableLocalModel(ws, rt))
-  })
+  bridge.on_local_models_disable(fn(ws : String, rt : String) { let _ = h.to_aux(StationAuxCmd::DisableLocalModel(ws, rt)) })
   bridge.on_local_files_send(
     fn(ws : String) -> Bool { h.ready_workspaces.get(ws).unwrap_or(false) },
     fn(req_id : Int, ws : String, conv : String, text : String, files : Array[(String, String, String)]) {
@@ -450,8 +553,27 @@ pub fn LocalStationHost::new(bridge : comma_bridge::Bridge, worker : ui::Worker[
   bridge.on_host_rpc(fn(r : comma_core::HostRpcResult) { h.on_rpc_result(r) })
   worker.bind(fn(ev : StationEv) { h.on_event(ev) })
   aux.bind(fn(ev : StationEv) { h.on_event(ev) })
-  let _ = worker.send(StationCmd::Start)
+  if held == "" {
+    let _ = worker.send(StationCmd::Start)
+  }
   h
+}
+
+// (every command to the station worker goes this way: while the station is held there is no worker to take them, and
+// nothing is queued for it)
+fn LocalStationHost::to_worker(self : LocalStationHost, cmd : StationCmd) -> Bool {
+  if self.held != "" {
+    return false
+  }
+  self.worker.send(cmd)
+}
+
+// (the same for the auxiliary worker, the station's admin IPC: while the station is held there is none)
+fn LocalStationHost::to_aux(self : LocalStationHost, cmd : StationAuxCmd) -> Bool {
+  if self.held != "" {
+    return false
+  }
+  self.aux.send(cmd)
 }
 
 fn LocalStationHost::fresh_id(self : LocalStationHost) -> Int {
@@ -464,6 +586,9 @@ fn LocalStationHost::fresh_id(self : LocalStationHost) -> Int {
 /// Follows active session & workspace changes on the render thread: starts/admits connector on sign-in and
 /// workspace switch, and shuts down connectors on sign-out.
 pub fn LocalStationHost::sync_session(self : LocalStationHost) -> Unit {
+  if self.held != "" {
+    return
+  }
   let sid = self.bridge.session_id()
   let ws = signals::untracked(fn() { self.bridge.model.ui.workspace_id.get() })
   if sid == "" {
@@ -471,7 +596,7 @@ pub fn LocalStationHost::sync_session(self : LocalStationHost) -> Unit {
       self.last_session = ""
       self.last_ws = ""
       self.ready_workspaces.clear()
-      let _ = self.worker.send(StationCmd::SignOut)
+      let _ = self.to_worker(StationCmd::SignOut)
     }
     return
   }
@@ -482,7 +607,33 @@ pub fn LocalStationHost::sync_session(self : LocalStationHost) -> Unit {
   if ws != "" && ws != self.last_ws {
     self.last_ws = ws
     let is_team = self.bridge.is_team_workspace(ws)
-    let _ = self.worker.send(StationCmd::AdmitWorkspace(ws, is_team))
+    let _ = self.to_worker(StationCmd::AdmitWorkspace(ws, is_team))
+  }
+}
+
+///|
+/// After each step of the core (`NetApp::on_step`): the workspaces that may use this computer's Drive published for the
+/// station worker's writes when the core's list changed them, then the bridge synced, which hands over what the step
+/// made (a credential: `on_rpc_result`). Each write of the worker takes the published set once as it begins, so a write
+/// begun after this step follows its list, as Electron reads the grant at each write (connector-runtime/index.ts:1098,
+/// 1164); nothing is rewritten when the list changes. One reader call a listed workspace, each step.
+pub fn LocalStationHost::core_stepped(self : LocalStationHost) -> Unit {
+  self.tell_drive()
+  self.bridge.sync()
+}
+
+// (the workspaces the core's list grants this computer's Drive published for the station worker when they changed)
+fn LocalStationHost::tell_drive(self : LocalStationHost) -> Unit {
+  let core = self.bridge.ports.core
+  let now : Array[String] = []
+  for w in core.workspaces() {
+    if core.workspace_local_drive(w.id) {
+      now.push(w.id)
+    }
+  }
+  if self.drive_told != Some(now) {
+    publish_drive_grants(self.drive_grants, now)
+    self.drive_told = Some(now)
   }
 }
 
@@ -496,16 +647,37 @@ pub fn LocalStationHost::snapshot_and_send(
   text : String,
   files : Array[(String, String, String)],
 ) -> Unit {
+  if self.held != "" {
+    self.bridge.local_files_failed(req_id, conv, self.held)
+    return
+  }
   let uid = self.bridge.session_user_id()
   if uid == "" || ws == "" || conv == "" || files.length() == 0 {
     self.bridge.local_files_failed(req_id, conv, "not_ready")
     return
   }
-  let _ = self.worker.send(StationCmd::SnapshotLocalFiles(req_id, ws, conv, text, uid, files.to_imm()))
+  let _ = self.to_worker(StationCmd::SnapshotLocalFiles(req_id, ws, conv, text, uid, files.to_imm()))
+}
+
+///|
+/// The station let go within this launch (main.pion, the Electron app's folders taken over): started as a launch that was
+/// never held starts it, once.
+///| This computer's `synch`, found once a held Drive node is let go (`StationCmd::SynchFound`).
+pub fn LocalStationHost::synch_found(self : LocalStationHost, bin : String) -> Unit {
+  let _ = self.worker.send(StationCmd::SynchFound(bin))
+}
+
+pub fn LocalStationHost::release(self : LocalStationHost) -> Unit {
+  if self.held == "" {
+    return
+  }
+  self.held = ""
+  self.bridge.set_local_models_available(true)
+  let _ = self.worker.send(StationCmd::Start)
 }
 
 pub fn LocalStationHost::shutdown(self : LocalStationHost) -> Unit {
-  let _ = self.worker.send(StationCmd::Shutdown)
+  let _ = self.to_worker(StationCmd::Shutdown)
 }
 
 fn LocalStationHost::on_rpc_result(self : LocalStationHost, r : comma_core::HostRpcResult) -> Unit {
@@ -514,7 +686,9 @@ fn LocalStationHost::on_rpc_result(self : LocalStationHost, r : comma_core::Host
       match self.mint_reqs.get(id) {
         Some(ws) => {
           self.mint_reqs.remove(id)
-          let _ = self.worker.send(StationCmd::TokenCreated(ws, res))
+          // (read as the file is written: the settings import's `computerMesh`, on unless it said `off`)
+          let _ = self.to_worker(StationCmd::DeviceMesh(self.bridge.ports.core.own_computers()))
+          let _ = self.to_worker(StationCmd::TokenCreated(ws, res))
         }
         None => ()
       }
@@ -524,8 +698,8 @@ fn LocalStationHost::on_rpc_result(self : LocalStationHost, r : comma_core::Host
         Some((batch_id, ref_id)) => {
           self.reg_reqs.remove(id)
           match res {
-            Ok(_) => { let _ = self.worker.send(StationCmd::LocalFileRefResult(batch_id, ref_id, 0, "")) }
-            Err((st, code)) => { let _ = self.worker.send(StationCmd::LocalFileRefResult(batch_id, ref_id, st, code)) }
+            Ok(_) => { let _ = self.to_worker(StationCmd::LocalFileRefResult(batch_id, ref_id, 0, "")) }
+            Err((st, code)) => { let _ = self.to_worker(StationCmd::LocalFileRefResult(batch_id, ref_id, st, code)) }
           }
         }
         None => ()
@@ -535,6 +709,13 @@ fn LocalStationHost::on_rpc_result(self : LocalStationHost, r : comma_core::Host
 
 fn LocalStationHost::on_event(self : LocalStationHost, ev : StationEv) -> Unit {
   match ev {
+    StationEv::StationUnavailable(why) => {
+      // (access changes answered with why, local models off, the page told; the worker still runs and still takes the
+      // quit's Shutdown: `held` is for a launch that has no worker at all)
+      self.unavailable = why
+      self.bridge.set_local_models_available(false)
+      self.bridge.set_local_station_unavailable(why)
+    }
     StationEv::NeedMintToken(ws, name, ttl, stable_id) => {
       let id = self.fresh_id()
       self.mint_reqs.set(id, ws)
@@ -562,6 +743,7 @@ fn LocalStationHost::on_event(self : LocalStationHost, ev : StationEv) -> Unit {
       self.bridge.dispatch_host_rpc(comma_core::HostRpcCmd::RegisterLocalFileRef(id, ws, run_id, ref_id, device_id))
     }
     StationEv::LocalFilesReadyToSend(req_id, conv, text, blocks) => self.bridge.send_local_files(req_id, conv, text, blocks.to_array())
+    StationEv::ConnectorBlocked(ws, why) => hostapi::log("local_station: the connection of " + ws + " not made: " + why)
     StationEv::LocalFilesFailed(req_id, conv, reason) => {
       hostapi::log("local_files: snapshot/register failed: " + reason)
       self.bridge.local_files_failed(req_id, conv, reason)

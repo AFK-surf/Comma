@@ -94,7 +94,12 @@ defmodule CommaWeb.ProactiveUnreadFallbackTest do
 
     Repo.delete_all(from(job in Oban.Job, where: job.queue == "comma_external"))
 
-    SystemsRuntime.put_env(:salix_im, :telegram_api_base_url, BanditServer.serve!(TelegramAPI))
+    SystemsRuntime.put_env(
+      :salix_im,
+      :telegram_api_base_url,
+      BanditServer.serve_shared_plug!(TelegramAPI)
+    )
+
     SystemsRuntime.put_env(:comma_web, :unread_fallback_test_pid, SystemsRuntime.Proc.self())
 
     {:ok, user} =
@@ -752,6 +757,80 @@ defmodule CommaWeb.ProactiveUnreadFallbackTest do
              )
 
     connect["connect_id"]
+  end
+
+  test "snoozes unread personal IM fallback across local night quiet hours and delivers during daytime if still unread",
+       c do
+    now = SystemsClock.utc_now()
+
+    zones = ~w(
+      Pacific/Honolulu
+      America/Anchorage
+      America/Los_Angeles
+      America/Denver
+      America/Chicago
+      America/New_York
+      America/Sao_Paulo
+      Europe/London
+      Europe/Berlin
+      Asia/Dubai
+      Asia/Kolkata
+      Asia/Singapore
+      Asia/Tokyo
+      Australia/Sydney
+      Pacific/Auckland
+    )
+
+    night_tz =
+      Enum.find(zones, fn tz ->
+        {:ok, local} = DateTime.shift_zone(now, tz)
+        local.hour >= 22 or local.hour < 8
+      end)
+
+    day_tz =
+      Enum.find(zones, fn tz ->
+        {:ok, local} = DateTime.shift_zone(now, tz)
+        local.hour in 10..20
+      end)
+
+    assert is_binary(night_tz) and is_binary(day_tz)
+
+    profile =
+      Repo.insert!(%Comma.Data.RecommendationProfile{
+        workspace_id: c.workspace["id"],
+        user_id: c.user["id"],
+        timezone: night_tz,
+        relevance_mode: "member",
+        sources: [],
+        source_revision: 1,
+        snapshot_source_revision: 1
+      })
+
+    {_key, _req, _notified} =
+      present_and_notify!(c, "qh-boundary",
+        pool: "ordinary",
+        assessment: %{
+          "role" => "act",
+          "cost" => "Needs review",
+          "reversible" => true,
+          "code" => false,
+          "signal" => false
+        }
+      )
+
+    append_router_reply!(c, "Ordinary reminder during quiet hours.")
+    [job] = fallback_jobs()
+
+    # Inside quiet hours: must snooze, ZERO Telegram sends!
+    assert {:snooze, delay_s} = ProactiveUnreadFallback.perform(job)
+    assert delay_s >= 60
+    refute_received {:telegram_sent, _}
+
+    # Outside quiet hours (morning/daytime): still unread -> delivers cleanly.
+    profile |> Ecto.Changeset.change(timezone: day_tz) |> Repo.update!()
+    assert :ok = ProactiveUnreadFallback.perform(job)
+    assert_received {:telegram_sent, %{"text" => text}}
+    assert text =~ "Ordinary reminder during quiet hours."
   end
 
   defp present_and_notify!(c, thread_id, opts \\ []) do

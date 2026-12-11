@@ -924,13 +924,15 @@ defmodule SalixIM.TaskWorkerWatch do
   Whether Task `conversation` has a silent Router and goes into review by
   itself once its Worker published a result: a Worker's child Task that
   reports to its parent Task (`SalixIM.ChildTaskReport`), a cross-Swarm
-  ask's Task (`SalixIM.CrossSwarmAskTask`), or a Dreaming run's Task.
+  ask's Task (`SalixIM.CrossSwarmAskTask`), a Dreaming run's Task, or a
+  group triage investigation's Task (`SalixIM.GroupTriageTask`).
   """
   def self_reviewing?(conversation),
     do:
       SalixIM.ChildTaskReport.reports_to_parent?(conversation) or
         SalixIM.Conversations.cross_swarm_ask_task?(conversation) or
-        SalixIM.Conversations.cxo_dreaming_task?(conversation)
+        SalixIM.Conversations.cxo_dreaming_task?(conversation) or
+        SalixIM.Conversations.group_triage_task?(conversation)
 
   @doc false
   # Recurring Tasks stay active between runs, and legacy Workflow and Triage
@@ -1311,7 +1313,8 @@ defmodule SalixIM.TaskWorkerWatch do
     with {:ok, conversation} <- ConversationActor.get_conversation(state.owner),
          reported when reported in [:ok, :unchanged] <-
            SalixIM.ChildTaskReport.notify_parent_stopped(conversation, reason, epoch),
-         :ok <- SalixIM.CrossSwarmAskTask.stopped(conversation, reason) do
+         :ok <- SalixIM.CrossSwarmAskTask.stopped(conversation, reason),
+         :ok <- SalixIM.GroupTriageTask.stopped(conversation, reason) do
       if reported == :ok, do: :ok, else: :none
     else
       _error -> :error

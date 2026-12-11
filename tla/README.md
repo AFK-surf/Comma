@@ -44,6 +44,7 @@ make tla-other                    # budget check, mesh trust, billing, signing-k
 ./tla/salix/check.sh --list        # exact Salix configuration roster, no Java
 ./tla/salix/check.sh Lease         # selected configuration
 python3 tla/check-budget.py       # physical-line inventory and budget
+python3 tla/test_check_budget.py  # model location regression, no Java
 ```
 
 Java 11+ is required. On macOS with Homebrew OpenJDK, put the installed JDK's
@@ -52,7 +53,7 @@ Java 11+ is required. On macOS with Homebrew OpenJDK, put the installed JDK's
 from branch-protection requirements if configured there.
 
 The budget check counts tracked and non-ignored `.tla` and `.cfg` files in the
-whole checkout. Moving a file outside `tla/` does not bypass the cap.
+whole checkout. Keep all `.tla` models under `tla/`. Every counted `.cfg` file uses the same budget.
 
 If you change a retained boundary, update the model and its code mapping in the
 same PR, or explain why its abstraction is unchanged. New core coverage must

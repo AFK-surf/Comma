@@ -122,7 +122,7 @@ test "new task state: a Task made leaves the page and says so with Open; a sandb
   debug_assert(m.new_task_pending.get().length() == 0, "no longer pending")
 }
 
-test "new task state: the choice put back on opening; a station of a device no longer listed is not" {
+test "new task state: the choice put back on opening; a station of a device no longer listed gives way once the lists are known" {
   let m = nt_model()
   let _ = m.dispatch(AppAction::NewTaskRestore("sandbox:acme/site@main", "builtin"))
   match m.new_task.get() {
@@ -131,8 +131,10 @@ test "new task state: the choice put back on opening; a station of a device no l
   }
   let _ = m.dispatch(AppAction::NewTaskDevicesLoaded([NewTaskDevice::{ id: "dev_1", name: "Lab", own_station: "st_1", stations: [], task_models: [] }]))
   let _ = m.dispatch(AppAction::NewTaskRestore("stillfail:dev_gone\tst_1", ""))
+  debug_assert(m.new_task_kept.get() == Some(NewTaskKept::KeptPlace(NewTaskTarget::TargetStation("dev_gone", "st_1"))), "kept, waiting on the lists")
+  let _ = m.dispatch(AppAction::NewTaskPlacesKnown(Some([]), true))
   match m.new_task.get() {
-    Some(d) => debug_assert(d.target == NewTaskTarget::TargetRepo("acme", "site", "main"), "a device not listed is not taken")
+    Some(d) => debug_assert(d.target == NewTaskTarget::TargetCloud && m.new_task_kept.get() is None, "a device not listed gives way: no station reached, the cloud")
     None => debug_assert(false, "open")
   }
 }

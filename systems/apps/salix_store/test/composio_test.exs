@@ -142,7 +142,11 @@ defmodule SalixStore.ComposioTest do
       p = 40_000 + :erlang.phash2(SystemsRuntime.Proc.make_ref(), 20_000)
 
       case ExUnit.Callbacks.start_supervised(
-             {Bandit, plug: MockComposio, port: p, ip: {127, 0, 0, 1}},
+             {Bandit,
+              plug: MockComposio,
+              port: p,
+              ip: {127, 0, 0, 1},
+              thousand_island_options: [num_acceptors: 2]},
              id: {:bandit_retry, p}
            ) do
         {:ok, _pid} -> p

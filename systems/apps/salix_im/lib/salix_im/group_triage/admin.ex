@@ -1,17 +1,20 @@
 defmodule SalixIM.GroupTriage.Admin do
   @moduledoc """
-  The admin reads and writes of Feishu, Lark and Telegram group triage that BFT calls
-  over its Salix seam (`BridgeForTeams.Salix.Client.lark_suite_triage/2`).
-  Every request names `tenant_id` and `group_id`; the Group must belong to the
-  tenant, and its Router is the Agent a source answers as.
+  The admin reads and writes of Feishu, Lark, Telegram and Slack group triage
+  that BFT calls over its Salix seam
+  (`BridgeForTeams.Salix.Client.lark_suite_triage/2`). Every request names
+  `tenant_id` and `group_id`; the Group must belong to the tenant, and its
+  Router is the Agent a source answers as. A Slack connect is shown and
+  configured only for a tenant on Slack group triage
+  (`SalixIM.GroupTriage.Slack.enabled_for?/1`); its records are in Slack's
+  own tables (`SalixIM.GroupTriage.store/1`).
 
   Message text leaves only through `reveal/1`, which BFT calls after it has
   recorded the access audit.
   """
 
-  alias SalixIM.{GroupDirectory, ProviderConnects}
-  alias SalixIM.GroupTriage.Adapter
-  alias SalixStore.GroupTriage, as: Store
+  alias SalixIM.{GroupDirectory, GroupTriage, ProviderConnects}
+  alias SalixIM.GroupTriage.{Adapter, Slack}
 
   @providers Adapter.providers()
   @max_new_chats 20
@@ -26,22 +29,26 @@ defmodule SalixIM.GroupTriage.Admin do
   def call(_function, _request), do: {:error, :invalid_request}
 
   @doc """
-  The Group's Feishu, Lark and Telegram connects with their triage switch and
-  chats. A Telegram connect also says whether its bot reads every group
+  The Group's Feishu, Lark, Telegram and Slack connects with their triage
+  switch and chats. A Telegram connect also says whether its bot reads every group
   message (`reads_all_messages`: privacy mode off when it was connected).
+  `slack_group_triage` says whether the tenant is on Slack group triage: its
+  Slack connects are here, and the older Slack triage is off for it.
   """
   def overview(request) do
     with {:ok, group} <- group(request),
+         {:ok, on_slack?} <- slack_rollout(group),
          {:ok, connects} <- ProviderConnects.list_group_im_connects(group["group_id"]),
-         {:ok, sources} <- Store.list_group_sources(group["tenant_id"], group["group_id"]) do
+         {:ok, sources} <- group_sources(group) do
       by_connect = Map.new(sources, &{{&1.provider, &1.connect_id}, &1})
 
       {:ok,
        %{
          router_agent_id: group["router_agent_id"],
+         slack_group_triage: on_slack?,
          connects:
            for connect <- connects,
-               connect["provider"] in @providers,
+               served?(connect, on_slack?),
                is_nil(connect["disabled_at"]),
                connect["owner_only"] != true,
                connect["managed_by"] != "comma_product" do
@@ -95,7 +102,7 @@ defmodule SalixIM.GroupTriage.Admin do
               present(Adapter.for(connect["provider"]).bot_identity(connect)) != nil) ||
              {:error, :bot_identity_missing},
          {:ok, source} <-
-           Store.upsert_source(%{
+           GroupTriage.store(connect["provider"]).upsert_source(%{
              tenant_id: group["tenant_id"],
              provider: connect["provider"],
              connect_id: connect["connect_id"],
@@ -125,14 +132,15 @@ defmodule SalixIM.GroupTriage.Admin do
             present(chat[:chat_name]) ||
               Adapter.for(connect["provider"]).chat_name(connect, chat.chat_id)
 
-          Store.add_or_enable_chat(%{
+          %{
             tenant_id: group["tenant_id"],
             provider: connect["provider"],
             connect_id: connect["connect_id"],
             group_id: group["group_id"],
             chat_id: chat.chat_id,
             chat_name: name || ""
-          })
+          }
+          |> add_chat()
           |> then(&{chat.chat_id, name, &1})
         end)
 
@@ -157,6 +165,28 @@ defmodule SalixIM.GroupTriage.Admin do
     end
   end
 
+  # A chat whose holder's connect was removed before its retirement released
+  # it is released now and claimed once more.
+  defp add_chat(%{provider: provider} = attrs) do
+    store = GroupTriage.store(provider)
+
+    case store.add_or_enable_chat(attrs) do
+      {:error, {:chat_already_claimed, owner}} = claimed ->
+        case ProviderConnects.release_retired_triage(
+               attrs.tenant_id,
+               provider,
+               owner.group_id,
+               owner.connect_id
+             ) do
+          :released -> store.add_or_enable_chat(attrs)
+          _held_or_unknown -> claimed
+        end
+
+      result ->
+        result
+    end
+  end
+
   @doc "Pauses or resumes one chat of a connect (`chat_id`, `enabled`)."
   def set_chat(request) do
     with {:ok, group} <- group(request),
@@ -165,12 +195,13 @@ defmodule SalixIM.GroupTriage.Admin do
          chat_id when is_binary(chat_id) <-
            present(request[:chat_id]) || {:error, :invalid_request},
          true <- is_boolean(request[:enabled]) || {:error, :invalid_request} do
-      case Store.set_chat_enabled(
+      case GroupTriage.store(connect["provider"]).set_chat_enabled(
              group["tenant_id"],
              connect["provider"],
              connect["connect_id"],
              chat_id,
-             request[:enabled]
+             request[:enabled],
+             []
            ) do
         {:ok, chat} ->
           if chat.group_id == group["group_id"],
@@ -192,14 +223,15 @@ defmodule SalixIM.GroupTriage.Admin do
       if is_binary(requested_router) and requested_router != current_router do
         {:ok, %{router_agent_id: current_router, items: [], next_cursor: nil}}
       else
-        with {:ok, page} <-
-               Store.list_activity(group["tenant_id"], current_router,
-                 provider: request[:provider],
-                 kind: request[:kind],
-                 chat_id: request[:chat_id],
-                 before: request[:before],
-                 limit: request[:limit] || 20
-               ) do
+        opts = [
+          provider: request[:provider],
+          kind: request[:kind],
+          chat_id: request[:chat_id],
+          before: request[:before],
+          limit: request[:limit] || 20
+        ]
+
+        with {:ok, page} <- activity_page(group, current_router, opts) do
           {:ok, Map.put(page, :router_agent_id, current_router)}
         end
       end
@@ -216,7 +248,11 @@ defmodule SalixIM.GroupTriage.Admin do
          batch_id when is_binary(batch_id) <-
            present(request[:batch_id]) || {:error, :invalid_request},
          {:ok, batch} <-
-           Store.get_batch_for_reveal(group["tenant_id"], group["router_agent_id"], batch_id) do
+           batch_store(batch_id).get_batch_for_reveal(
+             group["tenant_id"],
+             group["router_agent_id"],
+             batch_id
+           ) do
       {:ok,
        %{
          batch_id: batch.id,
@@ -236,6 +272,64 @@ defmodule SalixIM.GroupTriage.Admin do
   end
 
   ## Helpers
+
+  # A Slack connect is served only while its tenant is on Slack group triage.
+  defp served?(connect, on_slack?),
+    do: connect["provider"] in @providers and (connect["provider"] != "slack" or on_slack?)
+
+  defp slack_rollout(group) do
+    case Slack.rollout_status(group["tenant_id"]) do
+      {:ok, on_slack?} -> {:ok, on_slack?}
+      {:error, _reason} = error -> error
+    end
+  end
+
+  defp group_sources(group) do
+    with {:ok, shared} <-
+           SalixStore.GroupTriage.list_group_sources(group["tenant_id"], group["group_id"]),
+         {:ok, slack} <-
+           SalixStore.SlackGroupTriage.list_group_sources(group["tenant_id"], group["group_id"]) do
+      {:ok, shared ++ slack}
+    end
+  end
+
+  # One provider's page, or, without one, the newest of both stores merged
+  # by the shared `{inserted_at, id}` cursor.
+  defp activity_page(group, router, opts) do
+    case opts[:provider] do
+      provider when is_binary(provider) ->
+        GroupTriage.store(provider).list_activity(group["tenant_id"], router, opts)
+
+      _all ->
+        limit = opts[:limit] |> max(1) |> min(50)
+
+        with {:ok, shared} <-
+               SalixStore.GroupTriage.list_activity(group["tenant_id"], router, opts),
+             {:ok, slack} <-
+               SalixStore.SlackGroupTriage.list_activity(group["tenant_id"], router, opts) do
+          items =
+            Enum.sort_by(
+              shared.items ++ slack.items,
+              &{SalixStore.GroupTriage.to_us(&1.inserted_at), &1.id},
+              :desc
+            )
+
+          {page, rest} = Enum.split(items, limit)
+          more? = rest != [] or shared.next_cursor != nil or slack.next_cursor != nil
+
+          next =
+            case {more?, List.last(page)} do
+              {true, %{} = last} -> {SalixStore.GroupTriage.to_us(last.inserted_at), last.id}
+              _none -> nil
+            end
+
+          {:ok, %{items: page, next_cursor: next}}
+        end
+    end
+  end
+
+  defp batch_store("sgb_" <> _id), do: SalixStore.SlackGroupTriage
+  defp batch_store(_batch_id), do: SalixStore.GroupTriage
 
   defp group(%{tenant_id: tenant_id, group_id: group_id})
        when is_binary(tenant_id) and is_binary(group_id) do
@@ -257,27 +351,29 @@ defmodule SalixIM.GroupTriage.Admin do
   defp connect(group, request) do
     with connect_id when is_binary(connect_id) <-
            present(request[:connect_id]) || {:error, :invalid_request},
-         {:ok, %{"provider" => provider, "tenant_id" => tenant_id} = connect}
-         when provider in @providers <-
+         {:ok, %{"tenant_id" => tenant_id} = connect} <-
            ProviderConnects.get_active_connect_by_id(group["group_id"], connect_id),
+         {:ok, on_slack?} <-
+           if(connect["provider"] == "slack", do: slack_rollout(group), else: {:ok, false}),
+         true <- served?(connect, on_slack?) || {:error, :not_found},
          true <- tenant_id == group["tenant_id"] || {:error, :not_found},
          true <- connect["managed_by"] != "comma_product" || {:error, :not_found} do
       {:ok, connect}
-    else
-      {:ok, _other_provider} -> {:error, :not_found}
-      {:error, _reason} = error -> error
     end
   end
 
   defp ensure_source(group, connect, updated_by) do
-    case Store.list_group_sources(group["tenant_id"], group["group_id"]) do
+    case GroupTriage.store(connect["provider"]).list_group_sources(
+           group["tenant_id"],
+           group["group_id"]
+         ) do
       {:ok, sources} ->
         case Enum.find(
                sources,
                &(&1.provider == connect["provider"] and &1.connect_id == connect["connect_id"])
              ) do
           nil ->
-            Store.upsert_source(%{
+            GroupTriage.store(connect["provider"]).upsert_source(%{
               tenant_id: group["tenant_id"],
               provider: connect["provider"],
               connect_id: connect["connect_id"],

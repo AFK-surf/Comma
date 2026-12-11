@@ -8294,6 +8294,133 @@
       "postconditions": [
         "bridge_for_teams.migration-ledger/20261209170000=applied-and-schema-ready"
       ]
+    },
+    {
+      "id": "salix-20261210100000",
+      "owner": "salix_store",
+      "store": "postgres",
+      "version": 20261210100000,
+      "phase": "expand",
+      "source": "systems/apps/salix_store/priv/repo/migrations/20261210100000_index_lark_suite_triage_investigations.exs",
+      "checksum": "sha256:c7bb8b6fd7d8d9117bf16f684ba127f6c7f041513346a0c8d7eb8be481bb7974",
+      "execution": {
+        "transactional": false,
+        "idempotent": true,
+        "timeoutSeconds": 600
+      },
+      "postconditions": [
+        "postgres.index/lark_suite_triage_batches_investigating_idx=valid"
+      ],
+      "repair": "concurrent_index_retry"
+    },
+    {
+      "id": "comma-20261210130000",
+      "owner": "comma_core",
+      "store": "postgres",
+      "version": 20261210130000,
+      "phase": "expand",
+      "source": "systems/apps/comma_core/priv/repo/migrations/20261210130000_create_proactive_tr_records.exs",
+      "checksum": "sha256:e4f5052caab4dd12d9650f4fcb5bba94dce0297b81497968378e0799c0ad5d34",
+      "postconditions": [
+        "postgres.table/ephemeral_proactive_drafts=present",
+        "postgres.index/ephemeral_proactive_drafts_root_index=valid",
+        "postgres.index/ephemeral_proactive_drafts_profile_id_index=valid",
+        "postgres.index/ephemeral_proactive_drafts_burn_index=valid",
+        "postgres.index/ephemeral_proactive_drafts_expires_at_index=valid",
+        "postgres.constraint/ephemeral_proactive_drafts_body_bytes=present",
+        "postgres.constraint/ephemeral_proactive_drafts_root_key_bytes=present",
+        "postgres.table/proactive_tr_usage=present",
+        "postgres.index/proactive_tr_usage_owner_index=valid",
+        "postgres.index/proactive_tr_usage_used_at_index=valid"
+      ]
+    },
+    {
+      "id": "comma-20261210140000",
+      "owner": "comma_core",
+      "store": "postgres",
+      "version": 20261210140000,
+      "phase": "expand",
+      "source": "systems/apps/comma_core/priv/repo/migrations/20261210140000_add_profile_proactive_reset_generation.exs",
+      "checksum": "sha256:fdb5642292fad70719b35b3a519333373e8af318ed02405c699d96e112fcb233",
+      "postconditions": [
+        "postgres.column/comma_recommendation_profiles.proactive_reset_generation=present"
+      ]
+    },
+    {
+      "id": "bridge-20261210150000",
+      "owner": "bridge_for_teams",
+      "store": "postgres",
+      "version": 20261210150000,
+      "source": "systems/apps/bridge_for_teams_core/priv/repo/migrations/20261210150000_add_operator_profile_to_projects.exs",
+      "checksum": "sha256:4debcae6d7d8e752e2972913324400bd5361ac7ccd318881fbc8b2fdb0cff0eb",
+      "postconditions": [
+        "bridge_for_teams.migration-ledger/20261210150000=applied-and-schema-ready"
+      ]
+    },
+    {
+      "id": "salix-20261211090000",
+      "owner": "salix_store",
+      "store": "postgres",
+      "version": 20261211090000,
+      "phase": "expand",
+      "source": "systems/apps/salix_store/priv/repo/migrations/20261211090000_slack_group_triage.exs",
+      "checksum": "sha256:f2afbad086986edd2e9c003a61a8750cee9f0898fe2018a885f6be8d4486d35c",
+      "execution": {
+        "transactional": true,
+        "idempotent": false,
+        "timeoutSeconds": 60
+      },
+      "postconditions": [
+        "postgres.table/slack_group_triage_sources=present",
+        "postgres.table/slack_group_triage_chats=present",
+        "postgres.table/slack_group_triage_batches=present",
+        "postgres.table/slack_group_triage_tenants=present",
+        "postgres.index/slack_group_triage_chats_active_owner_idx=valid",
+        "postgres.index/slack_group_triage_batches_collecting_idx=valid",
+        "postgres.index/slack_group_triage_batches_investigating_idx=valid"
+      ],
+      "repair": "transaction_rollback_then_exact_retry"
+    },
+    {
+      "id": "comma-20261211140000",
+      "owner": "comma_core",
+      "store": "postgres",
+      "version": 20261211140000,
+      "phase": "expand",
+      "source": "systems/apps/comma_core/priv/repo/migrations/20261211140000_add_proactive_draft_artifact_columns.exs",
+      "checksum": "sha256:e0c40e18384025f8e7a70fe50e26638180922b825c70413e707e66125b892cc8",
+      "execution": {
+        "transactional": true,
+        "idempotent": false,
+        "timeoutSeconds": 60,
+        "lockBudgetSeconds": 5
+      },
+      "postconditions": [
+        "postgres.column/ephemeral_proactive_drafts.artifact_kind=present",
+        "postgres.column/ephemeral_proactive_drafts.artifact_mime=present",
+        "postgres.column/ephemeral_proactive_drafts.artifact_bytes=present",
+        "postgres.constraint/ephemeral_proactive_drafts_artifact_check=present"
+      ],
+      "repair": "transaction_rollback_then_exact_retry"
+    },
+    {
+      "id": "comma-20261211150000",
+      "owner": "comma_core",
+      "store": "postgres",
+      "version": 20261211150000,
+      "phase": "expand",
+      "source": "systems/apps/comma_core/priv/repo/migrations/20261211150000_extend_proactive_draft_artifact_check_for_demo.exs",
+      "checksum": "sha256:efd7e2b987f2a60c3ba947f10882e75e46af88a53777feb39a36894b230838dd",
+      "execution": {
+        "transactional": true,
+        "idempotent": false,
+        "timeoutSeconds": 60,
+        "lockBudgetSeconds": 5
+      },
+      "postconditions": [
+        "postgres.constraint/ephemeral_proactive_drafts_artifact_check=present"
+      ],
+      "repair": "transaction_rollback_then_exact_retry"
     }
   ],
   "orderingConstraints": [

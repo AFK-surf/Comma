@@ -12,7 +12,7 @@ defmodule SalixStore.FeishuMirrorStoreTest do
   @scope %{"tenant_id" => "tenant-a", "app_id" => "cli_app_a"}
 
   setup do
-    Repo.query!("TRUNCATE feishu_mirror_containers")
+    Repo.query!("DELETE FROM feishu_mirror_containers")
 
     :ok
   end

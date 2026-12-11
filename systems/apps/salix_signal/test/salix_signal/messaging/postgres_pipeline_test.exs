@@ -8,6 +8,7 @@ defmodule SalixSignal.Messaging.PostgresPipelineTest do
   # acknowledges; an owner rebuilt from the tables alone keeps the ratchets
   # in step; a fenced owner neither commits nor acknowledges.
   use SystemsClock.Case, async: false
+  use SystemsClock.Test, scope: ["Elixir.SalixStore", "Elixir.SalixSignal"]
 
   alias SalixSignal.Messaging.{Inbound, Pipeline}
   alias SalixSignal.Storage
@@ -73,9 +74,9 @@ defmodule SalixSignal.Messaging.PostgresPipelineTest do
         end)
       end)
 
-    assert_receive :holding
+    settle_receive(:holding)
     worker = SystemsRuntime.Proc.spawn(fn -> SignalAccount.deliver(bob) end)
-    wait_until_blocked(bob.account_id)
+    wait_until_blocked()
     SystemsRuntime.Proc.exit(worker, :kill)
     SystemsRuntime.Proc.send(blocker.pid, :release)
     assert {:error, :released} = SystemsRuntime.Task.await(blocker, :infinity)
@@ -119,16 +120,16 @@ defmodule SalixSignal.Messaging.PostgresPipelineTest do
   end
 
   # Waits until the receive commit waits on the held row lock.
-  defp wait_until_blocked(account_id, tries \\ 1500) do
-    %{rows: [[waiting]]} =
-      Repo.query!(
-        "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE '%signal_inbound%'"
-      )
+  defp wait_until_blocked do
+    settle_until(fn ->
+      %{rows: [[waiting]]} =
+        Repo.query!(
+          "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE '%signal_inbound%'"
+        )
 
-    cond do
-      waiting > 0 -> :ok
-      tries == 0 -> flunk("the receive commit of #{account_id} never waited")
-      true -> SystemsRuntime.Proc.sleep(20) && wait_until_blocked(account_id, tries - 1)
-    end
+      waiting > 0
+    end)
+
+    :ok
   end
 end

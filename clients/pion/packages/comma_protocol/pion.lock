@@ -18,8 +18,8 @@ subdir = "packages/json"
 [[package]]
 name = "markdown"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "tag:markdown-v0.3.0"
-rev = "d6aae63cdf1ee91d45f5317c37218eab21bd0076"
+ref = "tag:markdown-v0.4.1"
+rev = "e4e2d0ef7a33357ee47693cf8cf3aa05f5e2117d"
 subdir = "packages/markdown"
 
 [[package]]

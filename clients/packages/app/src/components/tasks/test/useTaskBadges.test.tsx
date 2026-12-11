@@ -138,46 +138,6 @@ describe("useTaskBadges", () => {
     expect(onOpen).toHaveBeenCalledExactlyOnceWith({ schedule: "unknown" });
   });
 
-  it("shows a Task's pull request after its labels, and nothing for a Task without one", async () => {
-    const labels = labelsCore({ catalog: catalog() });
-    const url = "https://github.com/acme/api/pull/4248";
-    function Cards() {
-      const badges = useTaskBadges(GROUP, [
-        {
-          conversationId: "task-pr",
-          labels: ["lbl_work"],
-          pullRequest: { number: 4248, state: "merged", url },
-        },
-        // A pull request alone still makes a badge row.
-        { conversationId: "task-only", pullRequest: { number: 7, state: "open", url } },
-        { conversationId: "task-none", labels: [] },
-      ]);
-      return (
-        <>
-          {["task-pr", "task-only", "task-none"].map((id) => (
-            <div data-testid={id} key={id}>
-              {badges.renderTaskBadges({ conversationId: id })}
-            </div>
-          ))}
-        </>
-      );
-    }
-    render(<Cards />, { wrapper: labels.wrapper });
-    await flush();
-    const chips = [...screen.getByTestId("task-pr").querySelectorAll("[data-chip]")];
-    expect(
-      chips.map((chip) => [chip.getAttribute("data-chip"), chip.textContent])
-    ).toEqual([
-      ["label", "Work"],
-      ["pull-request", "PR #4248, Merged"],
-    ]);
-    expect(
-      within(screen.getByTestId("task-pr")).getByTitle("Merged")
-    ).toBeInTheDocument();
-    expect(screen.getByTestId("task-only")).toHaveTextContent("PR #7");
-    expect(screen.getByTestId("task-none")).toBeEmptyDOMElement();
-  });
-
   it("says where a station's Task runs, never with the model as the place", async () => {
     const labels = labelsCore({ catalog: catalog() });
     const tasks = [

@@ -57,7 +57,7 @@ defmodule SalixIM.SlackHistoryMirrorTest do
   setup do
     keys = [
       :slack_api_base_url,
-      :slack_triage_clickhouse_reader_mod,
+      :slack_message_mirror_reader_mod,
       :slack_message_mirror_mod,
       :history_mirror_test_owner,
       :history_mirror_test_read
@@ -75,9 +75,9 @@ defmodule SalixIM.SlackHistoryMirrorTest do
     end)
 
     :ok = SalixStore.S3.Fake.reset()
-    port = BanditServer.start!(fn port -> {Bandit, plug: AuthorityOnly, port: port} end)
+    port = BanditServer.start_plug!(AuthorityOnly)
     SystemsRuntime.put_env(:salix_im, :slack_api_base_url, "http://127.0.0.1:#{port}/api")
-    SystemsRuntime.put_env(:salix_im, :slack_triage_clickhouse_reader_mod, Mirror)
+    SystemsRuntime.put_env(:salix_im, :slack_message_mirror_reader_mod, Mirror)
     SystemsRuntime.put_env(:salix_im, :slack_message_mirror_mod, Mirror)
     SystemsRuntime.put_env(:salix_im, :history_mirror_test_owner, SystemsRuntime.Proc.self())
 
@@ -224,7 +224,7 @@ defmodule SalixIM.SlackHistoryMirrorTest do
 
     SystemsRuntime.put_env(
       :salix_im,
-      :slack_triage_clickhouse_reader_mod,
+      :slack_message_mirror_reader_mod,
       SalixAnalytics.SlackMirror.Reader
     )
 

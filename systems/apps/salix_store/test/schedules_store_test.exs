@@ -5,7 +5,7 @@ defmodule SalixStore.SchedulesStoreTest do
   alias SalixStore.{Repo, ScheduleRuns, Schedules}
 
   setup do
-    Repo.query!("TRUNCATE schedules, schedule_runs")
+    Repo.query!("WITH _a AS (DELETE FROM schedule_runs) DELETE FROM schedules")
     :ok
   end
 

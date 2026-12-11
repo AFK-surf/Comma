@@ -6,7 +6,7 @@ defmodule SalixIM.SlackObservedReadReceiptTest do
 
   alias SalixIM.Provider.Slack.API
   alias SalixIM.TestSupport.BanditServer
-  alias SalixIM.Triage.CanonicalJSON
+  alias SalixIM.CanonicalJSON
 
   defmodule SlackLoopback do
     use Plug.Builder
@@ -468,7 +468,7 @@ defmodule SalixIM.SlackObservedReadReceiptTest do
     SystemsRuntime.put_env(:salix_im, :slack_receipt_test_owner, SystemsRuntime.Proc.self())
     SystemsRuntime.put_env(:salix_im, :slack_receipt_test_response, :success)
 
-    port = BanditServer.start!(fn port -> {Bandit, plug: SlackLoopback, port: port} end)
+    port = BanditServer.start_plug!(SlackLoopback)
     base_url = "http://127.0.0.1:#{port}/api"
     SystemsRuntime.put_env(:salix_im, :slack_api_base_url, base_url)
 

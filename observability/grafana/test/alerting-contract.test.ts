@@ -29,6 +29,7 @@ describe("Grafana staging alerting contract", () => {
       "comma-stg-meeting-runtime-lost",
       "comma-stg-meeting-stuck",
       "comma-stg-meeting-delivery-error",
+      "comma-stg-proactive-tr-accept-rate",
     ]);
     expect(queryExpression(byUid.get("comma-stg-llm-error"))).toBe(
       businessAlertShadowContracts.llmLogicalRequestError.breachExpression,
@@ -44,6 +45,9 @@ describe("Grafana staging alerting contract", () => {
     );
     expect(queryExpression(byUid.get("comma-stg-meeting-delivery-error"))).toBe(
       businessAlertShadowContracts.meetingDeliveryError.breachExpression,
+    );
+    expect(queryExpression(byUid.get("comma-stg-proactive-tr-accept-rate"))).toBe(
+      businessAlertShadowContracts.proactiveTrAcceptance.breachExpression,
     );
 
     for (const rule of businessAlertRules) {

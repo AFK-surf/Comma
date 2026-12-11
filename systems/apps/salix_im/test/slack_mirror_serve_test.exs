@@ -141,20 +141,20 @@ defmodule SalixIM.SlackMirrorServeTest do
 
   setup do
     previous_mirror = SystemsRuntime.get_env(:salix_im, :slack_message_mirror_mod)
-    previous_reader = SystemsRuntime.get_env(:salix_im, :slack_triage_clickhouse_reader_mod)
+    previous_reader = SystemsRuntime.get_env(:salix_im, :slack_message_mirror_reader_mod)
 
     on_exit(fn ->
       restore_env(:salix_im, :slack_message_mirror_mod, previous_mirror)
-      restore_env(:salix_im, :slack_triage_clickhouse_reader_mod, previous_reader)
+      restore_env(:salix_im, :slack_message_mirror_reader_mod, previous_reader)
     end)
 
-    Repo.query!("TRUNCATE slack_mirror_outbox")
+    Repo.query!("DELETE FROM slack_mirror_outbox")
     :ok
   end
 
   test "slack.get_channel_history reads the mirror instead of Slack" do
     SystemsRuntime.put_env(:salix_im, :slack_message_mirror_mod, Mirror)
-    SystemsRuntime.put_env(:salix_im, :slack_triage_clickhouse_reader_mod, Reader)
+    SystemsRuntime.put_env(:salix_im, :slack_message_mirror_reader_mod, Reader)
 
     assert {:ok, %{"messages" => [message], "has_more" => false}} =
              Slack.call(%{}, connect(), "slack.get_channel_history", %{
@@ -174,7 +174,7 @@ defmodule SalixIM.SlackMirrorServeTest do
 
   test "a finished mirror page that is not fully indexed is incomplete, not empty" do
     SystemsRuntime.put_env(:salix_im, :slack_message_mirror_mod, Mirror)
-    SystemsRuntime.put_env(:salix_im, :slack_triage_clickhouse_reader_mod, Reader)
+    SystemsRuntime.put_env(:salix_im, :slack_message_mirror_reader_mod, Reader)
 
     assert {:ok, page} =
              Slack.call(%{}, connect(), "slack.get_channel_history", %{"channel" => "C9"})
@@ -186,7 +186,7 @@ defmodule SalixIM.SlackMirrorServeTest do
 
   test "slack.search reads the mirror and does not call Slack" do
     SystemsRuntime.put_env(:salix_im, :slack_message_mirror_mod, Mirror)
-    SystemsRuntime.put_env(:salix_im, :slack_triage_clickhouse_reader_mod, Reader)
+    SystemsRuntime.put_env(:salix_im, :slack_message_mirror_reader_mod, Reader)
 
     assert {:ok, page} =
              Slack.call(%{}, connect(), "slack.search", %{"query" => "deploy"})
@@ -201,7 +201,7 @@ defmodule SalixIM.SlackMirrorServeTest do
 
   test "slack.search pages fit 48 KB, cut long text to a hit window, and resume without loss" do
     SystemsRuntime.put_env(:salix_im, :slack_message_mirror_mod, Mirror)
-    SystemsRuntime.put_env(:salix_im, :slack_triage_clickhouse_reader_mod, BulkReader)
+    SystemsRuntime.put_env(:salix_im, :slack_message_mirror_reader_mod, BulkReader)
 
     pages = search_all(%{"query" => "deploy", "count" => 200}, [])
 

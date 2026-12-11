@@ -22,10 +22,6 @@ defmodule SalixIM.TelegramSendTelemetryTest do
           "missing-result" ->
             {200, %{"ok" => true}}
 
-          "timeout" ->
-            SystemsRuntime.Proc.sleep(100)
-            {200, %{"ok" => true, "result" => %{}}}
-
           "blocked-body" ->
             {200,
              %{"ok" => false, "error_code" => 403, "description" => "private-provider-error"}}
@@ -45,8 +41,8 @@ defmodule SalixIM.TelegramSendTelemetryTest do
   setup do
     previous = SystemsRuntime.get_env(:salix_im, :telegram_api_base_url)
     previous_req = Req.default_options()
-    port = BanditServer.start!(fn port -> {Bandit, plug: API, port: port} end)
-    SystemsRuntime.put_env(:salix_im, :telegram_api_base_url, "http://127.0.0.1:#{port}")
+    base_url = BanditServer.serve_shared!(API)
+    SystemsRuntime.put_env(:salix_im, :telegram_api_base_url, base_url)
 
     start_supervised!(
       {TelemetryMetricsPrometheus.Core,

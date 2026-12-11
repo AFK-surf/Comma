@@ -43,6 +43,8 @@ const message = (
   ...extra,
 });
 const text = (seq: number) => message(seq, [{ type: "text", text: `message ${seq}` }]);
+// Matches Comma.TaskActivityMessages.slim/1: view=activity keeps every agent message with one empty text block.
+const slimText = (seq: number) => message(seq, [{ type: "text", text: "" }]);
 const milestone = (seq: number, title: string) =>
   message(seq, [{ type: "milestone", title }]);
 const brief = message(1, [{ type: "text", text: "Write the invites." }], {
@@ -158,7 +160,7 @@ describe("a Task's Activity in a window's view", () => {
       const seq = i + 1;
       if (seq === 1) return brief;
       if (seq === 2) return milestone(2, "Wrote the agenda");
-      return text(seq);
+      return seq > 40_100 ? text(seq) : slimText(seq);
     });
     const t = await setup(long);
 

@@ -19,10 +19,11 @@ fn cc_msg_no_seq(id : String, actor : String, text : String) -> String {
 
 test "chat: open_chat avoids duplicate history fetch while loading and merge_messages orders across unsequenced gaps" {
   let h = signed_in_host()
-  // OpenChat called twice while messages is empty & loading is true -> MUST send only 1 GET /messages!
+  // OpenChat called twice while its first read is under way -> MUST send only 1 read (a conversation not known yet:
+  // its detail, conversationChannel.ts `pollOnce`)
   h.cmd(CoreCmd::OpenChat(GROUP, CONV))
   h.cmd(CoreCmd::OpenChat(GROUP, CONV))
-  debug_assert(cc_count(h, "GET", "/v1/comma/groups/g_1/conversations/cnv_1/messages") == 1, "no duplicate history fetch while loading")
+  debug_assert(cc_count(h, "GET", "/v1/comma/groups/g_1/conversations/cnv_1") == 1, "no duplicate history fetch while loading")
 
   // Unsorted sequenced messages interleaved with unsequenced messages.
   let body = "{\"data\":[" +
@@ -32,7 +33,7 @@ test "chat: open_chat avoids duplicate history fetch while loading and merge_mes
     msg("m3", 3, "agent", "three", "") + "," +
     cc_msg_no_seq("u2", "agent", "unseq-2") +
     "],\"has_older\":false}"
-  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations/cnv_1/messages", 200, body), "history answered")
+  debug_assert(h.answer_detail("g_1", "cnv_1", body, kind="user_chat"), "history answered")
   match h.core.chat_view(CONV) {
     Some(v) => {
       debug_assert(v.rows.length() == 5, "five rows")
@@ -79,11 +80,14 @@ test "chat: tasks stream 409 session_changed triggers re-probe; chat stream back
   // Chat stream 500 backoff sequence: 1s, 2s, 4s, 8s, 15s, 15s; then 401 signs out immediately.
   let path = "/v1/comma/groups/g_1/conversations/cnv_1/events"
   h.cmd(CoreCmd::OpenChat(GROUP, CONV))
+  // (its first read says it is a user chat, whose stream is `/events`)
+  debug_assert(h.answer_detail("g_1", "cnv_1", "{\"data\":[]}", kind="user_chat"), "read")
   for wait in [1000L, 2000L, 4000L, 8000L, 15000L, 15000L] {
     debug_assert(h.stream_accept(path, 500, "{\"error\":\"internal\"}"), "500 refused")
     h.advance(wait - 1L)
     debug_assert(!h.stream_open(path), "not before backoff")
-    h.advance(1L)
+    // (and up to 249 ms more, `jitterMs`)
+    h.advance(250L)
     debug_assert(h.stream_open(path), "reconnected at backoff")
   }
   debug_assert(h.stream_accept(path, 401, "{\"error\":\"unauthorized\"}"), "chat stream 401")
@@ -95,7 +99,7 @@ test "cards: multi-select deduplicates choices, enforces allow_other, and dismis
   h.cmd(CoreCmd::OpenChat("g_1", "t_run"))
   let multi_q = "{\"message_id\":\"m_multi\",\"seq\":1,\"kind\":\"message\",\"actor_type\":\"agent\",\"agent_id\":\"ag_1\",\"content\":[{\"type\":\"question\",\"prompt\":\"Pick\",\"multi_select\":true,\"allow_other\":false,\"skip_behavior\":\"dismiss\",\"choices\":[{\"id\":\"a\",\"label\":\"Alpha\"},{\"id\":\"b\",\"label\":\"Beta\"}]}]}"
   let single_q = "{\"message_id\":\"m_single\",\"seq\":2,\"kind\":\"message\",\"actor_type\":\"agent\",\"agent_id\":\"ag_1\",\"content\":[{\"type\":\"question\",\"prompt\":\"One\",\"multi_select\":false,\"allow_other\":true,\"skip_behavior\":\"dismiss\",\"choices\":[{\"id\":\"x\",\"label\":\"X\"},{\"id\":\"y\",\"label\":\"Y\"}]}]}"
-  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations/t_run/messages?limit=50", 200, "{\"data\":[" + multi_q + "," + single_q + "]}"), "history")
+  debug_assert(h.answer_detail("g_1", "t_run", "{\"data\":[" + multi_q + "," + single_q + "]}", kind="agent_task"), "history")
 
   // Disallowed other text is rejected.
   h.cmd(CoreCmd::AnswerCard("t_run", "m_multi", ["a"].to_imm(), Some("extra"), false))
@@ -141,7 +145,7 @@ test "cards: multi-select deduplicates choices, enforces allow_other, and dismis
   let _ = h_zh.respond("POST", "/v1/comma/me/bootstrap", 200, BOOTSTRAP)
   let _ = h_zh.respond("GET", "/v1/comma/groups/g_1/conversations?archive=include", 200, TASKS)
   h_zh.cmd(CoreCmd::OpenChat("g_1", "t_run"))
-  let _ = h_zh.respond("GET", "/v1/comma/groups/g_1/conversations/t_run/messages?limit=50", 200, "{\"data\":[" + single_q + "]}")
+  debug_assert(h_zh.answer_detail("g_1", "t_run", "{\"data\":[" + single_q + "]}"), "read")
   h_zh.cmd(CoreCmd::AnswerCard("t_run", "m_single", [].to_imm(), None, true))
   debug_assert(lv_body(h_zh, "POST", "/v1/comma/groups/g_1/conversations/t_run/messages").contains("已忽略。"), "zh-CN profile uses zh dismiss text")
 }

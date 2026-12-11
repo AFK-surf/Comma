@@ -1,0 +1,138 @@
+// A board column's next page, as the Electron app reads it (TaskWorkspace.tsx: `pageEnd(true)`, ScrollAreaLoadMore):
+// the row at its end is asked of only once it is in sight, the column scrolling; till then the board stays on the
+// page it has, its columns' counts what is loaded. Measured on the web app with the same Tasks (147 of them, newest
+// change first, 50 a page): its first page is all it reads, a column's end 326 under its viewport never asking. The
+// row is one of the column's own, after its last card, the loading mark in it over no card.
+
+import "comma_app_state"
+import "signals"
+import "ui"
+import "view"
+
+// (147 Tasks newest change first: 6 to review, 10 running, 25 cancelled, the rest done)
+fn tbpg_tasks(n : Int) -> Array[comma_app_state::TaskItem] {
+  let review = [1, 4, 9, 15, 22, 30]
+  let running = [0, 2, 3, 5, 7, 11, 13, 18, 26, 40]
+  let out : Array[comma_app_state::TaskItem] = []
+  let mut cancelled = 0
+  for i in 0..<147 {
+    let state = if review.contains(i) {
+      comma_app_state::TaskState::NeedsReview
+    } else if running.contains(i) {
+      comma_app_state::TaskState::InProgress
+    } else if i % 5 == 3 && cancelled < 25 {
+      cancelled += 1
+      comma_app_state::TaskState::Cancelled
+    } else {
+      comma_app_state::TaskState::Done
+    }
+    if i < n {
+      out.push(comma_app_state::TaskItem::{ id: "t-\{i}", title: "Task \{i}: check the build and write the notes", state, assignee: "p-lin", priority: 1, updated_ms: comma_app_state::fixture_now_ms - i.to_int64() * 600000L, report: "" })
+    }
+  }
+  out
+}
+
+fn tbpg_asks(fx : Array[comma_app_state::Effect]) -> Int {
+  let mut n = 0
+  for e in fx {
+    if e == comma_app_state::Effect::LoadMoreTasks {
+      n += 1
+    }
+  }
+  n
+}
+
+fn tbpg_board(loading~ : Bool = false) -> (comma_app_state::AppModel, Array[comma_app_state::Effect], ui::Tester) {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None), tasks=tbpg_tasks(50))
+  let fx = effects_of(m)
+  m.act(comma_app_state::AppAction::TasksPaging(comma_app_state::TaskPaging::{ has_more: true, loading_more: loading }))
+  let t = page(m)
+  t.run_shown(1500.0)
+  (m, fx, t)
+}
+
+test "Tasks board: a first page whose columns scroll is all it reads till a column's end comes in sight" {
+  let (m, fx, t) = tbpg_board()
+  debug_assert(tbpg_asks(fx) == 0, "the first page's columns scroll, no end in sight: nothing asked: \{tbpg_asks(fx)}")
+  debug_assert(!signals::untracked(fn() { m.task_paging.get() }).loading_more, "and nothing loading")
+  // (the running column scrolled to its end: its end row in sight, the next page asked for once)
+  let area = t.get(view::Role::ScrollArea, label=msg("tasks_in_progress")).rect
+  t.wheel(area.0 + area.2 * 0.5, area.1 + area.3 * 0.5, 100000.0)
+  t.run_for(600.0)
+  debug_assert(tbpg_asks(fx) == 1, "its end in sight: the next page asked for once: \{tbpg_asks(fx)}")
+  t.run_for(600.0)
+  debug_assert(tbpg_asks(fx) == 1, "one ask while it is read: \{tbpg_asks(fx)}")
+  t.dispose()
+}
+
+test "Tasks board: the loading mark is a row of its own after a column's last card, over none of the cards" {
+  let (_m, _fx, t) = tbpg_board(loading=true)
+  let seen : Array[String] = []
+  for col in [msg("tasks_in_progress"), msg("tasks_needs_review"), msg("tasks_done"), msg("tasks_cancelled")] {
+    let area = t.get(view::Role::ScrollArea, label=col)
+    for mark in t.all(view::Role::Status, label=msg("common_loading_more"), within=area) {
+      seen.push(col)
+      for card in t.all(view::Role::Button, within=area) {
+        if card.rect.3 > 40.0 {
+          let over = mark.rect.1 < card.rect.1 + card.rect.3 && card.rect.1 < mark.rect.1 + mark.rect.3
+          debug_assert(!over, "\{col}: the mark (\{mark.rect.1} … \{mark.rect.1 + mark.rect.3}) over a card (\{card.rect.1} … \{card.rect.1 + card.rect.3})")
+        }
+      }
+    }
+  }
+  // (a short column's end is in sight: its mark shows, under its last card)
+  debug_assert(seen.contains(msg("tasks_needs_review")), "the short column shows its mark: " + seen.join(", "))
+  t.dispose()
+}
+
+test "Tasks board: a page that lands and pushes a column's end out of sight asks nothing more till that end is reached again" {
+  let (m, fx, t) = tbpg_board()
+  let area = t.get(view::Role::ScrollArea, label=msg("tasks_done")).rect
+  t.wheel(area.0 + area.2 * 0.5, area.1 + area.3 * 0.5, 100000.0)
+  t.run_for(600.0)
+  debug_assert(tbpg_asks(fx) == 1, "the done column's end in sight: one ask: \{tbpg_asks(fx)}")
+  // (a second page lands in the model: its done Tasks go under the column's last card, its end out of sight. Eight
+  // Tasks, not fifty: rows entering in one write each subscribe, and fifty trip the Tester's fan-out limit, as before
+  // this change too)
+  m.act(comma_app_state::AppAction::TasksLoaded(tbpg_tasks(58)))
+  m.act(comma_app_state::AppAction::TasksPaging(comma_app_state::TaskPaging::{ has_more: true, loading_more: false }))
+  t.run_for(1500.0)
+  debug_assert(tbpg_asks(fx) == 1, "the page's own layout leaves the end out of sight: nothing more asked: \{tbpg_asks(fx)}")
+  t.wheel(area.0 + area.2 * 0.5, area.1 + area.3 * 0.5, 100000.0)
+  t.run_for(600.0)
+  debug_assert(tbpg_asks(fx) == 2, "the new end reached: the third page asked for: \{tbpg_asks(fx)}")
+  t.dispose()
+}
+
+// (a board made while its last page read failed: the needs-review column's Retry row cut by its foot, so it scrolls
+// and its end is in sight from its first layout)
+fn tbpg_failed_board(h : Double) -> (comma_app_state::AppModel, Array[comma_app_state::Effect], ui::Tester) {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None), tasks=tbpg_tasks(50))
+  let fx = effects_of(m)
+  m.act(comma_app_state::AppAction::TasksPaging(comma_app_state::TaskPaging::{ has_more: true, loading_more: false }))
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TasksLoad(comma_app_state::TasksLoad::{ loading: false, error: "", more_failed: true }))))
+  let t = page(m, h=h)
+  t.run_shown(1500.0)
+  (m, fx, t)
+}
+
+test "Tasks board: a column made after a failed page, its end in sight at once, asks nothing till Retry" {
+  // (where the Retry row ends at 900 tall, then a window as much shorter as leaves half of it under the column's foot)
+  let (_m0, _fx0, t0) = tbpg_failed_board(900.0)
+  let area0 = t0.get(view::Role::ScrollArea, label=msg("tasks_needs_review")).rect
+  let retry0 = t0.get(view::Role::Button, label=msg("common_retry"), within=t0.get(view::Role::ScrollArea, label=msg("tasks_needs_review"))).rect
+  let h = 900.0 - (area0.1 + area0.3 - (retry0.1 + retry0.3)) - retry0.3 * 0.5
+  t0.dispose()
+  let (_m, fx, t) = tbpg_failed_board(h)
+  let col = t.get(view::Role::ScrollArea, label=msg("tasks_needs_review"))
+  let retry = t.get(view::Role::Button, label=msg("common_retry"), within=col)
+  let foot = col.rect.1 + col.rect.3
+  debug_assert(retry.rect.1 < foot && foot < retry.rect.1 + retry.rect.3, "at \{h} tall the Retry row (\{retry.rect.1} … \{retry.rect.1 + retry.rect.3}) is cut by the column's foot (\{foot})")
+  t.run_for(1500.0)
+  debug_assert(tbpg_asks(fx) == 0, "a failed page's end in sight from the first: nothing asked by itself: \{tbpg_asks(fx)}")
+  t.tap(retry.rect.0 + retry.rect.2 * 0.5, retry.rect.1 + 4.0)
+  t.run_for(300.0)
+  debug_assert(tbpg_asks(fx) == 1, "Retry asks once: \{tbpg_asks(fx)}")
+  t.dispose()
+}

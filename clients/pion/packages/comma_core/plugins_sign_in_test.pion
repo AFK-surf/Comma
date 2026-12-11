@@ -1,6 +1,6 @@
 // An install's sign-in in the browser over `FakeHost` (P1-245, 246): checked every 2 s with the server's own attempt
-// until it is done, refused or given up, and never after the page is left, the plugin taken out, the workspace switched
-// or the session ended. What an install or uninstall ended with, as it is told. Answers that come out of order.
+// until it is done, refused or given up, whatever page shows, and never after the plugin is taken out or the session
+// ended. What an install or uninstall ended with, as it is told. Answers that come out of order.
 
 import "comma_protocol"
 
@@ -24,7 +24,7 @@ fn ps_host() -> FakeHost {
 // (an install answered with its page: the sign-in is waited on)
 fn ps_waiting() -> FakeHost {
   let h = ps_host()
-  h.cmd(CoreCmd::SetPluginEnabled("github", true))
+  h.cmd(CoreCmd::InstallPlugin(plugin_ask("ws_1", "github")))
   debug_assert(h.respond("POST", PS_INSTALL, 200, ps_answer(false, "{\"authorizationUrl\":\"https://github.example/auth\",\"state\":\"st_1\"}")), "installed at the server")
   debug_assert(h.core.plugins().authorization == Some(("github", "https://github.example/auth")) && ps_activity(h) == "authorizing", "waits on the page")
   h
@@ -100,41 +100,37 @@ test "plugins sign-in: given up after 120 s and at most 60 checks, and said once
   debug_assert(g.core.plugins().authorization.is_none() && ps_kinds(g) == "authorization_timed_out:github:", "given up all the same")
 }
 
-test "plugins sign-in: left, its timer stops; shown again it is checked at once, past its end too, then given up" {
+test "plugins sign-in: checked while no page shows it, past its end never; the page shown again keeps what a check found" {
+  // (plugins.test.ts:1337: the core checks it, whatever page shows)
   let h = ps_waiting()
-  let timers = h.timer_count()
-  h.cmd(CoreCmd::PluginsShown(false))
-  debug_assert(h.timer_count() == timers - 1, "its timer stopped")
-  h.advance(60000L)
-  debug_assert(ps_asks(h) == 1 && ps_activity(h) == "authorizing", "nothing asked while away; the sign-in kept")
-  h.cmd(CoreCmd::PluginsShown(true))
-  debug_assert(ps_asks(h) == 2, "checked at once")
-  debug_assert(ps_pending(h), "still waited on")
+  h.cmd(CoreCmd::SelectWorkspace("ws_1"))
   h.advance(2000L)
-  debug_assert(ps_asks(h) == 3, "and every 2 s again")
-  // (left with a check in flight: its answer counts, no other follows)
-  h.cmd(CoreCmd::PluginsShown(false))
-  debug_assert(ps_pending(h), "answered")
-  h.advance(200000L)
-  debug_assert(ps_asks(h) == 3, "none follows")
-  h.cmd(CoreCmd::PluginsShown(true))
-  debug_assert(ps_asks(h) == 4, "past its end: one check, for what was done in the browser meanwhile")
-  debug_assert(h.respond("POST", PS_INSTALL, 200, ps_answer(true, "null")) && h.core.plugins().plugins[0].plugin.installed && ps_kinds(h) == "", "which finishes it")
-  // (not done: given up then)
+  debug_assert(ps_asks(h) == 2 && ps_pending(h), "checked at 2 s")
+  h.advance(2000L)
+  debug_assert(ps_asks(h) == 3, "and every 2 s")
+  debug_assert(h.respond("POST", PS_INSTALL, 200, ps_answer(true, "null")), "done in the browser")
+  h.cmd(CoreCmd::OpenPlugins)
+  debug_assert(h.fail("GET", "/v1/comma/workspaces/ws_1/plugins", "offline"), "the catalog out of reach")
+  debug_assert(h.core.plugins().plugins[0].plugin.installed && ps_activity(h) == "idle" && ps_kinds(h) == "", "what the check found is kept")
+  // (not done: given up at its end, and nothing asked after it)
   let g = ps_waiting()
-  g.cmd(CoreCmd::PluginsShown(false))
-  g.advance(200000L)
-  g.cmd(CoreCmd::PluginsShown(true))
-  debug_assert(ps_pending(g) && g.core.plugins().authorization.is_none() && ps_kinds(g) == "authorization_timed_out:github:", "given up")
+  let mut at = 0L
+  while at < 120000L {
+    g.advance(2000L)
+    at += 2000L
+    let _ = ps_pending(g)
+  }
+  debug_assert(g.core.plugins().authorization.is_none() && ps_kinds(g) == "authorization_timed_out:github:", "given up")
+  let asks = ps_asks(g)
   g.advance(60000L)
-  debug_assert(ps_asks(g) == 2, "with no other check")
+  debug_assert(ps_asks(g) == asks, "with no other check")
 }
 
-test "plugins sign-in: an uninstall, another workspace or a sign-out ends it, and a check answered late changes nothing" {
+test "plugins sign-in: an uninstall or a sign-out ends it, and a check answered late changes nothing; another workspace does not" {
   // Let go before it was installed: there is nothing at the server to take out.
   let h = ps_waiting()
   h.advance(2000L)
-  h.cmd(CoreCmd::SetPluginEnabled("github", false))
+  h.cmd(CoreCmd::UninstallPlugin("ws_1", "github"))
   debug_assert(lv_count(h, "DELETE", "/v1/comma/workspaces/ws_1/plugins/github") == 0 && h.core.plugins().authorization.is_none() && ps_activity(h) == "idle", "let go")
   debug_assert(h.respond("POST", PS_INSTALL, 200, ps_answer(true, "null")), "the check, late")
   debug_assert(!h.core.plugins().plugins[0].plugin.installed, "the late check is not its state")
@@ -143,23 +139,19 @@ test "plugins sign-in: an uninstall, another workspace or a sign-out ends it, an
   // An installed plugin taken out while its reconnect is waited on.
   let u = ps_host()
   let at = "/v1/comma/workspaces/ws_1/plugins/linear"
-  u.cmd(CoreCmd::ReauthorizePluginSource("linear", "conn_1", None))
+  u.cmd(CoreCmd::ReauthorizePlugin(PluginAsk::{ ..plugin_ask("ws_1", "linear"), connection: "conn_1" }))
   debug_assert(u.respond("POST", at + "/reauthorize", 200, "{\"plugin\":" + lv_plugin("linear", true) + ",\"authorization\":{\"authorizationUrl\":\"https://linear.example/auth\",\"state\":\"ra_1\"}}"), "its page")
-  u.cmd(CoreCmd::SetPluginEnabled("linear", false))
+  u.cmd(CoreCmd::UninstallPlugin("ws_1", "linear"))
   debug_assert(u.core.plugins().authorization.is_none() && u.respond("DELETE", at, 200, lv_plugin("linear", false)), "taken out")
+  debug_assert(lv_body(u, "POST", at + "/personal-sources/cancel") == "{\"state\":\"ra_1\"}", "its sign-in let go at the server (plugins.ts:1541)")
   u.advance(200000L)
   debug_assert(lv_count(u, "POST", at + "/reauthorize") == 1 && ps_kinds(u) == "", "not checked")
-  // Another workspace: told by the pages, or found by the timer itself.
-  for told in [true, false] {
-    let w = ps_waiting()
-    w.cmd(CoreCmd::SelectWorkspace("ws_2"))
-    if told {
-      w.cmd(CoreCmd::PluginsShown(true))
-      debug_assert(w.core.plugins().authorization.is_none(), "let go at once")
-    }
-    w.advance(200000L)
-    debug_assert(ps_asks(w) == 1 && w.core.plugins().authorization.is_none() && ps_kinds(w) == "", "nothing asked for the one left")
-  }
+  // Another workspace: it goes on there (plugins.ts:407-410 only invalidates the catalogs).
+  let w = ps_waiting()
+  w.cmd(CoreCmd::SelectWorkspace("ws_2"))
+  w.cmd(CoreCmd::OpenPlugins)
+  w.advance(2000L)
+  debug_assert(ps_asks(w) == 2 && w.core.plugin_attempt() is Some(_), "still checked from ws_2")
   // Signed out.
   let s = ps_waiting()
   s.cmd(CoreCmd::SignOut)
@@ -177,7 +169,7 @@ test "plugins sign-in: the next account's page follows with its own time; a reco
   // A reconnect of an installed plugin: it stays installed, and its connections are read again once done.
   let g = ps_host()
   let at = "/v1/comma/workspaces/ws_1/plugins/linear"
-  g.cmd(CoreCmd::ReauthorizePluginSource("linear", "conn_1", None))
+  g.cmd(CoreCmd::ReauthorizePlugin(PluginAsk::{ ..plugin_ask("ws_1", "linear"), connection: "conn_1" }))
   debug_assert(g.respond("POST", at + "/reauthorize", 200, "{\"plugin\":" + lv_plugin("linear", true) + ",\"authorization\":{\"authorizationUrl\":\"https://linear.example/auth\",\"state\":\"ra_1\"}}"), "its page")
   debug_assert(g.core.plugins().plugins[1].activity == "idle" && g.core.plugins().authorization == Some(("linear", "https://linear.example/auth")), "an installed plugin, its page opened")
   g.advance(2000L)
@@ -191,7 +183,7 @@ test "plugins sign-in: the next account's page follows with its own time; a reco
 test "plugins: why an install or an uninstall failed is told once, by the server's code, else its status" {
   let h = ps_host()
   let refused = fn(status : Int, code : String) -> String {
-    h.cmd(CoreCmd::SetPluginEnabled("github", true))
+    h.cmd(CoreCmd::InstallPlugin(plugin_ask("ws_1", "github")))
     debug_assert(h.respond("POST", PS_INSTALL, status, "{\"error\":\"" + code + "\"}"), "answered")
     debug_assert(ps_activity(h) == "idle", "at rest again")
     ps_kinds(h)
@@ -204,10 +196,10 @@ test "plugins: why an install or an uninstall failed is told once, by the server
   debug_assert(refused(503, "plugins_unavailable") == "install_failed:github:unavailable", "503")
   debug_assert(refused(422, "plugin_credential_rejected") == "install_failed:github:credential_rejected", "the credential")
   debug_assert(refused(500, "boom") == "install_failed:github:generic", "anything else")
-  h.cmd(CoreCmd::SetPluginEnabled("github", true))
+  h.cmd(CoreCmd::InstallPlugin(plugin_ask("ws_1", "github")))
   h.advance(31000L)
   debug_assert(ps_kinds(h) == "install_timed_out:github:", "no answer in 30 s")
-  h.cmd(CoreCmd::SetPluginEnabled("linear", false))
+  h.cmd(CoreCmd::UninstallPlugin("ws_1", "linear"))
   debug_assert(h.respond("DELETE", "/v1/comma/workspaces/ws_1/plugins/linear", 500, ""), "answered")
   let told = h.core.take_plugin_notices()
   debug_assert(told.length() == 1 && told[0].kind == "uninstall_failed" && told[0].plugin == "linear", "the uninstall")
@@ -215,23 +207,24 @@ test "plugins: why an install or an uninstall failed is told once, by the server
   debug_assert(h.core.plugins().plugins[1].plugin.installed && ps_kinds(h) == "", "still installed, said once")
 }
 
-test "plugins: a catalog asked for before an install was answered does not undo it, nor does an answer of a workspace left" {
+test "plugins: a catalog asked for before an install was answered does not undo it; an answer after a workspace switch is still the install's" {
   let h = ps_host()
   h.cmd(CoreCmd::OpenPlugins)
-  h.cmd(CoreCmd::SetPluginEnabled("github", true))
+  h.cmd(CoreCmd::InstallPlugin(plugin_ask("ws_1", "github")))
   debug_assert(h.respond("POST", PS_INSTALL, 200, ps_answer(true, "null")), "installed")
   debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/plugins", 200, ps_catalog(false)), "the read from before it")
   debug_assert(h.core.plugins().plugins[0].plugin.installed, "still installed")
   debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/plugins", 200, ps_catalog(true)) && h.core.plugins().plugins[0].plugin.installed, "read again")
-  // ws_1 left with an install in flight and come back to: its answer is not this visit's.
+  // ws_1 left with an install in flight and come back to: its answer is still the install's (plugins.ts:938, keyed by
+  // workspace and plugin, whatever page shows).
   let g = ps_host()
-  g.cmd(CoreCmd::SetPluginEnabled("github", true))
+  g.cmd(CoreCmd::InstallPlugin(plugin_ask("ws_1", "github")))
   g.cmd(CoreCmd::SelectWorkspace("ws_2"))
   g.cmd(CoreCmd::OpenPlugins)
   g.cmd(CoreCmd::SelectWorkspace("ws_1"))
   g.cmd(CoreCmd::OpenPlugins)
   debug_assert(g.respond("POST", PS_INSTALL, 200, ps_answer(false, "{\"authorizationUrl\":\"https://github.example/auth\",\"state\":\"st_1\"}")), "late")
-  debug_assert(g.core.plugins().authorization.is_none(), "no page opened for it")
+  debug_assert(g.core.plugins().authorization == Some(("github", "https://github.example/auth")), "its page waited on")
 }
 
 test "plugins: the catalog's failure shows until it is read; asked again by hand, one retry is waited on, never two" {

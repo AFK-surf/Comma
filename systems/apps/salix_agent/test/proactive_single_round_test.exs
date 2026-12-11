@@ -182,13 +182,14 @@ defmodule SalixAgent.ProactiveSingleRoundTest do
                "router"
              )
 
-    # A no_wake context note riding alongside a single handoff stays eligible.
+    # A no_wake context note riding alongside a single handoff stays eligible,
+    # even when it carries a non-nil passive trusted_origin.
     ctx_note = %{
       id: 2,
       role: "user",
       source_message_id: "proactive-code-ctx:m1",
       no_wake: true,
-      trusted_origin: nil
+      trusted_origin: %{"provider" => "comma", "event_type" => "proactive_code_notified"}
     }
 
     assert {:ok, %{key: "[\"acc\",\"thread-1\"]", generation: 1, conversation_id: "cnv_home_1"}} =
@@ -198,6 +199,49 @@ defmodule SalixAgent.ProactiveSingleRoundTest do
              )
 
     refute refused?(home_reply(), session(@keyed_handoff, [ctx_note]))
+
+    # A waking non-proactive system origin (e.g. schedule or worker) disqualifies
+    # single-round implicit notify so Home replies cannot misattribute notify.
+    schedule_msg = %{
+      id: 2,
+      role: "user",
+      source_message_id: "sched-1",
+      trusted_origin: %{
+        "provider" => "schedule",
+        "source_actor_type" => "system",
+        "source_message_id" => "sched-1"
+      }
+    }
+
+    assert :none ==
+             ProactiveHandoffGuard.single_handoff_notify_target(
+               session(@keyed_handoff, [schedule_msg]),
+               "router"
+             )
+
+    assert refused?(home_reply(), session(@keyed_handoff, [schedule_msg]))
+
+    # Prior-turn compaction strictly before the new handoff preserves single-round eligibility.
+    handoff_12 = %{
+      id: 12,
+      role: "user",
+      source_message_id: "handoff-12",
+      trusted_origin: Map.put(@keyed_handoff, "source_message_id", "handoff-12")
+    }
+
+    compacted_prior =
+      InternalSession.open(%{
+        InternalSession.export(InternalSession.new("agent", @session_id))
+        | messages: [handoff_12],
+          last_ack_message_id: 10,
+          compacted_through: 11,
+          next_message_id: 13
+      })
+
+    assert {:ok, %{key: "[\"acc\",\"thread-1\"]", generation: 1, conversation_id: "cnv_home_1"}} =
+             ProactiveHandoffGuard.single_handoff_notify_target(compacted_prior, "router")
+
+    refute refused?(home_reply(), compacted_prior)
 
     # Without :proactive_adapter configured, falls back to explicit proactive.act refusal.
     SystemsRuntime.delete_env(:salix_agent, :proactive_adapter)

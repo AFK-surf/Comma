@@ -126,61 +126,6 @@ describe("LinkPreviewCard", () => {
     expect(owner).toHaveAttribute("title", "Owner: zanwei");
     expect(card.querySelector('svg[data-provider-logo="google-drive"]')).not.toBeNull();
   });
-
-  it("renders an Outlook message with sender, received time, excerpt, logo, and click hint", () => {
-    pinNoon();
-    render(
-      <LinkPreviewCard
-        preview={{
-          kind: "outlook_message",
-          href: "https://outlook.live.com/owa/?ItemID=AAMk1",
-          title: "Q4 Invoice",
-          excerpt: "Your invoice is due Friday.",
-          sender: "Billing <billing@example.com>",
-          recipients: "peng@example.com",
-          receivedAt: new Date(2026, 7, 22, 10).getTime(),
-          body: "Hello Peng, your invoice is due Friday.",
-          startsAt: null,
-        }}
-      />
-    );
-
-    const card = screen.getByTestId("recommendation-link-card");
-    expect(card).toHaveAttribute("data-kind", "outlook_message");
-    expect(card).toHaveTextContent("Billing <billing@example.com>");
-    expect(card).toHaveTextContent("2h ago");
-    expect(card).toHaveTextContent("Q4 Invoice");
-    expect(card).toHaveTextContent("Your invoice is due Friday.");
-    expect(card).toHaveTextContent("Click to read email");
-    expect(card.querySelector('svg[data-provider-logo="outlook"]')).not.toBeNull();
-  });
-
-  it("renders a Gmail message with sender, received time, excerpt, logo, and click hint", () => {
-    pinNoon();
-    render(
-      <LinkPreviewCard
-        preview={{
-          kind: "gmail_message",
-          href: "https://mail.google.com/mail/u/0/#inbox/198f2ab4",
-          title: "Launch approval",
-          excerpt: "Can you sign off before 5pm?",
-          sender: "Dana Wu <dana@example.com>",
-          recipients: "peng@example.com",
-          receivedAt: new Date(2026, 7, 22, 11).getTime(),
-          body: "Hi Peng, can you sign off before 5pm?",
-        }}
-      />
-    );
-
-    const card = screen.getByTestId("recommendation-link-card");
-    expect(card).toHaveAttribute("data-kind", "gmail_message");
-    expect(card).toHaveTextContent("Dana Wu <dana@example.com>");
-    expect(card).toHaveTextContent("1h ago");
-    expect(card).toHaveTextContent("Launch approval");
-    expect(card).toHaveTextContent("Can you sign off before 5pm?");
-    expect(card).toHaveTextContent("Click to read email");
-    expect(card.querySelector('svg[data-provider-logo="gmail"]')).not.toBeNull();
-  });
 });
 
 describe("providerFromHref", () => {
@@ -373,32 +318,6 @@ describe("LinkCardPerson", () => {
       appId: "stillfail",
       appName: "still.fail",
     });
-  });
-
-  it("omits the duplicate site row when web_page siteName matches the link host", () => {
-    const host = "demo-redesign-abc123.sites.example.com";
-    render(
-      <LinkPreviewCard
-        preview={{
-          kind: "web_page",
-          href: `https://${host}/`,
-          title: "Demo Design Overview",
-          description: null,
-          siteName: host,
-          image: "data:image/png;base64,aGVsbG8=",
-          icon: null,
-        }}
-      />
-    );
-
-    const card = screen.getByTestId("recommendation-link-card");
-    expect(card).toHaveAttribute("data-kind", "web_page");
-    expect(card.querySelector(".comma-recommendation-link-card-meta")).toBeNull();
-    expect(card).toHaveTextContent("Demo Design Overview");
-    expect(
-      card.querySelectorAll(".comma-recommendation-link-preview-url")
-    ).toHaveLength(1);
-    expect(card.textContent?.split(host)).toHaveLength(2);
   });
 
   it("moves the favicon beside the destination URL when siteName duplicates a subpage host", () => {

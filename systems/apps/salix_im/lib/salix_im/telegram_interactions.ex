@@ -707,6 +707,8 @@ defmodule SalixIM.TelegramInteractions do
             ],
        do: {:handled, {:ok, :ignored}}
 
+  # Taken and dropped on purpose (a paused AI colleague's intake).
+  defp handled({:error, {:ignored, _reason}}), do: {:handled, {:ok, :ignored}}
   defp handled({:error, reason}), do: {:handled, {:error, reason}}
   defp handled(_), do: {:handled, {:error, :invalid_interaction}}
 

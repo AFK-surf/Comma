@@ -1,0 +1,192 @@
+// This computer's Drive on the Drive page follows the core's one grant (`Core::workspace_local_drive`, Electron's
+// `localDrive`, drive/index.ts `#useNode`): a person's own workspace shows the node and the host is told it is seen; a
+// guest's does not, its node writes go nowhere, and the host is told it is not seen; nor does a workspace not listed yet
+// (before the list, after signing out). The bridge over the core's `FakeHost` and a scripted server; no window.
+
+import "comma_app_state"
+import "comma_core"
+import "signals"
+
+// (said_first: the host says its node as the app starts, before anything is synced or signed in)
+fn ldg_signing_in(said_first~ : Bool = false) -> (comma_core::FakeHost, Bridge, () -> Unit, Array[Bool]) {
+  let host = comma_core::FakeHost::new(test_info())
+  let sig = comma_core::CoreSignals::new(host.core)
+  let ports = BridgePorts::{
+    core: host.core,
+    signals: sig,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      host.cmd(c)
+      let _ = sig.apply(host.core)
+    },
+    open_url: fn(_u : String) { () },
+    platform: comma_app_state::Platform::Linux,
+    traffic_lights: false,
+  }
+  let b = Bridge::new(ports)
+  let told : Array[Bool] = []
+  b.on_local_drive_seen(fn(on : Bool) { told.push(on) })
+  if said_first {
+    ldg_node_said(b)
+    ldg_hidden(b, "as the app starts")
+  }
+  let settle = fn() {
+    let _ = sig.apply(host.core)
+    b.sync()
+  }
+  host.start()
+  settle()
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  debug_assert(host.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_1\",\"expires_in\":600}"), "login")
+  settle()
+  b.act(comma_app_state::AppAction::TypeCode("123456"))
+  debug_assert(host.respond("POST", "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_1\",\"token\":\"tok_1\",\"user\":{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}}"), "verify")
+  settle()
+  (host, b, settle, told)
+}
+
+// (the account's workspaces answered with these kinds, ws_1 worked in)
+fn ldg_list(host : comma_core::FakeHost, settle : () -> Unit, kinds : Array[String]) -> Unit {
+  let rows : Array[String] = []
+  for i in 0..<kinds.length() {
+    let n = (i + 1).to_string()
+    let kind = if kinds[i] == "" { "" } else { "\"kind\":\"" + kinds[i] + "\"," }
+    rows.push("{\"group_id\":\"g_" + n + "\",\"id\":\"ws_" + n + "\",\"name\":\"W" + n + "\"," + kind + "\"status\":\"ready\"}")
+  }
+  debug_assert(host.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}"), "profile")
+  debug_assert(host.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[" + rows.join(",") + "]}"), "workspaces")
+  debug_assert(host.respond("POST", "/v1/comma/me/bootstrap", 200, "{\"status\":\"ready\",\"workspace\":{\"id\":\"ws_1\",\"group_id\":\"g_1\",\"name\":\"W1\"}}"), "bootstrap")
+  settle()
+}
+
+fn ldg_app(kinds : Array[String]) -> (comma_core::FakeHost, Bridge, () -> Unit, Array[Bool]) {
+  let (host, b, settle, told) = ldg_signing_in()
+  ldg_list(host, settle, kinds)
+  (host, b, settle, told)
+}
+
+// (all of the node shown: its space, its file and its state)
+fn ldg_node_shown(b : Bridge) -> Bool {
+  let mut space = false
+  for sp in signals::untracked(fn() { b.model.drive_spaces.get() }) {
+    if sp.id == "s-mine" {
+      space = true
+    }
+  }
+  let mut file = false
+  for f in signals::untracked(fn() { b.model.files.get() }) {
+    if f.space == "s-mine" {
+      file = true
+    }
+  }
+  space && file && signals::untracked(fn() { b.model.ui.drive_local.get() }).is_active()
+}
+
+// (none of the node shown: its spaces, its files and its state each)
+fn ldg_hidden(b : Bridge, what : String) -> Unit {
+  let mut space = false
+  for sp in signals::untracked(fn() { b.model.drive_spaces.get() }) {
+    if sp.id == "s-mine" {
+      space = true
+    }
+  }
+  let mut file = false
+  for f in signals::untracked(fn() { b.model.files.get() }) {
+    if f.space == "s-mine" {
+      file = true
+    }
+  }
+  let active = signals::untracked(fn() { b.model.ui.drive_local.get() }).is_active()
+  debug_assert(!space, what + ": no node space")
+  debug_assert(!file, what + ": no node file")
+  debug_assert(!active, what + ": the node's state off")
+}
+
+fn ldg_why(b : Bridge) -> String {
+  let mut ids = ""
+  for sp in signals::untracked(fn() { b.model.drive_spaces.get() }) {
+    ids = ids + sp.id + ","
+  }
+  "spaces [\{ids}] active \{signals::untracked(fn() { b.model.ui.drive_local.get() }).is_active()} ws \{signals::untracked(fn() { b.model.ui.workspace_id.get() })}"
+}
+
+fn ldg_node_said(b : Bridge) -> Unit {
+  let mine = comma_app_state::DriveSpace::{ id: "s-mine", name: "Lin's Comma Drive", remote: false, synced: true, writable: true }
+  let note = comma_app_state::DriveFile::{ id: "local:s-mine:notes.md", space: "s-mine", path: [], name: "notes.md", folder: false, size: 12L, modified_ms: comma_app_state::fixture_now_ms, versions: 1, kind: comma_app_state::FileKind::KindMarkdown, body: "" }
+  b.act(comma_app_state::AppAction::DriveLocalSpacesLoaded([mine], [note], []))
+  b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DriveLocalUpdated(comma_app_state::fixture_drive_local())))
+}
+
+test "Drive page: a person's own workspace shows this computer's Drive; a guest's shows none, writes none, and the host is told it is not seen" {
+  let (host, b, settle, told) = ldg_app(["standard", "guest"])
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+  settle()
+  // (the host says its node as its status poll does, after the core's listing)
+  ldg_node_said(b)
+  debug_assert(signals::untracked(fn() { b.model.ui.workspace_id.get() }) == "ws_1", "ws_1 worked in")
+  debug_assert(ldg_node_shown(b) && told == [true], "a person's own: the node shown, the host told it is seen: \{ldg_why(b)} told \{told.length()}")
+  // (the guest's workspace worked in)
+  host.cmd(comma_core::CoreCmd::SelectWorkspace("ws_2"))
+  settle()
+  // (the host says its node again while there: none of it shown)
+  ldg_node_said(b)
+  debug_assert(signals::untracked(fn() { b.model.ui.workspace_id.get() }) == "ws_2", "ws_2 worked in")
+  ldg_hidden(b, "a guest's")
+  debug_assert(told == [true, false], "the host told it is not seen: \{told.length()}")
+  // (what a sheet opened before the switch still asks of the node goes nowhere)
+  debug_assert(b.model.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DriveLocalNewFolder("s-mine", [], "New"))) == [], "no new folder")
+  debug_assert(b.model.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DriveLocalRenameSpace("s-mine", "Renamed"))) == [], "no rename")
+  // (back in the person's own: as the host last said)
+  host.cmd(comma_core::CoreCmd::SelectWorkspace("ws_1"))
+  settle()
+  ldg_node_said(b)
+  debug_assert(ldg_node_shown(b) && told == [true, false, true], "back: the node shown and seen again")
+}
+
+fn ldg_case(kinds : Array[String], shown : Bool) -> Unit {
+  let (_host, b, settle, told) = ldg_app(kinds)
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+  settle()
+  ldg_node_said(b)
+  if shown {
+    debug_assert(ldg_node_shown(b) && told == [true], "\{kinds[0]}: shown, told \{told.length()}: \{ldg_why(b)}")
+  } else {
+    ldg_hidden(b, kinds[0])
+    debug_assert(told.length() == 0, "\{kinds[0]}: never told seen")
+  }
+}
+
+test "Drive page: a workspace of no kind shows this computer's Drive; a Team Workspace and a kind this build does not know do not" {
+  ldg_case(["", "standard"], true)
+  ldg_case(["team", "standard"], false)
+  ldg_case(["enterprise", "standard"], false)
+}
+
+test "Drive page: this computer's Drive said as the app starts or before the workspaces are listed shows none of it; the person's own workspace listed shows it" {
+  let (host, b, settle, told) = ldg_signing_in(said_first=true)
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+  // (the host says its node before the core has the account's workspaces)
+  ldg_node_said(b)
+  ldg_hidden(b, "not listed yet")
+  debug_assert(told.length() == 0, "the host not told it is seen")
+  // (the list comes: the person's own workspace; the node's state as the host last said it, its spaces at its next say)
+  ldg_list(host, settle, ["standard"])
+  debug_assert(signals::untracked(fn() { b.model.ui.drive_local.get() }).is_active() && told == [true], "the grant come: the node's state as last said, seen: \{ldg_why(b)}")
+  ldg_node_said(b)
+  debug_assert(ldg_node_shown(b), "and its spaces and files: \{ldg_why(b)}")
+}
+
+test "Drive page: signing out takes this computer's Drive away, and what the host says after stays hidden" {
+  let (host, b, settle, _told) = ldg_app(["standard"])
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+  settle()
+  ldg_node_said(b)
+  debug_assert(ldg_node_shown(b), "a person's own: shown: \{ldg_why(b)}")
+  b.sign_out()
+  let _ = host.respond("POST", "/v1/comma/auth/logout", 200, "{}")
+  settle()
+  ldg_hidden(b, "signed out")
+  // (the host's late say)
+  ldg_node_said(b)
+  ldg_hidden(b, "signed out, said after")
+}

@@ -17,6 +17,8 @@ signals = { workspace = true }
 # (the To decide feed's cards gliding to their places, and the cleared note's burst)
 motion = { workspace = true }
 dmath = { workspace = true }
+# (the band of light over a working line: its colours mixed in OKLab, as CSS color-mix(in oklab))
+color = { workspace = true }
 hostapi = { workspace = true }
 view = { workspace = true }
 headless = { workspace = true }

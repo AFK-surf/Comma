@@ -11,6 +11,7 @@ defmodule SalixIM.QQProviderTest do
   use SalixAgent.TestSupport.Settle
   alias SalixIM.{Provider, ProviderConnects, ProviderHTTP}
   alias SalixIM.TestSupport.BanditServer
+  alias SalixIM.TestSupport.RouterFixture
   alias SalixStore.{CasRecord, Ids, Keys, S3}
 
   # The pair and the answer of QQ's own validation example.
@@ -444,8 +445,9 @@ defmodule SalixIM.QQProviderTest do
     SystemsRuntime.put_env(:salix_store, :s3_backend, S3.Fake)
     start_supervised!(S3.Fake)
     SalixAgent.TestSupport.configure_control_fixtures!()
-    SystemsRuntime.put_env(:salix_im, :qq_api_base_url, BanditServer.serve!(API))
+    SystemsRuntime.put_env(:salix_im, :qq_api_base_url, BanditServer.serve_shared_plug!(API))
     SystemsRuntime.put_env(:salix_im, :agent_workspace_mod, Workspace)
+    SystemsRuntime.put_env(:salix_im, :agent_delivery_mod, SalixIM.TestSupport.NoopAgentDelivery)
     SystemsRuntime.put_env(:salix_im, :qq_test_pid, SystemsRuntime.Proc.self())
     SalixIM.Provider.QQ.API.reset_token_cache()
 
@@ -458,7 +460,7 @@ defmodule SalixIM.QQProviderTest do
     end)
 
     tenant = SalixAgent.TestSupport.new_tenant_id()
-    {group_id, router_id} = group_with_router(tenant)
+    {group_id, router_id} = RouterFixture.group_with_router(tenant)
     app_id = "19#{SystemsRuntime.Proc.unique_integer([:positive])}"
 
     {:ok, connect} =
@@ -473,26 +475,6 @@ defmodule SalixIM.QQProviderTest do
 
   defp restore(app, key, nil), do: SystemsRuntime.delete_env(app, key)
   defp restore(app, key, value), do: SystemsRuntime.put_env(app, key, value)
-
-  defp group_with_router(tenant) do
-    group_id = Ids.new_group_id(tenant)
-
-    router =
-      SalixAgent.TestSupport.create_control_agent!(Ids.new_agent_id(group_id), %{
-        "tenant_id" => tenant,
-        "group_id" => group_id,
-        "name" => "Router",
-        "role" => "router"
-      })
-
-    {:ok, _} =
-      CasRecord.update(
-        Keys.ctl_group(group_id),
-        &Map.put(&1, "router_agent_id", router["agent_id"])
-      )
-
-    {group_id, router["agent_id"]}
-  end
 
   # Drops the API calls a setup step made, so a test asserts only its own.
   defp drain do
@@ -1097,7 +1079,7 @@ defmodule SalixIM.QQProviderTest do
       refute inspect(ctx.connect) =~ @doc_secret
 
       # One bot serves one Group.
-      {other_group, _router} = group_with_router(ctx.tenant)
+      {other_group, _router} = RouterFixture.group_with_router(ctx.tenant)
 
       # A new connect gives the bot its command panel in both scenes.
       assert {:ok, _connect} =
@@ -1124,7 +1106,7 @@ defmodule SalixIM.QQProviderTest do
                  )
       end
 
-      {other_group, _router} = group_with_router(ctx.tenant)
+      {other_group, _router} = RouterFixture.group_with_router(ctx.tenant)
 
       assert {:error, {:bad_request, message}} =
                ProviderConnects.create_qq_im_connect(ctx.tenant, other_group, %{
@@ -1431,7 +1413,10 @@ defmodule SalixIM.QQProviderTest do
         reader: SystemsRuntime.get_env(:salix_im, :qq_message_record_reader_mod)
       }
 
-      SalixStore.Repo.query!("TRUNCATE qq_mirror_outbox, feishu_mirror_outbox")
+      SalixStore.Repo.query!(
+        "WITH _q AS (DELETE FROM qq_mirror_outbox) DELETE FROM feishu_mirror_outbox"
+      )
+
       start_supervised!(MirrorWriter)
       SystemsRuntime.put_env(:salix_im, :qq_message_record_mod, MirrorWriter)
       SystemsRuntime.put_env(:salix_im, :qq_message_record_reader_mod, MirrorWriter)
@@ -1813,7 +1798,7 @@ defmodule SalixIM.QQProviderTest do
     end
 
     test "a search reads only this bot's record, and only groups", ctx do
-      {other_group, _router} = group_with_router(ctx.tenant)
+      {other_group, _router} = RouterFixture.group_with_router(ctx.tenant)
 
       {:ok, other} =
         ProviderConnects.create_qq_im_connect(ctx.tenant, other_group, %{

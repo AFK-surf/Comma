@@ -10,6 +10,20 @@
 //   POST   /local/accounts/<workspace>/<runtime>/sign-in    the machine's sign-in started (under `local` only)
 //   DELETE /local/accounts/<workspace>/<runtime>/sign-in    that sign-in stopped
 //
+//   GET    /local/proactive-cli/preferences?user_id&workspace_id&device_id   the local CLI switches (REQ-GOV-05), each
+//                                                      with whether its runtime could run here and on whose account
+//   PUT    /local/proactive-cli/preferences             {"user_id", "workspace_id", "device_id", "runtime", "enabled", "revision" (to turn on)}
+//   POST   /local/proactive-cli/confirmations           {"action_generation", "expires_at_ms", "binding": {...}, "remembered"?}
+//   GET    /local/proactive-cli/choice?user_id&workspace_id&device_id   the remembered choice, while it holds
+//   PUT    /local/proactive-cli/choice                  {"user_id", "workspace_id", "device_id", "runtime", "target_dir", "revision"}
+//   DELETE /local/proactive-cli/choice?user_id&workspace_id&device_id   ask before every launch again
+//
+// The proactive-cli routes record what the person allowed and confirmed on this computer, which task.invite's local
+// launch gate checks (tasks/proactive-local-cli.ts); they answer their own views, and every answer, a refusal too,
+// carries the scope's whole `state` (`{ preferences, choice, revision }`) as held after it, with every runtime this
+// station knows: it is the one list of them, and the desktop app shows what it is told. A grant (a choice, a switch
+// turned on) names the scope's revision it was made against, and is refused (409 `stale_write`) for another one; a
+// revoke (Forget, a switch turned off) is never refused for it. The accounts routes:
 // Each answers the GET view. Refused: 401 `unauthorized`; 409 `workspace_accounts_unavailable` (the Workspace lent no
 // account that runs the runtime), `endpoint_missing` (`endpoint` chosen with no model server's address given before)
 // and `source_not_local`; 404 `unknown_workspace`; 400 for a runtime, source or address it does not know.
@@ -27,6 +41,9 @@ import { platform } from "../platform/index.ts";
 import { Paths } from "../services.ts";
 import { Agents } from "../sessions/agents.ts";
 import { Refusal } from "./index.ts";
+import { dshSignedIn } from "../agents/dsh.ts";
+import { agySignedIn } from "../agents/agy.ts";
+import { AsyncSignIn, type LocalCliRuntime, type LocalCliRunnableUse, type LocalCliScope, LocalCliConsent, LocalCliRefusal, localCliRunsHere, projectLocalCliStateForLegacyClient, realDirectory } from "../tasks/proactive-local-cli.ts";
 
 type Json = any;
 
@@ -111,12 +128,13 @@ function readBody(req: IncomingMessage): Promise<Json> {
 const ROUTE = /^\/local\/accounts\/([^/]+)\/([^/]+)(\/sign-in)?$/;
 
 /// Answers one request of the interface.
-export function localAdminHandler(accounts: LocalAccounts, token: () => string) {
+export function localAdminHandler(accounts: LocalAccounts, token: () => string, localCli?: LocalCliConsent) {
   return async (req: IncomingMessage, res: ServerResponse) => {
     if (!authorized(req.headers.authorization, token())) return send(res, 401, { error: "unauthorized" });
     const lang = langOfBrowser(req.headers);
     const path = new URL(req.url ?? "/", "http://local").pathname;
     try {
+      if (path.startsWith("/local/proactive-cli/")) return await proactiveCli(req, res, path, localCli);
       if (path === "/local/accounts" && req.method === "GET") return send(res, 200, await accounts.localAccounts(lang));
       const found = ROUTE.exec(path);
       if (!found) return send(res, 404, { error: "not_found" });
@@ -133,6 +151,61 @@ export function localAdminHandler(accounts: LocalAccounts, token: () => string) 
   };
 }
 
+/// The local CLI switches and confirmations (REQ-GOV-05). Every answer carries the scope's whole state as held after it.
+async function proactiveCli(req: IncomingMessage, res: ServerResponse, path: string, localCli: LocalCliConsent | undefined) {
+  if (!localCli) return send(res, 404, { error: "not_found" });
+  const query = new URL(req.url ?? "/", "http://local").searchParams;
+  let scope: LocalCliScope | null = null;
+  const scopeOf = (value: Json): LocalCliScope | null => {
+    const [user_id, workspace_id, device_id] = ["user_id", "workspace_id", "device_id"].map((k) => (typeof value?.[k] === "string" ? value[k] : ""));
+    return user_id && workspace_id && device_id ? { user_id, workspace_id, device_id } : null;
+  };
+  const openRuntimes = req.headers["x-comma-open-runtimes"] === "1";
+  const stateForClient = (s: LocalCliScope) => {
+    const full = localCli.state(s);
+    return openRuntimes ? full : projectLocalCliStateForLegacyClient(full);
+  };
+  const answer = (status: number, value: Json) => send(res, status, scope ? { ...value, state: stateForClient(scope) } : value);
+  // What can be read only asynchronously (Antigravity's sign-in) is read again for each request's checks, but a
+  // revoke's (a Forget, a switch turned off): a revoke never waits for it, and its answer shows the last read. Whether
+  // this request's read ended in time goes to the one decision it counts in, a run without a dialog.
+  try {
+    if (req.method === "GET" || req.method === "DELETE") {
+      scope = scopeOf(Object.fromEntries(query));
+      if (!scope) return send(res, 400, { error: "bad_request" });
+      if (req.method === "GET") await localCli.refreshRunnable();
+      if (path === "/local/proactive-cli/preferences" && req.method === "GET")
+        return answer(200, { preferences: stateForClient(scope).preferences });
+      if (path === "/local/proactive-cli/choice" && req.method === "GET")
+        return answer(200, { choice: stateForClient(scope).choice });
+      if (path === "/local/proactive-cli/choice" && req.method === "DELETE") {
+        localCli.clearChoice(scope.user_id, scope.workspace_id, scope.device_id);
+        return answer(200, { choice: null });
+      }
+      return send(res, 404, { error: "not_found" });
+    }
+    const body = await readBody(req);
+    const revoke = path === "/local/proactive-cli/preferences" && req.method === "PUT" && body?.enabled === false;
+    const readInTime = revoke ? false : await localCli.refreshRunnable();
+    if (path === "/local/proactive-cli/preferences" && req.method === "PUT") {
+      scope = scopeOf(body);
+      return answer(200, localCli.setPreference(body));
+    }
+    if (path === "/local/proactive-cli/confirmations" && req.method === "POST") {
+      scope = scopeOf(body?.binding);
+      return answer(200, localCli.recordConfirmation(body, readInTime));
+    }
+    if (path === "/local/proactive-cli/choice" && req.method === "PUT") {
+      scope = scopeOf(body);
+      return answer(200, { choice: localCli.setChoice(body) });
+    }
+    return send(res, 404, { error: "not_found" });
+  } catch (e) {
+    if (e instanceof LocalCliRefusal) return answer(e.status, { error: e.code, message: e.message });
+    throw e;
+  }
+}
+
 const listen = (server: Server, path: string) =>
   new Promise<void>((resolve, reject) => {
     const failed = (e: Error) => reject(e);
@@ -143,11 +216,16 @@ const listen = (server: Server, path: string) =>
 /// The interface listening, its address written. On a socket, a next station process takes it over in one step (bound
 /// under its own name, then renamed in place), so the one before, closing, removes nothing of it. A pipe has one
 /// holder: one still held by the process before is waited for.
-export async function serveLocalAdmin(data: string, accounts: LocalAccounts, os: string = platform.os): Promise<{ server: Server; address: string; close(): void }> {
+export async function serveLocalAdmin(
+  data: string,
+  accounts: LocalAccounts,
+  os: string = platform.os,
+  localCli?: LocalCliConsent,
+): Promise<{ server: Server; address: string; close(): void }> {
   const token = localAdminToken(data);
   const address = localAdminAddress(data, os);
   mkdirSync(runtimeDir(data), { recursive: true, mode: 0o700 });
-  const server = createServer(localAdminHandler(accounts, () => token));
+  const server = createServer(localAdminHandler(accounts, () => token, localCli));
   if (os === "windows") {
     const until = wall.now() + PIPE_WAIT_MS;
     for (;;) {
@@ -194,7 +272,26 @@ export const LocalAdminLive = Layer.effectDiscard(
         state.served?.close();
       }),
     );
-    void serveLocalAdmin(data, agents.accounts).then(
+    // Whether a Workspace's launch of a runtime could run here, and on whose account: the profiles that Workspace's
+    // Sessions may run on here (the path its every Task takes); DeepSeek Harness and Antigravity only with their
+    // command, and on this computer's own sign-in only with their credentials (Antigravity's as read before the request).
+    const env = process.env as Record<string, string | undefined>;
+    const agy = new AsyncSignIn(async () => (await agySignedIn(env)) !== null, () => agents.hub.now());
+    const here = {
+      installed: (runtime: LocalCliRuntime) =>
+        runtime === "dsh" || runtime === "agy" ? platform.findCommand(runtime, env) !== null : true,
+      signedIn: (runtime: LocalCliRuntime, use: LocalCliRunnableUse) =>
+        runtime === "dsh" ? dshSignedIn(env) !== null : runtime === "agy" ? agy.signedIn(use) : true,
+    };
+    const runsHere = (workspace: string, runtime: LocalCliRuntime, use: LocalCliRunnableUse) => {
+      const host = agents.accounts.sources.hostOf(workspace);
+      if (host === null) return { available: false, account_source: null };
+      return localCliRunsHere(agents.hub.accounts.candidates(runtime, host), runtime, here, use);
+    };
+    const localCli = new LocalCliConsent(agents.hub.store.db, () => agents.hub.now(), realDirectory, runsHere, () =>
+      platform.findCommand("agy", env) === null ? Promise.resolve(false) : agy.refresh(),
+    );
+    void serveLocalAdmin(data, agents.accounts, platform.os, localCli).then(
       (served) => {
         if (state.closed) return served.close();
         state.served = served;

@@ -41,15 +41,6 @@ patchedDependencies:
   # Incremark keeps a streaming reply's settled blocks. A fence closing inside a list item
   # settled the list there, so the next item streamed in as another list.
   "@incremark/core@1.0.2": patches/@incremark__core@1.0.2.patch
-  # The precompiled `space-x-*` utilities use `:not([hidden]) ~ :not([hidden])`.
-  # A sibling combinator over universal compounds makes Chromium restyle the
-  # parent's whole subtree on every insertion: each sent message restyled the
-  # entire transcript. The patch spaces the same flex rows with `column-gap`.
-  # The custom component registry also notified every renderer on any change, so
-  # a document registering its own scope re-rendered every mounted message. The
-  # patch versions each scope: a renderer re-renders only for the global mapping
-  # or its own scope, and the registry revision helpers become public exports.
-  markstream-react@0.0.52: patches/markstream-react@0.0.52.patch
   # Chromium writes a DevTools message into its debugging pipe 64 KB at a time
   # and, when one write fails, drops the rest of the message and still writes
   # the NUL separator (devtools_pipe_handler.cc). On the mac runners this gave

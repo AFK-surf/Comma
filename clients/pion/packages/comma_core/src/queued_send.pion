@@ -300,6 +300,8 @@ fn Core::migrate_home_to_chat(self : Core, ws : String, c : ChatState) -> Unit {
       }
       if !exists {
         c.sends.push(PendingSend::{ client_request_id: h.crid, text: h.text, status: SendStatus::Sending, created_at: h.created_at, message_type: None })
+        // (a send queued before Home's chat was known: awaited since it was queued)
+        self.await_reply(c, h.crid, since=h.created_at)
       }
       match h.reply_to {
         Some(r) =>
@@ -395,7 +397,8 @@ fn Core::enqueue_home_plain(self : Core, words : String) -> Unit {
   if self.home_queued_count() >= HOME_QUEUE_MAX {
     return
   }
-  let crid = self.random_id("cr")
+  let crid = self.send_id()
+  self.note_send_made()
   self.live.held.push(HeldSend::{
     thread: "home",
     conv: "",
@@ -418,6 +421,7 @@ fn Core::ensure_held_pending(self : Core, c : ChatState, h : HeldSend) -> Unit {
   }
   if !exists {
     c.sends.push(PendingSend::{ client_request_id: h.crid, text: h.text, status: SendStatus::Sending, created_at: h.created_at, message_type: None })
+    self.await_reply(c, h.crid, since=h.created_at)
   }
   match h.reply_to {
     Some(r) =>
@@ -438,7 +442,8 @@ fn Core::send_after_uploads(self : Core, thread : String, text : String, files :
   if words == "" && files.length() == 0 {
     return
   }
-  let crid = self.random_id("cr")
+  let crid = self.send_id()
+  self.note_send_made()
   let file_list : Array[HeldAttachment] = []
   for idx, f in files.to_array() {
     file_list.push(HeldAttachment::{ id: crid + ":" + idx.to_string(), name: f.0, upload_key: f.1, ready_path: "" })
@@ -477,6 +482,7 @@ fn Core::send_after_uploads(self : Core, thread : String, text : String, files :
             self.live.held_files.set(crid, file_list.copy())
           }
           c.sends.push(PendingSend::{ client_request_id: crid, text: words, status: SendStatus::Sending, created_at: self.now, message_type: None })
+          self.await_reply(c, crid)
           self.keep_sends(c)
           self.ver_chats = self.ver_chats + 1
           HeldSend::{ thread, conv: cv, crid, text: words, files: file_list, reply_to, created_at: self.now, quick_chat_ws: "" }

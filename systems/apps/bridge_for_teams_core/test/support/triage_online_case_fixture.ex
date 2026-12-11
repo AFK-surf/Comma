@@ -15,7 +15,7 @@ defmodule BridgeForTeams.TriageOnlineCaseFixture do
 
   alias BridgeForTeams.TriageEngineFixture, as: Fixture
   alias BridgeForTeams.TriageEngineLiveHarness, as: Harness
-  alias SalixIM.Triage.CanonicalJSON
+  alias SalixIM.CanonicalJSON
 
   @fixture Path.expand("../fixtures/triage/online_cases_20260907.json", __DIR__)
   @external_resource @fixture

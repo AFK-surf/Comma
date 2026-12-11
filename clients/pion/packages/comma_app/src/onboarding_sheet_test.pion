@@ -710,7 +710,7 @@ test "R4 P1: Feishu two-phase QR scan dialog mounts inside desktop onboarding sh
   // Cancelling setup scan dialog dispatches CancelPluginInstall and resets state cleanly
   t.click(view::Role::Button, label=msg("plugins_personal_source_cancel"))
   t.run_for(300.0)
-  debug_assert(fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::CancelPluginInstall("feishu"))), "R4 P1: Cancel inside scan dialog cancels Feishu install")
+  debug_assert(fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::CancelPluginInstall("", "feishu", 0))), "R4 P1: Cancel inside scan dialog cancels Feishu install")
   pip_install(m, None)
   pcg_fed(m, ps)
   t.run_for(200.0)
@@ -1467,4 +1467,35 @@ test "R10: Name 40 UTF-16 code-unit budget preserves 32 CJK chars, caps 25 astra
   t8.set_reduce_motion(false)
   t8.dispose()
   set_locale(prev_locale)
+}
+
+// Old: the Shortcut step read `ui::this_window_focused`, which in the sheet's own window beside the main one reads the
+// main window's: with the main window in front, the sheet losing the keyboard went unseen and the keys held stayed
+// down. New: `tree_window_focused` reads the window the tree is in, given at the sheet's root by its id; with none
+// given, the tree's own as before.
+test "onboarding sheet: what reads its window's focus reads the sheet's own window, the main window in front" {
+  let front = signals::signal(true)
+  let seen : signals::Ref[() -> Bool] = signals::ref_new(fn() { true })
+  let seen_plain : signals::Ref[() -> Bool] = signals::ref_new(fn() { false })
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.fill()
+    let _ = root.box(fn(sheet : view::View) -> Unit {
+      tree_window_focus.provide_is(sheet, Some(fn() { front.get() }))
+      let _ = sheet.box(fn(inner : view::View) -> Unit { seen.v = tree_window_focused(inner) })
+    })
+    let _ = root.box(fn(plain : view::View) -> Unit { seen_plain.v = tree_window_focused(plain) })
+  }, w=400.0, h=300.0, platform=0)
+  t.app_state(true, true)
+  t.run_for(50.0)
+  let f = seen.v
+  let fp = seen_plain.v
+  let read = fn() { signals::untracked(f) }
+  let read_plain = fn() { signals::untracked(fp) }
+  debug_assert(read() && read_plain(), "both in front at first")
+  front.set(false)
+  t.run_for(50.0)
+  let main_still = signals::untracked(fn() { ui::this_window_focused() })
+  debug_assert(main_still && !read(), "the sheet's window lost the keyboard while the main one kept it: read as lost")
+  debug_assert(read_plain(), "no window given: the tree's own, the main one's")
+  t.dispose()
 }

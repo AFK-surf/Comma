@@ -83,7 +83,12 @@ pub fn sheet_ports() -> SheetPorts {
     frame: fn(wid : Int, x : Double, y : Double, w : Double, h : Double) { hostapi::window_set_frame(wid, x, y, w, h) },
     level: fn(wid : Int, l : hostapi::WindowLevel) { ui::window_set_level(wid, l) },
     ignores_mouse: fn(wid : Int, on : Bool) { ui::window_set_ignores_mouse(wid, on) },
-    front: fn(wid : Int) { hostapi::window_front_id(wid) },
+    // (whether it is still open: on Windows `window_front_id` also says whether it took the foreground, and a sheet
+    // left behind another window is still the one to show, never the main window behind it)
+    front: fn(wid : Int) {
+      let _ = hostapi::window_front_id(wid)
+      ui::window_shows(wid) is Some(_)
+    },
     main_shown: fn(on : Bool) {
       hostapi::window_set_visible(0, on)
       if on {
@@ -417,7 +422,7 @@ fn OnboardingSheet::tree(self : OnboardingSheet, root : view::View) -> Unit {
     }
     self.was_front = front
   }, at_start=false)
-  comma_app::onboarding_sheet_tree(root, m, dock=fn() { dock.get() })
+  comma_app::onboarding_sheet_tree(root, m, dock=fn() { dock.get() }, focused=fn() { ui::window_focused_of(mounted_wid) })
 }
 
 // --- The sound ---------------------------------------------------------------------------------------------------

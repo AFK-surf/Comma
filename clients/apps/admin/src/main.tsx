@@ -7,6 +7,7 @@ import { Effect, ManagedRuntime } from "effect";
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import "@comma/ui/styles.css";
+import "@comma/ui/console.css";
 import { AdminApp } from "./AdminApp";
 import { adminLayer } from "./adminLayer";
 import { AdminRuntimeProvider } from "./adminRuntime";

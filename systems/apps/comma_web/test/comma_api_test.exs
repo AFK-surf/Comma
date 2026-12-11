@@ -188,10 +188,7 @@ defmodule CommaWeb.CommaApiTest do
 
     workspace = create_ready_workspace!(user["id"])
 
-    session =
-      admin_req(:post, "/v1/comma/admin/users/#{user["id"]}/sessions", json: %{})
-      |> expect_status(201)
-      |> Map.fetch!(:body)
+    session = admin_session!(user)
 
     chat = active_chat!(session, workspace)
     group_id = workspace["default_group_id"]
@@ -286,7 +283,17 @@ defmodule CommaWeb.CommaApiTest do
     # empty checkpoint before committing: no sleeps or reconnect can fill the gap.
     assert {:ok, _} = SalixAgent.InternalSessionStore.create(agent_id, sid, %{})
     {:ok, _} = Application.ensure_all_started(:inets)
-    server = start_supervised!({Bandit, plug: CommaWeb.Router, ip: {127, 0, 0, 1}, port: 0})
+
+    server =
+      start_supervised!(
+        {Bandit,
+         plug: CommaWeb.Router,
+         ip: {127, 0, 0, 1},
+         port: 0,
+         startup_log: false,
+         thousand_island_options: [num_acceptors: 2]}
+      )
+
     {:ok, {_, port}} = ThousandIsland.listener_info(server)
 
     request_id = open_history_stream(port, path <> "/events?wait_ms=55000", session["token"])
@@ -518,10 +525,7 @@ defmodule CommaWeb.CommaApiTest do
       |> expect_status(201)
       |> Map.fetch!(:body)
 
-    other_session =
-      admin_req(:post, "/v1/comma/admin/users/#{other["id"]}/sessions", json: %{})
-      |> expect_status(201)
-      |> Map.fetch!(:body)
+    other_session = admin_session!(other)
 
     assert user_req(other_session["token"], :get, path).status in [403, 404]
   end
@@ -538,10 +542,7 @@ defmodule CommaWeb.CommaApiTest do
 
     issue_billing_grant(workspace)
 
-    session =
-      admin_req(:post, "/v1/comma/admin/users/#{user["id"]}/sessions", json: %{})
-      |> expect_status(201)
-      |> Map.fetch!(:body)
+    session = admin_session!(user)
 
     public_workspace =
       user_req(session["token"], :get, "/v1/comma/workspaces/#{workspace["id"]}")
@@ -663,7 +664,7 @@ defmodule CommaWeb.CommaApiTest do
     assert inspect(final) =~ workspace["router_agent_id"]
 
     events_resp =
-      user_req(
+      user_sse_req(
         session["token"],
         :get,
         "/v1/comma/groups/#{workspace["default_group_id"]}/conversations/#{conversation["id"]}/events?wait=0"
@@ -698,10 +699,7 @@ defmodule CommaWeb.CommaApiTest do
     workspace = create_ready_workspace!(user["id"])
     workspace = CommaWeb.TestWorkers.with_default_worker!(workspace)
 
-    session =
-      admin_req(:post, "/v1/comma/admin/users/#{user["id"]}/sessions", json: %{})
-      |> expect_status(201)
-      |> Map.fetch!(:body)
+    session = admin_session!(user)
 
     :ok = CommaWeb.TestConvergence.workspace!(workspace["id"])
 
@@ -795,10 +793,7 @@ defmodule CommaWeb.CommaApiTest do
     workspace = create_ready_workspace!(user["id"])
     workspace = CommaWeb.TestWorkers.with_default_worker!(workspace)
 
-    session =
-      admin_req(:post, "/v1/comma/admin/users/#{user["id"]}/sessions", json: %{})
-      |> expect_status(201)
-      |> Map.fetch!(:body)
+    session = admin_session!(user)
 
     :ok = CommaWeb.TestConvergence.workspace!(workspace["id"])
     group_id = workspace["default_group_id"]
@@ -931,10 +926,7 @@ defmodule CommaWeb.CommaApiTest do
     workspace = create_ready_workspace!(user["id"])
     workspace = CommaWeb.TestWorkers.with_default_worker!(workspace)
 
-    session =
-      admin_req(:post, "/v1/comma/admin/users/#{user["id"]}/sessions", json: %{})
-      |> expect_status(201)
-      |> Map.fetch!(:body)
+    session = admin_session!(user)
 
     :ok = CommaWeb.TestConvergence.workspace!(workspace["id"])
 
@@ -1065,10 +1057,7 @@ defmodule CommaWeb.CommaApiTest do
     workspace = create_ready_workspace!(user["id"])
     workspace = CommaWeb.TestWorkers.with_default_worker!(workspace)
 
-    session =
-      admin_req(:post, "/v1/comma/admin/users/#{user["id"]}/sessions", json: %{})
-      |> expect_status(201)
-      |> Map.fetch!(:body)
+    session = admin_session!(user)
 
     :ok = CommaWeb.TestConvergence.workspace!(workspace["id"])
 
@@ -1158,10 +1147,7 @@ defmodule CommaWeb.CommaApiTest do
     workspace = create_ready_workspace!(user["id"])
     workspace = CommaWeb.TestWorkers.with_default_worker!(workspace)
 
-    session =
-      admin_req(:post, "/v1/comma/admin/users/#{user["id"]}/sessions", json: %{})
-      |> expect_status(201)
-      |> Map.fetch!(:body)
+    session = admin_session!(user)
 
     :ok = CommaWeb.TestConvergence.workspace!(workspace["id"])
     group_id = workspace["default_group_id"]
@@ -1305,7 +1291,7 @@ defmodule CommaWeb.CommaApiTest do
     assert target_updated_at == canonical_target["updated_at"]
     assert utf16_slice(content_snippet, range["start"], range["end"]) == "needle"
 
-    no_auth = Req.get!(base() <> path)
+    no_auth = CommaWeb.TestSupport.RouterClient.request!(:get, path)
     assert no_auth.status == 401
 
     # One character searches titles only, so the boundary Message does not match.
@@ -1362,10 +1348,7 @@ defmodule CommaWeb.CommaApiTest do
     workspace = create_ready_workspace!(user["id"])
     workspace = CommaWeb.TestWorkers.with_default_worker!(workspace)
 
-    session =
-      admin_req(:post, "/v1/comma/admin/users/#{user["id"]}/sessions", json: %{})
-      |> expect_status(201)
-      |> Map.fetch!(:body)
+    session = admin_session!(user)
 
     :ok = CommaWeb.TestConvergence.workspace!(workspace["id"])
     group_id = workspace["default_group_id"]
@@ -1452,7 +1435,7 @@ defmodule CommaWeb.CommaApiTest do
 
     user_req(session["token"], :get, path <> "?limit=0") |> expect_status(400)
     user_req(session["token"], :get, path <> "?conversation_id=not-a-task") |> expect_status(400)
-    assert Req.get!(base() <> path).status == 401
+    assert CommaWeb.TestSupport.RouterClient.request!(:get, path).status == 401
 
     other_user =
       admin_req(:post, "/v1/comma/admin/users",
@@ -1493,10 +1476,7 @@ defmodule CommaWeb.CommaApiTest do
     workspace = create_ready_workspace!(user["id"])
     workspace = CommaWeb.TestWorkers.with_default_worker!(workspace)
 
-    session =
-      admin_req(:post, "/v1/comma/admin/users/#{user["id"]}/sessions", json: %{})
-      |> expect_status(201)
-      |> Map.fetch!(:body)
+    session = admin_session!(user)
 
     :ok = CommaWeb.TestConvergence.workspace!(workspace["id"])
     group_id = workspace["default_group_id"]
@@ -1505,7 +1485,7 @@ defmodule CommaWeb.CommaApiTest do
     # it as an invalidation, not wait for the Task's first later mutation.
     response_task =
       SystemsRuntime.Task.async(fn ->
-        user_req(
+        user_sse_req(
           session["token"],
           :get,
           "/v1/comma/groups/#{group_id}/conversations/events?wait=3000"
@@ -1552,10 +1532,7 @@ defmodule CommaWeb.CommaApiTest do
 
     workspace = create_ready_workspace!(user["id"])
 
-    session =
-      admin_req(:post, "/v1/comma/admin/users/#{user["id"]}/sessions", json: %{})
-      |> expect_status(201)
-      |> Map.fetch!(:body)
+    session = admin_session!(user)
 
     conversation = active_chat!(session, workspace)
 
@@ -1589,10 +1566,7 @@ defmodule CommaWeb.CommaApiTest do
     workspace = create_ready_workspace!(user["id"])
     issue_billing_grant(workspace)
 
-    session =
-      admin_req(:post, "/v1/comma/admin/users/#{user["id"]}/sessions", json: %{})
-      |> expect_status(201)
-      |> Map.fetch!(:body)
+    session = admin_session!(user)
 
     :ok = CommaWeb.TestConvergence.workspace!(workspace["id"])
 
@@ -1679,10 +1653,7 @@ defmodule CommaWeb.CommaApiTest do
     workspace = create_ready_workspace!(user["id"], %{"name" => "Compute Workspace"})
     workspace = CommaWeb.TestWorkers.with_default_worker!(workspace)
 
-    session =
-      admin_req(:post, "/v1/comma/admin/users/#{user["id"]}/sessions", json: %{})
-      |> expect_status(201)
-      |> Map.fetch!(:body)
+    session = admin_session!(user)
 
     assert {:ok, pool} =
              SalixStore.Compute.ensure_managed_default_pool(
@@ -1909,10 +1880,7 @@ defmodule CommaWeb.CommaApiTest do
                }
              )
 
-    session =
-      admin_req(:post, "/v1/comma/admin/users/#{user["id"]}/sessions", json: %{})
-      |> expect_status(201)
-      |> Map.fetch!(:body)
+    session = admin_session!(user)
 
     path = "/v1/comma/workspaces/#{workspace["id"]}/plugins"
 
@@ -2173,10 +2141,7 @@ defmodule CommaWeb.CommaApiTest do
     workspace = create_ready_workspace!(user["id"])
     issue_billing_grant(workspace)
 
-    session =
-      admin_req(:post, "/v1/comma/admin/users/#{user["id"]}/sessions", json: %{})
-      |> expect_status(201)
-      |> Map.fetch!(:body)
+    session = admin_session!(user)
 
     chat = active_chat!(session, workspace)
     salix_conversation_id = chat["id"]
@@ -2398,10 +2363,7 @@ defmodule CommaWeb.CommaApiTest do
     workspace = CommaWeb.TestWorkers.with_default_worker!(workspace)
     issue_billing_grant(workspace)
 
-    session =
-      admin_req(:post, "/v1/comma/admin/users/#{user["id"]}/sessions", json: %{})
-      |> expect_status(201)
-      |> Map.fetch!(:body)
+    session = admin_session!(user)
 
     chat = active_chat!(session, workspace)
     chat_salix_id = chat["id"]
@@ -2559,10 +2521,7 @@ defmodule CommaWeb.CommaApiTest do
       |> expect_status(201)
       |> Map.fetch!(:body)
 
-    attacker_session =
-      admin_req(:post, "/v1/comma/admin/users/#{attacker["id"]}/sessions", json: %{})
-      |> expect_status(201)
-      |> Map.fetch!(:body)
+    attacker_session = admin_session!(attacker)
 
     managed_creation =
       user_req(attacker_session["token"], :post, "/v1/comma/workspaces",
@@ -2635,10 +2594,7 @@ defmodule CommaWeb.CommaApiTest do
     workspace = create_ready_workspace!(user["id"], %{"name" => "Apple"})
     issue_billing_grant(workspace)
 
-    session =
-      admin_req(:post, "/v1/comma/admin/users/#{user["id"]}/sessions", json: %{})
-      |> expect_status(201)
-      |> Map.fetch!(:body)
+    session = admin_session!(user)
 
     on_exit(fn ->
       for key <- [:test_transactions, :test_statuses, :test_calls],
@@ -2646,7 +2602,9 @@ defmodule CommaWeb.CommaApiTest do
     end)
 
     plans =
-      Req.get!(base() <> "/v1/comma/billing/plans") |> expect_status(200) |> Map.fetch!(:body)
+      CommaWeb.TestSupport.RouterClient.request!(:get, "/v1/comma/billing/plans")
+      |> expect_status(200)
+      |> Map.fetch!(:body)
 
     assert %{"apple_product_id" => "comma_value_v1"} =
              Enum.find(plans["data"], &(&1["plan_key"] == "comma_value_v1"))
@@ -2723,7 +2681,11 @@ defmodule CommaWeb.CommaApiTest do
         })
     }
 
-    Req.post!(base() <> "/v1/comma/billing/apple/notifications", json: notification)
+    CommaWeb.TestSupport.RouterClient.request!(
+      :post,
+      "/v1/comma/billing/apple/notifications",
+      json: notification
+    )
     |> expect_status(200)
 
     %{rows: [[grants]]} =
@@ -2790,7 +2752,9 @@ defmodule CommaWeb.CommaApiTest do
     }
 
     assert %{"received" => true} =
-             Req.post!(base() <> "/v1/comma/billing/apple/notifications",
+             CommaWeb.TestSupport.RouterClient.request!(
+               :post,
+               "/v1/comma/billing/apple/notifications",
                json: family_notification
              )
              |> expect_status(200)
@@ -2828,10 +2792,7 @@ defmodule CommaWeb.CommaApiTest do
 
     review_workspace = create_ready_workspace!(reviewer["id"], %{"name" => "Review"})
 
-    review_session =
-      admin_req(:post, "/v1/comma/admin/users/#{reviewer["id"]}/sessions", json: %{})
-      |> expect_status(201)
-      |> Map.fetch!(:body)
+    review_session = admin_session!(reviewer)
 
     review_store = "/v1/comma/workspaces/#{review_workspace["id"]}/billing/store"
 
@@ -2895,10 +2856,7 @@ defmodule CommaWeb.CommaApiTest do
     other = create_ready_workspace!(other_user["id"], %{"name" => "Apple Stripe"})
     issue_billing_grant(other)
 
-    other_session =
-      admin_req(:post, "/v1/comma/admin/users/#{other_user["id"]}/sessions", json: %{})
-      |> expect_status(201)
-      |> Map.fetch!(:body)
+    other_session = admin_session!(other_user)
 
     {:ok, _} =
       BillingCommerce.create_subscription(%{
@@ -2942,10 +2900,7 @@ defmodule CommaWeb.CommaApiTest do
     workspace = create_ready_workspace!(user["id"], %{"name" => "Store"})
     issue_billing_grant(workspace)
 
-    session =
-      admin_req(:post, "/v1/comma/admin/users/#{user["id"]}/sessions", json: %{})
-      |> expect_status(201)
-      |> Map.fetch!(:body)
+    session = admin_session!(user)
 
     starts = SystemsClock.utc_now() |> DateTime.add(-1, :day) |> DateTime.truncate(:second)
 
@@ -3016,10 +2971,7 @@ defmodule CommaWeb.CommaApiTest do
 
     issue_billing_grant(workspace)
 
-    session =
-      admin_req(:post, "/v1/comma/admin/users/#{user["id"]}/sessions", json: %{})
-      |> expect_status(201)
-      |> Map.fetch!(:body)
+    session = admin_session!(user)
 
     previous_portal = SystemsRuntime.get_env(:billing_stripe, :portal_configuration_id)
     SystemsRuntime.put_env(:billing_stripe, :portal_configuration_id, "bpc_comma")
@@ -3039,7 +2991,7 @@ defmodule CommaWeb.CommaApiTest do
     assert old_mapping.provider_price_id == "price_cue_value_v1"
 
     plans =
-      Req.get!(base() <> "/v1/comma/billing/plans")
+      CommaWeb.TestSupport.RouterClient.request!(:get, "/v1/comma/billing/plans")
       |> expect_status(200)
       |> Map.fetch!(:body)
 
@@ -3167,7 +3119,9 @@ defmodule CommaWeb.CommaApiTest do
     )
 
     hidden_plans =
-      Req.get!(base() <> "/v1/comma/billing/plans") |> expect_status(200) |> Map.fetch!(:body)
+      CommaWeb.TestSupport.RouterClient.request!(:get, "/v1/comma/billing/plans")
+      |> expect_status(200)
+      |> Map.fetch!(:body)
 
     refute Enum.any?(
              hidden_plans["data"],
@@ -3188,7 +3142,11 @@ defmodule CommaWeb.CommaApiTest do
 
     assert stripe_calls() == before_calls
 
-    Req.post!(base() <> "/v1/comma/workspaces/#{workspace["id"]}/billing/checkout", json: %{})
+    CommaWeb.TestSupport.RouterClient.request!(
+      :post,
+      "/v1/comma/workspaces/#{workspace["id"]}/billing/checkout",
+      json: %{}
+    )
     |> expect_status(401)
 
     now = SystemsClock.utc_now()
@@ -3233,10 +3191,7 @@ defmodule CommaWeb.CommaApiTest do
 
     workspace = create_ready_workspace!(user["id"], %{"name" => "Self Redeem"})
 
-    session =
-      admin_req(:post, "/v1/comma/admin/users/#{user["id"]}/sessions", json: %{})
-      |> expect_status(201)
-      |> Map.fetch!(:body)
+    session = admin_session!(user)
 
     raw_code = "comma-self-redeem-#{unique}"
 
@@ -3300,9 +3255,9 @@ defmodule CommaWeb.CommaApiTest do
       })
 
     webhook =
-      Req.request!(
-        method: :post,
-        url: base() <> "/v1/comma/billing/stripe/webhook",
+      CommaWeb.TestSupport.RouterClient.request!(
+        :post,
+        "/v1/comma/billing/stripe/webhook",
         headers: [{"content-type", "application/json"}, {"stripe-signature", "t=1,v1=ok"}],
         body: payload
       )
@@ -3312,9 +3267,9 @@ defmodule CommaWeb.CommaApiTest do
     assert grant_count(account_id) == 1
 
     rejected =
-      Req.request!(
-        method: :post,
-        url: base() <> "/v1/comma/billing/stripe/webhook",
+      CommaWeb.TestSupport.RouterClient.request!(
+        :post,
+        "/v1/comma/billing/stripe/webhook",
         headers: [{"content-type", "application/json"}, {"stripe-signature", "t=1,v1=bad"}],
         body: payload
       )
@@ -3337,10 +3292,7 @@ defmodule CommaWeb.CommaApiTest do
     workspace = create_ready_workspace!(user["id"], %{"name" => "Funnel"})
     issue_billing_grant(workspace)
 
-    session =
-      admin_req(:post, "/v1/comma/admin/users/#{user["id"]}/sessions", json: %{})
-      |> expect_status(201)
-      |> Map.fetch!(:body)
+    session = admin_session!(user)
 
     %{analytics_worker: worker} = Comma.AnalyticsTestSupport.setup_collector()
 
@@ -3399,9 +3351,9 @@ defmodule CommaWeb.CommaApiTest do
           }
         })
 
-      Req.request!(
-        method: :post,
-        url: base() <> "/v1/comma/billing/stripe/webhook",
+      CommaWeb.TestSupport.RouterClient.request!(
+        :post,
+        "/v1/comma/billing/stripe/webhook",
         headers: [{"content-type", "application/json"}, {"stripe-signature", "t=1,v1=ok"}],
         body: payload
       )
@@ -3485,10 +3437,7 @@ defmodule CommaWeb.CommaApiTest do
     workspace = create_ready_workspace!(user["id"], %{"name" => "Purchase Events"})
     issue_billing_grant(workspace)
 
-    session =
-      admin_req(:post, "/v1/comma/admin/users/#{user["id"]}/sessions", json: %{})
-      |> expect_status(201)
-      |> Map.fetch!(:body)
+    session = admin_session!(user)
 
     on_exit(fn ->
       for key <- [:test_transactions, :test_statuses, :test_calls],
@@ -3639,10 +3588,7 @@ defmodule CommaWeb.CommaApiTest do
 
     subscriber_workspace = create_ready_workspace!(subscriber["id"], %{"name" => "Redeemed Plan"})
 
-    subscriber_session =
-      admin_req(:post, "/v1/comma/admin/users/#{subscriber["id"]}/sessions", json: %{})
-      |> expect_status(201)
-      |> Map.fetch!(:body)
+    subscriber_session = admin_session!(subscriber)
 
     {:ok, subscription_code} =
       BillingCommerce.create_redeem_code(%{
@@ -3859,11 +3805,9 @@ defmodule CommaWeb.CommaApiTest do
     conversation = active_chat!(open_session, workspace)
 
     no_auth =
-      Req.request!(
-        method: :get,
-        url:
-          base() <>
-            "/v1/comma/groups/#{workspace["default_group_id"]}/conversations/#{conversation["id"]}"
+      CommaWeb.TestSupport.RouterClient.request!(
+        :get,
+        "/v1/comma/groups/#{workspace["default_group_id"]}/conversations/#{conversation["id"]}"
       )
 
     assert no_auth.status == 401
@@ -4026,10 +3970,7 @@ defmodule CommaWeb.CommaApiTest do
     workspace = create_ready_workspace!(user["id"])
     workspace = CommaWeb.TestWorkers.with_default_worker!(workspace)
 
-    session =
-      admin_req(:post, "/v1/comma/admin/users/#{user["id"]}/sessions", json: %{})
-      |> expect_status(201)
-      |> Map.fetch!(:body)
+    session = admin_session!(user)
 
     token = session["token"]
     group = workspace["default_group_id"]
@@ -4119,9 +4060,7 @@ defmodule CommaWeb.CommaApiTest do
 
   defp reset_search_projection! do
     Repo.query!(
-      "TRUNCATE conversation_search_gc_runs, conversation_search_jobs, " <>
-        "conversation_search_states, " <>
-        "conversation_search_backfill_runs CASCADE"
+      "DO $$ BEGIN DELETE FROM conversation_search_documents; DELETE FROM conversation_search_gc_runs; DELETE FROM conversation_search_jobs; DELETE FROM conversation_search_states; DELETE FROM conversation_search_backfill_runs; END $$;"
     )
 
     Repo.query!(
@@ -4185,6 +4124,12 @@ defmodule CommaWeb.CommaApiTest do
     :unicode.characters_to_binary(bytes, {:utf16, :little}, :utf8)
   end
 
+  defp admin_session!(user) do
+    admin_req(:post, "/v1/comma/admin/users/#{user["id"]}/sessions", json: %{})
+    |> expect_status(201)
+    |> Map.fetch!(:body)
+  end
+
   defp admin_req(method, path, opts) do
     req(@admin_token, method, path, opts)
   end
@@ -4221,14 +4166,18 @@ defmodule CommaWeb.CommaApiTest do
 
         {:http, {^request_id, error}} ->
           flunk("History HTTP stream failed: #{inspect(error)}")
-      after
-        6000 -> flunk("History HTTP stream did not send expected frame: #{body}")
       end
     end
   end
 
   defp user_req(token, method, path, opts \\ []) do
     req(token, method, path, opts)
+  end
+
+  defp user_sse_req(token, method, path, opts \\ []) do
+    headers = [{"authorization", "Bearer " <> token} | Keyword.get(opts, :headers, [])]
+    opts = Keyword.put(opts, :headers, headers)
+    Req.request!([method: method, url: base() <> path] ++ opts)
   end
 
   defp active_chat!(session, workspace, attrs \\ %{}) do
@@ -4244,7 +4193,7 @@ defmodule CommaWeb.CommaApiTest do
   defp req(token, method, path, opts) do
     headers = [{"authorization", "Bearer " <> token} | Keyword.get(opts, :headers, [])]
     opts = Keyword.put(opts, :headers, headers)
-    Req.request!([method: method, url: base() <> path] ++ opts)
+    CommaWeb.TestSupport.RouterClient.request!(method, path, opts)
   end
 
   defp expect_status(resp, status) do
@@ -4325,7 +4274,7 @@ defmodule CommaWeb.CommaApiTest do
   end
 
   defp assert_no_agent_task_for(group_id, wait_ms) do
-    deadline = System.monotonic_time(:millisecond) + wait_ms
+    deadline = SystemsClock.monotonic_time(:millisecond) + wait_ms
     do_assert_no_agent_task(group_id, deadline)
   end
 
@@ -4335,7 +4284,7 @@ defmodule CommaWeb.CommaApiTest do
 
     refute Enum.any?(conversations, &(&1["kind"] == "agent_task"))
 
-    if System.monotonic_time(:millisecond) < deadline do
+    if SystemsClock.monotonic_time(:millisecond) < deadline do
       SystemsRuntime.Proc.sleep(20)
       do_assert_no_agent_task(group_id, deadline)
     else
@@ -4530,11 +4479,13 @@ defmodule CommaWeb.CommaApiTest do
      ]}
   end
 
-  defp eventually(fun, retries \\ 1500) do
+  defp eventually(fun, retries \\ 1500), do: do_eventually(fun, retries, 5)
+
+  defp do_eventually(fun, retries, sleep_ms) do
     case fun.() do
       nil when retries > 0 ->
-        SystemsRuntime.Proc.sleep(20)
-        eventually(fun, retries - 1)
+        SystemsRuntime.Proc.sleep(sleep_ms)
+        do_eventually(fun, retries - 1, min(sleep_ms * 2, 20))
 
       nil ->
         flunk("condition did not become true")

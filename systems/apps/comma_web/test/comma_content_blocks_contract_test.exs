@@ -1124,7 +1124,7 @@ defmodule CommaWeb.CommaMessageResourceTest do
 
   defp req(token, method, path, opts) do
     headers = [{"authorization", "Bearer " <> token}]
-    Req.request!([method: method, url: base() <> path, headers: headers] ++ opts)
+    CommaWeb.TestSupport.RouterClient.request!(method, path, [headers: headers] ++ opts)
   end
 
   defp seed_agent_vfs!(agent_id, files) do

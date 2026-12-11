@@ -28,8 +28,6 @@ defmodule SalixAgent.ExplicitTurnOutcomeTest do
 
       SystemsRuntime.Proc.receive do
         {:explicit_turn_llm_response, response} -> response
-      after
-        5_000 -> raise "timed out waiting for an explicit-turn test response"
       end
     end
   end

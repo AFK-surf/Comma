@@ -60,7 +60,8 @@ defmodule SalixIM.Triage.ReadModel do
     * `ring_status/1` and `connect_posture/2` — `{:error, :unavailable}`.
   """
 
-  alias SalixIM.Triage.{Bucketing, FileAttachments, IdentityContract, Ledger, Pipeline, RunFence}
+  alias SalixIM.CredentialRedaction
+  alias SalixIM.Triage.{Bucketing, FileAttachments, Ledger, Pipeline, RunFence}
   alias SalixIM.{GroupDirectory, ProviderConnects, ProviderReceipts}
   alias SalixStore.{CasRecord, TriageProductRuntime, ULID}
 
@@ -2129,7 +2130,7 @@ defmodule SalixIM.Triage.ReadModel do
       Map.put(
         message,
         :file_attachments,
-        FileAttachments.project(catalogue, &IdentityContract.redact_untrusted_text/1)
+        FileAttachments.project(catalogue, &CredentialRedaction.redact_untrusted_text/1)
       )
     else
       message
@@ -2145,7 +2146,7 @@ defmodule SalixIM.Triage.ReadModel do
   defp public_source_speaker_label(label, actor_id) when is_binary(label) do
     label =
       label
-      |> IdentityContract.redact_untrusted_text()
+      |> CredentialRedaction.redact_untrusted_text()
       |> String.split()
       |> Enum.join(" ")
       |> String.slice(0, 80)

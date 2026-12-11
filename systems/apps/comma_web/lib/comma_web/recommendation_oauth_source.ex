@@ -251,7 +251,10 @@ defmodule CommaWeb.RecommendationOAuthSource do
 
   Option `:expected_subject` verifies that the live resolved identity still
   matches the subject recorded for the current run before consulting either
-  `SlackLocalMirror` or the pinned OAuth token.
+  `SlackLocalMirror` or the pinned OAuth token. `allow_mirror: false` skips
+  the tenant-wide Slack mirror, so the member's own token reads the provider
+  live (a desktop T/R read checks the member's private channel access and
+  `has_more`). `kind: "github_comments"` reads a GitHub list of comments.
   """
   def member_get(
         workspace,
@@ -267,7 +270,7 @@ defmodule CommaWeb.RecommendationOAuthSource do
     with {:ok, identity} <-
            CommaWeb.RecommendationMemberIdentity.resolve(workspace, user_id, source),
          :ok <- verify_expected_subject(identity, expected_subject) do
-      case provider == "slack" &&
+      case (provider == "slack" and Keyword.get(opts, :allow_mirror, true)) &&
              CommaWeb.SlackLocalMirror.fetch_url(
                workspace["salix_tenant_id"],
                identity["provider_workspace_id"],
@@ -278,7 +281,12 @@ defmodule CommaWeb.RecommendationOAuthSource do
 
         _ ->
           with {:ok, token} <- member_token(workspace, identity, provider) do
-            kind = if provider == "github", do: "github_object", else: provider
+            kind =
+              case {provider, Keyword.get(opts, :kind)} do
+                {"github", "github_comments"} -> "github_comments"
+                {"github", _} -> "github_object"
+                _ -> provider
+              end
 
             RecommendationMemberRead.request(deadline, fn ->
               request(kind, token, {:get, url, []})

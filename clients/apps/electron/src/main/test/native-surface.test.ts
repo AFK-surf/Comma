@@ -169,7 +169,7 @@ describe("NativeSurfaceService", () => {
     });
   });
 
-  it("lists the development workbench beside the main window", async () => {
+  it("lists a second window beside the main window", async () => {
     const service = new NativeSurfaceService({
       getNativeInfo: () => nativeInfo,
       getNotchStatus: async () => notchStatus,
@@ -186,9 +186,9 @@ describe("NativeSurfaceService", () => {
       }),
     });
     service.registerWindow({
-      id: "dev_workbench",
-      role: "dev-workbench",
-      route: "/dev/workbench",
+      id: "win_meeting_recorder",
+      role: "meeting-recorder-window",
+      route: "/meeting-recorder",
       window: createWindowLike({
         focused: false,
         visible: true,
@@ -199,7 +199,11 @@ describe("NativeSurfaceService", () => {
     await expect(service.state()).resolves.toMatchObject({
       windows: [
         { id: "win_main", role: "main-window", route: "/" },
-        { id: "dev_workbench", role: "dev-workbench", route: "/dev/workbench" },
+        {
+          id: "win_meeting_recorder",
+          role: "meeting-recorder-window",
+          route: "/meeting-recorder",
+        },
       ],
     });
   });

@@ -1,0 +1,610 @@
+// The chat's Markdown syntax on top of the parser, as the client core reads a message (clients/packages/core/src/markdown:
+// syntax.ts's `MarkdownAstBuilder`, marked with Comma's extensions). Bare web addresses are links where they start, right
+// after CJK text or full-width punctuation too (`原视频链接：https://…`): the core's `bareUrl` rule (bareLinks.ts
+// `matchBareUrlAt`: ASCII URL characters only, trailing punctuation, entities and unmatched brackets given back), then
+// marked's GFM `url` rule where that one declines (a host it does not take, an e-mail address as a `mailto:` link). Both
+// are content rules: never inside a link's text or a raw `<a …>`, as marked's `inLink` keeps them out. Inline math
+// (syntax.ts `inlineMath`) is not read here: `$x$` stays its source text.
+//
+// Only the chat's message renderers read with these rules (`parse_chat_markdown`); other Markdown (Home cards, skills,
+// Drive outlines) reads with `markdown_options` alone.
+
+import "markdown"
+import "url"
+
+///|
+/// A chat message's Markdown as the client core's builder reads it (see the head of this file).
+pub fn parse_chat_markdown(src : String) -> markdown::Document {
+  markdown::parse_document_extended_with_rules(src, chat_options, chat_rules)
+}
+
+// (the parser's GFM literal autolinks off: the two rules read bare addresses as marked does, ahead of everything else)
+let chat_options : markdown::ExtendedOptions = markdown::ExtendedOptions::from_options(markdown::Options::{
+  ..markdown_options(),
+  autolinks: false,
+})
+
+let chat_rules : Array[markdown::InlineRule] = [
+  markdown::InlineRule::{ start: bare_url_start, scan: bare_url_scan, triggers: "hHfFwW" },
+  markdown::InlineRule::{ start: gfm_url_start, scan: gfm_url_scan, triggers: "hHfFw@" },
+]
+
+// (a rule's link: its href as written, its words with character references decoded, as the builder reads a text
+// token (syntax.ts `decodeCharacterReferences`))
+fn link_node(href : String, raw : String) -> markdown::Inline {
+  markdown::Inline::Link(href, "", [markdown::Inline::Text(decode_references(raw))])
+}
+
+fn decode_references(raw : String) -> String {
+  if !raw.contains("&") {
+    return raw
+  }
+  let n = raw.length()
+  let sb = StringBuilder::new()
+  let mut mark = 0
+  let mut i = 0
+  while i < n {
+    if raw.code_unit_at(i) == 0x26 {
+      match markdown::scan_entity(raw, i, n) {
+        Some((text, next)) => {
+          sb.write_string(raw.slice(mark, i).to_string())
+          sb.write_string(text)
+          i = next
+          mark = next
+          continue
+        }
+        None => ()
+      }
+    }
+    i += 1
+  }
+  sb.write_string(raw.slice(mark, n).to_string())
+  sb.to_string()
+}
+
+// ---- bareUrl (syntax.ts `bareUrl`, bareLinks.ts)
+
+// (`(?:https?|ftp):\/\/` in any case: its length at `s[i..]`, 0 where none)
+fn scheme_len(s : String, i : Int, end : Int) -> Int {
+  if lit_at(s, i, end, "https://") {
+    8
+  } else if lit_at(s, i, end, "http://") {
+    7
+  } else if lit_at(s, i, end, "ftp://") {
+    6
+  } else {
+    0
+  }
+}
+
+// (ASCII case-insensitive `lit` (lower case) at `s[i..end)`)
+fn lit_at(s : String, i : Int, end : Int, lit : String) -> Bool {
+  if i + lit.length() > end {
+    return false
+  }
+  for k in 0..<lit.length() {
+    let a = s.code_unit_at(i + k)
+    let a2 = if a >= 0x41 && a <= 0x5A { a + 32 } else { a }
+    if a2 != lit.code_unit_at(k) {
+      return false
+    }
+  }
+  true
+}
+
+// (`s[i..]` opens with `www.` as written)
+fn www_at(s : String, i : Int, end : Int) -> Bool {
+  i + 4 <= end && s.code_unit_at(i) == 0x77 && s.code_unit_at(i + 1) == 0x77 && s.code_unit_at(i + 2) == 0x77 &&
+  s.code_unit_at(i + 3) == 0x2E
+}
+
+// (the rule's `start`: `/(?:https?|ftp):\/\/|www\./i`)
+fn bare_url_start(s : String, from : Int, end : Int) -> Int {
+  let mut i = from
+  while i < end {
+    let c = s.code_unit_at(i)
+    if c == 0x68 || c == 0x48 || c == 0x66 || c == 0x46 {
+      if scheme_len(s, i, end) > 0 {
+        return i
+      }
+    } else if c == 0x77 || c == 0x57 {
+      if lit_at(s, i, end, "www.") {
+        return i
+      }
+    }
+    i += 1
+  }
+  -1
+}
+
+fn bare_url_scan(s : String, i : Int, end : Int, st : markdown::InlineState) -> Option[(Int, markdown::Inline)] {
+  if st.in_link || st.in_html_anchor {
+    return None
+  }
+  match bare_url_at(s, i, end) {
+    Some((stop, href)) => Some((stop, link_node(href, s.slice(i, stop).to_string())))
+    None => None
+  }
+}
+
+// (`[A-Za-z0-9\-._~:/?#[\]@!$&'()*+,;=%]`)
+fn is_url_char(c : Int) -> Bool {
+  is_alnum(c) || c == 0x2D || c == 0x2E || c == 0x5F || c == 0x7E || c == 0x3A || c == 0x2F || c == 0x3F || c == 0x23 ||
+  c == 0x5B || c == 0x5D || c == 0x40 || c == 0x21 || c == 0x24 || c == 0x26 || c == 0x27 || c == 0x28 || c == 0x29 ||
+  c == 0x2A || c == 0x2B || c == 0x2C || c == 0x3B || c == 0x3D || c == 0x25
+}
+
+fn is_alnum(c : Int) -> Bool {
+  (c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A)
+}
+
+fn is_hex(c : Int) -> Bool {
+  (c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x46) || (c >= 0x61 && c <= 0x66)
+}
+
+///|
+/// The bare address at `s[i..end)` (bareLinks.ts `matchBareUrlAt`): where it ends and its href, None where none starts.
+pub fn bare_url_at(s : String, i : Int, end : Int) -> Option[(Int, String)] {
+  // (`SCHEME_URL`: `(?:https?|ftp)://` in any case, a host that opens with a letter or digit or an IPv6 literal; or
+  // `WWW_URL`: `www.` as written and a letter or digit)
+  let scheme = scheme_len(s, i, end)
+  let www = scheme == 0 && www_at(s, i, end)
+  if scheme == 0 && !www {
+    return None
+  }
+  let host = i + (if www { 4 } else { scheme })
+  if host >= end {
+    return None
+  }
+  let h = s.code_unit_at(host)
+  if !is_alnum(h) {
+    if www || h != 0x5B {
+      return None
+    }
+    let mut k = host + 1
+    while k < end && (is_hex(s.code_unit_at(k)) || s.code_unit_at(k) == 0x3A) {
+      k += 1
+    }
+    if k == host + 1 || k >= end || s.code_unit_at(k) != 0x5D {
+      return None
+    }
+  }
+  let mut stop = host
+  while stop < end && is_url_char(s.code_unit_at(stop)) {
+    stop += 1
+  }
+  let raw_end = trim_bare_url(s, i, stop)
+  if raw_end <= i {
+    return None
+  }
+  let raw = s.slice(i, raw_end).to_string()
+  Some((raw_end, if www { "http://" + raw } else { raw }))
+}
+
+// (bareLinks.ts `trimBareUrl`: trailing `.,:;!?'*_~`, complete character references and unmatched `)` or `]` given
+// back, from the end)
+fn trim_bare_url(s : String, start : Int, stop : Int) -> Int {
+  let mut paren = 0
+  let mut bracket = 0
+  for k in start..<stop {
+    let c = s.code_unit_at(k)
+    if c == 0x28 {
+      paren -= 1
+    } else if c == 0x29 {
+      paren += 1
+    } else if c == 0x5B {
+      bracket -= 1
+    } else if c == 0x5D {
+      bracket += 1
+    }
+  }
+  let mut end = stop
+  while end > start {
+    let ent = trailing_entity_length(s, start, end)
+    if ent > 0 {
+      end -= ent
+      continue
+    }
+    let last = s.code_unit_at(end - 1)
+    if last == 0x2E || last == 0x2C || last == 0x3A || last == 0x3B || last == 0x21 || last == 0x3F || last == 0x27 ||
+    last == 0x2A || last == 0x5F || last == 0x7E {
+      end -= 1
+      continue
+    }
+    if last == 0x29 && paren > 0 {
+      end -= 1
+      paren -= 1
+      continue
+    }
+    if last == 0x5D && bracket > 0 {
+      end -= 1
+      bracket -= 1
+      continue
+    }
+    break
+  }
+  end
+}
+
+// (bareLinks.ts `trailingEntityLength`: `&name;`, `&#123;` or `&#x1F;` ending at `end`, within 40)
+fn trailing_entity_length(s : String, start : Int, end : Int) -> Int {
+  if end - start < 3 || s.code_unit_at(end - 1) != 0x3B {
+    return 0
+  }
+  let floor = if end - 40 > start { end - 40 } else { start }
+  let mut k = end - 2
+  while k >= floor {
+    let c = s.code_unit_at(k)
+    if c == 0x26 {
+      return if entity_body(s, k + 1, end - 1) { end - k } else { 0 }
+    }
+    if !(is_alnum(c) || c == 0x23) {
+      return 0
+    }
+    k -= 1
+  }
+  0
+}
+
+// (`s[a..b)` is `[A-Za-z0-9]+`, `#\d+` or `#x[0-9A-Fa-f]+`)
+fn entity_body(s : String, a : Int, b : Int) -> Bool {
+  if a >= b {
+    return false
+  }
+  if s.code_unit_at(a) != 0x23 {
+    for k in a..<b {
+      if !is_alnum(s.code_unit_at(k)) {
+        return false
+      }
+    }
+    return true
+  }
+  if b - a >= 3 && s.code_unit_at(a + 1) == 0x78 {
+    for k in (a + 2)..<b {
+      if !is_hex(s.code_unit_at(k)) {
+        return false
+      }
+    }
+    return true
+  }
+  if b - a < 2 {
+    return false
+  }
+  for k in (a + 1)..<b {
+    let c = s.code_unit_at(k)
+    if c < 0x30 || c > 0x39 {
+      return false
+    }
+  }
+  true
+}
+
+// ---- marked's GFM `url` (marked 17 `Tokenizer.url`, the `url`, `_backpedal` and `email` rules)
+
+// (`[A-Za-z0-9._+-]`: an e-mail address's local part)
+fn is_email_local(c : Int) -> Bool {
+  is_alnum(c) || c == 0x2E || c == 0x5F || c == 0x2B || c == 0x2D
+}
+
+// (`[a-zA-Z0-9-_]`: a domain label's characters)
+fn is_domain_char(c : Int) -> Bool {
+  is_alnum(c) || c == 0x2D || c == 0x5F
+}
+
+// (where marked reads an address: `(?:[hH][tT][tT][pP][sS]?|[fF][tT][pP])://` or `www.` as written; an e-mail address
+// where a run of its local part's characters starts and reaches an `@`)
+fn gfm_url_start(s : String, from : Int, end : Int) -> Int {
+  let mut i = from
+  while i < end {
+    let c = s.code_unit_at(i)
+    if (c == 0x68 || c == 0x48 || c == 0x66 || c == 0x46) && scheme_len(s, i, end) > 0 {
+      return i
+    }
+    if c == 0x77 && www_at(s, i, end) {
+      return i
+    }
+    if is_email_local(c) && (i == 0 || !is_email_local(s.code_unit_at(i - 1))) {
+      let mut k = i
+      while k < end && is_email_local(s.code_unit_at(k)) {
+        k += 1
+      }
+      if k < end && s.code_unit_at(k) == 0x40 {
+        return i
+      }
+    }
+    i += 1
+  }
+  -1
+}
+
+fn gfm_url_scan(s : String, i : Int, end : Int, st : markdown::InlineState) -> Option[(Int, markdown::Inline)] {
+  if st.in_link || st.in_html_anchor {
+    return None
+  }
+  let scheme = scheme_len(s, i, end)
+  let www = scheme == 0 && www_at(s, i, end)
+  if scheme > 0 || www {
+    // (`(?:[a-zA-Z0-9\-]+\.?)+[^\s<]*`: one letter, digit or `-` at least, then up to a space or `<`)
+    let host = i + (if www { 4 } else { scheme })
+    if host >= end || !(is_alnum(s.code_unit_at(host)) || s.code_unit_at(host) == 0x2D) {
+      return email_link(s, i, end)
+    }
+    let mut stop = host
+    while stop < end && s.code_unit_at(stop) != 0x3C && js_space_len(s, stop, end) == 0 {
+      stop += 1
+    }
+    // (`_backpedal`, again until it holds)
+    let mut text_end = stop
+    while true {
+      let next = backpedal(s, i, text_end)
+      if next == text_end {
+        break
+      }
+      text_end = next
+    }
+    if text_end <= i {
+      return None
+    }
+    let text = s.slice(i, text_end).to_string()
+    return Some((text_end, link_node(if www { "http://" + text } else { text }, text)))
+  }
+  email_link(s, i, end)
+}
+
+fn email_link(s : String, i : Int, end : Int) -> Option[(Int, markdown::Inline)] {
+  match email_at(s, i, end) {
+    Some(stop) => {
+      let raw = s.slice(i, stop).to_string()
+      Some((stop, link_node("mailto:" + raw, raw)))
+    }
+    None => None
+  }
+}
+
+// (`?!.,:;*_'"~()&`: what `_backpedal` reads one by one)
+fn is_backpedal_special(c : Int) -> Bool {
+  c == 0x3F || c == 0x21 || c == 0x2E || c == 0x2C || c == 0x3A || c == 0x3B || c == 0x2A || c == 0x5F || c == 0x27 ||
+  c == 0x22 || c == 0x7E || c == 0x28 || c == 0x29 || c == 0x26
+}
+
+// (`?!.,:;*_'"~)`: a trailing run `_backpedal` keeps only before more of the address)
+fn is_backpedal_punct(c : Int) -> Bool {
+  is_backpedal_special(c) && c != 0x28 && c != 0x26
+}
+
+// (the end of `_backpedal`'s match over `s[a..b)`: `(?:[^?!.,:;*_'"~()&]+|\([^)]*\)|&(?![a-zA-Z0-9]+;$)|
+// [?!.,:;*_'"~)]+(?!$))+`, its first alternative that holds tried at each step)
+fn backpedal(s : String, a : Int, b : Int) -> Int {
+  let mut i = a
+  while i < b {
+    let c = s.code_unit_at(i)
+    if !is_backpedal_special(c) {
+      while i < b && !is_backpedal_special(s.code_unit_at(i)) {
+        i += 1
+      }
+      continue
+    }
+    if c == 0x28 {
+      let mut k = i + 1
+      while k < b && s.code_unit_at(k) != 0x29 {
+        k += 1
+      }
+      if k < b {
+        i = k + 1
+        continue
+      }
+      break
+    }
+    if c == 0x26 {
+      // (`&` unless a character reference closes the address)
+      let mut k = i + 1
+      while k < b && is_alnum(s.code_unit_at(k)) {
+        k += 1
+      }
+      if k > i + 1 && k == b - 1 && s.code_unit_at(k) == 0x3B {
+        break
+      }
+      i += 1
+      continue
+    }
+    let mut k = i
+    while k < b && is_backpedal_punct(s.code_unit_at(k)) {
+      k += 1
+    }
+    if k < b {
+      i = k
+      continue
+    }
+    // (a run that ends the address: all of it but its last character, if that leaves any)
+    if k - 1 > i {
+      i = k - 1
+      continue
+    }
+    break
+  }
+  i
+}
+
+///|
+/// The end of the e-mail address at `s[i..end)` as marked's GFM url rule reads one
+/// (`[A-Za-z0-9._+-]+@[a-zA-Z0-9-_]+(?:\.[a-zA-Z0-9-_]*[a-zA-Z0-9])+(?![-_])`), None where none starts there.
+pub fn email_at(s : String, i : Int, end : Int) -> Option[Int] {
+  let mut at = i
+  while at < end && is_email_local(s.code_unit_at(at)) {
+    at += 1
+  }
+  if at == i || at >= end || s.code_unit_at(at) != 0x40 {
+    return None
+  }
+  // (one pass over the domain, keeping the longest end the rule's greedy groups give back to: a first label, then
+  // one or more `.` groups each ending in a letter or digit, and no `-` or `_` after it)
+  let mut first_dot = -1
+  let mut best = -1
+  let mut k = at + 1
+  while k < end {
+    let c = s.code_unit_at(k)
+    if c == 0x2E {
+      if k == at + 1 {
+        break
+      }
+      if first_dot < 0 {
+        first_dot = k
+      } else if !is_alnum(s.code_unit_at(k - 1)) {
+        break
+      }
+    } else if !is_domain_char(c) {
+      break
+    } else if first_dot >= 0 && is_alnum(c) && (k + 1 >= s.length() || !(s.code_unit_at(k + 1) == 0x2D || s.code_unit_at(k + 1) == 0x5F)) {
+      best = k + 1
+    }
+    k += 1
+  }
+  if best < 0 { None } else { Some(best) }
+}
+
+// (the byte length of a JavaScript `\s` character at `s[i..end)`, 0 for none; U+00A0 and U+202F are not among them,
+// as the builder hands marked stand-ins for them (syntax.ts `STAND_INS`))
+fn js_space_len(s : String, i : Int, end : Int) -> Int {
+  let c = s.code_unit_at(i)
+  if c == 0x20 || (c >= 0x09 && c <= 0x0D) {
+    return 1
+  }
+  if c < 0xE1 || i + 2 >= end {
+    return 0
+  }
+  let c1 = s.code_unit_at(i + 1)
+  let c2 = s.code_unit_at(i + 2)
+  // (U+1680, U+2000..U+200A, U+2028, U+2029, U+205F, U+3000, U+FEFF)
+  if (c == 0xE1 && c1 == 0x9A && c2 == 0x80) || (c == 0xE2 && c1 == 0x80 && (c2 <= 0x8A || c2 == 0xA8 || c2 == 0xA9)) ||
+  (c == 0xE2 && c1 == 0x81 && c2 == 0x9F) || (c == 0xE3 && c1 == 0x80 && c2 == 0x80) ||
+  (c == 0xEF && c1 == 0xBB && c2 == 0xBF) {
+    3
+  } else {
+    0
+  }
+}
+
+// ---- plain text (plainTextLinks.tsx `plainTextWithLinks`): the user's own words, links added and nothing else read
+
+///|
+/// The bare `http://` / `https://` addresses in plain `s` as `(start, end)` (bareLinks.ts `findBareHttpUrls`: one opens
+/// where no ASCII letter or digit is before it, ASCII URL characters only, trailing punctuation, entities and unmatched
+/// brackets given back), leaving out any that touches code (`plain_code_ranges`) and any the WHATWG URL parser refuses
+/// (an invalid port, say), as `new URL(href)` does there.
+pub fn plain_http_urls(s : String) -> Array[(Int, Int)] {
+  let out : Array[(Int, Int)] = []
+  let n = s.length()
+  if !s.contains("://") {
+    return out
+  }
+  let code = plain_code_ranges(s)
+  let mut r = 0
+  let mut i = 0
+  while i < n {
+    let c = s.code_unit_at(i)
+    if (c == 0x68 || c == 0x48) && (i == 0 || !is_alnum(s.code_unit_at(i - 1))) &&
+    (lit_at(s, i, n, "https://") || lit_at(s, i, n, "http://")) {
+      match bare_url_at(s, i, n) {
+        Some((stop, _)) => {
+          while r < code.length() && code[r].1 <= i {
+            r += 1
+          }
+          // (plainTextLinks.tsx: a link only where `new URL(href)` takes it, as the WHATWG parser does)
+          if !(r < code.length() && code[r].0 < stop) && url::Url::parse(s.slice(i, stop).to_string()) is Ok(_) {
+            out.push((i, stop))
+          }
+          i = stop
+          continue
+        }
+        None => ()
+      }
+    }
+    i += 1
+  }
+  out
+}
+
+///|
+/// Where plain `s` holds code, sorted (plainTextLinks.tsx `literalRanges`): fenced and indented code blocks on whole
+/// lines, as the Markdown parser's blocks give them, and code spans (a backtick run to the next run of the same length,
+/// across lines too).
+pub fn plain_code_ranges(s : String) -> Array[(Int, Int)] {
+  let out : Array[(Int, Int)] = []
+  let n = s.length()
+  plain_code_blocks(s, out)
+  // (code spans outside the blocks: each backtick run closes at the next run of its length)
+  let runs : Array[(Int, Int)] = []
+  let mut j = 0
+  while j < n {
+    if s.code_unit_at(j) == 0x60 {
+      let a = j
+      while j < n && s.code_unit_at(j) == 0x60 {
+        j += 1
+      }
+      runs.push((a, j - a))
+    } else {
+      j += 1
+    }
+  }
+  // (each run's closing run: the next of its length, found from the end so unmatched runs cost nothing extra)
+  let close : Array[Int] = Array::make(runs.length(), -1)
+  let next_of : Map[Int, Int] = Map::new()
+  let mut q = runs.length() - 1
+  while q >= 0 {
+    match next_of.get(runs[q].1) {
+      Some(c) => close[q] = c
+      None => ()
+    }
+    next_of[runs[q].1] = q
+    q -= 1
+  }
+  let mut x = 0
+  while x < runs.length() {
+    let y = close[x]
+    if y >= 0 {
+      out.push((runs[x].0, runs[y].0 + runs[y].1))
+      x = y + 1
+    } else {
+      x += 1
+    }
+  }
+  // (by start: few ranges, insertion order)
+  for a in 1..<out.length() {
+    let v = out[a]
+    let mut b = a
+    while b > 0 && out[b - 1].0 > v.0 {
+      out[b] = out[b - 1]
+      b -= 1
+    }
+    out[b] = v
+  }
+  out
+}
+
+// (the code blocks of plain `s` on whole lines, from the parser's own blocks as `literalRanges` takes markdown-it's
+// `fence` / `code_block` lines: the parser's range of a fenced block holds its fences, an unclosed one ends where its
+// container does, and its offsets are on `s` whatever its line ends)
+fn plain_code_blocks(s : String, out : Array[(Int, Int)]) -> Unit {
+  let n = s.length()
+  let is_eol = fn(c : Int) -> Bool { c == 0x0A || c == 0x0D }
+  for e in markdown::parse_with_offsets(s, markdown::Options::commonmark()) {
+    match e.event {
+      markdown::Event::Start(markdown::Tag::CodeBlock(_)) =>
+      if e.start >= 0 && e.end > e.start {
+        let mut a = e.start
+        while a > 0 && !is_eol(s.code_unit_at(a - 1)) {
+          a -= 1
+        }
+        let mut b = e.end
+        while b < n && !is_eol(s.code_unit_at(b)) {
+          b += 1
+        }
+        if b < n {
+          b += if s.code_unit_at(b) == 0x0D && b + 1 < n && s.code_unit_at(b + 1) == 0x0A { 2 } else { 1 }
+        }
+        out.push((a, b))
+      }
+      _ => ()
+    }
+  }
+}

@@ -43,8 +43,8 @@ pub fn dev_build() -> BuildInfo {
 }
 
 ///|
-/// `build.json` as the packaging scripts write it: `{"version","versionCode","channel","feedBase","identity"}` (no
-/// `identity`: `own`).
+/// The fields of `build.json` (as the packaging scripts write it) this reads: `"version"`, `"versionCode"`, `"channel"`,
+/// `"feedBase"` and `"identity"` (none: `own`); the others are left to their readers.
 pub fn parse_build_info(text : String) -> Result[BuildInfo, String] {
   let v = match json::parse(text) {
     Ok(v) => v
@@ -114,36 +114,45 @@ extern "C" fn comma_packed_identity(out_len : Ptr) -> Ptr
 /// one, Invar's win_life.h; macOS: the bundle identifier; "" where the program has none) and, where it has one,
 /// `shaders=<folder>`, one per line. `settings` is the program's NAME=VALUE lines (`MBUI_ENV`).
 pub fn packed_identity_report(settings : String) -> String {
-  let mut id = ""
-  let mut shaders = ""
+  let id = packed_setting_of(settings, "MBUI_APP_ID")
+  let shaders = packed_setting_of(settings, "MBUI_SHADERS")
+  let data = packed_setting_of(settings, "MBUI_DATA_DIR")
+  "app_id=" + id + "\n" + (if shaders == "" { "" } else { "shaders=" + shaders + "\n" }) +
+  (if data == "" { "" } else { "data_dir=" + data + "\n" })
+}
+
+///|
+/// The value of `name` in a program's settings (NAME=VALUE lines, as its MBUI_ENV), "" where it has none.
+pub fn packed_setting_of(settings : String, name : String) -> String {
   for line in settings.split("\n") {
     let l = line.trim("\r").to_string()
     let at = l.index_of("=")
-    if at > 0 {
-      let name = l.slice(0, at)
-      if name == "MBUI_APP_ID" {
-        id = l.slice(at + 1, l.length())
-      } else if name == "MBUI_SHADERS" {
-        shaders = l.slice(at + 1, l.length())
-      }
+    if at > 0 && l.slice(0, at) == name {
+      return l.slice(at + 1, l.length())
     }
   }
-  "app_id=" + id + "\n" + (if shaders == "" { "" } else { "shaders=" + shaders + "\n" })
+  ""
 }
 
 ///| This program's `packed_identity_report`.
 pub fn packed_identity() -> String {
+  packed_identity_report(packed_settings())
+}
+
+///|
+/// This program's own settings as it was packed (its MBUI_ENV on Windows), NAME=VALUE lines; "" where it has none.
+pub fn packed_settings() -> String {
   let out_len = ptr_alloc(8L)
   ptr_write_i64(out_len, 0L, 0L)
   let p = comma_packed_identity(out_len)
   let n = ptr_read_i64(out_len, 0L)
   ptr_free(out_len)
   if ptr_is_null(p) {
-    return packed_identity_report("")
+    return ""
   }
   let b = bytes_from_ptr(p, n.to_int())
   ptr_free(p)
-  packed_identity_report(b.to_string())
+  b.to_string()
 }
 
 ///|
@@ -251,4 +260,16 @@ pub fn check_feed(text : String, from : Int) -> Result[String, String] {
   Ok(
     "{\"version\":" + quoted(feed.version) + ",\"versionCode\":" + feed.version_code.to_string() + ",\"file\":" + quoted(feed.file) + ",\"size\":" + feed.size.to_string() + ",\"deltas\":" + feed.deltas.length().to_string() + ",\"from\":" + from.to_string() + ",\"download\":" + picked + "}",
   )
+}
+
+///|
+/// The channel's product name, as the Electron app's `productName` (clients/apps/electron/src/release-config.ts:42,56,69)
+/// and the packaging scripts' app name (`MBUI_APP_NAME`, the window's title: package-win.ps1, package.sh): what the
+/// tray's tip says (status-tray.ts:354,877 `setToolTip(productName)`).
+pub fn product_name(channel : comma_protocol::CommaChannel) -> String {
+  match channel {
+    comma_protocol::CommaChannel::Prod => "Comma"
+    comma_protocol::CommaChannel::Staging => "Comma Staging"
+    comma_protocol::CommaChannel::Dev => "Comma Dev"
+  }
 }

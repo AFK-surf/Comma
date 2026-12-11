@@ -141,6 +141,8 @@ fn Core::open_station_chat(self : Core, c : ChatState) -> Unit {
     opening: true,
   }
   self.stations.open.set(conv, o)
+  // (an open chat follows its workspace's stations: chat.ts `#show`)
+  self.hold_station_activity(o.ws, "chat:" + o.station + ":" + o.thread, None)
   self.station_chat_changed(c, o)
   self.station_ask(o.ws, o.station, "GET", "/threads/" + comma_protocol::enc(o.thread), None, "", StationPurpose::ChatRead(conv, o.id, StationChatRead::Summary))
 }
@@ -153,6 +155,7 @@ fn Core::close_station_chat(self : Core, conv : String) -> Unit {
         self.cancel_timer(o.poll)
       }
       self.stations.open.remove(conv)
+      self.unhold_station_activity(o.ws, "chat:" + o.station + ":" + o.thread)
     }
     None => ()
   }
@@ -846,7 +849,7 @@ fn Core::station_chat_post(self : Core, c : ChatState, text : String, key : Stri
       return false
     }
   }
-  self.station_chat_add(c, self.random_id("cr"), text, key~)
+  self.station_chat_add(c, self.send_id(), text, key~)
   true
 }
 

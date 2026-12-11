@@ -318,6 +318,19 @@ defmodule BridgeForTeamsWeb.DashboardRouter do
     delete("/orgs/:org/departments/:department_id", DashboardAPIController, :delete_department)
     get("/orgs/:org/projects/:id/overview", DashboardAPIController, :project_overview)
 
+    # AI colleagues (`BridgeForTeams.Operators`): the hire form, the one-step
+    # hire, and one Swarm's badge, changes and pause (Swarm admins write).
+    get("/orgs/:org/operators/hire-options", DashboardAPIController, :operator_hire_options)
+    post("/orgs/:org/operators/hire", DashboardAPIController, :hire_operator)
+    get("/orgs/:org/projects/:id/operator", DashboardAPIController, :project_operator)
+    patch("/orgs/:org/projects/:id/operator", DashboardAPIController, :update_project_operator)
+
+    post(
+      "/orgs/:org/projects/:id/operator/pause",
+      DashboardAPIController,
+      :pause_project_operator
+    )
+
     # One Agent Swarm's React pages: Agents (with the agent detail rail),
     # Devices (with Compute environments), Plugins (with one plugin's
     # connections), Skills, Tasks (with its Scheduled view), Connections

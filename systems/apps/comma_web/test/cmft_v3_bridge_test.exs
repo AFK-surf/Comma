@@ -1082,11 +1082,13 @@ defmodule CommaWeb.CmftV3BridgeTest do
     prev_qq = SystemsRuntime.get_env(:salix_im, :qq_api_base_url)
     prev_test_pid = SystemsRuntime.get_env(:comma_web, :cmft_mock_provider_test_pid)
 
-    base_url = SalixIM.TestSupport.BanditServer.serve!(MockExternalProvidersPlug)
+    base_url = SalixIM.TestSupport.BanditServer.serve_shared_plug!(MockExternalProvidersPlug)
     SystemsRuntime.put_env(:salix_im, :feishu_api_base_url, base_url <> "/open-apis")
     SystemsRuntime.put_env(:salix_im, :lark_api_base_url, base_url <> "/open-apis")
     SystemsRuntime.put_env(:salix_im, :qq_api_base_url, base_url)
     SystemsRuntime.put_env(:comma_web, :cmft_mock_provider_test_pid, SystemsRuntime.Proc.self())
+    SalixIM.Provider.Feishu.API.reset_token_cache()
+    SalixIM.Provider.Lark.API.reset_token_cache()
     SalixIM.Provider.QQ.API.reset_token_cache()
 
     on_exit(fn ->

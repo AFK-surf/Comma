@@ -1,0 +1,148 @@
+// Task requests that arrived, judged once for the in-app toasts and the system banners (W9; message-notifications.ts
+// `createTaskRequestNotificationTracker`, TaskRequestInbox.tsx `useRequestArrivalToasts`).
+
+fn ra_row(id : String, status~ : String = "pending", sender~ : String = "Kai", email~ : String = "kai@example.com", title~ : String = "Review", content~ : String = "Please review") -> IncomingRequestRow {
+  IncomingRequestRow::{ avatar: "", id, sender_id: "u2", task: "", sender, email, title, content, status, task_status: "", created_ms: 0L, decline_reason: "", cft: None }
+}
+
+fn ra_ids(rs : Array[IncomingRequestRow]) -> Array[String] {
+  let out : Array[String] = []
+  for r in rs {
+    out.push(r.id)
+  }
+  out
+}
+
+test "request arrivals: a workspace's first read raises none, then each waiting one not seen does; decided ones never" {
+  let (s1, a1) = request_arrivals(None, "ws_1", Some([ra_row("a")]), paged=false)
+  debug_assert(a1.length() == 0 && s1 == Some(("ws_1", ["a"])), "first read: the baseline")
+  let (s2, a2) = request_arrivals(s1, "ws_1", Some([ra_row("a"), ra_row("b"), ra_row("c", status="accepted")]), paged=false)
+  debug_assert(ra_ids(a2) == ["b"] && s2 == Some(("ws_1", ["a", "b"])), "b arrived")
+}
+
+test "request arrivals: another workspace's first read raises none, and coming back is a first read again (cross-workspace)" {
+  let (s1, _) = request_arrivals(None, "ws_1", Some([ra_row("a")]), paged=false)
+  let (s2, a2) = request_arrivals(s1, "ws_2", Some([ra_row("x"), ra_row("y")]), paged=false)
+  debug_assert(a2.length() == 0 && s2 == Some(("ws_2", ["x", "y"])), "ws_2's first read")
+  let (_, a3) = request_arrivals(s2, "ws_1", Some([ra_row("a"), ra_row("b")]), paged=false)
+  debug_assert(a3.length() == 0, "back in ws_1: a first read")
+}
+
+test "request arrivals: a read not there yet in the same workspace keeps what was seen; once there, only what is new arrived" {
+  let (s1, _) = request_arrivals(None, "ws_1", Some([ra_row("a"), ra_row("b")]), paged=false)
+  let (s2, a2) = request_arrivals(s1, "ws_1", None, paged=false)
+  debug_assert(a2.length() == 0 && s2 == s1, "kept")
+  let (_, a3) = request_arrivals(s2, "ws_1", Some([ra_row("a"), ra_row("b"), ra_row("c")]), paged=false)
+  debug_assert(ra_ids(a3) == ["c"], "only c (before: the in-app judgment lost its baseline here and said nothing)")
+}
+
+test "request arrivals: a page more of older ones is taken as seen, never as arrived; one new after it arrives (on purpose unlike Electron Main's tracker)" {
+  let (s1, _) = request_arrivals(None, "ws_1", Some([ra_row("a")]), paged=false)
+  let (s2, a2) = request_arrivals(s1, "ws_1", Some([ra_row("a"), ra_row("b")]), paged=true)
+  debug_assert(a2.length() == 0 && s2 == Some(("ws_1", ["a", "b"])), "b from the page: seen")
+  let (_, a3) = request_arrivals(s2, "ws_1", Some([ra_row("a"), ra_row("b"), ra_row("c")]), paged=false)
+  debug_assert(ra_ids(a3) == ["c"], "c arrived")
+}
+
+test "request arrivals: worded as formatTaskRequestNotice: name else email, the content trimmed else the title, past 160 cut with …" {
+  let long = "x".to_string()
+  let parts : Array[String] = []
+  for _i in 0..<170 {
+    parts.push(long)
+  }
+  debug_assert(request_arrival_of(ra_row("a", content="  Do it  ")) == RequestArrival::{ id: "a", name: "Kai", body: "Do it" }, "trimmed")
+  debug_assert(request_arrival_of(ra_row("a", sender="", content="")) == RequestArrival::{ id: "a", name: "kai@example.com", body: "Review" }, "email, the title")
+  debug_assert(request_arrival_of(ra_row("a", sender="", email="")).name == "", "neither: the host says an unknown person")
+  let cut : Array[String] = []
+  for _i in 0..<160 {
+    cut.push(long)
+  }
+  debug_assert(request_arrival_of(ra_row("a", content=parts.join(""))).body == cut.join("") + "…", "160 and …")
+  // (UTF-16 code units as JavaScript counts them: 80 CJK characters are 80, whole; past 160 with a 2-unit emoji the cut
+  // never splits a character)
+  let cjk : Array[String] = []
+  for _i in 0..<80 {
+    cjk.push("中")
+  }
+  debug_assert(request_arrival_of(ra_row("a", content=cjk.join(""))).body == cjk.join(""), "80 CJK: whole")
+  let mixed : Array[String] = []
+  for _i in 0..<159 {
+    mixed.push("中")
+  }
+  let first = mixed.join("")
+  mixed.push("😀")
+  mixed.push("x")
+  debug_assert(request_arrival_of(ra_row("a", content=mixed.join(""))).body == first + "…", "159 CJK then an emoji past 160: cut before it")
+  // (JavaScript's trim: a content of ideographic spaces is none, the title said)
+  debug_assert(request_arrival_of(ra_row("a", content="\u{3000}\u{3000}")).body == "Review", "full-width spaces: the title")
+}
+
+test "request arrivals: the model says each arrival once as a toast and once to the host with Request sound, whatever the System notifications switch; signing out forgets the baseline" {
+  let m = AppModel::new()
+  let fx : Array[Effect] = []
+  m.on_effect(fn(e : Effect) { fx.push(e) })
+  let _ = m.dispatch(AppAction::Settings(SettingsAction::Do(SettingsCmd::SetPref("systemNotifications", "false"))))
+  m.act(AppAction::Settings(SettingsAction::Loaded(SettingsFeed::{ ..settings_feed_empty, incoming_requests: Some([ra_row("a")]) })))
+  debug_assert(fx.length() == 0, "first read")
+  m.act(AppAction::Settings(SettingsAction::Loaded(SettingsFeed::{ ..settings_feed_empty, incoming_requests: Some([ra_row("a"), ra_row("b"), ra_row("c")]) })))
+  debug_assert(fx == [Effect::RequestsArrived([request_arrival_of(ra_row("b")), request_arrival_of(ra_row("c"))])], "one effect, both, the switch off notwithstanding")
+  debug_assert(m.ui.notice_queue.get().length() + (if m.ui.notice.get() is Some(_) { 1 } else { 0 }) >= 2, "a toast each")
+  fx.clear()
+  m.act(AppAction::Settings(SettingsAction::Loaded(SettingsFeed::{ ..settings_feed_empty, incoming_requests: Some([ra_row("a"), ra_row("b"), ra_row("c"), ra_row("d")]), incoming_page_gen: 1 })))
+  debug_assert(fx.length() == 0, "a page more: none")
+}
+
+test "request arrivals: a request's notification opens its row in the Inbox, Settings closed, no workspace switched" {
+  let m = AppModel::new()
+  m.act(AppAction::OpenSettings(SettingsTab::General))
+  let fx = m.dispatch(AppAction::NoticeOpened(REQUEST_NOTICE + "r1"))
+  debug_assert(m.route.get() == Route::InboxOpen(inbox_request_id("r1")) && m.settings.get() is None, "the request's row")
+  for e in fx {
+    match e {
+      Effect::Surface(SurfaceFx::SelectWorkspace(_)) => debug_assert(false, "no switch")
+      _ => ()
+    }
+  }
+}
+
+test "request arrivals: the requests page read again after a moment without its list says what arrived meanwhile as a toast (before: nothing, its baseline lost)" {
+  let m = AppModel::new()
+  let toasts : Array[String] = []
+  let seen = fn() {
+    match m.ui.notice.get() {
+      Some(n) => if n.key.starts_with("task-request:") && !toasts.contains(n.key) { toasts.push(n.key) }
+      None => ()
+    }
+    for n in m.ui.notice_queue.get() {
+      if n.key.starts_with("task-request:") && !toasts.contains(n.key) {
+        toasts.push(n.key)
+      }
+    }
+  }
+  m.act(AppAction::Settings(SettingsAction::Loaded(SettingsFeed::{ ..settings_feed_empty, incoming_requests: Some([ra_row("a")]) })))
+  m.act(AppAction::Settings(SettingsAction::Loaded(SettingsFeed::{ ..settings_feed_empty, incoming_requests: None })))
+  m.act(AppAction::Settings(SettingsAction::Loaded(SettingsFeed::{ ..settings_feed_empty, incoming_requests: Some([ra_row("a"), ra_row("b")]) })))
+  seen()
+  debug_assert(toasts == ["task-request:b"], "b said: " + toasts.join(","))
+}
+
+test "request arrivals: a request of 80 CJK characters is toasted whole (JavaScript counts 80, not their 240 UTF-8 bytes)" {
+  let m = AppModel::new()
+  let cjk : Array[String] = []
+  for _i in 0..<80 {
+    cjk.push("中")
+  }
+  m.act(AppAction::Settings(SettingsAction::Loaded(SettingsFeed::{ ..settings_feed_empty, incoming_requests: Some([ra_row("a")]) })))
+  m.act(AppAction::Settings(SettingsAction::Loaded(SettingsFeed::{ ..settings_feed_empty, incoming_requests: Some([ra_row("a"), ra_row("b", content=cjk.join(""))]) })))
+  let mut detail = ""
+  match m.ui.notice.get() {
+    Some(n) => if n.key == "task-request:b" { detail = n.detail }
+    None => ()
+  }
+  for n in m.ui.notice_queue.get() {
+    if n.key == "task-request:b" {
+      detail = n.detail
+    }
+  }
+  debug_assert(detail == cjk.join(""), "whole: " + detail)
+}

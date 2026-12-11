@@ -70,9 +70,29 @@ defmodule Salix.Bindings.MeetingPlacementTest do
     if is_nil(Process.whereis(S3.Fake)), do: start_supervised!(S3.Fake)
     S3.Fake.reset()
 
-    Repo.query!(
-      "TRUNCATE agent_vmm_sessions, compute_commands, compute_runtime_instances, compute_workloads, compute_allocations, compute_provider_bindings, compute_environments, compute_pools, agent_vmm_registrations CASCADE"
-    )
+    Repo.query!("""
+    DO $$
+    BEGIN
+      DELETE FROM agent_vmm_registration_observations;
+      DELETE FROM agent_vmm_sessions;
+      DELETE FROM agent_vmm_registrations;
+      DELETE FROM coding_sandbox_attachments;
+      DELETE FROM compute_commands;
+      DELETE FROM compute_grants;
+      DELETE FROM compute_runtime_inputs;
+      DELETE FROM compute_runtime_instances;
+      DELETE FROM external_worker_bindings;
+      DELETE FROM external_worker_operations;
+      DELETE FROM service_routes;
+      DELETE FROM service_exports;
+      DELETE FROM service_imports;
+      DELETE FROM compute_workloads;
+      DELETE FROM compute_allocations;
+      DELETE FROM compute_provider_bindings;
+      DELETE FROM compute_environments;
+      DELETE FROM compute_pools;
+    END $$;
+    """)
 
     tenant = Ids.new_tenant_id()
     group = Ids.new_group_id(tenant)
@@ -216,7 +236,15 @@ defmodule Salix.Bindings.MeetingPlacementTest do
   end
 
   test "an explicit HTTP runtime error does not prove that it accepted no join", ctx do
-    server = start_supervised!({Bandit, plug: {HTTPRuntime, self()}, ip: {127, 0, 0, 1}, port: 0})
+    server =
+      start_supervised!(
+        {Bandit,
+         plug: {HTTPRuntime, self()},
+         ip: {127, 0, 0, 1},
+         port: 0,
+         thousand_island_options: [num_acceptors: 2]}
+      )
+
     {:ok, {_ip, port}} = ThousandIsland.listener_info(server)
     override(:salix_meet, :runtime_driver, SalixMeet.RuntimeDriver.HTTP)
     override(:salix_meet, :runtime_base_url, "http://127.0.0.1:#{port}")

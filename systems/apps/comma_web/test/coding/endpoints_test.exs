@@ -66,15 +66,8 @@ defmodule CommaWeb.Coding.EndpointsTest do
     workspace = workspace!(owner_user)
     member!(workspace, viewer, "viewer")
 
-    server =
-      start_supervised!(
-        {Bandit, plug: CommaWeb.Router, ip: {127, 0, 0, 1}, port: 0, startup_log: false}
-      )
-
-    {:ok, {_, port}} = ThousandIsland.listener_info(server)
-
     %{
-      base: "http://127.0.0.1:#{port}/v1/comma/workspaces/#{workspace.id}/coding",
+      base: "/v1/comma/workspaces/#{workspace.id}/coding",
       owner: owner_session,
       viewer: viewer_session,
       workspace: workspace
@@ -98,7 +91,9 @@ defmodule CommaWeb.Coding.EndpointsTest do
              get(ctx.base <> "/repos/acme/api/branches", ctx.viewer)
 
     assert %{status: 404} = get(ctx.base <> "/repos/acme/other/branches", ctx.owner)
-    assert %{status: 401} = Req.get!(ctx.base <> "/repos", retry: false)
+
+    assert %{status: 401} =
+             CommaWeb.TestSupport.RouterClient.request!(:get, ctx.base <> "/repos", retry: false)
   end
 
   test "a member browses owners and searches within one owner", ctx do
@@ -124,7 +119,12 @@ defmodule CommaWeb.Coding.EndpointsTest do
     assert %{status: 400} =
              get(ctx.base <> "/repo-search?owner=acme%20org:other&kind=organization", ctx.owner)
 
-    assert %{status: 401} = Req.get!(ctx.base <> "/repo-owners", retry: false)
+    assert %{status: 401} =
+             CommaWeb.TestSupport.RouterClient.request!(
+               :get,
+               ctx.base <> "/repo-owners",
+               retry: false
+             )
   end
 
   test "a read-only member starts no session, and a start needs its words and request id", ctx do
@@ -518,8 +518,18 @@ defmodule CommaWeb.Coding.EndpointsTest do
   end
 
   defp auth(session), do: [{"authorization", "Bearer " <> session["token"]}]
-  defp get(url, session), do: Req.get!(url, headers: auth(session), retry: false)
+
+  defp get(url, session),
+    do:
+      CommaWeb.TestSupport.RouterClient.request!(:get, url, headers: auth(session), retry: false)
 
   defp post(url, session, body),
-    do: Req.post!(url, json: body, headers: auth(session), retry: false)
+    do:
+      CommaWeb.TestSupport.RouterClient.request!(
+        :post,
+        url,
+        json: body,
+        headers: auth(session),
+        retry: false
+      )
 end

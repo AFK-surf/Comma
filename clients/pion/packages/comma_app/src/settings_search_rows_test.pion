@@ -1,19 +1,21 @@
 // Settings' search finds only rows their pages show, in every state a person can be in (AppSettingsRoute.tsx's items
 // are its pages' rows): on macOS, Windows and Linux, in the desktop app and the browser, in a person's own workspace and
 // a Team's, with Model & API's catalog read, still loading or refused. Each item the search offers is pressed in the
-// search's own results, and the page it opens must have that row.
+// search's own results, and the page it opens must have that row. States whose search offers the same items (refused
+// and loading; Windows and Linux) expose the same searchable rows, so the items are pressed in the first of them only.
 
 import "comma_app_state"
 import "ui"
 import "view"
 
-fn search_rows_missing(platform : comma_app_state::Platform, web~ : Bool, team~ : Bool, models~ : String) -> Array[String] {
+// (a person's state: the host, the workspace and Model & API's catalog, on Settings › General)
+fn search_state(platform : comma_app_state::Platform, web~ : Bool, team~ : Bool, models~ : String) -> comma_app_state::AppModel {
   let m = comma_app_state::AppModel::new(platform~, tasks=[])
   if web {
     m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities([comma_app_state::web_sign_in]))))
   }
   if team {
-    m.act(comma_app_state::AppAction::WorkspaceKind(true))
+    m.act(comma_app_state::AppAction::WorkspaceKind(true, false))
   }
   let feed = match models {
     "listed" => comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, team: team, models: Some(comma_app_state::ModelsView::{ ..comma_app_state::models_view_empty, listed: true }) }
@@ -22,15 +24,31 @@ fn search_rows_missing(platform : comma_app_state::Platform, web~ : Bool, team~ 
   }
   m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(feed)))
   m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::General))
-  let t = page(m)
-  t.run_for(300.0)
+  m
+}
+
+// (what the search offers in that state: the items of the categories the sidebar lists)
+fn search_items(m : comma_app_state::AppModel, team~ : Bool, web~ : Bool) -> Array[comma_app_state::SettingsItem] {
   let tabs : Array[comma_app_state::SettingsTab] = []
-  for grp in comma_app_state::settings_groups_for("", tab_label, team~, platform~, web~, condensed=false) {
+  for grp in comma_app_state::settings_groups_for("", tab_label, team~, platform=m.platform, web~, condensed=false) {
     for tab in grp.1 {
       tabs.push(tab)
     }
   }
-  let items = settings_items(m, tabs)
+  settings_items(m, tabs)
+}
+
+fn search_items_key(items : Array[comma_app_state::SettingsItem]) -> String {
+  let parts : Array[String] = []
+  for it in items {
+    parts.push(tab_label(it.tab) + "\u{1f}" + it.section + "\u{1f}" + it.title + "\u{1f}" + it.description + "\u{1f}" + it.keywords.join("\u{1e}"))
+  }
+  parts.join("\n")
+}
+
+fn search_rows_missing(m : comma_app_state::AppModel, items : Array[comma_app_state::SettingsItem]) -> Array[String] {
+  let t = page(m)
+  t.run_for(300.0)
   let missing : Array[String] = []
   for idx, it in items {
     // (its title searched for, as a person types it; pressed in what it found, under its own group's heading)
@@ -72,11 +90,20 @@ fn search_rows_missing(platform : comma_app_state::Platform, web~ : Bool, team~ 
 }
 
 test "Settings search: every row it finds is on the page its result opens, on each platform, host, workspace and catalog state" {
+  // (the items offered in each state pressed once per distinct set of them, in the first state offering it)
+  let pressed : Array[String] = []
   for pair in [("macOS", comma_app_state::Platform::MacOS), ("Windows", comma_app_state::Platform::Windows), ("Linux", comma_app_state::Platform::Linux)] {
     let (name, platform) = pair
     for st in [(false, false, "listed"), (false, true, "listed"), (true, false, "listed"), (false, false, "failed"), (false, false, "loading")] {
       let (web, team, models) = st
-      let missing = search_rows_missing(platform, web~, team~, models~)
+      let m = search_state(platform, web~, team~, models~)
+      let items = search_items(m, team~, web~)
+      let key = search_items_key(items)
+      if pressed.contains(key) {
+        continue
+      }
+      pressed.push(key)
+      let missing = search_rows_missing(m, items)
       let gone = missing.join(", ")
       let host = if web { "web" } else { "desktop" }
       let ws = if team { "team" } else { "personal" }

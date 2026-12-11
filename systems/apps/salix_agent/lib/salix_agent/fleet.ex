@@ -378,7 +378,7 @@ defmodule SalixAgent.Fleet do
     timeout = Keyword.get(opts, :timeout, :infinity)
 
     try do
-      SystemsRuntime.StateMachine.stop(pid, reason, timeout)
+      :gen_statem.stop(pid, reason, timeout)
     catch
       :exit, {:timeout, _} ->
         if Keyword.get(opts, :force, false) do

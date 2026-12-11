@@ -6,7 +6,6 @@
   "e2e/app-shell/ai-input.chromium.test.ts": 17.4,
   "e2e/app-shell/app-shell-origin.chromium.test.ts": 0.4,
   "e2e/app-shell/chat-task-panel.chromium.test.ts": 53.7,
-  "e2e/app-shell/core-records.chromium.test.ts": 33.4,
   "e2e/app-shell/dynamic-ui-runtime.chromium.test.ts": 31.2,
   "e2e/app-shell/login.chromium.test.ts": 1.7,
   "e2e/app-shell/markdown-stream.chromium.test.ts": 44.0,

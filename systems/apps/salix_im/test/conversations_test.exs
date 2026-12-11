@@ -192,12 +192,16 @@ defmodule SalixIM.ConversationsTest do
 
     def deliver(_agent_id, _payload, _opts) do
       test_pid = SystemsRuntime.fetch_env!(:salix_im, :blocking_agent_delivery_test_pid)
+      owner_ref = SystemsRuntime.Proc.monitor(test_pid)
       SystemsRuntime.Proc.send(test_pid, {:agent_delivery_blocked, SystemsRuntime.Proc.self()})
 
       SystemsRuntime.Proc.receive do
-        :release_agent_delivery -> {:ok, :created}
-      after
-        5_000 -> {:error, :test_delivery_timeout}
+        :release_agent_delivery ->
+          SystemsRuntime.Proc.demonitor(owner_ref, [:flush])
+          {:ok, :created}
+
+        {:DOWN, ^owner_ref, :process, _, _} ->
+          exit(:shutdown)
       end
     end
 
@@ -4791,6 +4795,68 @@ defmodule SalixIM.ConversationsTest do
              Conversations.list_group_conversations(group_id, status: "archive")
   end
 
+  test "a group triage investigation's Task is its Worker's alone: no list or read shows it to the Router",
+       %{group_id: group_id, router_id: router_id, worker_id: worker_id} do
+    ids =
+      for key <- ~w(visible investigation) do
+        assert {:ok, %{"conversation_id" => id}} =
+                 create_task_conversation(group_id, router_id, worker_id, %{
+                   "title" => "Triage #{key}",
+                   "content" => "work",
+                   "client_request_id" => "triage-visibility-#{key}"
+                 })
+
+        SystemsClock.sleep(2)
+        id
+      end
+
+    [visible_id, investigation_id] = ids
+
+    {:ok, _} =
+      ConversationServer.update_group_conversation_metadata_key(
+        group_id,
+        investigation_id,
+        "group_triage",
+        %{"provider" => "feishu", "batch_id" => "ltb_visibility"}
+      )
+
+    # The newest Task is the investigation: a one-item page skips it and stays exact.
+    assert {:ok, %{"data" => [%{"conversation_id" => ^visible_id}], "has_more" => false}} =
+             Conversations.list_group_conversations(group_id, kind: "agent_task", limit: 1)
+
+    assert {:ok, %{"tasks" => tasks}} =
+             SalixIM.Provider.call_api(router_id, "internal", "internal.task.list", %{
+               "connect_id" => "internal",
+               "params" => %{}
+             })
+
+    refute Enum.any?(tasks, &(&1["task_id"] == investigation_id))
+
+    read = fn agent_id ->
+      SalixIM.Provider.call_api(agent_id, "internal", "internal.read_conversation", %{
+        "connect_id" => "internal",
+        "params" => %{"conversation_id" => investigation_id}
+      })
+    end
+
+    assert {:error, _not_found} = read.(router_id)
+    assert {:ok, %{"conversation_id" => ^investigation_id}} = read.(worker_id)
+
+    # Nor may the Router list its participants or change it.
+    for {api, params} <- [
+          {"internal.list_conversation_participants", %{"conversation_id" => investigation_id}},
+          {"internal.task.dismiss", %{"conversation_id" => investigation_id}},
+          {"internal.task.update", %{"conversation_id" => investigation_id, "model" => "x"}}
+        ] do
+      assert {:error, _closed} =
+               SalixIM.Provider.call_api(router_id, "internal", api, %{
+                 "connect_id" => "internal",
+                 "params" => params
+               }),
+             api
+    end
+  end
+
   test "a user ends a Task by hand, its Agents are told once, and only a human turn reopens it",
        %{group_id: group_id, router_id: router_id, worker_id: worker_id} do
     manual_notices = fn id ->
@@ -6532,9 +6598,7 @@ defmodule SalixIM.ConversationsTest do
 
   defp reset_search_projection! do
     Repo.query!(
-      "TRUNCATE conversation_search_gc_runs, conversation_search_jobs, " <>
-        "conversation_search_states, " <>
-        "conversation_search_backfill_runs CASCADE"
+      "DO $$ BEGIN DELETE FROM conversation_search_documents; DELETE FROM conversation_search_gc_runs; DELETE FROM conversation_search_jobs; DELETE FROM conversation_search_states; DELETE FROM conversation_search_backfill_runs; END $$;"
     )
 
     Repo.query!(

@@ -182,7 +182,14 @@ defmodule CommaWeb.CollaborationDocImportTest do
     start_supervised!(SalixAgent.LLM.Mock)
 
     bandit =
-      start_supervised!({Bandit, plug: Open, port: 0, ip: {127, 0, 0, 1}, startup_log: false})
+      start_supervised!(
+        {Bandit,
+         plug: Open,
+         port: 0,
+         ip: {127, 0, 0, 1},
+         startup_log: false,
+         thousand_island_options: [num_acceptors: 2]}
+      )
 
     {:ok, {_, port}} = ThousandIsland.listener_info(bandit)
     base = "http://127.0.0.1:#{port}"

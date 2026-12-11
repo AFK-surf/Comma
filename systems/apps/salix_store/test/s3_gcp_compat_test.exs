@@ -142,7 +142,12 @@ defmodule SalixStore.S3GCPCompatTest do
     Enum.find_value(1..10, fn _ ->
       port = 40_000 + :erlang.phash2(SystemsRuntime.Proc.make_ref(), 20_000)
 
-      case start_supervised({Bandit, plug: MockGCS, port: port, ip: {127, 0, 0, 1}},
+      case start_supervised(
+             {Bandit,
+              plug: MockGCS,
+              port: port,
+              ip: {127, 0, 0, 1},
+              thousand_island_options: [num_acceptors: 2]},
              id: {:gcp_compat_bandit, port}
            ) do
         {:ok, _pid} -> port

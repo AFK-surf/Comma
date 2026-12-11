@@ -263,6 +263,7 @@ defmodule SalixIM.ProviderRuntime do
         case ProviderHTTP.handle_telegram_update(connect, update) do
           {:ok, _status} -> {:cont, update["update_id"]}
           {:error, :ignored} -> {:cont, update["update_id"]}
+          {:error, {:ignored, _reason}} -> {:cont, update["update_id"]}
           {:error, reason} -> {:halt, {:error, reason, acc}}
         end
       end)
@@ -359,6 +360,9 @@ defmodule SalixIM.ProviderRuntime do
         advance_wechat_poll(connect, message["context_token"], wechat_event_id(message))
 
       {:error, :ignored} ->
+        advance_wechat_poll(connect, "", "")
+
+      {:error, {:ignored, _reason}} ->
         advance_wechat_poll(connect, "", "")
 
       error ->

@@ -3,7 +3,7 @@
 // 2. Plugin detail protocol (stations + legacy split, tool groups, personal sources, snake_case reauthorize body)
 // 3. Canonical per-group TaskOrder protocol (`GET/PUT /v1/comma/groups/{group}/task-order`) + `placed`
 // 4. Bridge live clock sync from `Core::now_ms()` (unfreezing from `fixture_now_ms`, minute-granularity throttle)
-// 5. `+ Connect another` (`SetPluginEnabled` on installed `stations=true` plugin) + People unique random `client_request_id`
+// 5. `+ Connect another` (`InstallPlugin` on installed `stations=true` plugin) + People unique random `client_request_id`
 
 import "comma_app_state"
 import "comma_core"
@@ -45,7 +45,7 @@ test "UX Bridge Gate: latest_agent_text (with >2048 truncation), plugin detail w
   }
 
   // Reauthorize wire body MUST use snake_case `connection_id` / `binding_id` (`plugin_connections.ex:579-631`)
-  let reauth = comma_protocol::plugin_reauthorize_body("conn-42", Some("bind-9"))
+  let reauth = comma_protocol::plugin_reauthorize_body(connection="conn-42", binding="bind-9")
   debug_assert(reauth.get_str("connection_id") == Some("conn-42") && reauth.get_str("binding_id") == Some("bind-9"), "plugin_reauthorize_body encodes snake_case connection_id/binding_id")
   debug_assert(reauth.get_str("connectionId") is None && reauth.get_str("bindingId") is None, "plugin_reauthorize_body must not emit camelCase keys")
 
@@ -145,8 +145,8 @@ test "UX Bridge Gate: Stations polling caps at 300 polls, stops on close, + Conn
   let cat_json = "{\"data\":[" + monoid_row + "]}"
   debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/plugins", 200, cat_json), "catalog answered")
 
-  // 1. `+ Connect another`: SetPluginEnabled("monoid", true) on an already-installed stations=true plugin MUST send POST .../install.
-  h.cmd(comma_core::CoreCmd::SetPluginEnabled("monoid", true))
+  // 1. `+ Connect another`: InstallPlugin("monoid") on an already-installed stations=true plugin MUST send POST .../install.
+  h.cmd(comma_core::CoreCmd::InstallPlugin(comma_core::plugin_ask("ws_1", "monoid")))
   debug_assert(h.has_request("POST", "/v1/comma/workspaces/ws_1/plugins/monoid/install"), "+ Connect another sends POST .../plugins/monoid/install even when already installed")
   let _ = h.respond("POST", "/v1/comma/workspaces/ws_1/plugins/monoid/install", 200, "{\"plugin\":" + monoid_row + ",\"authorization\":null}")
 

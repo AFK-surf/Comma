@@ -18,8 +18,8 @@ subdir = "packages/json"
 [[package]]
 name = "markdown"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "tag:markdown-v0.3.0"
-rev = "d6aae63cdf1ee91d45f5317c37218eab21bd0076"
+ref = "tag:markdown-v0.4.1"
+rev = "e4e2d0ef7a33357ee47693cf8cf3aa05f5e2117d"
 subdir = "packages/markdown"
 
 [[package]]
@@ -32,8 +32,8 @@ subdir = "packages/ordered_collections"
 [[package]]
 name = "signals"
 git = "https://github.com/AFK-surf/invar.git"
-ref = "rev:604bf97b3c6af20317148db945205472fe10bd80"
-rev = "604bf97b3c6af20317148db945205472fe10bd80"
+ref = "rev:d5c9ce829ca76e03333222034ca7a26494df3343"
+rev = "d5c9ce829ca76e03333222034ca7a26494df3343"
 subdir = "packages/signals"
 
 [[package]]
@@ -49,3 +49,17 @@ git = "https://github.com/AFK-surf/pion-packages.git"
 ref = "tag:url-v0.1.3"
 rev = "9afcbaf6fc0a23e4319b272463a36bac6cd86eec"
 subdir = "packages/url"
+
+[[package]]
+name = "utf16"
+git = "https://github.com/AFK-surf/invar.git"
+ref = "rev:d5c9ce829ca76e03333222034ca7a26494df3343"
+rev = "d5c9ce829ca76e03333222034ca7a26494df3343"
+subdir = "packages/utf16"
+
+[[package]]
+name = "utf16"
+git = "https://github.com/AFK-surf/pion-packages.git"
+ref = "tag:utf16-v0.1.1"
+rev = "e8fb46d3bda3f43e993c8449a67f3e4db4e0f3d4"
+subdir = "packages/utf16"

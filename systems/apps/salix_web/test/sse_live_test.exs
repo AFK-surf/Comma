@@ -14,6 +14,7 @@ defmodule SalixWeb.SSELiveTest do
   chunk-boundary split.
   """
   use SystemsClock.Case, async: false
+  use SalixAgent.TestSupport.Settle, scope: ["Elixir.SalixWeb"]
 
   alias SalixAgent.LLM.Mock
 
@@ -85,10 +86,7 @@ defmodule SalixWeb.SSELiveTest do
 
   defp req_as(token, method, path, opts) do
     headers = [{"authorization", "Bearer " <> token}]
-
-    Req.request!(
-      [method: method, url: SalixWeb.Application.base_url() <> path, headers: headers] ++ opts
-    )
+    SalixWeb.TestSupport.EndpointClient.request!(method, path, [headers: headers] ++ opts)
   end
 
   defp restore_env(app, key, nil), do: SystemsRuntime.delete_env(app, key)
@@ -103,30 +101,30 @@ defmodule SalixWeb.SSELiveTest do
       )
 
     # Wait for the round to settle so the snapshot count is deterministic.
-    eventually(fn ->
-      case SalixAgent.InternalSessionStore.read(a, session_id) do
-        {:ok, s} ->
-          Enum.any?(
-            SalixAgent.InternalSession.get(s, :messages),
-            &(&1.role == "assistant")
-          )
+    assert settle_until(fn ->
+             case SalixAgent.InternalSessionStore.read(a, session_id) do
+               {:ok, s} ->
+                 Enum.any?(
+                   SalixAgent.InternalSession.get(s, :messages),
+                   &(&1.role == "assistant")
+                 )
 
-        _ ->
-          false
-      end
-    end)
+               _ ->
+                 false
+             end
+           end)
 
     {:ok, expected} = SalixAgent.InternalSessionStore.read(a, session_id)
 
     client = open_stream(a, session_id)
     on_exit(fn -> SystemsRuntime.Proc.exit(client, :kill) end)
 
-    assert_receive {:sse_headers, headers}
+    settle_receive({:sse_headers, headers})
     assert headers =~ "HTTP/1.1 200"
     assert String.downcase(headers) =~ "content-type: text/event-stream"
 
     # The very first frame on the wire must be the snapshot.
-    assert_receive {:sse_frame, frame}
+    settle_receive({:sse_frame, frame})
     assert frame["event"] == "snapshot"
     assert frame["data"]["type"] == "snapshot"
 
@@ -158,8 +156,8 @@ defmodule SalixWeb.SSELiveTest do
     client = open_stream(a, session_id)
     on_exit(fn -> SystemsRuntime.Proc.exit(client, :kill) end)
 
-    assert_receive {:sse_headers, _headers}
-    assert_receive {:sse_frame, %{"event" => "snapshot", "data" => snap}}
+    settle_receive({:sse_headers, _headers})
+    settle_receive({:sse_frame, %{"event" => "snapshot", "data" => snap}})
     assert snap["message_count"] == 0
     assert snap["status"] == "idle"
 
@@ -202,12 +200,12 @@ defmodule SalixWeb.SSELiveTest do
       client = open_stream(a, session_id)
       on_exit(fn -> SystemsRuntime.Proc.exit(client, :kill) end)
 
-      assert_receive {:sse_headers, _headers}
-      assert_receive {:sse_frame, %{"event" => "snapshot"}}
+      settle_receive({:sse_headers, _headers})
+      settle_receive({:sse_frame, %{"event" => "snapshot"}})
 
       :ok = SalixAgent.Notifier.notify(a, notification_message(@notification, session_id))
 
-      assert_receive {:sse_frame, %{"event" => "update", "data" => data}}
+      settle_receive({:sse_frame, %{"event" => "update", "data" => data}})
       assert data["type"] == "update"
       assert data["session"]["status"] == "idle"
       assert data["session"]["message_count"] == 0
@@ -225,10 +223,10 @@ defmodule SalixWeb.SSELiveTest do
     client = open_stream(a, session_id, recv_len: 1)
     on_exit(fn -> SystemsRuntime.Proc.exit(client, :kill) end)
 
-    assert_receive {:sse_headers, headers}
+    settle_receive({:sse_headers, headers})
     assert String.downcase(headers) =~ "transfer-encoding: chunked"
 
-    assert_receive {:sse_frame, %{"event" => "snapshot", "data" => snap}}
+    settle_receive({:sse_frame, %{"event" => "snapshot", "data" => snap}})
     assert snap == %{"type" => "snapshot", "status" => "idle", "message_count" => 0}
 
     {:ok, :created} =
@@ -257,7 +255,13 @@ defmodule SalixWeb.SSELiveTest do
   # own: how long the round takes depends on the machine, and the test's own
   # timeout ends a wait that never settles.
   defp assert_update_matching(predicate) do
-    SystemsRuntime.Proc.receive do
+    settle_receive(
+      msg
+      when is_tuple(msg) and tuple_size(msg) == 2 and
+             elem(msg, 0) in [:sse_frame, :sse_closed, :sse_client_error]
+    )
+
+    case msg do
       {:sse_frame, %{"event" => "update", "data" => data} = frame} ->
         if predicate.(data, frame),
           do: {data, frame},
@@ -268,6 +272,9 @@ defmodule SalixWeb.SSELiveTest do
 
       {:sse_client_error, message} ->
         flunk("SSE client error: #{message}")
+
+      _other ->
+        assert_update_matching(predicate)
     end
   end
 
@@ -408,13 +415,5 @@ defmodule SalixWeb.SSELiveTest do
         _other -> acc
       end
     end)
-  end
-
-  defp eventually(fun, retries \\ 1500) do
-    cond do
-      fun.() -> :ok
-      retries == 0 -> flunk("condition never became true")
-      true -> SystemsRuntime.Proc.sleep(20) && eventually(fun, retries - 1)
-    end
   end
 end

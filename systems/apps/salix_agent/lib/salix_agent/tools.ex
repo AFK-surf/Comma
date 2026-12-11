@@ -289,6 +289,7 @@ defmodule SalixAgent.Tools do
       SalixAgent.Tools.Tailnet.defs() ++
       SalixAgent.Tools.GroupSearch.defs() ++
       SalixAgent.Tools.CrossSwarmAsk.defs() ++
+      SalixAgent.Tools.OperatorProbation.defs() ++
       SalixAgent.Tools.CxoTaskSearch.defs() ++
       SalixAgent.Tools.CxoDreaming.defs() ++
       SalixAgent.Tools.LiveActivity.defs() ++
@@ -588,8 +589,7 @@ defmodule SalixAgent.Tools do
          {:inline,
           error_result(
             call,
-            "Select one admitted Task source: triage_delegation_ref for Triage, or source_message_id for a human request. Do not combine them: " <>
-              reason,
+            SalixAgent.ToolCallProvenance.task_source_guidance(reason, call, ctx),
             reason
           )}}
     end

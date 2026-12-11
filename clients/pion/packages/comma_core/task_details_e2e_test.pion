@@ -140,18 +140,18 @@ test "task details e2e: the task_run_blocked message stands until a switch or it
     td_msg("m2", 2, "agent", "worker", "", "[{\"type\":\"milestone\",\"title\":\"Read the brief\"},{\"type\":\"milestone\",\"title\":\"Drafted the plan\"}]"),
     blocked,
   ]
-  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations/t1/messages", 200, td_page(rows)), "history read")
+  debug_assert(h.answer_detail("g_1", "t1", td_page(rows), kind="agent_task"), "history read")
   debug_assert(h.core.task_run_blocked("t1") == Some(("m3", "Claude is not signed in")), "it stands, its station's words")
   let act = h.core.task_activity("t1")
   debug_assert(act.length() == 1 && act[0].request == "brief" && act[0].entries.length() == 2 && act[0].entries[0].0 == "Read the brief", "the brief's milestones: \{act.length()}")
   // (its Worker spoke after it: it no longer stands)
   let h2 = td_host()
   h2.cmd(CoreCmd::OpenChat("g_1", "t1"))
-  debug_assert(h2.respond("GET", "/v1/comma/groups/g_1/conversations/t1/messages", 200, td_page([blocked, td_msg("m4", 4, "agent", "worker", "", td_text("Running on Codex now"))])), "history read")
+  debug_assert(h2.answer_detail("g_1", "t1", td_page([blocked, td_msg("m4", 4, "agent", "worker", "", td_text("Running on Codex now"))]), kind="agent_task"), "history read")
   debug_assert(h2.core.task_run_blocked("t1") is None, "its Worker's word ends it")
   let h3 = td_host()
   h3.cmd(CoreCmd::OpenChat("g_1", "t1"))
-  debug_assert(h3.respond("GET", "/v1/comma/groups/g_1/conversations/t1/messages", 200, td_page([blocked, td_msg("m5", 5, "system", "", ",\"metadata\":{\"message_type\":\"task_run_switched\"}", td_text("Switched"))])), "history read")
+  debug_assert(h3.answer_detail("g_1", "t1", td_page([blocked, td_msg("m5", 5, "system", "", ",\"metadata\":{\"message_type\":\"task_run_switched\"}", td_text("Switched"))]), kind="agent_task"), "history read")
   debug_assert(h3.core.task_run_blocked("t1") is None, "a switch ends it")
 }
 
@@ -171,26 +171,26 @@ test "task details e2e: task_turn_failed stands until a switch, a newer run_bloc
   let failed = td_msg("m3", 3, "agent", "worker", ",\"metadata\":{\"message_type\":\"task_turn_failed\",\"task_turn_failed\":{\"reason\":\"failed\",\"error\":\"API Error: 400 {\\\"error\\\":{\\\"message\\\":\\\"Your version of Claude Code does not support this model. Run claude update.\\\",\\\"details\\\":{\\\"error_code\\\":\\\"claude_code_version_too_old\\\"}}}\"}}", td_text("⚠️ This turn failed"))
   let h = td_host()
   h.cmd(CoreCmd::OpenChat("g_1", "t1"))
-  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations/t1/messages", 200, td_page([failed])), "history read")
+  debug_assert(h.answer_detail("g_1", "t1", td_page([failed]), kind="agent_task"), "history read")
   match h.core.task_turn_failed("t1") {
     Some((mid, tf)) => debug_assert(mid == "m3" && tf.reason == "failed" && tf.code == "claude_code_version_too_old", "standing turn failure unwrapped")
     None => debug_assert(false, "expected standing task_turn_failed")
   }
   let h2 = td_host()
   h2.cmd(CoreCmd::OpenChat("g_1", "t1"))
-  debug_assert(h2.respond("GET", "/v1/comma/groups/g_1/conversations/t1/messages", 200, td_page([failed, td_msg("m4", 4, "agent", "worker", "", td_text("Recovered on next turn"))])), "history read")
+  debug_assert(h2.answer_detail("g_1", "t1", td_page([failed, td_msg("m4", 4, "agent", "worker", "", td_text("Recovered on next turn"))]), kind="agent_task"), "history read")
   debug_assert(h2.core.task_turn_failed("t1") is None, "Worker reply clears standing turn failure")
   let h3 = td_host()
   h3.cmd(CoreCmd::OpenChat("g_1", "t1"))
-  debug_assert(h3.respond("GET", "/v1/comma/groups/g_1/conversations/t1/messages", 200, td_page([failed, td_msg("m5", 5, "system", "", ",\"metadata\":{\"message_type\":\"task_run_switched\"}", td_text("Switched"))])), "history read")
+  debug_assert(h3.answer_detail("g_1", "t1", td_page([failed, td_msg("m5", 5, "system", "", ",\"metadata\":{\"message_type\":\"task_run_switched\"}", td_text("Switched"))]), kind="agent_task"), "history read")
   debug_assert(h3.core.task_turn_failed("t1") is None, "task_run_switched clears standing turn failure")
   let h4 = td_host()
   h4.cmd(CoreCmd::OpenChat("g_1", "t1"))
-  debug_assert(h4.respond("GET", "/v1/comma/groups/g_1/conversations/t1/messages", 200, td_page([failed, td_msg("m6", 6, "system", "", ",\"metadata\":{\"message_type\":\"task_run_blocked\",\"task_run_blocked\":{\"error\":\"Not signed in\"}}", td_text("Blocked"))])), "history read")
+  debug_assert(h4.answer_detail("g_1", "t1", td_page([failed, td_msg("m6", 6, "system", "", ",\"metadata\":{\"message_type\":\"task_run_blocked\",\"task_run_blocked\":{\"error\":\"Not signed in\"}}", td_text("Blocked"))]), kind="agent_task"), "history read")
   debug_assert(h4.core.task_turn_failed("t1") is None, "task_run_blocked clears standing turn failure")
   let h5 = td_host()
   h5.cmd(CoreCmd::OpenChat("g_1", "t1"))
-  debug_assert(h5.respond("GET", "/v1/comma/groups/g_1/conversations/t1/messages", 200, td_page([failed, td_msg("m7", 7, "agent", "", "", td_text("Build completed"))])), "history read")
+  debug_assert(h5.answer_detail("g_1", "t1", td_page([failed, td_msg("m7", 7, "agent", "", "", td_text("Build completed"))]), kind="agent_task"), "history read")
   debug_assert(h5.core.task_turn_failed("t1") is None, "unlabeled non-delegator agent reply clears standing turn failure")
 }
 
@@ -206,7 +206,7 @@ fn td_milestone(id : String, seq : Int, title : String) -> String {
 test "task details e2e: its Activity reads the history before the transcript, page by page back to its first message; a stopped read reads on" {
   let h = td_host()
   h.cmd(CoreCmd::OpenChat("g_1", "t1"))
-  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations/t1/messages", 200, td_older_page([td_milestone("m300", 300, "Shipped")], "", true)), "history read")
+  debug_assert(h.answer_detail("g_1", "t1", td_older_page([td_milestone("m300", 300, "Shipped")], "", true), kind="agent_task"), "history read")
   debug_assert(h.core.task_activity_earlier("t1") == "", "nothing read yet")
   h.cmd(CoreCmd::ReadTaskActivity("t1"))
   match h.find("GET", "/v1/comma/groups/g_1/conversations/t1/messages") {
@@ -254,7 +254,7 @@ test "task details e2e: its Activity reads the history before the transcript, pa
 test "task details e2e: the messages around one the transcript does not hold are read and shown before it; an answer without it changes nothing" {
   let h = td_host()
   h.cmd(CoreCmd::OpenChat("g_1", "t1"))
-  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations/t1/messages", 200, td_older_page([td_milestone("m300", 300, "Shipped")], "", true)), "history read")
+  debug_assert(h.answer_detail("g_1", "t1", td_older_page([td_milestone("m300", 300, "Shipped")], "", true), kind="agent_task"), "history read")
   h.cmd(CoreCmd::MessageContext("t1", "m42"))
   debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations/t1/messages/m42/context", 200, td_page([td_msg("m41", 41, "user", "", "", td_text("Older ask"))])), "answered without it")
   let rows = fn() -> Array[String] {
@@ -288,7 +288,7 @@ test "task details e2e: an Activity history read whose answer an older session l
   h.start()
   h.cmd(CoreCmd::OpenChat("g_1", "t1"))
   let path = "/v1/comma/groups/g_1/conversations/t1/messages"
-  debug_assert(h.respond("GET", path, 200, td_older_page([td_milestone("m300", 300, "Recent")], "", true)), "loaded transcript")
+  debug_assert(h.answer_detail("g_1", "t1", td_older_page([td_milestone("m300", 300, "Recent")], "", true), kind="agent_task"), "loaded transcript")
   h.cmd(CoreCmd::ReadTaskActivity("t1"))
   let route = path + "?limit=200&before=300&view=activity"
   let first = match h.find("GET", route) {
@@ -318,7 +318,7 @@ test "task details e2e: an Activity history read whose answer an older session l
 test "task details e2e: where the held messages begin after the messages read around one not held" {
   let h = td_host()
   h.cmd(CoreCmd::OpenChat("g_1", "t1"))
-  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations/t1/messages", 200, td_page([td_msg("m5", 5, "user", "", "", td_text("Now"))])), "transcript")
+  debug_assert(h.answer_detail("g_1", "t1", td_page([td_msg("m5", 5, "user", "", "", td_text("Now"))]), kind="agent_task"), "transcript")
   debug_assert(h.core.history_boundary("t1") == "", "no context, no boundary")
   h.cmd(CoreCmd::MessageContext("t1", "m2"))
   debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations/t1/messages/m2/context", 200, td_page([td_msg("m2", 2, "user", "", "", td_text("Then")), td_msg("m5", 5, "user", "", "", td_text("Now"))])), "context")
@@ -358,7 +358,7 @@ test "task details e2e: an older session's answer to the messages around a messa
   h.cmd(CoreCmd::OpenChat("g_1", "t1"))
   let base = "/v1/comma/groups/g_1/conversations/t1/messages"
   let route = base + "/old/context"
-  debug_assert(h.respond("GET", base, 200, td_page([td_msg("held", 300, "user", "", "", td_text("Current"))])), "open")
+  debug_assert(h.answer_detail("g_1", "t1", td_page([td_msg("held", 300, "user", "", "", td_text("Current"))]), kind="agent_task"), "open")
   h.cmd(CoreCmd::MessageContext("t1", "old"))
   let first = td_sent_after(h, route, -1)
   h.cmd(CoreCmd::CloseChat("t1"))
@@ -391,7 +391,7 @@ test "task details e2e: the held messages begin at the first one shown, not at a
   let h = td_host()
   h.cmd(CoreCmd::OpenChat("g_1", "t1"))
   let base = "/v1/comma/groups/g_1/conversations/t1/messages"
-  debug_assert(h.respond("GET", base, 200, td_page([td_milestone("marker", 299, "Working"), td_msg("held", 300, "user", "", "", td_text("Current"))])), "open")
+  debug_assert(h.answer_detail("g_1", "t1", td_page([td_milestone("marker", 299, "Working"), td_msg("held", 300, "user", "", "", td_text("Current"))]), kind="agent_task"), "open")
   h.cmd(CoreCmd::MessageContext("t1", "old"))
   debug_assert(h.respond("GET", base + "/old/context", 200, td_page([td_msg("old", 1, "user", "", "", td_text("Older"))])), "context")
   debug_assert(h.core.history_boundary("t1") == "held", "the boundary: " + h.core.history_boundary("t1"))
@@ -406,14 +406,7 @@ test "task details e2e: an Activity page an older session left leaves the read m
   let route = base + "?limit=200&before=300&view=activity"
   let open = fn() {
     h.cmd(CoreCmd::OpenChat("g_1", "t1"))
-    let mut request = -1
-    for r in h.waiting() {
-      if r.req.path.starts_with(base) && !r.req.path.contains("view=activity") {
-        request = r.id
-      }
-    }
-    debug_assert(request >= 0, "the transcript read")
-    h.answer_id(request, 200, [], td_older_page([td_msg("held", 300, "user", "", "", td_text("Current"))], "", true).to_bytes())
+    debug_assert(h.answer_detail("g_1", "t1", td_older_page([td_msg("held", 300, "user", "", "", td_text("Current"))], "", true)), "the transcript read")
     h.cmd(CoreCmd::ReadTaskActivity("t1"))
   }
   let reads = fn() -> Array[Int] {

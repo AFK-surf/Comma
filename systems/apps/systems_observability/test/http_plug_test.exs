@@ -75,13 +75,13 @@ defmodule SystemsObservability.HTTPPlugTest do
     assert conn.status == 200
     assert conn.resp_body == "ok"
 
-    assert_receive {[:comma_system, :http, :stop], %{duration: duration},
-                    %{
-                      endpoint: :comma_product_api,
-                      route: "/health",
-                      method: "GET",
-                      status: 200
-                    }}
+    assert_received {[:comma_system, :http, :stop], %{duration: duration},
+                     %{
+                       endpoint: :comma_product_api,
+                       route: "/health",
+                       method: "GET",
+                       status: 200
+                     }}
 
     assert duration >= 0
   end
@@ -119,7 +119,7 @@ defmodule SystemsObservability.HTTPPlugTest do
       |> SystemsObservability.HTTPPlug.call(opts)
       |> send_resp(200, "ok")
 
-      assert_receive {:route, ^expected}
+      assert_received {:route, ^expected}
     end
   end
 
@@ -132,7 +132,8 @@ defmodule SystemsObservability.HTTPPlugTest do
          ip: :loopback,
          port: 0,
          startup_log: false,
-         http_options: [log_exceptions_with_status_codes: [], log_protocol_errors: false]}
+         http_options: [log_exceptions_with_status_codes: [], log_protocol_errors: false],
+         thousand_island_options: [num_acceptors: 2]}
       )
 
     {:ok, {_address, port}} = ThousandIsland.listener_info(bandit)
@@ -172,12 +173,12 @@ defmodule SystemsObservability.HTTPPlugTest do
     assert :ok ==
              SystemsObservability.HTTPPlug.complete_exception(%{plug_status: :invalid_status})
 
-    assert_receive {[:comma_system, :http, :stop], %{duration: duration},
-                    %{endpoint: :comma_product_api, route: "/health", method: "GET", status: 500}}
+    assert_received {[:comma_system, :http, :stop], %{duration: duration},
+                     %{endpoint: :comma_product_api, route: "/health", method: "GET", status: 500}}
 
     assert duration >= 0
     assert :ok == SystemsObservability.HTTPPlug.complete(204)
-    refute_receive {[:comma_system, :http, :stop], _, _}, 10
+    refute_received {[:comma_system, :http, :stop], _, _}
   end
 
   defp request(port, path) do

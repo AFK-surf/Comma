@@ -10,7 +10,8 @@ enum LiveReq {
   AssistantChat(String)
   RouterUnread(String)
   RouterRead(String)
-  InboxMore(String)
+  // (workspace, cursor)
+  InboxMore(String, String)
   // (feed key, request id)
   RequestAction(String, String)
   // (widget key, attempt)
@@ -25,6 +26,9 @@ enum LiveReq {
   DrivePut(String, String)
   // (operation key, file id)
   DriveDelete(String, String)
+  // This device's Drive node enrolled (drive_node.pion): the network read (its key, the device's name), then the put
+  DriveNodeStatus(String, String)
+  DriveNodeEnroll
   // Remote Agent Browser (agent_browser.pion)
   SessionBrowsers(Int)
   BrowserTabs(Int, Bool)
@@ -32,8 +36,12 @@ enum LiveReq {
   BrowserInput(Int, Bool)
   PluginCatalog(String)
   McpServers(String)
-  // (workspace, plugin, install, the change's number)
-  PluginChange(String, String, Bool, Int)
+  // (workspace, plugin, install | reauthorize | uninstall, the request's number)
+  PluginChange(String, String, String, Int)
+  // A server from before the one install: (workspace, plugin, the request's or the sign-in's number, start | form |
+  // check) its authorize step; (…, the refusal it ends with, if any) the install taken back.
+  PluginAuthorize(String, String, Int, String)
+  PluginRollBack(String, String, Int, String, Option[comma_protocol::ApiError])
   // (the sign-in's number)
   PluginCheck(Int)
   // (session id, token)
@@ -68,20 +76,19 @@ enum LiveReq {
   PluginToolGroupSet(String, String, String)
   // (workspace, plugin)
   PluginPersonalSources(String, String)
-  // (workspace, plugin, connection, binding)
-  PluginReauthorize(String, String, String, String)
   // (workspace, plugin): an account of a source asked about, then confirmed; an attempt let go (nothing waits on it)
   PluginSourcesPrepare(String, String)
   PluginSourcesConfirm(String, String)
   PluginSourcesRemove(String, String)
   PluginSourcesCancel
-  // (workspace, plugin, number): an install with the credential the person typed
+  // (workspace, plugin, number): an install or a reconnect with the credential the person typed
   PluginCredentials(String, String, Int)
   // (group, conversation, workspace_gen, request_seq)
   TaskPreview(String, String, Int, Int)
   // (conversation): a Task's status ended by hand, its run switched
-  TaskStatusSet(String)
-  TaskRunSet(String)
+  // (the Task, the instance of its conversation the command was asked under: `chat_instance`)
+  TaskStatusSet(String, Int)
+  TaskRunSet(String, Int)
   TaskFilesOf(String)
   // (conversation, the change's number, the labels it had)
   TaskLabelsSet(String, Int, Array[String])
@@ -260,6 +267,10 @@ struct DriveState {
   upload_queue : Array[String]
   mut upload_active : Int
   mut upload_seq : Int
+  // This device's Drive node (drive_node.pion): looked at this sign-in, and the zone its enrollment got, not yet taken
+  // by the host.
+  mut node_enrolled : Bool
+  mut node_zone : Option[String]
 }
 
 struct PluginsState {
@@ -276,16 +287,15 @@ struct PluginsState {
   mut writes : Int
   mut read_at : Int
   mut retry_timer : Option[Int]
-  // plugin id -> installing (true) or uninstalling, and the change's number
-  busy : Map[String, (Bool, Int)]
+  // The install, reconnect or uninstall in flight, by workspace and plugin (`target_key`), whatever page shows; the plugin
+  // a server from before the one install answered, by its request's or check's number, while its authorize step runs.
+  mut requests : Map[String, PluginRequest]
+  mut legacy : Map[Int, comma_protocol::Plugin]
   errors : Map[String, String]
-  // The sign-in in the browser waited on (one at a time), and whether the pages that show it were left.
+  // The sign-in in the browser waited on (one at a time).
   mut sign_in : Option[PluginSignIn]
-  mut away : Bool
-  // What to tell the person, each once (`Core::take_plugin_notices`); a scan's end, each once
-  // (`Core::take_plugin_install_notices`).
+  // What to tell the person, each once and in order (`Core::take_plugin_notices`), a scan's end among them.
   mut notices : Array[PluginNotice]
-  mut install_notices : Array[PluginNotice]
   // Plugin detail resources (stations, tool groups, personal sources), keyed by plugin id.
   mut detail_open : String
   stations : Map[String, Array[comma_protocol::TaskDevice]]
@@ -301,7 +311,6 @@ struct PluginsState {
   tool_groups_busy : Map[String, String]
   sources : Map[String, Array[comma_protocol::PluginPersonalSource]]
   sources_error : Map[String, String]
-  sources_busy : Map[String, String]
   // An account of a source asked about and waiting to be confirmed, and what is asked of the server: prepare (with its
   // account) or confirm (`SourcesState`, plugins.ts).
   sources_confirmation : Map[String, comma_protocol::PluginAccountConfirmation]
@@ -310,10 +319,15 @@ struct PluginsState {
   mut credentials : Option[PluginCredentialsAsk]
 }
 
-// An install or a reconnect that waits for the person in the browser (`Authorization`, plugins.ts).
+// An install or a reconnect that waits for the person in the browser (`Authorization`, plugins.ts:95): its workspace
+// and where it was asked from are its own, whatever page shows.
 struct PluginSignIn {
   number : Int
+  // Its page is the press's own answer (else one a check found: the next account's).
+  first : Bool
+  workspace : String
   plugin : String
+  origin : String
   // an install, else a reconnect of `connection`
   install : Bool
   connection : String
@@ -322,9 +336,6 @@ struct PluginSignIn {
   mut state : String
   page : String
   expires_at : Int64
-  // The pages of this one install that may still follow (a plugin with several accounts asks for each).
-  steps_left : Int
-  mut checks_left : Int
   mut checking : Bool
   mut timer : Option[Int]
   // An install by a scan (Lark, Feishu): its code, asked at the platform's interval wherever the person is.
@@ -374,6 +385,9 @@ struct LiveState {
   qc_send_files : Map[String, Array[QuickChatSendFile]]
   qc_tickets : Map[String, QuickChatTicketStatus]
   mut ver_qc : Int
+  // The Router's messages to notify of, each read's together (`ChatAppended`), oldest first, until taken
+  // (`Core::take_chat_notices`; the newest 50 reads' should nobody take them, index.ts `RING`).
+  mut chat_notices : Array[Array[ChatNotice]]
   // The messages waiting on their files (queued_send.pion).
   mut held : Array[HeldSend]
   // A send's required attachments (client_request_id -> [HeldAttachment]) until all upload and are composed into its body.
@@ -461,6 +475,8 @@ fn new_drive() -> DriveState {
     upload_queue: [],
     upload_active: 0,
     upload_seq: 0,
+    node_enrolled: false,
+    node_zone: None,
   }
 }
 
@@ -477,12 +493,11 @@ fn new_plugins() -> PluginsState {
     writes: 0,
     read_at: 0,
     retry_timer: None,
-    busy: Map::new(),
+    requests: Map::new(),
+    legacy: Map::new(),
     errors: Map::new(),
     sign_in: None,
-    away: false,
     notices: [],
-    install_notices: [],
     detail_open: "",
     stations: Map::new(),
     stations_loaded: Map::new(),
@@ -496,7 +511,6 @@ fn new_plugins() -> PluginsState {
     tool_groups_busy: Map::new(),
     sources: Map::new(),
     sources_error: Map::new(),
-    sources_busy: Map::new(),
     sources_confirmation: Map::new(),
     sources_pending: Map::new(),
     credentials: None,
@@ -530,6 +544,7 @@ fn new_live_state() -> LiveState {
     qc_send_files: Map::new(),
     qc_tickets: Map::new(),
     ver_qc: 0,
+    chat_notices: [],
     held: [],
     held_files: Map::new(),
     inflight_sends: Map::new(),
@@ -600,7 +615,7 @@ fn Core::forget_live(self : Core) -> Unit {
   l.inflight_sends.clear()
   l.migrated_home_sends.clear()
   l.drive = new_drive()
-  self.forget_plugins("")
+  self.sign_out_plugins()
   // The server delivers only to open sessions: a registration ends with its session (notifications.ts:5).
   l.push = new_push()
   l.starts.clear()
@@ -617,6 +632,7 @@ fn Core::forget_live(self : Core) -> Unit {
   l.qc_sends.clear()
   l.qc_send_files.clear()
   l.qc_tickets.clear()
+  l.chat_notices = []
   l.bump_all()
   self.forget_mini_apps()
   self.forget_extra()
@@ -660,11 +676,11 @@ fn Core::close_live_streams(self : Core) -> Unit {
   self.fail_all_held("signed_out")
   l.inflight_sends.clear()
   l.plugins.loading = false
-  l.plugins.busy.clear()
+  l.plugins.requests.clear()
+  l.plugins.legacy.clear()
   l.plugins.stations_busy.clear()
   self.cancel_all_stations_polls()
   l.plugins.tool_groups_busy.clear()
-  l.plugins.sources_busy.clear()
   self.hold_sign_in()
   // Clear in-flight Loading previews when the session lease closes so cards never get stuck on Loading.
   l.task_preview_inflight.clear()
@@ -739,6 +755,8 @@ fn Core::reopen_live(self : Core) -> Unit {
   if l.plugins.open {
     self.open_plugins()
   }
+  // (the lease closed under a sign-in waited on, and opened again)
+  self.follow_sign_in()
   self.reopen_mini_apps()
   self.reopen_suggestions()
   self.reopen_recommendations()
@@ -787,6 +805,7 @@ fn Core::on_live_cmd(self : Core, cmd : CoreCmd) -> Unit {
     CoreCmd::ForgetDriveFile(id) => self.forget_drive_file(id)
     CoreCmd::UploadDriveFile(key, path, data, expected_etag) => self.upload_drive_file(key, path, data, expected_etag)
     CoreCmd::DeleteDriveFile(key, id, expected_etag) => self.delete_drive_file(key, id, expected_etag)
+    CoreCmd::DriveNodeReady(origin, domain, device_name) => self.drive_node_ready(origin, domain, device_name)
     CoreCmd::WatchSessionBrowser(ws, conv, part) => self.watch_session_browser(ws, conv, part)
     CoreCmd::UnwatchSessionBrowser => self.unwatch_session_browser()
     CoreCmd::RefreshSessionBrowser => self.refresh_session_browser()
@@ -797,23 +816,23 @@ fn Core::on_live_cmd(self : Core, cmd : CoreCmd) -> Unit {
     CoreCmd::BrowserViewCommand(op) => self.browser_view_command(op)
     CoreCmd::BrowserViewInput(inp) => self.browser_view_input(inp)
     CoreCmd::OpenPlugins => self.open_plugins()
-    CoreCmd::SetPluginEnabled(id, on) => self.set_plugin(id, on)
-    CoreCmd::PluginsShown(on) => self.plugins_shown(on)
+    CoreCmd::UninstallPlugin(ws, id) => self.uninstall_plugin(ws, id)
+    CoreCmd::InstallPlugin(ask) => self.install_plugin(ask)
+    CoreCmd::ReauthorizePlugin(ask) => self.reauthorize_plugin(ask)
+    CoreCmd::CheckPluginAuthorization => self.check_plugin_authorization()
     CoreCmd::LoadPluginDetail(id) => self.load_plugin_detail(id)
     CoreCmd::ClosePluginDetail => self.close_plugin_detail()
-    CoreCmd::DisconnectPluginStation(id, station) => self.disconnect_plugin_station(id, station)
-    CoreCmd::SetPluginToolGroup(id, group, enabled) => self.set_plugin_tool_group(id, group, enabled)
-    CoreCmd::ReauthorizePluginSource(id, conn, binding) => self.reauthorize_plugin_source(id, conn, binding)
-    CoreCmd::AddPluginSourceAccount(id, conn) => self.reauthorize_plugin_source(id, conn, None, mode=Some("add"))
-    CoreCmd::RepairPluginSourceAccount(id, conn, account) => self.reauthorize_plugin_source(id, conn, None, mode=Some("repair"), account_id=Some(account))
-    CoreCmd::PreparePluginSource(id, toolkit, account) => self.prepare_plugin_source(id, toolkit, account)
-    CoreCmd::PreparePluginSourceWithMode(id, toolkit, account, mode) => self.prepare_plugin_source(id, toolkit, account, mode=Some(mode))
-    CoreCmd::ConfirmPluginSource(id) => self.confirm_plugin_source(id)
-    CoreCmd::CancelPluginSource(id) => self.cancel_plugin_source(id)
-    CoreCmd::RemovePluginSourceAccount(id, toolkit, account) => self.remove_plugin_source_account(id, toolkit, account)
-    CoreCmd::SubmitPluginCredentials(id, value) => self.submit_plugin_credentials(id, value)
-    CoreCmd::ClosePluginCredentials => self.close_plugin_credentials()
-    CoreCmd::CancelPluginInstall(id) => self.cancel_plugin_install(id)
+    CoreCmd::DisconnectPluginStation(ws, id, station) => self.disconnect_plugin_station(ws, id, station)
+    CoreCmd::SetPluginToolGroup(ws, id, group, enabled) => self.set_plugin_tool_group(ws, id, group, enabled)
+    CoreCmd::PreparePluginSource(ws, id, toolkit, account) => self.prepare_plugin_source(ws, id, toolkit, account)
+    CoreCmd::PreparePluginSourceWithMode(ws, id, toolkit, account, mode) => self.prepare_plugin_source(ws, id, toolkit, account, mode=Some(mode))
+    CoreCmd::ConfirmPluginSource(ws, id) => self.confirm_plugin_source(ws, id)
+    CoreCmd::CancelPluginSource(ws, id) => self.cancel_plugin_source(ws, id)
+    CoreCmd::RemovePluginSourceAccount(ws, id, toolkit, account) => self.remove_plugin_source_account(ws, id, toolkit, account)
+    CoreCmd::SubmitPluginCredentials(ws, id, form, value) => self.submit_plugin_credentials(ws, id, form, value)
+    CoreCmd::ClosePluginCredentials(ws, id, form) => self.close_plugin_credentials(ws, id, form)
+    CoreCmd::CancelPluginDialog(ws, id, request) => self.cancel_plugin_dialog(ws, id, request)
+    CoreCmd::CancelPluginInstall(ws, id, state) => self.cancel_plugin(ws, id, state)
     CoreCmd::LoadTaskPreview(group, conv) => self.load_task_preview(group, conv)
     CoreCmd::SetTaskStatus(conv, status) => self.set_task_status(conv, status)
     CoreCmd::SetTaskLabels(conv, labels) => self.set_task_labels(conv, labels.to_array())
@@ -902,7 +921,7 @@ fn Core::on_live_http(self : Core, gen : Int, req : LiveReq, r : HttpResult, tim
     LiveReq::AssistantChat(ws) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_home_chat(ws, v) }, fn(e : comma_protocol::ApiError) { self.on_home_chat_error(ws, e) })
     LiveReq::RouterUnread(group) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_router_unread(group, v, false) }, fn(e : comma_protocol::ApiError) { self.on_router_unread_error(group, e, false) })
     LiveReq::RouterRead(group) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_router_unread(group, v, true) }, fn(e : comma_protocol::ApiError) { self.on_router_unread_error(group, e, true) })
-    LiveReq::InboxMore(ws) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_inbox_more(ws, v) }, fn(e : comma_protocol::ApiError) { self.on_inbox_more_error(ws, e) })
+    LiveReq::InboxMore(ws, cursor) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_inbox_more(ws, cursor, v) }, fn(e : comma_protocol::ApiError) { self.on_inbox_more_error(ws, cursor, e) })
     LiveReq::RequestAction(key, id) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_request_action(key, id, Ok(v)) }, fn(e : comma_protocol::ApiError) { self.on_request_action(key, id, Err(e.code)) })
     LiveReq::DynamicUi(key, attempt) => self.on_raw(gen, r, timed_out, fn(b : Bytes) { self.on_dynamic_ui(key, attempt, Ok(b)) }, fn(e : comma_protocol::ApiError) { self.on_dynamic_ui(key, attempt, Err(e)) })
     LiveReq::DriveTree(epoch, cursor) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_drive_tree(epoch, cursor, Ok(v)) }, fn(e : comma_protocol::ApiError) { self.on_drive_tree(epoch, cursor, Err(e.code)) })
@@ -910,6 +929,9 @@ fn Core::on_live_http(self : Core, gen : Int, req : LiveReq, r : HttpResult, tim
     LiveReq::DriveRead(id, seq) => self.on_raw(gen, r, timed_out, fn(b : Bytes) { self.on_drive_read(id, seq, Ok(b)) }, fn(e : comma_protocol::ApiError) { self.on_drive_read(id, seq, Err(e.code)) })
     LiveReq::DrivePut(key, path) => self.on_raw(gen, r, timed_out, fn(_b : Bytes) { self.on_drive_put(key, path, Ok(())) }, fn(e : comma_protocol::ApiError) { self.on_drive_put(key, path, Err(e.code)) })
     LiveReq::DriveDelete(key, id) => self.on_raw(gen, r, timed_out, fn(_b : Bytes) { self.on_drive_delete(key, id, Ok(())) }, fn(e : comma_protocol::ApiError) { self.on_drive_delete(key, id, Err(e)) })
+    // (a failure is not tried again while this account is signed in: `drive/index.ts` `#enroll`'s `Effect.option`)
+    LiveReq::DriveNodeStatus(nk, device_name) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_drive_node_status(nk, device_name, v) }, fn(_e : comma_protocol::ApiError) { () })
+    LiveReq::DriveNodeEnroll => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_drive_node_enroll(v) }, fn(_e : comma_protocol::ApiError) { () })
     LiveReq::SessionBrowsers(epoch) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_session_browsers(epoch, Ok(v)) }, fn(e : comma_protocol::ApiError) { self.on_session_browsers(epoch, Err(e.code)) })
     LiveReq::BrowserTabs(target, after_nav) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_browser_tabs(target, after_nav, Ok(v)) }, fn(e : comma_protocol::ApiError) { self.on_browser_tabs(target, after_nav, Err(e.code)) })
     LiveReq::BrowserCommand(target, op) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_browser_command(target, op, Ok(v)) }, fn(e : comma_protocol::ApiError) { self.on_browser_command(target, op, Err(e.code)) })
@@ -918,8 +940,11 @@ fn Core::on_live_http(self : Core, gen : Int, req : LiveReq, r : HttpResult, tim
     LiveReq::GroupUpload(key, seq) => self.on_group_upload_http(gen, key, seq, r, timed_out)
     LiveReq::PluginCatalog(ws) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_catalog(ws, Ok(v)) }, fn(e : comma_protocol::ApiError) { self.on_catalog(ws, Err(e.code)) })
     LiveReq::McpServers(ws) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_mcp_servers(ws, Some(v)) }, fn(_e : comma_protocol::ApiError) { self.on_mcp_servers(ws, None) })
-    LiveReq::PluginChange(ws, plugin, install, number) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_plugin_changed(ws, plugin, install, number, Ok(v)) }, fn(e : comma_protocol::ApiError) { self.on_plugin_changed(ws, plugin, install, number, Err(e)) })
-    LiveReq::PluginCheck(number) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_sign_in_checked(number, Ok(v)) }, fn(e : comma_protocol::ApiError) { self.on_sign_in_checked(number, Err(e)) })
+    LiveReq::PluginChange(ws, plugin, "uninstall", number) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_uninstalled(ws, plugin, number, Ok(v)) }, fn(e : comma_protocol::ApiError) { self.on_uninstalled(ws, plugin, number, Err(e)) })
+    LiveReq::PluginChange(ws, plugin, _, number) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_plugin_started(ws, plugin, number, false, Ok(v)) }, fn(e : comma_protocol::ApiError) { self.on_plugin_started(ws, plugin, number, false, Err(e)) })
+    LiveReq::PluginAuthorize(ws, plugin, number, kind) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_legacy_authorized(ws, plugin, number, kind, Ok(v)) }, fn(e : comma_protocol::ApiError) { self.on_legacy_authorized(ws, plugin, number, kind, Err(e)) })
+    LiveReq::PluginRollBack(ws, plugin, number, kind, failed) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_legacy_rolled_back(ws, plugin, number, kind, failed, Ok(v)) }, fn(e : comma_protocol::ApiError) { self.on_legacy_rolled_back(ws, plugin, number, kind, failed, Err(e)) })
+    LiveReq::PluginCheck(number) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_sign_in_answer(number, Ok(v)) }, fn(e : comma_protocol::ApiError) { self.on_sign_in_answer(number, Err(e)) })
     LiveReq::PushRegister(session, token) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_push_registered(session, token, Ok(v)) }, fn(e : comma_protocol::ApiError) { self.on_push_registered(session, token, Err(e.code)) })
     LiveReq::PushUnregister => self.on_product(gen, r, timed_out, fn(_v : json::Json) { self.on_push_unregistered(None) }, fn(e : comma_protocol::ApiError) { self.on_push_unregistered(Some(e.code)) })
     LiveReq::StartTask(key) => self.on_start_task(gen, key, r, timed_out)
@@ -944,15 +969,14 @@ fn Core::on_live_http(self : Core, gen : Int, req : LiveReq, r : HttpResult, tim
     LiveReq::PluginToolGroups(ws, plugin) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_plugin_tool_groups(ws, plugin, Ok(v)) }, fn(e : comma_protocol::ApiError) { self.on_plugin_tool_groups(ws, plugin, Err(e.code)) })
     LiveReq::PluginToolGroupSet(ws, plugin, grp) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_plugin_tool_group_set(ws, plugin, grp, Ok(v)) }, fn(e : comma_protocol::ApiError) { self.on_plugin_tool_group_set(ws, plugin, grp, Err(e.code)) })
     LiveReq::PluginPersonalSources(ws, plugin) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_plugin_personal_sources(ws, plugin, Ok(v)) }, fn(e : comma_protocol::ApiError) { self.on_plugin_personal_sources(ws, plugin, Err(e.code)) })
-    LiveReq::PluginReauthorize(ws, plugin, conn, binding) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_plugin_reauthorized(ws, plugin, conn, binding, Ok(v)) }, fn(e : comma_protocol::ApiError) { self.on_plugin_reauthorized(ws, plugin, conn, binding, Err(e)) })
     LiveReq::PluginSourcesPrepare(ws, plugin) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_plugin_source_prepared(ws, plugin, Ok(v)) }, fn(e : comma_protocol::ApiError) { self.on_plugin_source_prepared(ws, plugin, Err(e.code)) })
     LiveReq::PluginSourcesConfirm(ws, plugin) => self.on_product(gen, r, timed_out, fn(_v : json::Json) { self.on_plugin_source_confirmed(ws, plugin, None) }, fn(e : comma_protocol::ApiError) { self.on_plugin_source_confirmed(ws, plugin, Some(e.code)) })
     LiveReq::PluginSourcesRemove(ws, plugin) => self.on_product(gen, r, timed_out, fn(_v : json::Json) { self.on_plugin_source_removed(ws, plugin, None) }, fn(e : comma_protocol::ApiError) { self.on_plugin_source_removed(ws, plugin, Some(e.code)) })
     LiveReq::PluginSourcesCancel => self.on_product(gen, r, timed_out, fn(_v : json::Json) { () }, fn(_e : comma_protocol::ApiError) { () })
-    LiveReq::PluginCredentials(ws, plugin, number) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_plugin_credentials(ws, plugin, number, Ok(v)) }, fn(e : comma_protocol::ApiError) { self.on_plugin_credentials(ws, plugin, number, Err(e)) })
+    LiveReq::PluginCredentials(ws, plugin, number) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_plugin_started(ws, plugin, number, true, Ok(v)) }, fn(e : comma_protocol::ApiError) { self.on_plugin_started(ws, plugin, number, true, Err(e)) })
     LiveReq::TaskPreview(group, conv, ws_gen, seq) => self.on_task_preview(gen, group, conv, ws_gen, seq, r, timed_out)
-    LiveReq::TaskStatusSet(conv) => self.on_task_status_set(gen, conv, r, timed_out)
-    LiveReq::TaskRunSet(conv) => self.on_task_run_set(gen, conv, r, timed_out)
+    LiveReq::TaskStatusSet(conv, inst) => self.on_task_status_set(gen, conv, inst, r, timed_out)
+    LiveReq::TaskRunSet(conv, inst) => self.on_task_run_set(gen, conv, inst, r, timed_out)
     LiveReq::TaskFilesOf(conv) => self.on_task_files_of(gen, conv, r, timed_out)
     LiveReq::TaskLabelsSet(conv, serial, before) => self.on_task_labels_set(gen, conv, serial, before, r, timed_out)
     LiveReq::TaskOrderRead(group, drops) => self.on_task_order_read(gen, group, drops, r, timed_out)

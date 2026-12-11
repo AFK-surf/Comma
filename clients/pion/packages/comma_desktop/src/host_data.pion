@@ -1,0 +1,197 @@
+// An inheriting Windows build's data folder for its host (native/host_data.c).
+//
+// Invar's Windows host keeps the app's data (its log, shaders, updater state, the browsers' kept partitions, the pages'
+// WebView2 data) in the folder the program names (MBUI_DATA_DIR), else in %LOCALAPPDATA%\<app id>. For an inheriting
+// build that default is the Electron app's Velopack install folder, which its uninstaller removes whole: its program
+// names %LOCALAPPDATA%\Comma\<Electron id>\<channel>\host (scripts/package-win.ps1). An own build names none and keeps
+// its data where it always has.
+//
+// Before the host is up (`host_data_begin`, ahead of `host::install`) the inheriting build makes that folder and writes
+// to it, then asks the host which folder it settled on. Where the folder cannot be made or written to, or the host
+// settled on another, the run keeps no browser data (`browser_keeps_data` false: the sidebar's browsers open in memory,
+// an import into one refused), says so on the log and on the screen, and nothing the person signs in to lands in the
+// install folder. Whether a path is one the host takes is the host's rule alone: nothing here judges it. Not covered
+// until Invar's strict mode (MBUI_DATA_DIR_ONLY, scripts/package-win.ps1): where the folder cannot be used, the host's
+// own log still goes to its default folder, the install folder.
+
+import "comma_net"
+import "signals"
+
+// (the folder Invar's host settled on for this run: its `mb_win_data_root` (host/native/win.h; name and meaning kept by
+// Invar), read until its hostapi `data_dir()` comes; asked here alone)
+extern "C" fn comma_host_data_root(out_len : Ptr) -> Ptr
+extern "C" fn comma_dir_ready(path : Ptr) -> Int
+extern "C" fn comma_expand_env(path : Ptr, out_len : Ptr) -> Ptr
+extern "C" fn comma_known_local_app_data(out_len : Ptr) -> Ptr
+
+///|
+/// Whether two Windows folders are the same: A-Z in either case, `/` as `\`, a trailing separator or not.
+pub fn same_folder(a : String, b : String) -> Bool {
+  a != "" && b != "" && folder_key(a) == folder_key(b)
+}
+
+///|
+/// Whether folder `root` is `dir` or lies in it (A-Z in either case, `/` as `\`), as Invar's host's
+/// mb_data_root_inside.
+pub fn folder_inside(root : String, dir : String) -> Bool {
+  if root == "" || dir == "" {
+    return false
+  }
+  let r = folder_key(root)
+  let d = folder_key(dir)
+  d != "" && (r == d || r.starts_with(d + "\\"))
+}
+
+fn folder_key(s : String) -> String {
+  let out = StringBuilder()
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if c == 0x2F {
+      out.write_string("\\")
+    } else if c >= 0x41 && c <= 0x5A {
+      out.write_string("abcdefghijklmnopqrstuvwxyz".slice(c - 0x41, c - 0x40))
+    } else {
+      out.write_string(s.slice(i, i + 1))
+    }
+  }
+  let mut t = out.to_string()
+  while t.ends_with("\\") {
+    t = t.slice(0, t.length() - 1)
+  }
+  t
+}
+
+///|
+/// How the start reaches the system (`native_host_data_ports`), or a test's own.
+pub struct HostDataPorts {
+  // (the folder the host settled on for this run, "" none)
+  root : () -> String
+  // (the folder made and written to)
+  ready : (String) -> Bool
+}
+
+///|
+/// What the start found: whether this run keeps the browser's data, whether to say on the screen that it does not, and
+/// the line for the log ("" none).
+pub struct HostDataStart {
+  keep : Bool
+  notice : Bool
+  said : String
+}
+
+///|
+/// An inheriting build's start: `wanted` the folder its program names, as expanded ("" none named). The folder made and
+/// written to before the host is asked for it; the run keeps browser data only where the host settled on it.
+pub fn host_data_start(wanted : String, installs : Array[String], ports : HostDataPorts) -> HostDataStart {
+  if wanted == "" {
+    return HostDataStart::{ keep: false, notice: true, said: "data: this program names no data folder: no browser data is kept this run" }
+  }
+  // (in the program's own folder or the install it runs from, as the environment it was started with may make it:
+  // removed with them; not made, nothing kept)
+  for d in installs {
+    if folder_inside(wanted, d) {
+      return HostDataStart::{ keep: false, notice: true, said: "data: the data folder is in the program's install folder: no browser data is kept this run" }
+    }
+  }
+  if !(ports.ready)(wanted) {
+    return HostDataStart::{ keep: false, notice: true, said: "data: the data folder could not be made or written to: no browser data is kept this run" }
+  }
+  let root = (ports.root)()
+  if !same_folder(root, wanted) {
+    return HostDataStart::{ keep: false, notice: true, said: "data: the host keeps this app's data in another folder than the one named: no browser data is kept this run" }
+  }
+  for d in installs {
+    if folder_inside(root, d) {
+      return HostDataStart::{ keep: false, notice: true, said: "data: the data folder is in the program's install folder: no browser data is kept this run" }
+    }
+  }
+  HostDataStart::{ keep: true, notice: false, said: "" }
+}
+
+///|
+/// Whether the sidebar's browsers keep their data this run (`host_data_start`): false, they open in memory and an import
+/// into one is refused.
+pub let browser_keeps_data : signals::Ref[Bool] = signals::ref_new(true)
+
+///|
+/// Whether to say on the screen, once the window is up, that this run keeps no browser data.
+pub let host_data_notice : signals::Ref[Bool] = signals::ref_new(false)
+
+///|
+/// The start's line for the log, said once the host is up ("" none).
+pub let host_data_said : signals::Ref[String] = signals::ref_new("")
+
+fn host_c_string(f : (Ptr) -> Ptr) -> String {
+  let out_len = ptr_alloc(8L)
+  ptr_write_i64(out_len, 0L, 0L)
+  let p = f(out_len)
+  let n = ptr_read_i64(out_len, 0L)
+  ptr_free(out_len)
+  if ptr_is_null(p) {
+    return ""
+  }
+  let b = bytes_from_ptr(p, n.to_int())
+  ptr_free(p)
+  b.to_string()
+}
+
+///|
+/// The system's own (native/host_data.c).
+pub fn native_host_data_ports() -> HostDataPorts {
+  HostDataPorts::{
+    root: fn() { host_c_string(fn(out_len : Ptr) { comma_host_data_root(out_len) }) },
+    ready: fn(path : String) {
+      let r = comma_dir_ready(path.as_cstr())
+      let _ = path.length()
+      r == 1
+    },
+  }
+}
+
+///|
+/// The start's part on Windows for an inheriting build (`host_data_start` with the system's ports), before
+/// `host::install`; nothing for an own build.
+pub fn host_data_begin(w : World, info : BuildInfo) -> Unit {
+  if info.identity != AppIdentity::Inherit {
+    return
+  }
+  let raw = packed_setting_of(packed_settings(), "MBUI_DATA_DIR")
+  let wanted = if raw == "" {
+    ""
+  } else {
+    let r = host_c_string(fn(out_len : Ptr) { comma_expand_env(raw.as_cstr(), out_len) })
+    let _ = raw.length()
+    r
+  }
+  // (the folders it must not be in: the program's own, the Velopack install it runs from, and the host's default, the
+  // Electron app's install folder, under %LOCALAPPDATA% as the shell knows it whatever the environment says)
+  let installs : Array[String] = []
+  match comma_net::exe_path() {
+    Some(p) => {
+      let dir = host_parent(p)
+      installs.push(dir)
+      match velo_find_install(w, dir) {
+        Some(i) => installs.push(i.root)
+        None => ()
+      }
+    }
+    None => ()
+  }
+  let local = host_c_string(fn(out_len : Ptr) { comma_known_local_app_data(out_len) })
+  let id = packed_setting_of(packed_settings(), "MBUI_APP_ID")
+  if local != "" && id != "" {
+    installs.push(local + "\\" + id)
+  }
+  let st = host_data_start(wanted, installs, native_host_data_ports())
+  browser_keeps_data.v = st.keep
+  host_data_notice.v = st.notice
+  host_data_said.v = st.said
+}
+
+fn host_parent(p : String) -> String {
+  let mut i = p.length() - 1
+  while i >= 0 && p.code_unit_at(i) != 0x5C && p.code_unit_at(i) != 0x2F {
+    i = i - 1
+  }
+  if i > 0 { p.slice(0, i) } else { p }
+}

@@ -1,85 +1,19 @@
 # Systems observability guide
 
-`systems_observability` is the single VM-local reporter, `/metrics` endpoint,
-OTel SDK, and trace propagation kernel. Metric semantics stay in
-`SystemsObservability.Telemetry`, `BridgeForTeams.Telemetry`,
-`CommaProduct.Telemetry`, `Salix.Telemetry`, and `BillingTelemetry`.
+`systems_observability` is the single VM-local reporter, `/metrics` endpoint, OTel SDK, and trace propagation kernel. Metric semantics stay in `SystemsObservability.Telemetry`, `BridgeForTeams.Telemetry`, `CommaProduct.Telemetry`, `Salix.Telemetry`, and `BillingTelemetry`; shared bounds are in [`docs/observability.md`](../../../docs/observability.md).
 
 ## Metrics
 
-- Define metrics with `Telemetry.Metrics` in the owning module's `metrics/0`.
-  The composition root only combines the static enabled domains.
-- Counters with a finite `outcome` expose one total. Select error series from
-  that label. Do not add a second error counter. Gauges expose bounded current
-  facts. Histograms use seconds or bytes and declare buckets explicitly. Never
-  use Summary for cross-Pod percentiles.
-- Every metric must answer a current operational question. Record that question
-  beside its definition or its dashboard or rule consumer. Keep PromQL with that
-  consumer. Use [`docs/observability.md`](../../../docs/observability.md) for
-  shared bounds, not a duplicate metric inventory.
-- Normalize every label through a finite classifier. Unknown values become
-  `other`. Unknown HTTP routes become `unmatched`.
-- Never label tenant, org, group, user, agent, session, request, trace, or VM IDs,
-  raw URL, query, path, command, prompt or completion, tool arguments or results,
-  dynamic model names, secrets, or exception text.
-
-Useful shapes:
-
-```promql
-sum by (surface) (rate(salix_operations_total[5m]))
-sum by (surface) (rate(salix_operations_total{outcome!="ok"}[5m]))
-  / clamp_min(sum by (surface) (rate(salix_operations_total[5m])), 1e-9)
-histogram_quantile(0.95, sum by (le, surface) (rate(salix_operations_duration_seconds_bucket[5m])))
-sum by (queue) (rate(comma_product_backlog_retries_total[5m]))
-```
-
-`workload` is the Kubernetes runtime. `component` is the executing subsystem.
-`surface` is the initiating product (`bft`, `comma`, `salix`), or the internal
-delivery writer that names itself: `schedule`, `timer`, or `auto_title`.
-`system` is only the fallback for a caller that set no surface. Do not use it for
-scheduled or internal work. The set is closed (`Salix.Telemetry` for metrics,
-`Classifier` for logs and traces). Anything else becomes `other`. Never infer one
-label from another. HTTP labels use the matched Plug or Phoenix route, which
-`RouteCatalog` maps to a small operational family. Method and status are
-independent finite classifiers.
-
-Compute control-plane transitions use the `salix_operations_total` and
-`salix_operations_duration_seconds` family with `component="salix_store"` and
-`operation="compute_mutation"`, `"compute_migration"`, or `"service_route"`.
-Never label pool, environment, workload, runtime instance, migration run,
-Provider object, route, tenant, or credential identifiers. A missing reporter or
-a failing telemetry handler must not change CAS, generation fencing, cursor
-persistence, cutover, rollback, or delete-gate results.
+- Define metrics with `Telemetry.Metrics` in the owning module's `metrics/0`. One total counter per finite `outcome` (no second error counter); histograms in seconds or bytes with explicit buckets; never Summary for cross-Pod percentiles. Record each metric's operational question and keep PromQL with its consumer.
+- Every label goes through a finite classifier (`other`, `unmatched` for unknown HTTP routes via `RouteCatalog`). Never label identifiers, raw URLs, queries, paths, commands, prompts, completions, tool data, dynamic model names, secrets, or exception text.
+- `workload` (Kubernetes runtime), `component` (executing subsystem), and `surface` (`bft`, `comma`, `salix`, or `schedule`, `timer`, `auto_title`; `system` only as fallback) are independent; never infer one from another.
+- Compute control-plane transitions use `salix_operations_total` / `salix_operations_duration_seconds` with `component="salix_store"` and `operation` `compute_mutation`, `compute_migration`, or `service_route`.
 
 ## Context, traces, and logs
 
-Entrypoints set `surface`. Work that sets none falls back to `system`. Task and
-GenServer work uses `Context.capture/0` plus `Context.run/2`. ERPC carries only
-`traceparent`, `tracestate`, `surface`, and a safe correlation ID through
-`Context.inject/1` and `extract/1`. Persisted asynchronous work uses
-`Trace.link_from/2`.
-
-Span names and attributes are finite. IDs, URLs, queries, commands, prompts,
-tool arguments, response content, and exception text never enter spans.
-Production Phoenix parameter logging stays keep-none.
-
-Telemetry is not a business control plane. Event handling, reporter scraping,
-queue pressure, Collector outage, and export failure must not change request
-results, retry, pagination, scheduling, state, persistence, return contracts,
-or readiness. Do not add synchronous telemetry-owned coordination to a request
-path.
+Entrypoints set `surface`. Task and GenServer work uses `Context.capture/0` + `Context.run/2`; ERPC carries only `traceparent`, `tracestate`, `surface`, and a safe correlation ID (`Context.inject/1`, `extract/1`); persisted async work uses `Trace.link_from/2`. Span names and attributes are finite. Production Phoenix parameter logging stays keep-none.
+**Telemetry is not a control plane**: handler failure, scraping, queue pressure, Collector outage, or export failure must never change request results, retries, pagination, scheduling, persistence, CAS, fencing, or readiness, and no request path may wait on telemetry.
 
 ## Tests and review
 
-Prefer tests that fail when a real risk regresses:
-
-1. Start the reporter, emit a real event, and inspect the scrape.
-2. Pass hostile identifiers and content, and prove they converge or are rejected.
-3. Exercise Task, GenServer, ERPC, and persisted-link propagation.
-4. Stop or omit handlers and reporters, and prove the business result does not change.
-5. Keep provider retry, bounded queue work, freshness, SSE disconnect, and similar
-   behavior tests at their owning business boundary.
-
-Do not test a metric struct against itself, a mock against its declared return,
-or Kubernetes YAML with string assertions. Validate manifests directly with
-`kubectl --dry-run`.
+Test real risks: scrape after a real event; hostile identifiers converge or are rejected; propagation across Task, GenServer, ERPC, and persisted links; business results unchanged without handlers or reporters. Validate manifests with `kubectl --dry-run`, never string assertions.

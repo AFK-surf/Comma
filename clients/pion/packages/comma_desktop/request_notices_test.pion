@@ -1,0 +1,66 @@
+import "comma_app_state"
+import "comma_app"
+
+// Task requests that arrived, as the desktop shows them (W9; message-notifications.ts `showTaskRequests`,
+// TaskRequestInbox.tsx `handledByDesktopNotification`): counted by what the host asks the system for (banners) and
+// how often Comma sounds; whether the system shows or sounds each is its own (Invar has no receipt, no per-banner sound).
+
+fn rq_arrivals() -> Array[comma_app_state::RequestArrival] {
+  [
+    comma_app_state::RequestArrival::{ id: "r1", name: "Kai", body: "Please review" },
+    comma_app_state::RequestArrival::{ id: "r2", name: "", body: "" },
+  ]
+}
+
+test "request notices: away with both switches on: a banner each, tagged, worded and opening the request, Comma sounding once" {
+  let (banners, sounds) = request_banner_plan(rq_arrivals(), allowed=true, front=false, refused=false, sound=true, os=DesktopOs::Windows)
+  debug_assert(banners.length() == 2 && sounds, "two banners, one sound")
+  debug_assert(banners[0].tag == "comma:task-request:r1" && banners[0].opens == comma_app_state::REQUEST_NOTICE + "r1" && banners[0].body == "Please review", "the first")
+  debug_assert(banners[0].title == comma_app::msg("task_requests_arrived", args=[("name", "Kai")]), "its title")
+  debug_assert(banners[1].title == comma_app::msg("task_requests_arrived", args=[("name", comma_app::msg("task_requests_unknown_person"))]) && banners[1].body == "", "no name: an unknown person; no words: none")
+}
+
+test "request notices: the four cells of System notifications and Request sound, away" {
+  let cell = fn(allowed : Bool, sound : Bool) {
+    let (b, s) = request_banner_plan(rq_arrivals(), allowed~, front=false, refused=false, sound~, os=DesktopOs::MacOS)
+    (b.length(), s)
+  }
+  debug_assert(cell(true, true) == (2, true), "on, on: banners, one sound")
+  debug_assert(cell(true, false) == (2, false), "on, off: banners, Comma silent")
+  debug_assert(cell(false, true) == (0, true), "off, on: no banner, Comma sounds once")
+  debug_assert(cell(false, false) == (0, false), "off, off: nothing")
+}
+
+test "request notices: in front, refused by the system, or on Linux for now: no banner, Comma sounds once where Request sound is on" {
+  debug_assert(request_banner_plan(rq_arrivals(), allowed=true, front=true, refused=false, sound=true, os=DesktopOs::Windows) == ([], true), "in front")
+  debug_assert(request_banner_plan(rq_arrivals(), allowed=true, front=false, refused=true, sound=true, os=DesktopOs::Windows) == ([], true), "refused")
+  debug_assert(request_banner_plan(rq_arrivals(), allowed=true, front=false, refused=false, sound=true, os=DesktopOs::Linux) == ([], true), "Linux")
+  debug_assert(request_banner_plan([], allowed=true, front=false, refused=false, sound=true, os=DesktopOs::Windows) == ([], false), "none arrived: nothing")
+}
+
+test "request notices: both switches are read when the host carries the arrivals out: an arrival said with them on, then System notifications and Request sound turned off, shows and sounds nothing; the other way round, shows and sounds" {
+  let m = comma_app_state::AppModel::new()
+  let fx : Array[comma_app_state::Effect] = []
+  m.on_effect(fn(e : comma_app_state::Effect) { fx.push(e) })
+  let row = fn(id : String) { comma_app_state::IncomingRequestRow::{ avatar: "", id, sender_id: "u2", task: "", sender: "Kai", email: "", title: "Review", content: "Please", status: "pending", task_status: "", created_ms: 0L, decline_reason: "", cft: None } }
+  let load = fn(rows : Array[comma_app_state::IncomingRequestRow]) { m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, incoming_requests: Some(rows) }))) }
+  let set = fn(k : String, v : String) { m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(k, v)))) }
+  load([row("a")])
+  load([row("a"), row("b")])
+  let mut arrived : Array[comma_app_state::RequestArrival] = []
+  for e in fx {
+    match e {
+      comma_app_state::Effect::RequestsArrived(a) => arrived = a
+      _ => ()
+    }
+  }
+  debug_assert(arrived.length() == 1, "arrived with both on")
+  set("systemNotifications", "false")
+  set("requestSound", "false")
+  let (b1, s1) = request_delivery(arrived, m, front=false, refused=false, os=DesktopOs::Windows)
+  debug_assert(b1.length() == 0 && !s1, "turned off before the host: no banner, no sound")
+  set("systemNotifications", "true")
+  set("requestSound", "true")
+  let (b2, s2) = request_delivery(arrived, m, front=false, refused=false, os=DesktopOs::Windows)
+  debug_assert(b2.length() == 1 && s2, "turned on before the host: the banner and the sound")
+}

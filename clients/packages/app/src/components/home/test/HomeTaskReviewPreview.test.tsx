@@ -13,7 +13,6 @@ import type { TaskViewModel } from "../../tasks/useWorkspaceTasks";
 import { HomeFirstPrinciples } from "../HomeFirstPrinciples";
 import type { HomeReviewItem } from "../homeReviewModels";
 import { HomeTaskReviewPreview } from "../HomeTaskReviewPreview";
-import { clearSnoozedReviewItems } from "../reviewSnooze";
 
 let restoreClock: (() => void) | undefined;
 
@@ -22,12 +21,10 @@ beforeEach(() => {
     createVirtualUiClock({ start: Date.UTC(2026, 11, 2, 9, 0, 0) })
   );
   localStorage.clear();
-  clearSnoozedReviewItems();
   initializeCommaI18n(["en"]);
 });
 
 afterEach(() => {
-  clearSnoozedReviewItems();
   localStorage.clear();
   restoreClock?.();
   restoreClock = undefined;

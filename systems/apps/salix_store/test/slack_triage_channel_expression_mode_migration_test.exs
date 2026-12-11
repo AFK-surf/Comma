@@ -12,11 +12,11 @@ defmodule SalixStore.SlackTriageChannelExpressionModeMigrationTest do
 
   setup do
     ensure_migration!()
-    Repo.query!("TRUNCATE slack_triage_channels")
+    Repo.query!("DELETE FROM slack_triage_channels")
 
     on_exit(fn ->
       ensure_migration!()
-      Repo.query!("TRUNCATE slack_triage_channels")
+      Repo.query!("DELETE FROM slack_triage_channels")
     end)
 
     :ok

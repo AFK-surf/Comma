@@ -103,36 +103,6 @@
   }
 }
 
-.comma-recommendations-later {
-  display: flex;
-  flex-direction: column;
-  gap: var(--spacing-sm);
-  padding-top: var(--spacing-xs);
-}
-
-.comma-recommendations-later-toggle {
-  display: inline-flex;
-  width: fit-content;
-  align-items: center;
-  gap: var(--spacing-xs);
-  padding: var(--spacing-xs) var(--spacing-md);
-  border: 0;
-  border-radius: var(--radius-md);
-  background: transparent;
-  color: var(--color-text-tertiary);
-  font-size: var(--text-xs);
-  font-weight: var(--font-weight-medium);
-  line-height: var(--text-xs--line-height);
-  cursor: pointer;
-}
-
-.comma-recommendations-later-toggle:hover,
-.comma-recommendations-later-toggle:focus-visible {
-  background: var(--color-bg-secondary-hover);
-  color: var(--color-text-primary);
-  outline: none;
-}
-
 /* ==========================================================================
    Home Review Queue (Master-Detail synchronized review stream)
    ========================================================================== */
@@ -388,48 +358,6 @@
   background: var(--color-bg-secondary-hover);
   color: var(--color-text-primary);
   outline: none;
-}
-
-.comma-review-snoozed-list {
-  display: flex;
-  flex-direction: column;
-  gap: var(--spacing-xs);
-  margin: var(--spacing-sm) 0 0;
-  padding: 0 var(--spacing-xxs);
-  list-style: none;
-}
-
-.comma-review-snoozed-row {
-  display: flex;
-  align-items: center;
-  gap: var(--spacing-sm);
-  padding: var(--spacing-sm) var(--spacing-md);
-  border: var(--border-width-0-5) solid var(--color-border-primary);
-  border-radius: var(--radius-md);
-  background: var(--color-bg-popup-secondary);
-}
-
-.comma-review-snoozed-copy {
-  display: flex;
-  min-width: 0;
-  flex: 1;
-  flex-direction: column;
-  gap: 2px;
-}
-
-.comma-review-snoozed-title {
-  overflow: hidden;
-  color: var(--color-text-secondary);
-  font-size: var(--text-xs);
-  font-weight: var(--font-weight-medium);
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.comma-review-snoozed-time {
-  color: var(--color-text-quaternary);
-  font-size: var(--text-xs);
-  font-variant-numeric: tabular-nums;
 }
 
 .comma-review-restore-button {
@@ -984,12 +912,6 @@
   gap: var(--spacing-xs);
 }
 
-.comma-review-snooze-preset-time {
-  color: var(--color-text-quaternary);
-  font-size: var(--text-xs);
-  font-variant-numeric: tabular-nums;
-}
-
 /* ==========================================================================
    First-Principles Home Redesign (Two-Hemisphere Executive Desk:
    Always-On Proactive Router Chat + Trailing Decision Deck rail
@@ -1315,7 +1237,6 @@
 
 :is(
   .comma-fp-stack,
-  .comma-fp-snoozed-tray,
   .comma-fp-deck-empty-card,
   .comma-fp-deck-bar,
   .comma-fp-settled-banner
@@ -1326,7 +1247,6 @@
 .comma-fp-deck-sheet-modal[data-exiting]
   :is(
     .comma-fp-stack,
-    .comma-fp-snoozed-tray,
     .comma-fp-deck-empty-card,
     .comma-fp-deck-bar,
     .comma-fp-settled-banner
@@ -1468,6 +1388,7 @@
   --fp-daily-glyph: var(--spacing-xl);
   --fp-daily-gap: 10px;
   --fp-daily-bleed: var(--spacing-lg);
+  --fp-daily-action-hover-bg: var(--color-sidebar-bg-item);
   display: flex;
   width: 100%;
   flex: 1 1 0;
@@ -1539,6 +1460,7 @@
    sides, so the glyphs and trailing time stay aligned with the column's own
    edges while keeping rounded corners and generous inner padding. */
 .comma-fp-daily-row {
+  --comma-face-ring: var(--color-main-panel-bg);
   display: flex;
   width: calc(100% + var(--fp-daily-bleed) * 2);
   align-items: flex-start;
@@ -1568,6 +1490,7 @@
 
 @media (hover: hover) and (pointer: fine) {
   .comma-fp-daily-row:hover:not(:disabled) {
+    --comma-face-ring: var(--color-bg-secondary-hover);
     background: var(--color-bg-secondary-hover);
   }
 }
@@ -1581,30 +1504,74 @@
   position: relative;
 }
 
+:where(.dark, [data-theme="Dark mode"]) .comma-fp-daily {
+  --fp-daily-action-hover-bg: var(--color-bg-quaternary-hover);
+}
+
+/* Reserve room on the title's first line at rest so revealing the 20px trigger
+   never shifts truncated copy or squeezes the second-line collaborator meta. */
+.comma-fp-daily-row--has-actions .comma-fp-daily-row-title {
+  padding-inline-end: calc(var(--spacing-2xl) + var(--spacing-sm));
+}
+
+/* Aligned with the title's first line (top padding --spacing-md, 20px line box)
+   to match the leading glyph and TaskArchiveMenu overlays. */
 .comma-fp-daily-row-actions {
   position: absolute;
-  top: 50%;
+  top: var(--spacing-md);
   right: 0;
   display: flex;
   align-items: center;
   opacity: 0;
   pointer-events: none;
-  transform: translateY(-50%);
   transition: opacity var(--motion-duration-feedback-in) ease;
 }
 
-.comma-fp-daily-row-shell:focus-within .comma-fp-daily-row-actions,
+/* Compact 20px icon trigger matching TaskArchiveMenu / InboxGroup. Reveal and
+   focus ring follow React Aria keyboard modality (data-focus-visible) so closing
+   a pointer-opened menu does not leave the button stuck visible. */
+.comma-fp-daily-row-action-btn {
+  position: relative;
+  display: inline-flex;
+  width: var(--spacing-2xl);
+  height: var(--spacing-2xl);
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  padding: var(--spacing-xxs);
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--color-sidebar-icon-primary);
+  cursor: pointer;
+  outline: none;
+  transition:
+    background-color var(--motion-duration-feedback-in) ease,
+    color var(--motion-duration-feedback-in) ease;
+}
+
+.comma-fp-daily-row-action-btn[data-focus-visible] {
+  box-shadow: var(--shadow-focus-gray);
+}
+
+.comma-fp-daily-row-action-btn[data-pressed],
+.comma-fp-daily-row-shell[data-menu-open="true"] .comma-fp-daily-row-action-btn {
+  background: var(--fp-daily-action-hover-bg);
+  color: var(--color-fg-secondary);
+}
+
+.comma-fp-daily-row-shell:has(
+    > .comma-fp-daily-row:focus-visible,
+    .comma-fp-daily-row-action-btn[data-focus-visible]
+  )
+  .comma-fp-daily-row-actions,
 .comma-fp-daily-row-shell[data-menu-open="true"] .comma-fp-daily-row-actions {
   opacity: 1;
   pointer-events: auto;
 }
 
-.comma-fp-daily-row-shell:focus-within .comma-fp-daily-row--has-actions,
 .comma-fp-daily-row-shell[data-menu-open="true"] .comma-fp-daily-row--has-actions {
-  padding-inline-end: calc(var(--fp-daily-bleed) + var(--spacing-4xl));
-}
-
-.comma-fp-daily-row-shell[data-menu-open="true"] .comma-fp-daily-row--has-actions {
+  --comma-face-ring: var(--color-bg-secondary-hover);
   background: var(--color-bg-secondary-hover);
 }
 
@@ -1615,19 +1582,26 @@
   }
 
   .comma-fp-daily-row-shell:hover .comma-fp-daily-row--has-actions {
+    --comma-face-ring: var(--color-bg-secondary-hover);
     background: var(--color-bg-secondary-hover);
-    padding-inline-end: calc(var(--fp-daily-bleed) + var(--spacing-4xl));
+  }
+
+  .comma-fp-daily-row-action-btn:hover {
+    background: var(--fp-daily-action-hover-bg);
+    color: var(--color-fg-secondary);
   }
 }
 
-@media (hover: none) {
+@media (hover: none), (pointer: coarse) {
   .comma-fp-daily-row-actions {
     opacity: 1;
     pointer-events: auto;
   }
 
-  .comma-fp-daily-row--has-actions {
-    padding-inline-end: calc(var(--fp-daily-bleed) + var(--spacing-4xl));
+  .comma-fp-daily-row-action-btn::after {
+    position: absolute;
+    inset: calc(-1 * var(--spacing-xs));
+    content: "";
   }
 }
 
@@ -1685,6 +1659,24 @@
   line-height: var(--text-xs--line-height);
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.comma-fp-daily-collab-meta {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: var(--spacing-xs);
+}
+
+.comma-fp-daily-collab-avatars {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+}
+
+.comma-fp-daily-collab-meta > .comma-fp-daily-row-meta {
+  min-width: 0;
+  flex: 1;
 }
 
 /* A meeting's time closes its row on the title's line, in figures that keep
@@ -1981,31 +1973,6 @@
   color: var(--color-text-quaternary);
 }
 
-.comma-fp-later-link {
-  display: inline-flex;
-  height: var(--spacing-3xl);
-  align-items: center;
-  gap: var(--spacing-xs);
-  padding: 0 var(--spacing-xs);
-  border: 0;
-  border-radius: var(--radius-sm);
-  background: transparent;
-  color: var(--color-text-tertiary);
-  font-size: var(--text-xs);
-  font-weight: var(--font-weight-medium);
-  white-space: nowrap;
-  cursor: pointer;
-  transform: scale(1);
-  transition:
-    color 150ms ease,
-    transform 160ms var(--comma-ease-out);
-}
-
-.comma-fp-later-link:active {
-  transform: scale(0.97);
-  transition-duration: 90ms;
-}
-
 /* Beside the title row, centred on it: a 24px hit area around a 14px glyph
    (5px each side), overhanging the 20px row by 2px top and bottom. */
 .comma-fp-refresh-btn {
@@ -2062,17 +2029,7 @@
   opacity: 0.5;
 }
 
-@media (hover: hover) and (pointer: fine) {
-  .comma-fp-later-link:hover {
-    color: var(--color-text-primary);
-  }
-}
-
-.comma-fp-later-link[data-active="true"] {
-  color: var(--color-text-primary);
-}
-
-/* The stage: the card stack, the snoozed list or the empty note, filling
+/* The stage: the card stack or the empty note, filling
    the window between its header and its foot row. */
 .comma-fp-deck-stage {
   position: relative;
@@ -2087,75 +2044,6 @@
 .comma-fp-deck-stage > .comma-fp-deck-empty-card {
   width: 100%;
   min-height: 280px;
-}
-
-.comma-fp-snoozed-tray {
-  display: flex;
-  min-height: 0;
-  max-height: min(78dvh, 720px);
-  flex-direction: column;
-  gap: var(--spacing-xs);
-  margin-top: var(--spacing-4xl);
-  padding: var(--spacing-xl) var(--spacing-xl) var(--spacing-md) var(--spacing-lg);
-  border-radius: var(--radius-2xl);
-  background: var(--fp-card-bg);
-  box-shadow:
-    var(--fp-card-sheen),
-    0 0 0 0.5px var(--fp-card-ring),
-    var(--shadow-3xl);
-  transform-origin: bottom center;
-  opacity: 1;
-  transform: translateY(0) scale(1);
-  transition:
-    transform var(--motion-duration-spatial-move)
-      var(--motion-easing-surface-smooth-out),
-    opacity var(--motion-duration-feedback-out) var(--motion-easing-surface-smooth-out);
-
-  @starting-style {
-    opacity: 0;
-    transform: translateY(var(--motion-distance-reveal-item))
-      scale(var(--motion-scale-pressed));
-  }
-}
-
-/* Inside the tray, snoozed items are hairline-divided rows, not boxes in a
-   box. */
-.comma-fp-snoozed-tray .comma-review-snoozed-list {
-  gap: 0;
-  margin: 0;
-  padding: 0;
-}
-
-.comma-fp-snoozed-tray .comma-review-snoozed-row {
-  padding: var(--spacing-sm) 0;
-  border: 0;
-  border-radius: 0;
-  background: transparent;
-}
-
-.comma-fp-snoozed-tray .comma-review-snoozed-row + .comma-review-snoozed-row {
-  border-top: var(--border-width-0-5) solid var(--color-border-secondary);
-}
-
-.comma-fp-snoozed-scroll {
-  min-height: 0;
-  flex: 0 1 auto;
-}
-
-.comma-fp-snoozed-tray-head {
-  display: flex;
-  align-items: center;
-  gap: var(--spacing-xs);
-  padding-bottom: var(--spacing-xs);
-}
-
-.comma-fp-snoozed-tray-title {
-  flex: 1;
-  min-width: 0;
-  color: var(--color-text-primary);
-  font-size: var(--text-sm);
-  font-weight: var(--font-weight-medium);
-  line-height: var(--text-sm--line-height);
 }
 
 /* The note of what was just settled: a small floating toast pill above
@@ -3661,44 +3549,6 @@ ol.comma-fp-prose-list {
   text-wrap: pretty;
 }
 
-/* Inline Original / Hide pill right at the end of the summary sentence. */
-.comma-fp-brief-original-inline {
-  display: inline-flex;
-  height: var(--text-sm--line-height);
-  align-items: center;
-  margin-inline-start: var(--spacing-sm);
-  padding: 0 var(--spacing-sm);
-  border: 0;
-  border-radius: var(--radius-sm);
-  background: transparent;
-  box-shadow: inset 0 0 0 0.5px var(--color-border-primary);
-  color: var(--color-text-tertiary);
-  font-family: inherit;
-  font-size: var(--text-xs);
-  font-weight: var(--font-weight-medium);
-  line-height: 1;
-  vertical-align: top;
-  white-space: nowrap;
-  cursor: pointer;
-  transition:
-    background-color var(--motion-duration-state-change) ease,
-    box-shadow var(--motion-duration-state-change) ease,
-    color var(--motion-duration-state-change) ease;
-}
-
-.comma-fp-brief-original-inline:hover,
-.comma-fp-brief-original-inline[data-expanded="true"] {
-  background: var(--color-bg-secondary-hover);
-  color: var(--color-text-primary);
-}
-
-.comma-fp-brief-original-inline:focus-visible {
-  outline: none;
-  box-shadow:
-    inset 0 0 0 0.5px var(--color-border-primary),
-    var(--shadow-focus-gray-shadow-xs);
-}
-
 .comma-fp-brief-original-expanded {
   display: flex;
   flex-direction: column;
@@ -3883,7 +3733,6 @@ ol.comma-fp-prose-list {
 }
 
 :where(.comma-fp-desk, .comma-fp-deck-sheet) .comma-review-undo-button,
-:where(.comma-fp-desk, .comma-fp-deck-sheet) .comma-fp-later-link,
 :where(.comma-fp-desk, .comma-fp-deck-sheet) .comma-proactive-anchor-chip {
   transition:
     transform 150ms var(--comma-ease-out),
@@ -3896,14 +3745,12 @@ ol.comma-fp-prose-list {
   .comma-fp-quiet-primary-btn:active:not(:disabled),
 :where(.comma-fp-desk, .comma-fp-deck-sheet) .comma-fp-deck-action:active,
 :where(.comma-fp-desk, .comma-fp-deck-sheet) .comma-review-undo-button:active,
-:where(.comma-fp-desk, .comma-fp-deck-sheet) .comma-fp-later-link:active,
 :where(.comma-fp-desk, .comma-fp-deck-sheet) .comma-proactive-anchor-chip:active {
   transform: scale(var(--motion-scale-pressed));
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .comma-fp-settled-banner,
-  .comma-fp-snoozed-tray {
+  .comma-fp-settled-banner {
     transform: none;
     transition: opacity 150ms ease;
 
@@ -3928,7 +3775,6 @@ ol.comma-fp-prose-list {
   :where(.comma-fp-desk, .comma-fp-deck-sheet) .comma-fp-quiet-primary-btn:active,
   :where(.comma-fp-desk, .comma-fp-deck-sheet) .comma-fp-deck-action:active,
   :where(.comma-fp-desk, .comma-fp-deck-sheet) .comma-review-undo-button:active,
-  :where(.comma-fp-desk, .comma-fp-deck-sheet) .comma-fp-later-link:active,
   :where(.comma-fp-desk, .comma-fp-deck-sheet) .comma-proactive-anchor-chip:active,
   .comma-fp-refresh-btn:active,
   .comma-fp-deck-pill:active,

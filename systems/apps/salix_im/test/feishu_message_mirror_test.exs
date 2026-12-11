@@ -71,9 +71,25 @@ defmodule SalixIM.FeishuMessageMirrorTest do
   end
 
   setup do
-    Repo.query!("TRUNCATE feishu_mirror_containers")
+    Repo.query!("DELETE FROM feishu_mirror_containers")
+    SystemsRuntime.Test.put_env(:salix_store, :s3_backend, SalixStore.S3.Fake)
 
-    :ok
+    if SystemsRuntime.Proc.whereis(SalixStore.S3.Fake),
+      do: SalixStore.S3.Fake.reset(),
+      else: start_supervised!(SalixStore.S3.Fake)
+
+    tenant_id = SalixStore.Ids.new_tenant_id()
+    group_id = SalixStore.Ids.new_group_id(tenant_id)
+
+    {:ok, _} =
+      SalixStore.CasRecord.create(SalixStore.Keys.ctl_group(group_id), %{
+        "group_id" => group_id,
+        "tenant_id" => tenant_id,
+        "name" => "Feishu Mirror Swarm",
+        "router_conversation_id" => "cnv1_router_" <> group_id
+      })
+
+    {:ok, connect: Map.put(@connect, "group_id", group_id)}
   end
 
   describe "Row" do
@@ -120,7 +136,9 @@ defmodule SalixIM.FeishuMessageMirrorTest do
   end
 
   describe "Backfill" do
-    test "walks chats and their threads newest first and commits only landed pages" do
+    test "walks chats and their threads newest first and commits only landed pages", %{
+      connect: connect
+    } do
       {:ok, _} = Writer.start()
 
       {:ok, _} =
@@ -142,10 +160,10 @@ defmodule SalixIM.FeishuMessageMirrorTest do
           }
         })
 
-      assert {:ok, :more} = Backfill.run_pass(@connect, reader: Reader, writer: Writer)
+      assert {:ok, :more} = Backfill.run_pass(connect, reader: Reader, writer: Writer)
       assert {:ok, {:incomplete, nil}} = FeishuMirrorBackfillLedger.coverage(@scope, nil, 0)
 
-      assert {:ok, :idle} = Backfill.run_pass(@connect, reader: Reader, writer: Writer)
+      assert {:ok, :idle} = Backfill.run_pass(connect, reader: Reader, writer: Writer)
       assert {:ok, :complete} = FeishuMirrorBackfillLedger.coverage(@scope, "oc_chat", 0)
 
       assert Enum.map(Writer.rows(), & &1["message_id"]) == ~w(om_2 om_1 om_r om_0)

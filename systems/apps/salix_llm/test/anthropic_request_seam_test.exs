@@ -66,7 +66,11 @@ defmodule SalixLlm.AnthropicRequestSeamTest do
 
     bandit =
       start_supervised!(
-        {Bandit, plug: {MockServer, server}, port: 0, startup_log: false},
+        {Bandit,
+         plug: {MockServer, server},
+         port: 0,
+         startup_log: false,
+         thousand_island_options: [num_acceptors: 2]},
         id: :anthropic_request_seam_server
       )
 

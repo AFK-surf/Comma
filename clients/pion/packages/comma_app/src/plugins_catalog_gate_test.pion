@@ -193,7 +193,7 @@ test "Plugins P1-059: Add in a category shown whole leaves it whole, the rest of
     debug_assert(t.query(view::Role::Button, label=msg("plugins_show_all_category", args=[("category", "Aa")])) is None, "\{when}: no Show all")
   }
   t.run_for(100.0)
-  debug_assert(fx.contains(comma_app_state::Effect::SetPlugin("a5", true)), "asked of the host")
+  debug_assert(fx.contains(comma_app_state::Effect::InstallPlugin("a5", "plugins", "")), "asked of the host")
   holds("pressed", true)
   pcg_fed(m, pcg_catalog(), acting=[("a5", comma_app_state::PluginActivity::PluginInstalling)])
   t.run_for(200.0)
@@ -278,10 +278,10 @@ test "Plugins P1-249: Add waits on its row, disabled with the loader turning, th
     }
     None => debug_assert(false, "the row keeps its Add")
   }
-  let _ = m.dispatch(comma_app_state::AppAction::SetPlugin("a1", true))
+  let _ = m.dispatch(comma_app_state::AppAction::SetPlugin("a1", true, ""))
   let mut asks = 0
   for e in fx {
-    if e == comma_app_state::Effect::SetPlugin("a1", true) {
+    if e == comma_app_state::Effect::InstallPlugin("a1", "plugins", "") {
       asks += 1
     }
   }
@@ -295,7 +295,7 @@ test "Plugins P1-249: Add waits on its row, disabled with the loader turning, th
   t.run_shown(300.0)
   t.click(view::Role::Button, label=msg("plugins_uninstall"))
   t.run_shown(100.0)
-  debug_assert(fx.contains(comma_app_state::Effect::SetPlugin("in1", false)) && t.query(view::Role::Button, label=msg("plugins_try_in_chat")) is Some(_), "asked, and still installed")
+  debug_assert(fx.contains(comma_app_state::Effect::UninstallPlugin("in1", "")) && t.query(view::Role::Button, label=msg("plugins_try_in_chat")) is Some(_), "asked, and still installed")
   pcg_fed(m, pcg_catalog(added=["a1"]), acting=[("in1", comma_app_state::PluginActivity::PluginUninstalling)])
   t.run_shown(200.0)
   let un = t.get(view::Role::Button, label=msg("plugins_uninstall"))
@@ -324,7 +324,7 @@ test "Plugins P1-246: an install waiting on the browser stays in its category, i
     }
     None => debug_assert(false, "its Add")
   }
-  debug_assert(fx.contains(comma_app_state::Effect::SetPlugin("a1", true)), "asked again")
+  debug_assert(fx.contains(comma_app_state::Effect::InstallPlugin("a1", "plugins", "")), "asked again")
   pcg_fed(m, pcg_catalog(added=["a1"]))
   t.run_for(300.0)
   debug_assert(pcg_rect(t, "a1").2 < 200.0 && !shows(t, msg("plugins_personal_source_needs_authorization")), "a card, nothing waited on")

@@ -142,8 +142,10 @@ import {
 import {
   appRendererUrl,
   registerAppProtocol,
+  registerPreviewRendererProtocol,
   registerPrivilegedSchemes,
 } from "./protocol";
+import { ProactivePreviewWindow } from "./proactivity/preview-window";
 import {
   allowedRendererOrigins,
   installSessionSecurity,
@@ -170,7 +172,7 @@ import { coreAppUpdates, velopackUpdateFeed } from "./updates";
 import {
   createMainWindowOptions,
   createOnboardingWindowOptions,
-  createRuntimeWorkbenchWindowOptions,
+  createProactivePreviewWindowOptions,
   mainWindowMaterial,
 } from "./window-options";
 import {
@@ -255,6 +257,7 @@ let activeMainClock: MainClock = e2eHooks.testClock
   : realMainClock;
 const mainClock: MainClock = {
   now: () => activeMainClock.now(),
+  monotonicNowMs: () => activeMainClock.monotonicNowMs?.() ?? activeMainClock.now(),
   setTimer: (ms, run) => activeMainClock.setTimer(ms, run),
 };
 // Labels Main's own Tasks (Quick Chat's) in Main's language until a window does.
@@ -352,7 +355,6 @@ let primaryWindowLaunch:
       maximized: boolean;
     }
   | undefined;
-let runtimeWorkbenchWindow: BrowserWindow | undefined;
 let meetingRecorderWindow: MeetingRecorderWindow | undefined;
 /** The client core's meeting recorder as it last said it. */
 let meetingRecorderState: MeetingRecorderValue | undefined;
@@ -364,10 +366,6 @@ let statusTrayVisibleRequested = false;
 const mainWindowIdentity = {
   id: "win_main",
   role: "main-window",
-} as const;
-const runtimeWorkbenchIdentity = {
-  id: "dev_workbench",
-  role: "dev-workbench",
 } as const;
 const onboardingWindowIdentity = {
   id: "win_onboarding",
@@ -1123,55 +1121,6 @@ async function createWindow({
   return mainWindow;
 }
 
-async function createRuntimeWorkbenchWindow({
-  surfaces,
-  webContentsRegistry,
-}: {
-  surfaces: NativeSurfaceService;
-  webContentsRegistry: WebContentsRegistry;
-}) {
-  const route = "/dev/workbench";
-  const rendererURL = e2eHooks.rendererUrl ?? appRendererUrl();
-  const workbenchWindow = new BrowserWindow(
-    createRuntimeWorkbenchWindowOptions({
-      iconPath: resolveWindowIconPath(),
-      preloadPath: join(__dirname, "preload.js"),
-      productName: releaseConfig.productName,
-      windowId: runtimeWorkbenchIdentity.id,
-      windowRole: runtimeWorkbenchIdentity.role,
-    })
-  );
-  runtimeWorkbenchWindow = workbenchWindow;
-  keepFullScreenInStep(workbenchWindow);
-  workbenchWindow.on("closed", () => {
-    if (runtimeWorkbenchWindow === workbenchWindow) {
-      runtimeWorkbenchWindow = undefined;
-    }
-  });
-
-  await configureManagedWindow({
-    browserWindow: workbenchWindow,
-    failureLabel: "runtime workbench window",
-    id: runtimeWorkbenchIdentity.id,
-    installWindowSecurity: () =>
-      installWindowSecurity({
-        handleAppLink: handleMiniAppRunUrl,
-        allowedNavigationOrigins: allowedRendererOrigins(forgeRendererURL()),
-        logger: log,
-        webContents: workbenchWindow.webContents,
-      }),
-    loadUrl: withHashRoute(rendererURL, route),
-    logger: log,
-    route,
-    role: runtimeWorkbenchIdentity.role,
-    showInactiveOnReady: showTestWindowsInactive,
-    surfaces,
-    webContentsRegistry,
-  });
-
-  return workbenchWindow;
-}
-
 // The first-launch onboarding, presented by the main window's renderer as one
 // full-screen window over the display that holds the main window.
 // One per start of Main's services: a reset ends it with its window and starts another.
@@ -1355,6 +1304,76 @@ function requireLegacyMainWindowSender(
     log.warn("Legacy IPC sender rejected.", { caller, channel });
     throw new Error("Legacy IPC sender is not allowed.");
   }
+}
+
+const proactivePreviewIdentity = {
+  id: "win_proactive_preview",
+  role: "proactive-preview-window",
+} as const;
+const proactivePreviewRoute = "/proactive-preview";
+
+/**
+ * The memory-only preview of a silent PRD (proactivity/preview-window.ts): its own in-memory partition, serving the
+ * renderer's assets only, a network that reaches nothing but the renderer, and the native bridge for its draft.
+ */
+function createProactivePreviewWindow(onClosed: () => void) {
+  const devServerUrl = forgeRendererURL();
+  const loadUrl = withHashRoute(
+    e2eHooks.rendererUrl ?? appRendererUrl(),
+    proactivePreviewRoute
+  );
+  const previewWindow = new ProactivePreviewWindow({
+    preloadPath: join(__dirname, "preload.js"),
+    loadUrl,
+    allowedOrigins: allowedRendererOrigins(devServerUrl),
+    createWindow: (webPreferences) => {
+      // On the app's ground from the first frame, and with it when the theme changes.
+      const window = new BrowserWindow(
+        createProactivePreviewWindowOptions({
+          darkMode: opaqueWindowBackgrounds.darkMode,
+          webPreferences,
+        })
+      );
+      opaqueWindowBackgrounds.track(window);
+      return window;
+    },
+    sessionOf: (partition) => {
+      const previewSession = session.fromPartition(partition);
+      registerPreviewRendererProtocol(previewSession.protocol, devServerUrl);
+      return previewSession;
+    },
+    load: async (window) => {
+      const { surfaces, webContentsRegistry } = readyAppContext();
+      await configureManagedWindow({
+        browserWindow: window,
+        id: proactivePreviewIdentity.id,
+        role: proactivePreviewIdentity.role,
+        route: proactivePreviewRoute,
+        loadUrl,
+        failureLabel: "proactive preview",
+        logger: log,
+        installWindowSecurity: () =>
+          installWindowSecurity({
+            handleAppLink: () => false,
+            allowedNavigationOrigins: allowedRendererOrigins(devServerUrl),
+            logger: log,
+            webContents: window.webContents,
+          }),
+        surfaces,
+        webContentsRegistry,
+      });
+    },
+    onClosed,
+    onRefused: () => log.info("The draft preview refused a request off the app."),
+  });
+  return {
+    open: () => {
+      void previewWindow.open().catch((error: unknown) => {
+        log.warn(`The draft preview could not open: ${String(error)}`);
+      });
+    },
+    close: () => previewWindow.close(),
+  };
 }
 
 function registerNativeEventSources() {
@@ -1683,6 +1702,8 @@ async function createElectronMainContext() {
     coreTestClock: e2eHooks.testClock,
     clock: mainClock,
     coreStationPeers: e2eHooks.stationPeers,
+    e2eProactivePreview: e2eHooks.proactivePreview,
+    e2eLocalRun: e2eHooks.localRun,
     coreMeshAddon: station.meshAddon,
     resetApp: () => void resetMain(),
     appUpdates: coreAppUpdates(
@@ -1941,6 +1962,41 @@ async function createElectronMainContext() {
               };
             },
             sampleThumbnail: () => proactivitySampleThumbnail(nativeImage),
+            proposals: {
+              // Rows whose focused window is unknown go to the main display's visible area.
+              fallbackRect: () => screen.getPrimaryDisplay().workArea,
+              chooseSavePath: async (suggestedFileName) => {
+                const ext = suggestedFileName.split(".").pop()?.toLowerCase() ?? "md";
+                const filters: Record<string, { name: string; extensions: string[] }> =
+                  {
+                    png: { name: "PNG Image", extensions: ["png"] },
+                    jpg: { name: "JPEG Image", extensions: ["jpg", "jpeg"] },
+                    webp: { name: "WebP Image", extensions: ["webp"] },
+                    html: { name: "HTML Document", extensions: ["html"] },
+                  };
+                const result = await dialog.showSaveDialog({
+                  defaultPath: join(app.getPath("documents"), suggestedFileName),
+                  filters: [filters[ext] ?? { name: "Markdown", extensions: ["md"] }],
+                  properties: ["createDirectory", "showOverwriteConfirmation"],
+                });
+                return result.canceled || !result.filePath ? null : result.filePath;
+              },
+              openExternal: (url) => shell.openExternal(url),
+              chooseDirectory: async () => {
+                const result = await dialog.showOpenDialog({
+                  properties: ["openDirectory", "createDirectory"],
+                });
+                return result.canceled ? null : (result.filePaths[0] ?? null);
+              },
+              createPreviewWindow: (onClosed) => createProactivePreviewWindow(onClosed),
+              // A Task an Apply made: its own page when the server named its group, else the Tasks list.
+              openTask: ({ workspaceId, groupId, conversationId }) =>
+                requestOpenMainAppRoute(
+                  groupId
+                    ? `/tasks/${[workspaceId, groupId, conversationId].map(encodeURIComponent).join("/")}`
+                    : "/tasks"
+                ),
+            },
           },
         }
       : {}),
@@ -2194,6 +2250,8 @@ async function startMainServices(kept?: NonNullable<typeof primaryWindowLaunch>)
   closingMainServices = false;
   appContext = await createElectronMainContext();
   registerNativeBridgeHandlersFromContext(appContext);
+  // An e2e of the draft preview: the real window, on the e2e's preview (e2e-hooks.ts; never in a release).
+  if (e2eHooks.proactivePreview) createProactivePreviewWindow(() => undefined).open();
   const recorderWindow = ensureMeetingRecorderWindow();
   if (meetingRecorderState) recorderWindow.update(meetingRecorderState);
   // Establish consent baseline only after the generated gateway and window
@@ -2233,13 +2291,6 @@ async function startMainServices(kept?: NonNullable<typeof primaryWindowLaunch>)
       });
     }
     await openMainApp();
-  }
-  const devServerUrl = forgeRendererURL();
-  if (devServerUrl && !e2eHooks.devRendererUrl) {
-    await createRuntimeWorkbenchWindow({
-      surfaces: appContext.surfaces,
-      webContentsRegistry: appContext.webContentsRegistry,
-    });
   }
   enableStatusTrayInteractions();
 }
@@ -2428,7 +2479,6 @@ async function stopMainServices({
       primaryWindow = undefined;
       primaryWindowLaunch = undefined;
     }
-    runtimeWorkbenchWindow = undefined;
     pendingBillingReturn = undefined;
     pendingChannelReturn = undefined;
   }

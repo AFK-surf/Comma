@@ -1,0 +1,73 @@
+// Settings › Keyboard shortcuts through the window's own key handler (SettingsShortcut.tsx `handleKeyDown`): while a
+// shortcut is recorded, Backspace or Delete alone clears it and ends the recording, the recorder taking the key; with a
+// modifier it is no chord and nothing changes; a digit ends a chord; Tab, with any modifier, is left to the focus. With
+// nothing recorded both are left to the page.
+
+import "comma_app_state"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+fn recorder_window(r : Run, at : Array[view::View]) -> ui::Tester {
+  ui::Tester::tree(fn(root : view::View) {
+    at.push(root)
+    render_app(root, r.b)
+    install_keys(root, r.b)
+  }, w=1440.0, h=900.0, theme=comma_ui::ui_theme, platform=0)
+}
+
+fn record_open_comma(r : Run) -> Unit {
+  r.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Dialog(comma_app_state::SettingsDialog::Recording("open_comma"))))
+}
+
+fn open_comma_keys(m : comma_app_state::AppModel) -> String {
+  m.pref(comma_app_state::open_comma_pref, comma_app_state::open_comma_default)
+}
+
+fn still_recording(m : comma_app_state::AppModel) -> Bool {
+  signals::untracked(fn() { m.settings_dialog.get() }) == comma_app_state::SettingsDialog::Recording("open_comma")
+}
+
+test "Shortcut recorder: the window's Backspace and Delete alone clear Open Comma and end its recording" {
+  for code in [ui::key_code_backspace, ui::key_code_delete] {
+    let r = signed_in()
+    let m = r.b.model
+    let at : Array[view::View] = []
+    let t = recorder_window(r, at)
+    r.b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::KeyboardShortcuts))
+    record_open_comma(r)
+    t.run_shown(200.0)
+    debug_assert(open_comma_keys(m) == comma_app_state::open_comma_default, "the default to start")
+    t.key(code, mods=0)
+    t.run_shown(100.0)
+    debug_assert(open_comma_keys(m) == "", "cleared by the window's key")
+    debug_assert(!still_recording(m), "the recording ended")
+    t.dispose()
+  }
+}
+
+test "Shortcut recorder: the recorder takes Backspace; with a modifier it clears nothing; a digit ends a chord; Tab is left" {
+  let r = signed_in()
+  let m = r.b.model
+  let at : Array[view::View] = []
+  let t = recorder_window(r, at)
+  r.b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::KeyboardShortcuts))
+  t.run_shown(200.0)
+  debug_assert(!handle_window_key(at[0], r.b, ui::key_code_backspace, 0), "nothing recorded: Backspace left to the page")
+  debug_assert(!handle_window_key(at[0], r.b, ui::key_code_delete, 0), "nothing recorded: Delete left to the page")
+  debug_assert(open_comma_keys(m) == comma_app_state::open_comma_default, "nothing recorded: kept")
+  record_open_comma(r)
+  for mods in [0, ui::mod_shift_key, ui::mod_ctrl, ui::mod_ctrl + ui::mod_shift_key] {
+    debug_assert(!handle_window_key(at[0], r.b, ui::key_tab, mods), "recording: Tab left to the focus, mods " + mods.to_string())
+  }
+  debug_assert(still_recording(m), "Tab: still recording")
+  debug_assert(handle_window_key(at[0], r.b, ui::key_code_backspace, ui::mod_ctrl), "recording: Ctrl+Backspace taken")
+  debug_assert(open_comma_keys(m) == comma_app_state::open_comma_default && still_recording(m), "Ctrl+Backspace: no chord, kept, still recording")
+  debug_assert(handle_window_key(at[0], r.b, 1000 + 57, ui::mod_ctrl + ui::mod_alt), "recording: Ctrl+Alt+9 taken")
+  debug_assert(open_comma_keys(m) != comma_app_state::open_comma_default && open_comma_keys(m).ends_with("9"), "Ctrl+Alt+9 recorded")
+  record_open_comma(r)
+  debug_assert(handle_window_key(at[0], r.b, ui::key_code_backspace, 0), "recording: Backspace taken")
+  debug_assert(open_comma_keys(m) == "" && !still_recording(m), "Backspace alone cleared it")
+  t.dispose()
+}

@@ -22,7 +22,8 @@ defmodule SalixIM.CxoTaskSearch do
   Message with no creation time is dropped.
 
   A Task of a `privacy` Group's chat (`Conversations.privacy_task?/1`), a
-  cross-Swarm ask's Task (`Conversations.cross_swarm_ask_task?/1`) or a
+  cross-Swarm ask's Task (`Conversations.cross_swarm_ask_task?/1`), a group
+  triage investigation's Task (`Conversations.group_triage_task?/1`) or a
   Collaborative Task is never returned. A Task made from a private chat (a
   Router `user_chat`, a `p2p` chat), or created from one, is returned only
   for a `team_workspace` target: Team Workspace Tasks are made that way. A
@@ -252,6 +253,7 @@ defmodule SalixIM.CxoTaskSearch do
          "agent_task" <- record["kind"] || record["conversation_kind"],
          false <- Conversations.privacy_task?(record),
          false <- Conversations.cross_swarm_ask_task?(record),
+         false <- Conversations.group_triage_task?(record),
          false <- Conversations.collaboration_task?(record) do
       {:ok, record}
     else

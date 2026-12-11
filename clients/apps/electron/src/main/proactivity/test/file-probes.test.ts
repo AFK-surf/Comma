@@ -1,6 +1,10 @@
 import { describe, expect, it } from "vitest";
 
-import { createThumbnailProbe, THUMBNAIL_MAX_SOURCE_BYTES } from "../file-probes";
+import {
+  createThumbnailProbe,
+  THUMBNAIL_MAX_SOURCE_BYTES,
+  thumbnailSourceBytes,
+} from "../file-probes";
 import { testClock } from "./fakes";
 
 function image(onPng: () => void) {
@@ -46,5 +50,16 @@ describe("createThumbnailProbe", () => {
     await clock.advanceTo(clock.now());
     for (const done of finish.splice(0)) done();
     expect(await third).toBe(Buffer.from("png").toString("base64"));
+  });
+});
+
+describe("thumbnailSourceBytes", () => {
+  it("never lets a thumbnail read an iCloud file whose content is not on this Mac", () => {
+    // Dataless: a size, and no disk blocks behind it.
+    expect(thumbnailSourceBytes({ size: 2_000_000, blocks: 0 })).toBeGreaterThan(
+      THUMBNAIL_MAX_SOURCE_BYTES
+    );
+    expect(thumbnailSourceBytes({ size: 2_000_000, blocks: 3_912 })).toBe(2_000_000);
+    expect(thumbnailSourceBytes({ size: 0n, blocks: 0n })).toBe(0);
   });
 });

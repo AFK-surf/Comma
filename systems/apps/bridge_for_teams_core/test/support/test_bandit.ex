@@ -17,7 +17,16 @@ defmodule BridgeForTeams.TestBandit do
     endpoint(pid)
   end
 
-  defp kernel_assigned_port(options), do: Keyword.put(options, :port, 0)
+  defp kernel_assigned_port(options) do
+    options
+    |> Keyword.put(:port, 0)
+    |> Keyword.put_new(:startup_log, false)
+    |> Keyword.update(
+      :thousand_island_options,
+      [num_acceptors: 2],
+      &Keyword.put_new(&1, :num_acceptors, 2)
+    )
+  end
 
   defp endpoint(pid) do
     {:ok, {_address, port}} = ThousandIsland.listener_info(pid)

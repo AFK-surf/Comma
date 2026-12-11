@@ -190,8 +190,9 @@ describe("native partner protocol generation", () => {
       // runs share one.
       const moduleCache = resolve(tmpdir(), "comma-swift-module-cache");
       mkdirSync(moduleCache, { recursive: true });
-      // Compiling the generated Swift takes 2-4 s; the binary depends only on
-      // the compiler and these two sources, so reuse it while they are unchanged.
+      // Compiling the generated Swift takes 8-20 s on CI's fresh macOS VMs; the
+      // binary depends only on the compiler and these two sources, so reuse it
+      // while they are unchanged.
       const key = createHash("sha256")
         .update(
           spawnSync("/usr/bin/swiftc", ["--version"], { encoding: "utf8" }).stdout
@@ -222,8 +223,7 @@ describe("native partner protocol generation", () => {
       const roundTrip = spawnSync(executable, [], { encoding: "utf8" });
       expect(roundTrip.status, roundTrip.stderr).toBe(0);
       expect(roundTrip.stdout).toContain("native partner Codable round-trip passed");
-    },
-    20_000
+    }
   );
 });
 

@@ -13,7 +13,7 @@ defmodule SalixWeb.Dashboard.DriveLiveTest do
   @endpoint SalixWeb.DashboardEndpoint
 
   setup do
-    SalixStore.Repo.query!("TRUNCATE drive_settings, drive_bindings")
+    SalixStore.Repo.query!("WITH _b AS (DELETE FROM drive_bindings) DELETE FROM drive_settings")
     {:ok, tenant} = Salix.Control.Tenants.create(%{"name" => "Drive"})
     tenant_id = tenant["tenant_id"]
     {:ok, group} = Salix.Control.Groups.create(%{"name" => "Drive group"}, tenant_id)

@@ -57,12 +57,33 @@ defmodule SalixMedia.HTTP do
   """
   @spec post(String.t(), map(), keyword()) :: {:ok, map()} | {:error, term()}
   def post(path, body, opts \\ []) do
+    max_bytes = opts[:max_response_bytes]
+
     case opts[:transport] do
       transport when is_function(transport, 2) ->
-        case transport.(path, json: body) do
-          {:ok, %{status: status, body: raw}} when status in 200..299 -> Jason.decode(raw)
-          {:ok, %{status: status, body: raw}} -> {:error, {:http, status, raw}}
-          {:error, reason} -> {:error, {:transport, reason}}
+        t_opts =
+          [json: body] ++ if(is_integer(max_bytes), do: [into: bounded_into(max_bytes)], else: [])
+
+        case transport.(path, t_opts) do
+          {:ok, %Req.Response{status: s} = resp} when s in 200..299 and is_integer(max_bytes) ->
+            if Req.Response.get_private(resp, :bounded_overflow, false),
+              do: {:error, :response_too_large},
+              else: Jason.decode(Req.Response.get_private(resp, :bounded_body, ""))
+
+          {:ok, %{status: s, body: raw}} when s in 200..299 ->
+            if is_integer(max_bytes) and is_binary(raw) and byte_size(raw) > max_bytes,
+              do: {:error, :response_too_large},
+              else: Jason.decode(raw)
+
+          {:ok, %{status: s, body: raw}} ->
+            {:error,
+             {:http, s, if(opts[:redact_logs] || is_integer(max_bytes), do: :redacted, else: raw)}}
+
+          {:error, reason} ->
+            {:error, {:transport, reason}}
+
+          {:error, reason, _partial_resp} ->
+            {:error, {:transport, reason}}
         end
 
       nil ->
@@ -72,30 +93,60 @@ defmodule SalixMedia.HTTP do
 
   defp post_http(path, body, opts) do
     provider = Keyword.get(opts, :provider) || provider_config(opts[:config] || [])
+    max_bytes = opts[:max_response_bytes]
+    redact? = opts[:redact_logs] == true or is_integer(max_bytes)
 
     with {:ok, url} <- request_url(path, provider) do
       headers =
-        [
-          {"content-type", "application/json"}
-        ] ++ auth_headers(provider, Keyword.get(opts, :auth, :bearer)) ++ extra_headers(provider)
+        [{"content-type", "application/json"}] ++
+          auth_headers(provider, Keyword.get(opts, :auth, :bearer)) ++ extra_headers(provider)
 
-      case Req.post(url,
-             json: body,
-             headers: headers,
-             receive_timeout: opts[:receive_timeout] || 120_000,
-             retry: :transient
-           ) do
-        {:ok, %{status: status, body: resp}} when status in 200..299 ->
-          {:ok, resp}
+      req_opts = [
+        json: body,
+        headers: headers,
+        receive_timeout: opts[:receive_timeout] || 120_000,
+        retry: Keyword.get(opts, :retry, :transient),
+        redirect: Keyword.get(opts, :redirect, true)
+      ]
+
+      req_opts =
+        if is_integer(max_bytes),
+          do: Keyword.merge(req_opts, decode_body: false, into: bounded_into(max_bytes)),
+          else: req_opts
+
+      case Req.post(url, req_opts) do
+        {:ok, %{status: status} = resp} when status in 200..299 ->
+          cond do
+            is_integer(max_bytes) and Req.Response.get_private(resp, :bounded_overflow, false) ->
+              {:error, :response_too_large}
+
+            is_integer(max_bytes) ->
+              Jason.decode(Req.Response.get_private(resp, :bounded_body, ""))
+
+            true ->
+              {:ok, resp.body}
+          end
 
         {:ok, %{status: status, body: resp}} ->
-          Logger.error("salix_media #{path} #{status}: #{inspect(resp)}")
-          {:error, {:http, status, resp}}
+          unless redact?, do: Logger.error("salix_media #{path} #{status}: #{inspect(resp)}")
+          {:error, {:http, status, if(redact?, do: :redacted, else: resp)}}
 
         {:error, reason} ->
-          Logger.error("salix_media #{path} transport error: #{inspect(reason)}")
+          unless redact?,
+            do: Logger.error("salix_media #{path} transport error: #{inspect(reason)}")
+
           {:error, {:transport, reason}}
       end
+    end
+  end
+
+  defp bounded_into(max_bytes) do
+    fn {:data, chunk}, {req, resp} ->
+      acc = Req.Response.get_private(resp, :bounded_body, "")
+
+      if byte_size(acc) + byte_size(chunk) > max_bytes,
+        do: {:halt, {req, Req.Response.put_private(resp, :bounded_overflow, true)}},
+        else: {:cont, {req, Req.Response.put_private(resp, :bounded_body, acc <> chunk)}}
     end
   end
 

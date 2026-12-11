@@ -40,7 +40,14 @@ defmodule CommaWeb.McpServersTest do
     previous = Enum.map(keys, fn {app, key} -> {app, key, SystemsRuntime.get_env(app, key)} end)
 
     bandit =
-      start_supervised!({Bandit, plug: Remote, port: 0, ip: {127, 0, 0, 1}, startup_log: false})
+      start_supervised!(
+        {Bandit,
+         plug: Remote,
+         port: 0,
+         ip: {127, 0, 0, 1},
+         startup_log: false,
+         thousand_island_options: [num_acceptors: 2]}
+      )
 
     {:ok, {_, port}} = ThousandIsland.listener_info(bandit)
     base = "http://127.0.0.1:#{port}"

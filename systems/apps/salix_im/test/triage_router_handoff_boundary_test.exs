@@ -559,7 +559,7 @@ defmodule SalixIM.TriageRouterHandoffBoundaryTest do
       {:salix_agent, :cmft_inbound_dispatcher, CmftAckDispatcher},
       {:salix_agent, :im_provider_mod, SalixIM.Provider},
       {:salix_im, :triage_delegation_mod, TargetAuthority},
-      {:salix_im, :slack_triage_clickhouse_reader_mod, FreshSlackMirrorReader}
+      {:salix_im, :slack_message_mirror_reader_mod, FreshSlackMirrorReader}
     ]
 
     previous =

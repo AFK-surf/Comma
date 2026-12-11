@@ -65,7 +65,6 @@ const turnSchema = lazySchema(() =>
     endedAt: nullable(z.number()),
   })
 );
-export type StationTurn = z.output<typeof turnSchema>;
 
 export const agentSchema = lazySchema(() =>
   z.object({

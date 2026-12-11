@@ -1,0 +1,36 @@
+// The store's word to the core: whether its cold read at start read it all, and whether a batch was kept.
+
+// (the reviewer's) Old: the core said its store whole from its making, before the host's cold read came (a native app
+// makes the core, then the net worker's `Kept` arrives). New: not whole till the read comes and says it read all.
+test "store: a start the store could not read whole is said so; a whole one is not; none yet is not" {
+  let h = FakeHost::new(test_host_info())
+  h.store.set(STORE_UNREAD_ENTRY, "1")
+  h.start()
+  debug_assert(!h.core.store_whole(), "not whole: said so")
+  let g = FakeHost::new(test_host_info())
+  debug_assert(!g.core.store_whole(), "the cold read not come yet: not whole")
+  g.start()
+  debug_assert(g.core.store_whole(), "an empty store read whole: whole")
+}
+
+test "store: a batch's answer is its own, taken once" {
+  let h = FakeHost::new(test_host_info())
+  h.start()
+  let a = h.core.keep_batch([StoreOp::Put("a", "1")])
+  flush(h)
+  h.store_fails = true
+  let b = h.core.keep_batch([StoreOp::Put("b", "1")])
+  flush(h)
+  debug_assert(h.core.take_kept(b) == Some(false) && h.store.get("b") is None, "b not kept: nothing of it written")
+  debug_assert(h.core.take_kept(a) == Some(true) && h.store.get("a") == Some("1"), "a kept, whatever b did")
+  debug_assert(h.core.take_kept(a) is None, "taken once: forgotten")
+  let _ = h.core.step(0L, Input::StoreKept(99, true))
+  debug_assert(h.core.take_kept(99) is None, "an answer to no batch asked is none")
+}
+
+// (the batches asked between steps go out with the next one: an answer to no batch, which the core leaves alone)
+fn flush(h : FakeHost) -> Unit {
+  h.inputs.push(Input::StoreKept(0, true))
+  h.pump()
+}
+

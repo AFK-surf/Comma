@@ -105,3 +105,26 @@ test "mesh exchange: an error frame, a stream that ends unanswered and a stream 
   }
   debug_assert(slots(z.fail(MeshError::new("unreachable", "late"))) == [], "done stays done")
 }
+
+test "mesh exchange: a stream hands on its head once and each piece as it comes, past any bound, and ends cleanly with its end" {
+  let x = Exchange::new(1L, MeshRequest::{ method: "GET", path: "/events", headers: [] }, Bytes::new(0), max_bytes=4, stream=true)
+  opened(x)
+  let _ = x.on(ExSlot::Write, ok())
+  let _ = x.on(ExSlot::Finish, ok())
+  debug_assert(slots(x.on(ExSlot::Read, read(reply(200, "event: a\n")))) == [ExSlot::Read], "read on")
+  match x.take() {
+    (Some((200, _)), pieces) => debug_assert(pieces.length() == 1 && pieces[0].to_string() == "event: a\n", "the frame's own bytes")
+    _ => abort("its head")
+  }
+  debug_assert(slots(x.on(ExSlot::Read, read("data: {}\n\n".to_bytes()))) == [ExSlot::Read], "past max_bytes, read on")
+  match x.take() {
+    (None, pieces) => debug_assert(pieces.length() == 1 && pieces[0].to_string() == "data: {}\n\n", "the head once, the piece")
+    _ => abort("no head again")
+  }
+  debug_assert(x.result is None, "open")
+  debug_assert(slots(x.on(ExSlot::Read, end())) == [], "ended by the station, finished: nothing to reset")
+  match x.result {
+    Some(Ok(r)) => debug_assert(r.status == 200 && r.body.length() == 0, "ended cleanly, nothing held")
+    _ => abort("ended")
+  }
+}

@@ -6,13 +6,26 @@ defmodule SalixMeet.FeishuProvider do
   bounded page (50 messages) and never falls back to group history.
   """
 
+  import SalixMeet.LarkSuiteDelivery,
+    only: [
+      generating_status_applicable?: 1,
+      requested_meet_url: 1,
+      message_urls: 1,
+      meet_urls: 1,
+      thread_id: 1,
+      artifact_ref: 1,
+      artifact_delivery_intent: 3,
+      validate_artifact_delivery_intent: 2,
+      delivery_checkpoint_status: 1
+    ]
+
+  require SalixMeet.Outcome
   alias SalixIM.Ports.FeishuDirectDelivery
   alias SalixIM.Provider.Feishu
   alias SalixIM.Provider.Feishu.Message, as: FeishuMessage
   alias SalixMeet.{LarkBot, MeetingState, OwnerAttributionSnapshot, Runtime, RuntimeEvents, Store}
   alias SalixStore.{Crypto, S3}
 
-  @meet_url ~r|https://meet\.google\.com/[a-z]{3}-[a-z]{4}-[a-z]{3}(?:\?[^\s<>]*)?|iu
   @join_intent ~r/(?:入会|加入会议|参加会议|进会|join(?:\s+(?:the\s+)?meeting)?)/iu
   @negated_join_intent ~r/(?:不要|别|请勿|不用)\s*(?:入会|加入会议|参加会议|进会)|(?:do\s+not|don['’]?t|never)\s+join(?:\s+(?:the\s+)?meeting)?/iu
   @default_caption_language "Chinese, Mandarin (Simplified)"
@@ -181,11 +194,6 @@ defmodule SalixMeet.FeishuProvider do
     end
   end
 
-  defp generating_status_applicable?(state) do
-    trim(state["status"]) == "done" and
-      OwnerAttributionSnapshot.complete?(OwnerAttributionSnapshot.current(state))
-  end
-
   @doc false
   def notify_status(meeting_id, state, event)
       when is_binary(meeting_id) and is_map(state) and is_map(event) do
@@ -284,19 +292,6 @@ defmodule SalixMeet.FeishuProvider do
     end
   end
 
-  defp requested_meet_url(params) do
-    case trim(params["meet_url"]) do
-      "" ->
-        {:ok, ""}
-
-      raw ->
-        case meet_urls(raw) do
-          [url] when url == raw -> {:ok, url}
-          _ -> {:error, :invalid_google_meet_url}
-        end
-    end
-  end
-
   defp resolve_thread_request(connect, message, text, ref) do
     case thread_id(message) do
       "" ->
@@ -323,20 +318,6 @@ defmodule SalixMeet.FeishuProvider do
     end
   end
 
-  defp message_urls(message) do
-    text_urls = meet_urls(trim(message["text"]))
-
-    link_urls =
-      message
-      |> Map.get("links", [])
-      |> List.wrap()
-      |> Enum.flat_map(&meet_urls(trim((&1 || %{})["url"])))
-
-    Enum.uniq(text_urls ++ link_urls)
-  end
-
-  defp meet_urls(text), do: Regex.scan(@meet_url, text) |> List.flatten() |> Enum.uniq()
-
   defp request(url, texts, ref) do
     %{
       "meet_url" => url,
@@ -358,9 +339,6 @@ defmodule SalixMeet.FeishuProvider do
       "trigger_message_id" => trim(message["message_id"])
     }
   end
-
-  defp thread_id(message),
-    do: first_nonblank([message["thread_id"], message["root_id"]])
 
   # ---- state and runtime ----
 
@@ -808,38 +786,6 @@ defmodule SalixMeet.FeishuProvider do
     end
   end
 
-  defp artifact_ref(metadata) when is_map(metadata) do
-    size = metadata[:size] || metadata["size"]
-    ref = stringify(metadata[:ref] || metadata["ref"] || %{})
-
-    if is_integer(size) and size >= 0 and valid_blob_ref?(ref, size) do
-      {:ok, size, ref}
-    else
-      {:error, :invalid_artifact_metadata}
-    end
-  end
-
-  defp artifact_ref(_metadata), do: {:error, :invalid_artifact_metadata}
-
-  defp valid_blob_ref?(ref, size) do
-    ref["kind"] == "blob" and trim(ref["uuid"]) != "" and ref["size"] == size and
-      trim(ref["hash"]) != ""
-  end
-
-  defp artifact_delivery_intent(artifact, source_agent_id, blob_ref) do
-    path = trim(artifact["path"])
-
-    %{
-      "status" => "ready",
-      "artifact" => %{
-        "path" => path,
-        "filename" => first_nonblank([artifact["filename"], Path.basename(path)])
-      },
-      "source_agent_id" => trim(source_agent_id),
-      "blob_ref" => stringify(blob_ref)
-    }
-  end
-
   defp checkpoint_artifact_intent(meeting_id, claim, kind, intent) do
     case Store.checkpoint_delivery(meeting_id, claim, %{"feishu_#{kind}_intent" => intent}) do
       {:ok, _doc, _etag} -> :ok
@@ -867,38 +813,6 @@ defmodule SalixMeet.FeishuProvider do
              delivery_checkpoint_status(result)
            ) do
       :ok
-    end
-  end
-
-  defp validate_artifact_delivery_intent(state, intent) do
-    intent = stringify(intent)
-    artifact = stringify(intent["artifact"] || %{})
-    blob_ref = stringify(intent["blob_ref"] || %{})
-    source_agent_id = trim(intent["source_agent_id"])
-    expected_agent_id = trim(state["meeting_agent_id"])
-    size = blob_ref["size"]
-
-    cond do
-      intent["status"] != "ready" ->
-        {:error, :invalid_artifact_delivery_intent}
-
-      trim(artifact["path"]) == "" ->
-        {:error, :invalid_artifact_delivery_intent}
-
-      trim(artifact["filename"]) == "" ->
-        {:error, :invalid_artifact_delivery_intent}
-
-      source_agent_id == "" or source_agent_id != expected_agent_id ->
-        {:error, :invalid_artifact_delivery_intent}
-
-      not is_integer(size) or size < 0 or size > @max_file_upload_bytes ->
-        {:error, :invalid_artifact_delivery_intent}
-
-      not valid_blob_ref?(blob_ref, size) ->
-        {:error, :invalid_artifact_delivery_intent}
-
-      true ->
-        {:ok, artifact, source_agent_id, blob_ref}
     end
   end
 
@@ -952,12 +866,6 @@ defmodule SalixMeet.FeishuProvider do
          do: checkpoint_piece(meeting_id, claim, key, delivery_checkpoint_status(result))
   end
 
-  defp delivery_checkpoint_status(%{"delivery_status" => status})
-       when status in ["sent", "permission_notice_sent"],
-       do: status
-
-  defp delivery_checkpoint_status(_result), do: "sent"
-
   defp checkpoint_piece(meeting_id, claim, key, status) do
     case Store.checkpoint_delivery(meeting_id, claim, %{key => status}) do
       {:ok, _doc, _etag} -> :ok
@@ -998,7 +906,7 @@ defmodule SalixMeet.FeishuProvider do
     do: "本场会议的记录不完整：会议运行时在报告结束前失联，无法生成总结。"
 
   defp terminal_text(%{"status" => "failed", "reason_code" => code} = state)
-       when code in ~w(admission_denied meeting_full removed_from_meeting admission_timeout),
+       when SalixMeet.Outcome.is_outcome(code),
        do: SalixMeet.Outcome.notice(state)
 
   defp terminal_text(%{"status" => "failed"} = state),
@@ -1136,7 +1044,7 @@ defmodule SalixMeet.FeishuProvider do
   defp status_text(event, _state), do: status_text(event)
 
   defp status_text(%{"type" => "status", "status" => "error", "reason_code" => code})
-       when code in ~w(admission_denied meeting_full removed_from_meeting admission_timeout),
+       when SalixMeet.Outcome.is_outcome(code),
        do: {"error", SalixMeet.Outcome.text(code)}
 
   defp status_text(%{"type" => "status", "status" => "guest_fallback"}),

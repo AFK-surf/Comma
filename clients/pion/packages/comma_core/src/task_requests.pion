@@ -1,0 +1,1363 @@
+// Settings › Requests, the Inbox's requests and People's lists: Electron's `TaskRequests`
+// (clients/packages/core/src/task-requests.ts) as one unit, its state and its reads by page (`prefer`).
+//
+// - A page is watched while something shows it (`requests_watch`/`requests_unwatch`, a count by prefer: the kernel
+//   Store's subscribers). It starts with its first view and stops a minute after its last (`EVICT_AFTER_MS`): within
+//   that minute it is still live (read again by changes, retried) and a view coming back reads nothing. While live it is
+//   read whole: every list of it asked at once and the page published once
+//   all have answered (`#read`), one read at a time (`#load`: asked again meanwhile, it reads once more after it).
+// - A change is one call (`change`), registered and sent in one command and ended once (`requests_call_settled`):
+//   refused, done with the refusal (a Comma for Teams reply reads again first); answered, it reads every watched page
+//   again, one after another (`#reread`), and is done once each of those loads is (a page already reading only notes
+//   `again` and does not hold it). It is the Account instance's: a new session keeps it in flight and busy, another
+//   Account neither waits for it nor shows it busy, and it ends when its own requests do, leaving nothing. Its result
+//   is kept with its call's identity (the Account instance's, its workspace and key), each taken once (`results`).
+// - A failed read is shown (`error`) and read again after 5 s, doubling to 60 s; a workspace being set up (202
+//   `workspace_provisioning`) is waited for 1-10 s instead. Only reads the page itself started (start, the Tasks
+//   stream, a retry, `again`) end with the page; a change's read runs on and is shown.
+// - The incoming requests later pages and lookups brought (`#incomingExtras`) are kept by workspace while a page shows
+//   it.
+// - Where it differs from Electron on purpose: another account voids the reads and changes of the one before
+//   (task-requests.ts :542-555 does not, so a read in flight shows one account's requests on the next's page): they
+//   end when their requests do, showing and writing nothing, and the new account reads at once.
+//
+// Bounds: per watched page one read of at most ten bounded lists at a time and per change; a failed page at most one
+// read a minute.
+
+import "comma_i18n"
+import "comma_protocol"
+import "json"
+
+///|
+/// One page as task-requests.ts publishes it (`TaskRequestsValue`): None where never read, the optional lists (Swarm,
+/// the Comma for Teams links, the blocked people) None where this read did not bring them.
+pub struct RequestsPage {
+  pub workspace : Option[String]
+  // Every request the workspace received (`received`: the first page and the extras), the next page's cursor ("" none)
+  // and how many of the first page wait (`incomingPageCount`).
+  pub received : Option[Array[comma_protocol::IncomingTaskRequest]]
+  pub next_cursor : Option[String]
+  pub page_count : Option[Int]
+  pub grants : Option[Array[comma_protocol::RequestGrant]]
+  pub targets : Option[Array[comma_protocol::RequestTarget]]
+  pub sent : Option[Array[comma_protocol::SentTaskRequest]]
+  pub links : Option[Array[comma_protocol::ProviderLink]]
+  pub own : Option[Bool]
+  pub swarm_sent : Option[comma_protocol::SwarmSentPage]
+  pub swarm_targets : Option[Array[comma_protocol::SwarmTargetOrg]]
+  pub cft_links : Option[Array[comma_protocol::CftPersonalLink]]
+  pub blocked : Option[Array[comma_protocol::RequestPerson]]
+  // The page's people (`people`, `contactsOf`): the targets read and, where there is a workspace, its grants; else None.
+  pub people : Option[Array[comma_protocol::Contact]]
+  pub error : Bool
+}
+
+///|
+/// A page never read (`empty`).
+pub let requests_page_empty : RequestsPage = RequestsPage::{
+  workspace: None,
+  received: None,
+  next_cursor: None,
+  page_count: None,
+  grants: None,
+  targets: None,
+  sent: None,
+  links: None,
+  own: None,
+  swarm_sent: None,
+  swarm_targets: None,
+  cft_links: None,
+  blocked: None,
+  people: None,
+  error: false,
+}
+
+// A page's read in flight (`Reading` and the read's own scope): its workspace, whether the page started it (`live`: it
+// ends with the page), whether it was asked again (with whether that asks the workspaces), the lists asked and come,
+// the longest provisioning wait said, and who waits for it.
+struct ReqRead {
+  id : Int
+  prefer : String
+  mut seq : Int
+  mut target : Option[String]
+  live : Bool
+  mut again : Option[Bool]
+  mut kind : String
+  parts : Array[String]
+  got : Map[String, Result[json::Json, String]]
+  mut wait_ms : Option[Int]
+  mut done : () -> Unit
+  // Its requests in flight (by list), and whether its Account closed: then it ends when they do, showing nothing.
+  asked : Map[String, Int]
+  marks : Map[String, RequestMark]
+  mut void : Bool
+}
+
+struct TaskRequests {
+  // (`#shown`, `#incomingExtras` by workspace, `#loadSeq`, `#reading`, `#failures`, `#swarmOffAt`)
+  shown : Map[String, RequestsPage]
+  extras : Map[String, Array[comma_protocol::IncomingTaskRequest]]
+  seq : Map[String, Int]
+  reading : Map[String, ReqRead]
+  failures : Map[String, Int]
+  swarm_off_at : Map[String, Int64]
+  // The pages live in the order they started (`liveTopics`), by how many views each is watched, and the eviction timer
+  // of those no view watches any more (`idle`).
+  topics : Array[String]
+  watch : Map[String, Int]
+  idle : Map[String, Int]
+  // Every read in flight by id (its lists answer to it), the next id, each page's retry timer (a newer one replaces it:
+  // the older could only find its read outdated), and the reads waiting for the workspaces' list.
+  reads : Map[Int, ReqRead]
+  mut next_read : Int
+  retry : Map[String, Int]
+  ws_waiting : Array[Int]
+  // The changes in flight, by id (each one call, `change`), the next id, and their results in the order they came
+  // (`results`: one per call, with the same identity the call has, its workspace and key; each with an id counted up
+  // across them, so a consumer takes each once; at most `REQ_RESULTS_KEPT`, the oldest let go of first).
+  calls : Map[Int, ReqCall]
+  mut next_call : Int
+  // The last read of a link being entered asked (its preview's own id: an answer is that read's alone).
+  mut next_preview : Int
+  results : Array[ReqResult]
+  mut next_result : Int
+  // The view a change being asked now comes from (`ExtraCmd::RequestFrom`; "" none said): each hook instance's own
+  // `busy` and `run` result (useTaskRequestsCategory.tsx `run`).
+  mut origin : String
+}
+
+// One change in flight (`change` :577-588 as the hook's `run` waits for it): its id, the workspace it changes ("" one of
+// the account's own), its key, the Account instance and lease it went out under, what it asked, and what it brought
+// for its result. It ends once (`requests_call_settled`): refused, or once its read again ended; one of an Account
+// closed since ends when its own requests do, showing and writing nothing.
+struct ReqCall {
+  id : Int
+  place : String
+  key : String
+  account : Int
+  mark : RequestMark
+  req : ExtraReq
+  mut accepted : Option[(String, String, String)]
+  // What it asked (method, path, body): only the same ask from another view shares its end.
+  ask : String
+  // An invite accepted: the opening that asked it (its preview read), the inviter, and the answer's `reciprocal`.
+  mut invite : Option[(Int, String, Bool)]
+  // The views that asked it (the same ask from another while in flight adds its view: it waits for the same end).
+  origins : Array[String]
+}
+
+///|
+/// A change's result (the hook's `run` resolving or rejecting): its id (counted up across all results), its call's
+/// workspace (`place`, "" one of the account's own) and key, the
+/// server's code where refused, and the Task an accepted request became (request, group, task).
+pub struct ReqResult {
+  pub id : Int
+  pub place : String
+  pub key : String
+  pub failed : Option[String]
+  pub accepted : Option[(String, String, String)]
+  // An invite accepted: the opening that asked it (its preview read), the inviter as that preview said, and whether
+  // the inviter may send back, as the answer said (the hook's toast after `acceptInvite`).
+  pub invite : Option[(Int, String, Bool)]
+  // The views that asked it ("" none said).
+  pub origins : Array[String]
+}
+
+fn new_task_requests() -> TaskRequests {
+  TaskRequests::{
+    shown: Map::new(),
+    extras: Map::new(),
+    seq: Map::new(),
+    reading: Map::new(),
+    failures: Map::new(),
+    swarm_off_at: Map::new(),
+    topics: [],
+    watch: Map::new(),
+    idle: Map::new(),
+    reads: Map::new(),
+    next_read: 0,
+    retry: Map::new(),
+    ws_waiting: [],
+    calls: Map::new(),
+    next_call: 0,
+    next_preview: 0,
+    origin: "",
+    results: [],
+    next_result: 0,
+  }
+}
+
+let FAILED_RETRY_FIRST_MS : Int = 5000
+let FAILED_RETRY_MAX_MS : Int = 60000
+let SWARM_OFF_RECHECK_MS : Int64 = 600000L
+// (core-kernel store.ts `EVICT_AFTER_MS`: taskRequests sets no `evictAfterMs` of its own)
+let EVICT_AFTER_MS : Int64 = 60000L
+
+///|
+/// What a page shows (`compute`): its last published value, else a page never read.
+pub fn Core::requests_page(self : Core, prefer : String) -> RequestsPage {
+  self.treq.shown.get(prefer).unwrap_or(requests_page_empty)
+}
+
+///|
+/// What a page last published (None: nothing yet, or it stopped).
+pub fn Core::requests_page_shown(self : Core, prefer : String) -> Option[RequestsPage] {
+  self.treq.shown.get(prefer)
+}
+
+///|
+/// How many views watch a page now (`Store` subscribers).
+pub fn Core::requests_views(self : Core, prefer : String) -> Int {
+  self.treq.watch.get(prefer).unwrap_or(0)
+}
+
+fn Core::requests_live(self : Core, prefer : String) -> Bool {
+  self.treq.topics.contains(prefer)
+}
+
+// The workspace a page reads: its own (`strict`), else the current one.
+fn Core::requests_target(self : Core, prefer : String) -> Option[String] {
+  if prefer != "" {
+    match self.workspace(prefer) {
+      Some(w) => Some(w.id)
+      None => None
+    }
+  } else {
+    match self.current_ws() {
+      Some(w) => Some(w.id)
+      None => None
+    }
+  }
+}
+
+///|
+/// A page shown by one more view (`subscribe`): the first starts it (read now); one coming back within the minute after
+/// the last left finds it live and reads nothing.
+pub fn Core::requests_watch(self : Core, prefer : String) -> Unit {
+  let t = self.treq
+  let n = t.watch.get(prefer).unwrap_or(0)
+  t.watch.set(prefer, n + 1)
+  if n > 0 {
+    return
+  }
+  match t.idle.get(prefer) {
+    Some(id) => {
+      self.cancel_timer(id)
+      t.idle.remove(prefer)
+    }
+    None => {
+      t.topics.push(prefer)
+      self.requests_load(prefer, true, true, fn() { () })
+    }
+  }
+}
+
+///|
+/// A page shown by one view less (`unsubscribe`): after its last, it stays live a minute (`#release`), then stops.
+pub fn Core::requests_unwatch(self : Core, prefer : String) -> Unit {
+  let t = self.treq
+  let n = t.watch.get(prefer).unwrap_or(0)
+  if n == 0 {
+    return
+  }
+  if n > 1 {
+    t.watch.set(prefer, n - 1)
+    return
+  }
+  t.watch.remove(prefer)
+  let id = self.set_timer(Timer::RequestsEvict(self.lease_gen(), prefer), EVICT_AFTER_MS)
+  t.idle.set(prefer, id)
+}
+
+// (its timers are the account's: another account cancels them, `requests_forget_account`; a new session of the same
+// account keeps them, as Electron's live on the topic's scope whatever the session; so the lease's turn is not checked)
+fn Core::on_requests_evict(self : Core, _gen : Int, prefer : String) -> Unit {
+  match self.treq.idle.get(prefer) {
+    Some(_) => {
+      self.treq.idle.remove(prefer)
+      self.requests_stop(prefer)
+    }
+    None => ()
+  }
+}
+
+// The topic's stop (task-requests.ts :526-537): what the page itself started ends, its value and failures go, and the
+// extras of its workspace go unless another page shows it.
+fn Core::requests_stop(self : Core, prefer : String) -> Unit {
+  let t = self.treq
+  let keep : Array[String] = []
+  for p in t.topics {
+    if p != prefer {
+      keep.push(p)
+    }
+  }
+  t.topics.clear()
+  for p in keep {
+    t.topics.push(p)
+  }
+  // (`#live.stop`: the page's own read is interrupted: its requests given up (`cancel_request`: their answers tell no
+  // one, a refusal no session), its `ensuring` run now (no `again`: the page is gone); a change's read runs on)
+  match t.reading.get(prefer) {
+    Some(r) if r.live => {
+      for p in r.asked.keys() {
+        match r.asked.get(p) {
+          Some(rid) => self.cancel_request(rid)
+          None => ()
+        }
+      }
+      r.asked.clear()
+      r.again = None
+      self.requests_read_ended(r)
+    }
+    _ => ()
+  }
+  match t.retry.get(prefer) {
+    Some(id) => self.cancel_timer(id)
+    None => ()
+  }
+  t.retry.remove(prefer)
+  let ws = match t.shown.get(prefer) {
+    Some(p) => p.workspace
+    None => None
+  }
+  t.shown.remove(prefer)
+  t.failures.remove(prefer)
+  match ws {
+    Some(w) => {
+      let mut other = false
+      for p in t.shown.keys() {
+        match t.shown.get(p) {
+          Some(s) => if s.workspace == Some(w) { other = true }
+          None => ()
+        }
+      }
+      if !other {
+        t.extras.remove(w)
+      }
+    }
+    None => ()
+  }
+  self.bump_extra()
+}
+
+///|
+/// The Tasks stream says a request came or was withdrawn, a member joined or left, or it resynced (`changed()`): every
+/// watched page reads again.
+pub fn Core::requests_changed(self : Core) -> Unit {
+  for p in self.requests_topics() {
+    self.requests_load(p, true, true, fn() { () })
+  }
+}
+
+fn Core::requests_topics(self : Core) -> Array[String] {
+  let out : Array[String] = []
+  for p in self.treq.topics {
+    out.push(p)
+  }
+  out
+}
+
+// The workspaces' list or the current one changed (:560-575): the current-workspace page that shows another drops what
+// it showed and reads the new one; a page not yet on a workspace reads (without asking the list again).
+fn Core::requests_workspaces_changed(self : Core) -> Unit {
+  let active = match self.current_ws() {
+    Some(w) => Some(w.id)
+    None => None
+  }
+  for p in self.requests_topics() {
+    let was = match self.treq.shown.get(p) {
+      Some(s) => s.workspace
+      None => None
+    }
+    if was is None || (p == "" && was != active) {
+      if p == "" && was is Some(_) && was != active {
+        let _ = self.requests_bump_seq(p)
+        self.treq.shown.remove(p)
+        self.bump_extra()
+      }
+      self.requests_load(p, false, true, fn() { () })
+    }
+  }
+}
+
+// The workspaces' list answered (or failed): each read waiting for it goes on with what resolves now; one a newer read
+// replaced meanwhile ends without showing anything (`#loadSeq`).
+fn Core::requests_resume_waiting(self : Core) -> Unit {
+  let t = self.treq
+  let ids : Array[Int] = []
+  for id in t.ws_waiting {
+    ids.push(id)
+  }
+  t.ws_waiting.clear()
+  for id in ids {
+    match t.reads.get(id) {
+      Some(r) =>
+        if t.seq.get(r.prefer) != Some(r.seq) {
+          self.requests_read_ended(r)
+        } else {
+          r.target = self.requests_target(r.prefer)
+          r.kind = match r.target {
+            Some(w) => match self.ws_meta.get(w) { Some((k, _, _)) => k; None => "" }
+            None => ""
+          }
+          self.requests_read_lists(r)
+        }
+      None => ()
+    }
+  }
+}
+
+///|
+/// After a change: every watched page reads again, one after another, each load waited for (`#reread`); then `done`.
+fn Core::requests_reread(self : Core, done : () -> Unit) -> Unit {
+  self.requests_reread_from(self.requests_topics(), 0, done)
+}
+
+fn Core::requests_reread_from(self : Core, pages : Array[String], i : Int, done : () -> Unit) -> Unit {
+  if i >= pages.length() {
+    done()
+    return
+  }
+  self.requests_load(pages[i], true, false, fn() { self.requests_reread_from(pages, i + 1, done) })
+}
+
+fn Core::requests_bump_seq(self : Core, prefer : String) -> Int {
+  let next = self.treq.seq.get(prefer).unwrap_or(0) + 1
+  self.treq.seq.set(prefer, next)
+  next
+}
+
+// One read per page at a time (`#load` :1196-1226): asked again while one of the same workspace runs, it notes it
+// (asking the workspaces only if every ask did) and is done at once; else it reads, done when that read is.
+fn Core::requests_load(self : Core, prefer : String, ask : Bool, live : Bool, done : () -> Unit) -> Unit {
+  let target = self.requests_target(prefer)
+  match self.treq.reading.get(prefer) {
+    Some(r) if r.target == target => {
+      r.again = Some(r.again.unwrap_or(true) && ask)
+      done()
+      return
+    }
+    _ => ()
+  }
+  let t = self.treq
+  t.next_read = t.next_read + 1
+  let kind = match target {
+    Some(w) => match self.ws_meta.get(w) { Some((k, _, _)) => k; None => "" }
+    None => ""
+  }
+  let r = ReqRead::{
+    id: t.next_read,
+    prefer,
+    seq: 0,
+    target,
+    live,
+    again: None,
+    kind,
+    parts: [],
+    got: Map::new(),
+    wait_ms: None,
+    done,
+    asked: Map::new(),
+    marks: Map::new(),
+    void: false,
+  }
+  t.reading.set(prefer, r)
+  t.reads.set(r.id, r)
+  self.requests_read(r, ask)
+}
+
+// The read ended (`ensuring`): no longer the page's, its waiter told, and read once more where asked meanwhile.
+fn Core::requests_read_ended(self : Core, r : ReqRead) -> Unit {
+  let t = self.treq
+  t.reads.remove(r.id)
+  match t.reading.get(r.prefer) {
+    Some(now) if now.id == r.id => t.reading.remove(r.prefer)
+    _ => ()
+  }
+  (r.done)()
+  match r.again {
+    Some(ask) => if self.requests_live(r.prefer) { self.requests_load(r.prefer, ask, true, fn() { () }) }
+    None => ()
+  }
+}
+
+// (`getWorkspaceCapabilities(...).has("cftSwarmRequests")`: a person's own and a Team's, not a guest's nor one the
+// server named no kind for)
+fn swarm_kind(kind : String) -> Bool {
+  kind == "standard" || kind == "team"
+}
+
+// Every list of the page asked at once (`#read` :1228-1349).
+fn Core::requests_read(self : Core, r : ReqRead, ask : Bool) -> Unit {
+  let t = self.treq
+  r.seq = self.requests_bump_seq(r.prefer)
+  // (no account: nothing is read or shown, `session.account()` failing)
+  if self.account_key == "" {
+    self.requests_read_ended(r)
+    return
+  }
+  // (`resolveOrRefresh`: a page whose workspace is not known asks the list again and goes on once it answers)
+  if ask && r.target is None {
+    t.ws_waiting.push(r.id)
+    self.request_workspaces()
+    return
+  }
+  self.requests_read_lists(r)
+}
+
+// The read's lists asked, its workspace resolved (or none).
+fn Core::requests_read_lists(self : Core, r : ReqRead) -> Unit {
+  let t = self.treq
+  if r.prefer != "" && r.target is None {
+    t.shown.set(r.prefer, requests_page_empty)
+    self.bump_extra()
+    self.requests_read_ended(r)
+    return
+  }
+  let ws = r.target.unwrap_or("")
+  let swarm = r.target is Some(_) && swarm_kind(r.kind)
+  let off = match t.swarm_off_at.get(ws) {
+    Some(at) => self.now_ms() - at < SWARM_OFF_RECHECK_MS
+    None => false
+  }
+  let parts : Array[(String, String)] = []
+  if r.target is Some(_) {
+    parts.push(("incoming", comma_protocol::incoming_task_requests_path(ws, None)))
+    parts.push(("grants", comma_protocol::task_request_grants_path(ws)))
+  }
+  parts.push(("targets", comma_protocol::task_request_targets_path(ws)))
+  parts.push(("sent", comma_protocol::sent_task_requests_path(ws)))
+  parts.push(("links", comma_protocol::PROVIDER_LINKS_PATH))
+  if r.target is Some(_) {
+    parts.push(("own", comma_protocol::task_request_own_path(ws)))
+  }
+  if swarm {
+    parts.push(("swarm_sent", comma_protocol::swarm_requests_path(ws)))
+    if !off {
+      parts.push(("swarm_targets", comma_protocol::cft_swarm_targets_path(ws)))
+    }
+  }
+  // (`resolved?.kind === "standard"`: not one the server named no kind for)
+  if r.target is Some(_) && r.kind == "standard" {
+    parts.push(("cft_links", comma_protocol::CFT_PERSONAL_LINKS_PATH))
+  }
+  if r.target is Some(_) && r.kind == "team" {
+    parts.push(("blocks", comma_protocol::task_request_blocks_path(ws)))
+  }
+  for p in parts {
+    r.parts.push(p.0)
+  }
+  for p in parts {
+    let sent = match self.lease() {
+      Some(lease) => {
+        r.marks.set(p.0, self.request_mark(lease))
+        self.api_request("GET", p.1, None, Pending::Extra(self.lease_gen(), ExtraReq::ReqPart(r.id, p.0)))
+      }
+      None => None
+    }
+    match sent {
+      Some(rid) => r.asked.set(p.0, rid)
+      None => r.got.set(p.0, Err("offline"))
+    }
+  }
+  self.requests_part_came(r)
+}
+
+// One list's answer (or failure, or its own timeout): to the read still waiting for it, as the core says it
+// (`on_product_alive`); one of an Account closed since only counts as come, its read voided.
+fn Core::requests_part_answered(self : Core, id : Int, part : String, r : HttpResult, timed_out : Bool) -> Unit {
+  let mark = match self.treq.reads.get(id) {
+    Some(rd) => {
+      rd.asked.remove(part)
+      match rd.marks.get(part) {
+        Some(m) => m
+        None => return
+      }
+    }
+    None => return
+  }
+  if mark.account != self.account_open {
+    match self.treq.reads.get(id) {
+      Some(rd) => {
+        rd.void = true
+        rd.got.set(part, Err("account_closed"))
+        self.requests_part_came(rd)
+      }
+      None => ()
+    }
+    return
+  }
+  self.on_product_alive(mark, r, timed_out, fn(v : json::Json) { self.requests_part(id, part, Ok(v)) }, fn(e : comma_protocol::ApiError) { self.requests_part(id, part, Err(e.code)) })
+}
+
+// One list of a read answered.
+fn Core::requests_part(self : Core, id : Int, part : String, v : Result[json::Json, String]) -> Unit {
+  match self.treq.reads.get(id) {
+    Some(r) => {
+      // (a workspace being set up is not this list: the page waits, `provisioningWait` the longest said; the Swarm
+      // targets are asked without that, so it is only their failure)
+      let got = match v {
+        Ok(j) if part != "swarm_targets" =>
+          match comma_protocol::provisioning_wait_ms(j) {
+            Some(ms) => {
+              r.wait_ms = Some(if ms > r.wait_ms.unwrap_or(0) { ms } else { r.wait_ms.unwrap_or(0) })
+              Err("workspace_provisioning")
+            }
+            None => v
+          }
+        _ => v
+      }
+      if part == "swarm_targets" {
+        let ws = r.target.unwrap_or("")
+        match got {
+          Ok(_) => self.treq.swarm_off_at.remove(ws)
+          Err(code) => if code == comma_protocol::SWARM_OFF { self.treq.swarm_off_at.set(ws, self.now_ms()) }
+        }
+      }
+      r.got.set(part, got)
+      self.requests_part_came(r)
+    }
+    None => ()
+  }
+}
+
+fn part_value[T](
+  got : Option[Result[json::Json, String]],
+  decode : (json::Json, String) -> Result[T, comma_protocol::DecodeError],
+) -> Option[T] {
+  match got {
+    Some(Ok(j)) =>
+      match decode(j, "$") {
+        Ok(v) => Some(v)
+        Err(_) => None
+      }
+    _ => None
+  }
+}
+
+// Once every list answered: the page published once (:1349-1436), what follows it (a retry), the read ended.
+fn Core::requests_part_came(self : Core, r : ReqRead) -> Unit {
+  for p in r.parts {
+    if !r.got.contains(p) {
+      return
+    }
+  }
+  let t = self.treq
+  if r.void {
+    // (its Account closed: it ends now, when its last list did, and nothing of it shows or reads again)
+    r.again = None
+    self.requests_read_ended(r)
+    return
+  }
+  if t.seq.get(r.prefer) != Some(r.seq) || !t.reads.contains(r.id) {
+    self.requests_read_ended(r)
+    return
+  }
+  let was = t.shown.get(r.prefer).unwrap_or(requests_page_empty)
+  let ws = r.target
+  let incoming = part_value(r.got.get("incoming"), comma_protocol::decode_incoming_task_page)
+  let grants = part_value(r.got.get("grants"), comma_protocol::decode_request_grants)
+  let targets = part_value(r.got.get("targets"), comma_protocol::decode_request_targets)
+  let sent = part_value(r.got.get("sent"), comma_protocol::decode_sent_task_requests)
+  let links = part_value(r.got.get("links"), comma_protocol::decode_provider_links)
+  let own = part_value(r.got.get("own"), comma_protocol::decode_own_mode)
+  let swarm_sent = part_value(r.got.get("swarm_sent"), comma_protocol::decode_swarm_sent)
+  let swarm_targets = part_value(r.got.get("swarm_targets"), comma_protocol::decode_swarm_targets)
+  let cft_links = part_value(r.got.get("cft_links"), comma_protocol::decode_cft_personal_links)
+  let blocks = part_value(r.got.get("blocks"), comma_protocol::decode_request_people)
+  // (the first page read again: the extras it now lists are its own; the others stay after it, `shownReceived`)
+  let received = match incoming {
+    Some((rows, _)) => {
+      let w = ws.unwrap_or("")
+      let all : Array[comma_protocol::IncomingTaskRequest] = []
+      for row in rows {
+        all.push(row)
+      }
+      match t.extras.get(w) {
+        Some(ex) if ex.length() > 0 => {
+          let left : Array[comma_protocol::IncomingTaskRequest] = []
+          for e in ex {
+            let mut listed = false
+            for row in rows {
+              if row.id == e.id {
+                listed = true
+              }
+            }
+            if !listed {
+              left.push(e)
+            }
+          }
+          t.extras.set(w, left)
+          for e in left {
+            all.push(e)
+          }
+        }
+        _ => ()
+      }
+      Some(all)
+    }
+    None => was.received
+  }
+  let shown_grants = if grants is Some(_) { grants } else { was.grants }
+  let shown_sent = if sent is Some(_) { sent } else { was.sent }
+  let shown_targets = if targets is Some(_) { targets } else { was.targets }
+  let shown_blocked = if r.kind == "team" { if blocks is Some(_) { blocks } else { was.blocked } } else { None }
+  let page = RequestsPage::{
+    workspace: ws,
+    received,
+    next_cursor: match incoming { Some((_, next)) => Some(next); None => was.next_cursor },
+    page_count: match incoming {
+      Some((rows, _)) => {
+        let mut n = 0
+        for row in rows {
+          if row.status == "pending" {
+            n = n + 1
+          }
+        }
+        Some(n)
+      }
+      None => was.page_count
+    },
+    grants: shown_grants,
+    targets: shown_targets,
+    sent: shown_sent,
+    links: if links is Some(_) { links } else { was.links },
+    own: if own is Some(_) { own } else { was.own },
+    // (present only when this read brought them)
+    swarm_sent,
+    swarm_targets,
+    cft_links,
+    // (a Team's own fallback; another page's value is not carried)
+    blocked: shown_blocked,
+    // (without a workspace there are no grants: its people are those it may send to, :1404-1415)
+    people: match (shown_targets, shown_grants, ws) {
+      (Some(t), Some(g), Some(w)) => Some(people_ordered(comma_protocol::contacts_of_page(w, g, t, received.unwrap_or([]), shown_sent.unwrap_or([]), shown_blocked.unwrap_or([]))))
+      (Some(t), _, None) => Some(people_ordered(comma_protocol::contacts_of_page("", [], t, received.unwrap_or([]), shown_sent.unwrap_or([]), shown_blocked.unwrap_or([]))))
+      _ => None
+    },
+    // (a workspace being set up is not a failure; the own-request mode and the optional lists are not among them)
+    error: r.wait_ms is None &&
+      ((ws is Some(_) && (incoming is None || grants is None)) || targets is None || sent is None || links is None),
+  }
+  t.shown.set(r.prefer, page)
+  self.bump_extra()
+  let mut wait = r.wait_ms
+  if page.error {
+    let n = t.failures.get(r.prefer).unwrap_or(0) + 1
+    t.failures.set(r.prefer, n)
+    let mut ms = FAILED_RETRY_FIRST_MS
+    for _i in 1..<n {
+      if ms < FAILED_RETRY_MAX_MS {
+        ms = ms * 2
+      }
+    }
+    wait = Some(if ms > FAILED_RETRY_MAX_MS { FAILED_RETRY_MAX_MS } else { ms })
+  } else {
+    t.failures.remove(r.prefer)
+  }
+  match wait {
+    Some(ms) =>
+      if self.requests_live(r.prefer) {
+        match t.retry.get(r.prefer) {
+          Some(old) => self.cancel_timer(old)
+          None => ()
+        }
+        t.retry.set(r.prefer, self.set_timer(Timer::RequestsRetry(self.lease_gen(), r.prefer, r.seq), ms.to_int64()))
+      }
+    None => ()
+  }
+  self.requests_read_ended(r)
+}
+
+// A wait after a read ended (:1446-1452): read again unless another read started meanwhile or the page is gone.
+fn Core::on_requests_retry(self : Core, _gen : Int, prefer : String, seq : Int) -> Unit {
+  self.treq.retry.remove(prefer)
+  if !self.requests_live(prefer) {
+    return
+  }
+  if self.treq.seq.get(prefer) == Some(seq) {
+    self.requests_load(prefer, true, true, fn() { () })
+  }
+}
+
+///|
+/// Requests a later page or a lookup brought (`#updateIncoming` :1145-1182): on each watched page of that workspace (a
+/// later page only where it continues that page's list), a row the page lists without being an extra is replaced by a
+/// lookup and skipped by a later page; any other is kept as an extra.
+fn Core::requests_update_incoming(self : Core, ws : String, rows : Array[comma_protocol::IncomingTaskRequest], page : Option[(String, String)]) -> Unit {
+  let t = self.treq
+  for p in self.requests_topics() {
+    let was = match t.shown.get(p) {
+      Some(s) => s
+      None => continue
+    }
+    if was.workspace != Some(ws) {
+      continue
+    }
+    match page {
+      Some((cursor, _)) => if was.next_cursor != Some(cursor) { continue }
+      None => ()
+    }
+    let extras = t.extras.get(ws).unwrap_or([])
+    let shown : Array[comma_protocol::IncomingTaskRequest] = []
+    for row in was.received.unwrap_or([]) {
+      shown.push(row)
+    }
+    for row in rows {
+      let listed = has_row(shown, row.id)
+      if listed && !has_row(extras, row.id) {
+        if page is Some(_) {
+          continue
+        }
+      } else {
+        set_row(extras, row)
+      }
+      set_row(shown, row)
+    }
+    t.extras.set(ws, extras)
+    t.shown.set(p, RequestsPage::{
+      ..was,
+      received: Some(shown),
+      next_cursor: match page { Some((_, next)) => Some(next); None => was.next_cursor },
+    })
+  }
+  self.bump_extra()
+}
+
+fn has_row(rows : Array[comma_protocol::IncomingTaskRequest], id : String) -> Bool {
+  for r in rows {
+    if r.id == id {
+      return true
+    }
+  }
+  false
+}
+
+// (a Map's set: in its place, else at the end)
+fn set_row(rows : Array[comma_protocol::IncomingTaskRequest], row : comma_protocol::IncomingTaskRequest) -> Unit {
+  for i, r in rows {
+    if r.id == row.id {
+      rows[i] = row
+      return
+    }
+  }
+  rows.push(row)
+}
+
+///|
+/// Whether the workspace's extras hold the request (`#incomingExtras.get(workspace)?.has(id)`).
+fn Core::requests_extra(self : Core, ws : String, id : String) -> Bool {
+  has_row(self.treq.extras.get(ws).unwrap_or([]), id)
+}
+
+///|
+/// The request dropped from the workspace's extras (`archiveIncoming`'s tap).
+fn Core::requests_drop_extra(self : Core, ws : String, id : String) -> Unit {
+  match self.treq.extras.get(ws) {
+    Some(ex) => {
+      let left : Array[comma_protocol::IncomingTaskRequest] = []
+      for e in ex {
+        if e.id != id {
+          left.push(e)
+        }
+      }
+      self.treq.extras.set(ws, left)
+    }
+    None => ()
+  }
+}
+
+///|
+/// The cursor of the next page of a workspace's requests: the first watched page of it that has one (:610-612).
+fn Core::requests_cursor(self : Core, ws : String) -> String {
+  for p in self.requests_topics() {
+    match self.treq.shown.get(p) {
+      Some(s) =>
+        if s.workspace == Some(ws) {
+          match s.next_cursor {
+            Some(c) if c != "" => return c
+            _ => ()
+          }
+        }
+      None => ()
+    }
+  }
+  ""
+}
+
+// --- Changes (`change` :577-588: the request, then every page read again) -------------------------------------------
+
+///|
+/// The keys of the changes in flight of the Account open now (what the pages show busy).
+pub fn Core::requests_busy_keys(self : Core) -> Array[String] {
+  let out : Array[String] = []
+  for id in self.treq.calls.keys() {
+    match self.treq.calls.get(id) {
+      Some(c) => if c.account == self.account_open && !out.contains(c.key) { out.push(c.key) }
+      None => ()
+    }
+  }
+  out
+}
+
+///|
+/// The views with a change in flight under the Account open now (each one's own `busy`).
+pub fn Core::requests_busy_origins(self : Core) -> Array[String] {
+  let out : Array[String] = []
+  for id in self.treq.calls.keys() {
+    match self.treq.calls.get(id) {
+      Some(c) =>
+        if c.account == self.account_open {
+          for o in c.origins {
+            if o != "" && !out.contains(o) {
+              out.push(o)
+            }
+          }
+        }
+      None => ()
+    }
+  }
+  out
+}
+
+fn Core::requests_busy(self : Core, key : String) -> Bool {
+  self.requests_busy_keys().contains(key)
+}
+
+///|
+/// Each key's last result, in the order they came.
+pub fn Core::requests_results(self : Core) -> Array[ReqResult] {
+  self.treq.results.copy()
+}
+
+///|
+/// The code the last change of `key` was refused with (None: none came, or it went through).
+pub fn ExtraView::request_failed(self : ExtraView, key : String) -> Option[String] {
+  let mut out : Option[String] = None
+  for r in self.request_results {
+    if r.key == key {
+      out = r.failed
+    }
+  }
+  out
+}
+
+///|
+/// The Task the last change of `key` made of an accepted request (request, group, task), where it did.
+pub fn ExtraView::request_accepted(self : ExtraView, key : String) -> Option[(String, String, String)] {
+  let mut out : Option[(String, String, String)] = None
+  for r in self.request_results {
+    if r.key == key {
+      out = r.accepted
+    }
+  }
+  out
+}
+
+// A change asked (the command's `run`): registered and sent in this one step. One of the same key and workspace still
+// in flight under the Account open now is the one asked: nothing more is sent. Not sent (no lease, refused by the
+// host), it ends now with `offline` (as `change` fails at `session.account()`).
+fn Core::requests_call(self : Core, place : String, key : String, method : String, path : String, body : Option[json::Json], req : ExtraReq) -> Unit {
+  let t = self.treq
+  let ask = method + " " + path + " " + (match body { Some(b) => comma_protocol::encode(b); None => "" })
+  for id in t.calls.keys() {
+    match t.calls.get(id) {
+      Some(c) =>
+        if c.account == self.account_open && c.place == place && c.key == key {
+          // (the same ask from another view waits for this one's end; another ask of the same thing (Decline while
+          // Accept is out, another title) ends at once as refused, never borrowing this one's end)
+          if c.ask == ask {
+            if !c.origins.contains(t.origin) {
+              c.origins.push(t.origin)
+              self.bump_extra()
+            }
+          } else {
+            self.requests_result(place, key, Some("in_flight"), None)
+          }
+          return
+        }
+      None => ()
+    }
+  }
+  let lease = match self.lease() {
+    Some(l) => l
+    None => {
+      self.requests_result(place, key, Some("offline"), None)
+      return
+    }
+  }
+  t.next_call = t.next_call + 1
+  let c = ReqCall::{ id: t.next_call, place, key, account: self.account_open, mark: self.request_mark(lease), req, accepted: None, ask, invite: None, origins: [t.origin] }
+  t.calls.set(c.id, c)
+  if self.api_request(method, path, body, Pending::Extra(self.lease_gen(), ExtraReq::ReqCall(c.id))) is None {
+    self.requests_call_settled(c.id, Some("offline"))
+    return
+  }
+  self.bump_extra()
+}
+
+// Whether call `id` still waits under the Account open now.
+fn Core::requests_call_alive(self : Core, id : Int) -> Bool {
+  match self.treq.calls.get(id) {
+    Some(c) => c.account == self.account_open
+    None => false
+  }
+}
+
+// The change's own answer (or failure, or timeout), taken once by its id. Its Account closed since (before the answer,
+// or by it: a 401 that signs the Web out), it ends voided; else on to what the change does with it.
+fn Core::requests_call_answered(self : Core, id : Int, r : HttpResult, timed_out : Bool) -> Unit {
+  let c = match self.treq.calls.get(id) {
+    Some(c) => c
+    None => return
+  }
+  if c.account != self.account_open {
+    return self.requests_call_settled(id, None)
+  }
+  let answer = self.product_answer(r, timed_out, c.mark.gen == self.lease_gen())
+  if c.account != self.account_open {
+    return self.requests_call_settled(id, None)
+  }
+  self.requests_call_result(c, match answer { Ok(v) => Ok(v); Err(e) => Err(request_refusal_code(c.req, e, r)) })
+}
+
+// What a refused change says: an accept or decline refused for billing as `billing:<reason>:<exhaustion scope>`
+// (billingError.ts `billingFailureReason`, the reason "" where the server named none; `budget_exhausted` is short of
+// credits), else the server's code.
+fn request_refusal_code(req : ExtraReq, e : comma_protocol::ApiError, r : HttpResult) -> String {
+  match req {
+    ExtraReq::TaskRequestAction(_, _) | ExtraReq::TaskRequestAccepted(_, _, _) =>
+      if e.status == Some(402) || start_billing_refusal(e.code) {
+        let body = match r {
+          HttpResult::Answered(_, _, b) => comma_protocol::parse_body(b)
+          HttpResult::Failed(_) => None
+        }
+        let said = match body { Some(b) => (b.get_str("reason").unwrap_or(""), b.get_str("exhaustion_scope").unwrap_or("")); None => ("", "") }
+        let reason = if e.code == "budget_exhausted" { "insufficient_credits" } else { said.0 }
+        "billing:" + reason + ":" + said.1
+      } else {
+        e.code
+      }
+    _ => e.code
+  }
+}
+
+// What each change does with its answer (task-requests.ts :640-1117): refused, done with the refusal (a Comma for Teams
+// reply first reads again, :777-795); else every page read again, then what it brings, then done.
+fn Core::requests_call_result(self : Core, c : ReqCall, r : Result[json::Json, String]) -> Unit {
+  let id = c.id
+  match c.req {
+    ExtraReq::TaskRequestAccepted(ws, _key, req_id) =>
+      match then(r, fn(v : json::Json, path : String) { comma_protocol::decode_incoming_task_request(v, path) }) {
+        Ok(row) =>
+          self.requests_call_done(id, None, fn() {
+            if self.requests_extra(ws, row.id) {
+              self.requests_update_incoming(ws, [row], None)
+            }
+            match (row.task_id, row.task_group_id) {
+              (Some(task), Some(group)) if ws == self.extra.workspace => c.accepted = Some((req_id, group, task))
+              _ => ()
+            }
+          })
+        Err(e) => self.requests_call_settled(id, Some(e))
+      }
+    ExtraReq::TaskRequestAction(ws, _) =>
+      match then(r, fn(v : json::Json, path : String) { comma_protocol::decode_incoming_task_request(v, path) }) {
+        Ok(row) =>
+          self.requests_call_done(id, None, fn() {
+            if self.requests_extra(ws, row.id) {
+              self.requests_update_incoming(ws, [row], None)
+            }
+          })
+        Err(e) => self.requests_call_settled(id, Some(e))
+      }
+    ExtraReq::TaskRequestAnswered(ws, _, req_id) =>
+      match then(r, fn(v : json::Json, path : String) { comma_protocol::decode_incoming_task_request(v, path) }) {
+        Ok(row) =>
+          self.requests_call_done(id, None, fn() {
+            if self.requests_extra(ws, row.id) {
+              self.requests_update_incoming(ws, [row], None)
+            }
+          })
+        // (refused: an extra row read again by itself, any other the pages; then the refusal)
+        Err(e) =>
+          if self.requests_extra(ws, req_id) {
+            let sent = match self.lease() {
+              Some(_) => self.api_request("GET", comma_protocol::incoming_task_request_path(ws, req_id), None, Pending::Extra(self.lease_gen(), ExtraReq::RequestLookup(ws, req_id, c.key, e, id)))
+              None => None
+            }
+            if sent is None {
+              self.requests_call_settled(id, Some(e))
+            }
+          } else {
+            self.requests_reread_for(id, fn() { self.requests_call_settled(id, Some(e)) })
+          }
+      }
+    ExtraReq::MoreIncomingRequests(ws, cursor) =>
+      // (`moreIncoming`: a read, shown on the watched pages of the workspace that still list up to that cursor)
+      match then(r, comma_protocol::decode_incoming_task_page) {
+        Ok((rows, next)) => {
+          if rows.length() > 0 {
+            self.extra.incoming_page_gen = self.extra.incoming_page_gen + 1
+          }
+          self.requests_update_incoming(ws, rows, Some((cursor, next)))
+          self.requests_call_settled(id, None)
+        }
+        Err(e) => self.requests_call_settled(id, Some(e))
+      }
+    ExtraReq::IncomingRequestArchived(ws, _, req_id) =>
+      // (`archiveIncoming` :1083-1107: dropped from the extras, then every page read again; refused, nothing read)
+      match err_of(r) {
+        Some(e) => self.requests_call_settled(id, Some(e))
+        None => {
+          self.requests_drop_extra(ws, req_id)
+          self.requests_reread_for(id, fn() { self.requests_call_settled(id, None) })
+        }
+      }
+    ExtraReq::InviteCreated(ws) =>
+      // (`createInvite`: its link once every page is read again)
+      match then(r, comma_protocol::decode_created_invite) {
+        Ok(i) => self.requests_call_done(id, None, fn() { if ws == self.extra.workspace { self.extra.invite = Some(i) } })
+        Err(e) => self.requests_call_settled(id, Some(e))
+      }
+    // (an invite's accept: whether the inviter may send back is this answer's `reciprocal`, as the hook's toast says it)
+    // (the answer is the opening's that asked it: its result says the inviter and the way back; the link shown is marked
+    // taken only while it is still that opening, never one entered again since)
+    ExtraReq::InviteAccepted(_, t, read, inviter) =>
+      match (err_of(r), then(r, comma_protocol::decode_invite_accepted)) {
+        (None, Ok(reciprocal)) =>
+          self.requests_call_done(id, None, fn() {
+            c.invite = Some((read, inviter, reciprocal))
+            match self.extra.entered {
+              Some((k, now, _)) => if now == t && read == self.extra.entered_read { self.extra.entered = Some((k, t, true)); self.extra.entered_reciprocal = Some(reciprocal) }
+              None => ()
+            }
+          })
+        (Some(e), _) | (None, Err(e)) => self.requests_call_settled(id, Some(e))
+      }
+    ExtraReq::LinkAccepted(t, read) =>
+      self.requests_call_done(id, err_of(r), fn() {
+        match self.extra.entered {
+          Some((k, now, _)) => if now == t && read == self.extra.entered_read { self.extra.entered = Some((k, t, true)) }
+          None => ()
+        }
+      })
+    ExtraReq::NearbyAccepted(_, t) =>
+      match (err_of(r), then(r, comma_protocol::decode_invite_accepted)) {
+        (None, Ok(back)) =>
+          self.requests_call_done(id, None, fn() {
+            match self.extra.nearby {
+              Some(n) if n.token == t => self.extra.nearby = Some(NearbyInvite::{ ..n, accepted: Some(back) })
+              _ => ()
+            }
+          })
+        (failed, _) => {
+          match self.extra.nearby {
+            Some(n) if n.token == t => self.extra.nearby = Some(NearbyInvite::{ ..n, accept_failed: true })
+            _ => ()
+          }
+          self.requests_call_settled(id, Some(failed.unwrap_or("bad_response")))
+        }
+      }
+    ExtraReq::OwnChange(_) =>
+      // (`setOwnMode`: the page read again shows the mode)
+      match then(r, comma_protocol::decode_own_mode) {
+        Ok(_) => self.requests_call_done(id, None, fn() { () })
+        Err(e) => self.requests_call_settled(id, Some(e))
+      }
+    // (the others: grants, blocks, a request sent, the sent requests, the linked accounts: no answer read)
+    _ => self.requests_call_done(id, err_of(r), fn() { () })
+  }
+}
+
+// A Comma for Teams reply's refusal after its extra row was read again (its failure let go of): the refusal is what the
+// change says.
+fn Core::requests_lookup_answered(self : Core, ws : String, id : Int, refusal : String, r : HttpResult, timed_out : Bool) -> Unit {
+  let c = match self.treq.calls.get(id) {
+    Some(c) => c
+    None => return
+  }
+  if c.account != self.account_open {
+    return self.requests_call_settled(id, None)
+  }
+  let answer = self.product_answer(r, timed_out, c.mark.gen == self.lease_gen())
+  if c.account == self.account_open {
+    match answer {
+      Ok(v) =>
+        match decode_or(v, fn(j : json::Json, path : String) { comma_protocol::decode_incoming_task_request(j, path) }) {
+          Ok(row) => self.requests_update_incoming(ws, [row], None)
+          Err(_) => ()
+        }
+      Err(_) => ()
+    }
+  }
+  self.requests_call_settled(id, Some(refusal))
+}
+
+// Refused: done with the refusal; else every page read again first, then `then` and done (a failed read leaves the
+// change done: `#reread` ignores it).
+fn Core::requests_call_done(self : Core, id : Int, failed : Option[String], then : () -> Unit) -> Unit {
+  match failed {
+    Some(_) => self.requests_call_settled(id, failed)
+    None =>
+      self.requests_reread_for(id, fn() {
+        if self.requests_call_alive(id) {
+          then()
+        }
+        self.requests_call_settled(id, None)
+      })
+  }
+}
+
+// `#reread` for call `id`: each page in turn while the call is the open Account's; once it is not (another Account
+// came while a page read), the rest is not read for it and it ends voided.
+fn Core::requests_reread_for(self : Core, id : Int, done : () -> Unit) -> Unit {
+  self.requests_reread_call(id, self.requests_topics(), 0, done)
+}
+
+fn Core::requests_reread_call(self : Core, id : Int, pages : Array[String], i : Int, done : () -> Unit) -> Unit {
+  if !self.requests_call_alive(id) {
+    return self.requests_call_settled(id, None)
+  }
+  if i >= pages.length() {
+    done()
+    return
+  }
+  self.requests_load(pages[i], true, false, fn() { self.requests_reread_call(id, pages, i + 1, done) })
+}
+
+// The one end of a change: its record taken once (a later answer, timeout or step finds none and does nothing). One of
+// the Account open now leaves its result; one of an Account closed since leaves nothing.
+fn Core::requests_call_settled(self : Core, id : Int, failed : Option[String]) -> Unit {
+  let c = match self.treq.calls.get(id) {
+    Some(c) => c
+    None => return
+  }
+  self.treq.calls.remove(id)
+  if c.account == self.account_open {
+    self.requests_result(c.place, c.key, failed, if failed is None { c.accepted } else { None }, origins=c.origins, invite=if failed is None { c.invite } else { None })
+  }
+  self.bump_extra()
+}
+
+// A Requests change command's key, and whether it is the workspace's (else the account's own): as `requests_call`
+// names it.
+fn requests_change_key(cmd : ExtraCmd) -> Option[(Bool, String)] {
+  match cmd {
+    ExtraCmd::SetRequestMode(grant, _) | ExtraCmd::RevokeGrant(grant) => Some((true, "grant:" + grant))
+    ExtraCmd::Block(user) | ExtraCmd::Unblock(user) => Some((true, "block:" + user))
+    ExtraCmd::SendRequest(grant, _, _) => Some((true, "request:" + grant))
+    ExtraCmd::AcceptTaskRequest(id, _) | ExtraCmd::DeclineTaskRequest(id, _) | ExtraCmd::AcceptTaskRequestOn(id, _) |
+    ExtraCmd::ArchiveIncomingRequest(id) => Some((true, "task_request:" + id))
+    ExtraCmd::MoreTaskRequests => Some((true, "task_requests_more"))
+    ExtraCmd::ReplyCftRequest(id, _) => Some((true, "cft_reply:" + id))
+    ExtraCmd::WithdrawSentRequest(id) | ExtraCmd::UpdateSentRequest(id, _) | ExtraCmd::HideSentRequest(id) => Some((true, "sent_request:" + id))
+    ExtraCmd::CreateInvite => Some((true, "invite:create"))
+    ExtraCmd::AcceptEntered => Some((false, "invite:accept"))
+    ExtraCmd::NearbyAccept(_, _) => Some((false, "invite:nearby"))
+    ExtraCmd::Unlink(id) => Some((false, "link:" + id))
+    ExtraCmd::SetOwnAuto(_) => Some((true, "own"))
+    ExtraCmd::UnlinkCft(org) => Some((false, "cft:" + org))
+    _ => None
+  }
+}
+
+// (more than a frame's worth of changes ending at once: the oldest let go of)
+let REQ_RESULTS_KEPT : Int = 64
+
+fn Core::requests_result(self : Core, place : String, key : String, failed : Option[String], accepted : Option[(String, String, String)], origins? : Array[String], invite~ : Option[(Int, String, Bool)] = None) -> Unit {
+  let t = self.treq
+  t.next_result = t.next_result + 1
+  let origins = match origins { Some(o) => o; None => [t.origin] }
+  t.results.push(ReqResult::{ id: t.next_result, place, key, failed, accepted, invite, origins })
+  if t.results.length() > REQ_RESULTS_KEPT {
+    let _ = t.results.remove(0)
+  }
+  self.bump_extra()
+}
+
+///|
+/// A key's results let go of (a new link entered or cleared: an Accept of the one before is not this one's).
+fn Core::requests_forget_results(self : Core, key : String) -> Unit {
+  let keep : Array[ReqResult] = []
+  for r in self.treq.results {
+    if r.key != key {
+      keep.push(r)
+    }
+  }
+  self.treq.results.clear()
+  for r in keep {
+    self.treq.results.push(r)
+  }
+}
+
+///|
+/// Another account (or none): what the pages showed and read goes, the pages watched stay watched and read once the
+/// new account's workspaces are known (`requests_workspaces_changed`). Unlike task-requests.ts :542-555, a read of the
+/// account before never shows: its lease ended, so its answers are dropped (`on_product`), and nothing waits for it.
+fn Core::requests_forget_account(self : Core) -> Unit {
+  let t = self.treq
+  // (`evictIdle`: the pages no view watches stop now)
+  for p in t.idle.keys() {
+    match t.idle.get(p) {
+      Some(id) => self.cancel_timer(id)
+      None => ()
+    }
+    self.requests_stop(p)
+  }
+  t.idle.clear()
+  for p in t.retry.keys() {
+    match t.retry.get(p) {
+      Some(id) => self.cancel_timer(id)
+      None => ()
+    }
+  }
+  t.retry.clear()
+  // (each read in flight is voided, not ended: it is no page's any more, so the new account's reads start at once, and
+  // it ends for whoever waits for it when its requests do (task-requests.ts: the call returns when its read does),
+  // showing nothing; one waiting for the old account's workspaces' list has no request of its own: given up now)
+  t.reading.clear()
+  let waiting : Array[ReqRead] = []
+  for id in t.reads.keys() {
+    match t.reads.get(id) {
+      Some(r) => {
+        r.void = true
+        r.again = None
+        if r.asked.length() == 0 {
+          waiting.push(r)
+        }
+      }
+      None => ()
+    }
+  }
+  t.ws_waiting.clear()
+  for r in waiting {
+    self.requests_read_ended(r)
+  }
+  t.shown.clear()
+  t.extras.clear()
+  t.failures.clear()
+  t.swarm_off_at.clear()
+  // (the changes in flight end by themselves, when their requests do: a call is its Account instance's, so the new
+  // one's are neither held up nor shown busy by them; the results were the Account's)
+  t.results.clear()
+}
+
+// (`contactsOf`'s order: the latest first, then by the name shown as `localeCompare` orders it; stable)
+fn people_ordered(cs : Array[comma_protocol::Contact]) -> Array[comma_protocol::Contact] {
+  let name_of = fn(c : comma_protocol::Contact) -> String { if c.name != "" { c.name } else { c.email } }
+  let out : Array[comma_protocol::Contact] = []
+  for c in cs {
+    let mut at = out.length()
+    for j, d in out {
+      let ca = c.last_at.unwrap_or(0.0)
+      let da = d.last_at.unwrap_or(0.0)
+      if ca > da || (ca == da && comma_i18n::name_after(name_of(d), name_of(c))) {
+        at = j
+        break
+      }
+    }
+    out.insert(at, c)
+  }
+  out
+}

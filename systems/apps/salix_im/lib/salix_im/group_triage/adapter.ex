@@ -7,8 +7,9 @@ defmodule SalixIM.GroupTriage.Adapter do
   `capabilities/0` declares how the platform escalates a message that needs
   more than one reply (`thread_escalation`):
 
-  * `:task_thread`: a Task of the Group's Task agent, bound to the message's
-    thread, so later replies there reach it. `escalate/4` answers
+  * `:task_thread`: a private, read-only investigation Task
+    (`SalixIM.GroupTriageTask`); nothing is written to the chat until its
+    result comes back to the batch. `escalate/4` answers
     `{:ok, task_conversation_id}`.
   * `:router_reply`: the Router gets the message and answers with its own
     tools. `escalate/4` answers `:ok`.
@@ -39,8 +40,23 @@ defmodule SalixIM.GroupTriage.Adapter do
   @doc "Sets one resolved emoji (standard or platform custom token) on the newest message."
   @callback react(batch(), connect(), String.t(), keyword()) :: {:ok, term()} | {:error, term()}
 
+  @doc """
+  Whether the chat may have members from outside the organization: `false`
+  only when the platform, read live, says it has none. Anything else, an
+  unreadable chat included, is `true`, and triage then neither reads nor
+  writes the team's description and project knowledge for it.
+  """
+  @callback external_chat?(batch(), connect(), keyword()) :: boolean()
+
   @doc "Answers the newest message."
   @callback reply(batch(), connect(), String.t(), keyword()) :: {:ok, term()} | {:error, term()}
+
+  @doc """
+  Reads the chat or thread again right before triage writes to it: whether
+  the newest message is still there, unchanged, with nobody writing after it.
+  An unreadable chat answers `false`, so nothing is written.
+  """
+  @callback current?(batch(), connect(), keyword()) :: boolean()
 
   @callback escalate(batch(), connect(), map(), keyword()) ::
               {:ok, String.t()} | :ok | {:error, term()}
@@ -52,6 +68,17 @@ defmodule SalixIM.GroupTriage.Adapter do
   runs on CMFT (`SalixIM.Ports.CmftVoice`).
   """
   @callback router_metadata(batch(), connect()) :: map()
+
+  @doc """
+  Other work that already answers the batch's thread, read before
+  evaluation: `{:silence, reason}` keeps the batch silent with no
+  evaluation; `{:ok, state}` gives the evaluator that work's state (`nil`
+  for none), only for a chat without outside members.
+  """
+  @callback coordination(batch(), connect(), keyword()) ::
+              {:silence, String.t()} | {:ok, map() | nil}
+
+  @optional_callbacks coordination: 3
 
   @doc "Whether the Router may still answer in the batch's chat (a Telegram connect's allowed chats)."
   @callback router_allowed?(batch(), connect()) :: boolean()
@@ -75,7 +102,8 @@ defmodule SalixIM.GroupTriage.Adapter do
   @adapters %{
     "feishu" => SalixIM.GroupTriage.LarkSuite,
     "lark" => SalixIM.GroupTriage.LarkSuite,
-    "telegram" => SalixIM.GroupTriage.Telegram
+    "telegram" => SalixIM.GroupTriage.Telegram,
+    "slack" => SalixIM.GroupTriage.Slack
   }
 
   @doc "The providers group triage serves."

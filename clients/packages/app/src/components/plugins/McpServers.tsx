@@ -10,9 +10,6 @@ import { toast } from "@comma/ui/components/toast";
 import { useState } from "react";
 import { openNativePlatformExternalUrl } from "../../nativePlatformActions";
 
-/** What a search on the Plugins page finds this section by. */
-export const MCP_SERVER_KEYWORDS = ["MCP", "server", "custom", "服务器", "自定义"];
-
 /**
  * The MCP servers this workspace connected by address (the core's `mcpServers`),
  * however they were added, and the way to add one. A sign-in opens in the browser;

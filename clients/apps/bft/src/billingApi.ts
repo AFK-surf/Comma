@@ -44,7 +44,6 @@ export const autoTopupSaveSchema = autoTopupSchema.extend({
 });
 
 export const billingChatChannels = ["slack", "feishu", "lark"] as const;
-export const billingChannels = ["email", ...billingChatChannels] as const;
 export type BillingChatChannel = (typeof billingChatChannels)[number];
 
 export const billingAlertTargetsSchema = z.object({

@@ -344,9 +344,6 @@ export function noteSelectionsSent(ids: Iterable<string>) {
   }
 }
 
-/** Whether the selection went with a message (and was not taken off its composer). */
-export const selectionWasSent = (id: string) => sent.has(id);
-
 /**
  * How many of a draft's attachments go with its message as files a message counts: those uploaded or uploading (the
  * core's `enqueueSend`). A file kept on this computer is not one of them.

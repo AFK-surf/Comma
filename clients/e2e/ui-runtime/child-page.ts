@@ -43,7 +43,6 @@ import {
 } from "./realm";
 import { routeRequests } from "./realm-http";
 import { routePlatform } from "./realm-platform";
-import { exchangeLog, recordedLine } from "./scripted-peer";
 import {
   frameHello,
   workerPreludeParameter,
@@ -493,12 +492,8 @@ const outsideWorld: string[] = [];
  * (./realm.ts): each worker runs on a runtime of its own (./worker-realm.ts),
  * and the world reaches it on the worker's port.
  */
-function enterWorld(options: { replay?: boolean } = {}): PageWorld {
+function enterWorld(): PageWorld {
   if (pageWorld) return pageWorld;
-  // What the page and its first worker exchange and where the page rests:
-  // the same notes whether a worker runs or a record is played.
-  const log = exchangeLog(() => runtime.elapsed());
-  let line: ReturnType<typeof recordedLine> | undefined;
   // The page's time moves as in a test without a world: frame by frame.
   // A step in which the page did something (a timer, an observer's
   // notification, an animation's event, a scroll) may leave it something to
@@ -572,19 +567,6 @@ function enterWorld(options: { replay?: boolean } = {}): PageWorld {
   routePlatform(runtime, (what) => outsideWorld.push(what));
   const HostWorker = host.Worker!;
   window.Worker = function (url: string | URL, workerOptions?: WorkerOptions) {
-    // The view alone: its worker is a line to the player of a record, which
-    // the world runs as it would run the worker.
-    if (options.replay) {
-      line = recordedLine();
-      realm.route(
-        "worker 1",
-        line.endpoint as unknown as Parameters<typeof realm.route>[1],
-        () => {},
-        { ran: log.ran }
-      );
-      log.sends(line.endpoint);
-      return line.endpoint;
-    }
     const resolved = new URL(url, location.href);
     // A worker of the shipped web build runs the realm's modules first: the
     // test server puts them before its script (vitest.config.ts, servedWebApp).
@@ -600,7 +582,6 @@ function enterWorld(options: { replay?: boolean } = {}): PageWorld {
       [workerRoutesParameter]: JSON.stringify(routes),
     }).toString();
     const worker = new HostWorker(resolved, workerOptions);
-    const first = workers.size === 0;
     // The worker's script is loading until its realm says it is set up.
     const loaded = loadingStarted();
     let calls = 0;
@@ -613,15 +594,8 @@ function enterWorld(options: { replay?: boolean } = {}): PageWorld {
         if (!("reply" in message)) return;
         replies.get(message.reply)?.(message);
         replies.delete(message.reply);
-      },
-      {
-        ran: (data) => {
-          if (first) log.ran(data);
-        },
       }
     );
-    // What the page sends its worker, as it sends it.
-    if (first) log.sends(worker);
     // A worker that failed to load or threw answers nothing: its error is
     // the answer to whatever the world asked it.
     worker.addEventListener("error", (event) => {
@@ -656,21 +630,9 @@ function enterWorld(options: { replay?: boolean } = {}): PageWorld {
   } as unknown as typeof Worker;
   enterFrames(realm, workers);
   pageWorld = {
-    exchanged: () => log.entries,
-    step: log.step,
-    due: log.due,
-    inject: (data) => line?.inject(data),
     page: {
       settle: (now) =>
-        serial(() =>
-          named(
-            "the page to rest",
-            realm.control.settle(now).then((report) => {
-              log.rested();
-              return report;
-            })
-          )
-        ),
+        serial(() => named("the page to rest", realm.control.settle(now))),
       deliver: (from, id, detail) =>
         named(`message ${id} from ${from}`, realm.control.deliver(from, id, detail)),
     },

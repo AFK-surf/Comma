@@ -1854,7 +1854,6 @@ describe("TasksRoute", () => {
     await flush();
 
     expect(currentView()).toBe("board");
-    expect(screen.queryByTestId("tasks-inbox-view")).toBeNull();
     expect(screen.getByRole("button", { name: /Board task/ })).toBeVisible();
   });
 });

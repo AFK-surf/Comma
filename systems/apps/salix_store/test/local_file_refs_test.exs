@@ -4,7 +4,7 @@ defmodule SalixStore.LocalFileRefsTest do
   alias SalixStore.{LocalFileRefs, Repo}
 
   setup do
-    Repo.query!("TRUNCATE local_file_refs")
+    Repo.query!("DELETE FROM local_file_refs")
     :ok
   end
 

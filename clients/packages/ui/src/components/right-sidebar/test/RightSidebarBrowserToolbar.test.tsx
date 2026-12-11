@@ -34,25 +34,10 @@ describe("RightSidebarBrowserToolbar", () => {
     const addressInput = screen.getByRole("textbox", { name: "Address" });
     const toolbar = screen.getByRole("form", { name: "Browser navigation" });
     expect(addressInput).toHaveAttribute("placeholder", "Search or enter URL");
-    // The address field carries no focus ring; focus reads from the caret.
-    expect(addressInput.parentElement).not.toHaveClass(
-      "focus-within:shadow-focus-gray"
-    );
-    expect(toolbar).toHaveClass("h-10", "py-sm");
-    expect(toolbar).not.toHaveClass("h-8", "py-xxs");
     expect(screen.queryByRole("button", { name: "Go" })).not.toBeInTheDocument();
-    const navigationButtons = [
-      screen.getByRole("button", { name: "Back" }),
-      screen.getByRole("button", { name: "Forward" }),
-      screen.getByRole("button", { name: "Reload" }),
-    ];
-    navigationButtons.forEach((button) => {
-      expect(button).toHaveClass("size-7", "rounded-sm", "p-xs");
-      expect(button).not.toHaveClass("rounded-md", "p-xxs");
-    });
-    expect(navigationButtons[0]?.parentElement).toHaveClass("gap-xs");
-    expect(navigationButtons[0]?.parentElement).not.toHaveClass("gap-md");
-    expect(navigationButtons[1]).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Back" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Forward" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Reload" })).toBeEnabled();
 
     fireEvent.change(addressInput, { target: { value: "example.org" } });
     expect(handleAddressChange).toHaveBeenCalledWith("example.org");
@@ -322,7 +307,6 @@ describe("RightSidebarBrowserToolbar", () => {
       name: "Cancel element selection",
     });
     expect(inspectButton).toHaveAttribute("aria-pressed", "true");
-    expect(inspectButton).toHaveClass("text-fg-brand-primary");
   });
 
   it("opens the page menu at its More actions button, or offers the system browser without an enabled one", () => {

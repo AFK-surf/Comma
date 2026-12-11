@@ -34,6 +34,11 @@ fn pdt_frame(r : PcbRun, t : ui::Tester) -> Unit {
 
 fn pdt_answer(r : PcbRun, t : ui::Tester, method : String, path : String, status : Int, body : String) -> Unit {
   r.answer(method, path, status, body)
+  // (the incoming requests are one list of the Requests page's read: the rest of it answered, so the page shows)
+  if path.contains("/task-requests?status=all") {
+    pdt_frame(r, t)
+    page_rest_of(r.h)
+  }
   pdt_frame(r, t)
 }
 
@@ -349,8 +354,10 @@ test "plugins multi-account: per-account rows render email labels with Add accou
   debug_assert(pdt_body(r, "POST", PDT_GO + "/reauthorize").contains("\"mode\":\"add\""), "add mode sent: " + pdt_body(r, "POST", PDT_GO + "/reauthorize"))
   pdt_answer(r, t, "POST", PDT_GO + "/reauthorize", 200, "{\"plugin\":" + pdt_plugin("google", "Google", true) + ",\"authorization\":null}")
   pdt_answer(r, t, "GET", PDT_GO + "/personal-sources", 200, multi)
-  let rem_btn = comma_app::msg("plugins_remove_account_named", args=[("account", "personal@example.com")])
-  pdt_click(r, t, view::Role::Button, rem_btn)
+  let more_btn = comma_app::msg("plugins_station_more", args=[("name", "personal@example.com")])
+  pdt_click(r, t, view::Role::Button, more_btn)
+  t.act(view::Role::MenuItem, view::Action::Activate, label=comma_app::msg("plugins_remove_account"))
+  pdt_frame(r, t)
   debug_assert(r.asks("DELETE", PDT_GO + "/personal-sources/accounts/ca_personal?toolkit=gmail") == 1, "DELETE sent")
   pdt_answer(r, t, "DELETE", PDT_GO + "/personal-sources/accounts/ca_personal?toolkit=gmail", 200, "{\"removed\":true,\"toolkit\":\"gmail\",\"accountId\":\"ca_personal\",\"remoteDeleted\":true}")
   debug_assert(r.asks("GET", PDT_GO + "/personal-sources") == 3, "reloaded after remove")

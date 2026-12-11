@@ -36,9 +36,16 @@ defmodule SalixSignal.GroupCallTest do
   # Upper bound for any wait on a loaded machine; a wait ends as soon as
   # its message arrives.
   @wait_ms 30_000
+  @clock_speed_up 10
+  @clock_wait_ms @wait_ms * @clock_speed_up
 
   setup_all do
     %{chain: FakeChat.chain()}
+  end
+
+  defmodule OrdinaryGroupDirectory do
+    @moduledoc false
+    def get_group(group_id), do: {:ok, %{"group_id" => group_id}}
   end
 
   setup %{chain: chain} do
@@ -51,7 +58,12 @@ defmodule SalixSignal.GroupCallTest do
         "max_calls_per_node" => 50
       })
 
-    env = [model_mod: Fake, fake_model_observer: SystemsRuntime.Proc.self(), metering_mod: nil]
+    env = [
+      model_mod: Fake,
+      fake_model_observer: SystemsRuntime.Proc.self(),
+      metering_mod: nil,
+      group_directory_mod: OrdinaryGroupDirectory
+    ]
 
     previous =
       Enum.map(env, fn {key, _} -> {key, SystemsRuntime.fetch_env(:salix_voice, key)} end)
@@ -97,7 +109,7 @@ defmodule SalixSignal.GroupCallTest do
        ctx do
     # Heartbeats (1 s), the key switch and the leave linger run on
     # SystemsClock; audio stays real time.
-    SystemsClock.speed_up(10)
+    SystemsClock.speed_up(@clock_speed_up)
     on_exit(&SystemsClock.reset/0)
 
     FakeSfu.put_devices(ctx.sfu, [
@@ -384,21 +396,33 @@ defmodule SalixSignal.GroupCallTest do
   end
 
   # Reads messages until `fun` returns true (it may consume one message per
-  # call), for at most @wait_ms.
-  defp eventually_receive(fun, deadline \\ System.monotonic_time(:millisecond) + @wait_ms) do
+  # call), for at most @wait_ms of real time (scaled by @clock_speed_up on SystemsClock).
+  defp eventually_receive(
+         fun,
+         deadline \\ SystemsClock.monotonic_time(:millisecond) + @clock_wait_ms
+       ) do
     cond do
       fun.() -> true
-      System.monotonic_time(:millisecond) > deadline -> false
+      SystemsClock.monotonic_time(:millisecond) > deadline -> false
       true -> eventually_receive(fun, deadline)
     end
   end
 
-  # Polls `fun` every 20 ms until it returns true, for at most @wait_ms.
-  defp eventually(fun, deadline \\ System.monotonic_time(:millisecond) + @wait_ms) do
+  # Polls `fun` with progressive backoff until it returns true, for at most @wait_ms of real time.
+  defp eventually(fun, deadline \\ SystemsClock.monotonic_time(:millisecond) + @clock_wait_ms),
+    do: do_eventually(fun, deadline, 5)
+
+  defp do_eventually(fun, deadline, sleep_ms) do
     cond do
-      fun.() -> true
-      System.monotonic_time(:millisecond) > deadline -> false
-      true -> SystemsRuntime.Proc.sleep(20) && eventually(fun, deadline)
+      fun.() ->
+        true
+
+      SystemsClock.monotonic_time(:millisecond) > deadline ->
+        false
+
+      true ->
+        SystemsRuntime.Proc.sleep(sleep_ms)
+        do_eventually(fun, deadline, min(sleep_ms * 2, 20))
     end
   end
 

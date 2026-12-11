@@ -11,7 +11,8 @@ defmodule SalixIM.SignalProviderTest do
 
   use SalixAgent.TestSupport.Settle
   alias SalixIM.{Provider, ProviderConnects, ProviderIdentity, SignalConnects, SignalInbound}
-  alias SalixStore.{CasRecord, Ids, Keys, S3}
+  alias SalixIM.TestSupport.RouterFixture
+  alias SalixStore.{CasRecord, Keys, S3}
   alias SalixStore.S3.Fake
 
   @account "00000000-0000-4000-8000-00000000a001"
@@ -97,6 +98,12 @@ defmodule SalixIM.SignalProviderTest do
     def leave_group(_account_id, _peer), do: {:ok, %{}}
   end
 
+  defmodule PausedSwarm do
+    @moduledoc "An AI colleague whose lead paused it (`SalixIM.Ports.CmftVoice`)."
+    def triage_voice(_group_id), do: {:ok, :paused}
+    def swarm_paused?(_group_id), do: {:ok, true}
+  end
+
   setup do
     previous = %{
       s3: SystemsRuntime.get_env(:salix_store, :s3_backend),
@@ -108,6 +115,7 @@ defmodule SalixIM.SignalProviderTest do
     start_supervised!(S3.Fake)
     SalixAgent.TestSupport.configure_control_fixtures!()
     SystemsRuntime.put_env(:salix_im, :signal_account_mod, FakeAccount)
+    SystemsRuntime.put_env(:salix_im, :agent_delivery_mod, SalixIM.TestSupport.NoopAgentDelivery)
     SystemsRuntime.put_env(:salix_im, :signal_test_pid, SystemsRuntime.Proc.self())
 
     on_exit(fn ->
@@ -119,32 +127,27 @@ defmodule SalixIM.SignalProviderTest do
     end)
 
     tenant = SalixAgent.TestSupport.new_tenant_id()
-    {group_id, router_id} = group_with_router(tenant)
+    {group_id, router_id} = RouterFixture.group_with_router(tenant)
     %{tenant: tenant, group_id: group_id, router_id: router_id}
+  end
+
+  # The Group is an AI colleague's, and its lead paused it.
+  defp pause!(group_id) do
+    previous = SystemsRuntime.get_env(:salix_im, :cmft_voice_mod)
+    SystemsRuntime.put_env(:salix_im, :cmft_voice_mod, PausedSwarm)
+    ExUnit.Callbacks.on_exit(fn -> restore(:salix_im, :cmft_voice_mod, previous) end)
+
+    {:ok, _group} =
+      SalixStore.CasRecord.update(
+        SalixStore.Keys.ctl_group(group_id),
+        &Map.put(&1, "operator", true)
+      )
+
+    :ok
   end
 
   defp restore(app, key, nil), do: SystemsRuntime.delete_env(app, key)
   defp restore(app, key, value), do: SystemsRuntime.put_env(app, key, value)
-
-  defp group_with_router(tenant) do
-    group_id = Ids.new_group_id(tenant)
-
-    router =
-      SalixAgent.TestSupport.create_control_agent!(Ids.new_agent_id(group_id), %{
-        "tenant_id" => tenant,
-        "group_id" => group_id,
-        "name" => "Router",
-        "role" => "router"
-      })
-
-    {:ok, _} =
-      CasRecord.update(
-        Keys.ctl_group(group_id),
-        &Map.put(&1, "router_agent_id", router["agent_id"])
-      )
-
-    {group_id, router["agent_id"]}
-  end
 
   defp message(sender, text, opts \\ []) do
     %{
@@ -227,7 +230,7 @@ defmodule SalixIM.SignalProviderTest do
       assert {:error, :not_found} = SignalConnects.find_signal_connect(@account, @bob)
 
       # A second Group cannot take the bound peer; its claim stays pending.
-      {other_group, _router} = group_with_router(ctx.tenant)
+      {other_group, _router} = RouterFixture.group_with_router(ctx.tenant)
 
       {:ok, other} =
         SignalConnects.start_claim(ctx.tenant, other_group, @account, "comma_user:u1")
@@ -313,7 +316,7 @@ defmodule SalixIM.SignalProviderTest do
       {:ok, _} =
         CasRecord.update(peer_key, &Map.merge(&1, %{"created_at" => 0, "updated_at" => 0}))
 
-      {other_group, _router} = group_with_router(ctx.tenant)
+      {other_group, _router} = RouterFixture.group_with_router(ctx.tenant)
       {:ok, other} = SignalConnects.start_claim(ctx.tenant, other_group, @account, "u")
 
       remove =
@@ -340,6 +343,31 @@ defmodule SalixIM.SignalProviderTest do
   end
 
   describe "Router ingress" do
+    # An error holds the account's whole delivery queue and retries it
+    # (`SalixSignal.Account.Delivery`), so every later message of every
+    # Group on the account would wait until the pause ends.
+    test "a paused AI colleague's Group takes a person's message without a retry", ctx do
+      connect = bind!(ctx, @alice)
+      pause!(ctx.group_id)
+      assert :ok = SignalInbound.deliver(message(@alice, "hi", timestamp: 1_700_000_000_777))
+      source_id = "im_provider:signal:#{connect["connect_id"]}:#{@alice}:1700000000777"
+      # Nothing reached the Router: `router_inputs/2` waits for an input, so
+      # the Conversation is read once here.
+      {:ok, conversation} = SalixIM.RouterConversationInput.ensure(ctx.group_id)
+
+      {:ok, messages} =
+        SalixIM.Conversations.list_group_conversation_messages(
+          ctx.group_id,
+          conversation["conversation_id"],
+          limit: 50
+        )
+
+      refute Enum.any?(
+               messages,
+               &(get_in(&1, ["agent_input", :trusted_origin, "source_message_id"]) == source_id)
+             )
+    end
+
     test "a bound sender's message reaches the Router Conversation once", ctx do
       connect = bind!(ctx, @alice)
       event = message(@alice, "What is on my calendar?", timestamp: 1_700_000_000_123)

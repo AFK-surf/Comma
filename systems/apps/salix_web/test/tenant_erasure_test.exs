@@ -452,6 +452,73 @@ defmodule SalixWeb.TenantErasureTest do
     assert {:error, :not_found} = S3.get(blob_key)
   end
 
+  test "erases a tenant's Slack group triage records and keeps a bystander's" do
+    tenants =
+      for name <- ["Erased", "Bystander"] do
+        {:ok, tenant} = Tenants.create(%{"name" => name})
+        tid = tenant["tenant_id"]
+        {:ok, group} = Groups.create(%{"name" => "Group"}, tid)
+        gid = group["group_id"]
+        now = SystemsClock.utc_now()
+
+        {:ok, _source} =
+          SalixStore.SlackGroupTriage.upsert_source(%{
+            tenant_id: tid,
+            provider: "slack",
+            connect_id: "con_slack",
+            group_id: gid,
+            router_agent_id: "agt_router",
+            enabled: true
+          })
+
+        {:ok, _chat} =
+          SalixStore.SlackGroupTriage.add_or_enable_chat(%{
+            tenant_id: tid,
+            provider: "slack",
+            connect_id: "con_slack",
+            group_id: gid,
+            chat_id: "C0RD"
+          })
+
+        {:ok, :appended, _id} =
+          SalixStore.SlackGroupTriage.append_ambient_message(
+            %{
+              tenant_id: tid,
+              provider: "slack",
+              group_id: gid,
+              connect_id: "con_slack",
+              router_agent_id: "agt_router",
+              chat_id: "C0RD"
+            },
+            %{message_id: "1795080000.000100", text: "hi", sent_at_ms: 1_795_080_000_000}
+          )
+
+        :ok = SalixStore.SlackGroupTriage.enable_tenant(tid, %{}, now: now)
+        {tid, gid}
+      end
+
+    [{erased, erased_group}, {bystander, _group}] = tenants
+    drain_erasure!(erased, group_ids: [erased_group])
+
+    counts = fn tid ->
+      for table <-
+            ~w(slack_group_triage_batches slack_group_triage_chats slack_group_triage_sources slack_group_triage_tenants) do
+        [[count]] =
+          Repo.query!("SELECT count(*)::int FROM #{table} WHERE tenant_id = $1", [tid]).rows
+
+        count
+      end
+    end
+
+    assert counts.(erased) == [0, 0, 0, 0]
+    assert counts.(bystander) == [1, 1, 1, 1]
+
+    for table <-
+          ~w(slack_group_triage_batches slack_group_triage_chats slack_group_triage_sources slack_group_triage_tenants) do
+      Repo.query!("DELETE FROM #{table} WHERE tenant_id = $1", [bystander])
+    end
+  end
+
   test "paginates across agents using salix_agents as cursor and unions agent_ids in purge queue" do
     {:ok, tenant} = Tenants.create(%{"name" => "Paginated"})
     tid = tenant["tenant_id"]

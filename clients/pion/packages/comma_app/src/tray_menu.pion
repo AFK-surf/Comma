@@ -38,19 +38,13 @@ let TRAY_CAPSULE_HEIGHT : Double = comma_tokens::space_xl
 #derive(Eq, Debug)
 pub enum TrayMenuAction {
   OpenComma
-  NewTask
   QuickChat
   OpenTask(String)
   MoreTasks
   RefreshUsage
   OpenUsageSettings
-  ToggleMeeting
   OpenSettings
   CheckUpdates
-  ToggleKeepAwake
-  RevealDownload
-  ResetComma
-  SignOut
   Quit
   Dismiss
 }
@@ -62,12 +56,8 @@ pub struct TrayMenuExtras {
   pub open_keys : String
   pub quick_chat_enabled : Bool
   pub quick_chat_hint : String
-  pub can_meeting : Bool
   pub usage_refreshing : Bool
   pub usage_refresh_failed : Bool
-  pub awake_while_working : Bool
-  pub has_last_download : Bool
-  pub has_desk : Bool
   pub now_ms : Int64
 }
 
@@ -77,12 +67,8 @@ pub let tray_menu_extras_default : TrayMenuExtras = TrayMenuExtras::{
   open_keys: "",
   quick_chat_enabled: false,
   quick_chat_hint: "",
-  can_meeting: false,
   usage_refreshing: false,
   usage_refresh_failed: false,
-  awake_while_working: false,
-  has_last_download: false,
-  has_desk: false,
   now_ms: 0L,
 }
 
@@ -90,8 +76,6 @@ pub let tray_menu_extras_default : TrayMenuExtras = TrayMenuExtras::{
 /// One rendered row inside the tray menu snapshot.
 #derive(Eq, Debug)
 pub enum TrayRowKind {
-  // Brand + workspace/account header: (title, subtitle, signed_in, recording)
-  BrandHeader(String, String, Bool, Bool)
   // Thin horizontal separator between sections (never doubled or dangling)
   Separator
   // Uppercase muted section header (StatusMenuController.swift `headerTitle`)
@@ -525,16 +509,12 @@ pub fn tray_menu_snapshot(m : comma_app_state::AppModel, extras : TrayMenuExtras
     comma_app_state::MeetingRecorder::Recording(_, _) => true
     _ => false
   }
-  let uploading = match meeting {
-    comma_app_state::MeetingRecorder::Uploading(_) => true
-    _ => false
-  }
   let now_ms = if extras.now_ms > 0L { extras.now_ms } else { m.clock.get() }
   let rows : Array[TrayRowKind] = Array::with_capacity(28)
   let row_ids : Array[String] = Array::with_capacity(28)
 
-  // 1. Top brand + workspace/account status header (live active workspace from m.ui.workspaces / m.ui.workspace_id;
-  // never fall back to the fixture "Smoke Workspace" literal before the workspace list arrives)
+  // (the workspace the usage is for: the live active one from m.ui.workspaces / m.ui.workspace_id, never the fixture
+  // "Smoke Workspace" before the workspace list arrives)
   let acc = m.account.get()
   let feed = m.settings_feed.get()
   let active_ws_name = match current_workspace(m) {
@@ -546,47 +526,12 @@ pub fn tray_menu_snapshot(m : comma_app_state::AppModel, extras : TrayMenuExtras
   } else {
     ""
   }
-  let header_title = if !signed_in {
-    "Comma"
-  } else if active_ws_name != "" {
-    active_ws_name
-  } else if fallback_ws != "" {
-    fallback_ws
-  } else if acc.name != "" {
-    acc.name
-  } else {
-    "Comma"
-  }
-  let header_sub = if !signed_in {
-    en_zh("Not signed in", "未登录")
-  } else if acc.email != "" {
-    acc.email
-  } else if acc.name != "" && acc.name != header_title {
-    acc.name
-  } else {
-    en_zh("Connected", "已连接")
-  }
-  push_row(rows, row_ids, "brand", TrayRowKind::BrandHeader(header_title, header_sub, signed_in, recording))
-  push_sep(rows, row_ids)
-
-  // 2. Primary actions: Open Comma, New Task, Quick Chat, Meeting Recording
+  // 1. Open Comma and Quick Chat, from the top as the old tray (status-tray.ts :373-392: no header above them)
   let name_args = [("productName", "Comma")]
   let open_hint = tray_shortcut_display(extras.open_keys, m.platform)
   push_row(rows, row_ids, "action:open", TrayRowKind::ActionRow(msg("electron_tray_open", args=name_args), open_hint, TrayMenuAction::OpenComma, false, false, false, false, "", false))
-  if signed_in {
-    push_row(rows, row_ids, "action:new-task", TrayRowKind::ActionRow(en_zh("New Task", "新建任务"), "", TrayMenuAction::NewTask, false, false, false, false, "", false))
-    if extras.quick_chat_enabled {
-      push_row(rows, row_ids, "action:quick-chat", TrayRowKind::ActionRow(msg("electron_tray_quick_chat"), extras.quick_chat_hint, TrayMenuAction::QuickChat, false, false, false, false, "", false))
-    }
-    if extras.can_meeting {
-      if recording {
-        push_row(rows, row_ids, "action:meeting", TrayRowKind::ActionRow(en_zh("Stop Meeting Recording", "停止会议录制"), "", TrayMenuAction::ToggleMeeting, false, false, true, true, "", false))
-      } else if uploading {
-        push_row(rows, row_ids, "action:meeting", TrayRowKind::ActionRow(en_zh("Uploading Recording…", "正在上传录音…"), "", TrayMenuAction::ToggleMeeting, true, false, false, false, "", false))
-      } else {
-        push_row(rows, row_ids, "action:meeting", TrayRowKind::ActionRow(en_zh("Record Meeting", "开始会议录制"), "", TrayMenuAction::ToggleMeeting, false, false, false, false, "", false))
-      }
-    }
+  if signed_in && extras.quick_chat_enabled {
+    push_row(rows, row_ids, "action:quick-chat", TrayRowKind::ActionRow(msg("electron_tray_quick_chat"), extras.quick_chat_hint, TrayMenuAction::QuickChat, false, false, false, false, "", false))
   }
 
   // 3. In progress Tasks (signed in & non-empty)
@@ -704,29 +649,22 @@ pub fn tray_menu_snapshot(m : comma_app_state::AppModel, extras : TrayMenuExtras
     push_row(rows, row_ids, "action:usage-settings", TrayRowKind::ActionRow(msg("electron_tray_usage_settings"), "", TrayMenuAction::OpenUsageSettings, false, false, false, false, "", false))
   }
 
-  // 5. Settings & Desktop extras
+  // 5. Settings
   push_sep(rows, row_ids)
   let settings_key = if mac { "⌘ ," } else { "Ctrl+," }
   push_row(rows, row_ids, "action:settings", TrayRowKind::ActionRow(msg("electron_tray_settings"), settings_key, TrayMenuAction::OpenSettings, false, false, false, false, "", false))
-  if extras.has_desk {
-    push_row(rows, row_ids, "action:keep-awake", TrayRowKind::ActionRow(en_zh("Keep Awake While Working", "任务运行时保持唤醒"), "", TrayMenuAction::ToggleKeepAwake, false, extras.awake_while_working, false, false, "", false))
-    if extras.has_last_download {
-      push_row(rows, row_ids, "action:reveal-download", TrayRowKind::ActionRow(en_zh("Show Last Download in Folder", "在文件夹中显示最近下载"), "", TrayMenuAction::RevealDownload, false, false, false, false, "", false))
-    }
-  }
 
-  // 6. Version header, Check for Updates, Sign Out, Quit
+  // 6. Version header, Check for Updates, Quit (the old tray had no other row: status-tray.ts :360-450)
   push_sep(rows, row_ids)
   let ver = m.version
   if ver != "" {
     push_row(rows, row_ids, "version:header", TrayRowKind::SectionHeader(msg("electron_tray_version", args=[("productName", "Comma"), ("version", ver)])))
   }
   push_row(rows, row_ids, "action:check-updates", TrayRowKind::ActionRow(msg("electron_tray_check_updates"), "", TrayMenuAction::CheckUpdates, false, false, false, false, "", false))
-  if signed_in {
-    push_row(rows, row_ids, "action:sign-out", TrayRowKind::ActionRow(msg("nav_sign_out"), "", TrayMenuAction::SignOut, false, false, false, false, "", false))
-  }
   push_sep(rows, row_ids)
-  let quit_key = if mac { "⌘ Q" } else { "Ctrl+Q" }
+  // (the old tray's Quit is Electron's `quit` role: ⌘Q on the Mac; on Windows that role has no shortcut and Ctrl+Q
+  // quits nothing. Elsewhere the app takes no Ctrl+Q either, so none is shown that would not work)
+  let quit_key = if mac { "⌘ Q" } else { "" }
   push_row(rows, row_ids, "action:quit", TrayRowKind::ActionRow(msg("electron_tray_quit", args=name_args), quit_key, TrayMenuAction::Quit, false, false, false, false, "", false))
 
   TrayMenuSnapshot::{ rows, row_ids, signed_in, recording }
@@ -740,7 +678,6 @@ pub fn tray_menu_estimated_height(snap : TrayMenuSnapshot) -> Double {
   let mut h = comma_tokens::space_sm * 2.0 + 2.0
   for r in snap.rows {
     match r {
-      TrayRowKind::BrandHeader(_, _, _, _) => h = h + 44.0
       TrayRowKind::Separator => h = h + 9.0
       TrayRowKind::SectionHeader(_) => h = h + 22.0
       TrayRowKind::ActionRow(_, _, _, _, _, _, _, _, _) => h = h + 26.0
@@ -840,7 +777,6 @@ fn tray_rec_capsule(parent : view::View) -> Unit {
 // recording state, keep-awake checkmark) so in-place signal updates never rebuild the menu or steal keyboard focus.
 #derive(Eq)
 enum TrayRowSlot {
-  BrandSlot
   SepSlot
   HeaderSlot
   ActionSlot(TrayMenuAction)
@@ -849,7 +785,6 @@ enum TrayRowSlot {
 
 fn tray_row_slot(r : TrayRowKind) -> TrayRowSlot {
   match r {
-    TrayRowKind::BrandHeader(_, _, _, _) => TrayRowSlot::BrandSlot
     TrayRowKind::Separator => TrayRowSlot::SepSlot
     TrayRowKind::SectionHeader(_) => TrayRowSlot::HeaderSlot
     TrayRowKind::ActionRow(_, _, act, _, _, _, _, _, _) => TrayRowSlot::ActionSlot(act)
@@ -1042,13 +977,6 @@ fn tray_action_row_view(
   })
 }
 
-#derive(Eq)
-enum TrayBrandBadge {
-  None
-  Rec
-  Online
-}
-
 fn tray_mount_slot(
   parent : view::View,
   menu : headless::Menu,
@@ -1058,66 +986,6 @@ fn tray_mount_slot(
   fixed_bar~ : Bool = true,
 ) -> Unit {
   match slot {
-    TrayRowSlot::BrandSlot => {
-      let get_title = fn() { match row_at() { TrayRowKind::BrandHeader(t, _, _, _) => t; _ => "Comma" } }
-      let get_sub = fn() { match row_at() { TrayRowKind::BrandHeader(_, s, _, _) => s; _ => "" } }
-      let get_badge = fn() {
-        match row_at() {
-          TrayRowKind::BrandHeader(_, _, signed_in, recording) =>
-          if recording { TrayBrandBadge::Rec } else if signed_in { TrayBrandBadge::Online } else { TrayBrandBadge::None }
-          _ => TrayBrandBadge::None
-        }
-      }
-      let _ = parent.box(fn(hdr : view::View) -> Unit {
-        let _ = hdr
-        .row(view::Live::Is(true))
-        .lines_up(view::Live::Is(Some(view::Along::Middle)))
-        .gap(view::Live::Is(comma_tokens::space_md))
-        .padding(view::Live::Is((TRAY_INSET, comma_tokens::space_xs, TRAY_INSET, comma_tokens::space_sm)))
-        let _ = hdr.box(fn(mark_box : view::View) -> Unit {
-          let _ = mark_box
-          .shrink(view::Live::Is(0.0))
-          .width(view::Live::Is(Some(comma_tokens::space_2xl)))
-          .height(view::Live::Is(Some(comma_tokens::space_2xl)))
-          .row(view::Live::Is(true))
-          .lines_up(view::Live::Is(Some(view::Along::Middle)))
-          .lies_along(view::Live::Is(view::Lies::Middle))
-          comma_ui::face(
-            mark_box,
-            fn() { comma_tokens::radius_sm },
-            fn() { comma_ui::colors().bg_tertiary },
-            edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) },
-          )
-          let _ = comma_mark_node(mark_box, comma_tokens::space_lg + 2.0, fn() { comma_ui::colors().text_primary })
-        })
-        let _ = hdr.box(fn(meta : view::View) -> Unit {
-          let _ = meta.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
-          let _ = meta.box(fn(tl : view::View) -> Unit {
-            let _ = tl.words(view::Live::By(get_title), look=comma_ui::words_in(comma_tokens::type_small, weight=comma_tokens::weight_semibold, max_lines=1)).ink(view::Live::By(fn() { comma_ui::colors().text_primary })).allow_ellipsis(view::Live::Is(true))
-          })
-          let _ = meta.box(fn(sl : view::View) -> Unit {
-            let _ = sl.words(view::Live::By(get_sub), look=comma_ui::words_in(comma_tokens::type_micro, weight=comma_tokens::weight_regular, max_lines=1)).ink(view::Live::By(fn() { comma_ui::colors().text_tertiary })).allow_ellipsis(view::Live::Is(true))
-          })
-        })
-        hdr.switch_by(get_badge, fn(bd : view::View, kind : TrayBrandBadge) -> Unit {
-          let _ = bd.shrink(view::Live::Is(0.0))
-          match kind {
-            TrayBrandBadge::Rec => tray_rec_capsule(bd)
-            TrayBrandBadge::Online => {
-              let _ = bd.box(fn(dot : view::View) -> Unit {
-                let _ = dot
-                .shrink(view::Live::Is(0.0))
-                .width(view::Live::Is(Some(comma_tokens::space_sm + 1.0)))
-                .height(view::Live::Is(Some(comma_tokens::space_sm + 1.0)))
-                .radius(view::Live::Is(comma_tokens::radius_full))
-                .ground(view::Live::By(fn() { comma_ui::colors().fg_success_primary }))
-              })
-            }
-            TrayBrandBadge::None => ()
-          }
-        })
-      })
-    }
     TrayRowSlot::SepSlot => {
       let _ = parent.box(fn(dv : view::View) -> Unit {
         let _ = dv.padding(view::Live::Is((comma_tokens::space_lg, 0.0, comma_tokens::space_lg, 0.0)))

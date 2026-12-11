@@ -33,7 +33,8 @@ defmodule SalixVoice do
 
   @pg SalixVoice.PG
 
-  @type admit_error :: :disabled | :busy | :node_full | :draining | :not_configured | map()
+  @type admit_error ::
+          :disabled | :busy | :node_full | :draining | :not_configured | :audience_unknown | map()
 
   @doc """
   Admit a call on this node and start its `CallActor`.
@@ -57,6 +58,7 @@ defmodule SalixVoice do
          :ok <- configured(settings),
          :ok <- node_capacity(settings),
          :ok <- group_free(attrs.group_id),
+         :ok <- admit_operator_audience(attrs),
          {:ok, billing_admission} <-
            authorize_decision(Map.put(attrs, :sku, settings["gpt_live_model"])) do
       call_id = new_call_id()
@@ -94,6 +96,17 @@ defmodule SalixVoice do
           {:error, _reason} -> {:error, :not_configured}
         end
       end
+    end
+  end
+
+  defp admit_operator_audience(attrs) do
+    directory =
+      SystemsRuntime.get_env(:salix_voice, :group_directory_mod, SalixIM.GroupDirectory)
+
+    case directory.get_group(attrs.group_id) do
+      {:ok, %{"operator" => true}} -> {:error, :audience_unknown}
+      {:ok, %{} = _group} -> :ok
+      _unavailable -> {:error, :audience_unknown}
     end
   end
 

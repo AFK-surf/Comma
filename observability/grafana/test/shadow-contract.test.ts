@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 
+import { buildCommaProduct } from "../src/dashboards/comma-product.js";
 import { buildPlatformOverview } from "../src/dashboards/platform-overview.js";
 import { buildSalixRuntime } from "../src/dashboards/salix-runtime.js";
 import { environments } from "../src/environments.js";
@@ -13,6 +14,16 @@ if (staging === undefined) {
 interface QueryPanel {
   readonly id?: number;
   readonly description?: string;
+  readonly fieldConfig?: {
+    readonly defaults?: { readonly unit?: string };
+    readonly overrides?: readonly {
+      readonly matcher?: { readonly id?: string; readonly options?: string };
+      readonly properties?: readonly {
+        readonly id?: string;
+        readonly value?: unknown;
+      }[];
+    }[];
+  };
   readonly targets?: readonly {
     readonly promQLQuery?: { readonly expr?: string };
   }[];
@@ -66,6 +77,18 @@ describe("business alert shadow contracts", () => {
       expect(expression).toContain("> 0");
     }
 
+    expect(contracts.proactiveTrAcceptance.minimumVolume).toBe(200);
+    expect(contracts.proactiveTrAcceptance.breachExpression).toContain(
+      "comma_product_proactive_tr_outcomes_total",
+    );
+    expect(contracts.proactiveTrAcceptance.breachExpression).toContain("[7d]");
+    expect(contracts.proactiveTrAcceptance.breachExpression).toContain(
+      "< bool 0.2",
+    );
+    expect(contracts.proactiveTrAcceptance.breachExpression).toContain(
+      ">= 200",
+    );
+
     for (const expression of [
       contracts.imIngress5xx.breachExpression,
       contracts.llmLogicalRequestError.breachExpression,
@@ -73,6 +96,7 @@ describe("business alert shadow contracts", () => {
       contracts.meetingRuntimeLost.breachExpression,
       contracts.meetingStuckNonterminal.breachExpression,
       contracts.meetingDeliveryError.breachExpression,
+      contracts.proactiveTrAcceptance.breachExpression,
     ]) {
       expect(expression).toContain("or on(workload) (0 *");
     }
@@ -82,6 +106,7 @@ describe("business alert shadow contracts", () => {
   it("wires the exact managed staging rule queries into their semantic owner dashboards", () => {
     const platform = buildPlatformOverview(staging) as QueryDashboard;
     const salix = buildSalixRuntime(staging) as QueryDashboard;
+    const commaProduct = buildCommaProduct(staging) as QueryDashboard;
 
     expect(panelExpression(platform, 151)).toBe(
       businessAlertShadowContracts.imIngress5xx.breachExpression,
@@ -117,6 +142,26 @@ describe("business alert shadow contracts", () => {
     expect(findPanel(salix, 592).description).toContain(
       "comma-stg-meeting-delivery-error",
     );
+    expect(panelExpression(commaProduct, 426)).toBe(
+      businessAlertShadowContracts.proactiveTrAcceptance.breachExpression,
+    );
+    const proactivePanel = findPanel(commaProduct, 426);
+    expect(proactivePanel.description).toContain(
+      "comma-stg-proactive-tr-accept-rate",
+    );
+    expect(proactivePanel.fieldConfig?.defaults?.unit).toBe("percentunit");
+    const unitOverrides = new Map(
+      (proactivePanel.fieldConfig?.overrides ?? [])
+        .filter((o) => o.matcher?.id === "byFrameRefID")
+        .map((o) => [
+          o.matcher?.options,
+          o.properties?.find((p) => p.id === "unit")?.value,
+        ]),
+    );
+    expect(unitOverrides.get("A")).toBe("short");
+    expect(unitOverrides.get("C")).toBe("short");
+    expect(unitOverrides.get("D")).toBe("short");
+    expect(unitOverrides.has("B")).toBe(false);
   });
 });
 

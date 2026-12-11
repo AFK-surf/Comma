@@ -82,7 +82,10 @@ defmodule SalixWeb.RuntimeProxyTest do
     group_id: group_id,
     token: token
   } do
-    port = start_bandit_retry!(fn p -> {Bandit, plug: FakeLLM, port: p} end)
+    port =
+      start_bandit_retry!(fn p ->
+        {Bandit, plug: FakeLLM, port: p, thousand_island_options: [num_acceptors: 2]}
+      end)
 
     SalixAgent.TestSupport.configure_platform_tier!(
       "worker",

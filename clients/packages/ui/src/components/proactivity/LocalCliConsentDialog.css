@@ -1,0 +1,83 @@
+/* The sheet before a Task runs with a coding tool on this Mac: the tool, the folder, one
+   quiet line of who and whose account, and Cancel or Run. */
+.comma-local-cli-consent {
+  width: min(var(--container-xs), calc(100vw - var(--spacing-xl) * 2));
+}
+
+.comma-local-cli-consent__body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--spacing-lg);
+  min-width: 0;
+}
+
+/* One tool can run here: named, with nothing to choose. */
+.comma-local-cli-consent__runtime-only {
+  display: flex;
+  align-items: center;
+  gap: var(--spacing-md);
+  margin: 0;
+  color: var(--color-text-primary);
+  font-size: var(--text-sm);
+  font-weight: var(--font-weight-medium);
+  line-height: var(--text-sm--line-height);
+}
+
+/* The folder on one line: its end, the folder itself, stays in view, and the way to
+   change it is a quiet word on the same baseline. */
+.comma-local-cli-consent__folder {
+  display: flex;
+  align-items: baseline;
+  gap: var(--spacing-md);
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.comma-local-cli-consent__path {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--color-text-primary);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  line-height: var(--text-sm--line-height);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  direction: rtl;
+  text-align: left;
+}
+
+.comma-local-cli-consent__path > bdi {
+  direction: ltr;
+  unicode-bidi: isolate;
+}
+
+.comma-local-cli-consent__path[data-empty] {
+  color: var(--color-text-quaternary);
+  font-family: inherit;
+  direction: ltr;
+}
+
+.comma-local-cli-consent__change {
+  flex: none;
+  font-size: var(--text-xs);
+  line-height: var(--text-sm--line-height);
+}
+
+/* Who it runs as and whose account and quota it uses: one quiet line of words, never a
+   warning, wrapping only when a name is long. */
+.comma-local-cli-consent__note {
+  margin: 0;
+  color: var(--color-text-tertiary);
+  font-size: var(--text-xs);
+  line-height: var(--text-xs--line-height);
+}
+
+.comma-local-cli-consent__error {
+  margin: 0;
+  color: var(--color-text-error-primary);
+  font-size: var(--text-xs);
+  line-height: var(--text-xs--line-height);
+}

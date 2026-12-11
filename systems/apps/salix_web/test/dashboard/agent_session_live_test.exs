@@ -1,6 +1,7 @@
 defmodule SalixWeb.Dashboard.AgentSessionLiveTest do
   @moduledoc "Agent create/list/show and session listing via LiveView."
   use SystemsClock.Case, async: false
+  use SalixAgent.TestSupport.Settle, scope: ["Elixir.SalixWeb"]
 
   import Phoenix.ConnTest
   import Phoenix.LiveViewTest
@@ -15,6 +16,20 @@ defmodule SalixWeb.Dashboard.AgentSessionLiveTest do
       |> Plug.Test.init_test_session(%{"admin_authed" => true, "current_tenant" => tenant_id()})
 
   setup do
+    SalixAgent.TestSupport.stop_all_agents()
+    prev_llm = SystemsRuntime.get_env(:salix_agent, :llm)
+    start_supervised!(SalixAgent.LLM.Mock)
+    SalixAgent.LLM.Mock.script([])
+    SystemsRuntime.put_env(:salix_agent, :llm, SalixAgent.LLM.Mock)
+
+    on_exit(fn ->
+      SalixAgent.TestSupport.stop_all_agents()
+
+      if prev_llm,
+        do: SystemsRuntime.put_env(:salix_agent, :llm, prev_llm),
+        else: SystemsRuntime.delete_env(:salix_agent, :llm)
+    end)
+
     {:ok, tenant} = Salix.Control.Tenants.create(%{"name" => "Agent sessions"})
     Process.put(:test_tenant_id, tenant["tenant_id"])
     {:ok, group} = Salix.Control.Groups.create(%{"name" => "AgentGrp"}, tenant_id())
@@ -109,7 +124,7 @@ defmodule SalixWeb.Dashboard.AgentSessionLiveTest do
                source_message_id: "test:hidden-session:#{hidden_session_id}"
              )
 
-    assert eventually(fn ->
+    assert settle_until(fn ->
              match?({:ok, _}, SalixAgent.InternalSessionStore.read(aid, hidden_session_id))
            end)
 
@@ -130,7 +145,7 @@ defmodule SalixWeb.Dashboard.AgentSessionLiveTest do
 
     assert html =~ "Runtime message accepted."
 
-    assert eventually(fn ->
+    assert settle_until(fn ->
              case SalixAgent.InternalSessionStore.read(aid, session_id) do
                {:ok, session} ->
                  Enum.any?(
@@ -169,7 +184,7 @@ defmodule SalixWeb.Dashboard.AgentSessionLiveTest do
                source_message_id: "test:archived-session:#{aid}"
              )
 
-    assert eventually(fn ->
+    assert settle_until(fn ->
              match?({:ok, _}, SalixAgent.InternalSessionStore.read(aid, session_id))
            end)
 
@@ -271,7 +286,7 @@ defmodule SalixWeb.Dashboard.AgentSessionLiveTest do
                source_message_id: "test:hidden-agent-session:#{aid}"
              )
 
-    assert eventually(fn ->
+    assert settle_until(fn ->
              match?({:ok, _}, SalixAgent.InternalSessionStore.read(aid, session_id))
            end)
 
@@ -324,13 +339,5 @@ defmodule SalixWeb.Dashboard.AgentSessionLiveTest do
     updated = Map.put(record, "hidden", true)
     assert {:ok, _} = SalixStore.AgentPGStore.put_config(agent_id, updated, revision)
     updated
-  end
-
-  defp eventually(fun, retries \\ 1500) do
-    case fun.() do
-      true -> true
-      _ when retries <= 0 -> false
-      _ -> SystemsRuntime.Proc.sleep(20) && eventually(fun, retries - 1)
-    end
   end
 end

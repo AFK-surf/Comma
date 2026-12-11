@@ -31,7 +31,8 @@ defmodule SalixAgent.DecideFixture do
          plug: {__MODULE__, SystemsRuntime.Proc.self()},
          ip: {127, 0, 0, 1},
          port: 0,
-         startup_log: false}
+         startup_log: false,
+         thousand_island_options: [num_acceptors: 2]}
       )
 
     {:ok, {_, port}} = ThousandIsland.listener_info(server)
@@ -89,12 +90,7 @@ defmodule SalixAgent.DecideFixture do
         value -> value
       end
 
-    if state == "slow", do: SystemsRuntime.Proc.sleep(3_000)
-
-    case SystemsRuntime.get_env(:salix_agent, :decide_fixture_delay_ms) do
-      delay when is_integer(delay) -> SystemsRuntime.Proc.sleep(delay)
-      _ -> :ok
-    end
+    if state == "slow", do: SystemsClock.sleep(3_000)
 
     cond do
       state == "redirect" ->

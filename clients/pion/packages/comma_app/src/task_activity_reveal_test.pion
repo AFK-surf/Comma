@@ -48,7 +48,7 @@ test "Task Activity: a milestone whose message the thread holds scrolls it into 
 test "Task Activity: a milestone whose message the thread does not hold asks for the messages around it, then shows it" {
   let m = cas_task_model("t-q4", cas_messages(70))
   let fx = cas_effects(m)
-  cas_live(m, [comma_app_state::ChatLive::{ thread: "t-q4", status: None, activity: None, older: true }])
+  cas_live(m, [comma_app_state::ChatLive::{ thread: "t-q4", status: None, activity: None, older: true, reply: comma_app_state::ReplyWait::NotAwaited }])
   let (t, _) = cas_tester(m, w=1200.0)
   tar_milestone(m, "Earlier milestone", "previous-turn")
   t.click(view::Role::Button, label=msg("task_panel_toggle"))
@@ -73,7 +73,7 @@ test "Task Activity: a milestone whose message the thread does not hold asks for
 test "Task Activity: its earlier history read while the server has more; reading said, and a stopped read read on when pressed" {
   let m = cas_task_model("t-q4", cas_messages(4))
   let fx = cas_effects(m)
-  cas_live(m, [comma_app_state::ChatLive::{ thread: "t-q4", status: None, activity: None, older: true }])
+  cas_live(m, [comma_app_state::ChatLive::{ thread: "t-q4", status: None, activity: None, older: true, reply: comma_app_state::ReplyWait::NotAwaited }])
   let (t, _) = cas_tester(m, w=1200.0)
   tar_milestone(m, "Drafted the plan", "a-1", earlier="reading")
   t.click(view::Role::Button, label=msg("task_panel_toggle"))

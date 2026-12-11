@@ -301,6 +301,7 @@ const chatIdPatterns: Record<BftLarkTriageSource["provider"], RegExp> = {
   feishu: /^oc_[A-Za-z0-9_-]{2,125}$/,
   lark: /^oc_[A-Za-z0-9_-]{2,125}$/,
   telegram: /^-[0-9]{1,20}$/,
+  slack: /^[CG][A-Z0-9]{2,30}$/,
 };
 
 interface Pending {
@@ -404,7 +405,9 @@ function AddChats({
       description={
         source.provider === "telegram"
           ? t.addTelegramChatsDescription
-          : t.addChatsDescription
+          : source.provider === "slack"
+            ? t.addSlackChatsDescription
+            : t.addChatsDescription
       }
       onClose={onClose}
       onSubmit={() =>
@@ -436,7 +439,11 @@ function AddChats({
         muted
         onChange={pick}
         searchPlaceholder={
-          source.provider === "telegram" ? t.telegramChatSearch : t.chatSearch
+          source.provider === "telegram"
+            ? t.telegramChatSearch
+            : source.provider === "slack"
+              ? t.slackChatSearch
+              : t.chatSearch
         }
         value=""
         {...(hint ? { hint } : {})}

@@ -303,6 +303,14 @@ struct ChatXState {
   mut im_claim_gen : Int
   mut im_claim_token : String
   mut im_claim : Option[ImClaimCoreState]
+  // Each redeem asked by the person (a retry is not one), and each one's end in the desktop app's words
+  // (ImClaimRoute.tsx `claim_outcome`: connected, already_redeemed, channel_already_linked, invalid, guest_forbidden,
+  // forbidden, busy, signed_out, unavailable) with the provider it names, counted (`im_claim_outcomes`).
+  // Each preview read's answer (ImClaimRoute.tsx's `preview`): how many, the token, its status (valid, invalid,
+  // unavailable) and the provider a valid one names (`im_claim_previews`).
+  mut im_claim_previewed : (Int, String, String, String)
+  mut im_claim_asked : Int
+  mut im_claim_ended : (Int, String, String)
   mut im_claim_retry : Option[(String, String, Option[String], Bool)]
   mut history_gen : Int
   mut history_stream_gen : Int
@@ -322,6 +330,8 @@ struct ChatXState {
   // Web pictures being read (at most `WEB_IMAGE_CONCURRENCY`), and those waiting their turn (key, address), oldest first.
   mut web_reading : Int
   web_waiting : Array[(String, String)]
+  // when each picture's first hop was asked (its whole-load deadline counts from it)
+  web_since : Map[String, Int64]
 }
 
 fn new_chatx_state() -> ChatXState {
@@ -366,6 +376,9 @@ fn new_chatx_state() -> ChatXState {
     im_claim_gen: 0,
     im_claim_token: "",
     im_claim: None,
+    im_claim_previewed: (0, "", "", ""),
+    im_claim_asked: 0,
+    im_claim_ended: (0, "", ""),
     im_claim_retry: None,
     history_gen: 0,
     history_stream_gen: 0,
@@ -384,6 +397,7 @@ fn new_chatx_state() -> ChatXState {
     ver: 0,
     web_reading: 0,
     web_waiting: [],
+    web_since: Map::new(),
   }
 }
 
@@ -402,6 +416,25 @@ pub fn Core::im_claim_state(self : Core) -> Option[(String, ImClaimCoreState)] {
   }
 }
 
+///|
+/// The IM claim previews read so far: how many, the last one's token, its status (valid, invalid, unavailable) and
+/// the provider a valid one names.
+pub fn Core::im_claim_previews(self : Core) -> (Int, String, String, String) {
+  self.chatx.im_claim_previewed
+}
+
+///|
+/// The redeems the person asked of an IM claim so far, and the last one's end: how many ended, its outcome in the
+/// desktop app's words, and the provider it names (the answer's where it gave one, else the preview's).
+pub fn Core::im_claim_outcomes(self : Core) -> (Int, (Int, String, String)) {
+  (self.chatx.im_claim_asked, self.chatx.im_claim_ended)
+}
+
+fn Core::im_claim_end(self : Core, outcome : String, provider : String) -> Unit {
+  let x = self.chatx
+  x.im_claim_ended = (x.im_claim_ended.0 + 1, outcome, provider)
+}
+
 pub fn Core::session_history(self : Core) -> Option[SessionHistoryCoreView] {
   self.chatx.history
 }
@@ -414,6 +447,11 @@ pub fn Core::public_share(self : Core) -> Option[(String, PublicShareCoreState)]
 }
 
 pub fn Core::task_participants(self : Core, conv : String) -> Array[comma_protocol::TaskParticipantEntry] {
+  // (a Task its open conversation follows: that stream's word alone, `participantStatuses`)
+  match self.shown_task(conv) {
+    Some(c) => return c.shown.participants
+    None => ()
+  }
   match self.tasks.participants.get(conv) {
     Some(ps) => ps
     None => []
@@ -423,8 +461,17 @@ pub fn Core::task_participants(self : Core, conv : String) -> Array[comma_protoc
 pub fn Core::all_task_participants(self : Core) -> Array[comma_protocol::TaskParticipantEntry] {
   let out : Array[comma_protocol::TaskParticipantEntry] = []
   for k in self.tasks.participants.keys() {
-    match self.tasks.participants.get(k) {
-      Some(ps) => { for p in ps { out.push(p) } }
+    if self.shown_task(k) is None {
+      match self.tasks.participants.get(k) {
+        Some(ps) => { for p in ps { out.push(p) } }
+        None => ()
+      }
+    }
+  }
+  // (the Tasks open conversations follow: their streams' word)
+  for k in self.chats.keys() {
+    match self.shown_task(k) {
+      Some(c) => { for p in c.shown.participants { out.push(p) } }
       None => ()
     }
   }
@@ -483,6 +530,7 @@ fn Core::close_chat_more(self : Core) -> Unit {
   }
   x.spans_loading.clear()
   x.web_waiting.clear()
+  x.web_since.clear()
   x.mentions_reading.clear()
   x.skills_loading = false
   // (a skill page whose read stopped says it could not be read; its files under way are read again when chosen)
@@ -738,7 +786,7 @@ fn Core::load_media(self : Core, src : comma_protocol::FileSource) -> Unit {
 // refused `busy`). What it read is kept in the media cache as an attachment's bytes are.
 fn Core::load_web_image(self : Core, key : String, url : String) -> Unit {
   let x = self.chatx
-  match comma_protocol::web_image_address(url, self.config().api_base_url) {
+  match comma_protocol::web_image_address(url) {
     None => x.failed.set(key, "invalid")
     Some(u) =>
       if x.web_reading < comma_protocol::WEB_IMAGE_CONCURRENCY {
@@ -756,12 +804,24 @@ fn Core::load_web_image(self : Core, key : String, url : String) -> Unit {
   self.bump_chatx()
 }
 
+// (one hop; all of a picture's hops share `WEB_IMAGE_TIMEOUT_MS` from its first: a redirect has what is left of it)
 fn Core::web_get(self : Core, key : String, url : String, hops : Int) -> Unit {
   let x = self.chatx
+  if hops == 0 {
+    x.web_since.set(key, self.now)
+  }
+  let left = comma_protocol::WEB_IMAGE_TIMEOUT_MS - (self.now - x.web_since.get(key).unwrap_or(self.now))
+  if left <= 0L {
+    drop_from(x.loading, key)
+    x.failed.set(key, "timeout")
+    x.web_since.remove(key)
+    x.web_reading = x.web_reading + 1
+    return self.web_done()
+  }
   x.web_reading = x.web_reading + 1
   let id = self.fresh_id()
   self.pending.set(id, Pending::ChatX(self.lease_gen(), x.epoch, ChatXReq::Web(key, url, hops)))
-  let t = self.set_timer(Timer::RequestTimeout(id), comma_protocol::WEB_IMAGE_TIMEOUT_MS)
+  let t = self.set_timer(Timer::RequestTimeout(id), left)
   self.timeouts.set(id, t)
   self.emit(Effect::WebGet(id, url, comma_protocol::WEB_IMAGE_MAX))
 }
@@ -799,9 +859,9 @@ fn Core::on_web_image(self : Core, key : String, url : String, hops : Int, r : H
   let result : Result[comma_protocol::FileSpan, String] = match r {
     HttpResult::Failed(msg) => Err(if timed_out { "timeout" } else if msg == "too_large" { "too_large" } else { "network" })
     HttpResult::Answered(status, headers, body) =>
-      if status >= 300 && status < 400 {
+      if comma_protocol::web_image_redirect_status(status) {
         let next = match comma_protocol::header_value(headers, "location") {
-          Some(l) if hops < comma_protocol::WEB_IMAGE_REDIRECTS => comma_protocol::web_image_redirect(url, l, self.config().api_base_url)
+          Some(l) if hops < comma_protocol::WEB_IMAGE_REDIRECTS => comma_protocol::web_image_redirect(url, l)
           _ => None
         }
         match next {
@@ -824,6 +884,7 @@ fn Core::on_web_image(self : Core, key : String, url : String, hops : Int, r : H
       }
   }
   drop_from(x.loading, key)
+  x.web_since.remove(key)
   match result {
     Ok(s) => self.cache_put(key, s)
     Err(e) => x.failed.set(key, e)
@@ -1461,6 +1522,7 @@ fn Core::on_chatx_cmd(self : Core, cmd : ChatMoreCmd) -> Unit {
       x.im_claim_retry = None
       if t == "" || t.length() > 256 {
         x.im_claim = Some(ImClaimCoreState::ImClaimInvalid)
+        x.im_claim_previewed = (x.im_claim_previewed.0 + 1, t, "invalid", "")
       } else {
         x.im_claim = Some(ImClaimCoreState::ImClaimLoading)
         self.public_get(comma_protocol::im_claim_preview_path(t), x.im_claim_gen, PublicReq::ImClaimPreview(t), comma_protocol::IM_CLAIM_PREVIEW_TIMEOUT_MS)
@@ -1476,10 +1538,12 @@ fn Core::on_chatx_cmd(self : Core, cmd : ChatMoreCmd) -> Unit {
       match comma_protocol::im_claim_redeem_body(token, ws, replace_existing) {
         Ok(body) => {
           x.im_claim_token = token
+          x.im_claim_asked = x.im_claim_asked + 1
           if self.chatx_json("POST", comma_protocol::IM_CLAIM_REDEEM_PATH, Some(body), ChatXReq::ImClaimRedeem(token, prev.provider, ws, replace_existing, 0)) {
             x.im_claim = Some(ImClaimCoreState::ImClaimConnecting(prev, replace_existing))
           } else {
             x.im_claim = Some(ImClaimCoreState::ImClaimFailed(prev, replace_existing, "im_claim_failed_error"))
+            self.im_claim_end("unavailable", prev.provider)
           }
         }
         Err(_) => x.im_claim = Some(ImClaimCoreState::ImClaimInvalid)
@@ -1947,15 +2011,21 @@ fn Core::on_chatx_answer(self : Core, req : ChatXReq, r : Result[json::Json, (St
             Ok(red) => {
               let done_prev = comma_protocol::ImClaimPreview::{ ..prev, provider: red.provider }
               x.im_claim = Some(ImClaimCoreState::ImClaimDone(done_prev, red.already_redeemed, red.return_url, red.import_status))
+              self.im_claim_end(if red.already_redeemed { "already_redeemed" } else { "connected" }, red.provider)
               self.request_workspaces()
             }
-            Err(_) => x.im_claim = Some(ImClaimCoreState::ImClaimFailed(prev, replace_existing, "im_claim_failed_error"))
+            Err(_) => {
+              x.im_claim = Some(ImClaimCoreState::ImClaimFailed(prev, replace_existing, "im_claim_failed_error"))
+              self.im_claim_end("unavailable", prev.provider)
+            }
           }
         }
         Err((code, status)) =>
           if status == 409 && code == "channel_already_linked" {
             x.im_claim_retry = None
             x.im_claim = Some(ImClaimCoreState::ImClaimReady(prev, true))
+            // (the answer names no provider here: the preview's)
+            self.im_claim_end("channel_already_linked", prev.provider)
           } else if status == 409 && (code == "workspace_provisioning" || code == "imessage_link_busy" || code == "telegram_link_busy") {
             if attempt < IM_CLAIM_RETRY_MS.length() {
               x.im_claim = Some(ImClaimCoreState::ImClaimConnecting(prev, replace_existing))
@@ -1964,16 +2034,21 @@ fn Core::on_chatx_answer(self : Core, req : ChatXReq, r : Result[json::Json, (St
             } else {
               x.im_claim_retry = None
               x.im_claim = Some(ImClaimCoreState::ImClaimFailed(prev, replace_existing, "im_claim_busy_error"))
+              self.im_claim_end("busy", prev.provider)
             }
           } else if status == 404 || code == "im_guest_claim_invalid" || code == "not_found" {
             x.im_claim_retry = None
             x.im_claim = Some(ImClaimCoreState::ImClaimInvalid)
+            self.im_claim_end("invalid", prev.provider)
           } else if status == 403 || code == "guest_forbidden" || code == "forbidden" {
             x.im_claim_retry = None
             x.im_claim = Some(ImClaimCoreState::ImClaimFailed(prev, replace_existing, "im_claim_forbidden_error"))
+            // (the refusal's own word where it says one; a bare 403 names none: not told)
+            self.im_claim_end(if code == "guest_forbidden" || code == "forbidden" { code } else { "" }, prev.provider)
           } else {
             x.im_claim_retry = None
             x.im_claim = Some(ImClaimCoreState::ImClaimFailed(prev, replace_existing, "im_claim_failed_error"))
+            self.im_claim_end(if code == "signed_out" { "signed_out" } else { "unavailable" }, prev.provider)
           }
       }
       self.bump_public()
@@ -2076,6 +2151,7 @@ fn Core::on_im_claim_retry(self : Core, gen : Int, attempt : Int) -> Unit {
       if !self.chatx_json("POST", comma_protocol::IM_CLAIM_REDEEM_PATH, Some(body), ChatXReq::ImClaimRedeem(token, provider, ws, replace_existing, attempt + 1)) {
         x.im_claim_retry = None
         x.im_claim = Some(ImClaimCoreState::ImClaimFailed(prev, replace_existing, "im_claim_failed_error"))
+        self.im_claim_end("unavailable", prev.provider)
         self.bump_public()
       }
     }
@@ -2115,7 +2191,7 @@ fn Core::on_public_http(self : Core, gen : Int, req : PublicReq, r : HttpResult,
       if gen != x.im_claim_gen || x.im_claim_token != token {
         return
       }
-      x.im_claim = Some(match r {
+      let st = match r {
         HttpResult::Failed(_) => ImClaimCoreState::ImClaimUnavailable
         HttpResult::Answered(status, _, body) =>
           if status == 404 {
@@ -2132,7 +2208,9 @@ fn Core::on_public_http(self : Core, gen : Int, req : PublicReq, r : HttpResult,
           } else {
             ImClaimCoreState::ImClaimUnavailable
           }
-      })
+      }
+      x.im_claim_previewed = (x.im_claim_previewed.0 + 1, token, match st { ImClaimCoreState::ImClaimReady(_, _) => "valid"; ImClaimCoreState::ImClaimInvalid => "invalid"; _ => "unavailable" }, match st { ImClaimCoreState::ImClaimReady(p, _) => p.provider; _ => "" })
+      x.im_claim = Some(st)
       self.bump_public()
     }
     PublicReq::PublicShareSummary(token) => {

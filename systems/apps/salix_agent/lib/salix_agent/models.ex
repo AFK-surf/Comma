@@ -88,11 +88,18 @@ defmodule SalixAgent.Models do
 
   def get(_), do: :error
 
-  @doc "The request id and wire protocol a source uses for a catalog model."
+  @doc """
+  The request id and wire protocol a source uses for a catalog model. A plan's
+  route that only an account listing the model serves (`listed_routes`) comes
+  back marked `"listed_only" => true`.
+  """
   def route(model_id, source_id) do
-    with {:ok, model} <- get(model_id),
-         %{^source_id => route} <- model["routes"] do
-      {:ok, route}
+    with {:ok, model} <- get(model_id) do
+      case model do
+        %{"routes" => %{^source_id => route}} -> {:ok, route}
+        %{"listed_routes" => %{^source_id => route}} -> {:ok, Map.put(route, "listed_only", true)}
+        _ -> :error
+      end
     else
       _ -> :error
     end

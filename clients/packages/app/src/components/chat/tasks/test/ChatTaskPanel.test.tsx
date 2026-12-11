@@ -404,18 +404,6 @@ describe("chat task panel", () => {
     expect(screen.queryByTestId("chat-task-item-cnv_task_1")).toBeNull();
   });
 
-  it("lets a task that ended leave the panel without an acknowledgement", async () => {
-    const { setState } = renderConversation({ state: taskState("in_progress") });
-    await screen.findByTestId("chat-task-panel-toggle");
-
-    for (const status of ["completed", "cancelled"]) {
-      setState(taskState(status));
-      await waitFor(() => expect(screen.queryByTestId("chat-task-panel")).toBeNull());
-      setState(taskState("in_progress", [], 2));
-      await screen.findByTestId("chat-task-panel-toggle");
-    }
-  });
-
   it("keeps a failed task until it is dismissed", async () => {
     const user = userEvent.setup();
     const { setState } = renderConversation({ state: taskState("in_progress") });

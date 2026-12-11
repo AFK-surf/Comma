@@ -68,36 +68,6 @@ it("keeps a document's front matter out of its page: no title, heading or copied
   );
 });
 
-it("shows a document that is still loading as its toolbar and a loading mark alone", async () => {
-  installNativeBridgeMock({ platform: "web" });
-  render(
-    <FilePreviewPanel
-      annotationContext={{ storageKey: "task:a:file:plan", onSend: () => undefined }}
-      documentVersions={{
-        items: versionItems,
-        current: "three",
-        onSelect: () => {},
-        comparing: undefined,
-        onCompare: () => {},
-      }}
-      fileName="plan.md"
-      panelId="preview"
-      testId="preview"
-      download={{
-        fileName: "plan.md",
-        capability: { execute: async () => ({ status: "success" }) },
-      }}
-      onOpenBrowser={() => {}}
-    />
-  );
-  const panel = screen.getByTestId("preview");
-  // The mark is the panel's own child, so it has the panel's whole height to be in the middle of.
-  expect(screen.getByTestId("file-preview-loading").parentElement).toBe(panel);
-  // No words about notes on a page that has no text yet, and the document's own toolbar from the start.
-  expect(panel.textContent).not.toContain("Select text");
-  expect(screen.getByRole("button", { name: "Versions of plan.md" })).toBeVisible();
-});
-
 const versionItems = [
   { id: "one", title: "Jul 3 at 10:08 AM", author: "Ada", avatar: null },
   { id: "two", title: "Yesterday at 5:46 PM", author: "Comma", avatar: null },

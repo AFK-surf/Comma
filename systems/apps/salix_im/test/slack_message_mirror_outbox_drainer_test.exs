@@ -23,10 +23,15 @@ defmodule SalixIM.SlackMessageMirrorOutboxDrainerTest do
       # Only a test that scripts an answer waits for one; every other write
       # acknowledges immediately.
       if SystemsRuntime.get_env(:salix_im, :outbox_drainer_test_scripted, false) do
+        pid_ref = SystemsRuntime.Proc.monitor(pid)
+
         SystemsRuntime.Proc.receive do
-          {:answer, answer} -> answer
-        after
-          1_000 -> :ok
+          {:answer, answer} ->
+            SystemsRuntime.Proc.demonitor(pid_ref, [:flush])
+            answer
+
+          {:DOWN, ^pid_ref, :process, ^pid, _} ->
+            :ok
         end
       else
         :ok

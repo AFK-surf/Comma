@@ -1,0 +1,647 @@
+// What happens on a workspace's stations while something holds them (`clients/packages/core/src/stations/activity.ts`
+// `StationActivity`: `hold`, `unhold`, `#follow`, `#keepFollowing`, `#readRows`, `#event`, `#keep`, `#write`,
+// `#rowsOf`): each station of a held workspace the control plane says is online (or, for a holder that names some, those
+// of them) is followed. Following one is a loop of passes: its event stream opens (from the last event heard, `since`),
+// its chats are read unless the station says it went on from there, then its events apply (`chat` replaces a row,
+// `chat-removed` takes one away) until the stream ends; the next pass waits 1 s, 5 s, then 30 s (back to 1 s once a
+// pass read its rows). A station's rows are kept on the device once they rested a second, and shown from there before
+// they are read.
+//
+// The core alone holds this. One record per followed station (`Followed`) holds its rows, where its stream goes on from,
+// and its pass (`attempt`): Electron's `followed.scoped` and each pass's `Effect.scoped`, which are closed (their late
+// answers never applied) when the station is let go, goes offline or the account changes, and when the next pass
+// starts. So what a request of an earlier pass answers changes nothing. Inside a pass the order is Electron's: the
+// stream's pieces that come while its rows are read wait, in order, and apply after them; a stream that ends while they
+// are read ends the pass only once they are in. The views read a station's rows whole (`station_rows`).
+//
+// Not here: the Stations area's lists (`stationChats`, `stationDecisions`, `stationJobs`), jobs (`/jobs`, job events)
+// and `stations.newChat`: Pion has none of their pages; cards answered and set aside come with the cards.
+//
+// Bounds: per followed station, one event stream and one read of its chats per pass, a pass at most once a second; the
+// rows written to the device at most once a second.
+
+import "comma_protocol"
+import "json"
+
+/// The pauses before a station's next pass (`RETRY_MS`).
+let FOLLOW_RETRY_MS : Array[Int64] = [1000L, 5000L, 30000L]
+/// A station's rows are written to the device once they rested this long (`WRITE_MS`).
+let ROWS_WRITE_MS : Int64 = 1000L
+
+/// A station followed (`Followed`): its workspace, its rows once read, where its stream goes on from, its pause; and
+/// its pass: its number, whether its rows are being read, the stream's pieces that came meanwhile and whether it ended
+/// meanwhile, the reader of its events, and the timer of the pass after it.
+struct Followed {
+  ws : String
+  station : String
+  mut attempt : Int
+  mut rows : Option[Array[comma_protocol::StationChatRow]]
+  mut since : String
+  mut backoff : Int
+  mut reading : Bool
+  waiting : Array[Bytes]
+  mut ended : Bool
+  // The pass failed (a frame that is no JSON, a read that failed): nothing more of it is taken (`readEvents` stops at
+  // its first failure, and where its stream goes on from stays its last event delivered).
+  mut failed : Bool
+  mut reader : comma_protocol::SseReader
+  mut timer : Int
+}
+
+///|
+/// `station`'s chats as now known (`#rowsOf`): as read while it is followed, else as last changed and not yet written,
+/// else as kept on the device; None when none of these.
+pub fn Core::station_rows(self : Core, station : String) -> Option[Array[comma_protocol::StationChatRow]] {
+  match self.stations.followed.get(station) {
+    Some(f) =>
+      match f.rows {
+        Some(rows) => return Some(rows)
+        None => ()
+      }
+    None => ()
+  }
+  match self.stations.unwritten.get(station) {
+    Some(rows) => return Some(rows)
+    None => ()
+  }
+  self.kept_chat_rows(station)
+}
+
+fn station_chat_key(station : String, id : String) -> String {
+  "station-chat:" + station + "/" + id
+}
+
+/// `station`'s rows as kept on the device, one each (`items(rowsDoc(station))`), in their order; None when none was
+/// ever written.
+fn Core::kept_chat_rows(self : Core, station : String) -> Option[Array[comma_protocol::StationChatRow]] {
+  let prefix = self.acct_key(station_chat_key(station, ""))
+  let found : Array[(Int64, comma_protocol::StationChatRow)] = []
+  for k in self.kept.keys() {
+    if k.starts_with(prefix) {
+      match json::parse(self.kept.get(k).unwrap_or("")) {
+        Ok(v) =>
+          match (v.get("ord"), v.get("row")) {
+            (Some(json::Json::Int(n)), Some(raw)) =>
+              match comma_protocol::decode_station_chat_row(raw) {
+                Some(r) => found.push((n, r))
+                None => ()
+              }
+            _ => ()
+          }
+        Err(_) => ()
+      }
+    }
+  }
+  if found.length() == 0 && self.kept_json("station-chats:" + station) is None {
+    return None
+  }
+  let sorted : Array[(Int64, comma_protocol::StationChatRow)] = []
+  for x in found {
+    let mut at = sorted.length()
+    while at > 0 && sorted[at - 1].0 > x.0 {
+      at = at - 1
+    }
+    sorted.insert(at, x)
+  }
+  let out : Array[comma_protocol::StationChatRow] = []
+  for x in sorted {
+    out.push(x.1)
+  }
+  Some(out)
+}
+
+///|
+/// The row of `station`'s chat `thread`, as now known.
+pub fn Core::station_row(self : Core, station : String, thread : Int64) -> Option[comma_protocol::StationChatRow] {
+  for r in self.station_rows(station).unwrap_or([]) {
+    if r.thread == Some(thread) {
+      return Some(r)
+    }
+  }
+  None
+}
+
+/// `holder` follows `ws`'s stations (`hold`): each online one, or only those `only` names. The workspace's stations
+/// are held with it (`retain(ws, "activity")`).
+fn Core::hold_station_activity(self : Core, ws : String, holder : String, only : Option[Array[String]]) -> Unit {
+  if ws == "" {
+    return
+  }
+  let by = match self.stations.held.get(ws) {
+    Some(by) => by
+    None => {
+      let by : Map[String, Option[Array[String]]] = Map::new()
+      self.stations.held.set(ws, by)
+      by
+    }
+  }
+  by.set(holder, only)
+  self.hold_stations(ws, "activity", true)
+  self.follow_stations()
+}
+
+/// `holder` lets `ws`'s stations go (`unhold`): the last one stops following them.
+fn Core::unhold_station_activity(self : Core, ws : String, holder : String) -> Unit {
+  let by = match self.stations.held.get(ws) {
+    Some(by) => by
+    None => return
+  }
+  if !(by.get(holder) is Some(_)) {
+    return
+  }
+  by.remove(holder)
+  if by.length() == 0 {
+    self.stations.held.remove(ws)
+    self.hold_stations(ws, "activity", false)
+  }
+  self.follow_stations()
+}
+
+/// The stations `by`'s holders want (`wantedOf`): None, every one.
+fn wanted_of(by : Map[String, Option[Array[String]]]) -> Option[Map[String, Bool]] {
+  let out : Map[String, Bool] = Map::new()
+  for h in by.keys() {
+    match by.get(h) {
+      Some(None) => return None
+      Some(Some(xs)) => {
+        for x in xs {
+          out.set(x, true)
+        }
+      }
+      None => ()
+    }
+  }
+  Some(out)
+}
+
+/// Follows each station the held workspaces want, and stops following the others (`#follow`). An offline station is
+/// not dialled: what was read of it stays kept until it comes online.
+fn Core::follow_stations(self : Core) -> Unit {
+  let st = self.stations
+  let wanted : Map[String, String] = Map::new()
+  for ws in st.held.keys() {
+    let only = match st.held.get(ws) {
+      Some(by) => wanted_of(by)
+      None => continue
+    }
+    for s in self.stations_named(ws) {
+      let picked = match only {
+        None => true
+        Some(m) => m.get(s.id) is Some(_)
+      }
+      if s.online && picked {
+        wanted.set(s.id, ws)
+      }
+    }
+  }
+  for id in st.followed.keys() {
+    match st.followed.get(id) {
+      Some(f) =>
+        if wanted.get(id) != Some(f.ws) {
+          self.stop_following(f)
+          st.followed.remove(id)
+        }
+      None => ()
+    }
+  }
+  for id in wanted.keys() {
+    if st.followed.get(id) is Some(_) {
+      continue
+    }
+    let f = Followed::{
+      ws: wanted.get(id).unwrap_or(""),
+      station: id,
+      attempt: 0,
+      rows: None,
+      since: "",
+      backoff: 0,
+      reading: false,
+      waiting: [],
+      ended: false,
+      failed: false,
+      reader: comma_protocol::SseReader::new(),
+      timer: -1,
+    }
+    st.followed.set(id, f)
+    self.station_pass(f)
+  }
+}
+
+/// A station let go: its pass closed (what it asked given up, its next pass not started).
+fn Core::stop_following(self : Core, f : Followed) -> Unit {
+  self.drop_station_pass(f)
+  if f.timer >= 0 {
+    self.cancel_timer(f.timer)
+    f.timer = -1
+  }
+}
+
+/// Gives up what `f`'s pass asked of its station: its stream and its read, sent or waiting to be.
+fn Core::drop_station_pass(self : Core, f : Followed) -> Unit {
+  let st = self.stations
+  let mine = fn(p : StationPurpose) -> Bool {
+    match p {
+      StationPurpose::Events(s, a) => s == f.station && a == f.attempt
+      StationPurpose::Rows(s, a) => s == f.station && a == f.attempt
+      _ => false
+    }
+  }
+  for id in st.asked.keys() {
+    match st.asked.get(id) {
+      Some(call) =>
+        if mine(call.purpose) {
+          st.asked.remove(id)
+          self.emit(Effect::MeshCancel(id))
+        }
+      None => ()
+    }
+  }
+  let keep : Array[StationCall] = []
+  for call in st.queue {
+    if !mine(call.purpose) {
+      keep.push(call)
+    }
+  }
+  st.queue.clear()
+  for call in keep {
+    st.queue.push(call)
+  }
+}
+
+/// The next pass (`#keepFollowing`'s loop): its stream opened from the last event heard.
+fn Core::station_pass(self : Core, f : Followed) -> Unit {
+  self.stations.attempts = self.stations.attempts + 1
+  f.attempt = self.stations.attempts
+  f.timer = -1
+  f.reading = false
+  f.waiting.clear()
+  f.ended = false
+  f.failed = false
+  f.reader = comma_protocol::SseReader::new()
+  self.station_ask(f.ws, f.station, "GET", comma_protocol::station_events_path(f.since), None, "", StationPurpose::Events(f.station, f.attempt), stream=true)
+}
+
+/// The record of `station` while `attempt` is its pass.
+fn Core::followed_at(self : Core, station : String, attempt : Int) -> Option[Followed] {
+  match self.stations.followed.get(station) {
+    Some(f) => if f.attempt == attempt { Some(f) } else { None }
+    None => None
+  }
+}
+
+/// The pass is over: the next one after its pause. Signed out, there is none (`ctx.session.current() === null`).
+fn Core::station_pass_over(self : Core, f : Followed) -> Unit {
+  f.failed = true
+  f.waiting.clear()
+  self.drop_station_pass(f)
+  if self.lease() is None || f.timer >= 0 {
+    return
+  }
+  let at = if f.backoff < FOLLOW_RETRY_MS.length() { f.backoff } else { FOLLOW_RETRY_MS.length() - 1 }
+  f.timer = self.set_timer(Timer::StationFollow(f.station, f.attempt), FOLLOW_RETRY_MS[at])
+  f.backoff = f.backoff + 1
+}
+
+fn Core::station_follow_again(self : Core, station : String, attempt : Int) -> Unit {
+  match self.followed_at(station, attempt) {
+    Some(f) => self.station_pass(f)
+    None => ()
+  }
+}
+
+/// The pass's stream opened: its rows read unless the station went on from `since` and they are held.
+fn Core::followed_opened(self : Core, station : String, attempt : Int, headers : Array[(String, String)]) -> Bool {
+  let f = match self.followed_at(station, attempt) {
+    Some(f) => f
+    None => return false
+  }
+  if !comma_protocol::station_resumed(headers) || f.rows is None {
+    f.reading = true
+    self.station_ask(f.ws, f.station, "GET", "/chats", None, "", StationPurpose::Rows(f.station, f.attempt))
+  } else {
+    f.backoff = 0
+  }
+  true
+}
+
+/// A piece of the pass's stream: held while its rows are read, else its events applied.
+fn Core::followed_piece(self : Core, station : String, attempt : Int, bytes : Bytes) -> Unit {
+  match self.followed_at(station, attempt) {
+    Some(f) => if f.reading { f.waiting.push(bytes) } else { self.followed_events(f, bytes) }
+    None => ()
+  }
+}
+
+/// The pass's stream ended (or could not open): the pass is over, once its rows are in.
+fn Core::followed_ended(self : Core, station : String, attempt : Int) -> Unit {
+  match self.followed_at(station, attempt) {
+    Some(f) => if f.reading { f.ended = true } else { self.station_pass_over(f) }
+    None => ()
+  }
+}
+
+/// The pass's rows read (`#readRows`): held and kept, then what its stream said meanwhile, then its end. A read that
+/// fails ends the pass.
+fn Core::followed_rows_read(self : Core, station : String, attempt : Int, r : Result[json::Json, (String, String)]) -> Unit {
+  let f = match self.followed_at(station, attempt) {
+    Some(f) => f
+    None => return
+  }
+  f.reading = false
+  let rows = match r {
+    Ok(v) => comma_protocol::decode_station_chat_rows(v)
+    Err(_) => None
+  }
+  match rows {
+    Some(read) => {
+      // (by id, as `new Map(rows.map(r => [r.id, r]))`: a later row of an id takes the place of the first)
+      let rows : Array[comma_protocol::StationChatRow] = []
+      let at : Map[String, Int] = Map::new()
+      for r in read {
+        match at.get(r.id) {
+          Some(i) => rows[i] = r
+          None => {
+            at.set(r.id, rows.length())
+            rows.push(r)
+          }
+        }
+      }
+      f.rows = Some(rows)
+      self.keep_station_rows(f)
+      f.backoff = 0
+    }
+    None => {
+      f.waiting.clear()
+      self.station_pass_over(f)
+      return
+    }
+  }
+  let waiting = f.waiting.copy()
+  f.waiting.clear()
+  for b in waiting {
+    if self.followed_at(station, attempt) is None || f.failed {
+      return
+    }
+    self.followed_events(f, b)
+  }
+  if f.ended && self.followed_at(station, attempt) is Some(_) {
+    self.station_pass_over(f)
+  }
+}
+
+/// The events in a piece of a station's stream (`#event`): `chat` replaces its row, `chat-removed` takes it away; the
+/// last id heard is where the next stream goes on from. A frame that is no JSON ends the pass.
+fn Core::followed_events(self : Core, f : Followed, bytes : Bytes) -> Unit {
+  if f.failed {
+    return
+  }
+  let events : Array[comma_protocol::SseEvent] = []
+  let r = f.reader.feed(bytes, fn(e : comma_protocol::SseEvent) { events.push(e) }, fn(id : String) { f.since = id })
+  for e in events {
+    self.followed_event(f, e)
+  }
+  match r {
+    Ok(_) => ()
+    Err(_) => self.station_pass_over(f)
+  }
+}
+
+fn Core::followed_event(self : Core, f : Followed, e : comma_protocol::SseEvent) -> Unit {
+  let rows = match f.rows {
+    Some(rows) => rows
+    None => return
+  }
+  if e.event == Some("chat") {
+    match comma_protocol::decode_station_chat_row(e.value) {
+      Some(row) => {
+        let mut at = -1
+        for i, x in rows {
+          if x.id == row.id {
+            at = i
+          }
+        }
+        if at >= 0 {
+          rows[at] = row
+        } else {
+          rows.push(row)
+        }
+        self.keep_station_rows(f)
+      }
+      None => ()
+    }
+  } else if e.event == Some("chat-removed") {
+    match e.value.get("id") {
+      Some(json::Json::Str(id)) => {
+        let next : Array[comma_protocol::StationChatRow] = []
+        for x in rows {
+          if x.id != id {
+            next.push(x)
+          }
+        }
+        f.rows = Some(next)
+        self.keep_station_rows(f)
+      }
+      _ => ()
+    }
+  }
+}
+
+/// A station's rows changed (`#keep`): shown, and written to the device once they rested.
+fn Core::keep_station_rows(self : Core, f : Followed) -> Unit {
+  self.stations.unwritten.set(f.station, f.rows.unwrap_or([]).copy())
+  if self.stations.write_timer < 0 {
+    self.stations.write_timer = self.set_timer(Timer::StationRowsWrite, ROWS_WRITE_MS)
+  }
+  self.stations.ver = self.stations.ver + 1
+}
+
+/// Writes the rows that changed to the device (`#write`).
+fn Core::write_station_rows(self : Core) -> Unit {
+  let st = self.stations
+  st.write_timer = -1
+  // (row by row, in one transaction: a chat that changed writes that chat alone, one gone is deleted)
+  let ops : Array[StoreOp] = []
+  for station in st.unwritten.keys() {
+    let rows = match st.unwritten.get(station) {
+      Some(rows) => rows
+      None => continue
+    }
+    let was = self.kept_chat_rows(station)
+    let before : Map[String, (Int, String)] = Map::new()
+    for o, w in was.unwrap_or([]) {
+      before.set(w.id, (o, comma_protocol::encode(w.raw)))
+    }
+    let ids : Map[String, Bool] = Map::new()
+    for r in rows {
+      ids.set(r.id, true)
+    }
+    for id in before.keys() {
+      if !(ids.get(id) is Some(_)) {
+        ops.push(StoreOp::Delete(self.acct_key(station_chat_key(station, id))))
+      }
+    }
+    for ord, r in rows {
+      let same = match before.get(r.id) {
+        Some((o, text)) => o == ord && text == comma_protocol::encode(r.raw)
+        None => false
+      }
+      if !same {
+        ops.push(StoreOp::Put(self.acct_key(station_chat_key(station, r.id)), comma_protocol::encode(json::Json::obj([("ord", json::Json::Int(ord.to_int64())), ("row", r.raw)]))))
+      }
+    }
+    if was is None {
+      ops.push(StoreOp::Put(self.acct_key("station-chats:" + station), comma_protocol::encode(json::Json::Int(self.now))))
+    }
+  }
+  st.unwritten.clear()
+  if ops.length() > 0 {
+    for op in ops {
+      match op {
+        StoreOp::Put(k, v) => self.kept.set(k, v)
+        StoreOp::Delete(k) => self.kept.remove(k)
+        _ => ()
+      }
+    }
+    self.emit(Effect::StoreBatch(ops.to_imm()))
+  }
+}
+
+/// The account changed (`onAccount`): no station followed (what each asked given up), and what was not written goes.
+/// The holders hold on (`#shown` stays: the workspace's list, held again for the new account, follows its stations
+/// again), except an open station chat's, which goes with the open chats the account change closes.
+fn Core::forget_station_activity(self : Core) -> Unit {
+  let st = self.stations
+  for id in st.followed.keys() {
+    match st.followed.get(id) {
+      Some(f) => self.stop_following(f)
+      None => ()
+    }
+  }
+  st.followed.clear()
+  for ws in st.held.keys() {
+    match st.held.get(ws) {
+      Some(by) => {
+        for h in by.keys() {
+          if h.starts_with("chat:") {
+            by.remove(h)
+          }
+        }
+        if by.length() == 0 {
+          st.held.remove(ws)
+          self.hold_stations(ws, "activity", false)
+        }
+      }
+      None => ()
+    }
+  }
+  st.unwritten.clear()
+  if st.write_timer >= 0 {
+    self.cancel_timer(st.write_timer)
+    st.write_timer = -1
+  }
+}
+
+/// A station event stream's head (`stations.stream`): a status other than 200 fails the pass; a stream no pass holds
+/// any more is closed.
+fn Core::on_mesh_head(self : Core, id : Int, status : Int, headers : Array[(String, String)]) -> Unit {
+  let call = match self.stations.asked.get(id) {
+    Some(c) => c
+    None => return
+  }
+  let (station, attempt) = match call.purpose {
+    StationPurpose::Events(s, a) => (s, a)
+    _ => return
+  }
+  if status != 200 || self.followed_at(station, attempt) is None {
+    self.stations.asked.remove(id)
+    self.emit(Effect::MeshCancel(id))
+    self.followed_ended(station, attempt)
+    return
+  }
+  call.opened = true
+  let _ = self.followed_opened(station, attempt, headers)
+}
+
+fn Core::on_mesh_chunk(self : Core, id : Int, bytes : Bytes) -> Unit {
+  match self.stations.asked.get(id) {
+    Some(call) =>
+      match call.purpose {
+        StationPurpose::Events(s, a) => self.followed_piece(s, a, bytes)
+        _ => ()
+      }
+    None => ()
+  }
+}
+
+///|
+/// Whether this host stays on and keeps the account's stations followed whether shown or not (`alwaysLinked`: the
+/// desktop app, where it carries the clients' iroh).
+pub fn Core::set_stations_always(self : Core, on : Bool) -> Unit {
+  self.stations.always = on
+}
+
+/// The stations hosting a Task of `ws` not yet finished (`openHosts`, `stationTaskHosts`), as this device holds the
+/// Task index: the current workspace's (none known of another).
+fn Core::open_station_hosts(self : Core, ws : String) -> Array[String] {
+  let out : Array[String] = []
+  if self.current_workspace != Some(ws) {
+    return out
+  }
+  for t in self.tasks.station_items {
+    if t.status == "completed" || t.status == "cancelled" || t.status == "archived" {
+      continue
+    }
+    match station_chat_of(t.id) {
+      Some((station, _)) => if !out.contains(station) { out.push(station) }
+      None => ()
+    }
+  }
+  out
+}
+
+/// `keepStationsLinked` (always.ts): where the host stays on, each workspace of the account signed in is followed as
+/// if shown, for the stations hosting a Task of it not yet finished; one no longer listed is let go. Looked at after
+/// each step (Electron: when the workspaces or the kept Tasks change); held again only when what it wants changed.
+fn Core::keep_stations_linked(self : Core) -> Unit {
+  let st = self.stations
+  if !st.always {
+    return
+  }
+  // (only when the workspaces, the account or the Task index changed: `workspaces.onChange`, `tasks.onKept`)
+  let seen = self.ver_account.to_string() + "/" + self.ver_tasks.to_string() + "/" + self.current_workspace.unwrap_or("")
+  if seen == st.always_seen {
+    return
+  }
+  st.always_seen = seen
+  let wanted : Array[String] = []
+  if self.account_key != "" {
+    for w in self.workspaces {
+      wanted.push(w.id)
+    }
+  }
+  for ws in st.always_held.keys() {
+    if !wanted.contains(ws) {
+      st.always_held.remove(ws)
+      self.unhold_station_activity(ws, "always")
+    }
+  }
+  for ws in wanted {
+    let hosts = self.open_station_hosts(ws)
+    match st.always_held.get(ws) {
+      Some(before) => {
+        let mut same = before.length() == hosts.length()
+        for h in hosts {
+          if !before.contains(h) {
+            same = false
+          }
+        }
+        if same {
+          continue
+        }
+      }
+      None => ()
+    }
+    st.always_held.set(ws, hosts)
+    self.hold_station_activity(ws, "always", Some(hosts))
+  }
+}

@@ -11,7 +11,7 @@ defmodule SalixStore.TriagePatrolCursorsTest do
   }
 
   setup do
-    Repo.query!("TRUNCATE slack_triage_channels")
+    Repo.query!("DELETE FROM slack_triage_channels")
     :ok
   end
 

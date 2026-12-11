@@ -366,7 +366,7 @@ test "chat: a send the server had not taken keeps its client request id across a
 test "chat: the kept snapshots of up to six Tasks are peeked with no request, an empty one skipped, the list's title reused" {
   let h = wx_host()
   h.cmd(CoreCmd::OpenChat("g_1", "t1"))
-  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations/t1/messages", 200, "{\"data\":[{\"message_id\":\"m1\",\"kind\":\"text\",\"actor_type\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hello\"}],\"created_at\":1}],\"has_more\":false}"), "history")
+  debug_assert(h.answer_detail("g_1", "t1", "{\"data\":[{\"message_id\":\"m1\",\"kind\":\"text\",\"actor_type\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hello\"}],\"created_at\":1}],\"has_more\":false}", kind="agent_task"), "history")
   h.cmd(CoreCmd::CloseChat("t1"))
   let before = h.sent.length()
   let peeked = h.core.peek_kept([("g_1", "t1"), ("g_1", "t-empty"), ("g_1", "t3"), ("g_1", "t4"), ("g_1", "t5"), ("g_1", "t6"), ("g_1", "t7"), ("g_1", "t8")])
@@ -391,7 +391,7 @@ test "chat: a kept send keeps the message it replies to, and goes from the devic
   let crid = if i < 0 { "" } else { let rest = kept.slice(i + 2, kept.length()); rest.slice(0, rest.index_of("\"")) }
   debug_assert(crid != "", "its request id")
   // (the answer lost; the thread read again shows the message the send made)
-  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations/t1/messages", 200, "{\"data\":[{\"message_id\":\"m9\",\"kind\":\"text\",\"actor_type\":\"user\",\"client_request_id\":\"" + crid + "\",\"content\":[{\"type\":\"text\",\"text\":\"agreed\"}],\"created_at\":2}],\"has_more\":false}"), "history")
+  debug_assert(h.answer_detail("g_1", "t1", "{\"data\":[{\"message_id\":\"m9\",\"kind\":\"text\",\"actor_type\":\"user\",\"client_request_id\":\"" + crid + "\",\"content\":[{\"type\":\"text\",\"text\":\"agreed\"}],\"created_at\":2}],\"has_more\":false}", kind="agent_task"), "history")
   let mut still = false
   for k in h.store.keys() {
     if k.contains(":sends:t1") {
@@ -499,7 +499,10 @@ test "Wave 8A: worker session history paging, 403 forbidden, and participant_sta
     None => debug_assert(false, "expected forbidden state")
   }
   // Live SSE participant_status (numeric reset_at), snapshot preservation, Send clear, and task_participant_statuses.
+  // (`participant_status` comes on `/events`, a user chat's alone (comma/conversations.ex `ensure_events_kind`): the
+  // conversation's first read says it is one)
   h.cmd(CoreCmd::OpenChat("g_1", "t1"))
+  let _ = h.answer_detail("g_1", "t1", "{\"data\":[]}", kind="user_chat")
   let _ = h.stream_accept("/v1/comma/groups/g_1/conversations/t1/events", 200, "")
   let _ = h.stream_push("/v1/comma/groups/g_1/conversations/t1/events",
     "data: {\"type\":\"participant_status\",\"conversation_id\":\"t1\",\"participant_id\":\"worker-1\",\"state\":\"error\",\"status\":\"err\",\"updated_at\":1720000000,\"issue\":\"provider_quota_exhausted\",\"issue_detail\":{\"source\":\"openai\",\"profile_name\":\"Work\",\"reset_at\":1720003600}}\n\n")
@@ -605,7 +608,9 @@ test "Wave 8A: credential-free Public Task Share summary, message paging, docume
 
 test "E-19C P1-1 & P1-2: stale in-flight ReadMemberships cannot overwrite accepted work.joined; incoming_requests fetches grants" {
   let h = wx_host()
-  // Open incoming_requests area: must fetch incoming, sent, collabs, AND grants (P1-2).
+  // The sidebar's Requests page watched (it reads the grants with the requests, task-requests.ts `#read`), and the Inbox's
+  // refresh (P1-2; before: the area read the incoming requests, sent requests and grants itself).
+  h.cmd(CoreCmd::Extra(ExtraCmd::RequestsWatch("")))
   h.cmd(CoreCmd::Extra(ExtraCmd::Open("incoming_requests")))
   debug_assert(h.has_request("GET", "/v1/comma/workspaces/ws_1/task-request-grants"), "incoming_requests also fetches grants")
   // Seed extra.collabs with an invited collaboration.
@@ -628,7 +633,7 @@ test "E-19C P1-1 & P1-2: stale in-flight ReadMemberships cannot overwrite accept
   let mut saw_member = false
   let mut saw_host = false
   for req in h.waiting() {
-    if req.req.method == "GET" && req.req.path.contains("/collaborations/g_host/t_acc/") {
+    if req.req.method == "GET" && req.req.path.contains("/collaborations/g_host/t_acc") {
       saw_member = true
     }
     if req.req.method == "GET" && req.req.path.contains("/groups/g_host/conversations/t_acc/") {

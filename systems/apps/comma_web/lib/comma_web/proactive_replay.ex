@@ -731,4 +731,211 @@ defmodule CommaWeb.ProactiveReplay do
   end
 
   defp member_identity(_kase), do: nil
+
+  # ---------------------------------------------------------------------------
+  # Desktop T/R cross-space replay (`REQ-GOV-02`)
+  # ---------------------------------------------------------------------------
+
+  @doc """
+  Replays a recorded cross-space desktop T/R case through the production
+  anchored read normalization (`CommaWeb.ProactiveAnchorRead`), the unified
+  evaluation (`ProactiveCheck.Pipeline.run_tr/3`), the owner responsibility
+  filter and lane arbitration (`SalixStore.ProactiveKernel.tr_lane/1`), and the
+  silent PRD generation and provenance check (`CommaWeb.ProactivePrd`), with
+  no provider, database or Home.
+
+  Each scenario records the strong `anchor` URL the owner was at, the
+  provider `objects` by anchor key (Slack threads, GitHub issues, unreadable
+  documents left out), the Decide answers (`decide`) and the model's PRD
+  answer (`prd`). `expect` names the outcome: `lane`, `draft`, phrases the
+  draft's sections must or must not hold, and an `other_anchor` whose root
+  must stay apart. Returns one report per scenario with its `checks`.
+  """
+  def run_cross_space(kase) do
+    Enum.map(kase["scenarios"] || [], &cross_space_scenario(kase, &1))
+  end
+
+  defp cross_space_scenario(kase, scenario) do
+    owner = kase["owner"]
+    {:ok, anchor} = SalixStore.ProactiveKernel.anchor(scenario["anchor"])
+    scope = cross_space_scope(owner)
+    toolkit = CommaWeb.ProactiveAnchorRead.toolkit(anchor["type"])
+    subject = scope.grants[toolkit].subject
+
+    root =
+      Comma.ProactiveRootIdentity.root(owner["id"], owner["workspace_id"], subject, anchor)
+
+    {:ok, now, _} = DateTime.from_iso8601(scenario["now"] || kase["now"])
+    objects = scenario["objects"] || %{}
+
+    read_port = fn _op, %{"key" => key}, _scope ->
+      case objects[key] do
+        %{} = object ->
+          {:ok,
+           object
+           |> Map.put_new("subject", scope.grants[toolkit_of(key)].subject)
+           |> Map.put_new("content", edge_content(object))}
+
+        nil ->
+          {:error, :denied}
+      end
+    end
+
+    decide = scenario["decide"] || %{}
+
+    decide_port = fn _args, entrypoint, _deadline ->
+      case entrypoint do
+        "proactive_tr_pregate" ->
+          choice = get_in(decide, ["pregate", "choice"]) || "escalate"
+          bp = get_in(decide, ["pregate", "bp"]) || 5_000
+
+          {:ok,
+           %{
+             "answers" => %{
+               "gate" => %{"choice" => choice, "probabilities_bp" => %{choice => bp}}
+             }
+           }}
+
+        "proactive_tr_evaluate" ->
+          answers =
+            Map.new(decide["evaluate"] || %{}, fn {name, bp} ->
+              {name, %{"probability_bp" => bp}}
+            end)
+
+          {:ok, %{"answers" => answers}}
+      end
+    end
+
+    ports = %{
+      clock: %{now_ms: DateTime.to_unix(now, :millisecond), at: now, monotonic_ms: fn -> 0 end},
+      decide: decide_port,
+      sources: %{read: read_port}
+    }
+
+    {:ok, read} = CommaWeb.ProactiveAnchorRead.read(scope, root, :none, ports)
+
+    {lane, draft} =
+      case CommaWeb.ProactiveCheck.Pipeline.run_tr(read, %{dismissed: false}, ports) do
+        {:quiet, _} ->
+          {"quiet", nil}
+
+        {:error, _} ->
+          {"abstain", nil}
+
+        {:ok, scores} ->
+          bars = CommaWeb.ProactiveTr.bars()
+
+          case SalixStore.ProactiveKernel.tr_lane(%{
+                 tr: %{},
+                 intent_epoch: "e1",
+                 accepted?: false,
+                 r?: scores.r_bp >= bars.r,
+                 t?: scores.t_bp >= bars.t,
+                 owner_responsible?: CommaWeb.ProactiveTr.owner_responsible?(read),
+                 complete?: read["complete"],
+                 at_anchor?: true
+               }) do
+            {:lane, "R"} ->
+              llm = fn _input, _opts -> {:ok, scenario["prd"]} end
+
+              case CommaWeb.ProactivePrd.generate(read, llm) do
+                {:ok, prd} -> {"R", prd.markdown}
+                {:error, reason} -> {"R_failed:" <> Atom.to_string(reason), nil}
+              end
+
+            {:lane, "T"} ->
+              {"T", nil}
+
+            {:lane, "T", :fallback} ->
+              {"T", nil}
+
+            {:skip, reason} ->
+              {Atom.to_string(reason), nil}
+          end
+      end
+
+    other_root =
+      with url when is_binary(url) <- get_in(scenario, ["expect", "other_anchor"]),
+           {:ok, other} <- SalixStore.ProactiveKernel.anchor(url) do
+        Comma.ProactiveRootIdentity.root(owner["id"], owner["workspace_id"], subject, other).root_key
+      else
+        _ -> nil
+      end
+
+    report = %{
+      "scenario" => scenario["name"],
+      "root_key" => root.root_key,
+      "evidence_rev" => read["evidence_rev"],
+      "edges" => Enum.map(read["edges"], &Map.take(&1, ~w(key kind read_status mutual))),
+      "lane" => lane,
+      "draft" => draft,
+      "citations" => CommaWeb.ProactivePrd.citation_ids(read) |> MapSet.to_list() |> Enum.sort(),
+      "other_root_key" => other_root
+    }
+
+    Map.put(report, "checks", cross_space_checks(scenario["expect"] || %{}, report))
+  end
+
+  defp cross_space_scope(owner) do
+    grants =
+      for {toolkit, account} <- Map.take(owner, ~w(slack github)), into: %{} do
+        identity = %{
+          "provider_user_id" => account["user"],
+          "provider_workspace_id" => account["team"]
+        }
+
+        {toolkit,
+         %{
+           source: %{"connectionId" => "replay-" <> toolkit, "appId" => toolkit},
+           identity: identity,
+           subject: Comma.ProactiveRootIdentity.subject(toolkit, identity)
+         }}
+      end
+
+    %{owner_id: owner["id"], workspace_id: owner["workspace_id"], grants: grants}
+  end
+
+  defp toolkit_of(key) do
+    key |> String.split(":", parts: 2) |> hd() |> CommaWeb.ProactiveAnchorRead.toolkit()
+  end
+
+  defp edge_content(object) do
+    (object["messages"] || [])
+    |> Enum.filter(&SalixStore.ProactiveKernel.human_message?/1)
+    |> Enum.map_join("\n", &"[#{&1["id"]}] #{&1["text"]}")
+  end
+
+  defp cross_space_checks(expect, report) do
+    draft = report["draft"] || ""
+
+    [
+      {"lane", Map.get(expect, "lane"), fn lane -> report["lane"] == lane end},
+      {"draft", Map.get(expect, "draft"), fn want -> report["draft"] != nil == want end},
+      {"draft_includes", Map.get(expect, "draft_includes"),
+       fn phrases -> Enum.all?(phrases, &String.contains?(draft, &1)) end},
+      {"draft_excludes", Map.get(expect, "draft_excludes"),
+       fn phrases -> not Enum.any?(phrases, &String.contains?(draft, &1)) end},
+      {"deferred_includes", Map.get(expect, "deferred_includes"),
+       fn phrases -> Enum.all?(phrases, &String.contains?(section(draft, "Deferred"), &1)) end},
+      {"scope_excludes", Map.get(expect, "scope_excludes"),
+       fn phrases ->
+         not Enum.any?(phrases, &String.contains?(section(draft, "Agreed scope"), &1))
+       end},
+      {"separate_root", Map.get(expect, "other_anchor"),
+       fn _ ->
+         is_binary(report["other_root_key"]) and report["other_root_key"] != report["root_key"]
+       end},
+      {"unread_edges", Map.get(expect, "unread_edges"),
+       fn count -> Enum.count(report["edges"], &(&1["read_status"] != "verified")) == count end}
+    ]
+    |> Enum.reject(fn {_name, want, _fun} -> is_nil(want) end)
+    |> Enum.map(fn {name, want, fun} -> %{"name" => name, "ok" => fun.(want) == true} end)
+  end
+
+  defp section(markdown, label) do
+    case String.split(markdown, "## " <> label <> "\n", parts: 2) do
+      [_, rest] -> rest |> String.split("\n## ", parts: 2) |> hd()
+      _ -> ""
+    end
+  end
 end

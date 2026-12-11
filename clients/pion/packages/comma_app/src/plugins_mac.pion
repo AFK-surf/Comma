@@ -208,7 +208,7 @@ pub fn mac_detail(parent : view::View, m : comma_app_state::AppModel) -> Unit {
           if !installed {
             let _ = plugin_row_button(acts, msg("plugins_add_to_comma"), comma_ui::Hierarchy::Primary, fn() { mac_do(m, comma_app_state::MacAppsAct::MacInstall) }, pending=fn() { activity == "installing" }, aria=msg("plugins_add_to_comma_named", args=[("name", name)]))
           } else {
-            let _ = plugin_row_button(acts, msg("plugins_uninstall"), comma_ui::Hierarchy::TertiaryGray, fn() { mac_do(m, comma_app_state::MacAppsAct::MacUninstall) }, pending=fn() { activity == "uninstalling" }, aria=msg("plugins_uninstall_named", args=[("name", name)]))
+            let _ = plugin_row_button(acts, msg("plugins_uninstall"), comma_ui::Hierarchy::TertiaryGray, fn() { mac_do(m, comma_app_state::MacAppsAct::MacUninstall(m.ui.workspace_id.get())) }, pending=fn() { activity == "uninstalling" }, aria=msg("plugins_uninstall_named", args=[("name", name)]))
             let _ = plugin_row_button(acts, msg("plugins_try_in_chat"), comma_ui::Hierarchy::Primary, fn() { m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::TryPluginInChat(msg("plugins_try_in_chat_prompt", args=[("name", name)])))) }, aria=msg("plugins_try_in_chat_named", args=[("name", name)]))
           }
         })

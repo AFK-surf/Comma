@@ -4,7 +4,8 @@ defmodule SalixSignal.GroupsTest do
   # The fake storage service (test/support/fake_storage.ex) verifies every
   # auth presentation and profile key presentation with the server side of
   # CRS-09a, fills accepted changes and signs them.
-  use SystemsClock.Case, async: true
+  use SystemsClock.Case, async: false
+  use SystemsClock.Test, scope: ["Elixir.SalixSignal", "Elixir.ThousandIsland", "Elixir.Bandit"]
 
   alias SalixSignal.Groups
   alias SalixSignal.Service.{Chat, Credentials}
@@ -55,8 +56,8 @@ defmodule SalixSignal.GroupsTest do
          credentials: Credentials.device("00000000-0000-4000-8000-000000000021", 1, "pw")}
       )
 
-    assert_receive {:signal_chat, ^chat, {:connected, _}}
-    assert_receive {:fake_chat, :connected, socket}
+    settle_receive({:signal_chat, ^chat, {:connected, _}})
+    settle_receive({:fake_chat, :connected, socket})
 
     storage = start_supervised!({FakeStorage, {SystemsRuntime.Proc.self(), secret, @now}})
 
@@ -78,8 +79,9 @@ defmodule SalixSignal.GroupsTest do
   # The chat service's answer to GET /v1/certificate/auth/group: one
   # credential per day of the requested range.
   defp answer_credentials(%{socket: socket, secret: secret}) do
-    assert_receive {:fake_chat, :frame, ^socket,
-                    %Frame.Request{verb: "GET", path: path} = request}
+    settle_receive(
+      {:fake_chat, :frame, ^socket, %Frame.Request{verb: "GET", path: path} = request}
+    )
 
     %URI{path: "/v1/certificate/auth/group", query: query} = URI.parse(path)
     query = URI.decode_query(query)

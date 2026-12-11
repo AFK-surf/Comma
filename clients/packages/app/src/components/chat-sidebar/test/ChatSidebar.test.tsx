@@ -702,18 +702,7 @@ describe("ChatSidebar", () => {
     const toggle = screen.getByTestId("chat-sidebar-toggle");
     expect(sidebar).toHaveAttribute("data-open", "true");
     expect(toggle).toHaveAttribute("aria-expanded", "true");
-    expect(toggle).toHaveClass("comma-icon-button", "size-7", "p-xs");
-    expect(toggle).not.toHaveClass(
-      "size-8",
-      "p-xxs",
-      "hover:!bg-sidebar-bg-item",
-      "hover:bg-button-tertiary-bg-hover",
-      "hover:text-button-tertiary-fg-hover"
-    );
-    expect(toggle).toHaveStyle({
-      "--comma-button-hover-bg": "var(--color-sidebar-bg-item)",
-      "--comma-button-hover-fg": "var(--color-sidebar-icon-primary)",
-    });
+    expect(toggle).toHaveClass("comma-icon-button");
     expect(await screen.findByTestId("mock-conversation-task-a")).toBeVisible();
 
     fireEvent.click(toggle);

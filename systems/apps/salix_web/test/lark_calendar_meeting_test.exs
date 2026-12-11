@@ -308,7 +308,14 @@ defmodule Salix.Bindings.LarkCalendarMeetingTest do
     start_supervised!(FakeLark)
 
     bandit =
-      start_supervised!({Bandit, plug: FakeLark, ip: {127, 0, 0, 1}, port: 0, startup_log: false})
+      start_supervised!(
+        {Bandit,
+         plug: FakeLark,
+         ip: {127, 0, 0, 1},
+         port: 0,
+         startup_log: false,
+         thousand_island_options: [num_acceptors: 2]}
+      )
 
     {:ok, {_ip, port}} = ThousandIsland.listener_info(bandit)
     SystemsRuntime.put_env(:salix_im, :lark_api_base_url, "http://127.0.0.1:#{port}/open-apis")

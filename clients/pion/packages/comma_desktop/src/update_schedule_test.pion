@@ -48,3 +48,54 @@ test "UpdateSchedule checks immediately, repeats hourly, retries 5s then 30s on 
   debug_assert(!sched.is_due(t4 + update_every_ms - 1L, comma_app_state::UpdateView::ReadyOnRestart("0.2.0")), "ReadyOnRestart not due before 1h")
   debug_assert(sched.is_due(t4 + update_every_ms, comma_app_state::UpdateView::ReadyOnRestart("0.2.0")), "ReadyOnRestart re-checks after 1h")
 }
+
+test "the update clock wakes the frame a check falls due in, once, and again only while it stays due unseen" {
+  let c = UpdateClock::new()
+  // (armed an hour and a half ahead: an hour at most; rounded up to the second)
+  c.arm(10_400L, 90L * 60L * 1000L)
+  debug_assert(c.due_s.load() == ((10_400L + update_every_ms + 999L) / 1000L).to_int(), "an hour at most, never early")
+  c.arm(10_400L, 5_000L)
+  let due = c.due_s.load()
+  debug_assert(due == 16, "15.4 s rounds up to 16 s: \{due}")
+  debug_assert(!update_clock_wakes(15_999L, due, false, 500L, 500L, (-1, 0L)), "not before it falls due")
+  debug_assert(update_clock_wakes(16_000L, due, false, 500L, 500L, (-1, 0L)), "woken as it falls due")
+  debug_assert(!update_clock_wakes(16_500L, due, false, 500L, 500L, (due, 16_000L)), "once for that due time")
+  debug_assert(update_clock_wakes(46_000L, due, false, 500L, 500L, (due, 16_000L)), "again 30 s on while still due unseen")
+  debug_assert(!update_clock_wakes(16_000L, -1, false, 500L, 500L, (-1, 0L)), "nothing asked, nothing woken")
+}
+
+test "the update clock wakes each look while Invar's updater downloads, and as the computer comes back from sleep" {
+  debug_assert(update_clock_wakes(1_000L, -1, true, 500L, 500L, (-1, 0L)), "a download's progress read each half second")
+  // (eight hours asleep: the wall clock went on, the monotonic one did not)
+  debug_assert(update_clock_wakes(1_000L, 99_999, false, 8L * 3_600_000L, 500L, (-1, 0L)), "back from sleep: woken at once")
+  debug_assert(!update_clock_wakes(1_000L, 99_999, false, 20_500L, 500L, (-1, 0L)), "the wall clock set forward 20 s is no sleep")
+  // (the wall clock set back an hour: the clock still wakes the frame at its time, on the monotonic clock)
+  debug_assert(update_clock_wakes(16_000L, 16, false, -3_600_000L, 500L, (-1, 0L)), "the frame woken at its time, the wall clock set back")
+}
+
+test "a wall clock set back puts the check as much later, as the Electron app's schedule does: the clock wakes, the schedule waits" {
+  let s = UpdateSchedule::new()
+  let c = UpdateClock::new()
+  let wall = 100_000_000L
+  s.on_started(wall)
+  s.on_settled(wall, false)
+  c.arm(0L, s.due - wall)
+  // (the retry 5 s on: the clock wakes the frame at it, the wall clock now an hour behind)
+  debug_assert(update_clock_wakes(5_000L, c.due_s.load(), false, -3_595_000L, 5_000L, (-1, 0L)), "the frame woken")
+  debug_assert(!s.is_due(wall - 3_595_000L, comma_app_state::UpdateView::UpdateFailed("net")), "not due on the wall clock set back: an hour later")
+  debug_assert(s.is_due(wall + update_retry_1_ms, comma_app_state::UpdateView::UpdateFailed("net")), "due once the wall clock reaches it")
+}
+
+test "the update clock's thread wakes the frame as a check falls due, and ends as the app quits" {
+  let c = UpdateClock::new()
+  let mono = [0L]
+  let wakes : Array[Int64] = []
+  c.arm(0L, 2_000L)
+  update_clock_run(c, fn() { mono[0] }, fn() { mono[0] }, fn(ms : Int) {
+    mono[0] = mono[0] + ms.to_int64()
+    if mono[0] >= 10_000L {
+      c.stop()
+    }
+  }, fn() { wakes.push(mono[0]) })
+  debug_assert(wakes == [2_000L], "one wake, as it fell due: \{wakes.length()} wakes")
+}

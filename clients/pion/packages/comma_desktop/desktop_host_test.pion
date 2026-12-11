@@ -160,7 +160,7 @@ test "tray: the five most recently updated In progress Tasks, titles cut where t
   debug_assert(task_label("Summarize every customer interview from last week into themes") == "Summarize every customer…", "a Latin title cut at the column: " + task_label("Summarize every customer interview from last week into themes"))
   debug_assert(task_label("整理上周所有客户访谈并按主题归纳成一份可以直接分享的报告") == "整理上周所有客户访谈并按…", "a CJK title cut at the column: " + task_label("整理上周所有客户访谈并按主题归纳成一份可以直接分享的报告"))
   debug_assert(task_label("  ") == "Untitled Task" && task_label("short   title") == "short title", "an empty title named; spaces collapsed")
-  let menu = menus_json(false, true, tasks=rows, extras=[("Reset Comma…", "reset_app")], quick_chat=true)
+  let menu = menus_json(false, true, tasks=rows, quick_chat=true)
   match json::parse(menu) {
     Ok(v) => {
       let tray = v.at(0).unwrap_or(json::Json::Null)
@@ -168,7 +168,9 @@ test "tray: the five most recently updated In progress Tasks, titles cut where t
       for it in tray.get_array("items").unwrap_or([]) {
         actions.push(it.get_str("action").unwrap_or(it.get_str("role").unwrap_or("-")))
       }
-      debug_assert(actions == ["show", "quick_chat", "-", "task:t6", "task:t5", "task:t4", "task:t3", "task:t2", "-", "settings", "check_updates", "-", "reset_app", "-", "quit"], "the tray's rows: " + actions.join(","))
+      // (status-tray.ts :360-450 without what the host's menu cannot draw yet: the In progress title, the usage, the
+      // version)
+      debug_assert(actions == ["show", "quick_chat", "-", "task:t6", "task:t5", "task:t4", "task:t3", "task:t2", "more_tasks", "-", "settings", "-", "check_updates", "-", "quit"], "the tray's rows: " + actions.join(","))
     }
     Err(_) => abort("the menu is not JSON")
   }
@@ -187,8 +189,11 @@ test "keep awake: held while any reason is, let go when none is and on reset (li
   g.hold("tasks", true)
   g.release()
   debug_assert(said == [true, false, true, false], "released at once")
-  let p = DeskPrefs::{ ..default_desk_prefs(), awake_while_working: true, in_menu_bar: false }
+  let p = DeskPrefs::{ ..default_desk_prefs(), in_menu_bar: false }
   debug_assert(desk_prefs_of(p.to_json()) == p && desk_prefs_of("not json") == default_desk_prefs(), "the preference kept and read back")
+  // (a file an earlier build wrote with `awakeWhileWorking` reads as any other: the key let go of, never written again)
+  let old = desk_prefs_of("{\"awakeWhileWorking\":true,\"showInMenuBar\":false}")
+  debug_assert(old == DeskPrefs::{ ..default_desk_prefs(), in_menu_bar: false } && !old.to_json().contains("awakeWhileWorking"), "the old key gone")
 }
 
 test "app reset: what runs and what this device kept goes, back to a fresh launch's state (app-reset)" {
@@ -203,8 +208,7 @@ test "app reset: what runs and what this device kept goes, back to a fresh launc
   let _ = book.show("document:f-plan", "plan.pdf")
   let _ = book.show("quick-chat:main", "Quick Chat")
   desk.sites.change("https://meet.google.com", "microphone", comma_host::SiteChoice::Allow)
-  desk.set_awake_while_working(true)
-  desk.follow_work(true, false)
+  desk.follow_work(true)
   desk.saved_download("/home/lin/Downloads", "plan.pdf")
   let mut others_closed = 0
   desk.on_reset_close(fn() { others_closed = others_closed + 1 })
@@ -634,4 +638,76 @@ test "P1-1 devices desktop init: reads Electron connector device.json and protec
   app.settle()
   debug_assert(count_req(app.host, "DELETE", ws_path + "/mac-local-1") == 0, "0 local DELETE after resolution")
   desk_w.close()
+}
+
+test "helpers: an inheriting Windows build has Computer Use where the Electron app did, looked for there alone; an own build as before" {
+  let old = "C:\\Comma\\current\\resources\\native\\win32\\x64\\native\\windows\\cua-driver.exe"
+  let inh = helper_candidates(Helper::ComputerUse, DesktopOs::Windows, "", "C:\\Comma\\current\\resources", "x64", "C:\\Windows\\System32", inherit=true)
+  debug_assert(inh == [old], "the Electron app's place alone: " + inh.join(" | "))
+  let with_env = helper_candidates(Helper::ComputerUse, DesktopOs::Windows, "D:\\cua.exe", "C:\\Comma\\current\\resources", "x64", "", inherit=true)
+  debug_assert(with_env == ["D:\\cua.exe", old], "its variable, then the Electron app's place: " + with_env.join(" | "))
+  // (an inheriting build whose Cua Driver is at this package's own place finds none: it is never run from there)
+  let own_place = "C:\\Comma\\current\\resources\\native\\win32\\x64\\cua-driver.exe"
+  match probe_helper(Helper::ComputerUse, DesktopOs::Windows, inh, fn(p : String) { p == own_place }) {
+    HelperState::Missing(_) => ()
+    HelperState::Found(p) => debug_assert(false, "found at the own place: " + p)
+  }
+  // (the other helpers and other systems are not moved)
+  let synch = helper_candidates(Helper::Synch, DesktopOs::Windows, "", "C:\\Comma\\current\\resources", "x64", "", inherit=true)
+  debug_assert(synch[0] == "C:\\Comma\\current\\resources\\native\\win32\\x64\\synch.exe", "synch as before: " + synch[0])
+  let own = helper_candidates(Helper::ComputerUse, DesktopOs::Windows, "", "C:\\Comma\\resources", "x64", "")
+  debug_assert(own[0] == "C:\\Comma\\resources\\native\\win32\\x64\\cua-driver.exe" && !own.contains("C:\\Comma\\resources\\native\\win32\\x64\\native\\windows\\cua-driver.exe"), "an own build as before: " + own.join(" | "))
+}
+
+test "station: an inheriting Windows build's station release is where the Electron app kept it; every other build's in resources" {
+  debug_assert(packaged_station_dir("C:\\Comma\\current\\resources", DesktopOs::Windows, true) == "C:\\Comma\\current\\resources\\native\\station", "inheriting Windows")
+  debug_assert(local_station_binary_path(packaged_station_dir("C:\\Comma\\current\\resources", DesktopOs::Windows, true), DesktopOs::Windows) == "C:\\Comma\\current\\resources\\native\\station\\mesh\\target\\release\\comma-station.exe", "the launcher at the Electron app's path")
+  debug_assert(packaged_station_dir("C:\\Comma\\resources", DesktopOs::Windows, false) == "C:\\Comma\\resources", "own Windows")
+  debug_assert(packaged_station_dir("/App/Contents/Resources", DesktopOs::MacOS, true) == "/App/Contents/Resources", "macOS whatever the identity")
+  debug_assert(packaged_station_dir("/opt/comma/resources", DesktopOs::Linux, true) == "/opt/comma/resources", "Linux whatever the identity")
+}
+
+test "electron handoff: while the Drive node is held, this computer's device is never read; let go, the workspace shown is read" {
+  let b = signed_in_bridge()
+  let (w, ctx) : (ui::Worker[DeskCmd, DeskEv], ui::WorkerCtx[DeskCmd, DeskEv]) = ui::Worker::pair()
+  let desk = DeskHost::new(b, w, "", script_book([], []), connector_dirs=["/fake/electron", "/fake/pion"], drive_held=true)
+  let shown = signals::untracked(fn() { b.model.ui.workspace_id.get() })
+  // (asked while held, for a workspace that is not the one shown when it is let go)
+  desk.sync_local_device("ws_while_held")
+  desk.release_drive("", "")
+  // (the first command the worker gets: the read for the workspace shown now, nothing before it)
+  match ctx.recv() {
+    Some(DeskCmd::ReadLocalDevice(dirs, ws)) => {
+      debug_assert(dirs.length() == 2, "both userData folders")
+      debug_assert(ws == shown && ws != "ws_while_held", "the workspace shown at the release, not one asked while held: " + ws)
+    }
+    _ => debug_assert(false, "the first command is the device read")
+  }
+  // (then the helpers probed again: no read was sent while it was held)
+  match ctx.recv() {
+    Some(DeskCmd::Probe(_, _, _, _, _)) => ()
+    _ => debug_assert(false, "nothing was read while held")
+  }
+  w.close()
+}
+
+test "electron handoff: the Drive node let go is told the page shown while it was held, and nothing when it is not shown" {
+  for shown in [true, false] {
+    let link = SynchLink::new()
+    let host = SynchHost::{ bridge: signed_in_bridge(), worker: link, local_root: "" }
+    host.release("/fake/pion/synchronicity", "/fake/synch", seen=shown)
+    let got : Array[String] = []
+    while true {
+      match link.cmds.recv_timeout(0L) {
+        Ok(Some(SynchCmd::Hold(why))) => got.push("hold " + why)
+        Ok(Some(SynchCmd::Configure(_, _, bin))) => got.push("configure " + bin)
+        Ok(Some(SynchCmd::Start)) => got.push("start")
+        Ok(Some(SynchCmd::Seen(on))) => got.push("seen " + on.to_string())
+        Ok(Some(_)) => got.push("other")
+        _ => break
+      }
+    }
+    let want = if shown { ["hold ", "configure /fake/synch", "start", "seen true"] } else { ["hold ", "configure /fake/synch", "start"] }
+    debug_assert(got == want, "as a launch that was never held: " + got.join(", "))
+  }
 }

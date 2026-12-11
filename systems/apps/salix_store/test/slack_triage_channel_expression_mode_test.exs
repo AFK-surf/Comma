@@ -4,7 +4,7 @@ defmodule SalixStore.SlackTriageChannelExpressionModeTest do
   alias SalixStore.{Repo, SlackTriageChannels, ULID}
 
   setup do
-    Repo.query!("TRUNCATE slack_triage_channels")
+    Repo.query!("DELETE FROM slack_triage_channels")
     :ok
   end
 

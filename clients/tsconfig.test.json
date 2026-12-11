@@ -22,7 +22,6 @@
       "@comma/core-client": ["./packages/core-client/src/index.tsx"],
       "@comma/i18n": ["./packages/i18n/src/index.ts"],
       "@comma/i18n/react": ["./packages/i18n/src/react.tsx"],
-      "@comma/layout-inspector": ["./packages/layout-inspector/src/index.ts"],
       "@comma/native-bridge": ["./packages/native-bridge/src/index.ts"],
       "@comma/native-bridge/web": ["./packages/native-bridge/src/web.ts"],
       "@comma/mesh": ["./packages/mesh/src/index.ts"],
@@ -93,9 +92,6 @@
       "path": "./packages/i18n"
     },
     {
-      "path": "./packages/layout-inspector"
-    },
-    {
       "path": "./packages/analytics"
     },
     {
@@ -118,9 +114,6 @@
     },
     {
       "path": "./packages/i18n/tsconfig.tools.json"
-    },
-    {
-      "path": "./packages/layout-inspector/tsconfig.tools.json"
     }
   ],
   "exclude": ["**/node_modules/**", "**/dist/**"]

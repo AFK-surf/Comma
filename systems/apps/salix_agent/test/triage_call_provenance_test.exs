@@ -8,6 +8,7 @@ defmodule SalixAgent.TriageCallProvenanceTest do
   seams; no model or provider network calls are made.
   """
   use SystemsClock.Case, async: false
+  use SalixAgent.TestSupport.Settle
 
   alias SalixAgent.{
     AsyncToolResults,
@@ -67,8 +68,6 @@ defmodule SalixAgent.TriageCallProvenanceTest do
 
       SystemsRuntime.Proc.receive do
         {:triage_provider_return, result} -> {:ok, result}
-      after
-        5_000 -> {:error, :test_provider_timeout}
       end
     end
   end
@@ -377,7 +376,7 @@ defmodule SalixAgent.TriageCallProvenanceTest do
     assert {[early], [pending]} =
              Tools.execute_with_async_window([envelope("human", @task_create, params)], mixed)
 
-    assert_receive {:triage_provider_call, pid, args}
+    settle_receive({:triage_provider_call, pid, args})
     assert args["tool_context"]["trusted_origins"] == [human]
     SystemsRuntime.Proc.send(pid, {:triage_provider_return, %{"conversation_id" => "human-task"}})
     assert {:ok, result} = DependencyJob.yield(pending.dependency_job, wait_limit())
@@ -404,7 +403,7 @@ defmodule SalixAgent.TriageCallProvenanceTest do
 
     received =
       for _ <- 1..2 do
-        assert_receive {:triage_provider_call, pid, args}
+        settle_receive({:triage_provider_call, pid, args})
         {get_in(args, ["params", "triage_delegation_ref"]), {pid, args}}
       end
       |> Map.new()

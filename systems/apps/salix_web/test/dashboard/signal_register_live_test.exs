@@ -33,7 +33,18 @@ defmodule SalixWeb.Dashboard.SignalRegisterLiveTest do
     SystemsRuntime.put_env(:salix_signal_proto, :plain_kem_in_tests, true)
 
     {:ok, fake} = FakeAccountService.start_link()
-    server = start_supervised!({Bandit, FakeAccountService.bandit_options(fake, chain)})
+
+    bandit_opts =
+      fake
+      |> FakeAccountService.bandit_options(chain)
+      |> Keyword.update(
+        :thousand_island_options,
+        [num_acceptors: 2],
+        &Keyword.put_new(&1, :num_acceptors, 2)
+      )
+
+    server = start_supervised!({Bandit, bandit_opts})
+
     base = {:http, "https://localhost:#{FakeChat.port(server)}", roots: [chain.root]}
 
     # One-shot answers that replace the fake's answer to a matching request.

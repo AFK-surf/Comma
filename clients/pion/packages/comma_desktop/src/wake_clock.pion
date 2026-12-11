@@ -1,0 +1,32 @@
+// A clock that only wakes the frames (`ui::wake_now`), on a thread of its own (`qc_leave_clock_run` over its channel):
+// it sleeps until the time asked and wakes the frame once then, whether a window is shown or draws. A frame's own
+// timers (`ui::wake_after`, `ui::after`) wait for that window's frames, and a window minimized or put away to the
+// tray draws none. It only wakes: what runs then, and whether, stays its owner's, in the owner's own frame hook.
+
+///|
+pub struct WakeClock {
+  // (to the thread: a time on `qc_mono_ms`, `qc_clock_cancel` or `qc_clock_stop`)
+  ch : Channel[Int64]
+}
+
+pub fn WakeClock::new() -> WakeClock {
+  WakeClock::{ ch: Channel::new(16) }
+}
+
+///|
+/// Wakes the frames once at `due_ms` on `qc_mono_ms` (a later ask replaces it).
+pub fn WakeClock::wake_at(self : WakeClock, due_ms : Int64) -> Unit {
+  let _ = self.ch.send(if due_ms < 0L { 0L } else { due_ms })
+}
+
+///|
+/// Ends the clock's thread (the app quits).
+pub fn WakeClock::stop(self : WakeClock) -> Unit {
+  let _ = self.ch.send(qc_clock_stop)
+}
+
+///|
+/// The clock's thread, until `stop`: `wake` once per time come (`ui::wake_now`).
+pub fn WakeClock::run(self : WakeClock, wake : () -> Unit) -> Unit {
+  qc_leave_clock_run(qc_leave_clock_next(self.ch), fn() { qc_mono_ms() }, wake)
+}

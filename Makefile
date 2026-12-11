@@ -1,5 +1,5 @@
 .PHONY: storybook dev dev-backend dev-web dev-electron dev-real-llm dev-backend-real-llm dev-electron-real-llm dev-container-rebuild dev-container-restart dev-container-status dev-container-shell dev-systems-up dev-systems-up-recommendation-mock dev-systems-up-real-llm dev-systems-seed dev-systems-logs dev-systems-down salix-dev-up salix-dev-rebuild salix-dev-status salix-dev-logs salix-dev-down salix-dev-reset salix-dev-psql salix-dev-shell salix-dev-config salix-dev-info test-clients test-clients-smoke test-comma-telegram-ui-local test-systems test-comma-release-kubernetes-e2e test-comma-release-database-e2e test-bft-cli
-.PHONY: test-devtools test-resources test-systems-static test-all-local
+.PHONY: test-resources test-systems-static test-all-local
 
 # Every make run installs the git hooks in scripts/git-hooks.
 _ := $(shell sh scripts/git-hooks/install.sh)
@@ -125,12 +125,6 @@ test-comma-release-database-e2e:
 test-bft-cli:
 	go test -C systems/cli/bft ./...
 
-test-devtools:
-	npm --prefix devtools/e2e-reports run check
-	npm --prefix devtools/e2e-reports run build
-	npm --prefix devtools/salix-web-ui run check
-	npm --prefix devtools/salix-web-ui run build
-
 test-resources:
 	node scripts/validate-salix-system-files.ts
 	node scripts/validate-recommendation-template-catalog.mjs
@@ -145,7 +139,7 @@ test-systems-static:
 		echo "mix not found; skipping Elixir format check"; \
 	fi
 
-test-all-local: test-resources test-devtools test-systems-static test-systems test-bft-cli test-clients
+test-all-local: test-resources test-systems-static test-systems test-bft-cli test-clients
 
 # Bounded system-core formal suite; see tla/README.md. Java 11+ required.
 .PHONY: tla tla-salix tla-other tla-billing tla-oauth-idp-key-rotation

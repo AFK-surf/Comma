@@ -74,22 +74,41 @@ defmodule CommaWeb.ProactiveTask do
          {:ok, %{"status" => "active"} = user} <- Comma.Accounts.get_user(owner),
          {:ok, workspace, ctx, home} <- HomeMail.context(user, %{}, group),
          true <- workspace["owner_user_id"] == owner do
-      case apply_status(ctx, home, owner, task) do
-        {:error, reason}
-        when reason in [:proactive_budget_exhausted, :proactive_notification_budget_exhausted] ->
-          {:snooze, 15 * 60}
+      now_ms = SystemsClock.system_time(:millisecond)
 
-        {:error, :mail_operation_pending} ->
-          {:snooze, 30}
+      quiet_until_ms =
+        if task["status"] in @attention do
+          CommaWeb.ProactiveCheck.owner_quiet_hours_until_ms(
+            workspace["id"],
+            owner,
+            %{},
+            "agent",
+            now_ms
+          )
+        else
+          nil
+        end
 
-        {:error, reason} when reason in [:proactive_disabled, :mail_source_handled] ->
-          :ok
+      if is_integer(quiet_until_ms) do
+        {:snooze, max(div(quiet_until_ms - now_ms, 1000) + 2, 60)}
+      else
+        case apply_status(ctx, home, owner, task) do
+          {:error, reason}
+          when reason in [:proactive_budget_exhausted, :proactive_notification_budget_exhausted] ->
+            {:snooze, 15 * 60}
 
-        {:error, _} = error ->
-          error
+          {:error, :mail_operation_pending} ->
+            {:snooze, 30}
 
-        _ ->
-          :ok
+          {:error, reason} when reason in [:proactive_disabled, :mail_source_handled] ->
+            :ok
+
+          {:error, _} = error ->
+            error
+
+          _ ->
+            :ok
+        end
       end
     else
       # The Task, its owner or the owner's workspace is gone: nothing to tell.

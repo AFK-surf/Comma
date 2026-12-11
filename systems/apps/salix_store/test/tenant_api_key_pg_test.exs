@@ -9,14 +9,14 @@ defmodule SalixStore.TenantApiKeyPgTest do
       Repo.query!("SELECT name, completed_at, evidence FROM salix_cutover_markers")
 
     S3.Fake.reset()
-    Repo.query!("TRUNCATE tenant_api_keys, salix_cutover_markers")
+    Repo.query!("WITH _a AS (DELETE FROM salix_cutover_markers) DELETE FROM tenant_api_keys")
 
     # These tests run against the un-migrated state (marker truncated above).
     # Restore the exact shared baseline on exit so other suites in this VM do
     # not inherit a partially restored cutover table.
     on_exit(fn ->
       S3.Fake.reset()
-      Repo.query!("TRUNCATE salix_cutover_markers")
+      Repo.query!("DELETE FROM salix_cutover_markers")
 
       Enum.each(cutover_markers, fn [name, completed_at, evidence] ->
         Repo.query!(

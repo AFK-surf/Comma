@@ -1,0 +1,138 @@
+// How this launch of the local profile counts for analytics (design v3.1 §7.4; the Electron app's
+// `observeDesktopLaunch`, clients/apps/electron/src/main/analytics-launch.ts): read before this app makes any directory
+// or the Electron app's data is taken over, once a process.
+// - The launch record: this app's `<dir>/analytics-launch.json` when there is one, else the Electron app's of the same
+//   channel (its userData), only read. None there is a missing record; one there that does not read (any error but
+//   "no such file", a directory) is unreadable, and nothing is counted.
+// - Earlier data: any of the six the Electron app looks for in its userData (index.ts: `app-preferences.json`,
+//   `secure-session.bin`, `core`, `comma.sqlite`, `local-file-index`, `synchronicity`), or this app's own of the same
+//   kinds in `<dir>` (`desktop-prefs.json`, the bearer vault's sealed file where the vault is a file, `cache.sqlite`,
+//   `local-file-index`, `synchronicity`). One that cannot be told there or not counts nothing (the Electron app's
+//   `fileExists` throwing).
+// - The kind is `comma_app_state::analytics_launch_kind`'s; then `{"appVersion": …}` is written to `<dir>` (a file
+//   beside it renamed over it; 0600). A write that fails counts nothing. The Electron app's directory is never written.
+// Paths are asked as Node asks them (`comma_fs_access`, `comma_fs_read_follow`): a link followed, and only what Node
+// calls ENOENT is missing. So on POSIX a dangling link is none and a path through a file (ENOTDIR) is an error; on
+// Windows (libuv asks GetFileAttributesW, which answers for a link itself) a dangling link is there and a path through
+// a file is missing, as it was for the Electron app on each.
+// Two differences from Node, both counting nothing: a record that is no plain file (a named pipe, which Node would wait
+// on) or larger than 1 MiB is unreadable here.
+
+import "comma_app_state"
+import "comma_net"
+import "comma_protocol"
+
+///| Where the Electron app of this channel keeps its data (its userData directory), for a launch's evidence.
+pub struct LegacyLaunchPaths {
+  dir : String
+}
+
+///| The Electron app's userData of `channel` on `os` (`electron_user_data_dir`).
+pub fn legacy_launch_paths(os : DesktopOs, env : (String) -> Option[String], channel : comma_protocol::CommaChannel) -> LegacyLaunchPaths {
+  LegacyLaunchPaths::{ dir: electron_user_data_dir(os, env, channel) }
+}
+
+///| The Electron app's userData at `dir` (tests, or a directory already known).
+pub fn legacy_launch_paths_at(dir : String) -> LegacyLaunchPaths {
+  LegacyLaunchPaths::{ dir: dir }
+}
+
+let LAUNCH_RECORD : String = "analytics-launch.json"
+
+// (the Electron app's six, electron-main.module.ts:631-639 with index.ts's paths)
+let LEGACY_PRIOR : Array[String] = ["app-preferences.json", "secure-session.bin", "core", "comma.sqlite", "local-file-index", "synchronicity"]
+
+// (this app's own of the same kinds: preferences, the session (a file only where the vault is one, comma_net
+// secret.pion), the cache, the local file index, the Drive node)
+fn own_prior() -> Array[String] {
+  ["desktop-prefs.json", comma_net::VAULT_KEY + ".secret", "cache.sqlite", "local-file-index", "synchronicity"]
+}
+
+fn launch_join(dir : String, name : String) -> String {
+  dir + (if desktop_os() == DesktopOs::Windows { "\\" } else { "/" }) + name
+}
+
+extern "C" fn comma_fs_access(path : Ptr) -> Int
+extern "C" fn comma_fs_read_follow(path : Ptr, out_len : Ptr) -> Ptr
+
+// (`fs.access`: there, missing, or not told)
+enum LaunchSeen {
+  Seen
+  NotSeen
+  NotTold
+}
+
+fn launch_seen(path : String) -> LaunchSeen {
+  let rc = comma_fs_access(path.as_cstr())
+  let _ = path.length()
+  match rc {
+    1 => LaunchSeen::Seen
+    0 => LaunchSeen::NotSeen
+    _ => LaunchSeen::NotTold
+  }
+}
+
+// (`fs.readFile` of a record: None when it is missing, unreadable on any other error)
+fn launch_record_at(path : String) -> Option[comma_app_state::LaunchRecord] {
+  let lb = ptr_alloc(8L)
+  ptr_write_i64(lb, 0L, -1L)
+  let p = comma_fs_read_follow(path.as_cstr(), lb)
+  let _ = path.length()
+  let n = ptr_read_i64(lb, 0L)
+  ptr_free(lb)
+  if ptr_is_null(p) {
+    return if n == -2L { None } else { Some(comma_app_state::LaunchRecord::LaunchUnreadable) }
+  }
+  let text = bytes_from_ptr(p, n.to_int()).to_string()
+  comma_browser_free(p)
+  Some(comma_app_state::LaunchRecord::LaunchText(text))
+}
+
+///|
+/// How this launch counts: `returning`, `version_changed`, `existing_profile` or `new_profile`, with the record then
+/// written to `new_dir`; None when the evidence cannot be read or the record cannot be written. `legacy` the Electron
+/// app's userData of this channel, never written.
+pub fn observe_desktop_launch(new_dir : String, legacy : Option[LegacyLaunchPaths], app_version : String) -> Option[String] {
+  let own_record = launch_join(new_dir, LAUNCH_RECORD)
+  let record = match launch_record_at(own_record) {
+    Some(r) => r
+    None =>
+      match legacy {
+        Some(l) => launch_record_at(launch_join(l.dir, LAUNCH_RECORD)).unwrap_or(comma_app_state::LaunchRecord::LaunchMissing)
+        None => comma_app_state::LaunchRecord::LaunchMissing
+      }
+  }
+  if record is comma_app_state::LaunchRecord::LaunchUnreadable {
+    return None
+  }
+  let places : Array[String] = []
+  match legacy {
+    Some(l) => {
+      for name in LEGACY_PRIOR {
+        places.push(launch_join(l.dir, name))
+      }
+    }
+    None => ()
+  }
+  for name in own_prior() {
+    places.push(launch_join(new_dir, name))
+  }
+  let mut prior = false
+  for p in places {
+    match launch_seen(p) {
+      LaunchSeen::Seen => prior = true
+      LaunchSeen::NotSeen => ()
+      LaunchSeen::NotTold => return None
+    }
+  }
+  let kind = match comma_app_state::analytics_launch_kind(record, prior, app_version) {
+    Some(k) => k
+    None => return None
+  }
+  let _ = fs_mkdir_private(new_dir)
+  // (fs_write_atomic writes a file beside it and renames that over it, 0600)
+  if !fs_write_atomic(own_record, comma_app_state::analytics_launch_record(app_version), mode_0600=true) {
+    return None
+  }
+  Some(kind)
+}

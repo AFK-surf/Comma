@@ -1,0 +1,311 @@
+// The Velopack updater's decisions (src/velopack.pion): which builds have it, what an install says, which release a
+// feed offers, what Update.exe is told, and whether a start applies a package.
+
+import "comma_protocol"
+import "crypto"
+import "ooxml_zip"
+
+let sq_text : String = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<package xmlns=\"http://schemas.microsoft.com/packaging/2010/07/nuspec.xsd\">\n  <metadata>\n    <id>surf.comma.desktop.staging</id>\n    <title>Comma Staging</title>\n    <version>2.0.0-pion.1</version>\n    <channel>staging</channel>\n    <mainExe>comma-staging.exe</mainExe>\n  </metadata>\n</package>\n"
+
+fn install(id : String) -> VeloInstall {
+  VeloInstall::{ root: "C:\\U\\surf.comma.desktop.staging", current: "C:\\U\\surf.comma.desktop.staging\\current", id, version: "2.0.0-pion.1", channel: "staging" }
+}
+
+test "velopack: only an inheriting Windows build in a Velopack install of its id updates through it" {
+  let id = "surf.comma.desktop.staging"
+  debug_assert(update_kind(DesktopOs::Windows, AppIdentity::Inherit, Some(install(id)), id, true) == UpdateKind::VelopackUpdates, "inherit, Windows, its install")
+  debug_assert(update_kind(DesktopOs::Windows, AppIdentity::Inherit, Some(install(id)), id, false) == UpdateKind::VelopackLibraryMissing, "the library missing is said, not taken for no updates")
+  debug_assert(update_kind(DesktopOs::Windows, AppIdentity::Inherit, None, id, true) == UpdateKind::NoUpdates, "inherit outside an install: no installer to put in place")
+  debug_assert(update_kind(DesktopOs::Windows, AppIdentity::Inherit, Some(install("surf.comma.desktop")), id, true) == UpdateKind::NoUpdates, "an install of another id")
+  // (every other build keeps Invar's updater, a Velopack install around it or not)
+  for os in [DesktopOs::Windows, DesktopOs::MacOS, DesktopOs::Linux] {
+    debug_assert(update_kind(os, AppIdentity::Own, Some(install(id)), id, true) == UpdateKind::InvarUpdates, "own identity")
+    debug_assert(update_kind(os, AppIdentity::Own, None, id, false) == UpdateKind::InvarUpdates, "own identity, no install")
+  }
+  debug_assert(update_kind(DesktopOs::MacOS, AppIdentity::Inherit, None, id, false) == UpdateKind::InvarUpdates, "inherit on macOS")
+  debug_assert(update_kind(DesktopOs::Linux, AppIdentity::Inherit, None, id, false) == UpdateKind::InvarUpdates, "inherit on Linux")
+}
+
+test "velopack: a program without the library binds nothing" {
+  debug_assert(!velo_load_library("/nonexistent/" + velo_library_name), "no library, nothing loaded")
+  debug_assert(velo_bound_entries() == 0, "no entry point bound")
+}
+
+test "velopack: sq.version as vpk writes it" {
+  debug_assert(parse_sq_version(sq_text) == Some(("surf.comma.desktop.staging", "2.0.0-pion.1", "staging")), "id, version, channel")
+  debug_assert(parse_sq_version("<package><metadata><id>x</id><version>1.0.0</version></metadata></package>") == Some(("x", "1.0.0", "win")), "no channel: Windows' default")
+  debug_assert(parse_sq_version("<package><metadata><id>x</id></metadata></package>") == None, "no version")
+  debug_assert(parse_sq_version("not xml") == None, "not one")
+}
+
+test "velopack: the feed is the inheriting builds' own, never the Electron app's" {
+  let want = "https://r2.example.com/comma/pion/staging-inherit/win-x64/releases.staging.json"
+  debug_assert(velo_feed_url("https://r2.example.com", "staging", "staging") == want, "staging")
+  debug_assert(velo_feed_url("https://r2.example.com//", "staging", "staging") == want, "a trailing slash dropped")
+  debug_assert(velo_feed_url("https://r2.example.com", "prod", "prod") == "https://r2.example.com/comma/pion/prod-inherit/win-x64/releases.prod.json", "prod")
+  debug_assert(velo_feed_url("", "staging", "staging") == "", "no base, no feed")
+}
+
+let sha_a : String = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+fn asset_json(id : String, version : String, typ : String, file : String, sha256~ : String = sha_a, size~ : Int = 10) -> String {
+  "{\"PackageId\":\"" + id + "\",\"Version\":\"" + version + "\",\"Type\":\"" + typ + "\",\"FileName\":\"" + file + "\",\"SHA1\":\"aa\",\"SHA256\":\"" + sha256 + "\",\"Size\":" + size.to_string() + "}"
+}
+
+fn feed_of(assets : Array[String]) -> String {
+  "{\"Assets\":[" + assets.join(",") + "]}"
+}
+
+test "velopack: only allowed artefacts are ordered; the highest newer one is offered" {
+  let id = "surf.comma.desktop.staging"
+  let f = feed_of([
+    asset_json(id, "1.0.24-staging.6262", "Full", "e-full.nupkg"),
+    asset_json(id, "2.0.0-pion.9", "Full", "p9-full.nupkg"),
+    asset_json(id, "2.0.0-pion.10", "Full", "p10-full.nupkg"),
+    // (none of these may hide pion.10: a delta, another id, an Electron-series version above it, no SHA-256, too big,
+    // a name with a folder in it, a series that is not exactly `pion.<n>`)
+    asset_json(id, "2.0.0-pion.11", "Delta", "p11-delta.nupkg"),
+    asset_json("surf.comma.desktop", "2.0.0-pion.12", "Full", "prod-full.nupkg"),
+    asset_json(id, "2.1.0-staging.1", "Full", "e2-full.nupkg"),
+    asset_json(id, "2.0.0-pion.13", "Full", "nosha-full.nupkg", sha256=""),
+    asset_json(id, "2.0.0-pion.14", "Full", "big-full.nupkg", size=2000000000),
+    asset_json(id, "2.0.0-pion.15", "Full", "..\\\\evil-full.nupkg"),
+    asset_json(id, "2.0.0-pion.16.1", "Full", "p16-full.nupkg"),
+    asset_json(id, "2.0.0-pion.x", "Full", "px-full.nupkg"),
+  ])
+  match velo_pick(f, id, "2.0.0-pion.1") {
+    Ok(Some(a)) => debug_assert(a.version == "2.0.0-pion.10" && a.file == "p10-full.nupkg" && a.sha256 == sha_a && a.size == 10L, "pion.10: " + a.version)
+    Ok(None) => debug_assert(false, "none offered")
+    Err(e) => debug_assert(false, e)
+  }
+  match velo_pick(f, id, "2.0.0-pion.10") {
+    Ok(None) => ()
+    _ => debug_assert(false, "the same version is no update")
+  }
+  match velo_pick(f, id, "2.0.0-pion.11") {
+    Ok(None) => ()
+    _ => debug_assert(false, "an older one is never offered")
+  }
+  // (keys in any case, as Velopack's feed types read them; the digest in either case)
+  match velo_pick("{\"assets\":[{\"packageid\":\"" + id + "\",\"version\":\"2.0.0-pion.2\",\"type\":\"full\",\"filename\":\"p-full.nupkg\",\"sha256\":\"" + "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" + "\",\"size\":5}]}", id, "2.0.0-pion.1") {
+    Ok(Some(a)) => debug_assert(a.version == "2.0.0-pion.2" && a.sha256 == sha_a && a.size == 5L, "lower-case keys")
+    _ => debug_assert(false, "lower-case keys read")
+  }
+  debug_assert(velo_pick("{}", id, "1.0.0") is Err(_), "no Assets")
+  debug_assert(velo_pick("<html>", id, "1.0.0") is Err(_), "not JSON")
+  debug_assert(velo_series("2.0.0-pion.1") && velo_series("3.1.4-pion.22"), "the series")
+  debug_assert(!velo_series("2.0.0") && !velo_series("2.0.0-pion") && !velo_series("2.0.0-pion.1.2") && !velo_series("2.0.0-staging.1"), "not the series")
+}
+
+fn nuspec(id : String, version : String, channel : String) -> String {
+  "<?xml version=\"1.0\"?><package><metadata><id>" + id + "</id><version>" + version + "</version><channel>" + channel + "</channel></metadata></package>"
+}
+
+fn package_bytes(id : String, version : String, channel : String, sq~ : Bool = true, helper~ : String = "updater 1.2.0") -> Bytes {
+  let z = ooxml_zip::ZipWriter::new()
+  let _ = z.add_file(id + ".nuspec", nuspec(id, version, channel).to_bytes())
+  if sq {
+    let _ = z.add_file("lib/app/sq.version", nuspec(id, version, channel).to_bytes())
+  }
+  let _ = z.add_file("lib/app/comma-staging.exe", "MZ".to_bytes())
+  let _ = z.add_file("lib/app/Squirrel.exe", helper.to_bytes())
+  match z.finish() {
+    Ok(b) => b
+    Err(_) => Bytes::new(0)
+  }
+}
+
+fn asset_for(data : Bytes, version : String) -> VeloAsset {
+  VeloAsset::{ id: "surf.comma.desktop.staging", version, file: "p-full.nupkg", sha256: crypto::sha256_hex(data), sha1: "", size: data.length().to_int64() }
+}
+
+test "velopack: a package is checked as itself before Velopack sees it" {
+  let id = "surf.comma.desktop.staging"
+  let good = package_bytes(id, "2.0.0-pion.2", "staging")
+  let a = asset_for(good, "2.0.0-pion.2")
+  match velo_verify(good, a, id, "staging") {
+    Ok(m) => debug_assert(m.id == id && m.version == "2.0.0-pion.2" && m.channel == "staging" && m.helper_sha256 == crypto::sha256_hex("updater 1.2.0".to_bytes()), "its manifest and its updater")
+    Err(e) => debug_assert(false, e)
+  }
+  // (same length, other bytes: the digest)
+  let bad = Bytes::new(good.length())
+  debug_assert(velo_verify(bad, a, id, "staging") is Err(_), "same-length corruption")
+  debug_assert(velo_verify(good, VeloAsset::{ ..a, size: a.size + 1L }, id, "staging") is Err(_), "another size")
+  // (the manifest inside: another app, another version, another channel, no sq.version)
+  let other_id = package_bytes("surf.comma.desktop", "2.0.0-pion.2", "staging")
+  debug_assert(velo_verify(other_id, asset_for(other_id, "2.0.0-pion.2"), id, "staging") is Err(_), "another app's package")
+  let other_ver = package_bytes(id, "2.0.0-pion.3", "staging")
+  debug_assert(velo_verify(other_ver, asset_for(other_ver, "2.0.0-pion.2"), id, "staging") is Err(_), "a package that says another version")
+  let other_ch = package_bytes(id, "2.0.0-pion.2", "prod")
+  debug_assert(velo_verify(other_ch, asset_for(other_ch, "2.0.0-pion.2"), id, "staging") is Err(_), "another channel")
+  let no_sq = package_bytes(id, "2.0.0-pion.2", "staging", sq=false)
+  debug_assert(velo_verify(no_sq, asset_for(no_sq, "2.0.0-pion.2"), id, "staging") is Err(_), "no sq.version")
+  debug_assert(velo_package_manifest("not a zip".to_bytes()) is Err(_), "not a zip")
+  // (only the install's own channel)
+  debug_assert(velo_verify(good, a, id, "staging-trial") is Err(_), "a package of another channel than the install's")
+  debug_assert(velo_channel_allowed("staging", "staging") && !velo_channel_allowed("staging", "prod"), "own channel only")
+}
+
+test "velopack: SemVer precedence" {
+  debug_assert(semver_cmp("2.0.0-pion.10", "2.0.0-pion.9") == Some(1), "numeric identifiers by value")
+  debug_assert(semver_cmp("2.0.0-pion.1", "1.0.24-staging.6262") == Some(1), "major first")
+  debug_assert(semver_cmp("2.0.0", "2.0.0-pion.1") == Some(1), "a release above its pre-releases")
+  debug_assert(semver_cmp("1.0.0-alpha", "1.0.0-1") == Some(1), "alphanumeric above numeric")
+  debug_assert(semver_cmp("1.0.0-a.b", "1.0.0-a") == Some(1), "more identifiers above fewer")
+  debug_assert(semver_cmp("1.0.0+x", "1.0.0+y") == Some(0), "build metadata ignored")
+  debug_assert(semver_cmp("1.0", "1.0.0") == None && semver_cmp("1.0.0-", "1.0.0") == None && semver_cmp("1.x.0", "1.0.0") == None, "not SemVer")
+}
+
+test "velopack: package names written under packages are plain ones" {
+  debug_assert(plain_package_name("surf.comma.desktop.staging-2.0.0-pion.2-staging-full.nupkg"), "vpk's name")
+  for bad in ["", ".nupkg", "a\\b-full.nupkg", "a/b-full.nupkg", "..-full.nupkg", "C:x-full.nupkg", "x-full.zip"] {
+    debug_assert(!plain_package_name(bad), "refused: " + bad)
+  }
+  debug_assert(velo_partial_name("surf.comma.desktop.staging-2.0.0-pion.2-staging-full.nupkg") == "surf.comma.desktop.staging-2.0.0-pion.2-staging-full.partial", "Velopack's partial name")
+}
+
+fn ledger(state : VeloState) -> VeloLedger {
+  VeloLedger::{ file: "p2-full.nupkg", id: "surf.comma.desktop.staging", version: "2.0.0-pion.2", channel: "staging", sha256: sha_a, size: 10L, feed: "https://r2.example.com/f.json", state, attempts: [] }
+}
+
+test "velopack: the candidate ledger round-trips and refuses what is not one" {
+  let l = velo_starting(ledger(VeloState::VeloReady), "button")
+  debug_assert(parse_velo_ledger(velo_ledger_json(l)) == Some(l), "round trip")
+  debug_assert(parse_velo_ledger("{") == None, "damaged")
+  debug_assert(parse_velo_ledger(velo_ledger_json(VeloLedger::{ ..l, file: "..\\x-full.nupkg" })) == None, "a file elsewhere")
+  debug_assert(parse_velo_ledger(velo_ledger_json(VeloLedger::{ ..l, sha256: "aa" })) == None, "no digest")
+}
+
+test "velopack: failed is sticky per artefact; one manual retry" {
+  let failed = VeloLedger::{ ..ledger(VeloState::VeloFailed), attempts: [VeloAttempt::{ how: "start", result: "failed" }] }
+  // (a check that finds the same artefact again keeps it failed; another artefact replaces it)
+  debug_assert(velo_ledger_after_download(Some(failed), ledger(VeloState::VeloReady)) == failed, "same SHA-256 stays failed")
+  let other = VeloLedger::{ ..ledger(VeloState::VeloReady), version: "2.0.0-pion.3", file: "p3-full.nupkg", sha256: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" }
+  debug_assert(velo_ledger_after_download(Some(failed), other) == other, "a higher fix replaces it")
+  debug_assert(!velo_may_apply(failed, "start"), "a start never applies a failed one")
+  debug_assert(velo_may_apply(failed, "button"), "the button may retry it once")
+  // (the first hand-over was by the button and failed: the one retry by hand is still left)
+  let first_by_button = VeloLedger::{ ..failed, attempts: [VeloAttempt::{ how: "button", result: "failed" }] }
+  debug_assert(velo_may_apply(first_by_button, "button") && !velo_may_apply(first_by_button, "start"), "a first failure by the button still leaves the retry")
+  let retried = match velo_reconcile(velo_starting(failed, "retry"), "2.0.0-pion.1", true, false) {
+    VeloReconcile::VeloKeep(l) => l
+    _ => failed
+  }
+  debug_assert(retried.state == VeloState::VeloFailed && !velo_may_apply(retried, "button"), "a failed manual retry is failed for good")
+  debug_assert(velo_may_apply(ledger(VeloState::VeloReady), "start") && !velo_may_apply(ledger(VeloState::VeloStarting), "button"), "ready either way, starting never")
+}
+
+test "velopack: a start judges only a hand-over under way, and never trusts a helper to start it" {
+  let st = velo_starting(ledger(VeloState::VeloReady), "start")
+  debug_assert(velo_reconcile(st, "2.0.0-pion.2", true, false) == VeloReconcile::VeloInstalled, "restarted as the new version")
+  match velo_reconcile(st, "2.0.0-pion.1", true, true) {
+    VeloReconcile::VeloKeep(l) => debug_assert(l.state == VeloState::VeloFailed && l.attempts[0].result == "failed", "restarted as the old one: failed")
+    _ => debug_assert(false, "judged at once when Update.exe started this process")
+  }
+  debug_assert(velo_reconcile(st, "2.0.0-pion.1", false, true) == VeloReconcile::VeloWaitHelper, "a helper still running: wait for it first")
+  match velo_reconcile(st, "2.0.0-pion.1", false, false) {
+    VeloReconcile::VeloKeep(l) => debug_assert(l.state == VeloState::VeloFailed, "no helper, old version: failed")
+    _ => debug_assert(false, "judged")
+  }
+  debug_assert(velo_reconcile(ledger(VeloState::VeloReady), "2.0.0-pion.1", false, true) == VeloReconcile::VeloKeep(ledger(VeloState::VeloReady)), "only starting is judged")
+  let back = velo_spawn_failed(st, VeloState::VeloReady)
+  debug_assert(back.state == VeloState::VeloReady && back.attempts[0].result == "spawn-failed", "Update.exe not started: as before")
+}
+
+test "velopack: the gate's own checks" {
+  let inst = VeloInstall::{ root: "C:\\U", current: "C:\\U\\current", id: "surf.comma.desktop.staging", version: "2.0.0-pion.1", channel: "staging" }
+  let l = ledger(VeloState::VeloReady)
+  debug_assert(velo_gate(l, "start", inst, l.feed) is Ok(_), "a ready, newer candidate of this install from this feed")
+  debug_assert(velo_gate(l, "start", inst, "http://127.0.0.1:1/f.json") is Err(_), "from another feed")
+  debug_assert(velo_gate(l, "start", VeloInstall::{ ..inst, version: "2.0.0-pion.2" }, l.feed) is Err(_), "not newer")
+  debug_assert(velo_gate(VeloLedger::{ ..l, id: "surf.comma.desktop" }, "start", inst, l.feed) is Err(_), "another app's")
+  debug_assert(velo_gate(VeloLedger::{ ..l, channel: "prod" }, "start", inst, l.feed) is Err(_), "another channel")
+}
+
+test "velopack: drill mode only where the real directories share one drill folder, only from loopback" {
+  let drill = "{\"feed\":\"http://127.0.0.1:8765/releases.staging.json\",\"restart_when_ready\":true}"
+  debug_assert(velo_drill_feed(drill, true) == "http://127.0.0.1:8765/releases.staging.json" && velo_drill_restart(drill, true), "bound to one drill folder")
+  debug_assert(velo_drill_feed(drill, false) == "" && !velo_drill_restart(drill, false), "not bound: nothing")
+  debug_assert(velo_drill_feed("{\"feed\":\"https://evil.example.com/releases.staging.json\"}", true) == "", "not loopback")
+  debug_assert(velo_drill_feed("{\"feed\":\"http://127.0.0.1/releases.staging.json\"}", true) == "", "no port")
+  // (outside Windows nothing resolves as a drill folder)
+  debug_assert(!velo_same_drill_folder("/d/comma-velopack-drill/a", "/d/comma-velopack-drill/b"), "not Windows")
+  debug_assert(velo_loopback_url("http://[::1]:9/f.json") && velo_loopback_url("http://localhost:80/f.json"), "the loopback hosts")
+  debug_assert(!velo_loopback_url("http://127.0.0.1.evil.com:80/f.json") && !velo_loopback_url("https://127.0.0.1:443/f.json"), "lookalikes")
+}
+
+test "velopack: an inheriting program starts only with its own build.json" {
+  debug_assert(packed_app_id("app_id=surf.comma.desktop.staging\r\nshaders=x\n") == "surf.comma.desktop.staging", "the program's id")
+  debug_assert(start_identity_ok("surf.comma.desktop.staging", AppIdentity::Inherit, "surf.comma.desktop.staging"), "agreeing")
+  debug_assert(!start_identity_ok("surf.comma.desktop.staging", AppIdentity::Own, "surf.comma.desktop.pion.staging"), "build.json missing or damaged: a dev build's own identity")
+  debug_assert(!start_identity_ok("surf.comma.desktop", AppIdentity::Inherit, "surf.comma.desktop.staging"), "another channel's build.json")
+  debug_assert(start_identity_ok("surf.comma.desktop.pion.staging", AppIdentity::Own, "surf.comma.desktop.pion.staging") && start_identity_ok("", AppIdentity::Own, "x"), "own builds go on")
+  // (build.json says inherit: never for an own program, nor when the program's id cannot be read)
+  debug_assert(!start_identity_ok("surf.comma.desktop.pion.staging", AppIdentity::Inherit, "surf.comma.desktop.staging"), "an own program beside an inherit build.json")
+  debug_assert(!start_identity_ok("", AppIdentity::Inherit, "surf.comma.desktop.staging"), "the program's id unreadable")
+}
+
+test "velopack: a retry whose Update.exe never started is not the retry" {
+  let failed = VeloLedger::{ ..ledger(VeloState::VeloFailed), attempts: [VeloAttempt::{ how: "start", result: "failed" }] }
+  let st = velo_starting(failed, "retry")
+  let back = velo_spawn_failed(st, VeloState::VeloFailed)
+  debug_assert(back.state == VeloState::VeloFailed && velo_may_apply(back, "button"), "the retry is still left")
+}
+
+test "velopack: only HTTPS names the official feed and is read" {
+  debug_assert(velo_feed_url("http://r2.example.com", "staging", "staging") == "", "an http base is no feed")
+  debug_assert(velo_feed_url("ftp://r2.example.com", "staging", "staging") == "", "nor anything else")
+  debug_assert(velo_source_ok("https://r2.example.com/x") && velo_source_ok("http://127.0.0.1:1/x"), "HTTPS, or a drill's loopback")
+  debug_assert(!velo_source_ok("http://r2.example.com/x") && !velo_source_ok("file:///c:/x"), "nothing else")
+}
+
+///| A candidate record that is there but cannot be read is never taken for "none": the check stops before the feed
+///| (no request, no write), and nothing reads it as absent.
+test "velopack: an unreadable update record stops the check before the feed" {
+  let f = "file:7:42"
+  debug_assert(ledger_read_of("none", Err("none")) == LedgerRead::LedgerAbsent, "certainly absent")
+  // (a lookup that could not tell, or something that is not a plain file, is never "absent")
+  for k in ["unknown", "dir", "other"] {
+    match ledger_read_of(k, Err(k)) {
+      LedgerRead::LedgerUnknown(_) => ()
+      _ => debug_assert(false, "a lookup of " + k + " is not absent")
+    }
+  }
+  match ledger_read_of(f, Ok("{ not a record")) {
+    LedgerRead::LedgerUnknown(_) => ()
+    _ => debug_assert(false, "a record that does not parse is not absent")
+  }
+  match ledger_read_of(f, Err("access denied")) {
+    LedgerRead::LedgerUnknown(_) => ()
+    _ => debug_assert(false, "a record that cannot be read is not absent")
+  }
+  match check_gate(ledger_read_of("unknown", Err("unknown"))) {
+    Err(VeloOutcome::VeloError(_)) => ()
+    _ => debug_assert(false, "an unqueryable folder stops the check before the feed")
+  }
+  match check_gate(ledger_read_of(f, Ok("{ not a record"))) {
+    Err(VeloOutcome::VeloError(e)) => debug_assert(e.index_of("update record") >= 0, "stopped by the record")
+    _ => debug_assert(false, "went on past an unreadable record")
+  }
+  debug_assert(check_gate(LedgerRead::LedgerAt(velo_starting(ledger(VeloState::VeloReady), "start"))) == Err(VeloOutcome::VeloUndecided), "an undecided hand-over stops it too")
+  debug_assert(check_gate(LedgerRead::LedgerAbsent) == Ok(None), "absent: go on")
+}
+
+test "velopack: the package is fetched only when its place is certainly empty" {
+  debug_assert(final_step("none") == 0, "nothing there: fetch")
+  debug_assert(final_step("file:7:42") == 1, "a file there: look at it")
+  for k in ["unknown", "dir", "other"] {
+    debug_assert(final_step(k) == -1, "cannot tell or not a file: stop before fetching (" + k + ")")
+  }
+}
+
+test "velopack: a package is fetched only into an empty staged file of its own" {
+  debug_assert(staged_may_write("none") && staged_may_write("file:7:42"), "nothing or a plain file may be emptied")
+  for k in ["unknown", "dir", "other"] {
+    debug_assert(!staged_may_write(k), "anything else is left as it is (" + k + ")")
+  }
+  debug_assert(staged_is_empty(true, "file:7:42", 0L), "emptied: fetch")
+  debug_assert(!staged_is_empty(true, "file:7:42", 3L), "an old file still holding bytes (the folder refused a delete, the write did not take): no fetch")
+  debug_assert(!staged_is_empty(false, "file:7:42", 0L), "a refused write: no fetch")
+  debug_assert(!staged_is_empty(true, "unknown", -1L), "cannot tell afterwards: no fetch")
+}

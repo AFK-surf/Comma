@@ -80,6 +80,7 @@ function makeMacBundle(root, { full = false, includeNotch = false, badSleepGuard
     writeFile(join(res, "native/darwin/arm64/synch"), "#!/bin/sh\n", { exec: true });
     writeFile(join(res, "native/darwin/arm64/opendropkit"), "#!/bin/sh\n", { exec: true });
     writeFile(join(res, "native/macos/CommaSleepGuard"), "#!/bin/sh\n", { exec: true });
+    writeFile(join(res, "native/darwin/arm64/libcomma_mesh.dylib"), "lib");
     const prog = badSleepGuardProg
       ? "Contents/Resources/native/macos/MissingDaemon"
       : "Contents/Resources/native/macos/CommaSleepGuard";
@@ -112,6 +113,7 @@ function makeLinuxBundle(root, { full = false, includeNotch = false } = {}) {
     writeFile(join(res, "mesh/target/release/comma-station"), "#!/bin/sh\n", { exec: true });
     writeFile(join(res, "node/bin/node"), "#!/bin/sh\n", { exec: true });
     writeFile(join(res, "station/main.js"), "export {};\n");
+    writeFile(join(res, "native/linux/x64/libcomma_mesh.so"), "lib");
   }
   if (includeNotch) {
     writeFile(join(res, "native/linux/x64/NotchHost"), "#!/bin/sh\n", { exec: true });
@@ -130,6 +132,7 @@ function makeWindowsBundle(root, { full = false, omitCuaCompanion = false, exe =
     writeFile(join(res, "station/main.js"), "export {};\n");
     writeFile(join(res, "native/win32/x64/synch.exe"), "MZ");
     writeFile(join(res, "native/win32/x64/cua-driver.exe"), "MZ");
+    writeFile(join(res, "native/win32/x64/comma_mesh.dll"), "MZ");
     if (!omitCuaCompanion) {
       writeFile(join(res, "native/win32/x64/cua-driver-uia.exe"), "MZ");
       writeFile(join(res, "native/win32/x64/cua-cursor-theme.exe"), "MZ");
@@ -138,6 +141,78 @@ function makeWindowsBundle(root, { full = false, omitCuaCompanion = false, exe =
   }
   return pkg;
 }
+
+// (an inheriting build laid out as the Electron app was, `layout: "electron"`; or with this package's own layout, or
+// both, as a packing that went wrong would leave it)
+function makeInheritingWindowsBundle(root, { layout = "electron" } = {}) {
+  const pkg = join(root, "Comma-windows-x86_64");
+  const res = join(pkg, "resources");
+  writeFile(join(pkg, "comma-staging.exe"), "MZ");
+  writeCommonResources(res);
+  writeFile(join(res, "build.json"), '{"version":"0.1.1","versionCode":1,"channel":"staging","feedBase":"","identity":"inherit"}\n');
+  writeFile(join(res, "native/win32/x64/synch.exe"), "MZ");
+  writeFile(join(res, "native/win32/x64/comma_mesh.dll"), "MZ");
+  if (layout === "electron" || layout === "both") {
+    const st = join(res, "native/station");
+    writeFile(join(st, "mesh/target/release/comma-station.exe"), "MZ");
+    writeFile(join(st, "mesh/target/release/comma-station-w.exe"), "MZ");
+    writeFile(join(st, "node/node.exe"), "MZ");
+    writeFile(join(st, "station/comma-runner.exe"), "MZ");
+    writeFile(join(st, "station/comma-desktop-screen.exe"), "MZ");
+    writeFile(join(st, "station/main.js"), "export {};\n");
+    writeFile(join(st, "station/mesh.node"), "\x7fELF");
+    writeFile(join(st, "station/read/worker.js"), "export {};\n");
+    writeFile(join(st, "station/package.json"), '{"type":"module"}\n');
+    writeFile(join(st, "station/scrcpy-server"), "PK");
+    writeFile(join(st, "station/skills/README.md"), "skills\n");
+    const cua = join(res, "native/win32/x64/native/windows");
+    for (const f of ["cua-driver.exe", "cua-driver-uia.exe", "cua-cursor-theme.exe"]) writeFile(join(cua, f), "MZ");
+    writeFile(join(cua, "cursor-themes/comma.brand.cua-theme"), "cua-theme");
+  }
+  if (layout === "own" || layout === "both") {
+    writeFile(join(res, "mesh/target/release/comma-station.exe"), "MZ");
+    writeFile(join(res, "node/node.exe"), "MZ");
+    writeFile(join(res, "station/main.js"), "export {};\n");
+    writeFile(join(res, "native/win32/x64/cua-driver.exe"), "MZ");
+  }
+  return pkg;
+}
+
+test("check-package-bundle: an inheriting Windows build has each program at the Electron app's path, and at no other", () => {
+  const root = mkdtempSync(join(tmpdir(), "comma-bundle-inherit-"));
+  try {
+    const electron = makeInheritingWindowsBundle(join(root, "electron"));
+    const ok = runCheck([electron, "--arch", "x64", "--staging-full"]);
+    assert.equal(ok.status, 0, ok.stderr);
+    assert.match(ok.stdout, /OK \(windows:/);
+
+    // (each of Station's runtime files the Electron app carried, taken away in turn, fails the check)
+    for (const f of ["station/mesh.node", "station/read/worker.js", "station/package.json", "station/scrcpy-server", "node/node.exe", "mesh/target/release/comma-station.exe"]) {
+      const pkg = makeInheritingWindowsBundle(join(root, `miss-${f.replaceAll("/", "-")}`));
+      rmSync(join(pkg, "resources/native/station", f));
+      const r = runCheck([pkg, "--arch", "x64", "--staging-full"]);
+      assert.notEqual(r.status, 0, f);
+      assert.ok(r.stderr.includes(`resources/native/station/${f} (the Electron app's path)`), r.stderr);
+    }
+    const noSkills = makeInheritingWindowsBundle(join(root, "miss-skills"));
+    rmSync(join(noSkills, "resources/native/station/station/skills"), { recursive: true });
+    assert.notEqual(runCheck([noSkills, "--arch", "x64", "--staging-full"]).status, 0);
+
+    const own = runCheck([makeInheritingWindowsBundle(join(root, "own"), { layout: "own" }), "--arch", "x64", "--staging-full"]);
+    assert.notEqual(own.status, 0);
+    assert.match(own.stderr, /resources\/native\/station\/node\/node\.exe \(the Electron app's path\)/);
+    assert.match(own.stderr, /resources\/native\/win32\/x64\/native\/windows\/cua-driver\.exe \(the Electron app's path\)/);
+
+    // (both: the programs are where they should be, and a second copy is where the one that runs could be)
+    const both = runCheck([makeInheritingWindowsBundle(join(root, "both"), { layout: "both" }), "--arch", "x64"]);
+    assert.notEqual(both.status, 0);
+    for (const p of ["resources/mesh", "resources/node", "resources/station", "resources/native/win32/x64/cua-driver.exe"]) {
+      assert.ok(both.stderr.includes(`inheriting build has ${p},`), both.stderr);
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 
 function runCheck(args) {
   return spawnSync("bash", [checkScript, ...args], { encoding: "utf8" });
@@ -155,6 +230,7 @@ test("check-package-bundle: macOS default mode stays lightweight while --staging
     assert.match(lightStrict.stderr, /synch \(arm64\)/);
     assert.match(lightStrict.stderr, /opendropkit \(arm64\)/);
     assert.match(lightStrict.stderr, /CommaSleepGuard daemon/);
+    assert.match(lightStrict.stderr, /mesh library \(arm64\)/);
 
     const full = makeMacBundle(join(root, "full"), { full: true });
     assert.equal(runCheck([full, "--arch", "arm64", "--staging-full"]).status, 0);
@@ -182,6 +258,7 @@ test("check-package-bundle: Linux and Windows --staging-full enforce bundled sta
     assert.notEqual(linLightStrict.status, 0);
     assert.match(linLightStrict.stderr, /synch \(x64\)/);
     assert.match(linLightStrict.stderr, /comma-station launcher/);
+    assert.match(linLightStrict.stderr, /mesh library \(x64\)/);
 
     const linFull = makeLinuxBundle(join(root, "lin-full"), { full: true });
     assert.equal(runCheck([linFull, "--arch", "x64", "--staging-full"]).status, 0);
@@ -195,6 +272,7 @@ test("check-package-bundle: Linux and Windows --staging-full enforce bundled sta
     assert.notEqual(winLightStrict.status, 0);
     assert.match(winLightStrict.stderr, /synch\.exe/);
     assert.match(winLightStrict.stderr, /cua-driver\.exe/);
+    assert.match(winLightStrict.stderr, /comma_mesh\.dll/);
 
     const winFull = makeWindowsBundle(join(root, "win-full"), { full: true });
     assert.equal(runCheck([winFull, "--arch", "x64", "--staging-full"]).status, 0);
@@ -265,7 +343,12 @@ node -e 'require("fs").writeFileSync(process.argv[1], Buffer.from(process.argv[2
       COMMA_MACOS_SIGN_IDENTITY: "",
       APPLE_NOTARY_PROFILE: "",
       COMMA_MACOS_NOTARY_PROFILE: "",
+      // (offline and on its own: the mesh library is this test's fixture, never R2's or the machine's)
+      COMMA_MESH_FETCH: "0",
+      COMMA_MESH_LIB: "",
     };
+    const meshLib = join(root, "mesh", process.platform === "darwin" ? "libcomma_mesh.dylib" : "libcomma_mesh.so");
+    writeFile(meshLib, "mesh");
 
     const macArgs = [];
     if (process.platform === "darwin") {
@@ -353,9 +436,20 @@ node -e 'require("fs").writeFileSync(process.argv[1], Buffer.from(process.argv[2
           ...macArgs,
           ...extraDaemonArgs,
         ],
-        { encoding: "utf8", env: baseEnv }
+        { encoding: "utf8", env: { ...baseEnv, COMMA_MESH_LIB: meshLib } }
       );
       assert.equal(ok.status, 0, `package.sh (${channel}) failed:\nstdout:\n${ok.stdout}\nstderr:\n${ok.stderr}`);
+      assert.match(ok.stdout, /^mesh_lib \d+$/m);
+      if (channel === "staging") {
+        // (everything else there, but no mesh library: a Staging build that would reach no station fails)
+        const noMesh = spawnSync(
+          "bash",
+          [packageScript, join(root, "out-no-mesh"), "--channel", channel, "--prebuilt", prebuilt, "--station-bundle", stationDir, "--synch", synchBin, "--staging-full", ...macArgs, ...extraDaemonArgs],
+          { encoding: "utf8", env: baseEnv }
+        );
+        assert.notEqual(noMesh.status, 0);
+        assert.match(noMesh.stderr, /no mesh library/);
+      }
       assert.match(ok.stdout, /^synch \d+$/m);
       assert.match(ok.stdout, /^comma_station \d+$/m);
       if (process.platform === "darwin") {
@@ -489,6 +583,45 @@ test("package.sh --identity: build.json's identity is the program's, an inheriti
     r = pack("inherit", "/usr/bin/true");
     assert.equal(r.status, 1);
     assert.match(r.stderr, /says it is ''/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("check-mesh-probe: passes only for the package's own library, loaded and bound, whatever COMMA_MESH_LIB says", () => {
+  if (process.platform === "win32") return;
+  const root = mkdtempSync(join(tmpdir(), "comma-mesh-probe-"));
+  try {
+    const lib = join(root, "pkg", "libcomma_mesh.so");
+    const other = join(root, "elsewhere", "libcomma_mesh.so");
+    writeFile(lib, "mesh");
+    writeFile(other, "mesh");
+    const probe = join(scriptsDir, "check-mesh-probe.mjs");
+    // (a stand-in app: says the library COMMA_MESH_LIB names, else the package's, as the app's candidates go)
+    let made = 0;
+    const app = (said) => {
+      made += 1;
+      const p = join(root, `app-${made}`);
+      writeFile(p, `#!/bin/sh\nlib="\${COMMA_MESH_LIB:-${lib}}"\necho '${said}' | sed "s#LIB#$lib#"\n`, { exec: true });
+      return p;
+    };
+    const run = (exe, env = {}) => spawnSync("node", [probe, exe, lib], { encoding: "utf8", env: { ...process.env, ...env } });
+    assert.equal(run(app('{"ok":true,"library":"LIB","endpoint":"e"}')).status, 0);
+    // (the machine names another library: the probe runs without it, and still loads the package's)
+    assert.equal(run(app('{"ok":true,"library":"LIB","endpoint":"e"}'), { COMMA_MESH_LIB: other }).status, 0);
+    const notOk = run(app('{"ok":false,"error":"unavailable"}'));
+    assert.notEqual(notOk.status, 0);
+    assert.match(notOk.stderr, /dials nothing/);
+    const elsewhere = run(app(`{"ok":true,"library":"${other}","endpoint":"e"}`));
+    assert.notEqual(elsewhere.status, 0);
+    assert.match(elsewhere.stderr, /not the package's/);
+    assert.notEqual(run(app("no json here")).status, 0);
+    // (the right answer, then a crash while the mesh closes: not a pass)
+    const late = join(root, "app-late");
+    writeFile(late, `#!/bin/sh\necho '{"ok":true,"library":"${lib}","endpoint":"e"}'\nexit 17\n`, { exec: true });
+    const lateRun = run(late);
+    assert.notEqual(lateRun.status, 0);
+    assert.match(lateRun.stderr, /did not end cleanly/);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

@@ -188,6 +188,12 @@ fn serve(w : World, srv : Server, fd : Int) -> Unit {
     respond(w, fd, "200 OK", "{\"status\":\"ready\",\"workspace\":{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Lin\"}}")
   } else if target.starts_with("/v1/comma/groups/g_1/conversations?archive=include") {
     respond(w, fd, "200 OK", "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"t_1\",\"kind\":\"agent_task\",\"status\":\"needs_review\",\"title\":\"Review\",\"updated_at\":5}]}")
+  } else if method == "GET" && (target == "/v1/comma/groups/g_1/conversations/cnv_1" || target.starts_with("/v1/comma/groups/g_1/conversations/cnv_1?after_seq=")) {
+    // (a conversation not known yet is read by its detail first, conversationChannel.ts `pollOnce`: it says it is a user
+    // chat, whose stream is `/events`)
+    respond(w, fd, "200 OK", "{\"group_id\":\"g_1\",\"id\":\"cnv_1\",\"title\":\"Chat\",\"status\":\"active\",\"kind\":\"user_chat\",\"messages\":[" + msg("m1", 1, "user", "hi", "") + "]}")
+  } else if method == "GET" && (target == "/v1/comma/groups/g_1/conversations/cnv_2" || target.starts_with("/v1/comma/groups/g_1/conversations/cnv_2?after_seq=")) {
+    respond(w, fd, "200 OK", "{\"group_id\":\"g_1\",\"id\":\"cnv_2\",\"title\":\"Held\",\"status\":\"active\",\"kind\":\"user_chat\",\"messages\":[" + msg("m9", 1, "user", "hold", "") + "]}")
   } else if target.starts_with("/v1/comma/groups/g_1/conversations/cnv_1/messages?limit=") {
     respond(w, fd, "200 OK", "{\"data\":[" + msg("m1", 1, "user", "hi", "") + "]}")
   } else if method == "POST" && target.starts_with("/v1/comma/groups/g_1/conversations/cnv_1/messages") {
@@ -471,6 +477,65 @@ fn http_file_checks(world : World, failures : Array[String]) -> Unit {
   }
 }
 
+// One launch of the native host on the cache at `path` (`comma_store::open_cache`, as the desktop's worker opens it):
+// whether its cold read said it was not the cache's whole, whether `key` was in it, and the answer to a batch writing
+// `key` (`HostCall::StoreKeep`).
+fn store_launch(world : World, path : String, key : String) -> (Bool, Bool, Bool) {
+  let calls : Channel[comma_net::NetEvent] = Channel::new(4)
+  let said : Channel[(Bool, Bool)] = Channel::new(1)
+  let kept : Channel[Bool] = Channel::new(1)
+  scope(world, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      let host = comma_net::NetHost::new(calls, comma_net::MemorySecretStore::new(), comma_store::open_cache(path))
+      host.run(world, fn(ev : comma_net::NetEvent) -> Bool {
+        match ev {
+          comma_net::NetEvent::Kept(rows, _, _) => {
+            let mut unread = false
+            let mut there = false
+            for row in rows.to_array() {
+              if row.0 == comma_core::STORE_UNREAD_ENTRY {
+                unread = true
+              }
+              if row.0 == key {
+                there = true
+              }
+            }
+            said.send((unread, there))
+            true
+          }
+          // (the batch's answer comes back through the host's own queue, behind any call sent after it: the launch
+          // ends on it, never on a Quit sent with the batch, which would be read first)
+          comma_net::NetEvent::StoreKept(1, ok) => {
+            kept.send(ok)
+            false
+          }
+          _ => true
+        }
+      })
+    })
+    calls.send(comma_net::NetEvent::Call(comma_net::HostCall::StoreKeep(1, [comma_core::StoreOp::Put(key, "1")].to_imm())))
+  })
+  let (unread, there) = said.recv().unwrap_or((false, false))
+  (unread, there, kept.recv().unwrap_or(true))
+}
+
+// The reviewer's four launches: a cache that does not open (a directory where its file goes) is said not to be read
+// whole and keeps no batch, launch after launch; a cache that opens reads whole, keeps the batch, and has it next time.
+fn store_launches_e2e(world : World, failures : Array[String]) -> Unit {
+  io_println("store: two launches on a cache that does not open, two on one that does")
+  let base = e2e_tmp_dir(world) + "/comma-store-launch-" + clock_monotonic_us().to_string()
+  let _ = fs_mkdir_p(world, base + "/bad/cache.sqlite")
+  let _ = fs_mkdir_p(world, base + "/good")
+  for i in 0..<2 {
+    let (unread, there, kept) = store_launch(world, base + "/bad/cache.sqlite", "review")
+    check(world, unread && !there && !kept, "launch " + (i + 1).to_string() + " on a cache that does not open: not read whole, the batch not kept (unread=" + unread.to_string() + " kept=" + kept.to_string() + ")", failures)
+  }
+  let (u1, t1, k1) = store_launch(world, base + "/good/cache.sqlite", "review")
+  check(world, !u1 && !t1 && k1, "first launch on a cache that opens: read whole, the batch kept", failures)
+  let (u2, t2, _) = store_launch(world, base + "/good/cache.sqlite", "review")
+  check(world, !u2 && t2, "second launch: the first launch's batch is there", failures)
+}
+
 fn drive_response_limit_e2e(world : World, failures : Array[String]) -> Unit {
   let run_case = fn(size : Int) -> (Int, Int, String) {
     let listener = tcp_listen(world, "127.0.0.1", 0)
@@ -537,6 +602,74 @@ fn drive_response_limit_e2e(world : World, failures : Array[String]) -> Unit {
   check(world, st2 == -1 && why2 == "response too large", "native NetHost >50 MiB response fails cleanly instead of truncating (status=" + st2.to_string() + " len=" + len2.to_string() + " why=" + why2 + ")", failures)
 }
 
+///|
+/// The host's clock on its own thread (`run_clock`), as `NetHost::serve` runs it: with no timer set it sleeps through,
+/// a timer set while it sleeps on a later one wakes it for its own time, a cancelled one never fires, and `Stop` ends it
+/// at once with timers still set.
+fn clock_checks(world : World, failures : Array[String]) -> Unit {
+  let ops : Channel[comma_net::ClockOp] = Channel::new(16)
+  let events : Channel[comma_net::NetEvent] = Channel::new(16)
+  let wakes = AtomicInt::new(0)
+  let fired = fn(within : Int64) -> Int {
+    let until = clock_monotonic_us() + within * 1000L
+    while clock_monotonic_us() < until {
+      match events.try_recv() {
+        Ok(Some(comma_net::NetEvent::Timer(id))) => return id
+        Ok(Some(_)) => ()
+        _ => sleep_ms(world, 5)
+      }
+    }
+    -1
+  }
+  let t0 = clock_monotonic_us()
+  scope(world, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit { comma_net::run_clock(world, ops, events, wakes~) })
+    sleep_ms(world, 2000)
+    check(world, wakes.load() == 0, "the clock with no timer slept 2 s through (" + wakes.load().to_string() + " wakes)", failures)
+    let now = clock_now_ms(world)
+    ops.send(comma_net::ClockOp::Set(1, now + 10000L))
+    ops.send(comma_net::ClockOp::Set(3, now + 200L))
+    ops.send(comma_net::ClockOp::Cancel(3))
+    sleep_ms(world, 100)
+    let set_at = clock_monotonic_us()
+    ops.send(comma_net::ClockOp::Set(2, clock_now_ms(world) + 300L))
+    let first = fired(2000L)
+    let ms = (clock_monotonic_us() - set_at) / 1000L
+    check(world, first == 2 && ms >= 290L && ms < 600L, "a timer set while the clock slept on a later one fired at its time (" + first.to_string() + " after " + ms.to_string() + " ms; the cancelled one did not)", failures)
+    // A timer still set (the one due at 10 s): at most one wake a second while it waits.
+    let w1 = wakes.load()
+    sleep_ms(world, 2000)
+    let pending = wakes.load() - w1
+    check(world, pending <= 3, "with a timer 10 s away the clock woke " + pending.to_string() + " times in 2 s", failures)
+    ops.send(comma_net::ClockOp::Stop)
+  })
+  let ended = (clock_monotonic_us() - t0) / 1000L
+  check(world, ended < 6000L, "Stop ended the clock at once with a timer still set (" + ended.to_string() + " ms in all, the set one due at 10 s)", failures)
+  // The wall clock jumps forward while a timer due in 2 s is being slept on (the device woke from sleep): it fires
+  // within the clock's one-second look, not after the sleep it had begun.
+  let ops2 : Channel[comma_net::ClockOp] = Channel::new(16)
+  let events2 : Channel[comma_net::NetEvent] = Channel::new(16)
+  let ahead = AtomicInt::new(0)
+  let wall = fn() -> Int64 { clock_now_ms(world) + ahead.load().to_int64() }
+  scope(world, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit { comma_net::run_clock(world, ops2, events2, ahead~) })
+    ops2.send(comma_net::ClockOp::Set(7, wall() + 2000L))
+    sleep_ms(world, 300)
+    let jump = clock_monotonic_us()
+    ahead.store(60000)
+    let mut got = -1
+    while got < 0 && clock_monotonic_us() - jump < 3000000L {
+      match events2.try_recv() {
+        Ok(Some(comma_net::NetEvent::Timer(id))) => got = id
+        _ => sleep_ms(world, 5)
+      }
+    }
+    let ms = (clock_monotonic_us() - jump) / 1000L
+    check(world, got == 7 && ms <= 1100L, "a wall clock jumped 60 s ahead fired the timer it made due within " + ms.to_string() + " ms (timer " + got.to_string() + ")", failures)
+    ops2.send(comma_net::ClockOp::Stop)
+  })
+}
+
 pub fn main(world : World) -> Int {
   let lfd = tcp_listen(world, "127.0.0.1", 0)
   let empty : Array[String] = []
@@ -586,6 +719,8 @@ pub fn main(world : World) -> Int {
   let mut google_port = 0
   let mut cancel_freed = false
   let mut cancel_at = 0L
+  let mut closed_chat_at = 0L
+  let mut held_after_close = false
   scope(world, fn(s : Scope) -> Unit {
     spawn(s, fn() -> Unit {
       while srv.stop.load() == 0 {
@@ -706,17 +841,18 @@ pub fn main(world : World) -> Int {
             if v.live && thinking {
               io_println("5a. held stream mid-reply (draft shown); closing the chat")
               stage = 41
-              cancel_at = clock_now_ms(world)
+              closed_chat_at = clock_now_ms(world)
               let _ = tx.send(comma_net::NetEvent::Command(comma_core::CoreCmd::CloseChat("cnv_2")))
             }
           }
           None => ()
         }
       } else if stage == 41 {
-        let mut seen = false
-        srv.hang_closed.with_lock(fn(l : Array[Int64]) -> Unit { seen = l.length() > 0 })
-        if seen {
-          io_println("5b. the server saw the stream end; downloading a 25 MB attachment")
+        // (a closed conversation is held 30 s, its read going on (SurfaceLeases.ts `releaseDelayMs`): its stream still
+        // open a second on; it ends with the session at sign-out)
+        if clock_now_ms(world) - closed_chat_at >= 1000L {
+          srv.hang_closed.with_lock(fn(l : Array[Int64]) -> Unit { held_after_close = l.length() == 0 })
+          io_println("5b. a second after closing, the stream " + (if held_after_close { "still held" } else { "ended" }) + "; downloading a 25 MB attachment")
           stage = 42
           let _ = tx.send(comma_net::NetEvent::Command(comma_core::CoreCmd::ChatMore(comma_core::ChatMoreCmd::DownloadMedia("big", comma_protocol::FileSource::Attachment("g_1", "cnv_1", "m3", 0), "big.bin"))))
         }
@@ -741,6 +877,7 @@ pub fn main(world : World) -> Int {
             upload_res = Some(u)
             io_println("5d. 12 MiB chunked upload ended; signing out")
             stage = 5
+            cancel_at = clock_now_ms(world)
             let _ = tx.send(comma_net::NetEvent::Command(comma_core::CoreCmd::SignOut))
           }
         }
@@ -815,8 +952,9 @@ pub fn main(world : World) -> Int {
     }
   })
   let cancel_ms = closed_at - cancel_at
-  io_println("stream cancel: the server saw the end " + cancel_ms.to_string() + " ms after the chat closed")
-  check(world, closed_at > 0L && cancel_ms >= 0L && cancel_ms < 200L, "a stream held open mid-reply ended within 200 ms of the chat closing (" + cancel_ms.to_string() + " ms)", failures)
+  io_println("stream cancel: the server saw the end " + cancel_ms.to_string() + " ms after the session ended")
+  check(world, held_after_close, "a closed chat's stream held open mid-reply stays open while it is held (30 s)", failures)
+  check(world, closed_at > 0L && cancel_ms >= 0L && cancel_ms < 200L, "a stream held open mid-reply ended within 200 ms of the session ending (" + cancel_ms.to_string() + " ms)", failures)
   check(world, max_draft == "Hello!", "the reply streamed as a draft (\"" + max_draft + "\") before landing", failures)
   match secrets.get(comma_net::VAULT_KEY) {
     Ok(Some(doc)) => check(world, !doc.contains(BEARER), "the bearer left the secret store after revocation", failures)
@@ -872,7 +1010,9 @@ pub fn main(world : World) -> Int {
   check(world, complete_body.contains("release-e2e.dmg") && complete_body.contains("e1") && complete_body.contains("e2") && complete_body.contains("e3"), "complete request carried filename and all 3 part etags", failures)
   proxy_checks(world, failures)
   http_file_checks(world, failures)
+  clock_checks(world, failures)
   drive_response_limit_e2e(world, failures)
+  store_launches_e2e(world, failures)
   match comma_net::run_voice_wss_tls_e2e(world) {
     Ok(_) => check(world, true, "voice WSS TLS duplex: consecutive records + silent-peer PCM uplink + graceful session.end", failures)
     Err(e) => check(world, false, "voice WSS TLS duplex (" + e + ")", failures)
@@ -888,6 +1028,8 @@ pub fn main(world : World) -> Int {
   ws_checks(world, failures)
   keep_alive_pool_checks(world, failures)
   https_keep_alive_pool_checks(world, failures)
+  web_pin_checks(world, failures)
+  analytics_checks(world, failures)
   io_println("tls backend: " + comma_net::tls_backend())
   if failures.length() == 0 {
     io_println("E2E PASS")

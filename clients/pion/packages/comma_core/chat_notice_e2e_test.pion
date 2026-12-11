@@ -1,0 +1,316 @@
+// Which arriving messages the core words a system notification for, through `FakeHost` (the server's scripted
+// answers and streams, each on the route the server allows it: Home's chat's `/events`, a joined Task's member stream
+// and its newest page read again), as Electron's core does (`clients/packages/core/src/chat/model/
+// conversationChannel.ts` `applyConversation`, `normalizeServerMessages`, `noticeOf`, `contentBlocksToText`;
+// `chat/index.ts` `noticesFor`; their tests `conversationChannel.test.ts` "marks the Router speaking in its own words"
+// and the canonical history baseline). No network, no sleep.
+
+import "comma_protocol"
+
+let NT_HOME_PAGE : String = "/v1/comma/groups/g_1/conversations/r_1/messages"
+let NT_HOME_EVENTS : String = "/v1/comma/groups/g_1/conversations/r_1/events"
+let NT_TASK_PAGE : String = "/v1/comma/collaborations/g_h/t9/messages"
+let NT_TASK_EVENTS : String = "/v1/comma/collaborations/g_h/t9/events"
+let NT_TASK_DETAIL : String = "/v1/comma/collaborations/g_h/t9"
+
+fn nt_msg(id : String, seq : Int, actor : String, text : String, more~ : String = "") -> String {
+  "{\"message_id\":\"" + id + "\",\"kind\":\"message\",\"actor_type\":\"" + actor + "\",\"seq\":" + seq.to_string() +
+  ",\"content\":[{\"type\":\"text\",\"text\":\"" + text + "\"}]" + more + "}"
+}
+
+// (a Task's Router: its `delegator`)
+fn nt_router(id : String, seq : Int, text : String) -> String {
+  nt_msg(id, seq, "agent", text, more=",\"role_label\":\"delegator\"")
+}
+
+fn nt_page(rows : Array[String]) -> String {
+  "{\"data\":[" + rows.join(",") + "],\"has_older\":false}"
+}
+
+// (Lin's Home chat resolved and open, its history read (`history`), its stream live)
+fn nt_home(history : Array[String]) -> FakeHost {
+  let h = fu_host()
+  h.cmd(CoreCmd::OpenHomeChat)
+  debug_assert(h.respond("POST", "/v1/comma/groups/g_1/assistant-chat", 200, LV_ROUTER), "Home resolved")
+  // (a user chat is followed on its stream from the start: its first snapshot is the history)
+  debug_assert(h.stream_accept(NT_HOME_EVENTS, 200, ""), "Home's stream open")
+  debug_assert(h.stream_push(NT_HOME_EVENTS, "data: {\"type\":\"snapshot\",\"messages\":[" + history.join(",") + "]}\n\n"), "Home's history read")
+  h
+}
+
+fn nt_snapshot(h : FakeHost, rows : Array[String], more~ : String = "") -> Unit {
+  debug_assert(h.stream_push(NT_HOME_EVENTS, "data: {\"type\":\"snapshot\"" + more + ",\"messages\":[" + rows.join(",") + "]}\n\n"), "snapshot pushed")
+}
+
+// (Task t9 of Mo's that Lin joined, open, its history read as a member)
+fn nt_joined(history : Array[String]) -> FakeHost {
+  let h = fu_host()
+  h.cmd(CoreCmd::OpenTaskIn("g_h", "t9"))
+  debug_assert(h.respond("GET", "/v1/comma/collaborations?workspace_id=ws_1", 200, TW_MEMBERSHIPS), "memberships")
+  // (a Task: its detail first, then its member stream)
+  debug_assert(h.respond("GET", NT_TASK_DETAIL, 200, nt_detail(history)), "the Task's history read")
+  debug_assert(h.stream_accept(NT_TASK_EVENTS, 200, ""), "its member stream open")
+  h
+}
+
+// (the joined Task changed: its stream says so)
+fn nt_task_said(h : FakeHost) -> Unit {
+  // (its member stream as it is now: the one a read of its detail opened again)
+  let _ = h.stream_accept(NT_TASK_EVENTS, 200, "")
+  // (each change a version of its own: one already said is no change, `taskListVersion`)
+  let version = h.sent.length().to_string()
+  debug_assert(h.stream_push(NT_TASK_EVENTS, "event: message\ndata: {\"type\":\"conversation_list_invalidated\",\"group_id\":\"g_h\",\"kind\":\"agent_task\",\"version\":\"" + version + "\"}\n\n"), "it changed")
+}
+
+// (the joined Task's conversation as the server answers its detail: what came after `after_seq`)
+fn nt_detail(rows : Array[String], after~ : String = "") -> String {
+  let a = if after == "" { "" } else { ",\"after_seq\":" + after }
+  "{\"group_id\":\"g_h\",\"id\":\"t9\",\"kind\":\"agent_task\",\"status\":\"active\",\"title\":\"Trip\"" + a + ",\"messages\":[" + rows.join(",") + "]}"
+}
+
+// (the joined Task changed and its detail is read after the newest held, `after`)
+fn nt_task_changed(h : FakeHost, rows : Array[String], after~ : String = "1") -> Unit {
+  nt_task_said(h)
+  debug_assert(h.respond("GET", NT_TASK_DETAIL + "?after_seq=" + after, 200, nt_detail(rows, after~)), "its detail read after what is held")
+}
+
+// (each read's notices, as `message_id: words`)
+fn nt_batches(h : FakeHost) -> Array[Array[String]] {
+  let out : Array[Array[String]] = []
+  for b in h.core.take_chat_notices() {
+    let words : Array[String] = []
+    for n in b {
+      words.push(n.message_id + ": " + n.preview)
+    }
+    out.push(words)
+  }
+  out
+}
+
+test "chat notices: Home's history is no arrival; a reply the stream then brings is notified once" {
+  let asked = nt_msg("u1", 1, "user", "Report please")
+  let h = nt_home([asked, nt_msg("a1", 2, "agent", "Earlier reply")])
+  nt_snapshot(h, [asked, nt_msg("a1", 2, "agent", "Earlier reply")])
+  debug_assert(nt_batches(h).length() == 0, "the history notifies nothing")
+  nt_snapshot(h, [nt_msg("a2", 3, "agent", "**Done**")])
+  debug_assert(nt_batches(h) == [["a2: Done"]], "the new reply, in its words")
+  nt_snapshot(h, [nt_msg("a2", 3, "agent", "**Done**")])
+  debug_assert(nt_batches(h).length() == 0, "the same again notifies nothing")
+}
+
+test "chat notices: a message older than the newest shown is history reached late" {
+  let h = nt_home([nt_msg("a5", 5, "agent", "Newest")])
+  nt_snapshot(h, [nt_msg("a3", 3, "agent", "Older, read late"), nt_msg("a5", 5, "agent", "Newest")])
+  debug_assert(nt_batches(h).length() == 0, "nothing")
+}
+
+test "chat notices: the runtime's own newer note does not hide a reply read late" {
+  let h = nt_home([nt_msg("a1", 1, "agent", "Shown"), nt_msg("sys", 9, "system", "hidden", more=",\"agent_input\":{}")])
+  nt_snapshot(h, [nt_msg("a8", 8, "agent", "Newly seen")])
+  debug_assert(nt_batches(h) == [["a8: Newly seen"]], "the note is not in the transcript, so not its newest")
+}
+
+test "chat notices: a page before what is held is history" {
+  let h = nt_home([nt_msg("a60", 60, "agent", "Newest")])
+  h.cmd(CoreCmd::LoadOlder("r_1"))
+  debug_assert(h.respond("GET", NT_HOME_PAGE + "?limit=100&before=60", 200, "{\"data\":[" + nt_msg("a10", 10, "agent", "Old") + "],\"covered\":{\"first\":10,\"last\":59},\"has_older\":true}"), "an older page")
+  debug_assert(nt_batches(h).length() == 0, "nothing")
+}
+
+test "chat notices: a send's answer and the stream's replay of the same reply give one notice" {
+  let h = nt_home([nt_msg("a1", 1, "agent", "History")])
+  h.cmd(CoreCmd::SetComposer("r_1", "ping"))
+  h.cmd(CoreCmd::Send("r_1"))
+  let reply = nt_msg("a3", 3, "agent", "Answer")
+  debug_assert(
+    h.respond("POST", "/v1/comma/groups/g_1/conversations/r_1/messages", 200, "{\"group_id\":\"g_1\",\"id\":\"r_1\",\"title\":\"Comma\",\"status\":\"active\",\"kind\":\"user_chat\",\"accepted_message_id\":\"u2\",\"messages\":[" + nt_msg("u2", 2, "user", "ping") + "," + reply + "]}"),
+    "the send taken",
+  )
+  nt_snapshot(h, [reply])
+  debug_assert(nt_batches(h) == [["a3: Answer"]], "one")
+}
+
+test "chat notices: one read's replies are one batch in the transcript's order, however many" {
+  let h = nt_home([nt_msg("a1", 1, "agent", "History")])
+  nt_snapshot(h, [nt_msg("a3", 3, "agent", "Third"), nt_msg("a2", 2, "agent", "Second")])
+  debug_assert(nt_batches(h) == [["a2: Second", "a3: Third"]], "by seq")
+  let rows : Array[String] = []
+  for i in 4..<55 {
+    rows.push(nt_msg("b" + i.to_string(), i, "agent", "reply"))
+  }
+  nt_snapshot(h, rows)
+  let bs = h.core.take_chat_notices()
+  debug_assert(bs.length() == 1 && bs[0].length() == 51 && bs[0][0].message_id == "b4", "51 in one batch, none dropped")
+}
+
+test "chat notices: the words are every text block's, a line each, a question's fallback among them" {
+  let h = nt_home([nt_msg("a1", 1, "agent", "History")])
+  nt_snapshot(
+    h,
+    [
+      "{\"message_id\":\"a2\",\"kind\":\"message\",\"actor_type\":\"agent\",\"seq\":2,\"content\":[{\"type\":\"text\",\"text\":\"First\"},{\"type\":\"text\",\"text\":\"Second\"}]}",
+      "{\"message_id\":\"q3\",\"kind\":\"message\",\"actor_type\":\"agent\",\"seq\":3,\"content\":[{\"type\":\"question\",\"questions\":[]},{\"type\":\"text\",\"fallback_for\":\"question\",\"text\":\"Which date?\"}]}",
+    ],
+  )
+  debug_assert(nt_batches(h) == [["a2: First\nSecond", "q3: Which date?"]], "as contentBlocksToText reads them")
+}
+
+test "chat notices: a joined Task read again after it changed notifies the Router's reply" {
+  let h = nt_joined([nt_router("r1", 1, "Old")])
+  debug_assert(nt_batches(h).length() == 0, "its history notifies nothing")
+  nt_task_changed(h, [nt_router("r2", 2, "New reply")])
+  let bs = h.core.take_chat_notices()
+  debug_assert(bs.length() == 1 && bs[0].length() == 1 && bs[0][0].message_id == "r2" && bs[0][0].preview == "New reply", "the reply")
+  let n = bs[0][0]
+  debug_assert(!n.home && n.title == "Trip" && n.group_id == "g_h" && n.conversation_id == "t9", "a Task's, by its name")
+  debug_assert(n.workspace_id == "ws_1", "in the workspace it was joined from")
+}
+
+test "chat notices: in a Task only the Router's own words" {
+  let h = nt_joined([nt_msg("u1", 1, "user", "Go")])
+  nt_task_changed(
+    h,
+    [
+      nt_msg("w2", 2, "agent", "A Worker's step"),
+      nt_msg("s3", 3, "system", "Notice", more=",\"role_label\":\"delegator\""),
+      nt_msg("u4", 4, "user", "Mine"),
+      nt_msg("p5", 5, "agent", "From Slack", more=",\"role_label\":\"delegator\",\"platform_message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"From Slack\"}]}"),
+      nt_router("b6", 6, "   "),
+      "{\"message_id\":\"f7\",\"kind\":\"message\",\"actor_type\":\"agent\",\"role_label\":\"delegator\",\"seq\":7,\"content\":[{\"type\":\"file\",\"file\":{\"name\":\"report.pdf\"}}]}",
+      nt_router("r8", 8, "Report"),
+    ],
+  )
+  debug_assert(nt_batches(h) == [["r8: Report"]], "the Router's words alone; files alone give no banner")
+}
+
+test "chat notices: in Home's chat the assistant speaking is the Router, titled by nothing of its own" {
+  let h = nt_home([nt_msg("u1", 1, "user", "Hi")])
+  nt_snapshot(h, [nt_msg("a2", 2, "agent", "Here is your day")])
+  let bs = h.core.take_chat_notices()
+  debug_assert(bs.length() == 1 && bs[0].length() == 1 && bs[0][0].home && bs[0][0].title == "" && bs[0][0].workspace_id == "ws_1", "Home's")
+}
+
+test "chat notices: a joined Task read after what it holds misses none that came between" {
+  let h = nt_joined([nt_router("r1", 1, "Base")])
+  let rows : Array[String] = []
+  for i in 2..<53 {
+    rows.push(nt_router("r" + i.to_string(), i, "reply"))
+  }
+  nt_task_changed(h, rows)
+  let bs = h.core.take_chat_notices()
+  debug_assert(bs.length() == 1 && bs[0].length() == 51 && bs[0][0].message_id == "r2", "all 51, the first of them too")
+}
+
+test "chat notices: a joined Task read again with nothing new, or unchanged (304), notifies nothing more" {
+  let h = nt_joined([nt_router("old", 1, "old")])
+  nt_task_changed(h, [nt_router("new", 2, "new")])
+  nt_task_changed(h, [], after="2")
+  debug_assert(nt_batches(h) == [["new: new"]], "once")
+  nt_task_said(h)
+  debug_assert(h.respond_with("GET", NT_TASK_DETAIL + "?after_seq=2", 304, [], ""), "unchanged")
+  debug_assert(nt_batches(h).length() == 0, "nothing")
+}
+
+test "chat notices: messages without a seq among them keep the order they came in" {
+  let h = nt_home([nt_msg("base", 1, "agent", "base")])
+  let noseq = "{\"message_id\":\"early\",\"actor_type\":\"agent\",\"kind\":\"message\",\"content\":[{\"type\":\"text\",\"text\":\"first\"}]}"
+  nt_snapshot(h, [noseq, nt_msg("later", 2, "agent", "second")])
+  debug_assert(nt_batches(h) == [["early: first", "later: second"]], "as they came")
+}
+
+test "chat notices: a joined Task closed while its detail is read: the read goes on while it is held, and is given up when it is let go 30 s on" {
+  // (SurfaceLeases.ts: a released conversation stays 30 s, its channel running; then it is disposed, its read with it)
+  let h = nt_joined([nt_router("r1", 1, "Old")])
+  nt_task_said(h)
+  debug_assert(h.has_request("GET", NT_TASK_DETAIL + "?after_seq=1"), "its detail asked for")
+  h.cmd(CoreCmd::CloseChat("t9"))
+  debug_assert(h.has_request("GET", NT_TASK_DETAIL + "?after_seq=1"), "closed: held 30 s, its read goes on")
+  h.advance(30000L)
+  debug_assert(!h.has_request("GET", NT_TASK_DETAIL + "?after_seq=1"), "let go: the read aborted with it")
+  debug_assert(nt_batches(h).length() == 0, "nothing")
+}
+
+test "chat notices: a joined Task's detail refused twice in a row is said, read once more between" {
+  let h = nt_joined([nt_router("r1", 1, "Old")])
+  nt_task_said(h)
+  debug_assert(h.respond("GET", NT_TASK_DETAIL + "?after_seq=1", 404, "{\"error\":{\"code\":\"not_found\",\"message\":\"gone\"}}"), "refused")
+  h.advance(1250L)
+  debug_assert(h.respond("GET", NT_TASK_DETAIL + "?after_seq=1", 404, "{\"error\":{\"code\":\"not_found\",\"message\":\"gone\"}}"), "read once more, refused again")
+  h.advance(30000L)
+  debug_assert(!h.has_request("GET", NT_TASK_DETAIL), "not again")
+  match h.core.chat_view("t9") {
+    Some(v) => debug_assert(v.error.is_some() && v.rows.length() == 1, "said, its transcript kept")
+    None => debug_assert(false, "no chat")
+  }
+}
+
+test "chat notices: a joined Task's detail read that fails for the network is read again without another change" {
+  // (conversationChannel.ts `handlePollError`: the network backs off and reads again)
+  let h = nt_joined([nt_router("r1", 1, "Base")])
+  nt_task_said(h)
+  debug_assert(h.respond("GET", NT_TASK_DETAIL + "?after_seq=1", 503, "{}"), "the read fails")
+  h.advance(30000L)
+  debug_assert(h.has_request("GET", NT_TASK_DETAIL + "?after_seq=1"), "read again after a backoff")
+}
+
+test "chat notices: a joined Task opened again reads on from what it held, so no reply between is skipped" {
+  // (the cursor is the end of the newest range read (`SeqCoverage.tail`); a Task opened again reads its detail on
+  // from it before anything else, never a newest page that would move it past a gap)
+  let h = nt_joined([nt_router("r1", 1, "Base")])
+  h.cmd(CoreCmd::CloseChat("t9"))
+  // (let go: opened again it is made anew)
+  h.advance(30000L)
+  h.cmd(CoreCmd::OpenTaskIn("g_h", "t9"))
+  debug_assert(!h.has_request("GET", NT_TASK_PAGE), "no newest page")
+  debug_assert(h.respond("GET", NT_TASK_DETAIL + "?after_seq=1", 200, nt_detail([nt_router("r2", 2, "Between")], after="1")), "read on from 1")
+  debug_assert(nt_batches(h) == [["r2: Between"]], "the reply between, notified")
+}
+
+// (the session moved to another one of the same account: the server's 409 to a read, the session asked again)
+fn nt_session_moves(h : FakeHost) -> Unit {
+  h.cmd(CoreCmd::RefreshTasks)
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations?archive=include", 409, "{\"error\":{\"code\":\"session_changed\"}}"), "the session changed")
+  debug_assert(h.respond("GET", "/v1/comma/auth/session", 200, probe_json("s_2")), "asked again: another session")
+}
+
+fn nt_detail_reads(h : FakeHost) -> Int {
+  let mut n = 0
+  for r in h.waiting() {
+    if r.req.method == "GET" && r.req.path.starts_with(NT_TASK_DETAIL + "?") {
+      n = n + 1
+    }
+  }
+  n
+}
+
+test "chat notices: a detail read of the session before is aborted with it; the next session's read is its own" {
+  let h = nt_joined([nt_router("r1", 1, "Base")])
+  nt_task_said(h)
+  debug_assert(nt_detail_reads(h) == 1, "the read under way")
+  nt_session_moves(h)
+  debug_assert(nt_detail_reads(h) == 1, "the old read aborted, one of the new session's")
+  debug_assert(h.respond("GET", NT_TASK_DETAIL + "?after_seq=1", 200, nt_detail([nt_router("r2", 2, "New")], after="1")), "answered")
+  debug_assert(nt_batches(h) == [["r2: New"]], "once")
+}
+
+test "chat notices: a detail read's retry of the session before does not fire in the next" {
+  let h = nt_joined([nt_router("r1", 1, "Base")])
+  nt_task_said(h)
+  debug_assert(h.respond("GET", NT_TASK_DETAIL + "?after_seq=1", 503, "{}"), "the read fails")
+  nt_session_moves(h)
+  debug_assert(nt_detail_reads(h) == 1, "the new session's read")
+  // (the old retry was due 1 s to 1.25 s after the failure)
+  h.advance(5000L)
+  debug_assert(nt_detail_reads(h) == 1, "the old retry ended with its session")
+}
+
+test "chat notices: a gap below the newest range is filled by pages and notifies nothing" {
+  let h = nt_joined([nt_router("r1", 1, "Base")])
+  // (the detail answers 5..6 only (a server bound): 2..4 a gap, filled on from 1)
+  nt_task_changed(h, [nt_router("r5", 5, "Five"), nt_router("r6", 6, "Six")])
+  debug_assert(nt_batches(h) == [["r5: Five", "r6: Six"]], "the two read")
+  debug_assert(h.respond("GET", NT_TASK_PAGE + "?limit=200&after=1", 200, "{\"data\":[" + nt_router("r2", 2, "Two") + "," + nt_router("r3", 3, "Three") + "," + nt_router("r4", 4, "Four") + "],\"covered\":{\"first\":2,\"last\":4},\"has_older\":false}"), "the gap read")
+  debug_assert(nt_batches(h).length() == 0, "a gap filled raises nothing")
+  nt_task_said(h)
+  debug_assert(h.has_request("GET", NT_TASK_DETAIL + "?after_seq=6"), "on from the newest, the gap closed")
+}

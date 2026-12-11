@@ -109,6 +109,7 @@ fn Core::open_home_chat(self : Core) -> Unit {
           HomeStatus::Ready(c) => self.close_chat(c)
           _ => ()
         }
+        self.dispose_released_chats()
         self.live.home = new_home()
         self.bump_home()
       }
@@ -122,6 +123,7 @@ fn Core::open_home_chat(self : Core) -> Unit {
       Some(c) => self.close_chat(c)
       None => ()
     }
+    self.dispose_released_chats()
     self.live.home = HomeState::{ ..new_home(), workspace: w.id, group: w.group_id }
   }
   let h = self.live.home
@@ -195,9 +197,11 @@ fn Core::on_home_chat(self : Core, ws : String, v : json::Json) -> Unit {
       }
       let c = self.chat(conv.group_id, conv.id)
       c.title = conv.title
+      c.kind = conv.kind
       match conv.messages {
         Some(ms) => {
-          merge_messages(c, ms)
+          self.merge_canonical(c, ms)
+          self.note_awaiting(c)
           self.keep_chat(c)
         }
         None => ()

@@ -4,6 +4,7 @@ Code.require_file("support/conversation_faults.ex", __DIR__)
 Code.require_file("support/workers.ex", __DIR__)
 
 Code.require_file("support/auth_abuse.ex", __DIR__)
+Code.require_file("support/router_client.ex", __DIR__)
 
 ExUnit.start(exclude: [:live_llm])
 

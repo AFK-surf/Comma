@@ -128,13 +128,13 @@ describe("configureManagedWindow", () => {
           webContents: { id: 42 },
         }),
       },
-      failureLabel: "runtime workbench window",
-      id: "dev_workbench",
+      failureLabel: "meeting recorder window",
+      id: "win_meeting_recorder",
       installWindowSecurity: vi.fn(),
-      loadUrl: "assets://./index.html#/dev/workbench",
+      loadUrl: "assets://./index.html#/meeting-recorder",
       logger,
-      role: "dev-workbench",
-      route: "/dev/workbench",
+      role: "meeting-recorder-window",
+      route: "/meeting-recorder",
       surfaces: {
         registerWindow: vi.fn(async () => undefined),
         unregisterWindow: vi.fn(async () => {
@@ -151,7 +151,7 @@ describe("configureManagedWindow", () => {
     await Promise.resolve();
 
     expect(logger.warn).toHaveBeenCalledWith(
-      "runtime workbench window surface unregister failed: surface bus failed"
+      "meeting recorder window surface unregister failed: surface bus failed"
     );
   });
 

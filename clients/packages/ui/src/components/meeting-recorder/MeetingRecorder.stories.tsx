@@ -1,6 +1,7 @@
 import type { Meta, StoryObj } from "@storybook/react-vite";
 import { fn } from "storybook/test";
 import { useEffect, useRef, useState } from "react";
+import { uiClock, type CancelUiTimer } from "../../clock";
 import {
   Button,
   DraggableRecorder,
@@ -172,15 +173,14 @@ const usePreviewFileActions = () => {
 
   useEffect(() => {
     if (!pending) return;
-    const timeout = window.setTimeout(() => {
+    return uiClock.after(800, () => {
       setResult(
         pending === "reveal"
           ? "Preview: Show in Drive completed."
           : "Preview: Open file completed."
       );
       setPending(undefined);
-    }, 800);
-    return () => window.clearTimeout(timeout);
+    });
   }, [pending]);
 
   return {
@@ -261,33 +261,43 @@ const InteractiveDemo = ({
   const [durationMs, setDurationMs] = useState(0);
   const recordedBeforePauseRef = useRef(0);
   const resumedAtRef = useRef(0);
+  const transitionTimerRef = useRef<CancelUiTimer | null>(null);
   const fileActions = usePreviewFileActions();
+
+  useEffect(() => () => transitionTimerRef.current?.(), []);
 
   useEffect(() => {
     if (phase !== "recording") return;
-    resumedAtRef.current = performance.now();
-    const id = window.setInterval(() => {
+    resumedAtRef.current = uiClock.monotonic();
+    const cancel = uiClock.every(250, () => {
       setDurationMs(
-        recordedBeforePauseRef.current + (performance.now() - resumedAtRef.current)
+        recordedBeforePauseRef.current + (uiClock.monotonic() - resumedAtRef.current)
       );
-    }, 250);
+    });
     return () => {
-      window.clearInterval(id);
-      recordedBeforePauseRef.current += performance.now() - resumedAtRef.current;
+      cancel();
+      recordedBeforePauseRef.current += uiClock.monotonic() - resumedAtRef.current;
     };
   }, [phase]);
 
   const start = () => {
+    transitionTimerRef.current?.();
+    transitionTimerRef.current = null;
     if (immediateStart) {
       setPhase("recording");
       return;
     }
     setPhase("starting");
-    window.setTimeout(() => setPhase("recording"), 900);
+    transitionTimerRef.current = uiClock.after(900, () => {
+      transitionTimerRef.current = null;
+      setPhase("recording");
+    });
   };
   const stop = () => {
+    transitionTimerRef.current?.();
     setPhase("saving");
-    window.setTimeout(() => {
+    transitionTimerRef.current = uiClock.after(1400, () => {
+      transitionTimerRef.current = null;
       setPhase("saved");
       if (desktop)
         toast.success("Recording saved to Drive / recording", {
@@ -306,9 +316,11 @@ const InteractiveDemo = ({
             },
           ],
         });
-    }, 1400);
+    });
   };
   const reset = () => {
+    transitionTimerRef.current?.();
+    transitionTimerRef.current = null;
     recordedBeforePauseRef.current = 0;
     setDurationMs(0);
     setPhase("detected");

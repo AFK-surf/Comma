@@ -18,7 +18,8 @@ defmodule SalixEnv.VM.Providers.Cloudflare.MockGateway do
         plug: {__MODULE__.Plug, SystemsRuntime.Proc.self()},
         port: 0,
         ip: {127, 0, 0, 1},
-        startup_log: false
+        startup_log: false,
+        thousand_island_options: [num_acceptors: 2]
       )
 
     {:ok, {_ip, port}} = ThousandIsland.listener_info(bandit)

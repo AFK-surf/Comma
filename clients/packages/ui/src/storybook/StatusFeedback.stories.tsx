@@ -1,5 +1,6 @@
 import type { Meta, StoryObj } from "@storybook/react-vite";
 import { useEffect, useRef, useState } from "react";
+import { uiClock, type CancelUiTimer } from "../clock";
 import { AiActivity, Button, Toaster, toast } from "../components";
 import { motionDuration, motionEasing } from "../tokens";
 
@@ -223,10 +224,35 @@ const MotionReadout = () => (
 
 const MotionDemo = () => {
   const idRef = useRef(0);
+  const timersRef = useRef(new Set<CancelUiTimer>());
+  const toastIdsRef = useRef(new Set<string>());
+
+  useEffect(() => {
+    const timers = timersRef.current;
+    const toastIds = toastIdsRef.current;
+    return () => {
+      for (const cancel of timers) cancel();
+      timers.clear();
+      for (const id of toastIds) toast.dismiss(id);
+      toastIds.clear();
+    };
+  }, []);
+
+  const schedule = (ms: number, run: () => void) => {
+    let fired = false;
+    let cancel: CancelUiTimer | undefined;
+    cancel = uiClock.after(ms, () => {
+      fired = true;
+      if (cancel) timersRef.current.delete(cancel);
+      run();
+    });
+    if (!fired) timersRef.current.add(cancel);
+  };
 
   const showTransient = () => {
     idRef.current += 1;
     const id = `motion-${idRef.current}`;
+    toastIdsRef.current.add(id);
     toast.info(`Enter ${motionDuration.toastEnter}ms`, {
       description: `Auto-dismiss, then exit ${motionDuration.toastExit}ms`,
       duration: 1200,
@@ -237,12 +263,16 @@ const MotionDemo = () => {
   const showThenDismiss = () => {
     idRef.current += 1;
     const id = `motion-${idRef.current}`;
+    toastIdsRef.current.add(id);
     toast.info("Watch the exit", {
       description: "Dismissed programmatically after 800ms",
       duration: Number.POSITIVE_INFINITY,
       id,
     });
-    window.setTimeout(() => toast.dismiss(id), 800);
+    schedule(800, () => {
+      toastIdsRef.current.delete(id);
+      toast.dismiss(id);
+    });
   };
 
   return (
@@ -257,14 +287,16 @@ const MotionDemo = () => {
         hierarchy="secondary-gray"
         onPress={() => {
           for (let index = 0; index < 4; index += 1) {
-            window.setTimeout(() => {
+            schedule(index * 220, () => {
               idRef.current += 1;
+              const id = `motion-${idRef.current}`;
+              toastIdsRef.current.add(id);
               toast.info(`Stacked #${idRef.current}`, {
                 description: "Max 3 visible; the rest collapse behind.",
                 duration: Number.POSITIVE_INFINITY,
-                id: `motion-${idRef.current}`,
+                id,
               });
-            }, index * 220);
+            });
           }
         }}
         size="sm"

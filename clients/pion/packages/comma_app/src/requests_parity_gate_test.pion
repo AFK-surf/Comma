@@ -447,9 +447,9 @@ test "Share: a Team Workspace's Task offers no public link as soon as the host s
   let m = comma_app_state::AppModel::new(tasks=[])
   debug_assert(!shares_unavailable(m), "a personal workspace: a link can be made")
   // (before: only `settings_feed.team`, which is read when Settings first opens)
-  m.act(comma_app_state::AppAction::WorkspaceKind(true))
+  m.act(comma_app_state::AppAction::WorkspaceKind(true, false))
   debug_assert(shares_unavailable(m) && m.settings_feed.get() == comma_app_state::settings_feed_empty, "a team's, known with no Settings read")
-  m.act(comma_app_state::AppAction::WorkspaceKind(false))
+  m.act(comma_app_state::AppAction::WorkspaceKind(false, true))
   debug_assert(!shares_unavailable(m), "switched back to a personal workspace")
 }
 

@@ -17,6 +17,7 @@ pub enum WsFrame {
 }
 
 ///|
+// nosem: javascript.lang.security.detect-insecure-websocket -- a comment naming the scheme, no connection
 /// Parsed `ws://` or `wss://` endpoint: origin (mapped to `http`/`https` for `conn_open`) and request target.
 pub struct WsEndpoint {
   pub origin : Origin
@@ -24,10 +25,12 @@ pub struct WsEndpoint {
 }
 
 ///|
+// nosem: javascript.lang.security.detect-insecure-websocket -- a comment naming the scheme, no connection
 /// Parses a `ws://` or `wss://` URL into its transport `Origin` and request target (`/path?query`).
 pub fn parse_ws_url(url : String) -> Result[WsEndpoint, String] {
   let (scheme, rest) = if url.starts_with("wss://") {
     ("https", url.slice(6, url.length()))
+  // nosem: javascript.lang.security.detect-insecure-websocket -- parses the scheme; callers pass server-built URLs whose scheme follows the server origin (https gives wss://)
   } else if url.starts_with("ws://") {
     ("http", url.slice(5, url.length()))
   } else {
@@ -1036,6 +1039,7 @@ fn ws_connect_impl(
 }
 
 ///|
+// nosem: javascript.lang.security.detect-insecure-websocket -- a comment naming the scheme, no connection
 /// Opens a WebSocket connection to `url` (`wss://` or loopback `ws://`), completing the RFC 6455 HTTP/1.1 upgrade
 /// handshake under a single end-to-end `connect_timeout_ms` deadline covering DNS, address traversal, proxy CONNECT,
 /// TLS handshake, and HTTP 101 upgrade.

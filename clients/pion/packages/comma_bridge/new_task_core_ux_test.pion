@@ -169,6 +169,14 @@ test "P1-056 New task: the Machine menu floats over the field; its first row pic
   debug_assert(m.new_task_devices.get().length() == 1, "one Monoid workspace listed")
   r.b.act(comma_app_state::AppAction::NewTaskSetTarget(comma_app_state::NewTaskTarget::TargetStation("dev_demo", "st_b")))
   t.run_shown(300.0)
+  // (the window opens with the message focused (NewStationTaskDialog.tsx): Tab takes the keyboard off it first, so a
+  // tap that fell through the menu to the field would show)
+  t.key(ui::key_tab)
+  t.run_shown(200.0)
+  match t.focused() {
+    Some(s) => debug_assert(s.role != view::Role::TextField, "Tab took the keyboard off the message")
+    None => ()
+  }
   t.click(view::Role::Button, label="Lab · lab-b")
   t.run_shown(400.0)
   let cloud = comma_app::msg("station_task_cloud")

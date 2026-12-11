@@ -55,6 +55,10 @@ pub struct SurfaceLink {
   mut local_drive : Option[(comma_app_state::SurfaceFx) -> Bool]
   mut local_drive_upload : Option[(String, Array[String], Array[(Int, String, Bytes)]) -> Bool]
   mut local_drive_drop_paths : Option[(String, Array[String], Array[String]) -> Bool]
+  // Told when Drive is shown in a workspace that uses this device's node, and when it no longer is (the core's `drive`
+  // topic watched: packages/core/src/drive/index.ts `#show`); what it was last told.
+  mut local_drive_seen : Option[(Bool) -> Unit]
+  mut local_drive_seen_last : Bool
 }
 
 ///|
@@ -78,6 +82,8 @@ pub fn SurfaceLink::new() -> SurfaceLink {
     local_drive: None,
     local_drive_upload: None,
     local_drive_drop_paths: None,
+    local_drive_seen: None,
+    local_drive_seen_last: false,
   }
 }
 
@@ -117,6 +123,32 @@ pub fn Bridge::on_stream_downloads(self : Bridge, on : Bool) -> Unit {
 /// Desktop local Drive (Synchronicity) command handler.
 pub fn Bridge::on_local_drive(self : Bridge, f : (comma_app_state::SurfaceFx) -> Bool) -> Unit {
   self.surf.local_drive = Some(f)
+}
+
+///|
+/// Desktop local Drive: told when Drive is shown in a workspace that uses this device's node, and when no longer.
+///| Whether the page that shows this device's Drive node is shown now (as last told to `on_local_drive_seen`).
+pub fn Bridge::local_drive_seen_now(self : Bridge) -> Bool {
+  self.surf.local_drive_seen_last
+}
+
+pub fn Bridge::on_local_drive_seen(self : Bridge, f : (Bool) -> Unit) -> Unit {
+  self.surf.local_drive_seen = Some(f)
+}
+
+// (Drive shown, signed in, in a workspace that may use this device's node (a guest's or a Team Workspace's Drive never
+// does): told to the host when that changes)
+fn Bridge::local_drive_seen_from_model(self : Bridge, route : comma_app_state::Route) -> Unit {
+  let on = self.signed_in && self.workspace_seen != "" && place_of(route) == "drive" &&
+    signals::untracked(fn() { self.model.workspace_local_drive.get() })
+  if on == self.surf.local_drive_seen_last {
+    return
+  }
+  self.surf.local_drive_seen_last = on
+  match self.surf.local_drive_seen {
+    Some(f) => f(on)
+    None => ()
+  }
 }
 
 ///|
@@ -435,13 +467,21 @@ pub fn Bridge::surface_effect(self : Bridge, fx : comma_app_state::SurfaceFx) ->
       comma_app::release_drive_file(fid)
     }
     // (Drive read again: once it was opened, else opened now)
-    comma_app_state::SurfaceFx::RefreshDrive =>
+    comma_app_state::SurfaceFx::RefreshDrive => {
       if self.drive_opened {
         send(comma_core::CoreCmd::RefreshDrive)
       } else if self.workspace_seen != "" {
         self.drive_opened = true
         send(comma_core::CoreCmd::OpenDrive)
       }
+      // (this device's node read again too, its restarts given again)
+      match self.surf.local_drive {
+        Some(f) => {
+          let _ = f(fx)
+        }
+        None => ()
+      }
+    }
     comma_app_state::SurfaceFx::RefreshHome => {
       send(comma_core::CoreCmd::RefreshTasks)
       send(comma_core::CoreCmd::RefreshRouterUnread)
@@ -471,7 +511,8 @@ pub fn Bridge::surface_effect(self : Bridge, fx : comma_app_state::SurfaceFx) ->
     | comma_app_state::SurfaceFx::LocalDriveRenameSpace(_, _)
     | comma_app_state::SurfaceFx::LocalDriveRemoveSpace(_)
     | comma_app_state::SurfaceFx::LocalDriveSetView(_, _)
-    | comma_app_state::SurfaceFx::LocalDriveRestart => {
+    | comma_app_state::SurfaceFx::LocalDriveRestart
+    | comma_app_state::SurfaceFx::LocalDriveSetDomain(_) => {
       let ok = match self.surf.local_drive {
         Some(f) => f(fx)
         None => false
@@ -672,12 +713,40 @@ pub fn Bridge::surfaces_from_core(self : Bridge) -> Unit {
   if signals::untracked(fn() { (self.model.ui.manage_members.get(), self.model.ui.can_create_team.get()) }) != (manage, create) {
     self.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspaceRights(manage, create)))
   }
-  // (whether the workspace worked in is a Team Workspace, from the account's workspaces: known at start and on every
-  // switch, before a page reads its settings, so a Task's share dialog never offers a team's Task a public link)
+  // (whether the workspace worked in is a Team Workspace, and whether it may use this computer's Drive (the one reader,
+  // `Core::workspace_local_drive`), from the account's workspaces: known at start and on every switch, before a page
+  // reads its settings, so a Task's share dialog never offers a team's Task a public link and a guest's Drive never
+  // shows this computer's)
   let team = now != "" && core.workspace_kind(now) == "team"
-  if signals::untracked(fn() { self.model.workspace_team.get() }) != team {
-    self.model_do(comma_app_state::AppAction::WorkspaceKind(team))
+  let local_drive = core.workspace_local_drive(now)
+  if signals::untracked(fn() { (self.model.workspace_team.get(), self.model.workspace_local_drive.get()) }) != (team, local_drive) {
+    self.model_do(comma_app_state::AppAction::WorkspaceKind(team, local_drive))
   }
+  self.drive_node_enroll(now)
+}
+
+// (`drive/index.ts` `#loadNode`, `#enroll`: Drive shown in a workspace that uses this device's node and the node ready:
+// told to the core, which looks at it once for each sign-in; the zone its enrollment gets set on the node)
+fn Bridge::drive_node_enroll(self : Bridge, ws : String) -> Unit {
+  let core = self.ports.core
+  match core.take_drive_node_zone() {
+    Some(zone) =>
+      match self.surf.local_drive {
+        Some(f) => {
+          let _ = f(comma_app_state::SurfaceFx::LocalDriveSetDomain(zone))
+        }
+        None => ()
+      }
+    None => ()
+  }
+  if !self.surf.local_drive_seen_last || ws == "" || !core.workspace_local_drive(ws) {
+    return
+  }
+  let loc = signals::untracked(fn() { self.model.ui.drive_local.get() })
+  if loc.node != comma_app_state::DriveNodeStatus::NodeReady || core.drive_node_looked_at() {
+    return
+  }
+  (self.ports.dispatch)(comma_core::CoreCmd::DriveNodeReady(loc.own_device_id(), loc.domain, loc.device_name))
 }
 
 ///|
@@ -798,7 +867,7 @@ fn Bridge::download_said(self : Bridge, tid : Int, name : String, stage : comma_
         self.model.say("", said="file_download_complete_title", detail=comma_app::msg("file_download_complete_description", args=[("fileName", name)]), tone=comma_app_state::NoticeTone::NoticeDone, key~, actions=[
           ("file_download_reveal_in_finder", comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::RevealPath(at)))),
           ("file_download_open", comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::OpenExternal(file_address(at)))),
-        ])
+        ], tertiary=[1])
       }
     comma_app_state::TransferStage::Refused(_) => {
       let detail = if code == "too_large" { comma_app::msg("file_download_too_large_description", args=[("fileName", name)]) } else { comma_app::msg("file_download_failed_description", args=[("fileName", name)]) }

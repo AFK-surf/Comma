@@ -600,6 +600,12 @@ fn Bridge::more_effect(self : Bridge, c : comma_app_state::MoreCmd) -> Unit {
         (self.ports.dispatch)(comma_core::CoreCmd::LoadOlder(conv))
       }
     }
+    comma_app_state::MoreCmd::RetryChatSync(thread) => {
+      let conv = if thread == "home" { self.ports.core.home_chat().conversation_id.unwrap_or("") } else { thread }
+      if conv != "" {
+        (self.ports.dispatch)(comma_core::CoreCmd::RefreshChat(conv))
+      }
+    }
     comma_app_state::MoreCmd::ReadTaskActivity(task) => (self.ports.dispatch)(comma_core::CoreCmd::ReadTaskActivity(task))
     comma_app_state::MoreCmd::MessageContext(thread, message) => {
       let conv = if thread == "home" { self.ports.core.home_chat().conversation_id.unwrap_or("") } else { thread }
@@ -757,35 +763,37 @@ fn Bridge::more_effect(self : Bridge, c : comma_app_state::MoreCmd) -> Unit {
       x.plugin_detail_ver = -1
       (self.ports.dispatch)(comma_core::CoreCmd::LoadPluginDetail(plugin_id))
     }
-    comma_app_state::MoreCmd::DisconnectPluginStation(plugin_id, station_id) => {
+    comma_app_state::MoreCmd::DisconnectPluginStation(ws, plugin_id, station_id) => {
       x.plugin_detail_for = plugin_id
-      (self.ports.dispatch)(comma_core::CoreCmd::DisconnectPluginStation(plugin_id, station_id))
+      (self.ports.dispatch)(comma_core::CoreCmd::DisconnectPluginStation(ws, plugin_id, station_id))
     }
-    comma_app_state::MoreCmd::SetPluginToolGroup(plugin_id, group_id, enabled) => {
+    comma_app_state::MoreCmd::SetPluginToolGroup(ws, plugin_id, group_id, enabled) => {
       x.plugin_detail_for = plugin_id
-      (self.ports.dispatch)(comma_core::CoreCmd::SetPluginToolGroup(plugin_id, group_id, enabled))
+      (self.ports.dispatch)(comma_core::CoreCmd::SetPluginToolGroup(ws, plugin_id, group_id, enabled))
     }
-    comma_app_state::MoreCmd::ReauthorizePluginSource(plugin_id, conn_id, binding_id) => {
+    comma_app_state::MoreCmd::ReauthorizePluginSource(ws, plugin_id, conn_id, binding_id) => {
       x.plugin_detail_for = plugin_id
-      let b = if binding_id == "" { None } else { Some(binding_id) }
-      (self.ports.dispatch)(comma_core::CoreCmd::ReauthorizePluginSource(plugin_id, conn_id, b))
+      self.reauthorize_plugin(ws, plugin_id, conn_id, binding=binding_id)
     }
-    comma_app_state::MoreCmd::AddPluginSourceAccount(plugin_id, conn_id) => {
+    comma_app_state::MoreCmd::AddPluginSourceAccount(ws, plugin_id, conn_id) => {
       x.plugin_detail_for = plugin_id
-      (self.ports.dispatch)(comma_core::CoreCmd::AddPluginSourceAccount(plugin_id, conn_id))
+      self.reauthorize_plugin(ws, plugin_id, conn_id, mode="add")
     }
-    comma_app_state::MoreCmd::RepairPluginSourceAccount(plugin_id, conn_id, account_id) => {
+    comma_app_state::MoreCmd::RepairPluginSourceAccount(ws, plugin_id, conn_id, account_id) => {
       x.plugin_detail_for = plugin_id
-      (self.ports.dispatch)(comma_core::CoreCmd::RepairPluginSourceAccount(plugin_id, conn_id, account_id))
+      self.reauthorize_plugin(ws, plugin_id, conn_id, mode="repair", account=account_id)
     }
-    comma_app_state::MoreCmd::PreparePluginSource(plugin_id, toolkit, account) => (self.ports.dispatch)(comma_core::CoreCmd::PreparePluginSource(plugin_id, toolkit, account))
-    comma_app_state::MoreCmd::PreparePluginSourceWithMode(plugin_id, toolkit, account, mode) => (self.ports.dispatch)(comma_core::CoreCmd::PreparePluginSourceWithMode(plugin_id, toolkit, account, mode))
-    comma_app_state::MoreCmd::ConfirmPluginSource(plugin_id) => (self.ports.dispatch)(comma_core::CoreCmd::ConfirmPluginSource(plugin_id))
-    comma_app_state::MoreCmd::CancelPluginSource(plugin_id) => (self.ports.dispatch)(comma_core::CoreCmd::CancelPluginSource(plugin_id))
-    comma_app_state::MoreCmd::RemovePluginSourceAccount(plugin_id, toolkit, account_id) => (self.ports.dispatch)(comma_core::CoreCmd::RemovePluginSourceAccount(plugin_id, toolkit, account_id))
-    comma_app_state::MoreCmd::SubmitPluginCredentials(plugin_id, value) => (self.ports.dispatch)(comma_core::CoreCmd::SubmitPluginCredentials(plugin_id, value))
-    comma_app_state::MoreCmd::ClosePluginCredentials => (self.ports.dispatch)(comma_core::CoreCmd::ClosePluginCredentials)
-    comma_app_state::MoreCmd::CancelPluginInstall(plugin_id) => (self.ports.dispatch)(comma_core::CoreCmd::CancelPluginInstall(plugin_id))
+    comma_app_state::MoreCmd::PreparePluginSource(ws, plugin_id, toolkit, account) => (self.ports.dispatch)(comma_core::CoreCmd::PreparePluginSource(ws, plugin_id, toolkit, account))
+    comma_app_state::MoreCmd::PreparePluginSourceWithMode(ws, plugin_id, toolkit, account, mode) => (self.ports.dispatch)(comma_core::CoreCmd::PreparePluginSourceWithMode(ws, plugin_id, toolkit, account, mode))
+    comma_app_state::MoreCmd::ConfirmPluginSource(ws, plugin_id) => (self.ports.dispatch)(comma_core::CoreCmd::ConfirmPluginSource(ws, plugin_id))
+    comma_app_state::MoreCmd::CancelPluginSource(ws, plugin_id) => (self.ports.dispatch)(comma_core::CoreCmd::CancelPluginSource(ws, plugin_id))
+    comma_app_state::MoreCmd::RemovePluginSourceAccount(ws, plugin_id, toolkit, account_id) => (self.ports.dispatch)(comma_core::CoreCmd::RemovePluginSourceAccount(ws, plugin_id, toolkit, account_id))
+    comma_app_state::MoreCmd::SubmitPluginCredentials(ws, plugin_id, form, value) => (self.ports.dispatch)(comma_core::CoreCmd::SubmitPluginCredentials(ws, plugin_id, form, value))
+    comma_app_state::MoreCmd::ClosePluginCredentials(ws, plugin_id, form) => (self.ports.dispatch)(comma_core::CoreCmd::ClosePluginCredentials(ws, plugin_id, form))
+    comma_app_state::MoreCmd::CheckPluginAuthorization => (self.ports.dispatch)(comma_core::CoreCmd::CheckPluginAuthorization)
+    // (a dialog's: the scan it shows, by its own identity; a row's: its own workspace's)
+    comma_app_state::MoreCmd::CancelPluginInstall(ws, plugin_id, request) => (self.ports.dispatch)(comma_core::CoreCmd::CancelPluginDialog(ws, plugin_id, request))
+    comma_app_state::MoreCmd::CancelPluginInstallIn(ws, plugin_id) => (self.ports.dispatch)(comma_core::CoreCmd::CancelPluginInstall(ws, plugin_id, None))
     // (the catalog and the MCP servers read again: each read once at a time)
     comma_app_state::MoreCmd::ReloadMcp => (self.ports.dispatch)(comma_core::CoreCmd::OpenPlugins)
     comma_app_state::MoreCmd::LoadTaskPreview(task_id) => {
@@ -1008,6 +1016,10 @@ fn Bridge::media_source(self : Bridge, key : String) -> Option[comma_protocol::F
   }
   match comma_app::recipient_avatar_of_key(key) {
     Some((q, r, w)) => return Some(comma_protocol::FileSource::RecipientAvatar(q, r, w))
+    None => ()
+  }
+  match comma_app::collab_avatar_of_key(key) {
+    Some((g, t, u, r)) => return Some(comma_protocol::FileSource::CollaborationAvatar(g, t, u, r))
     None => ()
   }
   // (a Team Workspace's org icon (`comma_app::org_icon_key`): its face in the account menu and on the rail)
@@ -2202,6 +2214,32 @@ fn status_feed(thread : String, ps : Option[comma_protocol::ParticipantStatus]) 
   }
 }
 
+// The shown conversation's sync warning as a toast that stays until its read recovers (ConversationView.tsx
+// `syncWarning`: the active surface's alone; "suspect-empty" `chat_suspect_empty`, "stale" `chat_stale`; its button
+// `chat_retry_sync` reads it again): said again in place when its words change, let go when it ends or another
+// conversation is shown.
+fn Bridge::sync_warning_from_core(self : Bridge) -> Unit {
+  let (thread, conv) = match signals::untracked(fn() { self.model.route.get() }) {
+    comma_app_state::Route::Home => ("home", self.ports.core.home_chat().conversation_id.unwrap_or(""))
+    comma_app_state::Route::Chat(id) | comma_app_state::Route::Tasks(_, _, Some(id)) | comma_app_state::Route::InboxOpen(id) => (id, id)
+    _ => ("", "")
+  }
+  let kind = if conv == "" {
+    ""
+  } else {
+    match self.ports.core.chat_view(conv) {
+      Some(v) => v.sync_warning
+      None => ""
+    }
+  }
+  let seen = if kind == "" { "" } else { thread + "\u{0}" + kind }
+  if seen == self.sync_warning_seen {
+    return
+  }
+  self.sync_warning_seen = seen
+  self.model.chat_sync_warning(thread, kind)
+}
+
 // (what `thread`'s view shows past its messages)
 fn live_of(thread : String, v : comma_core::ChatView) -> comma_app_state::ChatLive {
   comma_app_state::ChatLive::{
@@ -2212,6 +2250,12 @@ fn live_of(thread : String, v : comma_core::ChatView) -> comma_app_state::ChatLi
       None => None
     },
     older: v.has_older && !v.loading_older,
+    reply: match v.reply_wait {
+      comma_core::ReplyWait::NotAwaited => comma_app_state::ReplyWait::NotAwaited
+      comma_core::ReplyWait::Awaited => comma_app_state::ReplyWait::Awaited
+      comma_core::ReplyWait::AwaitedHere => comma_app_state::ReplyWait::AwaitedHere
+      comma_core::ReplyWait::AwaitTimedOut => comma_app_state::ReplyWait::AwaitTimedOut
+    },
   }
 }
 
@@ -3186,8 +3230,8 @@ fn Bridge::plugin_detail_from_core(self : Bridge) -> Unit {
 }
 
 // What an install waits on from the person, wherever it was started (pluginInstall.tsx `PluginNotices`: its scan's code
-// or the credential it asks for), the MCP servers' read, and how each scan that ended went (`scan_failed`,
-// pluginInstall.tsx:146: its title by its step and end, the server's words or why its checks failed).
+// or the credential it asks for), and the MCP servers' read. (How a scan ended is told with the other notices, in
+// order: `Bridge::plugin_attempt_from_core`.)
 fn Bridge::plugin_install_from_core(self : Bridge) -> Unit {
   let x = self.wire
   let core = self.ports.core
@@ -3201,6 +3245,8 @@ fn Bridge::plugin_install_from_core(self : Bridge) -> Unit {
       let setup = i.setup
       let pick = fn(f : (comma_protocol::PluginCredentialSetup) -> String) { match setup { Some(c) => f(c); None => "" } }
       Some(comma_app_state::PluginInstallFeed::{
+        workspace: i.workspace,
+        request: i.request,
         plugin_id: i.plugin,
         name: i.name,
         installed: i.installed,
@@ -3221,24 +3267,27 @@ fn Bridge::plugin_install_from_core(self : Bridge) -> Unit {
   }
   self.fed(comma_app_state::MoreFeed::PluginInstall(feed))
   self.fed(comma_app_state::MoreFeed::McpLoad(core.plugins().mcp_load))
-  for n in core.take_plugin_install_notices() {
-    let words = if n.message != "" {
-      if n.kind.starts_with("scan_member_") { member_sign_in_words(n.message) } else { n.message }
-    } else if n.reason != "" {
-      comma_app::plugin_failure_words(n.reason)
-    } else {
-      ""
-    }
-    let title = match n.kind {
-      "scan_denied" => comma_app::msg("plugins_scan_denied")
-      "scan_expired" => comma_app::msg("plugins_scan_expired")
-      "scan_member_denied" => comma_app::msg("plugins_scan_member_denied")
-      "scan_member_expired" => comma_app::msg("plugins_scan_member_expired")
-      "scan_member_failed" => comma_app::msg("plugins_scan_member_failed")
-      _ => comma_app::msg("plugins_scan_failed")
-    }
-    self.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(title, words, comma_app_state::NoticeTone::NoticeFailed)))
+}
+
+// How a scan that ended without its plugin is said (pluginInstall.tsx:146 `scan_failed`): its title by its step and end,
+// the server's words (a member's sign-in refused, in words that say who fixes it) or why its checks failed.
+fn scan_notice_words(n : comma_core::PluginNotice) -> (String, String) {
+  let words = if n.message != "" {
+    if n.kind.starts_with("scan_member_") { member_sign_in_words(n.message) } else { n.message }
+  } else if n.reason != "" {
+    comma_app::plugin_failure_words(n.reason)
+  } else {
+    ""
   }
+  let title = match n.kind {
+    "scan_denied" => comma_app::msg("plugins_scan_denied")
+    "scan_expired" => comma_app::msg("plugins_scan_expired")
+    "scan_member_denied" => comma_app::msg("plugins_scan_member_denied")
+    "scan_member_expired" => comma_app::msg("plugins_scan_member_expired")
+    "scan_member_failed" => comma_app::msg("plugins_scan_member_failed")
+    _ => comma_app::msg("plugins_scan_failed")
+  }
+  (title, words)
 }
 
 // Why a member's own Feishu or Lark sign-in was refused, by the server's code (pluginInstall.tsx:98
@@ -3552,6 +3601,7 @@ fn Bridge::wire_from_core(self : Bridge) -> Unit {
   self.channels_from_core()
   self.team_from_core()
   self.chat_more_from_core()
+  self.sync_warning_from_core()
   self.plugin_detail_from_core()
   self.plugin_install_from_core()
   self.mcp_from_core()

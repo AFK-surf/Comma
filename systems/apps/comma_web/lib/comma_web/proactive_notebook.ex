@@ -75,10 +75,7 @@ defmodule CommaWeb.ProactiveNotebook do
           automatic: MailInteraction.enabled?(conversation, owner),
           notifications: MailInteraction.notification_budget(conversation, owner, now),
           urgent: MailInteraction.notification_budget(conversation, owner, now, true),
-          matters:
-            MailInteraction.entries(conversation)
-            |> Map.values()
-            |> Enum.filter(&(&1["owner_id"] == owner)),
+          matters: matters(conversation, owner),
           monitors: monitors,
           sources: if(profile, do: Comma.MemberSourceItems.states(profile.id), else: []),
           judged:
@@ -118,6 +115,7 @@ defmodule CommaWeb.ProactiveNotebook do
         |> String.split(~r/\n(?=## )/)
         |> Enum.reject(&(hd(String.split(&1, "\n", parts: 2)) in skipped))
         |> Enum.join("\n")
+        |> strip_briefing()
         |> cut(@context_bytes)
 
       _ ->
@@ -146,6 +144,25 @@ defmodule CommaWeb.ProactiveNotebook do
   end
 
   def strip_open_threads(other), do: other
+
+  @doc """
+  Removes the `Latest briefing` / `最新简报` Routine snapshot section from a
+  rendered notebook string so proactive screening never treats an unpushed
+  Routine snapshot as already delivered to Home.
+  """
+  def strip_briefing(notebook) when is_binary(notebook) and notebook != "" do
+    prefixes = for locale <- ["zh-CN", "en"], do: "## " <> text(locale).briefing
+
+    notebook
+    |> String.split(~r/\n(?=## )/)
+    |> Enum.reject(fn section ->
+      heading = hd(String.split(section, "\n", parts: 2))
+      String.starts_with?(heading, prefixes)
+    end)
+    |> Enum.join("\n")
+  end
+
+  def strip_briefing(other), do: other
 
   defp resolve_home(_workspace, _owner, %{ctx: ctx, home: home})
        when is_map(ctx) and is_binary(home),
@@ -314,6 +331,13 @@ defmodule CommaWeb.ProactiveNotebook do
     else
       _ -> nil
     end
+  end
+
+  @doc "The owner's Home matters the notebook lists."
+  def matters(conversation, owner) do
+    MailInteraction.entries(conversation)
+    |> Map.values()
+    |> Enum.filter(&(&1["owner_id"] == owner))
   end
 
   defp profile(workspace, owner) do
@@ -793,14 +817,14 @@ defmodule CommaWeb.ProactiveNotebook do
       source_waiting: "等待第一次读取",
       judged_off: "当时自动提醒已关闭",
       judged_below:
-        &"判断为#{%{"critical" => "紧急", "high" => "重要", "normal" => "一般", "low" => "低"}[&1] || &1}，留给每日简报",
-      judged_quiet: "不需要你处理，留给每日简报",
+        &"判断为#{%{"critical" => "紧急", "high" => "重要", "normal" => "一般", "low" => "低"}[&1] || &1}，未打扰",
+      judged_quiet: "不需要你处理，未打扰",
       judged_resolved: "来源显示已经解决或你已回复",
       judged_in_briefing: "在最新简报里",
       briefing: "最新简报",
       briefing_handled: "已处理",
       briefing_notified: "已提醒你",
-      judged_invalid: "这次没能判断，留给每日简报",
+      judged_invalid: "这次没能判断，稍后再看",
       judged_duplicate: "和已跟进的事项相同，没有新进展",
       judged_isolated: "模型暂时判断不了这一条，稍后会再试",
       judged_reference: "只是信息或别人的事，不需要你处理",
@@ -811,7 +835,9 @@ defmodule CommaWeb.ProactiveNotebook do
             "notification_budget" => "今天的提醒额度暂满",
             "handoff_budget" => "今天的自动检查额度暂满",
             "budgets" => "今天的提醒额度暂满",
-            "in_meeting" => "正在开会"
+            "in_meeting" => "正在开会",
+            "quiet_hours" => "夜间免打扰",
+            "prep_budget" => "会前简报额度暂满"
           }[&1] || "暂缓"),
       separator: "；",
       colon: "："
@@ -876,14 +902,14 @@ defmodule CommaWeb.ProactiveNotebook do
       source_failed: "the last read failed",
       source_waiting: "waiting for its first read",
       judged_off: "automatic messages were off",
-      judged_below: &"rated #{&1}, left for the daily briefing",
-      judged_quiet: "nothing for you to do, left for the daily briefing",
+      judged_below: &"rated #{&1}, stayed quiet",
+      judged_quiet: "nothing for you to do, stayed quiet",
       judged_resolved: "the source shows it resolved or answered",
       judged_in_briefing: "in the latest briefing",
       briefing: "Latest briefing",
       briefing_handled: "handled",
       briefing_notified: "told you",
-      judged_invalid: "could not be judged this time, left for the daily briefing",
+      judged_invalid: "could not be judged this time, will retry",
       judged_duplicate: "same as a matter Comma already follows, nothing new",
       judged_isolated: "the model could not judge this one yet; Comma tries again later",
       judged_reference: "information or someone else's work, nothing for you to do",
@@ -894,7 +920,9 @@ defmodule CommaWeb.ProactiveNotebook do
             "notification_budget" => "no automatic messages left for now",
             "handoff_budget" => "no automatic checks left for now",
             "budgets" => "no automatic messages left for now",
-            "in_meeting" => "in a meeting"
+            "in_meeting" => "in a meeting",
+            "quiet_hours" => "during quiet hours",
+            "prep_budget" => "pre-meeting brief limit reached"
           }[&1] || "waiting"),
       separator: "; ",
       colon: ": "

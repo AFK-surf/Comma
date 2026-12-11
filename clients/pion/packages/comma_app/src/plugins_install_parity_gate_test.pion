@@ -12,7 +12,7 @@ import "ui"
 import "view"
 
 fn pip_feed(kind : String, name~ : String = "X", label~ : String = "", value~ : String = "", attempt~ : String = "", pending~ : Bool = false, refused~ : String = "", said~ : String = "", url~ : String = "", step~ : String = "", reconnect~ : Bool = false) -> comma_app_state::PluginInstallFeed {
-  comma_app_state::PluginInstallFeed::{ plugin_id: "p1", name, installed: false, kind, label, help_url: "https://help.example/key", value, attempt, pending, refused, said, url, step, reconnect }
+  comma_app_state::PluginInstallFeed::{ workspace: "", request: 0, plugin_id: "p1", name, installed: false, kind, label, help_url: "https://help.example/key", value, attempt, pending, refused, said, url, step, reconnect }
 }
 
 fn pip_install(m : comma_app_state::AppModel, f : Option[comma_app_state::PluginInstallFeed]) -> Unit {
@@ -43,7 +43,7 @@ test "plugins install: an API key asked over the catalog, Connect waiting for a 
   t.run_for(100.0)
   t.click(view::Role::Button, label=connect)
   t.run_for(100.0)
-  debug_assert(asked_more(fx, comma_app_state::MoreCmd::SubmitPluginCredentials("p1", "abc")), "sent")
+  debug_assert(asked_more(fx, comma_app_state::MoreCmd::SubmitPluginCredentials("", "p1", 0, "abc")), "sent")
   pip_install(m, Some(pip_feed("credentials", label="API key", refused="credential_rejected")))
   t.run_for(200.0)
   debug_assert(t.query(view::Role::Alert, label=msg("plugins_credentials_rejected")) is Some(_) && pip_dialog(t, title), "refused in the form")
@@ -66,7 +66,7 @@ test "plugins install: still.fail's connect line read-only beside Copy; Copy put
   debug_assert(t.query(view::Role::Button, label=msg("common_copied")) is Some(_), "Copied")
   t.click(view::Role::Button, label=msg("plugins_show_done"))
   t.run_for(200.0)
-  debug_assert(asked_more(fx, comma_app_state::MoreCmd::ClosePluginCredentials), "Done lets it go (the core reads its stations)")
+  debug_assert(asked_more(fx, comma_app_state::MoreCmd::ClosePluginCredentials("", "p1", 0)), "Done lets it go (the core reads its stations)")
   t.dispose()
 }
 
@@ -83,7 +83,7 @@ test "plugins install: Colab's two steps, Sign in with Google opens its page, th
   t.run_for(100.0)
   t.click(view::Role::Button, label=msg("plugins_credentials_connect"))
   t.run_for(100.0)
-  debug_assert(asked_more(fx, comma_app_state::MoreCmd::SubmitPluginCredentials("p1", "4/xyz")), "sent")
+  debug_assert(asked_more(fx, comma_app_state::MoreCmd::SubmitPluginCredentials("", "p1", 0, "4/xyz")), "sent")
   pip_install(m, Some(pip_feed("oauth_code", name="Google Colab", label="Authorization code", attempt="a2", said="That code did not work")))
   t.run_for(300.0)
   debug_assert(t.get(view::Role::TextField, label="Authorization code").value == "", "the field emptied for the new attempt")
@@ -103,7 +103,7 @@ test "plugins install: Colab's reconnect says Reconnect {name}, its own words an
   t.run_for(100.0)
   t.click(view::Role::Button, label=msg("plugins_oauth_code_reconnect"))
   t.run_for(100.0)
-  debug_assert(asked_more(fx, comma_app_state::MoreCmd::SubmitPluginCredentials("p1", "4/xyz")), "sent")
+  debug_assert(asked_more(fx, comma_app_state::MoreCmd::SubmitPluginCredentials("", "p1", 0, "4/xyz")), "sent")
   pip_install(m, Some(pip_feed("oauth_code", name="Google Colab", label="Authorization code", attempt="r1", reconnect=true, pending=true)))
   t.run_for(100.0)
   debug_assert(shows(t, msg("plugins_oauth_code_reconnecting")), "Reconnecting… while it is sent")
@@ -144,7 +144,7 @@ test "plugins install: a scan's code 320 px on white, Open and Copy link; the me
   debug_assert(pip_dialog(t, msg("plugins_scan_member_title", args=[("name", "Feishu")])), "the member's own sign-in")
   t.click(view::Role::Button, label=msg("plugins_scan_member_later"))
   t.run_for(300.0)
-  debug_assert(asked_more(fx, comma_app_state::MoreCmd::CancelPluginInstall("p1")), "Later ends the scan")
+  debug_assert(asked_more(fx, comma_app_state::MoreCmd::CancelPluginInstall("", "p1", 0)), "Later ends the scan")
   t.dispose()
 }
 
@@ -232,5 +232,71 @@ test "plugins catalog: Integrations in the reader's words; a search by descripti
   t.click(view::Role::Tab, label=msg("plugins_skills"))
   t.run_for(300.0)
   debug_assert(m.plugin_query.get() == "" && t.get(view::Role::TextField, label=msg("plugins_skills_search")).value == "", "the Skills tab's own, empty search")
+  t.dispose()
+}
+
+test "plugins install: the window come back to the front checks the sign-in an install waits on, once each time" {
+  // (PluginNotices' `focus` listener, pluginInstall.tsx:345-350: `plugin.authorization.check`, on any page)
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let fx = effects_of(m)
+  let t = page(m)
+  t.run_for(200.0)
+  let checks = fn() { count_fx(fx, comma_app_state::Effect::More(comma_app_state::MoreCmd::CheckPluginAuthorization)) }
+  debug_assert(checks() == 0, "none at the start")
+  t.app_state(true, false)
+  t.run_for(100.0)
+  debug_assert(checks() == 0, "none going to the back")
+  t.app_state(true, true)
+  t.run_for(100.0)
+  debug_assert(checks() == 1, "one back in front: \{checks()}")
+  t.app_state(true, false)
+  t.app_state(true, true)
+  t.run_for(100.0)
+  debug_assert(checks() == 2, "one each time: \{checks()}")
+  t.dispose()
+}
+
+test "plugins install: a credential form shown in another's place starts empty; what was typed for the first is never sent for it" {
+  // (PluginCredentialsDialog keyed by its form, pluginInstall.tsx:356)
+  let (m, fx, t) = pip_page()
+  pip_install(m, Some(pip_feed("credentials", label="First form")))
+  t.run_for(400.0)
+  t.act(view::Role::TextField, view::Action::SetText("dummy-value"), label="First form")
+  t.run_for(100.0)
+  pip_install(m, Some(comma_app_state::PluginInstallFeed::{ ..pip_feed("credentials", label="Replacement form", attempt="next"), request: 2 }))
+  t.run_for(400.0)
+  t.click(view::Role::Button, label=msg("plugins_credentials_connect"))
+  t.run_for(100.0)
+  for e in fx {
+    match e {
+      comma_app_state::Effect::More(comma_app_state::MoreCmd::SubmitPluginCredentials(_, _, _, v)) => debug_assert(v != "dummy-value", "the first form's words sent for the second")
+      _ => ()
+    }
+  }
+  t.dispose()
+}
+
+test "plugins install: a credential form in another's place asks for its own credential by name; the same form refused keeps what was typed" {
+  // (PluginCredentialsDialog keyed by its form, pluginInstall.tsx:356: a new form is a new dialog, its field named anew)
+  let (m, fx, t) = pip_page()
+  let first = comma_app_state::PluginInstallFeed::{ ..pip_feed("credentials", label="First key"), workspace: "w", request: 1 }
+  let second = comma_app_state::PluginInstallFeed::{ ..first, label: "Second key", request: 2 }
+  pip_install(m, Some(first))
+  t.run_for(400.0)
+  t.act(view::Role::TextField, view::Action::SetText("first-value"), label="First key")
+  t.run_for(100.0)
+  pip_install(m, Some(comma_app_state::PluginInstallFeed::{ ..first, refused: "credential_rejected" }))
+  t.run_for(200.0)
+  let connect = msg("plugins_credentials_connect")
+  debug_assert(!t.get(view::Role::Button, label=connect).disabled, "the same form keeps what was typed")
+  pip_install(m, Some(second))
+  t.run_for(400.0)
+  debug_assert(t.get(view::Role::Button, label=connect).disabled, "another form starts empty")
+  debug_assert(t.query(view::Role::TextField, label="Second key") is Some(_), "its field is named for its credential")
+  t.act(view::Role::TextField, view::Action::SetText("second-value"), label="Second key")
+  t.run_for(100.0)
+  t.click(view::Role::Button, label=connect)
+  t.run_for(100.0)
+  debug_assert(asked_more(fx, comma_app_state::MoreCmd::SubmitPluginCredentials("w", "p1", 2, "second-value")), "its own words sent for it alone")
   t.dispose()
 }

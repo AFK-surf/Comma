@@ -7,7 +7,6 @@ defmodule SalixSignal.Account.AccountTest do
   use SystemsClock.Case, async: true
 
   alias SalixSignal.Account.{
-    Attributes,
     PreKeyService,
     Registration,
     Transport,

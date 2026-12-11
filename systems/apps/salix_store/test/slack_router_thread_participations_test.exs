@@ -15,7 +15,7 @@ defmodule SalixStore.SlackRouterThreadParticipationsTest do
   )
 
   setup do
-    Repo.query!("TRUNCATE slack_router_thread_participations")
+    Repo.query!("DELETE FROM slack_router_thread_participations")
     :ok
   end
 

@@ -1,0 +1,952 @@
+// Quick Chat on Windows as the native QuickChatHost drew it (clients/apps/electron/native/windows/QuickChatHost:
+// transcript.rs, transcript_fit.rs, controls.rs, editor.rs, main.rs): no card. The words stand straight over the screen
+// in a box above the taskbar, white with a dark halo, as large as fits; two round buttons under them; a tip above them.
+// Sending, each line rises with the wave and fades, lowest first. Sizes are DIPs, as the host's; the panel window holds
+// the words' box, the tip above it and the buttons below it, its bottom-left the origin of what is placed here.
+
+import "comma_app_state"
+import "comma_ui"
+import "dmath"
+import "paint"
+import "signals"
+import "text"
+import "ui"
+import "view"
+
+// --- The host's numbers ----------------------------------------------------------------------------------------------
+
+///|
+/// Room left and right of the words for their halo (`transcript.rs` HALO_SIGMA 8, three sigmas).
+pub let QC_WORDS_PAD : Double = 24.0
+
+///|
+/// Room above the tallest words for the tip (11 DIPs, its line, its halo) 8 DIPs over them (`main.rs:1568-1576`).
+pub let QC_WORDS_ABOVE : Double = 48.0
+
+///|
+/// From the words' bottom to the window's: the buttons' middle 28 DIPs under it (`main.rs:741-756`: the words 58 over
+/// the taskbar, the buttons 30), their radius 16, and 8 more.
+pub let QC_WORDS_BELOW : Double = 52.0
+
+let qcw_largest : Double = 24.0
+
+let qcw_smallest : Double = 15.0
+
+// (a line as high as 1.3 of its size, rounded: transcript.rs line_height)
+fn qcw_line(size : Double) -> Double {
+  (size * 1.3).round()
+}
+
+///|
+/// The box holds three lines at the largest size (93).
+pub let QC_WORDS_BOX : Double = 93.0
+
+///|
+/// Seven lines at the smallest size (140): taller, the words scroll.
+pub let QC_WORDS_TALLEST : Double = 140.0
+
+let qcw_catch_up : Int = 6
+
+let qcw_fade_height : Double = 28.0
+
+let qcw_fade_ramp : Double = 6.0
+
+let qcw_band : Double = 72.0
+
+let qcw_shimmer_s : Double = 2.0
+
+let qcw_cancel_s : Double = 0.15
+
+let qcw_tempo : Double = 2.2
+
+// (CSS's text-shadow: 0 0 16px rgb(0 0 0 / 0.6): a sigma of 8)
+let qcw_halo : (Double, Int64) = (8.0, 0x00000099L)
+
+// (white 0.96 and 0.5)
+let qcw_words_ink : Int64 = 0xFFFFFFF5L
+
+let qcw_hint_ink : Int64 = 0xFFFFFF80L
+
+let qcw_tip_size : Double = 11.0
+
+let qcw_tip_ink : Int64 = 0xFFFFFF99L
+
+let qcw_tip_halo : (Double, Int64) = (4.0, 0x00000099L)
+
+let qcw_tip_show_s : Double = 0.32
+
+let qcw_tip_hide_s : Double = 0.12
+
+///|
+/// The tip that says how to go on shows this long after the words open for editing (`main.rs:105`).
+pub let QC_RESUME_TIP_S : Double = 0.5
+
+let qcw_button : Double = 32.0
+
+let qcw_button_gap : Double = 12.0
+
+let qcw_icon : Double = 13.0
+
+let qcw_stroke : Double = 1.9
+
+let qcw_button_s : Double = 0.12
+
+// (a voice level over this is a voice: the dictation's meter reads silence as 0)
+let qcw_heard_level : Double = 0.05
+
+fn qcw_min(a : Double, b : Double) -> Double {
+  if a < b { a } else { b }
+}
+
+fn qcw_max(a : Double, b : Double) -> Double {
+  if a > b { a } else { b }
+}
+
+fn qcw_imin(a : Int, b : Int) -> Int {
+  if a < b { a } else { b }
+}
+
+fn qcw_imax(a : Int, b : Int) -> Int {
+  if a > b { a } else { b }
+}
+
+// --- Where it goes ---------------------------------------------------------------------------------------------------
+
+///|
+/// The words' width on a display `w` × `h` DIPs, as the host's rule: its stage min(w, 500, (h − 2) × 0.38) less 60,
+/// within 360 … 480 and 40 short of the display (`main.rs:741-747`; the overlay two DIPs short of the display's top).
+pub fn quick_chat_words_width(w : Double, h : Double) -> Double {
+  let stage = qcw_min(qcw_min(w, 500.0), (h - 2.0) * 0.38)
+  qcw_min(qcw_min(qcw_max(stage - 60.0, 360.0), 480.0), w - 40.0).round()
+}
+
+///|
+/// How far the words rise as they are sent: 0.3 of the overlay's height (`main.rs:756`).
+pub fn quick_chat_words_rise(full_h : Double) -> Double {
+  ((full_h - 2.0) * 0.3).round()
+}
+
+///|
+/// The panel window's frame `(x, y, w, h)` on a display `full` whose work area is `work`: the words centred, their
+/// bottom 58 DIPs over the taskbar (the taskbar the display's bottom less the work area's), with the room
+/// `QC_WORDS_ABOVE` over their tallest and `QC_WORDS_BELOW` under them, `QC_WORDS_PAD` at each side.
+pub fn quick_chat_words_rect(full : (Double, Double, Double, Double), work : (Double, Double, Double, Double)) -> (Double, Double, Double, Double) {
+  let (fx, fy, fw, fh) = full
+  let taskbar = qcw_max(fy + fh - (work.1 + work.3), 0.0).round()
+  let tw = quick_chat_words_width(fw, fh)
+  let left = ((fw - tw) / 2.0).round()
+  let bottom = fy + fh - taskbar - 58.0
+  let h = QC_WORDS_ABOVE + QC_WORDS_TALLEST + QC_WORDS_BELOW
+  (fx + left - QC_WORDS_PAD, bottom - QC_WORDS_TALLEST - QC_WORDS_ABOVE, tw + 2.0 * QC_WORDS_PAD, h)
+}
+
+// --- How the words are set -------------------------------------------------------------------------------------------
+
+// (Inter at 500, centred, wrapped, as `text.rs` Ink::format)
+fn qcw_look(size : Double) -> view::WordsLook {
+  view::WordsLook::{
+    size,
+    weight: 500,
+    line: qcw_line(size),
+    wrap: true,
+    tracking: view::Spacing::Ems(0.0),
+    balance: false,
+    max_lines: 0,
+    tabular: None,
+    diagonal_fractions: false,
+  }
+}
+
+fn qcw_height(words : String, size : Double, width : Double) -> Double {
+  if words == "" {
+    return 0.0
+  }
+  ui::host_words_measure(words, qcw_look(size), width, 1.0).1
+}
+
+///|
+/// The size `words` are set at `width` wide and how tall they are then (`transcript_fit.rs` fit_transcript): the
+/// largest, in half-DIP steps from 15 to 24, no taller than the box; at 15 taller still.
+pub fn quick_chat_words_fit(words : String, width : Double) -> (Double, Double) {
+  let at = fn(size : Double) { qcw_height(words, size, width) }
+  let largest = at(qcw_largest)
+  if largest <= QC_WORDS_BOX {
+    return (qcw_largest, largest)
+  }
+  let smallest = at(qcw_smallest)
+  if smallest > QC_WORDS_BOX {
+    return (qcw_smallest, smallest)
+  }
+  let mut low = 0
+  let mut high = ((qcw_largest - qcw_smallest) / 0.5).ceil().to_int()
+  while high - low > 1 {
+    let middle = (low + high) / 2
+    if at(qcw_smallest + middle.to_double() * 0.5) <= QC_WORDS_BOX {
+      low = middle
+    } else {
+      high = middle
+    }
+  }
+  let size = qcw_smallest + low.to_double() * 0.5
+  (size, at(size))
+}
+
+///|
+/// Where words `h` tall stand, scrolled `back` from their last line: how far their bottom is above the box's
+/// (`transcript.rs` content_span): in the middle of the box while they fit it, on its bottom while they reach above
+/// it, their last line on it once they are taller than `QC_WORDS_TALLEST`, `back` lower.
+pub fn quick_chat_words_bottom(h : Double, back : Double) -> Double {
+  if h > QC_WORDS_TALLEST {
+    -back
+  } else if h > QC_WORDS_BOX {
+    0.0
+  } else {
+    (QC_WORDS_BOX - h) / 2.0
+  }
+}
+
+///|
+/// How many characters (UTF-16 units) show a frame after `shown` of `total` did (`transcript.rs` tick): a sixth of
+/// those waiting, rounded up, at least one; never half a pair.
+pub fn quick_chat_words_reveal(words : String, shown : Int, total : Int) -> Int {
+  let waiting = total - shown
+  if waiting <= 0 {
+    return total
+  }
+  let mut next = shown + qcw_imax((waiting + qcw_catch_up - 1) / qcw_catch_up, 1)
+  if next > total {
+    next = total
+  }
+  if next < total && next > 0 {
+    let u = words.code_unit_at(next - 1)
+    if u >= 0xD800 && u <= 0xDBFF {
+      next = next + 1
+    }
+  }
+  next
+}
+
+///|
+/// `words` in lines `width` wide at `size`, as they wrap: each line as long as fits, broken after a space or beside a
+/// CJK character, a word longer than a line broken where it no longer fits.
+pub fn quick_chat_words_lines(words : String, size : Double, width : Double) -> Array[String] {
+  let out : Array[String] = []
+  let look = qcw_look(size)
+  let fits = fn(s : String) { ui::host_words_measure(s, look, -1.0, 1.0).0 <= width + 0.5 }
+  let wide = fn(u : Int) { u >= 0x2E80 }
+  for para in words.split("\n") {
+    let p = para.to_string()
+    if p == "" {
+      out.push("")
+      continue
+    }
+    let mut from = 0
+    while from < p.length() {
+      let mut end = from + 1
+      let mut last_break = -1
+      while end <= p.length() {
+        if !fits(p.slice(from, end).to_string()) {
+          break
+        }
+        if end == p.length() {
+          break
+        }
+        let u = p.code_unit_at(end - 1)
+        let n = p.code_unit_at(end)
+        if u == 32 || wide(u) || wide(n) {
+          last_break = end
+        }
+        end = end + 1
+      }
+      if end > p.length() || (end == p.length() && fits(p.slice(from, end).to_string())) {
+        out.push(p.slice(from, p.length()).to_string())
+        break
+      }
+      let cut = if last_break > from { last_break } else { qcw_imax(end - 1, from + 1) }
+      out.push(p.slice(from, cut).to_string().trim().to_string())
+      from = cut
+      while from < p.length() && p.code_unit_at(from) == 32 {
+        from = from + 1
+      }
+    }
+  }
+  out
+}
+
+// --- Curves ----------------------------------------------------------------------------------------------------------
+
+///|
+/// The page's spring (mass 2, stiffness 300, damping 50) at `speed`, `elapsed` seconds after it began, 0 … 1; settled
+/// once its own time reaches 0.8 (`motion.rs` spring).
+pub fn quick_chat_words_spring(elapsed : Double, speed : Double) -> Double {
+  if elapsed <= 0.0 {
+    return 0.0
+  }
+  let local = elapsed * 0.7 * speed
+  if local >= 0.8 {
+    return 1.0
+  }
+  1.0 - 3.0 * dmath::exp(-10.0 * local) + 2.0 * dmath::exp(-15.0 * local)
+}
+
+// (CSS's cubic-bezier(0.23, 1, 0.32, 1) `elapsed` into `duration`: motion.rs settle)
+fn qcw_settle(elapsed : Double, duration : Double) -> Double {
+  let t = qcw_min(qcw_max(elapsed / duration, 0.0), 1.0)
+  let curve = fn(a : Double, b : Double, s : Double) {
+    3.0 * a * s * (1.0 - s) * (1.0 - s) + 3.0 * b * s * s * (1.0 - s) + s * s * s
+  }
+  let mut low = 0.0
+  let mut high = 1.0
+  for _i in 0..<30 {
+    let middle = (low + high) / 2.0
+    if curve(0.23, 0.32, middle) < t {
+      low = middle
+    } else {
+      high = middle
+    }
+  }
+  curve(1.0, 1.0, (low + high) / 2.0)
+}
+
+// --- What shows ------------------------------------------------------------------------------------------------------
+
+// (a line of a send as it left: its words, its place counted from the top, how opaque it was in the fades)
+#derive(Eq)
+struct QcwLeaving {
+  lines : Array[String]
+  size : Double
+  bottom : Double
+  opacity : Array[Double]
+}
+
+///|
+/// The words, the hint, the tip, the two buttons and the editor of Quick Chat on Windows over `stage` (the panel
+/// window, all of it). `field` is the panel's editor, `submit` sends what it holds, `edited` follows a key typed;
+/// `rise` how far the words rise as they go.
+pub fn quick_chat_words_layer(
+  stage : view::View,
+  model : comma_app_state::AppModel,
+  field : ui::Field,
+  field_view : signals::Ref[Option[view::View]],
+  submit : () -> Unit,
+  can_send : () -> Bool,
+  edited : () -> Unit,
+  rise : () -> Double,
+  resume_hint : () -> String,
+) -> () -> Unit {
+  // (the tree's own clock: the same in the app, a test's run and an offscreen picture)
+  let clock = signals::signal(0.0)
+  let now_s = fn() { stage.logic_at() / 1000.0 }
+  let pumping = signals::ref_new(false)
+  let st_now = fn() { model.quick_chat.state.get() }
+  let open_now = fn(st : comma_app_state::QuickChatState) {
+    st.phase != comma_app_state::QuickChatOverlayPhase::QcClosed
+  }
+  // (the words' width: the window's less its sides)
+  let width = fn() {
+    let (w, _) = stage.laid_size_told().unwrap_or((0.0, 0.0))
+    qcw_max(w - 2.0 * QC_WORDS_PAD, 1.0)
+  }
+
+  // The words as shown: how many of their characters, their size, height, scroll; the hint's band; the leaving.
+  let shown = signals::signal(0)
+  let shown_of = signals::ref_new("")
+  let scroll_back = signals::signal(0.0)
+  let overflow_was = signals::ref_new(0.0)
+  let shimmer_since = signals::ref_new(0.0)
+  // (a send's leaving, told when it starts or ends, never compared by its lines)
+  let leaving : signals::Signal[Option[(Double, QcwLeaving)]] = signals::signal(None, same=fn(a, b) {
+    match (a, b) {
+      (None, None) => true
+      (Some((x, _)), Some((y, _))) => x == y
+      _ => false
+    }
+  })
+  let cancel_since : signals::Signal[Option[Double]] = signals::signal(None)
+  let leaving_crid = signals::ref_new("")
+  let editing_since : signals::Ref[Double] = signals::ref_new(-1.0)
+  // (measured once for each words and width, however many read it)
+  let fit_of = signals::ref_new(("", -1.0))
+  let fit_was = signals::ref_new((qcw_largest, 0.0))
+  let fit_for = fn(words : String, w : Double) -> (Double, Double) {
+    if fit_of.v.0 != words || fit_of.v.1 != w {
+      fit_of.v = (words, w)
+      fit_was.v = quick_chat_words_fit(words, w)
+    }
+    fit_was.v
+  }
+  let fit = fn() {
+    let st = st_now()
+    fit_for(st.text, width())
+  }
+  // A voice heard in this listening, though its words may still be on their way: the words as said can be sent then
+  // (main.rs:887-890, Listening::heard).
+  let heard = signals::signal(false)
+  let sendable = fn() {
+    can_send() || heard.get() && st_now().phase == comma_app_state::QuickChatOverlayPhase::QcListening
+  }
+  let send = fn() {
+    if signals::untracked(sendable) {
+      submit()
+    }
+  }
+
+  let step : signals::Ref[() -> Unit] = signals::ref_new(fn() { () })
+  step.v = fn() {
+    if !stage.alive() {
+      pumping.v = false
+      return
+    }
+    let st = signals::untracked(st_now)
+    if !open_now(st) {
+      pumping.v = false
+      return
+    }
+    clock.set(now_s())
+    let total = st.text.length()
+    let s = shown.untracked()
+    if s != total {
+      shown.set(quick_chat_words_reveal(st.text, s, total))
+    }
+    let _ = ui::after(stage, 16.0, fn() { (step.v)() }, later=true)
+  }
+  let pump = fn() {
+    if !pumping.v {
+      pumping.v = true
+      let _ = ui::after(stage, 16.0, fn() { (step.v)() }, later=true)
+    }
+  }
+
+  stage.reacts(st_now, fn(st : comma_app_state::QuickChatState) {
+    let t = now_s()
+    clock.set(t)
+    // The words changed: the ones shown stay shown, the rest come in over the next frames; a draft brought back, or
+    // the words as the editor left them, at once.
+    if st.text != shown_of.v {
+      let restored = st.phase == comma_app_state::QuickChatOverlayPhase::QcEditing || shown_of.v == "" && st.text != "" && st.phase != comma_app_state::QuickChatOverlayPhase::QcListening
+      shown_of.v = st.text
+      if restored {
+        shown.set(st.text.length())
+      } else if shown.untracked() > st.text.length() {
+        shown.set(st.text.length())
+      }
+      // (grown at the bottom, scrolled back: it keeps the lines being read where they are: TranscriptScroll)
+      let (_, h) = fit_for(st.text, width())
+      let over = qcw_max(h - QC_WORDS_TALLEST, 0.0)
+      let back = scroll_back.untracked()
+      if back > 0.0 {
+        scroll_back.set(qcw_min(qcw_max(back + over - overflow_was.v, 0.0), over))
+      }
+      overflow_was.v = over
+    }
+    if st.phase == comma_app_state::QuickChatOverlayPhase::QcListening && st.voice_level > qcw_heard_level && !heard.untracked() {
+      heard.set(true)
+    }
+    if st.phase != comma_app_state::QuickChatOverlayPhase::QcListening && heard.untracked() {
+      heard.set(false)
+    }
+    if st.text == "" {
+      shimmer_since.v = if shimmer_since.v > 0.0 { shimmer_since.v } else { t }
+    }
+    match st.phase {
+      comma_app_state::QuickChatOverlayPhase::QcLeaving(true) =>
+        if leaving.untracked() is None {
+          leaving_crid.v = st.active_request_id
+          let (size, h) = fit_for(st.text, width())
+          let words = if st.text.trim() == "" { "…" } else { st.text }
+          let lines = quick_chat_words_lines(words, size, width())
+          let line = qcw_line(size)
+          let over = qcw_max(h - QC_WORDS_TALLEST, 0.0)
+          let back = scroll_back.untracked()
+          let bottom = quick_chat_words_bottom(h, back)
+          let opacity : Array[Double] = []
+          let n = lines.length()
+          for i, l in lines {
+            let mut o = if l.trim() == "" { 0.0 } else { 1.0 }
+            if over > 0.0 && o > 0.0 {
+              // (up from the box's bottom, as the fades are measured)
+              let up = bottom + (n - 1 - i).to_double() * line
+              let covered = fn(inset : Double) { qcw_min(qcw_max(1.0 - inset / qcw_fade_height, 0.0), 1.0) }
+              let below = 1.0 - qcw_min(back / qcw_fade_ramp, 1.0) * covered(up)
+              let above = 1.0 - qcw_min((over - back) / qcw_fade_ramp, 1.0) * covered(QC_WORDS_TALLEST - up - line)
+              o = qcw_min(below, above)
+            }
+            opacity.push(o)
+          }
+          leaving.set(Some((t, QcwLeaving::{ lines, size, bottom, opacity })))
+        }
+      comma_app_state::QuickChatOverlayPhase::QcLeaving(false) =>
+        if cancel_since.untracked() is None {
+          cancel_since.set(Some(t))
+        }
+      comma_app_state::QuickChatOverlayPhase::QcClosed => {
+        leaving.set(None)
+        cancel_since.set(None)
+        scroll_back.set(0.0)
+        shimmer_since.v = 0.0
+        editing_since.v = -1.0
+      }
+      _ => {
+        if leaving.untracked() is Some(_) || cancel_since.untracked() is Some(_) {
+          // (summoned again as it left: it starts over)
+          leaving.set(None)
+          cancel_since.set(None)
+          shown.set(st.text.length())
+        }
+        if st.phase == comma_app_state::QuickChatOverlayPhase::QcEditing {
+          if editing_since.v < 0.0 {
+            editing_since.v = t
+          }
+        } else {
+          editing_since.v = -1.0
+        }
+      }
+    }
+    if open_now(st) {
+      pump()
+    }
+  })
+
+  let phase = fn() { st_now().phase }
+  let editing = fn() { phase() == comma_app_state::QuickChatOverlayPhase::QcEditing }
+  let gone = fn() { leaving.get() is Some(_) || cancel_since.get() is Some(_) }
+  // (the close's fade: the words and the hint go together)
+  let fading = fn() {
+    match cancel_since.get() {
+      Some(at) => 1.0 - qcw_settle(clock.get() - at, qcw_cancel_s)
+      None => 1.0
+    }
+  }
+  // A failed send while its words still leave: the message stands in the box in their place (main.rs:1159-1162).
+  let failed_here = fn() {
+    let st = st_now()
+    match st.phase {
+      comma_app_state::QuickChatOverlayPhase::QcLeaving(true) =>
+        st.error_banner != "" && leaving_crid.v != "" && st.restored_from_id == leaving_crid.v
+      _ => false
+    }
+  }
+  // What stands in the box while there are no words: waiting, a microphone that failed, or the failed send.
+  let hint = fn() -> (String, Int64, Bool) {
+    let st = st_now()
+    if failed_here() {
+      return (msg("quick_chat_send_failed_windows"), qcw_words_ink, false)
+    }
+    match st.mic_status {
+      comma_app_state::QuickChatMicStatus::QcMicDenied => (msg("quick_chat_microphone_denied_windows"), qcw_hint_ink, false)
+      comma_app_state::QuickChatMicStatus::QcMicUnavailable => (msg("quick_chat_speech_unavailable"), qcw_hint_ink, false)
+      _ => (msg("quick_chat_listening"), qcw_hint_ink, true)
+    }
+  }
+  let hint_shows = fn() {
+    let st = st_now()
+    failed_here() || (st.text == "" && !editing() && leaving.get() is None)
+  }
+  let words_show = fn() {
+    let st = st_now()
+    st.text != "" && !editing() && leaving.get() is None
+  }
+
+  let _ = stage.box(fn(area : view::View) -> Unit {
+    let _ = area.over(view::Live::Is(true)).points(view::Live::Is(false))
+
+    // The box: words (scrolled, faded at an edge with more beyond), the hint, the leaving lines.
+    let _ = area.box(fn(box : view::View) -> Unit {
+      let _ = box
+      .over(view::Live::Is(true), edges=(Some(QC_WORDS_PAD), None, Some(QC_WORDS_PAD), Some(QC_WORDS_BELOW)))
+      .height(view::Live::Is(Some(QC_WORDS_TALLEST)))
+      .points(view::Live::Is(false))
+
+      // The words, as the whole text puts them, the ones not shown yet clear; cut at the tallest, faded where more lies.
+      box.show(words_show, fn(clip : view::View) -> Unit {
+        let over = fn() { qcw_max(fit().1 - QC_WORDS_TALLEST, 0.0) }
+        let _ = clip
+        .over(view::Live::Is(true))
+        .clips(view::Live::Is(true))
+        .alpha(view::Live::By(fading))
+        .fades(view::Live::By(fn() {
+          let o = over()
+          let back = scroll_back.get()
+          (0.0, if o - back > 0.0 { qcw_fade_height } else { 0.0 }, 0.0, if back > 0.0 { qcw_fade_height } else { 0.0 })
+        }))
+        .on_wheel_moves(fn(w : view::Wheel) -> Bool {
+          let o = over()
+          if o <= 0.0 {
+            return false
+          }
+          let line = qcw_line(fit().0)
+          let notches = if w.dy > 0.0 { 1.0 } else if w.dy < 0.0 { -1.0 } else { 0.0 }
+          scroll_back.set(qcw_min(qcw_max(scroll_back.untracked() + notches * line, 0.0), o))
+          true
+        })
+        let _ = clip.box(fn(words : view::View) -> Unit {
+          let _ = words
+          .over(view::Live::Is(true), edges=(Some(0.0), None, Some(0.0), Some(0.0)))
+          .offset(view::Live::By(fn() {
+            let (_, h) = fit()
+            (0.0, -quick_chat_words_bottom(h, scroll_back.get()))
+          }))
+          .words_runs(
+            view::Live::By(fn() {
+              let st = st_now()
+              let n = qcw_imin(shown.get(), st.text.length())
+              let runs : Array[text::Run] = []
+              if n > 0 {
+                runs.push(text::span(st.text.slice(0, n).to_string(), color=qcw_words_ink))
+              }
+              if n < st.text.length() {
+                runs.push(text::span(st.text.slice(n, st.text.length()).to_string(), color=0xFFFFFF00L))
+              }
+              runs
+            }),
+            ink=qcw_words_ink,
+            look=qcw_look(qcw_largest),
+          )
+          .words_look(view::Live::By(fn() { qcw_look(fit().0) }))
+          .words_centered(view::Live::Is(true))
+          .words_halo(view::Live::Is(qcw_halo))
+        })
+      })
+
+      // The hint in the middle of the box (24 DIPs, white 0.5 with the halo; a message as bright as words), and the
+      // band of light across it while Quick Chat waits for words.
+      box.show(hint_shows, fn(hb : view::View) -> Unit {
+        let _ = hb
+        .over(view::Live::Is(true), edges=(Some(0.0), None, Some(0.0), Some(0.0)))
+        .height(view::Live::Is(Some(QC_WORDS_BOX)))
+        .lies_along(view::Live::Is(view::Lies::Middle))
+        .alpha(view::Live::By(fading))
+        let _ = hb.box(fn(h : view::View) -> Unit {
+          let _ = h
+          .words(view::Live::By(fn() { hint().0 }), look=qcw_look(qcw_largest))
+          .ink(view::Live::By(fn() { hint().1 }))
+          .words_centered(view::Live::Is(true))
+          .words_halo(view::Live::Is(qcw_halo))
+        })
+        hb.show(fn() { hint().2 && !ui::reduced_motion() }, fn(band : view::View) -> Unit {
+          // (a lighter copy of the hint without its halo that the band shows through: from before its ink to past it
+          // in 1.4 s, then at rest 0.6 s)
+          let span = fn() {
+            let w = width()
+            let ink_w = ui::host_words_measure(hint().0, qcw_look(qcw_largest), w, 1.0).0
+            let left = (w - ink_w) / 2.0
+            let ph = qcw_min(((clock.get() - shimmer_since.v) % qcw_shimmer_s) / qcw_shimmer_s / 0.7, 1.0)
+            let from = left - qcw_band
+            let to = left + ink_w
+            from + (to - from) * ph
+          }
+          let _ = band
+          .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, Some(0.0)))
+          .width(view::Live::Is(Some(qcw_band)))
+          .offset(view::Live::By(fn() { (span(), 0.0) }))
+          .clips(view::Live::Is(true))
+          .fades(view::Live::Is((qcw_band / 2.0, 0.0, qcw_band / 2.0, 0.0)))
+          .lies_along(view::Live::Is(view::Lies::Middle))
+          let _ = band.box(fn(copy : view::View) -> Unit {
+            let _ = copy
+            .width(view::Live::By(fn() { Some(width()) }))
+            .offset(view::Live::By(fn() { (-span(), 0.0) }))
+            .words(view::Live::By(fn() { hint().0 }), look=qcw_look(qcw_largest))
+            .ink(view::Live::By(fn() { (0xFFFFFF00L) | (0.8 * 255.0 * fading()).round().to_int64() }))
+            .words_centered(view::Live::Is(true))
+          })
+        })
+      })
+
+      // Sending: each line, lowest first, rises with the wave and fades; all of it blurs as it goes (transcript.rs
+      // draw_send). The window is drawn taller while they leave (`rise` above its top), so they are never cut.
+      box.show(fn() { leaving.get() is Some(_) && !failed_here() }, fn(lv : view::View) -> Unit {
+        let _ = lv
+        .over(view::Live::Is(true))
+        .blur(view::Live::By(fn() {
+          match leaving.get() {
+            Some((at, _)) => 10.0 * quick_chat_words_spring(clock.get() - at - 0.06 / qcw_tempo, 1.8 * qcw_tempo)
+            None => 0.0
+          }
+        }))
+        let l = match signals::untracked(fn() { leaving.get() }) {
+          Some((_, l)) => l
+          None => QcwLeaving::{ lines: [], size: qcw_largest, bottom: 0.0, opacity: [] }
+        }
+        let n = l.lines.length()
+        let line = qcw_line(l.size)
+        let last = {
+          let mut k = 0
+          for i, o in l.opacity {
+            if o > 0.0 {
+              k = i
+            }
+          }
+          k
+        }
+        for i, said in l.lines {
+          let o0 = l.opacity[i]
+          if o0 <= 0.0 {
+            continue
+          }
+          let begin = (0.03 + (last - i).to_double() * 0.012) / qcw_tempo
+          let _ = lv.box(fn(row : view::View) -> Unit {
+            let _ = row
+            .over(view::Live::Is(true), edges=(Some(0.0), None, Some(0.0), Some(l.bottom + (n - 1 - i).to_double() * line)))
+            .height(view::Live::Is(Some(line)))
+            .offset(view::Live::By(fn() {
+              match leaving.get() {
+                Some((at, _)) => (0.0, -quick_chat_words_spring(clock.get() - at - begin, 1.8 * qcw_tempo) * rise())
+                None => (0.0, 0.0)
+              }
+            }))
+            .alpha(view::Live::By(fn() {
+              match leaving.get() {
+                Some((at, _)) => o0 * (1.0 - quick_chat_words_spring(clock.get() - at - begin - 0.06 / qcw_tempo, 2.0 * qcw_tempo))
+                None => 0.0
+              }
+            }))
+            .words(view::Live::Is(said), look=qcw_look(l.size))
+            .ink(view::Live::Is(qcw_words_ink))
+            .words_centered(view::Live::Is(true))
+            .words_halo(view::Live::Is(qcw_halo))
+          })
+        }
+      })
+    })
+
+    // The editor in the words' place, as they are set (left-aligned and without the halo: Invar's field has neither
+    // yet). Shown while editing; there all along, holding the keyboard, so that every key lands in it.
+    let _ = area.box(fn(eb : view::View) -> Unit {
+      let _ = eb
+      .over(view::Live::Is(true), edges=(Some(QC_WORDS_PAD), None, Some(QC_WORDS_PAD), Some(QC_WORDS_BELOW)))
+      .height(view::Live::By(fn() { Some(qcw_max(QC_WORDS_BOX, qcw_min(fit().1, QC_WORDS_TALLEST))) }))
+      .lies_along(view::Live::Is(view::Lies::Middle))
+      .points(view::Live::By(fn() { !gone() }))
+      let tf = ui::field(
+        eb,
+        field,
+        label=msg("settings_quick_chat"),
+        min_lines=1,
+        max_lines_by=fn() { (QC_WORDS_TALLEST / qcw_line(fit().0)).floor().to_int() },
+        enter_sends=true,
+        edited=fn(next : String) {
+          edited()
+          model.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::SetText(next)))
+        },
+        submitted=fn(_s : String) { send() },
+        size_by=fn() { fit().0 },
+        line_by=fn() { qcw_line(fit().0) },
+        // (white 0.96, its caret white, a selection white 0.25: editor.rs)
+        // (unseen while the words show over it, its caret too: clear till they open for editing)
+        colors_by=fn() {
+          if (editing() || field.composing()) && !gone() { (qcw_words_ink, 0xFFFFFF00L, 0xFFFFFFFFL) } else { (0xFFFFFF00L, 0xFFFFFF00L, 0xFFFFFF00L) }
+        },
+      )
+      let _ = tf.cursor(view::Live::Is(Some(view::Cursor::Arrow)))
+      field_view.v = Some(tf)
+      // A click on the words while listening opens them for editing, the caret where it fell (main.rs:897-918): the
+      // editor lies over them all along, unseen till then.
+      // (an input method's composition while listening opens the words for editing, as VK_PROCESSKEY did: seen)
+      stage.reacts(fn() { field.composing() }, fn(on : Bool) {
+        let st = signals::untracked(st_now)
+        if on && st.phase == comma_app_state::QuickChatOverlayPhase::QcListening && st.mic_status.is_active() {
+          model.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::ToggleMic))
+        }
+      }, at_start=false)
+      stage.reacts(fn() { stage.window_downs() }, fn(_n : Int) {
+        let st = signals::untracked(st_now)
+        if st.phase == comma_app_state::QuickChatOverlayPhase::QcListening && st.mic_status.is_active() && st.text != "" && signals::untracked(fn() { tf.pointed() }) {
+          model.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::ToggleMic))
+        }
+      }, at_start=false)
+    })
+
+    // The tip, 8 DIPs over the words (or the editor, or the box while there are none), 11 DIPs white 0.6 with a small
+    // halo; it rises 4 DIPs into place out of a slight blur as it fades in, and fades out at once (controls.rs Tip).
+    let tip_text = fn() -> String {
+      let st = st_now()
+      if gone() {
+        return ""
+      }
+      if st.text != "" {
+        match st.mic_status {
+          comma_app_state::QuickChatMicStatus::QcMicDenied => return msg("quick_chat_microphone_denied_windows")
+          comma_app_state::QuickChatMicStatus::QcMicUnavailable => return msg("quick_chat_speech_unavailable")
+          _ => ()
+        }
+      }
+      if editing() && editing_since.v >= 0.0 && clock.get() - editing_since.v >= QC_RESUME_TIP_S {
+        return resume_hint()
+      }
+      ""
+    }
+    let tip_since = signals::ref_new(-1.0)
+    let tip_hid = signals::ref_new(-1.0)
+    let tip_last = signals::ref_new("")
+    let tip_look = fn() -> (String, Double, Double, Double) {
+      // (its words, how opaque, how far below its place, how blurred)
+      let t = clock.get()
+      let s = tip_text()
+      if s != "" {
+        if tip_since.v < 0.0 || tip_hid.v >= 0.0 {
+          tip_since.v = t
+          tip_hid.v = -1.0
+        }
+        tip_last.v = s
+        let k = qcw_settle(t - tip_since.v, qcw_tip_show_s)
+        (s, k, 4.0 * (1.0 - k), 3.0 * (1.0 - k))
+      } else if tip_since.v >= 0.0 {
+        if tip_hid.v < 0.0 {
+          tip_hid.v = t
+        }
+        let f = 1.0 - qcw_min((t - tip_hid.v) / qcw_tip_hide_s, 1.0)
+        if f <= 0.0 {
+          tip_since.v = -1.0
+          tip_hid.v = -1.0
+        }
+        (tip_last.v, f, 0.0, 0.0)
+      } else {
+        ("", 0.0, 0.0, 0.0)
+      }
+    }
+    let _ = area.box(fn(tip : view::View) -> Unit {
+      let _ = tip
+      .over(view::Live::Is(true), edges=(Some(0.0), None, Some(0.0), Some(QC_WORDS_BELOW)))
+      .points(view::Live::Is(false))
+      .offset(view::Live::By(fn() {
+        let st = st_now()
+        let (_, h) = fit()
+        let top = if editing() {
+          qcw_max(QC_WORDS_BOX, qcw_min(h, QC_WORDS_TALLEST)) - (qcw_max(QC_WORDS_BOX, qcw_min(h, QC_WORDS_TALLEST)) - qcw_min(h, QC_WORDS_TALLEST)) / 2.0
+        } else if st.text != "" {
+          qcw_min(quick_chat_words_bottom(h, scroll_back.get()) + h, QC_WORDS_TALLEST)
+        } else {
+          QC_WORDS_BOX
+        }
+        (0.0, -(top + 8.0) + tip_look().2)
+      }))
+      .alpha(view::Live::By(fn() { tip_look().1 }))
+      .blur(view::Live::By(fn() { tip_look().3 }))
+      .words(view::Live::By(fn() { tip_look().0 }), look=view::WordsLook::{ ..qcw_look(qcw_tip_size), line: (qcw_tip_size * 1.3).round(), wrap: false })
+      .ink(view::Live::Is(qcw_tip_ink))
+      .words_centered(view::Live::Is(true))
+      .words_halo(view::Live::Is(qcw_tip_halo))
+    })
+
+    // The two round buttons, 32 across, 12 apart, their middle 28 under the words' bottom (controls.rs): close dark
+    // and translucent with a hairline, send nearly white; under the pointer each lightens (close darkens), pressed it
+    // shrinks 6%, send dims to 0.35 while there is nothing to send, each look moving linearly in 0.12 s.
+    // (the two side by side in the middle of the window's width, their middle 28 under the words' bottom)
+    let row = area.box(fn(r : view::View) -> Unit {
+      let _ = r
+      .over(view::Live::Is(true), edges=(Some(0.0), None, Some(0.0), Some(QC_WORDS_BELOW - 28.0 - qcw_button / 2.0)))
+      .height(view::Live::Is(Some(qcw_button)))
+      .row(view::Live::Is(true))
+      .lies_along(view::Live::Is(view::Lies::Middle))
+      .gap(view::Live::Is(qcw_button_gap))
+      .alpha(view::Live::By(fn() { if gone() { 0.0 } else { 1.0 } }))
+      .points(view::Live::By(fn() { !gone() }))
+    })
+    let button = fn(
+      x_off : Double,
+      label : String,
+      press : () -> Unit,
+      enabled : () -> Bool,
+      fill : (Double) -> Int64,
+      edge : Option[(Double, Int64)],
+      icon : Array[Array[(Double, Double)]],
+      icon_ink : Int64,
+      icon_alpha : Double,
+    ) {
+      let hover = signals::ref_new(0.0)
+      let pressed = signals::ref_new(0.0)
+      let dim = signals::ref_new(if signals::untracked(enabled) { 0.0 } else { 1.0 })
+      let last = signals::ref_new(-1.0)
+      let _ = x_off
+      let _ = row.box(fn(slot : view::View) -> Unit {
+        let _ = slot
+        .width(view::Live::Is(Some(qcw_button)))
+        .height(view::Live::Is(Some(qcw_button)))
+        let _ = comma_ui::plain_button_node(
+          slot,
+          fn() { label },
+          fn() {
+            if enabled() {
+              press()
+            }
+          },
+          fn(b : view::View) -> Unit {
+            // (each look moves toward where it goes, all the way in 0.12 s)
+            let looks = fn() -> (Double, Double, Double) {
+              let t = clock.get()
+              let step = if last.v < 0.0 { 1.0 } else { qcw_min(qcw_max((t - last.v) / qcw_button_s, 0.0), 1.0) }
+              last.v = t
+              let on = enabled()
+              let towards = fn(v : Double, to : Bool) {
+                let target = if to { 1.0 } else { 0.0 }
+                v + qcw_min(qcw_max(target - v, -step), step)
+              }
+              hover.v = towards(hover.v, b.pointed() && on)
+              pressed.v = towards(pressed.v, b.pressed() && b.pointed() && on)
+              dim.v = towards(dim.v, !on)
+              (hover.v, pressed.v, dim.v)
+            }
+            let _ = b
+            .width(view::Live::Is(Some(qcw_button)))
+            .height(view::Live::Is(Some(qcw_button)))
+            .cursor(view::Live::Is(Some(view::Cursor::Arrow)))
+            // (dimmed as one picture, as the host drew it: its arrow over its fill, then the whole at 0.35)
+            .group_alpha(view::Live::By(fn() { 1.0 - 0.65 * looks().2 }))
+            .scale(view::Live::By(fn() { 1.0 - 0.06 * looks().1 }))
+            comma_ui::face(b, fn() { qcw_button / 2.0 }, fn() { fill(looks().0) }, edge=fn() {
+              match edge {
+                Some(e) => e
+                None => (0.0, 0L)
+              }
+            })
+            let _ = b.box(fn(ic : view::View) -> Unit {
+              let lines : Array[paint::Line] = []
+              let o = (qcw_button - qcw_icon) / 2.0
+              for path in icon {
+                let pts : Array[(Double, Double)] = []
+                for p in path {
+                  pts.push((o + p.0, o + p.1))
+                }
+                lines.push(paint::line(pts, width=qcw_stroke, color=icon_ink))
+              }
+              let _ = ic
+              .over(view::Live::Is(true))
+              .points(view::Live::Is(false))
+              .alpha(view::Live::Is(icon_alpha))
+              .lines(view::Live::Is(lines))
+            })
+          },
+          disabled=fn() { !enabled() },
+          cursor=fn() { Some(view::Cursor::Arrow) },
+          hover_ground=false,
+        )
+      })
+    }
+    let half = (qcw_button + qcw_button_gap) / 2.0
+    button(
+      -half,
+      msg("quick_chat_close"),
+      fn() { model.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Close)) },
+      fn() { true },
+      fn(h : Double) { (0x00000000L) | ((0.32 + 0.12 * h) * 255.0).round().to_int64() },
+      Some((0.5, 0xFFFFFF24L)),
+      [[(2.4, 2.4), (10.6, 10.6)], [(10.6, 2.4), (2.4, 10.6)]],
+      0xFFFFFFFFL,
+      0.86,
+    )
+    button(
+      half,
+      msg("quick_chat_send"),
+      send,
+      sendable,
+      fn(h : Double) { 0xFFFFFF00L | ((0.9 + 0.1 * h) * 255.0).round().to_int64() },
+      None,
+      [[(6.5, 11.6), (6.5, 1.6)], [(2.2, 5.9), (6.5, 1.6), (10.8, 5.9)]],
+      0x000000FFL,
+      0.85,
+    )
+  })
+  // (Return and the send button send by one rule: what the native host's send() takes)
+  send
+}

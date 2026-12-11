@@ -327,6 +327,11 @@ struct FailingDestKv {
 }
 
 impl comma_store::KvStore for FailingDestKv {
+  fn on_device(self : FailingDestKv) -> Bool {
+    let _ = self
+    true
+  }
+
   fn get(self : FailingDestKv, key : String) -> Option[String] {
     self.data.get(key)
   }
@@ -356,7 +361,7 @@ impl comma_store::KvStore for FailingDestKv {
 
   fn batch(self : FailingDestKv, writes : Array[comma_store::StoreWrite]) -> Result[Unit, String] {
     // Snapshot and restore on any failure to mirror SQLite BEGIN IMMEDIATE / ROLLBACK semantics.
-    let snap : Array[(String, String)] = self.entries()
+    let snap : Array[(String, String)] = self.entries().unwrap_or([])
     for w in writes {
       let r = match w {
         comma_store::StoreWrite::Put(k, v) => self.put(k, v)
@@ -376,7 +381,7 @@ impl comma_store::KvStore for FailingDestKv {
     Ok(())
   }
 
-  fn entries(self : FailingDestKv) -> Array[(String, String)] {
+  fn entries(self : FailingDestKv) -> Result[Array[(String, String)], String] {
     let out : Array[(String, String)] = []
     for k in self.data.keys() {
       match self.data.get(k) {
@@ -384,7 +389,7 @@ impl comma_store::KvStore for FailingDestKv {
         None => ()
       }
     }
-    out
+    Ok(out)
   }
 }
 
@@ -498,7 +503,7 @@ test "P1-301 R8: mixed Home migration runs in one atomic StoreBatch (rollback on
     }
   }
   debug_assert(kv_d.data.get(old) is None && kv_d.data.get(dest) is None, "discard removed retained source and dest")
-  let cold = r8_signed_core(kv_d.entries())
+  let cold = r8_signed_core(kv_d.entries().unwrap_or([]))
   cold.cmd(comma_core::CoreCmd::OpenHomeChat)
   let _ = cold.respond("POST", "/v1/comma/groups/g_1/assistant-chat", 200, answer)
   let cold_v = match cold.core.chat_view("r_1") { Some(v) => v; None => panic("no cold Home") }
@@ -574,4 +579,44 @@ test "keychain: a read with an empty or over-long service or account is refused 
   debug_assert(s2 == -50, "empty account")
   debug_assert(s3 == -50, "a 257-byte service")
   debug_assert(s4 == -50 && d4 is None, "a 257-byte account, no bytes")
+}
+
+// Old: a store write that failed was dropped without a word, and then a confirmation said whether any write since the
+// last one failed, so two callers could not tell their own batches apart. New: a batch asked to be kept is answered by
+// its own id, kept or not, whatever other writes did.
+test "store: a batch asked to be kept is answered by its own id" {
+  let events : Channel[NetEvent] = Channel::new(8)
+  let kv = FailingDestKv::{ data: Map::new(), fail_key: "acct:u_1:broken" }
+  let host = NetHost::new(events, MemorySecretStore::new(), kv)
+  let answer = fn() -> Option[(Int, Bool)] {
+    match events.recv() {
+      Some(NetEvent::StoreKept(id, ok)) => Some((id, ok))
+      _ => None
+    }
+  }
+  host.apply_store_call(HostCall::StoreKeep(7, [comma_core::StoreOp::Put("acct:u_1:broken", "x")].to_imm()))
+  debug_assert(answer() == Some((7, false)), "not kept: said so, by its id")
+  host.apply_store_call(HostCall::StorePut("acct:u_1:broken", "y"))
+  host.apply_store_call(HostCall::StoreKeep(8, [comma_core::StoreOp::Put("acct:u_1:fine", "z")].to_imm()))
+  debug_assert(answer() == Some((8, true)), "kept, whatever another write did")
+  debug_assert(to_input(NetEvent::StoreKept(8, true)) is Some(comma_core::Input::StoreKept(8, true)), "handed to the core")
+}
+
+// (the reviewer's) Old: a native host given a store in memory alone answered a batch kept. New: written for the run,
+// answered not kept on the device.
+test "store: a native host on a store in memory alone answers a batch not kept" {
+  let events : Channel[NetEvent] = Channel::new(8)
+  let mem = comma_store::MemoryStore::new()
+  let host = NetHost::new(events, MemorySecretStore::new(), mem)
+  host.apply_store_call(HostCall::StoreKeep(1, [comma_core::StoreOp::Put("k", "v")].to_imm()))
+  debug_assert(events.recv() is Some(NetEvent::StoreKept(1, false)), "not kept on the device")
+  debug_assert(mem.get("k") == Some("v"), "written for the run")
+}
+
+// A cache a disk was asked for that did not open keeps no batch.
+test "store: a batch on a cache that did not open is answered not kept" {
+  let events : Channel[NetEvent] = Channel::new(8)
+  let host = NetHost::new(events, MemorySecretStore::new(), comma_store::UnkeptStore::new("did not open"))
+  host.apply_store_call(HostCall::StoreKeep(1, [comma_core::StoreOp::Put("k", "v")].to_imm()))
+  debug_assert(events.recv() is Some(NetEvent::StoreKept(1, false)), "not kept")
 }

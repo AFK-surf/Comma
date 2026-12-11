@@ -122,8 +122,8 @@ test "labels, archive, task shares, briefing, voice, task-requests and models co
 
   // People / task-requests contacts_of deduplication and merging.
   let grants = [
-    RequestGrant::{ id: "g_inactive", active: false, auto: true, from_invite: false, accepted_at: None, grantee: Some(RequestPerson::{ id: "u1", name: Some("Alice"), email: None, avatar_id: None }) },
-    RequestGrant::{ id: "g_active", active: true, auto: true, from_invite: false, accepted_at: None, grantee: Some(RequestPerson::{ id: "u1", name: Some("Alice"), email: Some("alice@example.com"), avatar_id: None }) },
+    RequestGrant::{ id: "g_inactive", active: false, invited: false, invite_url: "", invite_expires_at: None, daily_limit: 0, auto: true, from_invite: false, accepted_at: None, created_at: None, grantee: Some(RequestPerson::{ id: "u1", name: Some("Alice"), email: None, avatar_id: None }) },
+    RequestGrant::{ id: "g_active", active: true, invited: false, invite_url: "", invite_expires_at: None, daily_limit: 0, auto: true, from_invite: false, accepted_at: None, created_at: None, grantee: Some(RequestPerson::{ id: "u1", name: Some("Alice"), email: Some("alice@example.com"), avatar_id: None }) },
   ]
   let targets = [
     RequestTarget::{ grant_id: "t1", workspace_name: Some("W1"), owner: Some(RequestPerson::{ id: "u1", name: None, email: None, avatar_id: None }), daily_limit: 5, pending_limit: 5, sent_today: 0, pending: 0 },
@@ -139,8 +139,8 @@ test "labels, archive, task shares, briefing, voice, task-requests and models co
   // workspace's grant; none without a revision.
   let faced = contacts_of(
     "ws_1",
-    [RequestGrant::{ id: "g_a", active: true, auto: false, from_invite: false, accepted_at: None, grantee: Some(RequestPerson::{ id: "u_a", name: Some("Ann"), email: None, avatar_id: Some("rev_ga") }) },
-     RequestGrant::{ id: "g_b", active: true, auto: false, from_invite: false, accepted_at: None, grantee: Some(RequestPerson::{ id: "u_b", name: Some("Bo"), email: None, avatar_id: Some("rev_gb") }) }],
+    [RequestGrant::{ id: "g_a", active: true, invited: false, invite_url: "", invite_expires_at: None, daily_limit: 0, auto: false, from_invite: false, accepted_at: None, created_at: None, grantee: Some(RequestPerson::{ id: "u_a", name: Some("Ann"), email: None, avatar_id: Some("rev_ga") }) },
+     RequestGrant::{ id: "g_b", active: true, invited: false, invite_url: "", invite_expires_at: None, daily_limit: 0, auto: false, from_invite: false, accepted_at: None, created_at: None, grantee: Some(RequestPerson::{ id: "u_b", name: Some("Bo"), email: None, avatar_id: Some("rev_gb") }) }],
     [RequestTarget::{ grant_id: "t_a", workspace_name: None, owner: Some(RequestPerson::{ id: "u_a", name: Some("Ann"), email: None, avatar_id: Some("rev_ta") }), daily_limit: 5, pending_limit: 5, sent_today: 0, pending: 0 }],
     [RequestPerson::{ id: "u_c", name: Some("Cy"), email: None, avatar_id: None }],
   )
@@ -292,5 +292,5 @@ test "billing plan_usage and model profile quota observed_at decode (tray usage 
 }
 
 fn faced_grants_only() -> Array[RequestGrant] {
-  [RequestGrant::{ id: "g_b", active: true, auto: false, from_invite: false, accepted_at: None, grantee: Some(RequestPerson::{ id: "u_b", name: Some("Bo"), email: None, avatar_id: Some("rev_gb") }) }]
+  [RequestGrant::{ id: "g_b", active: true, invited: false, invite_url: "", invite_expires_at: None, daily_limit: 0, auto: false, from_invite: false, accepted_at: None, created_at: None, grantee: Some(RequestPerson::{ id: "u_b", name: Some("Bo"), email: None, avatar_id: Some("rev_gb") }) }]
 }

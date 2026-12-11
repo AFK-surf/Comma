@@ -24,6 +24,8 @@ pub struct NetApp {
   mut mono0 : Int64
   pub mut steps : Int
   mut seen_settings : Int
+  // Entries the core starts with beside the kept ones (`add_start_entry`).
+  start_extra : Array[(String, String)]
   // After each step, once the signals caught up (the bridge to comma_app's model).
   mut after_step : () -> Unit
 }
@@ -48,7 +50,15 @@ pub fn NetApp::new(
     steps: 0,
     seen_settings: -1,
     after_step: fn() { () },
+    start_extra: [],
   }
+}
+
+///|
+/// An entry the core is started with beside the kept ones, never stored by this (the takeover's staged settings
+/// import, `comma_core::LEGACY_SETTINGS_ENTRY`); given before the worker's kept entries come.
+pub fn NetApp::add_start_entry(self : NetApp, key : String, value : String) -> Unit {
+  self.start_extra.push((key, value))
 }
 
 pub fn NetApp::on_step(self : NetApp, f : () -> Unit) -> Unit {
@@ -69,7 +79,11 @@ pub fn NetApp::receive(self : NetApp, ev : comma_net::NetEvent) -> Unit {
     comma_net::NetEvent::Kept(entries, wall, mono) => {
       self.wall0 = wall
       self.mono0 = mono
-      self.step(comma_core::Input::Start(with_api_base(entries.to_array(), self.api_base)))
+      let all = entries.to_array()
+      for e in self.start_extra {
+        all.push(e)
+      }
+      self.step(comma_core::Input::Start(with_api_base(all, self.api_base)))
     }
     _ =>
     match comma_net::to_input(ev) {

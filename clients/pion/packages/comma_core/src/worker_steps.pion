@@ -487,6 +487,12 @@ pub fn Core::worker_histories(self : Core) -> Array[(String, String)] {
 ///|
 /// The bound Worker's participant id for a Task conversation, when known from `task_participant_statuses`.
 pub fn Core::task_browser_participant(self : Core, task_id : String) -> Option[String] {
+  // (a Task its open conversation follows: that stream's bound Worker alone, none bound included:
+  // ConversationView.tsx `state.boundWorker?.participantId`)
+  match self.shown_task(task_id) {
+    Some(c) => return if c.shown.bound == "" { None } else { Some(c.shown.bound) }
+    None => ()
+  }
   match self.steps.active_feed {
     Some(d) if d.ask.task == task_id =>
       match d.worker {
@@ -1280,15 +1286,12 @@ fn Core::on_feed_chunk(self : Core, d : TaskFeed, bytes : Bytes) -> Unit {
     match comma_protocol::decode_task_worker(ev.value, "$") {
       Ok(w) if w.group == d.ask.group && w.conversation == d.ask.task => {
         d.backoff = 0L
-        // (the open Task's line follows its participants: the host's word of its Worker at work)
+        // (the list's word of the Task: its line, what it runs on and its Worker sessions, its participants; what an
+        // open conversation of it shows is that conversation's own (`TaskShown`, read_loop.pion), never this)
         self.took_line_status(ev.value)
-        // (and its details what it runs on and its Worker sessions, as conversationChannel.ts:2349 takes `event.run`
-        // and `worker_sessions` from this snapshot: the Environment section of a Task the Tasks stream says nothing of)
         self.took_task_run_event(ev.value)
-        // (and the participants its conversation lists over its thread, each by name and state: `participantStatuses`
-        // from this same snapshot, conversationChannel.ts:2301)
         self.took_participants(ev.value)
-        // (a Task with no bound Worker yet is a known answer)
+        // (a Task with no bound Worker yet is a known answer: task-workers.ts `#set`, this feed's own)
         if d.worker != Some(w) {
           d.worker = Some(w)
           if w.participant != "" {

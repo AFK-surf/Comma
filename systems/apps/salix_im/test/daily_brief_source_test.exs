@@ -93,7 +93,7 @@ defmodule SalixIM.DailyBriefSourceTest do
     previous =
       for key <- [
             :slack_api_base_url,
-            :slack_triage_clickhouse_reader_mod,
+            :slack_message_mirror_reader_mod,
             :slack_message_mirror_mod,
             :daily_brief_test_owner,
             :daily_brief_test_slack,
@@ -101,12 +101,12 @@ defmodule SalixIM.DailyBriefSourceTest do
           ],
           do: {key, SystemsRuntime.get_env(:salix_im, key)}
 
-    SystemsRuntime.put_env(:salix_im, :slack_triage_clickhouse_reader_mod, Mirror)
+    SystemsRuntime.put_env(:salix_im, :slack_message_mirror_reader_mod, Mirror)
     SystemsRuntime.put_env(:salix_im, :slack_message_mirror_mod, Mirror)
     SystemsRuntime.put_env(:salix_im, :daily_brief_test_owner, SystemsRuntime.Proc.self())
     SystemsRuntime.put_env(:salix_im, :daily_brief_test_slack, &slack/2)
     SystemsRuntime.put_env(:salix_im, :daily_brief_test_search, fn _opts -> {:ok, page([])} end)
-    port = BanditServer.start!(fn port -> {Bandit, plug: SlackLoopback, port: port} end)
+    port = BanditServer.start_plug!(SlackLoopback)
     SystemsRuntime.put_env(:salix_im, :slack_api_base_url, "http://127.0.0.1:#{port}/api")
 
     suffix = SystemsRuntime.Proc.unique_integer([:positive])

@@ -19,7 +19,8 @@ defmodule SalixWeb.CommaApiTest do
   end
 
   test "cluster observability remains admin-only on the Salix runtime endpoint" do
-    assert Req.request!(method: :get, url: base() <> "/v1/admin/cluster/stats").status == 401
+    assert SalixWeb.TestSupport.EndpointClient.request!(:get, "/v1/admin/cluster/stats").status ==
+             401
 
     stats = admin_req(:get, "/v1/admin/cluster/stats") |> expect_status(200) |> Map.fetch!(:body)
     nodes = admin_req(:get, "/v1/admin/cluster/nodes") |> expect_status(200) |> Map.fetch!(:body)
@@ -29,12 +30,10 @@ defmodule SalixWeb.CommaApiTest do
   end
 
   defp admin_req(method, path, opts \\ []) do
-    Req.request!(
-      [
-        method: method,
-        url: base() <> path,
-        headers: [{"authorization", "Bearer " <> @admin_token}]
-      ] ++ opts
+    SalixWeb.TestSupport.EndpointClient.request!(
+      method,
+      path,
+      [headers: [{"authorization", "Bearer " <> @admin_token}]] ++ opts
     )
   end
 
@@ -42,6 +41,4 @@ defmodule SalixWeb.CommaApiTest do
     assert resp.status == status, inspect(resp.body)
     resp
   end
-
-  defp base, do: SalixWeb.Application.base_url()
 end

@@ -81,7 +81,8 @@ defmodule BridgeForTeams.TriageInvestigationCompositionTest do
   alias SalixAgent.{AgentWorkspace, InternalSession, InternalSessionStore}
   alias SalixAgent.LiveLlmTestSupport, as: Live
   alias SalixIM.Conversations
-  alias SalixIM.Triage.{AuditSink, CanonicalJSON, ProductEffectWorker, ReadModel}
+  alias SalixIM.Triage.{AuditSink, ProductEffectWorker, ReadModel}
+  alias SalixIM.CanonicalJSON
   alias SalixStore.{Ids, TriageProductRuntime}
 
   @moduletag :live_llm

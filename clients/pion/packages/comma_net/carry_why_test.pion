@@ -1,0 +1,10 @@
+// What the mesh's thread says of a socket through Salix that failed (mesh_link.pion `carry_why`): never its URL or its
+// single-use ticket, however the library's words hold them.
+
+test "a failed socket through Salix is said without its URL or ticket" {
+  let url = "wss://salix.example.com/v1/comma/station-relay"
+  let ticket = "tk_1.s3cr3t"
+  let why = carry_why("the Salix relay: connect to " + url + "?ticket=" + ticket + " failed; " + ticket, url, ticket)
+  debug_assert(!why.contains(url) && !why.contains(ticket) && !why.contains("s3cr3t"), "neither said: \{why}")
+  debug_assert(why.starts_with("the Salix relay: connect to ") && why.ends_with(" failed; …"), "the rest kept: \{why}")
+}

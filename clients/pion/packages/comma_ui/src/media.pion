@@ -285,6 +285,133 @@ fn deck_face(c : view::View, im : GroupImage, way : DeckWay, hidden : () -> Bool
 }
 
 ///|
+/// A picture's Copy, one for an image group and its lightbox (ChatPanelImageGroup.tsx `copyImage` and `copyState`):
+/// `run` puts the picture of that `src` on the clipboard and answers whether the system took it. Taken, the button's
+/// glyph is a check in `fg-success-primary` for 1.4 s; refused, it says it failed for 2 s; either way `said` is told
+/// (the toast). Only the latest press's answer is told, to both, and only while its picture is still the one pressed
+/// on, by its `src`, wherever its place has moved. What it says shows only on that picture's Copy. What it says lives
+/// with `owner` (the pictures it is made for), and so does its end: closing and opening the preview again shows it only
+/// for what is left of its 1.4 s or 2 s.
+pub struct ImageCopy {
+  owner : view::View
+  run : (String, (Bool) -> Unit) -> Unit
+  said : (Bool) -> Unit
+  // (0 nothing said, 1 copied, 2 failed; and the `src` it is said of)
+  state : signals::Signal[(Int, String)]
+  presses : signals::Ref[Int]
+}
+
+///|
+/// A picture's Copy for the pictures in `owner`, that `run` carries out, its latest answer told to `said` (`ImageCopy`).
+pub fn image_copy(owner : view::View, run : (String, (Bool) -> Unit) -> Unit, said~ : (Bool) -> Unit = fn(_ok : Bool) { () }) -> ImageCopy {
+  ImageCopy::{ owner, run, said, state: signals::signal((0, "")), presses: signals::ref_new(0) }
+}
+
+///|
+/// Picture `src` copied from `v`'s press: told as the system answers (`copiedResetTimer`: 1400 ms copied, 2000 failed),
+/// unless the press is no longer the latest or `front` (the `src` of the picture that Copy is for now) is another.
+pub fn ImageCopy::press(self : ImageCopy, v : view::View, src : String, front : () -> String) -> Unit {
+  let n = self.presses.v + 1
+  self.presses.v = n
+  (self.run)(src, fn(ok : Bool) {
+    if self.presses.v != n || !v.alive() || signals::untracked(front) != src {
+      return
+    }
+    cause(fn() { self.state.set((if ok { 1 } else { 2 }, src)) })
+    (self.said)(ok)
+    // (its end on the owner, as what it says is: not let go with the view pressed, a preview closed meanwhile)
+    let _ = self.owner.at_moment(self.owner.cause_at() + (if ok { 1400.0 } else { 2000.0 }), fn() { if self.presses.v == n { self.state.set((0, "")) } })
+  })
+}
+
+// (what is said of picture `src`: 0 nothing, 1 copied, 2 failed)
+fn ImageCopy::of(self : ImageCopy, src : String) -> Int {
+  let (k, at) = self.state.get()
+  if at == src { k } else { 0 }
+}
+
+///|
+/// What Copy on picture `front` is read out as (`copyButtonLabel`).
+pub fn ImageCopy::label(self : ImageCopy, front : () -> String) -> String {
+  match self.of(front()) {
+    1 => "Image copied"
+    2 => "Copy image failed. Try again"
+    _ => "Copy image"
+  }
+}
+
+///|
+/// What Copy's tip on picture `front` says (`copyButtonTitle`).
+pub fn ImageCopy::tip(self : ImageCopy, front : () -> String) -> String {
+  match self.of(front()) {
+    1 => "Copied"
+    2 => "Copy failed"
+    _ => "Copy image"
+  }
+}
+
+// (Copy's glyph (`CopyStateIcon`): CopyIcon, a check in fg-success-primary while copied)
+fn copy_glyph(parent : view::View, c : ImageCopy, front : () -> String, ink : () -> Int64) -> Unit {
+  parent.switch_by(fn() { c.of(front()) == 1 }, fn(g : view::View, on : Bool) -> Unit {
+    let _ = icon_node(g, if on { comma_icons::outlined_checkmark_1_small } else { comma_icons::outlined_square_behind_square_6 }, comma_tokens::space_2xl, fn() { if on { colors().fg_success_primary } else { ink() } })
+  })
+}
+
+// (a lone picture's toolbar (`.chat-panel-image-toolbar`, chat-panel-media.css): at the card's top end, `md` in; a row
+// `gap-md p-md rounded-xl` on `markdown-image-bg-primary` with a `0.5` `markdown-image-bar-border` hairline inside,
+// its glyphs in `markdown-image-icon-primary`. Hidden and `xs` up; under a mouse over the card it comes down over
+// state-change, with the keys in the card at once, and goes over feedback-in (`(hover: hover) and (pointer: fine)`:
+// never under a finger). Not there while the picture flies to or from the preview)
+fn image_toolbar(cell : view::View, c : ImageCopy, src : String, flying : () -> Bool, layer : Option[Layer]) -> Unit {
+  let _ = cell.box(fn(bar : view::View) -> Unit {
+    let _ = bar.over(view::Live::Is(true), edges=(None, Some(comma_tokens::space_md), Some(comma_tokens::space_md), None))
+    let shown = Eased::new(0.0)
+    bar.reacts(fn() { (ui::pointing() == ui::Pointing::Mouse && cell.pointer_within(), cell.focus_within()) }, fn(w : (Bool, Bool)) -> Unit {
+      let (over, keys) = w
+      if keys {
+        shown.go(bar, 1.0, 1.0, comma_tokens::ease_surface_smooth_out)
+      } else if over {
+        shown.go(bar, 1.0, comma_tokens::ms_state_change, comma_tokens::ease_surface_smooth_out)
+      } else {
+        shown.go(bar, 0.0, comma_tokens::ms_feedback_in, comma_tokens::ease_surface_smooth_out)
+      }
+    })
+    let seen = fn() { if flying() { 0.0 } else { clamp01(shown.shown(bar)) } }
+    let _ = bar
+    .row(view::Live::Is(true))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .gap(view::Live::Is(comma_tokens::space_md))
+    .padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_md, comma_tokens::space_md, comma_tokens::space_md)))
+    .radius(view::Live::Is(comma_tokens::radius_xl))
+    .ground(view::Live::By(fn() { colors().markdown_image_bg_primary }))
+    .edge(view::Live::By(fn() { (comma_tokens::border_width_0_5, colors().markdown_image_bar_border) }))
+    .alpha(view::Live::By(seen))
+    .offset(view::Live::By(fn() { (0.0, -comma_tokens::space_xs * (1.0 - seen())) }))
+    .presses(view::Live::By(fn() { seen() > 0.5 }))
+    // (`.chat-panel-image-action`: `size-2xl rounded-sm`, `markdown-image-hover` under a mouse, pressed to scale)
+    let here = fn() { src }
+    let b = headless::button(bar, fn() { c.label(here) }, fn(v : view::View) { c.press(v, src, here) }, fn(b : view::View, _h : headless::Button) -> Unit {
+      let hand = eased_by(b, fn() { ui::pointing() == ui::Pointing::Mouse && b.pointed() }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
+      let _ = b
+      .width(view::Live::Is(Some(comma_tokens::space_2xl)))
+      .height(view::Live::Is(Some(comma_tokens::space_2xl)))
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .lies_along(view::Live::Is(view::Lies::Middle))
+      .radius(view::Live::Is(comma_tokens::radius_sm))
+      .ground(view::Live::By(fn() { alpha(colors().markdown_image_hover, hand.shown(b)) }))
+      .cursor(view::Live::By(fn() { interactive_cursor() }))
+      copy_glyph(b, c, here, fn() { colors().markdown_image_icon_primary })
+      press_scale(b, comma_tokens::motion_scale_pressed)
+      ring_node(b, ink=focus_ink_gray())
+    })
+    match layer {
+      Some(l) => tooltip_node(l, b, fn() { c.tip(here) })
+      None => ()
+    }
+  })
+}
+
+///|
 /// Comma's image group in `parent` (ChatPanelImageGroup.tsx): one picture at its own ratio within 320 × 320, a
 /// hairline round it; two or three side by side as 165-wide 3:4 cards (`gap-md`, `rounded-xl border-0-5
 /// border-primary bg-quaternary`, wrapping); four or more a deck fanned behind the front card (each depth 3.5° more
@@ -292,8 +419,9 @@ fn deck_face(c : view::View, im : GroupImage, way : DeckWay, hidden : () -> Bool
 /// throws the front card onto the left fan, the end one brings it back) and an "N images" pill that lays it out as a row
 /// ("Hide" gathers it again). A press on a card (Enter, Space) calls `open` with its index (the lightbox, which its
 /// picture flies into from the card); a right press calls `menu` with its index and where. Lined up at the end (a
-/// person's message) unless `start`. Read out a figure (a group) named "N images"; no pictures, nothing read out
-/// (ChatPanelImageGroup renders nothing). The node.
+/// person's message) unless `start`. A lone picture with `copy` has its Copy toolbar at its top end (its tip in
+/// `layer`). Read out a figure (a group) named "N images"; no pictures, nothing read out (ChatPanelImageGroup renders
+/// nothing). The node.
 pub fn image_group_node(
   parent : view::View,
   images : Array[GroupImage],
@@ -301,6 +429,8 @@ pub fn image_group_node(
   menu~ : (Int, view::Menu) -> Unit = fn(_i : Int, _m : view::Menu) { () },
   start~ : Bool = false,
   expanded? : signals::Signal[Bool],
+  copy? : ImageCopy,
+  layer? : Layer,
 ) -> view::View {
   let count = images.length()
   let stackable = count > image_stack_threshold
@@ -430,6 +560,18 @@ pub fn image_group_node(
           let _ = body.row(view::Live::Is(true)).wraps(view::Live::Is(Some(comma_tokens::space_md))).gap(view::Live::Is(comma_tokens::space_md)).lies_along(view::Live::Is(if start { view::Lies::Start } else { view::Lies::End }))
           if stackable {
             let _ = body.padding(view::Live::Is((image_fan_room_x, image_fan_room_y, image_fan_room_x, image_fan_room_y)))
+          }
+          // (a lone picture with a Copy: its toolbar over its card, the two in one cell (`.chat-panel-image-group-cards`))
+          match copy {
+            Some(c) if count == 1 && !images[0].failed && !images[0].uploading => {
+              let im = images[0]
+              let _ = body.box(fn(cell : view::View) -> Unit {
+                let _ = card(cell, 0)
+                image_toolbar(cell, c, im.src, fn() { flying.get() == im.src }, layer)
+              })
+              return
+            }
+            _ => ()
           }
           for i in 0..<count {
             let _ = card(body, i)
@@ -607,7 +749,7 @@ pub fn filmstrip_stage(ww : Double, wh : Double) -> (Double, Double, Double, Dou
 // `.chat-panel-image-filmstrip-navigation`): `size-5xl rounded-full bg-base-white`, a `border-0-5` `alpha-black-10` ring
 // inside and `shadow-sm`, its glyph `size-2xl` in `base-black`; `color-mix(white 90%, black)` under the pointer; at
 // 45% while it cannot be pressed (still in the tab order); pressed to `pressed` scale)
-fn film_button(parent : view::View, icon : comma_icons::Icon, label : () -> String, press : () -> Unit, disabled~ : () -> Bool = fn() { false }, pressed~ : Double = comma_tokens::motion_scale_pressed) -> view::View {
+fn film_button(parent : view::View, icon : comma_icons::Icon, label : () -> String, press : () -> Unit, disabled~ : () -> Bool = fn() { false }, pressed~ : Double = comma_tokens::motion_scale_pressed, glyph? : (view::View) -> Unit) -> view::View {
   headless::button(parent, label, fn(_v : view::View) { if !disabled() { press() } }, disabled=disabled, fn(b : view::View, _h : headless::Button) -> Unit {
     let hand = eased_by(b, fn() { lit(b, fn() { !disabled() }) }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
     let _ = b.width(view::Live::Is(Some(comma_tokens::space_5xl))).height(view::Live::Is(Some(comma_tokens::space_5xl))).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
@@ -617,7 +759,10 @@ fn film_button(parent : view::View, icon : comma_icons::Icon, label : () -> Stri
     .ground(view::Live::By(fn() { mix(mix(comma_tokens::palette_base_white, 0.9, comma_tokens::palette_base_black), hand.shown(b), comma_tokens::palette_base_white) }))
     .radius(view::Live::Is(comma_tokens::radius_full))
     .alpha(view::Live::By(fn() { if disabled() { 0.45 } else { 1.0 } }))
-    let _ = icon_node(b, icon, comma_tokens::space_2xl, fn() { comma_tokens::palette_base_black })
+    match glyph {
+      Some(g) => g(b)
+      None => { let _ = icon_node(b, icon, comma_tokens::space_2xl, fn() { comma_tokens::palette_base_black }) }
+    }
     press_scale(b, pressed, on=fn() { !disabled() })
     ring_node(b, ink=focus_ink_gray())
   })
@@ -640,7 +785,7 @@ pub fn lightbox_node(
   open : signals::Signal[Bool],
   index : signals::Signal[Int],
   title~ : String = "Image preview",
-  copy? : (Int) -> Unit,
+  copy? : ImageCopy,
   download? : (Int) -> Unit,
   owner? : view::View,
 ) -> Unit {
@@ -662,19 +807,41 @@ pub fn lightbox_node(
         index.set(if at < 0 { 0 } else { last })
       }
     })
+    // (the picture in front stays in front while others come or go before it (one read, one refused): its place
+    // follows it; gone, the place stays as said above)
+    let front = signals::ref_new("")
+    let srcs_were : signals::Ref[Array[String]] = signals::ref_new([])
+    h.reacts(fn() { let out : Array[String] = []; for im in images() { out.push(im.src) }; (out, index.get()) }, fn(w : (Array[String], Int)) {
+      let (srcs, at) = w
+      let moved = srcs != srcs_were.v
+      srcs_were.v = srcs
+      if moved && front.v != "" {
+        for j, src in srcs {
+          if src == front.v {
+            if j != at {
+              index.set(j)
+              return
+            }
+            break
+          }
+        }
+      }
+      front.v = if at >= 0 && at < srcs.length() { srcs[at] } else { "" }
+    })
     h.show(fn() { open.get() }, leave=comma_tokens::ms_state_change, fn(s : view::View) -> Unit {
-      lightbox_body(s, images, open, index, title, copy, download)
+      lightbox_body(s, layer, images, open, index, title, copy, download)
     })
   })
 }
 
 fn lightbox_body(
   s : view::View,
+  layer : Layer,
   images : () -> Array[GroupImage],
   open : signals::Signal[Bool],
   index : signals::Signal[Int],
   title : String,
-  copy : Option[(Int) -> Unit],
+  copy : Option[ImageCopy],
   download : Option[(Int) -> Unit],
 ) -> Unit {
   let count = fn() { images().length() }
@@ -976,7 +1143,12 @@ fn lightbox_body(
     let _ = top.over(view::Live::Is(true), edges=(None, Some(inset), Some(inset), None)).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).alpha(view::Live::By(fn() { chrome(top) }))
     .scale(view::Live::By(fn() { if scaled { comma_tokens::motion_scale_action_pressed + (1.0 - comma_tokens::motion_scale_action_pressed) * chrome(top) } else { 1.0 } }))
     match copy {
-      Some(f) => { let _ = film_button(top, comma_icons::outlined_square_behind_square_6, fn() { "Copy image" }, fn() { f(at()) }) }
+      // (Copy (`copyImage`): the picture in front, by its `src`; what was said of another not shown, its answer let go)
+      Some(c) => {
+        let front = fn() { let all = images(); let i = at(); if i >= 0 && i < all.length() { all[i].src } else { "" } }
+        let b = film_button(top, comma_icons::outlined_square_behind_square_6, fn() { c.label(front) }, fn() { c.press(top, signals::untracked(front), front) }, glyph=fn(g : view::View) { copy_glyph(g, c, front, fn() { comma_tokens::palette_base_black }) })
+        tooltip_node(layer, b, fn() { c.tip(front) })
+      }
       None => ()
     }
     match download {

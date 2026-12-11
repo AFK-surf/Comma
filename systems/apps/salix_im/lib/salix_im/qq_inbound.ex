@@ -293,6 +293,7 @@ defmodule SalixIM.QQInbound do
         )
         |> case do
           {:error, :ignored} -> {:ok, @ack}
+          {:error, {:ignored, _reason}} -> {:ok, @ack}
           result -> result
         end
     end
@@ -425,6 +426,7 @@ defmodule SalixIM.QQInbound do
 
   defp permanent?(reason) when reason in [:not_found, :duplicate, :already_delivered], do: true
 
+  defp permanent?({:ignored, _reason}), do: true
   defp permanent?({:bad_request, _message}), do: true
   defp permanent?(_reason), do: false
 

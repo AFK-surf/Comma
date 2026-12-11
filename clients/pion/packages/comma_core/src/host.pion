@@ -174,6 +174,9 @@ pub enum Effect {
   StoreDelete(String)
   StoreDeletePrefix(String)
   StoreBatch(ImmArray[StoreOp])
+  // A batch written as one whose own answer is wanted: `Input::StoreKept` with the same id (`Core::keep_batch`), true
+  // only when the store wrote it on the device (a store kept only in memory where a disk was asked for answers false).
+  StoreKeep(Int, ImmArray[StoreOp])
   // Desktop voice call WebSocket (`comma.voice.v1`, voice_call.pion):
   // (conn_id, call_gen, sessions_url, api_key, first_frame_json)
   // `call_gen` identifies one logical call (unchanged across `session.resume`, bumped on every new call).
@@ -187,9 +190,17 @@ pub enum Effect {
   MeshOpen(Int, String, Array[String], String)
   // A request to a station, given up after the timeout (ms): answered by `MeshDone`.
   MeshAsk(Int, MeshAskRequest, Int)
+  // A station's event stream (`stations.stream`), its time running until its head: said by `MeshHead`, `MeshChunk`s,
+  // then `MeshDone` (answered: it ended); `MeshCancel` ends it.
+  MeshStream(Int, MeshAskRequest, Int)
   MeshCancel(Int)
   // The account changed: every station link let go (the endpoint, this device's, stays).
   MeshReset
+  // Carries this device's packets to a workspace's stations through Salix, the relay of last resort, on the socket the
+  // single-use ticket opens at the URL (`StationLinks.relay`): said by `MeshCarry` once Salix took this endpoint's id
+  // there or it failed, then once the socket closed. `MeshUncarry` closes it, or gives up its opening: never said then.
+  MeshCarry(Int, String, String)
+  MeshUncarry(Int)
 }
 
 pub enum Input {
@@ -216,6 +227,15 @@ pub enum Input {
   // The endpoint is bound: its id and the key it was bound with (hex), or why not.
   MeshOpened(Int, Result[(String, String), String])
   MeshDone(Int, MeshResult)
+  // A `StoreKeep`'s answer: its id, and whether that batch was kept on the device.
+  StoreKept(Int, Bool)
+  // A station's event stream opened (status, headers), and each piece of its body, before its `MeshDone`.
+  MeshHead(Int, Int, Array[(String, String)])
+  MeshChunk(Int, Bytes)
+  // A `MeshCarry`'s socket: registered (Ok), failed before it was (Err: why, never the ticket or the URL), or closed
+  // after it was (`MeshCarryEnded`).
+  MeshCarried(Int, Result[Unit, String])
+  MeshCarryEnded(Int)
 }
 
 pub enum Theme {
@@ -247,6 +267,8 @@ pub enum CoreCmd {
   OpenChat(String, String)
   CloseChat(String)
   LoadOlder(String)
+  // Its read again now (conversationChannel.ts `refresh`: a sync warning's Retry).
+  RefreshChat(String)
   // A Task's history before what its transcript holds, read for its Activity alone (`chatView.readTaskActivity`).
   ReadTaskActivity(String)
   // The messages around a message the transcript does not hold (conversation, message id) (`chat.messageContext`).
@@ -331,6 +353,9 @@ pub enum CoreCmd {
   UploadDriveFile(String, String, ImmArray[Byte], Option[String])
   // Delete a file in a writable hosted Drive space: (key, file_id, expected_etag).
   DeleteDriveFile(String, String, Option[String])
+  // This device's Drive node ready, as it is (drive_node.pion): (its origin, the zone that names it, the device's name).
+  // Looked at once for each sign-in; enrolled in the Workspace's network when named by its key alone.
+  DriveNodeReady(String, String, String)
   // --- Remote Agent Browser (agent_browser.pion) ---
   WatchSessionBrowser(String, String, String)
   UnwatchSessionBrowser
@@ -375,28 +400,34 @@ pub enum CoreCmd {
   SendAfterUploads(String, String, ImmArray[(String, String)])
   // --- Plugins and channels (plugins.pion) ---
   OpenPlugins
-  SetPluginEnabled(String, Bool)
-  // The pages an install is started from are shown, or were left: a sign-in in the browser is checked only while shown.
-  PluginsShown(Bool)
+  // An uninstall (`plugin.uninstall`): (workspace, plugin).
+  UninstallPlugin(String, String)
+  // An install or a reconnect (`plugin.install`, `plugin.reauthorize`): in its own workspace, whatever page shows.
+  InstallPlugin(PluginAsk)
+  ReauthorizePlugin(PluginAsk)
+  // A window came to the front (`plugin.authorization.check`): the sign-in waited on is checked at once.
+  CheckPluginAuthorization
   // Loads an installed plugin's detail resources: stations, tool groups, personal sources.
   LoadPluginDetail(String)
   ClosePluginDetail
-  DisconnectPluginStation(String, String)
-  SetPluginToolGroup(String, String, Bool)
-  ReauthorizePluginSource(String, String, Option[String])
-  AddPluginSourceAccount(String, String)
-  RepairPluginSourceAccount(String, String, String)
+  // What a plugin's page asks, each naming the workspace of the page that asks first.
+  DisconnectPluginStation(String, String, String)
+  SetPluginToolGroup(String, String, String, Bool)
   // Switching or checking a source's account (`plugin.sources.prepare`/`confirm`/`cancel`/`remove`).
-  PreparePluginSource(String, String, String)
-  PreparePluginSourceWithMode(String, String, String, String)
-  ConfirmPluginSource(String)
-  CancelPluginSource(String)
-  RemovePluginSourceAccount(String, String, String)
+  PreparePluginSource(String, String, String, String)
+  PreparePluginSourceWithMode(String, String, String, String, String)
+  ConfirmPluginSource(String, String)
+  CancelPluginSource(String, String)
+  RemovePluginSourceAccount(String, String, String, String)
   // The credential an install waits for, typed (`config_values`), or the form closed.
-  SubmitPluginCredentials(String, String)
-  ClosePluginCredentials
-  // An install under way let go: its request's answer, and the scan it shows (PluginScanDialog's Cancel, plugins.ts:1450).
-  CancelPluginInstall(String)
+  // (workspace, plugin, the form's number, typed); its form closed (workspace, plugin, its number).
+  SubmitPluginCredentials(String, String, Int, String)
+  ClosePluginCredentials(String, String, Int)
+  // A scan dialog's Cancel: (workspace, plugin, the scan's wait it shows).
+  CancelPluginDialog(String, String, Int)
+  // An install or a reconnect under way let go (`plugin.cancel`, plugins.ts:1490): (workspace, plugin) its request and
+  // its sign-in or scan (PluginScanDialog's Cancel), or with a state only that sign-in (its page failed to open).
+  CancelPluginInstall(String, String, Option[String])
   // Lightweight one-shot message preview read for Home "To decide" cards: (group, conversation).
   LoadTaskPreview(String, String)
   // Per-group Task board order (`core/src/task-order.ts`): load all buckets or update one bucket's visible order.

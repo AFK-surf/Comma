@@ -69,7 +69,7 @@ defmodule SalixMeetTest do
     end
 
     SalixStore.S3.Fake.reset()
-    Repo.query!("TRUNCATE meeting_group_projections")
+    Repo.query!("DELETE FROM meeting_group_projections")
     :ok = MeetingGroupProjections.mark_ready(%{"mode" => "test"})
     :ok = MeetingGroupProjectionReadiness.refresh()
 
@@ -282,7 +282,7 @@ defmodule SalixMeetTest do
 
   test "legacy state stays unavailable until the later online backfill seals readiness" do
     SalixStore.S3.Fake.reset()
-    Repo.query!("TRUNCATE meeting_group_projections")
+    Repo.query!("DELETE FROM meeting_group_projections")
     Repo.query!("DELETE FROM salix_cutover_markers WHERE name = 'meeting_group_projection_v1'")
     :ok = MeetingGroupProjectionReadiness.refresh()
     id = "mtg-legacy-backfill"
@@ -316,7 +316,7 @@ defmodule SalixMeetTest do
 
   test "later online backfill seals an empty authoritative corpus" do
     SalixStore.S3.Fake.reset()
-    Repo.query!("TRUNCATE meeting_group_projections")
+    Repo.query!("DELETE FROM meeting_group_projections")
     Repo.query!("DELETE FROM salix_cutover_markers WHERE name = 'meeting_group_projection_v1'")
     :ok = MeetingGroupProjectionReadiness.refresh()
 

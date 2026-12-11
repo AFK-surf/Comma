@@ -26,7 +26,8 @@
 # --prebuilt: a release build of comma_desktop made already (this script then builds nothing).
 # --mesh-lib (COMMA_MESH_LIB): the clients' iroh the app reaches stations with (clients/pion/packages/comma_mesh), put in
 #   resources/native/<os>/<arch>/; without it, R2's prebuilt one (systems/station/scripts/native.ts fetch client-mesh)
-#   when there is one, else none, said so: that build reaches no station.
+#   when there is one, else none, said so: that build reaches no station. With --staging-full a build with none fails.
+#   COMMA_MESH_FETCH=0: never fetch R2's (an offline test then sees only --mesh-lib / COMMA_MESH_LIB).
 #
 # The build's identity goes to `build.json` beside the fonts (src/release.pion reads it). The fonts are
 # clients/packages/ui/src/fonts' Inter and Geist Mono (WOFF2), made TrueType here (python3 with fontTools) unless
@@ -119,10 +120,15 @@ repo="$(cd "$clients/.." && pwd)"
 # where; nothing when there is none.
 bundle_mesh() {
   local src="$mesh_lib" dir
-  if [ -z "$src" ] && command -v node > /dev/null 2>&1 && dir="$(node "$repo/systems/station/scripts/native.ts" fetch client-mesh "$1" 2> /dev/null)"; then
+  if [ -z "$src" ] && [ "${COMMA_MESH_FETCH:-1}" != "0" ] && command -v node > /dev/null 2>&1 && dir="$(node "$repo/systems/station/scripts/native.ts" fetch client-mesh "$1" 2> /dev/null)"; then
     src="$(find "$dir" -maxdepth 1 -type f -name '*comma_mesh*' | head -1)"
   fi
   if [ -z "$src" ]; then
+    # (a Staging build people are moved to reaches their stations: its mesh library is required, never a note)
+    if [ "$staging_full" = "1" ]; then
+      echo "package.sh: --staging-full set but no mesh library for $1 (--mesh-lib / COMMA_MESH_LIB, or R2's prebuilt client-mesh through node): this build would reach no station" >&2
+      exit 1
+    fi
     echo "package.sh: note: no mesh library for $1 (set --mesh-lib / COMMA_MESH_LIB): this build reaches no station" >&2
     return 0
   fi
@@ -210,14 +216,19 @@ done
 icons="${ICON_DIR:-$clients/apps/electron/build/icons/$channel}"
 
 # The build's identity (src/release.pion) into build.json $2, JSON-escaped by Node or Python, whichever is here: $1 the
-# identity the packed program said (packed_identity), never --identity's word.
+# identity the packed program said (packed_identity), never --identity's word. Also the release's PostHog project key and
+# host (COMMA_POSTHOG_KEY, COMMA_POSTHOG_HOST: "" when not given, and the app then sends no analytics; never printed)
+# and the commit it was built from (COMMA_BUILD_SHA, else GITHUB_SHA, else this checkout's HEAD; "unknown" unless 40 hex).
 write_build_json() {
+  local sha="${COMMA_BUILD_SHA:-${GITHUB_SHA:-}}"
+  [ -n "$sha" ] || sha="$(git -C "$repo" rev-parse HEAD 2> /dev/null || true)"
+  [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || sha=unknown
   if command -v node > /dev/null 2>&1; then
-    node -e 'const [v,c,ch,b,id,o]=process.argv.slice(1);require("fs").writeFileSync(o,JSON.stringify({version:v,versionCode:Number(c),channel:ch,feedBase:b,identity:id},null,2)+"\n")' \
-      "$version" "$code" "$channel" "${COMMA_FEED_BASE:-}" "$1" "$2"
+    node -e 'const [v,c,ch,b,id,o,s]=process.argv.slice(1),e=process.env;require("fs").writeFileSync(o,JSON.stringify({version:v,versionCode:Number(c),channel:ch,feedBase:b,identity:id,posthogKey:e.COMMA_POSTHOG_KEY||"",posthogHost:e.COMMA_POSTHOG_HOST||"",buildSha:s},null,2)+"\n")' \
+      "$version" "$code" "$channel" "${COMMA_FEED_BASE:-}" "$1" "$2" "$sha"
   else
-    python3 -c 'import json,sys;v,c,ch,b,id,o=sys.argv[1:];open(o,"w").write(json.dumps({"version":v,"versionCode":int(c),"channel":ch,"feedBase":b,"identity":id},indent=2)+"\n")' \
-      "$version" "$code" "$channel" "${COMMA_FEED_BASE:-}" "$1" "$2"
+    python3 -c 'import json,os,sys;v,c,ch,b,id,o,s=sys.argv[1:];e=os.environ;open(o,"w").write(json.dumps({"version":v,"versionCode":int(c),"channel":ch,"feedBase":b,"identity":id,"posthogKey":e.get("COMMA_POSTHOG_KEY",""),"posthogHost":e.get("COMMA_POSTHOG_HOST",""),"buildSha":s},indent=2)+"\n")' \
+      "$version" "$code" "$channel" "${COMMA_FEED_BASE:-}" "$1" "$2" "$sha"
   fi
 }
 # The identity the program at $1 says it was packed with (`--build-identity`, src/release.pion packed_identity_report:

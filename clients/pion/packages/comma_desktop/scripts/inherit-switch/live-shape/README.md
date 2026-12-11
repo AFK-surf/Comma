@@ -1,0 +1,4 @@
+The Electron Windows staging feed's public metadata as it was on 2026-12-10T18:30:01Z, fetched read-only, with no
+credential, from `https://cue-release.afk.surf/comma/electron/staging/win32/` (`releases.staging.json`,
+`assets.staging.json`, `RELEASES-staging`, `setup.staging.txt`). `fixture.mjs` builds the drills' old feed from its
+shape: the same keys and entries, with small stand-in packages whose hashes and sizes are their own.

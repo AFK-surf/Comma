@@ -83,9 +83,3 @@ export const filledAppIconVariant: CentralIconVariant = {
   radius: 2,
   join: "round",
 };
-
-export const OUTLINED_APP_ICON_PACKAGE = centralIconPackage(outlinedAppIconVariant);
-export const REAL_STROKE_APP_ICON_PACKAGE = centralIconPackage(
-  realStrokeAppIconVariant
-);
-export const FILLED_APP_ICON_PACKAGE = centralIconPackage(filledAppIconVariant);

@@ -151,17 +151,26 @@ test "local_station process lifecycle held backoff and clean stop" {
   debug_assert(fs_write_atomic(held_sh, "#!/bin/sh\nexit 3\n", mode_0600=true), "write held.sh")
   debug_assert(ls_fs_chmod_exec(held_sh), "chmod +x held.sh")
   let st_held = LocalStation::new(tmp, tmp, desktop_os(), bin_override=held_sh)
+  let held_said : Array[String] = []
+  st_held.log = fn(line : String) { held_said.push(line) }
+  // (the monotonic clock the HELD window is read on: past the window after this app's first start, another app runs
+  // the directory)
+  let mono = [1000L]
+  st_held.mono = fn() { mono[0] }
   debug_assert(st_held.start(1000L), "spawn held script")
+  mono[0] = 1000L + LOCAL_STATION_HELD_RETRY_WINDOW_MS + 1L
+  let late = 1000L
   let mut code : Option[Int] = None
   for _i in 0..<40 {
-    code = st_held.poll_and_supervise(1100L)
+    code = st_held.poll_and_supervise(late)
     if code.is_some() {
       break
     }
     ls_sleep_ms(20)
   }
-  debug_assert(code == Some(3) && st_held.held && !st_held.running(), "HELD=3 stops restarting")
-  debug_assert(!st_held.start(50000L), "held refuses restart")
+  debug_assert(code == Some(3) && st_held.held && !st_held.running(), "HELD=3 past the window stops restarting")
+  debug_assert(!st_held.start(late + 50000L), "held refuses restart")
+  debug_assert(held_said.length() == 1 && held_said[0].contains("this app does not start one") && st_held.unavailable == LOCAL_STATION_TAKEN, "HELD said in the log, and why for Settings › Devices")
 
   let sleep_sh = tmp + "/sleep.sh"
   debug_assert(fs_write_atomic(sleep_sh, "#!/bin/sh\nsleep 30\n", mode_0600=true), "write sleep.sh")
@@ -172,29 +181,192 @@ test "local_station process lifecycle held backoff and clean stop" {
   debug_assert(!st_run.running() && st_run.stopped, "clean stop terminates child")
 }
 
+test "the previous app's station still holding the directory: tried again until it lets go, each try said" {
+  if desktop_os() == DesktopOs::Windows {
+    // (a launcher made of sh here; on Windows the real launcher's HELD and its retry run through the app's own wiring:
+    // scripts/station-life-check.ps1, in the Windows checks)
+    return
+  }
+  let tmp = "/tmp/comma-ls-held-" + comma_net::os_random_i64().abs().to_string()
+  let _ = fs_mkdir_private(tmp)
+  // (a launcher that answers HELD, saying so as the real one does, while the previous one's lock stands; then runs)
+  let lock = tmp + "/previous-holds"
+  debug_assert(fs_write_atomic(lock, "1", mode_0600=true), "write the previous app's hold")
+  let sh = tmp + "/launcher.sh"
+  debug_assert(fs_write_atomic(sh, "#!/bin/sh\nif [ -f '" + lock + "' ]; then echo 'Another Comma station is running on this data directory' >&2; exit 3; fi\nexec sleep 30\n", mode_0600=true), "write launcher")
+  debug_assert(ls_fs_chmod_exec(sh), "chmod +x launcher")
+  let st = LocalStation::new(tmp, tmp, desktop_os(), bin_override=sh)
+  let said : Array[String] = []
+  st.log = fn(line : String) { said.push(line) }
+  debug_assert(st.start(1000L), "the new app starts its station")
+  let mut code : Option[Int] = None
+  for _i in 0..<100 {
+    code = st.poll_and_supervise(1100L)
+    if code.is_some() {
+      break
+    }
+    ls_sleep_ms(20)
+  }
+  debug_assert(code == Some(3) && !st.held, "HELD right after this app's start: not given up")
+  debug_assert(said.length() == 1 && said[0].contains("trying again") && said[0].contains("Another Comma station"), "the try said, with what the launcher said")
+  // (the previous app's station ends; the next try, after the back-off, runs)
+  let _ = ls_fs_remove(lock)
+  let _ = st.poll_and_supervise(1100L + LOCAL_STATION_BACKOFF_MIN_MS)
+  debug_assert(st.running(), "started again once the previous one let go")
+  st.stop(grace_ms=1000L)
+
+  // (a launcher that is not there: said, and tried again later, as Electron's spawn error)
+  let gone = LocalStation::new(tmp, tmp, desktop_os(), bin_override=tmp + "/no-such-launcher")
+  let gone_said : Array[String] = []
+  gone.log = fn(line : String) { gone_said.push(line) }
+  debug_assert(!gone.start(5000L), "no launcher: not started")
+  debug_assert(gone_said.length() == 1 && gone_said[0].contains("no launcher at") && gone.next_start_ms == 5000L + LOCAL_STATION_BACKOFF_MIN_MS, "said, and a try scheduled")
+}
+
+test "HELD tries: counted and checked against the window as each is made, at most LOCAL_STATION_HELD_RETRIES, then given up and said" {
+  if desktop_os() == DesktopOs::Windows {
+    // (a launcher made of sh here; on Windows the real launcher's HELD and its retry run through the app's own wiring:
+    // scripts/station-life-check.ps1, in the Windows checks)
+    return
+  }
+  let tmp = "/tmp/comma-ls-tries-" + comma_net::os_random_i64().abs().to_string()
+  let _ = fs_mkdir_private(tmp)
+  let sh = tmp + "/held.sh"
+  debug_assert(fs_write_atomic(sh, "#!/bin/sh\nexit 3\n", mode_0600=true), "write held.sh")
+  debug_assert(ls_fs_chmod_exec(sh), "chmod +x held.sh")
+  let ended = fn(st : LocalStation, now : Int64) -> Option[Int] {
+    let mut code : Option[Int] = None
+    for _i in 0..<100 {
+      code = st.poll_and_supervise(now)
+      if code.is_some() {
+        break
+      }
+      ls_sleep_ms(20)
+    }
+    code
+  }
+  // (a retry scheduled just inside the window, due past it: past the window as it would be made, so it is not made)
+  let late = LocalStation::new(tmp, tmp, desktop_os(), bin_override=sh)
+  let mono = [0L]
+  late.mono = fn() { mono[0] }
+  debug_assert(late.start(0L), "first start")
+  mono[0] = LOCAL_STATION_HELD_RETRY_WINDOW_MS - 1L
+  debug_assert(ended(late, 0L) == Some(3) && !late.held && late.held_retries == 0, "HELD just inside the window: a retry scheduled, none made yet")
+  mono[0] = LOCAL_STATION_HELD_RETRY_WINDOW_MS + 9000L
+  let _ = late.poll_and_supervise(late.next_start_ms)
+  debug_assert(!late.running() && late.held && late.held_retries == 0 && late.unavailable == LOCAL_STATION_TAKEN, "due past the window: not made, given up")
+
+  // (every try within the window made, the last not cancelled by an early count; the next HELD gives up)
+  let six = LocalStation::new(tmp, tmp, desktop_os(), bin_override=sh)
+  let said : Array[String] = []
+  six.log = fn(line : String) { said.push(line) }
+  let t = [0L]
+  six.mono = fn() { t[0] }
+  debug_assert(six.start(0L), "first start")
+  let mut starts = 1
+  for _k in 0..<LOCAL_STATION_HELD_RETRIES {
+    debug_assert(ended(six, 0L) == Some(3) && !six.held, "HELD within the window: a retry scheduled")
+    t[0] = t[0] + 1000L
+    let _ = six.poll_and_supervise(six.next_start_ms)
+    if six.running() {
+      starts = starts + 1
+    }
+  }
+  debug_assert(starts == 1 + LOCAL_STATION_HELD_RETRIES && six.held_retries == LOCAL_STATION_HELD_RETRIES, "six retries made")
+  debug_assert(ended(six, 0L) == Some(3) && six.held && six.unavailable == LOCAL_STATION_TAKEN, "the seventh HELD gives up")
+  debug_assert(said.length() == LOCAL_STATION_HELD_RETRIES + 1 && said[said.length() - 1].contains("does not start one"), "each try said, and the end")
+}
+
+test "the quit's waiter: both stopped ends the wait; neither by the deadline ends it at the deadline" {
+  let a = AtomicInt::new(1)
+  let b = AtomicInt::new(1)
+  let t0 = clock_monotonic_us() / 1000L
+  quit_waiter(a, b, t0 + 5000L)
+  debug_assert(clock_monotonic_us() / 1000L - t0 < 1000L, "both stopped: no wait")
+  let c = AtomicInt::new(0)
+  let t1 = clock_monotonic_us() / 1000L
+  quit_waiter(c, b, t1 + 300L)
+  let waited = clock_monotonic_us() / 1000L - t1
+  debug_assert(waited >= 300L && waited < 2000L, "the station not stopped: waited to the deadline, not past it")
+}
+
+test "connector_runtime connection file named as the Electron app names it" {
+  // (index.ts `workspaceStateDirName`, values from it: a plain id; characters outside `[A-Za-z0-9._-]`, longer than 64)
+  let base = fn(ws : String) -> String {
+    let p = connector_instance_config_path("/s", ws)
+    p.slice("/s/connector/instances/".length(), p.length())
+  }
+  debug_assert(base("ws_plain") == "ws_plain-078b1108397b.json", "a plain id: " + base("ws_plain"))
+  debug_assert(base("ws.team-01") == "ws.team-01-23adfa37042e.json", "an id with . and -: " + base("ws.team-01"))
+  let x70 = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+  debug_assert(base("ws/ä b:" + x70) == "ws___b_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx-7485021800e6.json", "replaced and cut at 64")
+  debug_assert(connector_instance_status_path("/s", "ws_plain") == "/s/connector/instances/ws_plain-078b1108397b.json.status.json", "its status beside it")
+}
+
 test "connector_runtime instances dir retiring tokens strict scope fail-closed and connected ack" {
   // System proxy rules (system-proxy.ts)
   debug_assert(proxy_query_url("wss://api.comma.surf/ws") == "https://api.comma.surf/ws", "wss -> https")
   debug_assert(proxy_query_url("ws://127.0.0.1:8080/ws") == "http://127.0.0.1:8080/ws", "ws -> http")
-  debug_assert(station_proxy("DIRECT").is_none(), "DIRECT -> None")
-  debug_assert(station_proxy("PROXY 127.0.0.1:7890; DIRECT") == Some("http://127.0.0.1:7890"), "PROXY -> http://")
-  debug_assert(station_proxy("HTTPS proxy.corp:443") == Some("https://proxy.corp:443"), "HTTPS -> https://")
-  debug_assert(station_proxy("SOCKS5 127.0.0.1:1080") == Some("socks5://127.0.0.1:1080"), "SOCKS5 -> socks5://")
 
   let tmp = "/tmp/comma-cr-test-" + comma_net::os_random_i64().abs().to_string()
   let station_data = tmp + "/station"
   let inst_dir = connector_instances_dir(station_data)
   debug_assert(inst_dir.ends_with("/connector/instances"), "uses real connector/instances dir")
   let _ = fs_mkdir_private(inst_dir)
-  // Leftover retirement in connector/instances: parses (workspace_id, token) for revocation BEFORE deleting files
+  // Leftover retirement in connector/instances (index.ts `#retireLeftovers`): every Workspace connection, whatever its
+  // name, is removed with its status and its credential returned for revocation; any other file is left
   let stale_path = inst_dir + "/ws-stale.json"
   let stale_status = stale_path + ".status.json"
   let _ = fs_write_atomic(stale_path, "{\"comma\":{\"workspace_id\":\"ws_crash\"},\"connector\":{\"connector_token\":\"ctok_crash_1\"}}", mode_0600=true)
   let _ = fs_write_atomic(stale_status, "{\"state\":\"connected\"}", mode_0600=true)
+  let named_path = connector_instance_config_path(station_data, "ws_named")
+  let named_status = named_path + ".status.json"
+  let _ = fs_write_atomic(named_path, "{\"comma\":{\"workspace_id\":\"ws_named\"},\"connector\":{\"connector_token\":\"ctok_named\"}}", mode_0600=true)
+  let _ = fs_write_atomic(named_status, "{\"state\":\"connected\"}", mode_0600=true)
+  let static_path = inst_dir + "/static.json"
+  let static_text = "{\"connector\":{\"alias\":\"comma\",\"connector_token\":\"ctok_static\"}}"
+  let _ = fs_write_atomic(static_path, static_text, mode_0600=true)
+  let broken_path = inst_dir + "/ws-broken.json"
+  let _ = fs_write_atomic(broken_path, "{not json", mode_0600=true)
+  let unreadable_path = inst_dir + "/unreadable.json"
+  let _ = fs_mkdir_private(unreadable_path)
   let rt = WorkspaceConnectorRuntime::new(tmp, station_data, tmp, tmp)
   let leftover_revs = rt.retire_leftovers()
-  debug_assert(leftover_revs == [("ws_crash", "ctok_crash_1")], "retired leftover ws-*.json returns credential to revoke")
-  debug_assert(!ls_fs_exists(stale_path) && !ls_fs_exists(stale_status), "leftover ws-*.json and .status.json deleted")
+  debug_assert(
+    leftover_revs.length() == 2 && leftover_revs.contains(("ws_crash", "ctok_crash_1")) && leftover_revs.contains(("ws_named", "ctok_named")),
+    "both Workspace connections retired, their credentials returned to revoke",
+  )
+  debug_assert(!ls_fs_exists(stale_path) && !ls_fs_exists(stale_status), "an earlier ws-<dir>.json and its status removed")
+  debug_assert(!ls_fs_exists(named_path) && !ls_fs_exists(named_status), "a leftover <dir>.json and its status removed")
+  debug_assert(ls_fs_read_text(static_path) == Some(static_text), "a file of another shape left")
+  debug_assert(ls_fs_exists(broken_path) && ls_fs_exists(unreadable_path), "a file that does not parse or cannot be read left")
+  // (a removal that fails stops there, as Electron's does: the token is returned only once the file and its status are
+  // gone, so a connection file still in place never names a revoked token)
+  if desktop_os() != DesktopOs::Windows {
+    let held_dir = tmp + "/held/station"
+    let held_inst = connector_instances_dir(held_dir)
+    let _ = fs_mkdir_private(held_inst)
+    let held_file = connector_instance_config_path(held_dir, "ws_held")
+    let _ = fs_write_atomic(held_file, "{\"comma\":{\"workspace_id\":\"ws_held\"},\"connector\":{\"connector_token\":\"ctok_held\"}}", mode_0600=true)
+    let _ = fs_write_atomic(held_file + ".status.json", "{\"state\":\"connected\"}", mode_0600=true)
+    let held_rt = WorkspaceConnectorRuntime::new(tmp, held_dir, tmp, tmp)
+    // (the directory readable, nothing in it removable; as root a mode stops nothing: then there is nothing to show)
+    let _ = chmod(held_inst.as_cstr(), 320)
+    let revs = held_rt.retire_leftovers()
+    let held = ls_fs_exists(held_file)
+    let _ = chmod(held_inst.as_cstr(), 448)
+    if held {
+      debug_assert(revs == [], "the file not removed: no token returned")
+      debug_assert(ls_fs_exists(held_file + ".status.json"), "the file not removed: its status left")
+    }
+  }
+  let held_status = connector_instance_config_path(station_data, "ws_held_status")
+  let _ = fs_write_atomic(held_status, "{\"comma\":{\"workspace_id\":\"ws_held_status\"},\"connector\":{\"connector_token\":\"ctok_held_status\"}}", mode_0600=true)
+  // (a status that will not go: a directory with a file in it)
+  let _ = fs_mkdir_private(held_status + ".status.json")
+  let _ = fs_write_atomic(held_status + ".status.json/x", "x", mode_0600=true)
+  debug_assert(rt.retire_leftovers() == [], "its status not removed: no token returned")
+  debug_assert(!ls_fs_exists(held_status) && ls_fs_exists(held_status + ".status.json"), "the file removed, its status left")
 
   // Team Workspace refusal
   debug_assert(rt.admit_workspace("ws_team", true, 1000L).is_err(), "team workspace refused")
@@ -230,7 +402,9 @@ test "connector_runtime instances dir retiring tokens strict scope fail-closed a
       ""
     }
   }
-  debug_assert(cfg1.contains("/connector/instances/ws-") && ls_fs_exists(cfg1), "instance config written in connector/instances")
+  // (named as the Electron app names it: the station's host for the connection is `salix:<name>`, the one the
+  // Workspace's lent accounts are kept under)
+  debug_assert(cfg1 == inst_dir + "/" + connector_workspace_dir_name("ws_1") + ".json" && ls_fs_exists(cfg1), "instance config written as connector/instances/<dir>.json")
   let tok1_renewed = comma_protocol::ConnectorToken::{ ..tok1, token: "ctok_1_renewed" }
   debug_assert(rt.apply_token("ws_1", tok1_renewed, 1005000L).is_ok(), "renewed token applied")
 
@@ -298,9 +472,9 @@ test "local_file_snapshot station parseRecord layout 64MiB+ write and 409 wait-f
   let blk = entry.to_block()
   debug_assert(!blk.local_file_ref.contains("/tmp/") && blk.display_name == "secret-notes.txt", "no host path leak")
 
-  // StationWorkerState::Start revokes crash-leftover ws-*.json credentials before removing files,
+  // StationWorkerState::Start revokes crash-leftover connection credentials (here a file under this app's earlier name) before removing files,
   // and LocalFilesReadinessChanged only flips true when .status.json acks connected + local_file_index_version == 2.
-  let st = StationWorkerState::new(tmp, tmp, desktop_os())
+  let st = StationWorkerState::new(tmp, tmp, tmp, desktop_os())
   let inst_dir = connector_instances_dir(tmp + "/station")
   let _ = fs_mkdir_private(inst_dir)
   let crash_cfg = inst_dir + "/ws-prev.json"
@@ -310,9 +484,9 @@ test "local_file_snapshot station parseRecord layout 64MiB+ write and 409 wait-f
   station_step_at(500L, "", st, StationCmd::Start, emit)
   debug_assert(
     events.length() == 1 && match events[0] { StationEv::NeedRevokeToken("ws_prev", "ctok_prev", _) => true; _ => false },
-    "Start emits NeedRevokeToken for crash-leftover ws-*.json before cleanup",
+    "Start emits NeedRevokeToken for a crash-leftover connection before cleanup",
   )
-  debug_assert(!ls_fs_exists(crash_cfg), "Start removes leftover ws-*.json")
+  debug_assert(!ls_fs_exists(crash_cfg), "Start removes the leftover connection")
   events.clear()
 
   let _ = st.connector.admit_workspace("ws_1", false, 1000L)
@@ -405,6 +579,13 @@ test "connector_runtime writes bundled Windows cua-driver.exe into electron.comp
   let found = resolve_bundled_computer_use_helper("C:\\Comma\\resources", DesktopOs::Windows, fn(p : String) { p == bundled })
   debug_assert(found == bundled, "discovers bundled Windows cua-driver.exe: " + found)
   debug_assert(resolve_bundled_computer_use_helper("/App/Contents/Resources", DesktopOs::MacOS, fn(_p : String) { true }) == "", "non-Windows returns empty")
+  // (an inheriting build: the Electron app's place, never this package's own)
+  let old = "C:\\Comma\\resources\\native\\win32\\x64\\native\\windows\\cua-driver.exe"
+  debug_assert(resolve_bundled_computer_use_helper("C:\\Comma\\resources", DesktopOs::Windows, fn(p : String) { p == old }, inherit=true) == old, "inheriting: the Electron app's place")
+  debug_assert(resolve_bundled_computer_use_helper("C:\\Comma\\resources", DesktopOs::Windows, fn(p : String) { p == bundled }, inherit=true) == old, "inheriting: the Electron app's place even when only the own place has one")
+  // (missing from its place, a copy beside Station's Node: the place is still given, so Station never looks for one)
+  let beside_node = "C:\\Comma\\resources\\native\\station\\node\\native\\windows\\cua-driver.exe"
+  debug_assert(resolve_bundled_computer_use_helper("C:\\Comma\\resources", DesktopOs::Windows, fn(p : String) { p == beside_node }, inherit=true) == old, "inheriting: the place given though it is missing")
   let tok = comma_protocol::ConnectorToken::{
     token: "ct_win_1",
     server: "wss://salix.example/ws",
@@ -426,6 +607,8 @@ test "connector_runtime writes bundled Windows cua-driver.exe into electron.comp
     "C:\\Comma\\resources",
     "C:\\data",
     None,
+    mesh=true,
+    synch_data_dir="",
     computer_use_helper_app=found,
   )
   match json::parse(cfg_str) {
@@ -456,9 +639,11 @@ test "connector credential: what the server's mint answer carries in its env nev
   // own keys belong there (Electron: COMMA_CLIENT_CONTROL_*, SYNCH_DATA_DIR), never the device's credential)
   let tmp = "/tmp/comma-env-" + comma_net::os_random_i64().abs().to_string()
   let _ = fs_mkdir_private(tmp)
-  let st = StationWorkerState::new(tmp, tmp, desktop_os())
+  let st = StationWorkerState::new(tmp, tmp, tmp, desktop_os())
   let events : Array[StationEv] = []
   let emit = fn(ev : StationEv) { events.push(ev) }
+  // (a person's own workspace, as the core's list says: it may use this computer's Drive)
+  publish_drive_grants(st.connector.drive_grants, ["ws_env"])
   station_step_at(1000L, "", st, StationCmd::AdmitWorkspace("ws_env", false), emit)
   let tok = comma_protocol::ConnectorToken::{
     token: "salix_tok_secret",
@@ -481,12 +666,571 @@ test "connector credential: what the server's mint answer carries in its env nev
       return
     }
   }
-  let env_keys = match cfg.get("electron") {
-    Some(e) => match e.get("env") { Some(json::Json::Object(m)) => m.keys().length(); _ => -1 }
-    None => -1
+  let keys : Array[String] = []
+  let env_obj = match cfg.get("electron") {
+    Some(e) => e.get("env")
+    None => None
   }
-  debug_assert(env_keys == 0, "electron.env holds none of the mint answer's env: " + text)
+  match env_obj {
+    Some(json::Json::Object(m)) => {
+      for k in m.keys() {
+        keys.push(k)
+      }
+    }
+    _ => keys.push("<none>")
+  }
+  let env_keys = keys.join(",")
+  debug_assert(env_keys == "SYNCH_DATA_DIR", "electron.env holds only the app's own key, none of the mint answer's env: " + text)
   // (the station connects with the connection's own fields)
   let conn_tok = match cfg.get("connector") { Some(c) => c.get_str("connector_token").unwrap_or(""); None => "" }
   debug_assert(conn_tok == "salix_tok_secret" && text.split("salix_tok_secret").length() == 2, "the credential only in connector.connector_token")
+}
+
+// (the station loop over a scripted hand-in: nothing ever arrives unless `cmds` holds it at that time; each wait moves
+// the monotonic clock by what was asked; `slow` makes the step of a command take that long; the loop ends before a
+// wait would pass `until`)
+fn serve_scripted(mono : Array[Int64], until : Int64, cmds : Array[(Int64, StationCmd)], slow : Int64, step : (StationCmd) -> Unit) -> Unit {
+  station_serve(fn(ms : Int64) -> StationIn {
+    if cmds.length() > 0 && cmds[0].0 <= mono[0] + ms {
+      let (at, cmd) = cmds.remove(0)
+      if at > mono[0] { mono[0] = at }
+      return StationIn::Cmd(cmd)
+    }
+    if mono[0] + ms > until {
+      return StationIn::Closed
+    }
+    mono[0] = mono[0] + ms
+    StationIn::Idle
+  }, fn() { mono[0] }, fn(cmd : StationCmd) {
+    match cmd {
+      StationCmd::Tick => ()
+      _ => mono[0] = mono[0] + slow
+    }
+    step(cmd)
+  })
+}
+
+test "station loop: with no frame and nothing asked it ticks every 2 s and renews a due credential" {
+  // (Electron: Main's `CREDENTIAL_WATCH_MS` timer. Here no window, no frame hook: the loop main.pion runs, its wait
+  // timing out, driving the worker's real step; the wall clock moves with the monotonic one)
+  let tmp = "/tmp/comma-tick-" + comma_net::os_random_i64().abs().to_string()
+  let _ = fs_mkdir_private(tmp)
+  let st = StationWorkerState::new(tmp, tmp, tmp, desktop_os())
+  let wall0 = 1000000L
+  let mono : Array[Int64] = [0L]
+  let mints : Array[Int64] = []
+  let ticks : Array[Int64] = []
+  let emit = fn(ev : StationEv) {
+    match ev {
+      StationEv::NeedMintToken("ws_t", _, _, _) => mints.push(mono[0])
+      _ => ()
+    }
+  }
+  station_step_at(wall0, "", st, StationCmd::AdmitWorkspace("ws_t", false), emit)
+  // (a credential living 4 s: renewed at 75% of it, 3 s on)
+  let tok = comma_protocol::ConnectorToken::{ token: "tok_t", server: "wss://example.invalid", connect_url: None, device_id: Some("dev_t"), name: None, alias: None, access_scope: None, expires_at: Some(wall0 / 1000L + 4L), station_device_cutover: false, env: [].to_imm() }
+  station_step_at(wall0, "", st, StationCmd::TokenCreated("ws_t", Ok(tok)), emit)
+  serve_scripted(mono, 9050L, [], 0L, fn(cmd : StationCmd) {
+    match cmd {
+      StationCmd::Tick => ticks.push(mono[0])
+      _ => ()
+    }
+    station_step_at(wall0 + mono[0], "", st, cmd, emit)
+  })
+  debug_assert(ticks == [2000L, 4000L, 6000L, 8000L], "ticked every 2 s with nothing asked: " + ticks.length().to_string())
+  debug_assert(mints.length() >= 2 && mints[1] == 4000L, "the due credential renewed at the first tick past 3 s: " + mints.length().to_string())
+}
+
+test "station loop: the 2 s tick runs on the monotonic clock alone; a slow command is followed by one tick, not a backlog" {
+  // (the loop is handed only the monotonic clock: the wall clock, which credentials' expiries keep, never times it)
+  let mono : Array[Int64] = [0L]
+  let ticks : Array[Int64] = []
+  serve_scripted(mono, 8100L, [], 0L, fn(cmd : StationCmd) {
+    match cmd {
+      StationCmd::Tick => ticks.push(mono[0])
+      _ => ()
+    }
+  })
+  debug_assert(ticks == [2000L, 4000L, 6000L, 8000L], "four ticks in 8.1 s: " + ticks.length().to_string())
+  // (a command taking 7 s at 1 s: one tick right after it, then every 2 s again)
+  let mono2 : Array[Int64] = [0L]
+  let ticks2 : Array[Int64] = []
+  serve_scripted(mono2, 13000L, [(1000L, StationCmd::SignOut)], 7000L, fn(cmd : StationCmd) {
+    match cmd {
+      StationCmd::Tick => ticks2.push(mono2[0])
+      _ => ()
+    }
+  })
+  debug_assert(ticks2 == [8000L, 10000L, 12000L], "one late tick, then the cadence: " + ticks2.length().to_string())
+}
+
+test "station loop: a tick slower than its period still leaves a turn to take a command or the end" {
+  // (the review's probe: each tick takes 2.1 s and the input is closed after the first; the loop must read it)
+  let ms = [0L]
+  let ticks = [0]
+  station_serve(fn(wait : Int64) -> StationIn {
+    if ms[0] >= 2000L { return StationIn::Closed }
+    ms[0] = ms[0] + wait
+    StationIn::Idle
+  }, fn() { ms[0] }, fn(_cmd : StationCmd) {
+    ticks[0] = ticks[0] + 1
+    ms[0] = ms[0] + 2100L
+  })
+  debug_assert(ticks[0] == 1, "one slow tick, then the end read: " + ticks[0].to_string())
+}
+
+// (the system's proxy as the app's own requests read it: here an environment naming one for HTTPS, bypassing `skip`)
+fn proxied_settings() -> comma_net::ProxySettings {
+  comma_net::proxy_settings_from_env(fn(n : String) -> String {
+    if n == "HTTPS_PROXY" { "http://lin:pw@proxy.corp:3128" } else if n == "NO_PROXY" { "skip.example" } else { "" }
+  }).unwrap_or(comma_net::ProxySettings::direct())
+}
+
+test "connector W22: the station dials Salix through the system's proxy the app's own requests take (system-proxy.ts)" {
+  let s = proxied_settings()
+  debug_assert(connector_proxy(s, "wss://api.example.invalid/connector") == Some("http://proxy.corp:3128"), "a WSS server through the HTTPS proxy, its origin alone")
+  debug_assert(connector_proxy(s, "wss://skip.example/connector") is None, "a bypassed host direct")
+  debug_assert(connector_proxy(comma_net::ProxySettings::direct(), "wss://api.example.invalid/connector") is None, "no proxy, direct")
+  debug_assert(connector_proxy(s, "not a url") is None, "an address that is none, direct")
+}
+
+test "connector W22: a new token's connection file names the proxy the system gives for its server, and none where it gives none" {
+  let tmp = "/tmp/comma-proxy-" + comma_net::os_random_i64().abs().to_string()
+  let _ = fs_mkdir_private(tmp)
+  let st = StationWorkerState::new(tmp, tmp, tmp, desktop_os())
+  let emit = fn(_ev : StationEv) { () }
+  let tok = fn(server : String) -> comma_protocol::ConnectorToken {
+    comma_protocol::ConnectorToken::{
+      token: "salix_tok_" + server.length().to_string(),
+      server,
+      connect_url: None,
+      device_id: Some("dev_proxy"),
+      name: None,
+      alias: None,
+      access_scope: None,
+      expires_at: None,
+      station_device_cutover: false,
+      env: ImmArray::from_array([]),
+    }
+  }
+  let proxy_of = fn(cfg_text : String) -> String {
+    match json::parse(cfg_text) {
+      Ok(cfg) => match cfg.get("connector") { Some(c) => c.get_str("proxy").unwrap_or(""); None => "" }
+      Err(_) => "unreadable"
+    }
+  }
+  let asked : Array[String] = []
+  let system = fn(server : String) -> Option[String] {
+    asked.push(server)
+    connector_proxy(proxied_settings(), server)
+  }
+  station_step_at(1000L, "", st, StationCmd::AdmitWorkspace("ws_proxy", false), emit, proxy=system)
+  station_step_at(1000L, "", st, StationCmd::TokenCreated("ws_proxy", Ok(tok("wss://api.example.invalid"))), emit, proxy=system)
+  let text = ls_fs_read_text(connector_instance_config_path(tmp + "/station", "ws_proxy")).unwrap_or("")
+  debug_assert(asked == ["wss://api.example.invalid"], "the system asked for the token's server")
+  debug_assert(proxy_of(text) == "http://proxy.corp:3128" && !text.contains("lin:pw"), "the proxy written, no credential of it: " + text)
+  station_step_at(1000L, "", st, StationCmd::TokenCreated("ws_proxy", Ok(tok("wss://skip.example"))), emit, proxy=system)
+  let after = ls_fs_read_text(connector_instance_config_path(tmp + "/station", "ws_proxy")).unwrap_or("")
+  debug_assert(proxy_of(after) == "" && !after.contains("\"proxy\""), "a server the system sends direct: no proxy: " + after)
+}
+
+// (a connection admitted with a credential for `server` written through `proxy`, its station's status `state` ("" none))
+fn proxy_slot(tmp : String, ws : String, server : String, proxy : (String) -> Option[String], state : String) -> StationWorkerState {
+  let _ = fs_mkdir_private(tmp)
+  let st = StationWorkerState::new(tmp, tmp, tmp, desktop_os())
+  let emit = fn(_ev : StationEv) { () }
+  station_step_at(1000L, "", st, StationCmd::AdmitWorkspace(ws, false), emit, proxy~)
+  let tok = comma_protocol::ConnectorToken::{ token: "tok_follow", server, connect_url: None, device_id: Some("dev_follow"), name: None, alias: None, access_scope: None, expires_at: None, station_device_cutover: false, env: [].to_imm() }
+  station_step_at(1000L, "", st, StationCmd::TokenCreated(ws, Ok(tok)), emit, proxy~)
+  if state != "" {
+    let _ = fs_write_atomic(connector_instance_status_path(tmp + "/station", ws), "{\"state\":\"" + state + "\",\"scope\":\"\"}", mode_0600=true)
+  }
+  st
+}
+
+fn written_proxy(tmp : String, ws : String) -> (String, String) {
+  let text = ls_fs_read_text(connector_instance_config_path(tmp + "/station", ws)).unwrap_or("")
+  match json::parse(text) {
+    Ok(cfg) =>
+      match cfg.get("connector") {
+        Some(c) => (c.get_str("proxy").unwrap_or(""), c.get_str("connector_token").unwrap_or(""))
+        None => ("", "")
+      }
+    Err(_) => ("unreadable", text)
+  }
+}
+
+test "connector W22: while not connected, each tick follows the system's proxy into the same file and credential, both ways; connected or unchanged, nothing is written (connector-runtime.test.ts:475)" {
+  let answer : Array[Option[String]] = [None]
+  let system = fn(_server : String) -> Option[String] { answer[0] }
+  let mints : Array[String] = []
+  let emit = fn(ev : StationEv) {
+    match ev {
+      StationEv::NeedMintToken(ws, _, _, _) => mints.push(ws)
+      _ => ()
+    }
+  }
+  // (direct when written; the user turns a proxy on: the next tick writes it, the credential kept, nothing minted)
+  let tmp = "/tmp/comma-follow-" + comma_net::os_random_i64().abs().to_string()
+  let st = proxy_slot(tmp, "ws_f", "wss://api.example.invalid", system, "")
+  debug_assert(written_proxy(tmp, "ws_f") == ("", "tok_follow"), "written direct")
+  answer[0] = Some("http://proxy.corp:3128")
+  station_step_at(2000L, "", st, StationCmd::Tick, emit, proxy=system)
+  debug_assert(written_proxy(tmp, "ws_f") == ("http://proxy.corp:3128", "tok_follow"), "direct -> proxy, same credential: \{written_proxy(tmp, "ws_f").0}")
+  // (and off again: the next tick writes it direct)
+  answer[0] = None
+  station_step_at(4000L, "", st, StationCmd::Tick, emit, proxy=system)
+  debug_assert(written_proxy(tmp, "ws_f") == ("", "tok_follow"), "proxy -> direct, same credential")
+  debug_assert(mints.length() == 0, "no credential minted for it")
+  // (the same answer: the file is not written again)
+  let cfg = connector_instance_config_path(tmp + "/station", "ws_f")
+  let _ = fs_write_atomic(cfg, "unchanged", mode_0600=true)
+  station_step_at(6000L, "", st, StationCmd::Tick, emit, proxy=system)
+  debug_assert(ls_fs_read_text(cfg).unwrap_or("") == "unchanged", "an unchanged answer writes nothing")
+  // (connected: the system is not followed, the file not written)
+  let tmp2 = "/tmp/comma-follow-" + comma_net::os_random_i64().abs().to_string()
+  answer[0] = None
+  let st2 = proxy_slot(tmp2, "ws_c", "wss://api.example.invalid", system, "connected")
+  let cfg2 = connector_instance_config_path(tmp2 + "/station", "ws_c")
+  let _ = fs_write_atomic(cfg2, "connected", mode_0600=true)
+  answer[0] = Some("http://proxy.corp:3128")
+  station_step_at(2000L, "", st2, StationCmd::Tick, emit, proxy=system)
+  debug_assert(ls_fs_read_text(cfg2).unwrap_or("") == "connected", "a connected station's file is not written")
+}
+
+test "an inheriting Windows build tells Station its Cua Driver's place even when the file is missing, so Station never looks for another" {
+  let place = "C:\\Comma\\current\\resources\\native\\win32\\x64\\native\\windows\\cua-driver.exe"
+  let beside_node = "C:\\Comma\\current\\resources\\native\\station\\node\\native\\windows\\cua-driver.exe"
+  let given = resolve_bundled_computer_use_helper("C:\\Comma\\current\\resources", DesktopOs::Windows, fn(p : String) { p == beside_node }, inherit=true)
+  let tok = comma_protocol::ConnectorToken::{
+    token: "ct_win_2",
+    server: "wss://salix.example/ws",
+    connect_url: None,
+    alias: None,
+    name: None,
+    device_id: Some("dev_win_2"),
+    access_scope: None,
+    expires_at: None,
+    station_device_cutover: false,
+    env: [].to_imm(),
+  }
+  let cfg = build_instance_config_json("ws_win", tok, "", "C:\\data\\connectors\\ws_win", "C:\\data\\local-file-index", "C:\\Comma\\current\\resources\\native\\station", "C:\\data", None, mesh=true, synch_data_dir="", computer_use_helper_app=given)
+  match json::parse(cfg) {
+    Ok(v) =>
+      match v.get("electron") {
+        Some(el) => debug_assert(el.get_str("computer_use_helper_app") == Some(place), "the place, not none and not the copy: " + el.get_str("computer_use_helper_app").unwrap_or("(none)"))
+        None => debug_assert(false, "no electron section: Station would look for one itself")
+      }
+    Err(_) => debug_assert(false, "invalid instance config JSON")
+  }
+}
+
+test "HELD retries touch nothing of the holder's: no revoke, mint or register asked, its connection files unchanged" {
+  if desktop_os() == DesktopOs::Windows {
+    // (a launcher made of sh here; on Windows: scripts/station-life-check.ps1, in the Windows checks)
+    return
+  }
+  let tmp = "/tmp/comma-ls-holder-" + comma_net::os_random_i64().abs().to_string()
+  let _ = fs_mkdir_private(tmp)
+  let sh = tmp + "/held.sh"
+  debug_assert(fs_write_atomic(sh, "#!/bin/sh\nexit 3\n", mode_0600=true), "write held.sh")
+  debug_assert(ls_fs_chmod_exec(sh), "chmod +x held.sh")
+  let st = StationWorkerState::new(tmp, tmp, tmp, desktop_os(), bin_override=sh)
+  let t = [0L]
+  st.station.mono = fn() { t[0] }
+  let asked : Array[String] = []
+  let emit = fn(ev : StationEv) {
+    match ev {
+      StationEv::NeedRevokeToken(ws, _, _) => asked.push("revoke " + ws)
+      StationEv::NeedMintToken(ws, _, _, _) => asked.push("mint " + ws)
+      StationEv::NeedRegisterLocalFile(_, ws, _, _, _) => asked.push("register " + ws)
+      _ => ()
+    }
+  }
+  // (B's first start, as on main: a connection file left in the directory is retired then, a gap main has, PR-B's)
+  station_step_at(0L, "/usr/bin:/bin", st, StationCmd::Start, emit)
+  let first = asked.length()
+  // (the holder A's connection file, written while B waits)
+  let inst = connector_instances_dir(tmp + "/station")
+  let _ = fs_mkdir_private(inst)
+  let a_file = inst + "/ws-holder.json"
+  let a_text = "{\"comma\":{\"workspace_id\":\"ws_holder\"},\"connector\":{\"connector_token\":\"ctok_holder\"}}"
+  debug_assert(fs_write_atomic(a_file, a_text, mode_0600=true), "write the holder's connection file")
+  let listing = ls_fs_list_dir(inst)
+  let tick_until_ended = fn(now : Int64) {
+    for _i in 0..<100 {
+      station_step_at(now, "/usr/bin:/bin", st, StationCmd::Tick, emit)
+      if !st.station.running() {
+        break
+      }
+      ls_sleep_ms(20)
+    }
+  }
+  // (one retry, then all six: each only the launcher started again)
+  for k in 0..<LOCAL_STATION_HELD_RETRIES {
+    tick_until_ended(0L)
+    t[0] = t[0] + 1000L
+    station_step_at(st.station.next_start_ms, "/usr/bin:/bin", st, StationCmd::Tick, emit)
+    debug_assert(asked.length() == first, "retry " + (k + 1).to_string() + ": nothing asked of the server")
+    debug_assert(ls_fs_read_text(a_file) == Some(a_text) && ls_fs_list_dir(inst) == listing, "retry " + (k + 1).to_string() + ": the holder's files as they were")
+  }
+  debug_assert(st.station.held_retries == LOCAL_STATION_HELD_RETRIES, "six retries made")
+}
+
+test "quitting: a tick before the queued Shutdown starts no launcher" {
+  if desktop_os() == DesktopOs::Windows {
+    return
+  }
+  let tmp = "/tmp/comma-ls-quit-" + comma_net::os_random_i64().abs().to_string()
+  let _ = fs_mkdir_private(tmp)
+  let sh = tmp + "/held.sh"
+  debug_assert(fs_write_atomic(sh, "#!/bin/sh\nexit 3\n", mode_0600=true), "write held.sh")
+  debug_assert(ls_fs_chmod_exec(sh), "chmod +x held.sh")
+  let st = LocalStation::new(tmp, tmp, desktop_os(), bin_override=sh)
+  let q = [false]
+  st.quit_asked = fn() { q[0] }
+  debug_assert(st.start(0L), "first start")
+  for _i in 0..<100 {
+    if st.poll_and_supervise(0L).is_some() {
+      break
+    }
+    ls_sleep_ms(20)
+  }
+  debug_assert(!st.running() && st.next_start_ms > 0L, "HELD: a retry scheduled")
+  // (the quit entered; its Shutdown still behind a slow command when the retry falls due)
+  q[0] = true
+  let _ = st.poll_and_supervise(st.next_start_ms)
+  debug_assert(!st.running(), "no launcher started while quitting")
+}
+
+test "the previous app's launcher letting go at 35 s (it forces Node only at about 32 s) is still caught" {
+  if desktop_os() == DesktopOs::Windows {
+    return
+  }
+  let tmp = "/tmp/comma-ls-35s-" + comma_net::os_random_i64().abs().to_string()
+  let _ = fs_mkdir_private(tmp)
+  let lock = tmp + "/previous-holds"
+  debug_assert(fs_write_atomic(lock, "1", mode_0600=true), "write the previous app's hold")
+  let sh = tmp + "/launcher.sh"
+  debug_assert(fs_write_atomic(sh, "#!/bin/sh\nif [ -f '" + lock + "' ]; then exit 3; fi\nexec sleep 30\n", mode_0600=true), "write launcher")
+  debug_assert(ls_fs_chmod_exec(sh), "chmod +x launcher")
+  let st = LocalStation::new(tmp, tmp, desktop_os(), bin_override=sh)
+  let t = [0L]
+  st.mono = fn() { t[0] }
+  debug_assert(st.start(0L), "first start")
+  let mut now = 0L
+  let tries : Array[Int64] = []
+  for _k in 0..<(LOCAL_STATION_HELD_RETRIES + 1) {
+    if st.running() {
+      // (still running: the launcher passed the lock, or this try is still in flight)
+      let mut ended = false
+      for _i in 0..<100 {
+        if st.poll_and_supervise(now).is_some() {
+          ended = true
+          break
+        }
+        ls_sleep_ms(20)
+      }
+      if !ended {
+        break
+      }
+    }
+    if st.held {
+      break
+    }
+    // (the next try falls due: the clock moved by its back-off; the previous one lets go at 35 s)
+    let wait = st.next_start_ms - now
+    now = st.next_start_ms
+    t[0] = t[0] + wait
+    if t[0] >= 35000L {
+      let _ = ls_fs_remove(lock)
+    }
+    tries.push(t[0])
+    let _ = st.poll_and_supervise(now)
+  }
+  let said : Array[String] = []
+  for x in tries {
+    said.push(x.to_string())
+  }
+  debug_assert(st.running() && !st.held, "caught after the lock was let go at 35 s (tries at " + said.join(", ") + " ms)")
+  debug_assert(tries.length() >= 2 && tries[4] == 31000L && tries[5] == 47000L, "back-off 1, 2, 4, 8, 16, 16 s: tries at 31 s and 47 s")
+  st.stop(grace_ms=1000L)
+}
+
+test "the connection's root, where an Agent's relative paths and commands start, is the person's home, never Comma's data" {
+  // (Electron: `connectorFileRoot: app.getPath("home")`; the station resolves `working_dir` "." against `connector.root`,
+  // connector.ts: an exec with no directory runs there)
+  let tmp = "/tmp/comma-root-" + comma_net::os_random_i64().abs().to_string()
+  let home = tmp + "-home"
+  let _ = fs_mkdir_private(tmp)
+  let _ = fs_mkdir_private(home)
+  let st = StationWorkerState::new(tmp, tmp, home, desktop_os())
+  let events : Array[StationEv] = []
+  station_step_at(1000L, "", st, StationCmd::AdmitWorkspace("ws_root", false), fn(ev : StationEv) { events.push(ev) })
+  let tok = comma_protocol::ConnectorToken::{ token: "tok_r", server: "wss://example.invalid", connect_url: None, device_id: Some("dev_r"), name: None, alias: None, access_scope: None, expires_at: None, station_device_cutover: false, env: [].to_imm() }
+  station_step_at(1000L, "", st, StationCmd::TokenCreated("ws_root", Ok(tok)), fn(ev : StationEv) { events.push(ev) })
+  let text = ls_fs_read_text(connector_instance_config_path(tmp + "/station", "ws_root")).unwrap_or("")
+  let root = match json::parse(text) {
+    Ok(v) =>
+      match v.get("connector") {
+        Some(c) =>
+          match c.get("root") {
+            Some(json::Json::Str(r)) => r
+            _ => ""
+          }
+        None => ""
+      }
+    Err(_) => ""
+  }
+  debug_assert(root == home, "root is the person's home: " + root + " in " + text)
+}
+
+test "the person's home: the system's on Windows and macOS (never HOME there), HOME then the system's on Linux, else none" {
+  let sys = fn() { "/home/from-passwd" }
+  debug_assert(pick_user_home(DesktopOs::Linux, "/home/lin", sys) == "/home/lin", "Linux: HOME first, as Chromium's DIR_HOME")
+  debug_assert(pick_user_home(DesktopOs::Linux, "", sys) == "/home/from-passwd", "Linux: HOME missing, the user database")
+  debug_assert(pick_user_home(DesktopOs::Linux, "relative", sys) == "/home/from-passwd", "Linux: HOME not absolute, the user database")
+  debug_assert(pick_user_home(DesktopOs::MacOS, "/tmp/elsewhere", fn() { "/Users/lin" }) == "/Users/lin", "macOS: NSHomeDirectory reads no HOME")
+  debug_assert(pick_user_home(DesktopOs::Windows, "C:\\elsewhere", fn() { "C:\\Users\\Lin" }) == "C:\\Users\\Lin", "Windows: the profile folder")
+  debug_assert(pick_user_home(DesktopOs::Windows, "", fn() { "\\\\server\\lin" }) == "\\\\server\\lin", "a UNC profile is absolute")
+  // (none named: no home, never a fallback)
+  debug_assert(pick_user_home(DesktopOs::Linux, "", fn() { "" }) == "", "Linux: none")
+  debug_assert(pick_user_home(DesktopOs::MacOS, "/Users/lin", fn() { "" }) == "", "macOS: the system names none: not HOME either")
+  debug_assert(pick_user_home(DesktopOs::Windows, "C:\\Users\\lin", fn() { "" }) == "", "Windows: the system names none")
+  debug_assert(pick_user_home(DesktopOs::Windows, "", fn() { "relative" }) == "", "Windows: a relative answer is none")
+  // (the real system here: an absolute home)
+  let real = system_user_home()
+  debug_assert(if desktop_os() == DesktopOs::Windows { real.length() > 3 } else { real.starts_with("/") }, "the system names a home: " + real)
+}
+
+test "no home, no connection: nothing minted or written, the reason said, a scope change refused" {
+  let tmp = "/tmp/comma-nohome-" + comma_net::os_random_i64().abs().to_string()
+  let _ = fs_mkdir_private(tmp)
+  let st = StationWorkerState::new(tmp, tmp, "", desktop_os())
+  let events : Array[StationEv] = []
+  let emit = fn(ev : StationEv) { events.push(ev) }
+  station_step_at(1000L, "", st, StationCmd::AdmitWorkspace("ws_h", false), emit)
+  debug_assert(events.length() == 1 && (match events[0] { StationEv::ConnectorBlocked("ws_h", "home_unavailable") => true; _ => false }), "the reason said, nothing minted")
+  debug_assert(st.connector.slots.length() == 0 && !ls_fs_exists(connector_instance_config_path(tmp + "/station", "ws_h")), "no slot, no connection file")
+  events.clear()
+  station_step_at(1000L, "", st, StationCmd::SetScope("ws_h", ""), emit)
+  debug_assert(events.length() == 1 && (match events[0] { StationEv::ScopeDone("ws_h", _, Err("connector_home_unavailable")) => true; _ => false }), "a scope change refused with its reason")
+}
+
+test "an Agent's commands: synch in the connection's bin_dir runs this computer's synch, SYNCH_DATA_DIR its Drive node" {
+  // (Electron: `#writeClientCLIs` writes `<workspace dir>/bin/synch`, `electron.env.SYNCH_DATA_DIR`; the station puts
+  // `bin_dir` first on the PATH of what a connection runs)
+  let tmp = "/tmp/comma-synch-" + comma_net::os_random_i64().abs().to_string()
+  let _ = fs_mkdir_private(tmp)
+  let synch = tmp + "/it's synch"
+  let st = StationWorkerState::new(tmp, tmp, tmp, desktop_os(), synch_bin=synch)
+  let events : Array[StationEv] = []
+  // (a person's own workspace, as the core's list says: it may use this computer's Drive)
+  publish_drive_grants(st.connector.drive_grants, ["ws_s"])
+  station_step_at(1000L, "", st, StationCmd::AdmitWorkspace("ws_s", false), fn(ev : StationEv) { events.push(ev) })
+  let tok = comma_protocol::ConnectorToken::{ token: "tok_s", server: "wss://example.invalid", connect_url: None, device_id: Some("dev_s"), name: None, alias: None, access_scope: None, expires_at: None, station_device_cutover: false, env: [].to_imm() }
+  station_step_at(1000L, "", st, StationCmd::TokenCreated("ws_s", Ok(tok)), fn(ev : StationEv) { events.push(ev) })
+  let text = ls_fs_read_text(connector_instance_config_path(tmp + "/station", "ws_s")).unwrap_or("")
+  let electron = match json::parse(text) {
+    Ok(v) => v.get("electron")
+    Err(_) => None
+  }
+  let str_at = fn(o : Option[json::Json], k : String) -> String {
+    match o {
+      Some(e) => match e.get(k) { Some(json::Json::Str(s)) => s; _ => "" }
+      None => ""
+    }
+  }
+  let bin = connector_workspace_state_dir(tmp, "ws_s") + "/bin"
+  debug_assert(str_at(electron, "bin_dir") == bin, "bin_dir the connection's own: " + text)
+  let env = match electron { Some(e) => e.get("env"); None => None }
+  debug_assert(str_at(env, "SYNCH_DATA_DIR") == tmp + "/synchronicity", "the Drive node's directory: " + text)
+  debug_assert(ls_fs_read_text(bin + "/synch") == Some("#!/bin/sh\nexec '" + tmp + "/it'\\''s synch' \"$@\"\n"), "synch runs this computer's, quoted")
+  debug_assert(ls_fs_exists(bin + "/synch.cmd") == (desktop_os() == DesktopOs::Windows), "synch.cmd only on Windows")
+  // (a package without synch: the commands removed, the directory still the PATH's)
+  let st2 = StationWorkerState::new(tmp, tmp, tmp, desktop_os())
+  debug_assert(st2.connector.write_agent_commands("ws_s", drive=true) == Ok(bin) && !ls_fs_exists(bin + "/synch"), "no synch: none left behind")
+}
+
+extern "C" fn system(command : Ptr) -> Int
+
+test "an Agent's synch: none while the Drive node is held, then this computer's once it is let go, and it runs" {
+  if desktop_os() == DesktopOs::Windows {
+    return
+  }
+  let tmp = "/tmp/comma-synch-held-" + comma_net::os_random_i64().abs().to_string()
+  let _ = fs_mkdir_private(tmp)
+  // (a stand-in synch: what it was asked, written down)
+  let synch = tmp + "/synch-real"
+  let _ = fs_write_atomic(synch, "#!/bin/sh\necho \"ran $*\" > '" + tmp + "/asked'\n", mode_0600=true)
+  let _ = ls_fs_chmod_exec(synch)
+  // (the Electron app's `comma`, taken over with its connectors directory: never on an Agent's PATH here)
+  let bin = connector_workspace_state_dir(tmp, "ws_h") + "/bin"
+  let _ = fs_mkdir_private(bin)
+  let _ = fs_write_atomic(bin + "/comma", "#!/bin/sh\nexec /electron/comma-station comma-client \"$@\"\n", mode_0600=true)
+  let st = StationWorkerState::new(tmp, tmp, tmp, desktop_os())
+  let none = fn(_ : StationEv) { () }
+  // (a person's own workspace, as the core's list says: it may use this computer's Drive)
+  publish_drive_grants(st.connector.drive_grants, ["ws_h"])
+  station_step_at(1000L, "", st, StationCmd::AdmitWorkspace("ws_h", false), none)
+  let tok = comma_protocol::ConnectorToken::{ token: "tok_h", server: "wss://example.invalid", connect_url: None, device_id: Some("dev_h"), name: None, alias: None, access_scope: None, expires_at: None, station_device_cutover: false, env: [].to_imm() }
+  station_step_at(1000L, "", st, StationCmd::TokenCreated("ws_h", Ok(tok)), none)
+  debug_assert(ls_fs_exists(connector_instance_config_path(tmp + "/station", "ws_h")), "the connection published")
+  debug_assert(!ls_fs_exists(bin + "/synch"), "held: no synch")
+  debug_assert(!ls_fs_exists(bin + "/comma"), "the Electron app's comma removed")
+  // (the Drive node let go within the launch: main.pion's release tells the station worker)
+  station_step_at(2000L, "", st, StationCmd::SynchFound(synch), none)
+  let rc = system(("PATH='" + bin + "':/usr/bin:/bin synch status --json").as_cstr())
+  debug_assert(rc == 0 && ls_fs_read_text(tmp + "/asked") == Some("ran status --json\n"), "an Agent's synch runs this computer's: " + rc.to_string())
+}
+
+test "an Agent's commands that cannot be written publish no connection" {
+  let tmp = "/tmp/comma-synch-fail-" + comma_net::os_random_i64().abs().to_string()
+  let _ = fs_mkdir_private(tmp)
+  // (where the bin directory goes a file stands)
+  let state = connector_workspace_state_dir(tmp, "ws_f")
+  let _ = fs_mkdir_private(state)
+  let _ = fs_write_atomic(state + "/bin", "not a directory", mode_0600=true)
+  let st = StationWorkerState::new(tmp, tmp, tmp, desktop_os(), synch_bin=tmp + "/synch")
+  let events : Array[StationEv] = []
+  let emit = fn(ev : StationEv) { events.push(ev) }
+  // (a person's own workspace, as the core's list says: it may use this computer's Drive)
+  publish_drive_grants(st.connector.drive_grants, ["ws_f"])
+  station_step_at(1000L, "", st, StationCmd::AdmitWorkspace("ws_f", false), emit)
+  let tok = comma_protocol::ConnectorToken::{ token: "tok_f", server: "wss://example.invalid", connect_url: None, device_id: Some("dev_f"), name: None, alias: None, access_scope: None, expires_at: None, station_device_cutover: false, env: [].to_imm() }
+  events.clear()
+  station_step_at(1000L, "", st, StationCmd::TokenCreated("ws_f", Ok(tok)), emit)
+  debug_assert(!ls_fs_exists(connector_instance_config_path(tmp + "/station", "ws_f")), "no connection file names a bin_dir that is not one")
+  debug_assert(ls_fs_read_text(state + "/bin") == Some("not a directory"), "the file in the way left as it was")
+  // (the credential never published: revoked, the reason said, the slot without it and trying again later)
+  let mut revoked = false
+  let mut said = false
+  for ev in events {
+    match ev {
+      StationEv::NeedRevokeToken("ws_f", "tok_f", _) => { revoked = true }
+      StationEv::ConnectorBlocked("ws_f", "agent_commands_dir_failed") => { said = true }
+      _ => ()
+    }
+  }
+  debug_assert(revoked && said, "revoked and said: " + events.length().to_string())
+  let held = match st.connector.slots.get("ws_f") {
+    Some(slot) => slot.token.is_none() && slot.next_retry_ms == 1500L
+    None => false
+  }
+  debug_assert(held, "no credential held; tried again 500 ms on")
+  debug_assert(st.connector.due_mints(1499L).length() == 0 && st.connector.due_mints(1500L) == ["ws_f"], "due at its retry time")
+  // (the way cleared, the workspace admitted again: a new credential asked for at once, and published)
+  let _ = ls_fs_remove(state + "/bin")
+  events.clear()
+  station_step_at(1550L, "", st, StationCmd::AdmitWorkspace("ws_f", false), emit)
+  let mut asked = false
+  for ev in events {
+    match ev {
+      StationEv::NeedMintToken("ws_f", _, _, _) => { asked = true }
+      _ => ()
+    }
+  }
+  debug_assert(asked, "admitted again: a credential asked for")
+  station_step_at(1600L, "", st, StationCmd::TokenCreated("ws_f", Ok(comma_protocol::ConnectorToken::{ ..tok, token: "tok_f2" })), emit)
+  debug_assert(ls_fs_exists(connector_instance_config_path(tmp + "/station", "ws_f")) && ls_fs_exists(state + "/bin/synch"), "published once it can be")
 }

@@ -1,11 +1,13 @@
 defmodule SalixIM.GroupTriage.Worker do
   @moduledoc """
-  Claims the Feishu and Lark triage batches whose debounce window closed and
-  processes them (`SalixIM.GroupTriage.process_batch/2`).
+  Claims the group triage batches whose debounce window closed and processes
+  them (`SalixIM.GroupTriage.process_batch/2`), from each store in turn:
+  Feishu, Lark and Telegram (`SalixStore.GroupTriage`), then Slack
+  (`SalixStore.SlackGroupTriage`).
 
   One timer per node, every #{2_000} ms. Each tick claims at most
-  #{8} batches (`FOR UPDATE SKIP LOCKED`, so nodes never take the same
-  batch) and processes them with bounded concurrency; a batch whose claim
+  #{8} batches of each store (`FOR UPDATE SKIP LOCKED`, so nodes never take
+  the same batch) and processes them with bounded concurrency; a batch whose claim
   lapsed (a node stopped mid-batch) is claimed again after its lease.
   The work per tick is bounded by the claim limit, not by the number of
   watched chats. Tests call `process_once/1`.
@@ -15,13 +17,15 @@ defmodule SalixIM.GroupTriage.Worker do
 
   require Logger
 
-  alias SalixIM.GroupTriage
-  alias SalixStore.GroupTriage, as: Store
+  alias SalixIM.{GroupTriage, GroupTriageTask}
+
+  @stores [SalixStore.GroupTriage, SalixStore.SlackGroupTriage]
 
   @interval_ms 2_000
   @claim_limit 8
   @concurrency 4
   @batch_timeout_ms 90_000
+  @investigation_limit 8
 
   def start_link(opts \\ []),
     do:
@@ -52,21 +56,66 @@ defmodule SalixIM.GroupTriage.Worker do
     holder = Keyword.get_lazy(opts, :holder, fn -> "lark-triage:" <> to_string(node()) end)
     store_opts = Keyword.take(opts, [:now])
 
-    case Store.claim_due_batches(holder, @claim_limit, store_opts) do
+    Enum.flat_map(@stores, fn store ->
+      settled = process_due(store, holder, opts, store_opts)
+      check_investigations(store, opts, store_opts)
+      settled
+    end)
+  end
+
+  # Running investigations, a few per tick, each at most every 30 s
+  # (`Store.take_investigations/2`): a Task that ended unseen settles its
+  # batch now, a Task that is gone fails it, and an old one expires.
+  defp check_investigations(store, opts, store_opts) do
+    case store.take_investigations(@investigation_limit, store_opts) do
+      {:ok, batches} ->
+        Enum.each(batches, fn batch ->
+          if reconcile(batch.group_id, batch.task_conversation_id, opts) == :missing do
+            store.settle_investigation(
+              batch.group_id,
+              batch.id,
+              batch.task_conversation_id,
+              :failed
+            )
+          end
+        end)
+
+      {:error, reason} ->
+        Logger.warning("group_triage_investigations_failed reason=#{inspect(reason)}")
+    end
+  end
+
+  defp reconcile(group_id, task, opts) do
+    case Keyword.get(opts, :investigation_reader) do
+      nil -> GroupTriageTask.reconcile(group_id, task)
+      read -> GroupTriageTask.reconcile(group_id, task, read)
+    end
+  end
+
+  defp process_due(store, holder, opts, store_opts) do
+    case store.claim_due_batches(holder, @claim_limit, store_opts) do
       {:ok, []} ->
         []
 
       {:ok, batches} ->
         batches
-        |> SystemsClock.async_stream(&settle(&1, holder, opts, store_opts),
+        |> SystemsClock.async_stream(&settle(store, &1, holder, opts, store_opts),
           max_concurrency: @concurrency,
-          timeout: @batch_timeout_ms,
+          timeout: Keyword.get(opts, :batch_timeout_ms, @batch_timeout_ms),
           on_timeout: :kill_task,
           ordered: true
         )
         |> Enum.flat_map(fn
-          {:ok, settled} -> [settled]
-          {:exit, _reason} -> []
+          {:ok, settled} ->
+            [settled]
+
+          {:exit, :timeout} ->
+            Logger.warning("group_triage_batch_timed_out")
+            []
+
+          {:exit, _reason} ->
+            Logger.warning("group_triage_batch_exited")
+            []
         end)
 
       {:error, reason} ->
@@ -75,19 +124,32 @@ defmodule SalixIM.GroupTriage.Worker do
     end
   end
 
-  defp settle(batch, holder, opts, store_opts) do
+  defp settle(store, batch, holder, opts, store_opts) do
     case GroupTriage.process_batch(batch, opts) do
       # Nothing was written to the chat: the claim lapses and the batch is
       # claimed again after its lease.
       %{state: "retry"} -> {batch.id, "retry"}
-      outcome -> complete(batch, holder, outcome, opts, store_opts)
+      outcome -> complete(store, batch, holder, outcome, opts, store_opts)
     end
   end
 
-  defp complete(batch, holder, outcome, opts, store_opts) do
-    case Store.complete_batch(batch.id, holder, outcome, store_opts) do
+  # An investigation Task that settled before its batch recorded it settles
+  # the batch now (`SalixIM.GroupTriageTask.reconcile/3`).
+  defp reconcile_investigation(
+         batch,
+         %{reason_code: "investigating", task_conversation_id: task},
+         opts
+       )
+       when is_binary(task),
+       do: reconcile(batch.group_id, task, opts)
+
+  defp reconcile_investigation(_batch, _outcome, _opts), do: :ok
+
+  defp complete(store, batch, holder, outcome, opts, store_opts) do
+    case store.complete_batch(batch.id, holder, outcome, store_opts) do
       :ok ->
         GroupTriage.persist_context(batch, outcome, opts)
+        reconcile_investigation(batch, outcome, opts)
         {batch.id, outcome.state}
 
       {:error, reason} ->

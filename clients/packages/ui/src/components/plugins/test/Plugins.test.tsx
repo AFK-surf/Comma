@@ -50,7 +50,6 @@ describe("Plugins", () => {
     });
 
     expect(openButton).toHaveAttribute("data-slot", "plugin-installed-card");
-    expect(openButton).toHaveClass("comma-plugin-card");
     expect(within(openButton).getByText("Installed")).toBeInTheDocument();
 
     await user.click(openButton);
@@ -462,8 +461,6 @@ describe("Plugins", () => {
 
     const addButton = screen.getByRole("button", { name: "Add to Comma Linear" });
 
-    expect(addButton.closest("article")).not.toHaveClass("comma-plugin-list-item");
-
     await user.click(addButton);
     await user.click(screen.getByRole("button", { name: "Manage" }));
     await user.click(screen.getByRole("button", { name: "Back to plugins" }));
@@ -495,10 +492,6 @@ describe("Plugins", () => {
     const tryInChatButton = screen.getByRole("button", {
       name: "Try in Chat Linear",
     });
-
-    expect(uninstallButton.closest("article")).not.toHaveClass(
-      "comma-plugin-list-item"
-    );
 
     await user.click(uninstallButton);
     await user.click(tryInChatButton);

@@ -562,18 +562,32 @@ pub fn decode_task(v : json::Json, path : String) -> Result[TaskConversation, De
   })
 }
 
-// `commaConversationListEventSchema` (api-schemas.ts:700).
+// `commaConversationListEventSchema` (api-schemas.ts:700), with the hints the Tasks stream also carries for the
+// workspace's requests (tasks.ts :880-920 `taskListEventSchema`): a request came or was withdrawn, a member joined or
+// left, the Swarm requests changed.
 pub enum ConversationListEvent {
   ResyncRequired(String, String)
   Invalidated(String, String)
   StationTasksInvalidated(String)
+  TaskRequestsInvalidated(String)
+  TeamColleaguesInvalidated(String)
+  SwarmRequestsInvalidated
 }
 
 pub fn decode_list_event(v : json::Json, path : String) -> Result[ConversationListEvent, DecodeError] {
-  let ty = req_enum(v, "type", path, ["conversation_list_resync_required", "conversation_list_invalidated", "station_tasks_invalidated"])?
+  if v.get_str("type") == Some("swarm_task_requests_invalidated") {
+    return Ok(ConversationListEvent::SwarmRequestsInvalidated)
+  }
+  let ty = req_enum(v, "type", path, ["conversation_list_resync_required", "conversation_list_invalidated", "station_tasks_invalidated", "task_requests_invalidated", "team_colleagues_invalidated"])?
   let group = req_str_bounded(v, "group_id", path, 1, 1000000)?
   if ty == "station_tasks_invalidated" {
     return Ok(ConversationListEvent::StationTasksInvalidated(group))
+  }
+  if ty == "task_requests_invalidated" {
+    return Ok(ConversationListEvent::TaskRequestsInvalidated(group))
+  }
+  if ty == "team_colleagues_invalidated" {
+    return Ok(ConversationListEvent::TeamColleaguesInvalidated(group))
   }
   let _ = req_enum(v, "kind", path, ["agent_task"])?
   let version = req_str_bounded(v, "version", path, 1, 128)?

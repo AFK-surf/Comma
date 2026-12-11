@@ -606,6 +606,98 @@ defmodule SalixIM.TaskPlacement do
   def create_cxo_dreaming_task_conversation(_group, _router, _attrs, _context),
     do: {:error, :invalid_cxo_dreaming_task}
 
+  @doc """
+  Create the silent investigation Task of one group triage batch
+  (`SalixIM.GroupTriage`) in Group `group_id`. The Group's read-only triage
+  Worker (`purpose` `group_triage_worker`, `SalixAgent.GroupTriagePolicy`,
+  made on first use and hidden, never the Group's Task agent) runs it inside
+  Salix. The Group's Router `router_agent_id` is its delegator in name only
+  (`conversation_metadata.group_triage`, `SalixIM.Conversations.group_triage_task?/1`):
+  it receives no message and no status of it (`SalixIM.TaskConversationInput`),
+  writes nothing into it but its opening (`SalixIM.ConversationActor`), and
+  is told nothing when its Worker stops (`SalixIM.TaskWorkerWatch`). The Task
+  goes into review by itself once its Worker published a result, and that
+  result settles the batch (`SalixIM.GroupTriageTask`). Nothing is written to
+  the group chat here.
+
+  Only `title` and `content` are taken from `attrs`. `context` names the
+  batch (`batch_id`) and its chat scope (`provider`, `connect_id`,
+  `chat_id`, `thread_key`, and `external`, `false` only for a chat known to
+  have no outside members), which the Worker's tools are held to
+  (`SalixAgent.GroupTriagePolicy`). The request identity is
+  `group-triage:<batch_id>`, so a create asked again is the same Task.
+  """
+  @spec create_group_triage_task_conversation(String.t(), String.t(), map(), map()) ::
+          {:ok, map()} | {:error, term()}
+  def create_group_triage_task_conversation(
+        group_id,
+        router_agent_id,
+        attrs,
+        %{
+          provider: provider,
+          batch_id: batch_id,
+          connect_id: connect_id,
+          chat_id: chat_id,
+          thread_key: thread_key,
+          external: external
+        }
+      )
+      when is_map(attrs) and provider in ["feishu", "lark", "slack"] and is_binary(batch_id) and
+             byte_size(batch_id) in 1..64 and is_binary(connect_id) and connect_id != "" and
+             is_binary(chat_id) and chat_id != "" and is_binary(thread_key) and
+             is_boolean(external) do
+    attrs = Map.new(attrs, fn {key, value} -> {to_string(key), value} end)
+
+    with {:ok, group} <- group(group_id),
+         :ok <- router(group, router_agent_id),
+         scope = %{
+           tenant_id: group["tenant_id"],
+           group_id: group_id,
+           task_request_identity: "group-triage:" <> batch_id
+         },
+         worker = group_triage_worker_id(group_id),
+         false <- worker == group["task_agent_id"],
+         {:ok, _agent} <-
+           SalixIM.Ports.GroupTriageWorkers.ensure_worker(group["tenant_id"], group_id, worker),
+         {:ok, placement} <-
+           resolve(scope, worker, %{"runs_on" => %{"kind" => "salix"}}, false) do
+      task =
+        attrs
+        |> Map.take(["title", "content"])
+        |> Map.put("client_request_id", "group-triage:" <> batch_id)
+        |> Map.put("conversation_metadata", %{
+          "group_triage" => %{
+            "provider" => provider,
+            "batch_id" => batch_id,
+            "connect_id" => connect_id,
+            "chat_id" => chat_id,
+            "thread_key" => thread_key,
+            "external" => external
+          }
+        })
+        |> placement_attrs(placement)
+
+      TaskCreate.create_task_conversation(group_id, router_agent_id, worker, task)
+    else
+      {:error, _} = error -> error
+      _ -> {:error, :invalid_group_triage_task}
+    end
+  end
+
+  def create_group_triage_task_conversation(_group, _router, _attrs, _context),
+    do: {:error, :invalid_group_triage_task}
+
+  # The Group's one group triage investigation Worker, its ID derived from the Group.
+  defp group_triage_worker_id(group_id) do
+    <<number::unsigned-64, _::binary>> = :crypto.hash(:sha256, "group-triage:" <> group_id)
+
+    body =
+      "6" <>
+        String.pad_leading(Integer.to_string(rem(number, 1_000_000_000_000_000_000)), 18, "0")
+
+    SalixStore.Ids.agent_id_prefix_for_group!(group_id) <> body
+  end
+
   # The `"cxo"` Group's one Dreaming Worker, its ID derived from the Group.
   defp cxo_dreaming_worker_id(group_id) do
     <<number::unsigned-64, _::binary>> = :crypto.hash(:sha256, "cxo-dreaming:" <> group_id)

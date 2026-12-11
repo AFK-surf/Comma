@@ -72,6 +72,7 @@ struct FollowLink {
   mut upcoming_open : Bool
   mut upcoming_seen : Option[comma_app_state::UpcomingMeetingsFeed]
   mut bots_seen : Array[comma_app_state::PersonalMeetingBot]
+  mut bot_failed_seen : (Option[comma_app_state::PersonalMeetingBot], Bool, Bool)
   mut bot_joining_seen : Array[String]
   mut bot_sync_key : String
   mut bot_fail_seen : Option[(String, String)]
@@ -96,6 +97,9 @@ struct FollowLink {
   mut computer_asked : String
   mut computer_seen : comma_app_state::NewTaskComputerRuns
   mut devices_of_seen : Array[(String, String)]
+  // The account's stations, each reached or not (None while its machines are read), and whether the devices are known,
+  // as last told the window.
+  mut reached_seen : (Option[Array[(String, Bool)]], Bool)
   // The New task window's reads (comma_app `NewTaskSource`): the core's version of them last seen and a signal the
   // window's reads follow; the run chosen ("" the first); the repositories asked for while Code is chosen, the
   // repository whose branches were asked for; whether the place kept from before is still to be looked at as the
@@ -125,6 +129,7 @@ fn FollowLink::new() -> FollowLink {
     upcoming_open: false,
     upcoming_seen: None,
     bots_seen: [],
+    bot_failed_seen: (None, false, false),
     bot_joining_seen: [],
     bot_sync_key: "",
     bot_fail_seen: None,
@@ -144,6 +149,7 @@ fn FollowLink::new() -> FollowLink {
     computer_asked: "",
     computer_seen: comma_app_state::new_task_computer_none,
     devices_of_seen: [],
+    reached_seen: (None, false),
     places_ver: -1,
     places_rev: signals::signal(0),
     run_chosen: signals::signal(""),
@@ -184,6 +190,7 @@ fn FollowLink::forget(self : FollowLink) -> Unit {
   self.computer_asked = ""
   self.computer_seen = comma_app_state::new_task_computer_none
   self.devices_of_seen = []
+  self.reached_seen = (None, false)
   self.places_ver = -1
   self.places_rev.set(self.places_rev.untracked() + 1)
   self.run_chosen.set("")
@@ -460,17 +467,30 @@ fn Bridge::followups_from_core(self : Bridge) -> Unit {
   let bot_sessions = self.ports.core.personal_meeting_sessions()
   let bots : Array[comma_app_state::PersonalMeetingBot] = []
   for bs in bot_sessions {
-    bots.push(comma_app_state::PersonalMeetingBot::{
-      meeting_id: bs.meeting_id,
-      status: bs.status,
-      meet_url: bs.meet_url,
-      meet_code: bs.meet_code,
-      conversation_id: bs.conversation_id,
-    })
+    bots.push(bot_of(bs))
   }
   if bots != f.bots_seen {
     f.bots_seen = bots
     self.model_do(comma_app_state::AppAction::PersonalMeetingBotsLoaded(bots))
+  }
+  let failed = match self.ports.core.personal_meeting_failed() { Some(bs) => Some(bot_of(bs)); None => None }
+  let stale = self.ports.core.personal_meetings_stale()
+  // (the workspace worked in is one of the account's, a personal one: workspace-capabilities.ts `personalMeetingBot`)
+  let here = match self.ports.core.current_workspace() {
+    Some(ws) => {
+      let mut listed = false
+      for w in self.ports.core.workspaces() {
+        if w.id == ws {
+          listed = true
+        }
+      }
+      listed && self.ports.core.workspace_kind(ws) == "standard"
+    }
+    None => false
+  }
+  if (failed, stale, here) != f.bot_failed_seen {
+    f.bot_failed_seen = (failed, stale, here)
+    self.model_do(comma_app_state::AppAction::PersonalMeetingFailedLoaded(failed, stale, here))
   }
   let joining_urls = self.ports.core.personal_meeting_joining_urls()
   if joining_urls != f.bot_joining_seen {
@@ -500,24 +520,32 @@ fn Bridge::new_task_places_from_core(self : Bridge) -> Unit {
     f.places_rev.set(f.places_rev.untracked() + 1)
   }
   f.default_pending = false
-  let station = match self.model.new_task.get() {
-    Some(d) =>
-      match d.target {
-        comma_app_state::NewTaskTarget::TargetComputer(s) => s
-        _ => ""
-      }
-    None => ""
-  }
-  // (each computer's Connector device, for a Team Workspace's Task bound to it)
+  // (each computer's Connector device, for a Team Workspace's Task bound to it; the account's stations once known, each
+  // reached where it is online and this host has the mesh to reach it (`reached`: the stations linked); a host with no
+  // mesh knows at once that it reaches none (`known` where the workspace has no local computers))
+  let machines = core.task_machines()
+  let mesh = core.station_mesh()
   let devices : Array[(String, String)] = []
-  for s in core.task_machines().stations {
+  let roster : Array[(String, Bool)] = []
+  for s in machines.stations {
     if s.device_id != "" {
       devices.push((s.id, s.device_id))
     }
+    roster.push((s.id, s.online && mesh))
   }
   if devices != f.devices_of_seen {
     f.devices_of_seen = devices
     self.model_do(comma_app_state::AppAction::NewTaskComputerDevices(devices))
+  }
+  let known = (if machines.known { Some(roster) } else if !mesh { Some([]) } else { None }, core.task_devices().known)
+  if known != f.reached_seen {
+    f.reached_seen = known
+    self.model_do(comma_app_state::AppAction::NewTaskPlacesKnown(known.0, known.1))
+  }
+  // (the computer the place is ready on: its station's runs are asked only then, `:1443`)
+  let station = match signals::untracked(fn() { self.model.new_task_place_now() }) {
+    comma_app_state::NewTaskPlaceNow::PlaceReady(comma_app_state::NewTaskTarget::TargetComputer(s)) => s
+    _ => ""
   }
   // (a Team Workspace's computer runs its Task in the cloud: its station's runs are not asked, #7034)
   if station == "" || signals::untracked(fn() { self.model.workspace_team.get() }) {
@@ -853,19 +881,23 @@ fn Bridge::thread_switched(self : Bridge, conv : String) -> Unit {
 fn Bridge::followups_effect(self : Bridge, e : comma_app_state::Effect) -> Unit {
   let send = self.ports.dispatch
   match e {
-    comma_app_state::Effect::SendReply(thread, words, reply_to) =>
-    if self.try_send_staged_local_files(thread, words, reply_to=Some(reply_to)) {
-      ()
-    } else if thread == "home" {
-      let target = self.resolve_thread_conv("home")
-      if target != "" {
-        send(comma_core::CoreCmd::SetReplyTo(target, Some(reply_to)))
+    comma_app_state::Effect::SendReply(thread, words, reply_to) => {
+      // (a reply is a submission too: counted as `SendMessage` is, bridge.pion)
+      let asked = self.analytics_send_asked(thread)
+      if self.try_send_staged_local_files(thread, words, reply_to=Some(reply_to)) {
+        ()
+      } else if thread == "home" {
+        let target = self.resolve_thread_conv("home")
+        if target != "" {
+          send(comma_core::CoreCmd::SetReplyTo(target, Some(reply_to)))
+        }
+        send(comma_core::CoreCmd::SendHomeMessage(words))
+      } else {
+        send(comma_core::CoreCmd::SetReplyTo(thread, Some(reply_to)))
+        send(comma_core::CoreCmd::SetComposer(thread, words))
+        send(comma_core::CoreCmd::Send(thread))
       }
-      send(comma_core::CoreCmd::SendHomeMessage(words))
-    } else {
-      send(comma_core::CoreCmd::SetReplyTo(thread, Some(reply_to)))
-      send(comma_core::CoreCmd::SetComposer(thread, words))
-      send(comma_core::CoreCmd::Send(thread))
+      self.analytics_send_dispatched(asked)
     }
     // (P2-2: onboarding `recommendations.start` issues the first workspace + timezone GET without force-refreshing)
     comma_app_state::Effect::StartRecommendations => {
@@ -894,6 +926,8 @@ fn Bridge::followups_effect(self : Bridge, e : comma_app_state::Effect) -> Unit 
     }
     comma_app_state::Effect::LeavePersonalMeeting(meeting_id) =>
       send(comma_core::CoreCmd::Extra(comma_core::ExtraCmd::LeavePersonalMeeting(meeting_id)))
+    comma_app_state::Effect::DismissFailedMeeting(meeting_id) =>
+      send(comma_core::CoreCmd::Extra(comma_core::ExtraCmd::DismissFailedMeeting(meeting_id)))
     // (Tasks narrow their list themselves, over what each Task says (comma_app_state task_filter.pion), as
     // TasksRoute.tsx visibleTasks does: nothing for the core)
     comma_app_state::Effect::SetTaskFacets(_) => ()
@@ -1290,5 +1324,20 @@ fn task_meta(t : comma_protocol::TaskConversation) -> comma_app_state::TaskMeta 
       Some(h) => Some(comma_app_state::TaskHost::{ station: h.station_id, model: h.model.unwrap_or("") })
       None => None
     },
+  }
+}
+
+// (a personal meeting as the model has it)
+fn bot_of(bs : comma_core::PersonalMeetingSession) -> comma_app_state::PersonalMeetingBot {
+  comma_app_state::PersonalMeetingBot::{
+    meeting_id: bs.meeting_id,
+    status: bs.status,
+    meet_url: bs.meet_url,
+    meet_code: bs.meet_code,
+    conversation_id: bs.conversation_id,
+    title: bs.title,
+    started_ms: bs.started_ms,
+    reason_code: bs.reason_code,
+    error_reason: bs.error_reason,
   }
 }

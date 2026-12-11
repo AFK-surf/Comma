@@ -1,20 +1,28 @@
 import {
   defaultProactivitySettings,
+  offProactivityState,
   type ProactivitySettings,
   type ProactivityState,
 } from "@comma/native-bridge";
 import { describe, expect, it } from "vitest";
 
+import sensorConfigureFixture from "./fixtures/sensor-configure.json";
+
 import type { PersistedGovernance } from "../arbiter-and-governance";
 import type { FileCardHostEvent, FileCardShow } from "../file-card-host-bridge";
 import type { FileDecideRequest, FileDecideResponse } from "../lane-f-engine";
+import type { PrewarmedFile } from "../spotlight-prewarm";
 import { proactivityLabels } from "../proactivity-labels";
 import {
   cardFitsText,
+  gatedProactivityProvider,
   ProactivityService,
   SENSOR_STABLE_MS,
+  REPEAT_SHOW_FREE_MS,
   SHOWN_RECEIPT_TIMEOUT_MS,
+  type ProactivityServiceDeps,
   type SensorHandle,
+  configureMessage,
 } from "../proactivity-service";
 import { UNREADABLE_FOCUS, type SensorEvents } from "../sensor-bridge";
 import type { MainToSensor, SensorFocus } from "../sensor-protocol";
@@ -40,26 +48,55 @@ const noRelease = () => undefined;
 const ignoreLink = (_path: string | null) => undefined;
 const ignoreLoad = (_state: unknown) => undefined;
 const SHOT = `${HOME}/Desktop/Screenshot 2026-01-15 at 12.00.00.png`;
+const SURE: FileDecideResponse = {
+  need_bp: 9_000,
+  pick: "c0",
+  top1_bp: 9_000,
+  margin_bp: 5_000,
+};
 
 function setup({
   autoShown = true,
+  feature = true,
   fileDecide,
   stored,
   realpath,
   load,
   holdStop,
+  watchFiles,
+  prewarmFiles,
+  statProbe,
+  thumbnail,
+  monotonic,
 }: {
   /** Makes each sensor stop wait for this promise. */
   holdStop?: () => Promise<void>;
+  /** One inode for every path unless given. */
+  statProbe?: ProactivityServiceDeps["statProbe"];
+  thumbnail?: ProactivityServiceDeps["thumbnail"];
+  monotonic?: () => number;
+  /** The directory watchers (none unless given). */
+  watchFiles?: ProactivityServiceDeps["watchFiles"];
+  /** Spotlight's warm-up (none unless given). */
+  prewarmFiles?: ProactivityServiceDeps["prewarmFiles"];
   /** Overrides the governance file's read (to hold it open). */
   load?: () => Promise<unknown>;
   realpath?: (path: string) => Promise<string | null>;
   /** The fake host confirms every card on screen at once. */
   autoShown?: boolean;
+  /** The server's Proactivity flag for the account (on unless a test turns it off). */
+  feature?: boolean;
   fileDecide?: (request: FileDecideRequest) => Promise<FileDecideResponse | null>;
   stored?: PersistedGovernance;
 } = {}) {
   const clock = testClock();
+  const serviceClock = monotonic
+    ? {
+        now: () => clock.now(),
+        monotonicNowMs: monotonic,
+        setTimer: (ms: number, run: () => void) => clock.setTimer(ms, run),
+      }
+    : clock;
   const sent: MainToSensor[] = [];
   const host: string[] = [];
   const shown: Omit<FileCardShow, "type">[] = [];
@@ -70,6 +107,8 @@ function setup({
   let hostEvent: ((event: FileCardHostEvent) => void) | undefined;
   let started = 0;
   let stopped = 0;
+  let hosts = 0;
+  let accessibilityOpened = 0;
   const makeSensor = (): SensorHandle => ({
     start: async () => {
       started++;
@@ -97,13 +136,14 @@ function setup({
     },
   });
   const service = new ProactivityService({
-    clock,
+    clock: serviceClock,
     homeDirectory: HOME,
     createSensor: (sensorEvents) => {
       events = sensorEvents;
       return makeSensor();
     },
     createCardHost: (onEvent) => {
+      hosts++;
       hostEvent = onEvent;
       return {
         show: (card) => {
@@ -112,17 +152,28 @@ function setup({
           if (autoShown) onEvent({ type: "shown", cardId: card.cardId });
         },
         updateMode: (cardId) => host.push(`update:${cardId}`),
-        reposition: (cardId, rect) => host.push(`reposition:${cardId}:${rect.height}`),
+        reposition: (cardId, rect, placement) =>
+          host.push(
+            `reposition:${cardId}:${rect.height}${placement ? `:inside:${placement.avoidRect?.height ?? "none"}` : ""}`
+          ),
         hide: (cardId, options) =>
           host.push(`hide:${cardId}${options?.immediate ? ":immediate" : ""}`),
+        showProposals: () => host.push("show-proposals"),
+        repositionProposals: (rect, windowNumber) =>
+          host.push(
+            `reposition-proposals:${windowNumber}:${rect.x},${rect.y},${rect.width},${rect.height}`
+          ),
+        hideProposals: () => host.push("hide-proposals"),
         quit: () => host.push("quit"),
       };
     },
-    statProbe: async () => ({ inodeKey: "1:2", mtimeMs: 5 }),
-    spotlight: async () => [],
-    thumbnail: async () => "iVBORw0KGgo=",
+    statProbe: statProbe ?? (async () => ({ inodeKey: "1:2", mtimeMs: 5 })),
+    spotlight: async () => ({ paths: [], truncated: false }),
+    thumbnail: thumbnail ?? (async () => "iVBORw0KGgo="),
     sampleThumbnail: () => "c2FtcGxl",
     ...(realpath ? { realpath } : {}),
+    ...(watchFiles ? { watchFiles } : {}),
+    ...(prewarmFiles ? { prewarmFiles } : {}),
     ...(fileDecide
       ? {
           fileDecide: async (request: FileDecideRequest) => {
@@ -135,11 +186,14 @@ function setup({
       load: load ?? (async () => stored),
       save: (state) => saved.push(state),
     },
-    openAccessibilityPermission: async () => true,
-    collapseNotch: () => host.push("collapse-notch"),
+    openAccessibilityPermission: async () => {
+      accessibilityOpened++;
+      return true;
+    },
     publish: (state) => states.push(state),
   });
   service.setAuthorization({ sessionId: "s1", workspaceId: "w1" });
+  void service.setFeatureEnabled(feature);
   const on: ProactivitySettings = {
     ...defaultProactivitySettings,
     sensorEnabled: true,
@@ -155,6 +209,8 @@ function setup({
     decideCalls,
     started: () => started,
     stopped: () => stopped,
+    hosts: () => hosts,
+    accessibilityOpened: () => accessibilityOpened,
     events: () => events!,
     hostSays: (event: FileCardHostEvent) => hostEvent!(event),
     act: (cardId: string, action: "attach" | "copy" | "drag_started" | "dismiss") =>
@@ -182,12 +238,82 @@ async function copied(t: T, path: string, changeCount = 5) {
   await t.clock.advanceTo(t.clock.now());
 }
 
+/** Apple Mail's message body: a WebKit web area, with where its text is. */
+function mailBody(text: string, textHeight: number) {
+  return focus(text, {
+    bundleId: "com.apple.mail",
+    appName: "Mail",
+    title: "New Message",
+    role: "AXWebArea",
+    // Apple Mail's body runs past its window's right edge (the window is 1200pt wide here).
+    frame: { x: 600, y: 330, width: 640, height: 384 },
+    textBounds: { x: 164, y: 344, width: 200, height: textHeight },
+  });
+}
+
 async function withScreenshot(t: T, settings?: ProactivitySettings) {
   await t.enable(settings);
   await copied(t, SHOT);
 }
 
 describe("ProactivityService", () => {
+  it("runs nothing while the server's Proactivity flag is off, whatever Settings say, and stops at once when it goes off", async () => {
+    const t = setup({ feature: false });
+    await t.service.applySettings(t.on);
+    expect(t.started()).toBe(0);
+    expect(t.hosts()).toBe(0);
+    expect(t.states.at(-1)).toEqual(offProactivityState);
+
+    // Turned on, the person's own switch decides as before.
+    await t.service.setFeatureEnabled(true);
+    expect(t.started()).toBe(1);
+    await t.service.previewFileCard({ variant: "file", allowAutoPaste: false });
+    expect(t.hosts()).toBe(1);
+
+    await t.service.setFeatureEnabled(false);
+    expect(t.stopped()).toBe(1);
+    expect(t.host).toContain("quit");
+    expect(t.states.at(-1)).toEqual(offProactivityState);
+  });
+
+  it("refuses every app action while the flag is off, so turning it on finds the same mutes and switches", async () => {
+    const t = setup({
+      feature: false,
+      stored: {
+        version: 1,
+        day: "2000-01-01",
+        shownToday: 0,
+        t1Today: 0,
+        mutes: [{ bundleId: "com.apple.mail", mutedUntilMs: Number.MAX_SAFE_INTEGER }],
+      },
+    });
+    await t.clock.advanceTo(t.clock.now());
+    await t.service.applySettings(t.on);
+    const app = gatedProactivityProvider(t.service);
+
+    expect(await app.unmuteApp({ bundleId: "com.apple.mail" })).toEqual({ ok: false });
+    expect(await app.setPaused({ paused: true })).toEqual({
+      ok: false,
+      pausedByUser: false,
+    });
+    expect(await app.resetCooldowns({})).toEqual({ ok: false });
+    expect(
+      await app.previewFileCard({ variant: "file", allowAutoPaste: false })
+    ).toEqual({ shown: false });
+    expect(await app.openAccessibilityPermission({})).toEqual({ opened: false });
+    expect(await app.pickExcludedApp({})).toBeNull();
+    expect(await app.state()).toEqual(offProactivityState);
+    expect(t.hosts()).toBe(0);
+    expect(t.accessibilityOpened()).toBe(0);
+
+    await t.service.setFeatureEnabled(true);
+    expect(t.started()).toBe(1);
+    expect(await app.state()).toMatchObject({
+      mutedApps: [{ bundleId: "com.apple.mail" }],
+      pausedByUser: false,
+    });
+  });
+
   it("starts nothing while off, and starts the sensor configured default-deny when turned on", async () => {
     const t = setup();
     await t.service.applySettings(defaultProactivitySettings);
@@ -211,10 +337,10 @@ describe("ProactivityService", () => {
   it("shows the just-copied screenshot beside the box once the text settles", async () => {
     const t = setup();
     await withScreenshot(t);
-    t.events().focus(focus("我把截图发你"));
+    t.events().focus(focus("发你 “Screenshot 2026-01-15 at 12.00.00.png”"));
     await t.clock.advanceTo(t.clock.now() + 249);
     expect(t.shown).toEqual([]);
-    await type(t, focus("我把截图发你"));
+    await type(t, focus("发你 “Screenshot 2026-01-15 at 12.00.00.png”"));
     expect(t.shown).toHaveLength(1);
     expect(t.shown[0]).toMatchObject({
       fileName: "Screenshot 2026-01-15 at 12.00.00.png",
@@ -229,11 +355,26 @@ describe("ProactivityService", () => {
 
   it("takes the card away at once, with no animation, when its moment goes", async () => {
     for (const leave of [
-      (t: T) => t.events().focus(focus("我把截图发你", { windowId: 43 })),
+      (t: T) =>
+        t
+          .events()
+          .focus(
+            focus("发你 “Screenshot 2026-01-15 at 12.00.00.png”", { windowId: 43 })
+          ),
       (t: T) => t.events().focus(focus("")),
       // Another input of the same window and title.
-      (t: T) => t.events().focus(focus("我把截图发你", { elementHash: 9009 })),
-      (t: T) => t.events().focus(focus("我把截图发你", { focusChangeEpoch: 2 })),
+      (t: T) =>
+        t
+          .events()
+          .focus(
+            focus("发你 “Screenshot 2026-01-15 at 12.00.00.png”", { elementHash: 9009 })
+          ),
+      (t: T) =>
+        t.events().focus(
+          focus("发你 “Screenshot 2026-01-15 at 12.00.00.png”", {
+            focusChangeEpoch: 2,
+          })
+        ),
       (t: T) => t.events().environment({ ...CALM, locked: true }),
       (t: T) => t.events().environment({ ...CALM, computerUseActive: true }),
       (t: T) => t.service.setExplicitSurface("airdrop", true),
@@ -246,18 +387,18 @@ describe("ProactivityService", () => {
       (t: T) => t.service.setAuthorization({ sessionId: "s2", workspaceId: "w1" }),
       // The same box shrinks below a composer's size.
       (t: T) =>
-        t
-          .events()
-          .focus(
-            focus("我把截图发你", { frame: { x: 300, y: 700, width: 800, height: 10 } })
-          ),
+        t.events().focus(
+          focus("发你 “Screenshot 2026-01-15 at 12.00.00.png”", {
+            frame: { x: 300, y: 700, width: 800, height: 10 },
+          })
+        ),
       (t: T) => t.events().environment({ ...CALM, accessibilityGranted: false }),
       // The text now names a file the card is not.
-      (t: T) => t.events().focus(focus("我把截图发你 notes.pdf")),
+      (t: T) => t.events().focus(focus("发你 notes.pdf")),
     ]) {
       const t = setup();
       await withScreenshot(t);
-      await type(t, focus("我把截图发你"));
+      await type(t, focus("发你 “Screenshot 2026-01-15 at 12.00.00.png”"));
       const cardId = t.shown[0]!.cardId;
       leave(t);
       // No time passes: the hide goes out on the same event.
@@ -268,8 +409,8 @@ describe("ProactivityService", () => {
   it("takes the card away at once when the words take the wish back", async () => {
     const t = setup();
     await withScreenshot(t);
-    await type(t, focus("我把截图发你"));
-    t.events().focus(focus("我把截图发你，算了"));
+    await type(t, focus("发你 “Screenshot 2026-01-15 at 12.00.00.png”"));
+    t.events().focus(focus("发你 “Screenshot 2026-01-15 at 12.00.00.png”，算了"));
     expect(t.host.at(-1)).toBe(`hide:${t.shown[0]!.cardId}:immediate`);
   });
 
@@ -280,14 +421,14 @@ describe("ProactivityService", () => {
     await type(t, focus("jie tu", { markedTextLength: 6 }));
     t.service.setAuthorization({ sessionId: undefined, workspaceId: undefined });
     await copied(t, `${HOME}/Desktop/Screenshot 2.png`, 6);
-    await type(t, focus("我把截图发你"));
+    await type(t, focus("发你 “Screenshot 2026-01-15 at 12.00.00.png”"));
     expect(t.shown).toEqual([]);
   });
 
-  it("keeps no document of a vetoed focus and nothing from an excluded site", async () => {
+  it("keeps no document of a privacy-vetoed focus and nothing from an excluded site", async () => {
     const t = setup();
     await t.enable({ ...t.on, blockedWindowPatterns: ["payroll.example"] });
-    const vetoed = focus("", { veto: "not_allowlisted" });
+    const vetoed = focus("", { veto: "secure_field" });
     t.events().focus({
       ...vetoed,
       window: { ...vetoed.window!, documentPath: `${HOME}/Documents/secret plan.pdf` },
@@ -309,6 +450,318 @@ describe("ProactivityService", () => {
     expect(t.shown).toEqual([]);
   });
 
+  it("takes any app's open document into the working set and offers it to the ranker with when it was in front", async () => {
+    const t = setup({ fileDecide: async () => ({ ...SURE }) });
+    await t.enable({
+      ...t.on,
+      fileCloudRankEnabled: true,
+      blockedAppBundleIds: ["com.example.Excluded"],
+    });
+    // Preview is no composer: its window's document still counts, unless the person excluded the app.
+    t.events().focus(
+      focus("", {
+        bundleId: "com.apple.Preview",
+        veto: "not_allowlisted",
+        documentPath: `${HOME}/Documents/方案-v3.pdf`,
+      })
+    );
+    t.events().focus(
+      focus("", {
+        bundleId: "com.example.Excluded",
+        veto: "not_allowlisted",
+        documentPath: `${HOME}/Documents/payroll.pdf`,
+      })
+    );
+    await t.clock.advanceTo(t.clock.now());
+    await t.clock.advanceTo(t.clock.now() + 90_000);
+    await type(t, focus("差不多了，我发你？"));
+    expect(t.decideCalls).toHaveLength(1);
+    expect(t.decideCalls[0]!.candidates).toMatchObject([
+      { name: "方案-v3.pdf", intent: "document", front_ago_sec: 90 },
+    ]);
+    // The card is the ranker's: no local answer is made of an offer without a file named.
+    expect(t.shown).toHaveLength(1);
+  });
+
+  it("puts a message box's own window document in the local pool: with a copied file of its stem, the ranker decides", async () => {
+    // The replay's `composer-document-and-copied-file` (lane-f-generalization.jsonl), on the service.
+    const t = setup({ fileDecide: async () => ({ ...SURE }) });
+    await t.enable({ ...t.on, fileCloudRankEnabled: true });
+    await copied(t, `${HOME}/Downloads/Northstar-report.pdf`, 5);
+    await t.clock.advanceTo(t.clock.now() + 170_000);
+    const box = { documentPath: `${HOME}/Downloads/Northstar-notes.pdf` };
+    t.events().focus(focus("", box));
+    await t.clock.advanceTo(t.clock.now() + 30_000);
+    await type(t, focus("Please send Northstar file", box));
+    expect(
+      t.decideCalls.map((call) => call.candidates.map((c) => c.name).toSorted())
+    ).toEqual([["Northstar-notes.pdf", "Northstar-report.pdf"]]);
+    expect(t.service.telemetry.funnelSnapshot()).toMatchObject({
+      t0_direct: 0,
+      t1_shown: 1,
+    });
+  });
+
+  it("asks the ranker nothing about a text with a refusal of the list, whatever follows, and reads the next text again", async () => {
+    const setupWithDocument = async () => {
+      const t = setup({ fileDecide: async () => ({ ...SURE }) });
+      await t.enable({ ...t.on, fileCloudRankEnabled: true });
+      t.events().focus(
+        focus("", {
+          bundleId: "com.apple.Preview",
+          veto: "not_allowlisted",
+          documentPath: `${HOME}/Documents/Northstar.pdf`,
+        })
+      );
+      await t.clock.advanceTo(t.clock.now());
+      return t;
+    };
+    for (const text of [
+      "Please do not send Northstar. The attachment is confidential.",
+      "Do not send Northstar, nor share it.",
+      // A send already done, then a new one offered in the same text.
+      "刚才发你的那个改了，再发一版",
+    ]) {
+      const t = await setupWithDocument();
+      await type(t, focus(text));
+      expect(t.decideCalls, text).toHaveLength(0);
+    }
+    // The next text, an offer alone, is asked about.
+    const t = await setupWithDocument();
+    await type(t, focus("Do not send Northstar, nor share it."));
+    expect(t.decideCalls).toHaveLength(0);
+    await type(t, focus("Please send Northstar"));
+    expect(t.decideCalls).toHaveLength(1);
+  });
+
+  it("reads no image an app had open in a folder macOS asks about; elsewhere the card has its thumbnail", async () => {
+    for (const [folder, thumbnail] of [
+      ["Documents", null],
+      ["Desktop", null],
+      ["Library/Mobile Documents/com~apple~CloudDocs", null],
+      ["Pictures", "iVBORw0KGgo="],
+      ["Projects/site", "iVBORw0KGgo="],
+    ] as const) {
+      const t = setup({ fileDecide: async () => ({ ...SURE }) });
+      await t.enable({ ...t.on, fileCloudRankEnabled: true });
+      t.events().focus(
+        focus("", {
+          bundleId: "com.apple.Preview",
+          veto: "not_allowlisted",
+          documentPath: `${HOME}/${folder}/架构图.png`,
+        })
+      );
+      await t.clock.advanceTo(t.clock.now());
+      await type(t, focus("差不多了，我发你？"));
+      expect(t.shown, folder).toHaveLength(1);
+      expect(t.shown[0], folder).toMatchObject({
+        fileName: "架构图.png",
+        thumbnailPngBase64: thumbnail,
+      });
+    }
+  });
+
+  it("never lets a source only the ranker reads change the pool the local answer reads", async () => {
+    // One run per sequence: the same downloads, copies and composer documents, with and without any interleaving of
+    // other apps' documents and Spotlight's record (deterministic).
+    // mulberry32: every bit of it varies, so each kind of event comes up.
+    let seed = 7;
+    const random = (below: number) => {
+      seed = (seed + 0x6d2b79f5) | 0;
+      let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) % below;
+    };
+    const run = async (events: string[]) => {
+      let onFile:
+        | Parameters<NonNullable<ProactivityServiceDeps["watchFiles"]>>[0]
+        | undefined;
+      let stamp: (() => unknown) | undefined;
+      let prewarmed: ((file: PrewarmedFile) => Promise<void>) | undefined;
+      const t = setup({
+        watchFiles: (listener, take) => {
+          onFile = listener;
+          stamp = take;
+          return Object.assign(() => undefined, { reset: () => undefined });
+        },
+        prewarmFiles: (admit) => {
+          prewarmed = admit;
+          return { stop: () => undefined, done: new Promise<void>(() => undefined) };
+        },
+      });
+      await t.enable({ ...t.on, fileCloudRankEnabled: true });
+      for (const event of events) {
+        const [kind, name] = event.split(":") as [string, string];
+        if (kind === "download")
+          await onFile!(
+            `${HOME}/Downloads/${name}`,
+            "download_complete",
+            stamp!() as never
+          );
+        if (kind === "copy")
+          await copied(t, `${HOME}/Downloads/${name}`, 5 + events.indexOf(event));
+        if (kind === "composer")
+          t.events().focus({
+            ...focus("", { elementHash: 70 + events.indexOf(event) }),
+            window: { ...focus("").window!, documentPath: `${HOME}/Documents/${name}` },
+          });
+        if (kind === "preview")
+          t.events().focus(
+            focus("", {
+              bundleId: "com.apple.Preview",
+              veto: "not_allowlisted",
+              documentPath: `${HOME}/Documents/${name}`,
+            })
+          );
+        if (kind === "spotlight")
+          await prewarmed!({
+            path: `${HOME}/Projects/${name}`,
+            openedAtMs: t.clock.now() - 86_400_000,
+          });
+        await t.clock.advanceTo(t.clock.now() + 1_000);
+      }
+      return t.service.localPoolSnapshot;
+    };
+    for (let round = 0; round < 12; round++) {
+      const names = ["budget.xlsx", "plan.pdf", "deck.pptx", "notes.txt", "Q4.numbers"];
+      const local = Array.from(
+        { length: 2 + random(4) },
+        () =>
+          `${["download", "copy", "composer"][random(3)]}:${names[random(names.length)]}`
+      );
+      const mixed = local.flatMap((event) =>
+        random(2) === 0
+          ? [event]
+          : [
+              `${["preview", "spotlight"][random(2)]}:${names[random(names.length)]}`,
+              event,
+            ]
+      );
+      expect(await run(mixed), mixed.join(" ")).toEqual(await run(local));
+    }
+  });
+
+  it("offers only the file a text names by any known extension, from the ranker's own pool too", async () => {
+    const t = setup({
+      fileDecide: async () => ({ ...SURE, pick: "none" }),
+      statProbe: async (path) => ({ inodeKey: `1:${path}`, mtimeMs: 5 }),
+    });
+    await t.enable({ ...t.on, fileCloudRankEnabled: true });
+    const preview = (name: string, elementHash: number) =>
+      t.events().focus(
+        focus("", {
+          bundleId: "com.apple.Preview",
+          veto: "not_allowlisted",
+          documentPath: `${HOME}/Pictures/${name}`,
+          elementHash,
+        })
+      );
+    // Only the ranker's pool holds these, and neither is “sunset.bmp”: no card and no request.
+    preview("sunset.bmp.bmp", 80);
+    preview("unrelated.bmp", 81);
+    await t.clock.advanceTo(t.clock.now() + 1_000);
+    await type(t, focus("Please send “sunset.bmp”"));
+    await type(t, focus("Can you attach sunset.bmp file"));
+    expect(t.shown).toEqual([]);
+    expect(t.decideCalls).toEqual([]);
+    // With the named file there too, the ranker gets it alone. (Preview comes to the front from the message box, which
+    // ends the box's moment: its document still enters the ranker's pool.)
+    preview("sunset.bmp", 82);
+    await t.clock.advanceTo(t.clock.now() + 1_000);
+    await type(t, focus("Could you attach sunset.bmp file"));
+    expect(
+      t.decideCalls.map((request) => request.candidates.map((c) => c.name))
+    ).toEqual([["sunset.bmp"]]);
+  });
+
+  it("keeps a ranked card through spacing and punctuation only, and judges any other edit again", async () => {
+    const t = setup({ fileDecide: async () => ({ ...SURE }) });
+    await t.enable({ ...t.on, fileCloudRankEnabled: true });
+    await copied(t, `${HOME}/Downloads/预算.xlsx`, 5);
+    await type(t, focus("把预算发给你"));
+    expect(t.shown).toHaveLength(1);
+    const cardId = t.shown[0]!.cardId;
+    t.events().focus(focus("把预算发给你。 "));
+    expect(t.host).not.toContain(`hide:${cardId}:immediate`);
+    // An added clause that puts the send off takes the card away at once, and its settled text asks nothing.
+    t.events().focus(focus("把预算发给你，等审批通过以后"));
+    expect(t.host.at(-1)).toBe(`hide:${cardId}:immediate`);
+    await t.clock.advanceTo(t.clock.now() + 600);
+    expect(t.decideCalls).toHaveLength(1);
+    expect(t.shown).toHaveLength(1);
+    // A cleared box takes a card away and asks nothing either.
+    await type(t, focus("把预算发给你", { focusChangeEpoch: 2 }));
+    expect(t.shown).toHaveLength(2);
+    t.events().focus(focus("", { focusChangeEpoch: 2 }));
+    expect(t.host.at(-1)).toBe(`hide:${t.shown[1]!.cardId}:immediate`);
+    await t.clock.advanceTo(t.clock.now() + 600);
+    expect(t.decideCalls).toHaveLength(2);
+  });
+
+  it("lets the ranker see a named file only it reads, never as a local answer", async () => {
+    for (const text of ["Please send Northstar", "Please send Northstar.pdf"]) {
+      const t = setup({ fileDecide: async () => ({ ...SURE }) });
+      await t.enable({ ...t.on, fileCloudRankEnabled: true });
+      t.events().focus(
+        focus("", {
+          bundleId: "com.apple.Preview",
+          veto: "not_allowlisted",
+          documentPath: `${HOME}/Documents/Northstar.pdf`,
+        })
+      );
+      await t.clock.advanceTo(t.clock.now());
+      await type(t, focus(text));
+      expect(t.decideCalls, text).toHaveLength(1);
+      expect(
+        t.decideCalls[0]!.candidates.map((c) => c.name),
+        text
+      ).toEqual(["Northstar.pdf"]);
+      // The card is the ranker's answer: a local answer asks no ranker.
+      expect(t.shown, text).toHaveLength(1);
+    }
+    // In both pools, the named file is answered locally as before.
+    const t = setup({ fileDecide: async () => ({ ...SURE }) });
+    await t.enable({ ...t.on, fileCloudRankEnabled: true });
+    await copied(t, `${HOME}/Documents/Northstar.pdf`, 5);
+    t.events().focus(
+      focus("", {
+        bundleId: "com.apple.Preview",
+        veto: "not_allowlisted",
+        documentPath: `${HOME}/Documents/Northstar.pdf`,
+      })
+    );
+    await t.clock.advanceTo(t.clock.now());
+    await type(t, focus("Please send Northstar.pdf"));
+    expect(t.shown).toHaveLength(1);
+    expect(t.decideCalls).toEqual([]);
+  });
+
+  it("keeps a ranked card through spacing and punctuation, never through a changed symbol", async () => {
+    const t = setup({ fileDecide: async () => ({ ...SURE }) });
+    await t.enable({ ...t.on, fileCloudRankEnabled: true });
+    t.events().focus(
+      focus("", {
+        bundleId: "com.apple.Preview",
+        veto: "not_allowlisted",
+        documentPath: `${HOME}/Documents/Northstar.pdf`,
+      })
+    );
+    await t.clock.advanceTo(t.clock.now());
+    await type(t, focus("Send Northstar €50"));
+    expect(t.shown).toHaveLength(1);
+    expect(t.decideCalls).toHaveLength(1);
+    const cardId = t.shown[0]!.cardId;
+    t.events().focus(focus("Send  Northstar, €50."));
+    await t.clock.advanceTo(t.clock.now() + 600);
+    expect(t.host).not.toContain(`hide:${cardId}:immediate`);
+    expect(t.decideCalls).toHaveLength(1);
+    // A currency is no typesetting: the card goes and the text is judged again.
+    t.events().focus(focus("Send  Northstar, $50."));
+    expect(t.host.at(-1)).toBe(`hide:${cardId}:immediate`);
+    await t.clock.advanceTo(t.clock.now() + 600);
+    expect(t.decideCalls).toHaveLength(2);
+  });
+
   it("follows a link before it admits a file, so a link into a hidden folder stays out", async () => {
     const t = setup({
       realpath: async (path) =>
@@ -316,7 +769,7 @@ describe("ProactivityService", () => {
     });
     await t.enable();
     await copied(t, `${HOME}/Desktop/Screenshot 1.png`);
-    await type(t, focus("我把截图发你"));
+    await type(t, focus("发你 “Screenshot 2026-01-15 at 12.00.00.png”"));
     expect(t.shown).toEqual([]);
   });
 
@@ -363,10 +816,73 @@ describe("ProactivityService", () => {
     expect(t.shown).toEqual([]);
   });
 
+  it("charges the same file shown again in the same window within a minute only once", async () => {
+    const t = setup();
+    await withScreenshot(t);
+    await type(t, focus("发你 “Screenshot 2026-01-15 at 12.00.00.png”"));
+    expect(t.states.at(-1)?.todayStats.shownCount).toBe(1);
+    // A one-off failed read withdraws the card; the same words show it again.
+    t.events().focus(
+      focus("发你 “Screenshot 2026-01-15 at 12.00.00.png”", { veto: "unknown_privacy" })
+    );
+    await type(t, focus("发你 “Screenshot 2026-01-15 at 12.00.00.png”"));
+    expect(t.shown).toHaveLength(2);
+    expect(t.states.at(-1)?.todayStats.shownCount).toBe(1);
+    // Past the minute it is a new interruption.
+    t.events().focus(
+      focus("发你 “Screenshot 2026-01-15 at 12.00.00.png”", { veto: "unknown_privacy" })
+    );
+    await t.clock.advanceTo(t.clock.now() + REPEAT_SHOW_FREE_MS);
+    await type(t, focus("发你 “Screenshot 2026-01-15 at 12.00.00.png”"));
+    expect(t.shown).toHaveLength(3);
+    expect(t.states.at(-1)?.todayStats.shownCount).toBe(2);
+    // Another window is another interruption at once.
+    t.events().focus(
+      focus("发你 “Screenshot 2026-01-15 at 12.00.00.png”", { veto: "unknown_privacy" })
+    );
+    await type(
+      t,
+      focus("发你 “Screenshot 2026-01-15 at 12.00.00.png”", { windowId: 90 })
+    );
+    expect(t.states.at(-1)?.todayStats.shownCount).toBe(3);
+  });
+
+  it("takes the card away as soon as the sensor says the focus moved, before the new field is read", async () => {
+    const t = setup();
+    await withScreenshot(t);
+    await type(t, focus("发你 “Screenshot 2026-01-15 at 12.00.00.png”"));
+    const cardId = t.shown[0]!.cardId;
+    // Mail's body on a new paragraph: the same element, no move, so no message and the card stays.
+    t.events().focusMoved?.({ type: "focus_moved", focusChangeEpoch: 1 });
+    expect(t.host.at(-1)).not.toBe(`hide:${cardId}:immediate`);
+    // Another field: gone at once, with no focus frame of the new field yet.
+    t.events().focusMoved?.({ type: "focus_moved", focusChangeEpoch: 2 });
+    expect(t.host.at(-1)).toBe(`hide:${cardId}:immediate`);
+  });
+
+  it("charges each window's card once a minute, however the person moves between them", async () => {
+    const t = setup();
+    await withScreenshot(t);
+    // Window 42, then 77, then 42 again within the minute: two interruptions, not three.
+    for (const windowId of [42, 77, 42]) {
+      t.events().focus(
+        focus("发你 “Screenshot 2026-01-15 at 12.00.00.png”", {
+          veto: "unknown_privacy",
+        })
+      );
+      await type(
+        t,
+        focus("发你 “Screenshot 2026-01-15 at 12.00.00.png”", { windowId })
+      );
+    }
+    expect(t.shown).toHaveLength(3);
+    expect(t.states.at(-1)?.todayStats.shownCount).toBe(2);
+  });
+
   it("counts a card only once the host has it on screen, and lets an unconfirmed one go", async () => {
     const t = setup({ autoShown: false });
     await withScreenshot(t);
-    await type(t, focus("我把截图发你"));
+    await type(t, focus("发你 “Screenshot 2026-01-15 at 12.00.00.png”"));
     const cardId = t.shown[0]!.cardId;
     expect(t.states.at(-1)?.todayStats.shownCount).toBe(0);
     await t.clock.advanceTo(t.clock.now() + SHOWN_RECEIPT_TIMEOUT_MS);
@@ -375,14 +891,17 @@ describe("ProactivityService", () => {
 
     const u = setup({ autoShown: false });
     await withScreenshot(u);
-    await type(u, focus("我把截图发你"));
+    await type(u, focus("发你 “Screenshot 2026-01-15 at 12.00.00.png”"));
     u.hostSays({
       type: "skipped",
       cardId: u.shown[0]!.cardId,
       reason: "anchor_offscreen",
     });
     // The card the host skipped holds nothing up: the next moment may show again.
-    await type(u, focus("我把截图发你", { windowId: 80 }));
+    await type(
+      u,
+      focus("发你 “Screenshot 2026-01-15 at 12.00.00.png”", { windowId: 80 })
+    );
     expect(u.shown).toHaveLength(2);
     u.hostSays({ type: "shown", cardId: u.shown[1]!.cardId });
     expect(u.states.at(-1)?.todayStats.shownCount).toBe(1);
@@ -391,7 +910,7 @@ describe("ProactivityService", () => {
   it("copies through the sensor and counts it as accepted; a dismissal cools the app down", async () => {
     const t = setup();
     await withScreenshot(t);
-    await type(t, focus("我把截图发你"));
+    await type(t, focus("发你 “Screenshot 2026-01-15 at 12.00.00.png”"));
     const first = t.shown[0]!;
     t.act(first.cardId, "copy");
     await t.clock.advanceTo(t.clock.now());
@@ -404,17 +923,20 @@ describe("ProactivityService", () => {
 
     const u = setup();
     await withScreenshot(u);
-    await type(u, focus("我把截图发你"));
+    await type(u, focus("发你 “Screenshot 2026-01-15 at 12.00.00.png”"));
     u.act(u.shown[0]!.cardId, "dismiss");
     await copied(u, `${HOME}/Desktop/Screenshot 2.png`, 6);
-    await type(u, focus("再发一张截图给你", { windowId: 50 }));
+    await type(
+      u,
+      focus("再发 “Screenshot 2026-01-15 at 12.00.00.png” 给你", { windowId: 50 })
+    );
     expect(u.shown).toHaveLength(1);
   });
 
   it("pausing stops the sensor and every card until resumed", async () => {
     const t = setup();
     await withScreenshot(t);
-    await type(t, focus("我把截图发你"));
+    await type(t, focus("发你 “Screenshot 2026-01-15 at 12.00.00.png”"));
     const cardId = t.shown[0]!.cardId;
     expect(await t.service.setPaused({ paused: true })).toEqual({
       ok: true,
@@ -459,19 +981,79 @@ describe("ProactivityService", () => {
     expect(u.started()).toBe(5);
   });
 
+  it("retries evaluation when sensor disconnects during debounce and reconnects with the same focus and text", async () => {
+    const t = setup();
+    await withScreenshot(t);
+    const sameFocus = focus("发你 “Screenshot 2026-01-15 at 12.00.00.png”");
+
+    // Start typing (arms debounce) and disconnect before debounce settles.
+    t.events().focus(sameFocus);
+    t.events().closed();
+    await t.clock.advanceTo(t.clock.now() + 5_000);
+    await t.clock.advanceTo(t.clock.now());
+    expect(t.shown).toHaveLength(0);
+
+    // Reconnect and deliver the exact same focus + text: must evaluate and show once.
+    t.events().hello(TOKEN_HELLO);
+    t.events().environment(CALM);
+    await type(t, sameFocus);
+    expect(t.shown).toHaveLength(1);
+
+    // Once completed and dismissed, a later disconnect + reconnect with the same focusChangeEpoch stays deduped.
+    t.act(t.shown[0]!.cardId, "dismiss");
+    t.events().closed();
+    await t.clock.advanceTo(t.clock.now() + 5_000);
+    await t.clock.advanceTo(t.clock.now());
+    t.events().hello(TOKEN_HELLO);
+    t.events().environment(CALM);
+    await type(t, sameFocus);
+    expect(t.shown).toHaveLength(1);
+
+    // Paired check on an abstained frame: same focusChangeEpoch stays deduped after reconnect,
+    // while focusChangeEpoch reset to 0 by a restarted sensor is treated as a new focus identity.
+    const u = setup({
+      fileDecide: async () => ({
+        need_bp: 0,
+        pick: "none",
+        top1_bp: 0,
+        margin_bp: 0,
+      }),
+    });
+    await withScreenshot(u, { ...u.on, fileCloudRankEnabled: true });
+    const t1Focus = focus("把刚刚那份报告发你", { focusChangeEpoch: 1 });
+    await type(u, t1Focus);
+    expect(u.decideCalls).toHaveLength(1);
+
+    u.events().closed();
+    await u.clock.advanceTo(u.clock.now() + 5_000);
+    await u.clock.advanceTo(u.clock.now());
+    u.events().hello(TOKEN_HELLO);
+    u.events().environment(CALM);
+    await type(u, t1Focus);
+    expect(u.decideCalls).toHaveLength(1);
+
+    u.events().closed();
+    await u.clock.advanceTo(u.clock.now() + 5_000);
+    await u.clock.advanceTo(u.clock.now());
+    u.events().hello(TOKEN_HELLO);
+    u.events().environment(CALM);
+    await type(u, focus("把刚刚那份报告发你", { focusChangeEpoch: 0 }));
+    expect(u.decideCalls).toHaveLength(2);
+  });
+
   it("forgets dismissals with the account and keeps device budgets across restarts", async () => {
     const t = setup();
     await withScreenshot(t);
-    await type(t, focus("我把截图发你"));
+    await type(t, focus("发你 “Screenshot 2026-01-15 at 12.00.00.png”"));
     t.act(t.shown[0]!.cardId, "dismiss");
     t.service.setAuthorization({ sessionId: "s2", workspaceId: "w1" });
-    expect(t.saved.at(-1)).toMatchObject({ version: 1, shownToday: 1 });
+    expect(t.saved.at(-1)).toMatchObject({ version: 2, shownToday: 1 });
     expect(JSON.stringify(t.saved)).not.toContain("Screenshot");
 
     const day = t.saved.at(-1)!.day;
     const u = setup({
       stored: {
-        version: 1,
+        version: 2,
         day,
         shownToday: 8,
         t1Today: 3,
@@ -484,14 +1066,14 @@ describe("ProactivityService", () => {
       mutedApps: [{ bundleId: "com.apple.mail" }],
     });
     await withScreenshot(u);
-    await type(u, focus("我把截图发你"));
+    await type(u, focus("发你 “Screenshot 2026-01-15 at 12.00.00.png”"));
     expect(u.shown).toEqual([]);
   });
 
   it("puts Settings' preview in place of a suggestion and hides it 8 s after it shows", async () => {
     const t = setup();
     await withScreenshot(t);
-    await type(t, focus("我把截图发你"));
+    await type(t, focus("发你 “Screenshot 2026-01-15 at 12.00.00.png”"));
     const suggestion = t.shown[0]!.cardId;
     expect(
       await t.service.previewFileCard({ variant: "image", allowAutoPaste: true })
@@ -536,14 +1118,14 @@ describe("ProactivityService", () => {
   it("moves the card with a box that grows, without hiding it or counting it again", async () => {
     const t = setup();
     await withScreenshot(t);
-    await type(t, focus("我把截图发你"));
+    await type(t, focus("发你 “Screenshot 2026-01-15 at 12.00.00.png”"));
     const cardId = t.shown[0]!.cardId;
     expect(t.shown[0]).toMatchObject({
       autoDismissMs: 10_000,
       dismissLabel: "Dismiss",
     });
     t.events().focus(
-      focus("我把截图发你\n给你看", {
+      focus("发你 “Screenshot 2026-01-15 at 12.00.00.png”\n给你看", {
         frame: { x: 300, y: 676, width: 800, height: 64 },
       })
     );
@@ -552,18 +1134,65 @@ describe("ProactivityService", () => {
     expect(t.states.at(-1)?.todayStats.shownCount).toBe(1);
   });
 
+  it("puts a mail body's card inside the body, clear of its text, never over the toolbar above it", async () => {
+    const t = setup();
+    await withScreenshot(t);
+    await type(t, mailBody("发你 “Screenshot 2026-01-15 at 12.00.00.png”", 14));
+    const card = t.shown[0]!;
+    expect(card.placement).toEqual({
+      kind: "inside",
+      avoidRect: { x: 164, y: 344, width: 200, height: 14 },
+    });
+    // The inset is taken from the part of the body inside its window.
+    expect(card.anchorRect).toEqual({ x: 600, y: 330, width: 600, height: 384 });
+    // A new line: the body is the same, its text is taller, so the card is placed again against it.
+    t.events().focus(mailBody("发你 “Screenshot 2026-01-15 at 12.00.00.png”\n", 31));
+    expect(t.host.at(-1)).toBe(`reposition:${card.cardId}:384:inside:31`);
+    expect(t.host.filter((entry) => entry.startsWith("hide:"))).toEqual([]);
+
+    // A chat composer keeps the card on its outer corner.
+    const u = setup();
+    await withScreenshot(u);
+    await type(u, focus("发你 “Screenshot 2026-01-15 at 12.00.00.png”"));
+    expect(u.shown[0]!.placement).toBeUndefined();
+  });
+
   it("does not count a card that timed out untouched as a rejection", async () => {
     const t = setup();
     await withScreenshot(t);
     for (let i = 0; i < 3; i++) {
-      await type(t, focus("我把截图发你", { windowId: 100 + i }));
+      await type(
+        t,
+        focus("发你 “Screenshot 2026-01-15 at 12.00.00.png”", { windowId: 100 + i })
+      );
       const card = t.shown.at(-1)!;
       t.hostSays({ type: "closed", cardId: card.cardId, reason: "timeout" });
     }
     expect(t.shown).toHaveLength(3);
     expect((await t.service.state()).mutedApps).toEqual([]);
-    await type(t, focus("我把截图发你", { windowId: 200 }));
+    await type(
+      t,
+      focus("发你 “Screenshot 2026-01-15 at 12.00.00.png”", { windowId: 200 })
+    );
     expect(t.shown).toHaveLength(4);
+  });
+
+  it("does not offer a file again in the window it was just put in, but does in another draft", async () => {
+    const t = setup();
+    await t.enable();
+    await copied(t, `${HOME}/Downloads/red.pdf`, 5);
+    await type(t, focus("Please attach red.pdf"));
+    const red = t.shown[0]!;
+    t.hostSays({ type: "shown", cardId: red.cardId });
+    t.act(red.cardId, "copy");
+    await t.clock.advanceTo(t.clock.now());
+    expect(t.host.at(-1)).toBe(`hide:${red.cardId}`);
+    // Pasting it changes the text, which still names the file.
+    await type(t, focus("Please attach red.pdf "));
+    expect(t.shown).toHaveLength(1);
+    // Another new draft has the same title (no subject yet) but is another window.
+    await type(t, focus("Please attach red.pdf", { windowId: 50 }));
+    expect(t.shown).toHaveLength(2);
   });
 
   it("swaps the card when the same box now names another file, and shows nothing when it is missing", async () => {
@@ -594,10 +1223,10 @@ describe("ProactivityService", () => {
   it("keeps nothing of a vetoed frame's text, and a browser page without an origin stays silent", async () => {
     const t = setup();
     await withScreenshot(t);
-    t.events().focus(focus("我把截图发你"));
+    t.events().focus(focus("发你 “Screenshot 2026-01-15 at 12.00.00.png”"));
     expect(t.service.heldTextLength).toBeGreaterThan(0);
     t.events().focus({
-      ...focus("我把截图发你"),
+      ...focus("发你 “Screenshot 2026-01-15 at 12.00.00.png”"),
       window: { ...focus("").window!, fullscreen: true },
     });
     expect(t.service.heldTextLength).toBe(0);
@@ -651,7 +1280,7 @@ describe("ProactivityService", () => {
     t.events().environment({ ...CALM, locked: true });
     await copied(t, SHOT);
     t.events().environment(CALM);
-    await type(t, focus("我把截图发你"));
+    await type(t, focus("发你 “Screenshot 2026-01-15 at 12.00.00.png”"));
     expect(t.shown).toEqual([]);
 
     let resolveLink: (path: string | null) => void = ignoreLink;
@@ -668,7 +1297,7 @@ describe("ProactivityService", () => {
     u.service.setAuthorization({ sessionId: "s1", workspaceId: "w2" });
     resolveLink(SHOT);
     await u.clock.advanceTo(u.clock.now());
-    await type(u, focus("我把截图发你"));
+    await type(u, focus("发你 “Screenshot 2026-01-15 at 12.00.00.png”"));
     expect(u.shown).toEqual([]);
   });
 
@@ -681,8 +1310,9 @@ describe("ProactivityService", () => {
         }),
     });
     await withScreenshot(t);
-    await type(t, focus("我把截图发你"));
+    await type(t, focus("发你 “Screenshot 2026-01-15 at 12.00.00.png”"));
     expect(t.shown).toEqual([]);
+    // Written by the version before the day key was fixed: a zero-based month, no padding.
     const day = new Date(t.clock.now());
     finishLoad({
       version: 1,
@@ -693,6 +1323,13 @@ describe("ProactivityService", () => {
     });
     await t.clock.advanceTo(t.clock.now());
     expect(t.shown).toEqual([]);
+    expect((await t.service.state()).todayStats.shownCount).toBe(8);
+    // The next card of the same day is refused for the budget.
+    await type(t, focus("我把截图发你。", { windowId: 50 }));
+    expect(t.shown).toEqual([]);
+    expect(
+      t.service.telemetry.records().some((record) => record.reason === "daily_limit")
+    ).toBe(true);
   });
 
   it("runs one decision at a time: a box that only moves keeps it, and a dismissed file never comes back", async () => {
@@ -736,13 +1373,13 @@ describe("ProactivityService", () => {
   it("takes the card away when the text grows past 500 characters, or the sensor sends a focus it cannot read", async () => {
     const t = setup();
     await withScreenshot(t);
-    await type(t, focus("我把截图发你"));
+    await type(t, focus("发你 “Screenshot 2026-01-15 at 12.00.00.png”"));
     t.events().focus(focus(`我把截图发你 ${"啊".repeat(520)}`));
     expect(t.host.at(-1)).toBe(`hide:${t.shown[0]!.cardId}:immediate`);
 
     const u = setup();
     await withScreenshot(u);
-    await type(u, focus("我把截图发你"));
+    await type(u, focus("发你 “Screenshot 2026-01-15 at 12.00.00.png”"));
     u.events().focus(UNREADABLE_FOCUS);
     expect(u.host.at(-1)).toBe(`hide:${u.shown[0]!.cardId}:immediate`);
   });
@@ -756,7 +1393,7 @@ describe("ProactivityService", () => {
     ]) {
       const t = setup();
       await withScreenshot(t);
-      await type(t, focus("我把截图发你"));
+      await type(t, focus("发你 “Screenshot 2026-01-15 at 12.00.00.png”"));
       const cardId = t.shown[0]!.cardId;
       await t.service.applySettings({ ...t.on, blockedWindowPatterns });
       expect(t.stopped()).toBe(1);
@@ -837,6 +1474,60 @@ describe("ProactivityService", () => {
     expect(cardFitsText("red.pdf", "Please attach “blue.pdf”, not “red.pdf”")).toBe(
       false
     );
+    expect(cardFitsText("Final Report.pdf", "Please attach Final“Q4”Report.pdf")).toBe(
+      false
+    );
+    expect(cardFitsText("Report.pdf", "Please attach Final“Q4”Report.pdf")).toBe(false);
+    expect(
+      cardFitsText(
+        "to lin@example.com",
+        "Send to lin@example.com the file “report.pdf”"
+      )
+    ).toBe(false);
+    expect(cardFitsText(" report.pdf", "Please attach “ report.pdf”")).toBe(true);
+    expect(cardFitsText("report.pdf", "Please attach “ report.pdf”")).toBe(false);
+    expect(cardFitsText("报告.pdf", "请发“报告.pdf”给我")).toBe(true);
+    expect(cardFitsText("report.pdf", "发你 report.pdf，谢谢")).toBe(true);
+    expect(cardFitsText("report.pdf", "Please attach report.pdf or budget.pdf")).toBe(
+      false
+    );
+    expect(cardFitsText("report.pdf", "Here's report.pdf")).toBe(true);
+    expect(cardFitsText("report.pdf", "https://example.org/O'Brien?report.pdf")).toBe(
+      false
+    );
+  });
+
+  it("keeps a local card only for its own format", () => {
+    expect(cardFitsText("deck.pdf", "发你 PPT 文件")).toBe(false);
+    expect(cardFitsText("chart.png", "发你 PDF 文件")).toBe(false);
+    expect(cardFitsText("deck.pptx", "发你 ppt 文件")).toBe(false);
+    expect(cardFitsText("deck.ppt", "发你 .pptx 文件")).toBe(false);
+    expect(cardFitsText("minutes.pdf", "请把 .bmp 文件发给我")).toBe(false);
+    // A name written by any known extension leaves only that file's card.
+    expect(cardFitsText("unrelated.bmp", "Please attach sunset.bmp file")).toBe(false);
+    expect(cardFitsText("sunset.bmp", "Please attach sunset.bmp file")).toBe(true);
+    expect(cardFitsText("sunset.bmp.bmp", "Please send “sunset.bmp”")).toBe(false);
+    expect(cardFitsText("sunset.bmp", "Please send “sunset.bmp”")).toBe(true);
+  });
+
+  it("counts a settled refusal and a moment without evidence, and sends nothing for them", async () => {
+    const t = setup({ fileDecide: async () => null });
+    await t.enable({ ...t.on, fileCloudRankEnabled: true });
+    await copied(t, `${HOME}/Downloads/red.pdf`, 5);
+    await t.clock.advanceTo(t.clock.now() + 600_000);
+    await type(t, focus("上个季度业绩不错"));
+    await type(t, focus("不要发 PDF", { focusChangeEpoch: 2 }));
+    expect(t.decideCalls).toHaveLength(0);
+    expect(t.service.telemetry.funnelSnapshot()).toMatchObject({
+      hard_refusal: 1,
+      decided: 1,
+      no_evidence: 1,
+    });
+    // A text that settles after the policy stopped lane F is not counted.
+    t.events().focus(focus("不要发 PDF", { focusChangeEpoch: 4 }));
+    t.events().environment({ ...CALM, locked: true });
+    await t.clock.advanceTo(t.clock.now() + 250);
+    expect(t.service.telemetry.funnelSnapshot().hard_refusal).toBe(1);
   });
 
   it("abstains on negated or mixed-exclusion file requests (incl. typographic apostrophes) and withdraws immediately", async () => {
@@ -938,5 +1629,233 @@ describe("ProactivityService", () => {
       t.service.telemetry.percentiles("f_t0_stable_to_unoccluded_receipt")
     ).toBeNull();
     expect(t.service.telemetry.percentiles("f_t0_stable_to_frame")).toBeNull();
+  });
+
+  it("tells lanes T and R of a privacy veto instead of a focus, and never hands them a vetoed window's anchor", async () => {
+    const t = setup();
+    const seen: string[] = [];
+    t.service.setAnchorObserver({
+      focus: (observation) => seen.push(`focus ${observation.url ?? "-"}`),
+      privacyVeto: () => seen.push("privacy"),
+      clipboard: () => undefined,
+      sensorRunning: () => undefined,
+    });
+    t.service.setAuthorization({ sessionId: "session-1", workspaceId: "ws-1" });
+    await t.enable();
+    const issue = "https://github.com/acme/api/issues/7";
+    const page = focus("", { veto: "not_allowlisted", bundleId: "com.google.Chrome" });
+    t.events().focus({ ...page, window: { ...page.window!, anchorUrl: issue } });
+    const secure = focus("", { veto: "secure_field", bundleId: "com.google.Chrome" });
+    t.events().focus(secure);
+    t.events().environment({ ...CALM, locked: true });
+    expect(seen).toEqual([`focus ${issue}`, "privacy", "privacy"]);
+  });
+
+  it("shows lanes R and T's rows in the card host, hands on their actions, and says when the host took them away", async () => {
+    const t = setup();
+    const heard: string[] = [];
+    t.service.setProposalListener({
+      action: (event) => heard.push(`action ${event.action}`),
+      closed: (event) => heard.push(`closed ${event.itemId} ${event.reason}`),
+      held: (event) =>
+        heard.push(`held ${event.items.map((item) => item.itemId).join(",")}`),
+      lost: () => heard.push("lost"),
+    });
+    await t.enable();
+    t.service.showProposals({
+      items: [],
+      anchorRect: { x: 0, y: 0, width: 10, height: 10 },
+      targetWindowNumber: 7,
+      appearance: "system",
+    });
+    expect(t.host.at(-1)).toBe("show-proposals");
+    t.hostSays({ type: "proposalAction", action: "apply", itemId: "t-1#0" });
+    t.hostSays({
+      type: "proposalsHeld",
+      items: [{ itemId: "t-1#0", remainingMs: 4_000 }],
+    });
+    t.hostSays({ type: "proposalClosed", itemId: "t-2#0", reason: "timeout" });
+    t.hostSays({ type: "exited" });
+    expect(heard).toEqual([
+      "action apply",
+      "held t-1#0",
+      "closed t-2#0 timeout",
+      "lost",
+    ]);
+    // Gone already: nothing to take down.
+    t.service.hideProposals();
+    expect(t.host.at(-1)).toBe("show-proposals");
+  });
+
+  it("the flag going off takes lanes R and T's rows down at once, with the card host", async () => {
+    const t = setup();
+    await t.enable();
+    t.service.showProposals({
+      items: [],
+      anchorRect: { x: 0, y: 0, width: 10, height: 10 },
+      targetWindowNumber: 7,
+      appearance: "system",
+    });
+    await t.service.setFeatureEnabled(false);
+    expect(t.host.slice(-2)).toEqual(["hide-proposals", "quit"]);
+  });
+
+  it("the rows follow their window as it is dragged or resized: geometry only, while they are up", async () => {
+    const t = setup();
+    await t.enable();
+    const rows = {
+      items: [],
+      anchorRect: { x: 0, y: 0, width: 800, height: 600 },
+      targetWindowNumber: 7,
+      appearance: "system" as const,
+    };
+    t.service.showProposals(rows);
+    expect(t.sent.at(-1)).toEqual({ type: "track_window", windowId: 7 });
+    const moved = { x: 40, y: 10, width: 800, height: 600 };
+    t.events().windowGeometry!({ type: "window_geometry", windowId: 7, frame: moved });
+    t.events().windowGeometry!({ type: "window_geometry", windowId: 7, frame: moved });
+    t.events().windowGeometry!({ type: "window_geometry", windowId: 9, frame: moved });
+    t.events().windowGeometry!({ type: "window_geometry", windowId: 7, frame: null });
+    const resized = { x: 40, y: 10, width: 1000, height: 640 };
+    t.events().windowGeometry!({
+      type: "window_geometry",
+      windowId: 7,
+      frame: resized,
+    });
+    expect(t.host.filter((line) => line.startsWith("reposition-proposals"))).toEqual([
+      "reposition-proposals:7:40,10,800,600",
+      "reposition-proposals:7:40,10,1000,640",
+    ]);
+    // Content was written once; following never writes it again.
+    expect(t.host.filter((line) => line === "show-proposals")).toHaveLength(1);
+    t.service.hideProposals();
+    expect(t.sent.at(-1)).toEqual({ type: "untrack_window" });
+    t.events().windowGeometry!({ type: "window_geometry", windowId: 7, frame: moved });
+    expect(
+      t.host.filter((line) => line.startsWith("reposition-proposals"))
+    ).toHaveLength(2);
+  });
+
+  it("drops a T1 card silently when monotonic time passes 500 ms during thumbnail generation", async () => {
+    let mono = 1_000;
+    const t = setup({
+      monotonic: () => mono,
+      fileDecide: async () => ({
+        need_bp: 9_000,
+        pick: "c0",
+        top1_bp: 9_500,
+        margin_bp: 4_000,
+      }),
+      thumbnail: async () => {
+        mono += 501;
+        return "iVBORw0KGgo=";
+      },
+    });
+    await t.enable({ ...t.on, fileCloudRankEnabled: true });
+    await copied(t, SHOT);
+    await type(t, focus("发你刚才的截图"));
+    expect(t.decideCalls).toHaveLength(1);
+    expect(t.shown).toHaveLength(0);
+    expect(t.host.filter((entry) => entry.startsWith("show:"))).toHaveLength(0);
+  });
+
+  it("hides an on-screen T1 card immediately when punctuation removal turns text into a hard refusal, and blocks 严禁发送", async () => {
+    const t = setup({
+      fileDecide: async () => ({
+        need_bp: 9_000,
+        pick: "c0",
+        top1_bp: 9_500,
+        margin_bp: 4_000,
+      }),
+    });
+    await t.enable({ ...t.on, fileCloudRankEnabled: true });
+    await copied(t, `${HOME}/Downloads/report.pdf`, 5);
+
+    // 严禁发送 -> 0 requests, 0 cards.
+    await type(t, focus("严禁发送这个文件"));
+    await type(t, focus("严禁发送 “report.pdf”", { focusChangeEpoch: 2 }));
+    expect(t.decideCalls).toHaveLength(0);
+    expect(t.shown).toHaveLength(0);
+
+    // T1 card shown for "不要，发这个文件", then comma removed -> "不要发这个文件" (same substance!) -> must hide immediately.
+    await type(t, focus("不要，发这个文件", { focusChangeEpoch: 3 }));
+    expect(t.shown).toHaveLength(1);
+    const cardId = t.shown[0]!.cardId;
+    t.events().focus(focus("不要发这个文件", { focusChangeEpoch: 3 }));
+    expect(t.host.at(-1)).toBe(`hide:${cardId}:immediate`);
+  });
+
+  it("caps T1 receipt wait to remaining 500 ms monotonic budget and hides card as t1_late when host misses deadline", async () => {
+    let mono = 1_000;
+    const t = setup({
+      autoShown: false,
+      monotonic: () => mono,
+      fileDecide: async () => {
+        mono += 480;
+        return {
+          need_bp: 9_000,
+          pick: "c0",
+          top1_bp: 9_500,
+          margin_bp: 4_000,
+        };
+      },
+    });
+    await t.enable({ ...t.on, fileCloudRankEnabled: true });
+    await copied(t, `${HOME}/Downloads/report.pdf`, 5);
+    await type(t, focus("发你报告"));
+    expect(t.shown).toHaveLength(1);
+    const cardId = t.shown[0]!.cardId;
+
+    // 20 ms left on the 500 ms budget: advancing 25 ms must trigger immediate hide (not wait 3,000 ms).
+    mono += 25;
+    await t.clock.advanceTo(t.clock.now() + 25);
+    expect(t.host.at(-1)).toBe(`hide:${cardId}:immediate`);
+  });
+
+  it("withdraws immediately with 0 daily budget when host delivers shown receipt past 500 ms monotonic deadline", async () => {
+    let mono = 1_000;
+    const t = setup({
+      autoShown: false,
+      monotonic: () => mono,
+      fileDecide: async () => {
+        mono += 480;
+        return {
+          need_bp: 9_000,
+          pick: "c0",
+          top1_bp: 9_500,
+          margin_bp: 4_000,
+        };
+      },
+    });
+    await t.enable({ ...t.on, fileCloudRankEnabled: true });
+    await copied(t, `${HOME}/Downloads/report.pdf`, 5);
+    await type(t, focus("发你报告"));
+    expect(t.shown).toHaveLength(1);
+    const cardId = t.shown[0]!.cardId;
+
+    // Monotonic clock advances to 630 ms elapsed and host delivers `shown` BEFORE the timer fires.
+    mono += 150;
+    t.hostSays({ type: "shown", cardId });
+    expect(t.host.at(-1)).toBe(`hide:${cardId}:immediate`);
+    expect(t.states.at(-1)?.todayStats.shownCount ?? 0).toBe(0);
+    expect(t.saved.at(-1)?.shownToday ?? 0).toBe(0);
+    expect(
+      t.service.telemetry
+        .records()
+        .some((record) => record.outcome === "abstained" && record.reason === "t1_late")
+    ).toBe(true);
+  });
+});
+
+describe("the sensor's configuration, as the Swift sensor reads it", () => {
+  it("is the configure line the sensor's contract test decodes (browsers for their address, no browser composer)", () => {
+    // `ProactivitySensorTests.mainsConfigureNamesAnchorsInBrowsersAndReadsNoValueThere` decodes this same file.
+    expect(configureMessage(defaultProactivitySettings)).toEqual(
+      sensorConfigureFixture
+    );
+    expect(sensorConfigureFixture.browserBundleIds).toEqual(
+      expect.arrayContaining(["com.apple.Safari", "com.google.Chrome"])
+    );
+    expect(sensorConfigureFixture.allowedBrowserOriginHosts).toEqual([]);
   });
 });

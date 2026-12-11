@@ -365,11 +365,16 @@ async function setupFixture() {
     repair: async () => {},
   };
   const ensure = vi.spyOn(f.preparation, "ensure").mockImplementation(async () => {
-    if (!f.installed())
-      await runCommand(process.execPath, [
-        "-e",
-        `process.stdout.write(JSON.stringify({error:{code:"host_uninstalled",reason:"owner_uninstalled"}}));process.exitCode=1;`,
-      ]);
+    if (!f.installed()) {
+      const payload =
+        '{"error":{"code":"host_uninstalled","reason":"owner_uninstalled"}}';
+      await (process.platform === "win32"
+        ? runCommand(process.execPath, [
+            "-e",
+            `process.stdout.write(${JSON.stringify(payload)});process.exitCode=1;`,
+          ])
+        : runCommand("/bin/sh", ["-c", `printf '%s' '${payload}'; exit 1`]));
+    }
   });
   const timers = new Set<() => void>();
   let generation = "account-1";

@@ -1101,12 +1101,19 @@ fn quick_chat_workspace_label(model : comma_app_state::AppModel, ws_id : String)
 
 ///|
 /// Mounts the interactive Quick Chat floating panel inside `parent` (TranscriptEditor, live status/voice meter,
-/// explicit target workspace switcher, mic toggle, close and primary send buttons).
+/// explicit target workspace switcher, mic toggle, close and primary send buttons). On Windows it is the native
+/// QuickChatHost's words, hint, tip and two round buttons instead (`quick_chat_words_layer`), `rise` how far its words
+/// rise as they are sent. `focused` says whether the window it is in holds the keyboard: a window beside the main one
+/// reads its own by its id (`ui::window_focused_of`).
 pub fn quick_chat_panel_node(
   parent : view::View,
   model : comma_app_state::AppModel,
   auto_focus~ : Bool = true,
+  focused~ : () -> Bool = fn() { ui::this_window_focused() },
+  rise~ : () -> Double = fn() { quick_chat_words_rise(1080.0) },
 ) -> Unit {
+  // (Windows draws it as its native QuickChatHost did: quick_chat_words.pion)
+  let words_layer = model.platform == comma_app_state::Platform::Windows
   let field = ui::Field::new(text=signals::untracked(fn() { model.quick_chat.state.get().text }))
   let field_view : signals::Ref[Option[view::View]] = signals::ref_new(None)
   let prev_mods = signals::ref_new(0)
@@ -1127,17 +1134,23 @@ pub fn quick_chat_panel_node(
     mod_down_ms.v = 0.0
     mod_cancelled.v = true
   }
+  // (what sends: made with the staged attachments below, read by the keys above)
+  let submit_ref : signals::Ref[() -> Unit] = signals::ref_new(fn() { () })
   let _ = parent.box(fn(stage : view::View) -> Unit {
     let _ = stage
     .over(view::Live::Is(true))
     .lines_up(view::Live::Is(Some(view::Along::Middle)))
     .lies_along(view::Live::Is(view::Lies::End))
-    .padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl, 44.0)))
+    .padding(view::Live::Is(if words_layer { (0.0, 0.0, 0.0, 0.0) } else { (comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl, 44.0) }))
     // Query BEFORE focused `ui::field` consumes `⌘/Ctrl + A/C/V/X` or other shortcuts (`ModifierTapMonitor.swift:131-141`).
     .on_key_first(fn(k : view::Key) -> Bool {
       if k.code != 0 {
         held_non_mod_keys.set(k.code, true)
         cancel_mod_tap()
+      }
+      // (Windows: while the input method composes, its keys are its own, Return and Escape too: main.rs:1327)
+      if words_layer && signals::untracked(fn() { field.composing() }) {
+        return false
       }
       if k.code == ui::key_escape && k.mods == 0 {
         let st = signals::untracked(fn() { model.quick_chat.state.get() })
@@ -1149,6 +1162,28 @@ pub fn quick_chat_panel_node(
         return true
       }
       let st = signals::untracked(fn() { model.quick_chat.state.get() })
+      if words_layer && st.phase == comma_app_state::QuickChatOverlayPhase::QcListening && k.code != 0 {
+        // Listening, as the native host (main.rs:1303-1325): Return alone sends (what Send would), Tab types nothing,
+        // an editing key alone (Backspace, Delete, the arrows, Home, End) opens the words for editing and lands in
+        // them; with Ctrl or Alt nothing is taken. Characters open them as they are typed (SetText).
+        if k.code == ui::key_enter && k.mods == 0 {
+          (submit_ref.v)()
+          return true
+        }
+        if k.code == ui::key_tab {
+          return true
+        }
+        if (k.mods & (ui::mod_ctrl | ui::mod_alt)) != 0 {
+          return true
+        }
+        let editing_key = k.code == ui::key_code_backspace || k.code == ui::key_code_delete || k.code == ui::key_code_left ||
+          k.code == ui::key_code_right || k.code == ui::key_code_up || k.code == ui::key_code_down ||
+          k.code == ui::key_code_home || k.code == ui::key_code_end
+        if editing_key && st.mic_status.is_active() {
+          model.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::ToggleMic))
+        }
+        return false
+      }
       if st.phase == comma_app_state::QuickChatOverlayPhase::QcEditing && k.code != 0 {
         let trig = signals::untracked(fn() { quick_chat_resume_trigger(model) })
         match trig.chord {
@@ -1172,8 +1207,8 @@ pub fn quick_chat_panel_node(
     }, at_start=false)
 
     // Window focus loss clears held non-modifier keys (OS may not deliver key_up after blur) and cancels pending tap.
-    stage.reacts(fn() { ui::this_window_focused() }, fn(focused : Bool) {
-      if !focused {
+    stage.reacts(focused, fn(front : Bool) {
+      if !front {
         held_non_mod_keys.clear()
         cancel_mod_tap()
       }
@@ -1267,6 +1302,125 @@ pub fn quick_chat_panel_node(
         }
       }
     })
+
+    // Staged attachment row bound explicitly to Quick Chat's active target workspace (`__quick_chat__:<ws_id>`),
+    // completely isolated from the main window's `"home"` composer and across workspace switches.
+    let qc_ws_live = fn() -> String {
+      let st = model.quick_chat.state.get()
+      match st.pending_prep {
+        Some(p) if p.workspace_id != "" => return p.workspace_id
+        _ => ()
+      }
+      if st.workspace_id != "" {
+        st.workspace_id
+      } else {
+        let active = model.ui.workspace_id.get()
+        if active != "" {
+          active
+        } else {
+          let spaces = model.ui.workspaces.get()
+          if spaces.length() > 0 { spaces[0].id } else { "" }
+        }
+      }
+    }
+    let qc_thread_live = fn() -> String {
+      comma_app_state::quick_chat_thread_for(qc_ws_live())
+    }
+    let qc_thread_now = fn() -> String {
+      comma_app_state::quick_chat_thread_for(model.quick_chat_workspace())
+    }
+    let qc_has_files = fn() -> Bool {
+      for f in staged_files(model, qc_thread_live()) {
+        if f.state != StagedState::StagedFailed {
+          return true
+        }
+      }
+      false
+    }
+    let qc_has_failed = fn() -> Bool {
+      for f in staged_files(model, qc_thread_live()) {
+        if f.state == StagedState::StagedFailed {
+          return true
+        }
+      }
+      false
+    }
+    let submit_quick_chat = fn() {
+      if signals::untracked(qc_has_failed) {
+        return
+      }
+      let thr = signals::untracked(qc_thread_now)
+      let pasted = signals::untracked(fn() { model.pasted_for(thr) })
+      let picked = signals::untracked(fn() { model.attachments_for(thr) })
+      let preps = signals::untracked(fn() { preparing_for(thr) })
+      let ordered : Array[(Int, comma_app_state::QuickChatAttachment)] = []
+      for d in pasted.items {
+        let rp = match d.status {
+          comma_app_state::AttachmentStatus::Uploaded(path) => path
+          _ => ""
+        }
+        ordered.push((model.attachment_order_of(d.key), comma_app_state::QuickChatAttachment::{ name: d.name, upload_key: d.key, ready_path: rp }))
+      }
+      for a in picked {
+        let pk = comma_app_state::picked_key(a.id)
+        match a.stage {
+          comma_app_state::AttachStage::Attached(path) =>
+            ordered.push((model.attachment_order_of(pk), comma_app_state::QuickChatAttachment::{ name: a.name, upload_key: pk, ready_path: path }))
+          comma_app_state::AttachStage::Attaching =>
+            ordered.push((model.attachment_order_of(pk), comma_app_state::QuickChatAttachment::{ name: a.name, upload_key: pk, ready_path: "" }))
+          comma_app_state::AttachStage::AttachRefused(_) => ()
+        }
+      }
+      for p in preps {
+        ordered.push((model.attachment_order_of(p.key), comma_app_state::QuickChatAttachment::{ name: p.name, upload_key: p.key, ready_path: "" }))
+      }
+      let mut i = 1
+      while i < ordered.length() {
+        let cur = ordered[i]
+        let mut j = i - 1
+        while j >= 0 && ordered[j].0 > cur.0 {
+          ordered[j + 1] = ordered[j]
+          j = j - 1
+        }
+        ordered[j + 1] = cur
+        i = i + 1
+      }
+      let files : Array[comma_app_state::QuickChatAttachment] = []
+      for item in ordered {
+        files.push(item.1)
+      }
+      // Never remove staged tiles or cancel uploads here: `comma_app_state` emits `ClearStaged`
+      // strictly AFTER Core takes ownership (never during dictation finalization or validation rejection).
+      model.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::SubmitPayload(files)))
+    }
+
+    submit_ref.v = submit_quick_chat
+    let can_send = fn() {
+      let st = model.quick_chat.state.get()
+      let trimmed = st.text.trim().to_string()
+      (trimmed != "" || qc_has_files()) &&
+      !qc_has_failed() &&
+      comma_app_state::quick_chat_text_bytes(trimmed) <= comma_app_state::QUICK_CHAT_TEXT_MAX_BYTES &&
+      !(st.phase is comma_app_state::QuickChatOverlayPhase::QcLeaving(_))
+    }
+
+    if words_layer {
+      submit_ref.v = quick_chat_words_layer(
+        stage,
+        model,
+        field,
+        field_view,
+        submit_quick_chat,
+        can_send,
+        cancel_mod_tap,
+        rise,
+        fn() {
+          let hint = quick_chat_resume_trigger(model).hint_key
+          if hint != "" { msg("quick_chat_resume", args=[("key", hint)]) } else { "" }
+        },
+      )
+      return
+    }
 
     // Workspace picker menu floats cleanly right above the capsule when toggled open (never during QcSending).
     stage.show(fn() {
@@ -1455,99 +1609,8 @@ pub fn quick_chat_panel_node(
         )
       })
 
-      // Staged attachment row bound explicitly to Quick Chat's active target workspace (`__quick_chat__:<ws_id>`),
-      // completely isolated from the main window's `"home"` composer and across workspace switches.
-      let qc_ws_live = fn() -> String {
-        let st = model.quick_chat.state.get()
-        match st.pending_prep {
-          Some(p) if p.workspace_id != "" => return p.workspace_id
-          _ => ()
-        }
-        if st.workspace_id != "" {
-          st.workspace_id
-        } else {
-          let active = model.ui.workspace_id.get()
-          if active != "" {
-            active
-          } else {
-            let spaces = model.ui.workspaces.get()
-            if spaces.length() > 0 { spaces[0].id } else { "" }
-          }
-        }
-      }
-      let qc_thread_live = fn() -> String {
-        comma_app_state::quick_chat_thread_for(qc_ws_live())
-      }
-      let qc_thread_now = fn() -> String {
-        comma_app_state::quick_chat_thread_for(model.quick_chat_workspace())
-      }
       let told_layer = chat_layer()
       let qc_layer = fn() { layer_over(card, told_layer) }
-      let qc_has_files = fn() -> Bool {
-        for f in staged_files(model, qc_thread_live()) {
-          if f.state != StagedState::StagedFailed {
-            return true
-          }
-        }
-        false
-      }
-      let qc_has_failed = fn() -> Bool {
-        for f in staged_files(model, qc_thread_live()) {
-          if f.state == StagedState::StagedFailed {
-            return true
-          }
-        }
-        false
-      }
-      let submit_quick_chat = fn() {
-        if signals::untracked(qc_has_failed) {
-          return
-        }
-        let thr = signals::untracked(qc_thread_now)
-        let pasted = signals::untracked(fn() { model.pasted_for(thr) })
-        let picked = signals::untracked(fn() { model.attachments_for(thr) })
-        let preps = signals::untracked(fn() { preparing_for(thr) })
-        let ordered : Array[(Int, comma_app_state::QuickChatAttachment)] = []
-        for d in pasted.items {
-          let rp = match d.status {
-            comma_app_state::AttachmentStatus::Uploaded(path) => path
-            _ => ""
-          }
-          ordered.push((model.attachment_order_of(d.key), comma_app_state::QuickChatAttachment::{ name: d.name, upload_key: d.key, ready_path: rp }))
-        }
-        for a in picked {
-          let pk = comma_app_state::picked_key(a.id)
-          match a.stage {
-            comma_app_state::AttachStage::Attached(path) =>
-              ordered.push((model.attachment_order_of(pk), comma_app_state::QuickChatAttachment::{ name: a.name, upload_key: pk, ready_path: path }))
-            comma_app_state::AttachStage::Attaching =>
-              ordered.push((model.attachment_order_of(pk), comma_app_state::QuickChatAttachment::{ name: a.name, upload_key: pk, ready_path: "" }))
-            comma_app_state::AttachStage::AttachRefused(_) => ()
-          }
-        }
-        for p in preps {
-          ordered.push((model.attachment_order_of(p.key), comma_app_state::QuickChatAttachment::{ name: p.name, upload_key: p.key, ready_path: "" }))
-        }
-        let mut i = 1
-        while i < ordered.length() {
-          let cur = ordered[i]
-          let mut j = i - 1
-          while j >= 0 && ordered[j].0 > cur.0 {
-            ordered[j + 1] = ordered[j]
-            j = j - 1
-          }
-          ordered[j + 1] = cur
-          i = i + 1
-        }
-        let files : Array[comma_app_state::QuickChatAttachment] = []
-        for item in ordered {
-          files.push(item.1)
-        }
-        // Never remove staged tiles or cancel uploads here: `comma_app_state` emits `ClearStaged`
-        // strictly AFTER Core takes ownership (never during dictation finalization or validation rejection).
-        model.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::SubmitPayload(files)))
-      }
-
       card.show(fn() { staged_files(model, qc_thread_live()).length() > 0 }, fn(wrap : view::View) -> Unit {
         wrap.switch_by(qc_thread_live, fn(slot : view::View, thr : String) -> Unit {
           staged_row(slot, field, model, thr, qc_layer, fn(id : Int) {
@@ -1769,14 +1832,6 @@ pub fn quick_chat_panel_node(
             hover_ground=false,
           )
 
-          let can_send = fn() {
-            let st = model.quick_chat.state.get()
-            let trimmed = st.text.trim().to_string()
-            (trimmed != "" || qc_has_files()) &&
-            !qc_has_failed() &&
-            comma_app_state::quick_chat_text_bytes(trimmed) <= comma_app_state::QUICK_CHAT_TEXT_MAX_BYTES &&
-            !(st.phase is comma_app_state::QuickChatOverlayPhase::QcLeaving(_))
-          }
           let _ = comma_ui::plain_button_node(
             right,
             fn() { msg("quick_chat_send") },

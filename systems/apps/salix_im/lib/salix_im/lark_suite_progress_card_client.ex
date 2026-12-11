@@ -122,11 +122,23 @@ defmodule SalixIM.LarkSuiteProgressCardClient do
              target["connect_id"],
              target["provider"]
            ),
-         {:ok, %{"router_agent_id" => ^agent_id}} <-
-           GroupDirectory.get_group(target["group_id"]) do
+         {:ok, %{"router_agent_id" => ^agent_id} = group} <-
+           GroupDirectory.get_group(target["group_id"]),
+         :ok <- authorize_operator_target(group, connect, target) do
       {:ok, connect, module(target)}
     else
       _ -> {:error, :failed}
+    end
+  end
+
+  defp authorize_operator_target(group, connect, target) do
+    if SalixIM.OperatorAudience.operator_group_record?(group) do
+      case SalixIM.OperatorAudience.classify_conversation(connect, str(target["chat_id"])) do
+        :internal_only -> :ok
+        _other -> {:error, :failed}
+      end
+    else
+      :ok
     end
   end
 

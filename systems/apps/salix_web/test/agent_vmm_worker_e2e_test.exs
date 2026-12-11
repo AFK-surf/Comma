@@ -62,9 +62,35 @@ defmodule SalixWeb.AgentVMMWorkerE2ETest do
   end
 
   setup %{host_exe: host_exe} do
-    Repo.query!(
-      "TRUNCATE compute_reconciler_claims, compute_reconciler_cursors, agent_vmm_route_capabilities, agent_vmm_membership_credentials, agent_vmm_trust_anchors, agent_vmm_audit_events, agent_vmm_sessions, agent_vmm_registrations, compute_commands, compute_grants, compute_runtime_instances, compute_workloads, compute_allocations, compute_provider_bindings, compute_environments, compute_pools CASCADE"
-    )
+    Repo.query!("""
+    DO $$
+    BEGIN
+      DELETE FROM agent_vmm_audit_events;
+      DELETE FROM agent_vmm_membership_credentials;
+      DELETE FROM agent_vmm_registration_observations;
+      DELETE FROM agent_vmm_route_capabilities;
+      DELETE FROM agent_vmm_sessions;
+      DELETE FROM agent_vmm_registrations;
+      DELETE FROM agent_vmm_trust_anchors;
+      DELETE FROM coding_sandbox_attachments;
+      DELETE FROM compute_commands;
+      DELETE FROM compute_grants;
+      DELETE FROM compute_reconciler_claims;
+      DELETE FROM compute_reconciler_cursors;
+      DELETE FROM compute_runtime_inputs;
+      DELETE FROM compute_runtime_instances;
+      DELETE FROM external_worker_bindings;
+      DELETE FROM external_worker_operations;
+      DELETE FROM service_routes;
+      DELETE FROM service_exports;
+      DELETE FROM service_imports;
+      DELETE FROM compute_workloads;
+      DELETE FROM compute_allocations;
+      DELETE FROM compute_provider_bindings;
+      DELETE FROM compute_environments;
+      DELETE FROM compute_pools;
+    END $$;
+    """)
 
     {:ok, _} =
       SalixStore.AgentVMMFixtures.registration(%{

@@ -814,22 +814,41 @@ fn say_update(m : comma_app_state::AppModel, u : comma_app_state::UpdateView) ->
   }
 }
 
-// (the updater followed while the app shows, signed in: each step said as it comes; an update ready before, offered)
+// (the updater followed while the app shows, signed in: a check the person asked for said step by step, an automatic
+// one's steps and outcome not; an update ready, asked for or not, offered (AutomaticUpdates.tsx: the core's own checks
+// say nothing but the offer))
 fn follow_updates(f : Frame) -> Unit {
   let m = f.model
   let was : signals::Ref[Option[comma_app_state::UpdateView]] = signals::ref_new(None)
-  f.layer.node().reacts(fn() { m.update.get() }, fn(now : comma_app_state::UpdateView) {
+  let asks_was = signals::ref_new(-1)
+  f.layer.node().reacts(fn() { (m.update.get(), m.update_asks.get()) }, fn(seen : (comma_app_state::UpdateView, Int)) {
+    let (now, asks) = seen
+    // (a check under way joined: where it is said at once, the same toast going on; asked anew, the state moves too)
+    let joined = asks_was.v >= 0 && asks != asks_was.v
+    asks_was.v = asks
     let before = was.v
     was.v = Some(now)
+    if before == Some(now) {
+      match now {
+        comma_app_state::UpdateView::Checking | comma_app_state::UpdateView::Downloading(_, _) => if joined { say_update(m, now) }
+        _ => ()
+      }
+      return
+    }
     let said = match (before, now) {
-      (None, comma_app_state::UpdateView::ReadyOnRestart(_)) => true
+      (_, comma_app_state::UpdateView::ReadyOnRestart(_)) => true
       (None, _) => false
       // (the host telling there is no feed, not asked)
-      (Some(b), comma_app_state::UpdateView::NoFeed) => b == comma_app_state::UpdateView::Checking
-      _ => true
+      (Some(b), comma_app_state::UpdateView::NoFeed) => b == comma_app_state::UpdateView::Checking && m.update_asked
+      _ => m.update_asked
     }
     if said {
       say_update(m, now)
+    }
+    // (the asked check over: what follows is the schedule's own)
+    match now {
+      comma_app_state::UpdateView::Checking | comma_app_state::UpdateView::Downloading(_, _) => ()
+      _ => m.update_asked = false
     }
   })
 }
@@ -1207,6 +1226,18 @@ fn models_category(c : view::View, f : Frame) -> Unit {
           row_button(x, fn() { msg("settings_providers_add_profile") }, fn() { open_dialog(m, comma_app_state::SettingsDialog::AddProvider) })
         }, last=true)
       })
+    })
+  })
+  // (this computer's data held this launch: the local model servers' section says why instead of standing absent)
+  c.show(fn() { m.station_held() }, at_once=true, fn(sec : view::View) -> Unit {
+    let _ = sec.box(fn(s : view::View) -> Unit {
+      // (the section's own label, then the hold's block where its card would be)
+      let _ = s.gap(view::Live::Is(comma_tokens::space_md))
+      let _ = s.box(fn(l : view::View) -> Unit {
+        let _ = l.min_height(view::Live::Is(Some(comma_tokens::space_3xl))).padding(view::Live::Is((comma_tokens::space_xl, 0.0, comma_tokens::space_xl, 0.0))).lies_along(view::Live::Is(view::Lies::Middle))
+        let _ = words_node(l, fn() { msg("settings_providers_local_model") }, comma_tokens::type_small, fn() { comma_ui::colors().text_quaternary }, weight=comma_tokens::weight_medium)
+      })
+      local_hold_notice(s, m)
     })
   })
   // (local model servers on this computer (useLocalModelServers.ts): desktop-only when local Station IPC is available)
@@ -1614,6 +1645,9 @@ pub enum SettingsSubpage {
   TeamGeneralEditSlug
   // Settings › Devices: a computer's page (its id).
   Device(String)
+  // Settings › Requests: a waiting request's Review (the request as it was opened), and Enter invite.
+  TaskRequestReview(comma_app_state::IncomingRequestRow)
+  TaskRequestInvite
 }
 
 let settings_subpage_stack : signals::Signal[Array[(comma_app_state::SettingsTab, SettingsSubpage)]] = signals::signal([])

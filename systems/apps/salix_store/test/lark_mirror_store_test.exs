@@ -13,7 +13,7 @@ defmodule SalixStore.LarkMirrorStoreTest do
   @scope %{"tenant_id" => "tenant-a", "app_id" => "cli_app_a"}
 
   setup do
-    Repo.query!("TRUNCATE lark_mirror_containers")
+    Repo.query!("DELETE FROM lark_mirror_containers")
 
     :ok
   end

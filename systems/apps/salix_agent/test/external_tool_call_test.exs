@@ -696,6 +696,54 @@ defmodule SalixAgent.ExternalToolCallTest do
 
     refute_received {:mixed_turn_task_create, _}
 
+    # A Triage-only batch does not point at own_work, which it would refuse.
+    assert {:ok,
+            %{error: true, error_class: "triage_delegation_ref_required", content: triage_only}} =
+             ExternalToolCall.execute(
+               agent_id,
+               @session,
+               "im_api.internal.task.create",
+               %{"connect_id" => "internal", "content" => "No source"},
+               role: "router",
+               source_message_ids: [triage_ref],
+               requester_source_message_ids: [triage_ref],
+               origins: %{triage_ref => triage_origin}
+             )
+
+    refute triage_only =~ "own_work"
+
+    # A scheduled duty beside a Triage handoff, with no person: a Task that
+    # names no source is refused, and the refusal names the path that admits it.
+    schedule_beside_triage = [
+      role: "router",
+      source_message_ids: [schedule_id, triage_ref],
+      requester_source_message_ids: [triage_ref],
+      origins: %{triage_ref => triage_origin}
+    ]
+
+    assert {:ok, %{error: true, error_class: "triage_delegation_ref_required", content: refusal}} =
+             ExternalToolCall.execute(
+               agent_id,
+               @session,
+               "im_api.internal.task.create",
+               %{"connect_id" => "internal", "content" => "PR merge brief"},
+               schedule_beside_triage
+             )
+
+    assert refusal =~ "own_work: true"
+    refute_received {:mixed_turn_task_create, _}
+
+    assert {:ok, %{error: false}} =
+             ExternalToolCall.execute(
+               agent_id,
+               @session,
+               "im_api.internal.task.create",
+               %{"connect_id" => "internal", "content" => "PR merge brief", "own_work" => true},
+               schedule_beside_triage
+             )
+
+    assert_received {:mixed_turn_task_create, _}
+
     # A proactive_handoff in the same batch still blocks own_work.
     proactive_id = "proactive:hand_1"
 

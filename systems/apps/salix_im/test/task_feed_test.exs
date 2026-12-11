@@ -12,7 +12,19 @@ defmodule SalixIM.TaskFeedTest do
 
   setup do
     SalixStore.RepoTestSetup.exclusively(fn ->
-      Repo.query!("TRUNCATE salix_conversations, salix_task_feed_entries, agent_loops CASCADE")
+      Repo.query!("""
+      DO $$
+      BEGIN
+        DELETE FROM agent_loop_acks;
+        DELETE FROM agent_loops;
+        DELETE FROM salix_conversation_archives;
+        DELETE FROM salix_conversation_deliveries;
+        DELETE FROM salix_conversation_messages;
+        DELETE FROM salix_conversation_participants;
+        DELETE FROM salix_conversations;
+        DELETE FROM salix_task_feed_entries;
+      END $$;
+      """)
     end)
 
     tenant = Ids.new_tenant_id()
@@ -628,7 +640,7 @@ defmodule SalixIM.TaskFeedTest do
       )
 
     # Simulate pre-rollout state: empty projection table and no task_feed_v1 marker
-    Repo.query!("TRUNCATE salix_task_feed_entries")
+    Repo.query!("DELETE FROM salix_task_feed_entries")
     Repo.query!("DELETE FROM salix_cutover_markers WHERE name = 'task_feed_v1'")
 
     refute Store.ready?()

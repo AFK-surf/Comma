@@ -537,15 +537,20 @@ defmodule Salix.Bindings.TriageReceiptConsumerTest do
             bucket_key
           ])
 
+          owner_ref = SystemsRuntime.Proc.monitor(test)
+
           SystemsRuntime.Proc.send(
             test,
             {:bucket_lock_acquired, SystemsRuntime.Proc.self(), backend_pid, bucket_key}
           )
 
           SystemsRuntime.Proc.receive do
-            {:release_bucket_lock, ^bucket_key} -> :released
-          after
-            5_000 -> Repo.rollback(:bucket_lock_timeout)
+            {:release_bucket_lock, ^bucket_key} ->
+              SystemsRuntime.Proc.demonitor(owner_ref, [:flush])
+              :released
+
+            {:DOWN, ^owner_ref, :process, _, _} ->
+              Repo.rollback(:bucket_lock_owner_down)
           end
         end)
       end)

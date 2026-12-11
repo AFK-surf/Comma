@@ -67,10 +67,11 @@ test "requests: a request newly waiting plays the request sound while it is on (
   let row = IncomingRequestRow::{ avatar: "", id: "r1", sender_id: "", task: "", sender: "Alice", email: "", title: "Review", content: "", status: "pending", task_status: "", created_ms: 0L, decline_reason: "", cft: None }
   m.act(AppAction::Settings(SettingsAction::Loaded(SettingsFeed::{ ..settings_feed_empty, incoming_requests: Some([]) })))
   m.act(AppAction::Settings(SettingsAction::Loaded(SettingsFeed::{ ..settings_feed_empty, incoming_requests: Some([row]) })))
-  debug_assert(fx.contains(Effect::Settings(SettingsCmd::PlaySound("request"))), "played")
+  // (the arrival with Request sound on: the host sounds it once, W9; before: `PlaySound("request")` from the model)
+  debug_assert(fx.contains(Effect::RequestsArrived([request_arrival_of(row)])), "said to the host, which sounds it while Request sound is on (W9)")
   fx.clear()
   m.act(AppAction::Settings(SettingsAction::Do(SettingsCmd::SetPref("requestSound", "false"))))
   m.act(AppAction::Settings(SettingsAction::Loaded(SettingsFeed::{ ..settings_feed_empty, incoming_requests: Some([]) })))
   m.act(AppAction::Settings(SettingsAction::Loaded(SettingsFeed::{ ..settings_feed_empty, incoming_requests: Some([row]) })))
-  debug_assert(!fx.contains(Effect::Settings(SettingsCmd::PlaySound("request"))), "off: silent")
+  debug_assert(fx.contains(Effect::RequestsArrived([request_arrival_of(row)])), "off: said all the same, the host reads the switch as it sounds")
 }

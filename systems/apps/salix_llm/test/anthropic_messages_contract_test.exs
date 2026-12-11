@@ -75,7 +75,12 @@ defmodule SalixLlm.AnthropicMessagesContractTest do
     start_supervised!(MockServer)
 
     bandit =
-      start_supervised!({Bandit, plug: MockServer, port: 0, startup_log: false},
+      start_supervised!(
+        {Bandit,
+         plug: MockServer,
+         port: 0,
+         startup_log: false,
+         thousand_island_options: [num_acceptors: 2]},
         id: :anthropic_contract_mock
       )
 

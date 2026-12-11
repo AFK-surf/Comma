@@ -143,6 +143,7 @@ fn Bridge::flush_mixed_local_sends(self : Bridge) -> Unit {
       }
     }
     if cloud_failed {
+      self.analytics_local_failed(ms.req_id)
       self.restore_local_items(ms.thread, ms.local_items)
       self.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(
         comma_app::en_zh("Could not upload all attachments. Your local files were kept — try sending again.", "部分云端附件上传失败，已保留本地文件附件，请重试。"),
@@ -162,7 +163,9 @@ fn Bridge::flush_mixed_local_sends(self : Bridge) -> Unit {
           Some(rid) if rid != "" => (self.ports.dispatch)(comma_core::CoreCmd::SetReplyTo(ms.conv, Some(rid)))
           _ => ()
         }
+        let made_before = self.ports.core.sends_made()
         (self.ports.dispatch)(comma_core::CoreCmd::SendLocalFiles(ms.conv, merged_text, blocks.to_imm()))
+        self.analytics_local_dispatched(ms.req_id, made_before)
         changed = true
       }
       _ => keep.push(ms)
@@ -204,7 +207,9 @@ pub fn Bridge::send_local_files(self : Bridge, req_id : Int, conv : String, text
         Some(rid) if rid != "" => (self.ports.dispatch)(comma_core::CoreCmd::SetReplyTo(target_conv, Some(rid)))
         _ => ()
       }
+      let made_before = self.ports.core.sends_made()
       (self.ports.dispatch)(comma_core::CoreCmd::SendLocalFiles(target_conv, text, files.to_imm()))
+      self.analytics_local_dispatched(req_id, made_before)
       self.sync()
     }
     // Cancelled/stale callback (e.g., mixed send already aborted after a cloud upload error, or signed out):
@@ -216,6 +221,8 @@ pub fn Bridge::send_local_files(self : Bridge, req_id : Int, conv : String, text
 ///|
 /// Restores in-flight local-file attachments back to the composer for retry and notifies the user on snapshot/register failure.
 pub fn Bridge::local_files_failed(self : Bridge, req_id : Int, _conv : String, reason : String) -> Unit {
+  // (its submission ends here: failed before it reached the core)
+  self.analytics_local_failed(req_id)
   let mut matched = false
   let ms_list = self.extra.local_models.mixed_sends
   if ms_list.length() > 0 {
@@ -247,6 +254,15 @@ pub fn Bridge::local_files_failed(self : Bridge, req_id : Int, _conv : String, r
   }
   if !matched {
     return
+  }
+  // (this computer's data held this launch: what the hold is told as, never its code, and not "try again")
+  match comma_app::local_hold_failure_said(reason, signals::untracked(fn() { self.model.local_hold.get() }).0) {
+    Some((title, said)) => {
+      self.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(title, said, comma_app_state::NoticeTone::NoticeFailed)))
+      self.sync()
+      return
+    }
+    None => ()
   }
   let detail = if reason != "" { reason } else { "local_file_snapshot_failed" }
   self.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(

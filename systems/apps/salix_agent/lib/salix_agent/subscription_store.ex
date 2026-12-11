@@ -93,7 +93,9 @@ defmodule SalixAgent.SubscriptionStore do
       "expires_at",
       "cooldown_until",
       "credential_revision",
-      "refresh_deadline"
+      "refresh_deadline",
+      "models_checked_at",
+      "models_revision"
     ])
     |> Map.merge(%{
       "credential_kind" => "subscription_oauth",
@@ -419,7 +421,7 @@ defmodule SalixAgent.SubscriptionStore do
         case update_background(tenant, next, current["version"]) do
           {:ok, _} = ok ->
             if station_effective_status(current) != station_effective_status(next) or
-                 current["disabled"] != next["disabled"] do
+                 current["disabled"] != next["disabled"] or current["models"] != next["models"] do
               notify_profiles_changed(tenant)
             end
 

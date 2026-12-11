@@ -164,7 +164,7 @@ fn privacy_category(c : view::View, m : comma_app_state::AppModel) -> Unit {
         }
       })
     })
-    row(card, msg("settings_usage_analytics"), msg("settings_usage_analytics_description"), fn(x : view::View) { pref_toggle(x, m, "usageAnalyticsEnabled", true, msg("settings_usage_analytics")) }, last=true)
+    row(card, msg("settings_usage_analytics"), msg("settings_usage_analytics_description"), fn(x : view::View) { model_toggle(x, fn() { m.analytics_consent() == comma_app_state::AnalyticsConsent::ConsentOn }, fn(on : Bool) { act_do(m, comma_app_state::SettingsCmd::SetUsageAnalytics(on)) }, msg("settings_usage_analytics")) }, last=true)
   })
 }
 
@@ -393,14 +393,18 @@ fn notifications_category(c : view::View, m : comma_app_state::AppModel) -> Unit
 // (a keycap: settings-shortcut.css `.settings-shortcut__keycap-shell`, (spacing-5xl + spacing-xs) × 0.9 square (wider for
 // a word, `padding-inline: spacing-xs`), a ridge under it in its ridge colour moved down spacing-xxs, the cap over it:
 // radius-md, a border-width-default edge, shadow-xs, text-md (15px) × 0.9 = 13.5 medium; `state` 1 recording (the
-// editing colours), 2 a refused chord (the error ones, no ridge showing))
+// editing colours, the dark theme's own in dark), 2 a refused chord (the error ones, no ridge showing))
 fn keycap(parent : view::View, cap : String, state : Int) -> Unit {
   let side = (comma_tokens::space_5xl + comma_tokens::space_xs) * 0.9
   let wide = cap.length() > 1
   let looks = fn() -> (Int64, Int64, Int64, Int64) {
     let k = comma_ui::colors()
     match state {
-      1 => (k.bg_popup_secondary, k.border_brand, k.fg_brand_primary, k.border_brand_solid)
+      1 => if comma_ui::is_dark() {
+        (k.bg_popup_secondary, k.bg_brand_secondary, k.text_brand_primary, k.bg_brand_secondary)
+      } else {
+        (k.bg_popup_secondary, k.border_brand, k.fg_brand_primary, k.border_brand_solid)
+      }
       2 => (k.bg_error_solid, k.border_error_solid, k.text_white, k.border_error_solid)
       _ => (k.bg_popup_secondary, k.border_primary, k.text_tertiary, k.border_primary)
     }
@@ -433,6 +437,9 @@ fn shortcut_keys(x : view::View, m : comma_app_state::AppModel, state : Int, tar
   let _ = x.box(fn(b : view::View) -> Unit {
     let _ = b.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_xs)).padding(view::Live::Is((0.0, 0.0, 0.0, comma_tokens::space_xxs)))
     let _ = b.focusable(view::Live::Is(true)).says(view::Live::Is(Some(view::said(view::Role::Button, label=label + ": " + caps.join(" ")))))
+    // (its keyboard focus: `.settings-shortcut` radius-md, shadow-focus-gray, shadow-focus-brand while recorded)
+    let _ = b.radius(view::Live::Is(comma_tokens::radius_md))
+    let _ = b.ring(view::Live::By(fn() { if b.focus_shown() { (comma_ui::focus_ring_width(), 0.0, if state == 1 { comma_ui::focus_ink_brand() } else { comma_ui::focus_ink_gray() }) } else { (0.0, 0.0, 0L) } }))
     let _ = b.on_press(fn() {
       open_dialog(m, if state == 0 { comma_app_state::SettingsDialog::Recording(target) } else { comma_app_state::SettingsDialog::NoDialog })
     })
@@ -441,6 +448,26 @@ fn shortcut_keys(x : view::View, m : comma_app_state::AppModel, state : Int, tar
     }
     for cap in caps {
       keycap(b, cap, state)
+    }
+    // (while its keys are recorded, a Clear over its top right corner where it can be cleared (SettingsShortcut.tsx
+    // `showClear`, `.settings-shortcut__clear`: spacing-3xl round, spacing-lg out from the corner, CircleMinusIcon
+    // spacing-lg + spacing-xxs in fg-primary; its label the component's own default, "Clear shortcut"))
+    if state == 1 && caps.length() > 0 && signals::untracked(fn() { m.shortcut_clearable(target) }) {
+      let _ = b.box(fn(c : view::View) -> Unit {
+        let side = comma_tokens::space_3xl
+        let _ = c
+        .over(view::Live::Is(true), edges=(None, Some(-comma_tokens::space_lg), Some(-comma_tokens::space_lg), None))
+        .width(view::Live::Is(Some(side)))
+        .height(view::Live::Is(Some(side)))
+        .radius(view::Live::Is(side / 2.0))
+        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+        .lies_along(view::Live::Is(view::Lies::Middle))
+        .focusable(view::Live::Is(true))
+        .says(view::Live::Is(Some(view::said(view::Role::Button, label="Clear shortcut"))))
+        let _ = c.ring(view::Live::By(fn() { if c.focus_shown() { (comma_ui::focus_ring_width(), 0.0, comma_ui::focus_ink_gray()) } else { (0.0, 0.0, 0L) } }))
+        let _ = c.on_press(fn() { m.act(comma_app_state::AppAction::ClearShortcut(target)) })
+        let _ = comma_ui::icon_node(c, ic("CircleMinusIcon"), comma_tokens::space_lg + comma_tokens::space_xxs, fn() { comma_ui::colors().fg_primary })
+      })
     }
   })
   if state == 2 {
@@ -3588,147 +3615,380 @@ fn section_with(parent : view::View, label : String, action : (view::View) -> Un
   })
 }
 
+// (the view Settings › Requests' changes are asked from: its `busy` and its results are its own, as each
+// useTaskRequestsCategory.tsx hook instance's `run`)
+let REQUESTS_PAGE : String = "settings"
+
+// (a change of the page: asked as the page's)
+fn req_do(m : comma_app_state::AppModel, c : comma_app_state::SettingsCmd) -> Unit {
+  act_do(m, comma_app_state::SettingsCmd::RequestFrom(REQUESTS_PAGE, c))
+}
+
+// (useTaskRequestsCategory.tsx's one `busy`: while any change the page asked is under way, every button, menu and switch
+// of the page is held)
+fn requests_page_busy(m : comma_app_state::AppModel) -> Bool {
+  m.settings_feed.get().request_busy_origins.contains(REQUESTS_PAGE)
+}
+
+// (`requests_page_busy` read once for a part of the page: its buttons follow the one value, not each the whole feed)
+fn requests_busy_of(m : comma_app_state::AppModel) -> () -> Bool {
+  let busy = signals::computed(fn(_was : Option[Bool]) { requests_page_busy(m) })
+  fn() { busy.get() }
+}
+
 // (Requests (tasks/useTaskRequestsCategory.tsx): waiting for the person, who may send them requests (each with its
-// mode), whom they may send to, what they sent, the chat accounts linked, and accepting their own automatically; read
-// with People's area (the core's grants))
+// mode), whom they may send to, what they sent, the organizations and chat accounts linked, and accepting their own
+// automatically; a waiting request's Review and Enter invite are the page's detail)
 fn task_requests_category(c : view::View, f : Frame) -> Unit {
   let m = f.model
-  let open_people = fn() {
-    m.act(comma_app_state::AppAction::CloseSettings)
-    m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::People)))
+  let nearby = NearbyPeople::new()
+  nearby_people_node(f, nearby)
+  let busy = requests_busy_of(m)
+  // (each change's end, taken once: `run`'s toast where it was refused, and what the call it ended does after)
+  let seen = signals::ref_new(requests_result_last(signals::untracked(fn() { m.settings_feed.get().request_results })))
+  c.reacts(fn() { m.settings_feed.get().request_results }, fn(rs : Array[comma_app_state::RequestResultRow]) {
+    for r in rs {
+      if r.id > seen.v {
+        seen.v = r.id
+        if r.origins.contains(REQUESTS_PAGE) {
+          requests_page_result(m, r)
+        }
+      }
+    }
+  }, at_start=false)
+  c.switch_by(fn() { settings_subpage_now(comma_app_state::SettingsTab::TaskRequests) }, fn(v : view::View, sub : Option[SettingsSubpage]) -> Unit {
+    let _ = v.gap(view::Live::Is(comma_tokens::space_3xl))
+    match sub {
+      Some(SettingsSubpage::TaskRequestReview(r)) => task_request_review_page(v, m, r, busy)
+      Some(SettingsSubpage::TaskRequestInvite) => task_request_invite_page(v, m, busy)
+      _ => task_requests_list(v, f, nearby, busy)
+    }
+  })
+}
+
+fn requests_result_last(rs : Array[comma_app_state::RequestResultRow]) -> Int {
+  let mut out = 0
+  for r in rs {
+    if r.id > out {
+      out = r.id
+    }
   }
+  out
+}
+
+// (what one of the page's changes does once it ends (useTaskRequestsCategory.tsx `run` and its callers): refused, a
+// toast, a billing refusal by its reason; else an invite made is copied, an invite accepted said and its detail left, a
+// reviewed request's detail left)
+fn requests_page_result(m : comma_app_state::AppModel, r : comma_app_state::RequestResultRow) -> Unit {
+  if r.failed != "" {
+    m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(task_request_refusal_words(r.failed), "", comma_app_state::NoticeTone::NoticeFailed)))
+    return
+  }
+  if r.key == "invite:create" {
+    match m.settings_feed.get().invite {
+      Some((url, _)) => {
+        ui::clipboard_set(url)
+        m.say("", said="task_requests_invite_copied")
+      }
+      None => ()
+    }
+    return
+  }
+  match settings_subpage_now(comma_app_state::SettingsTab::TaskRequests) {
+    Some(SettingsSubpage::TaskRequestReview(req)) => if r.key == "task_request:" + req.id { let _ = settings_pop_subpage() }
+    _ => ()
+  }
+  // (an invite accepted: said with the inviter and the way back its own answer gave; its Enter invite left only while
+  // it is still the opening that asked it, one opened again since kept as it is)
+  if r.key == "invite:accept" {
+    match r.invite {
+      Some((read, inviter, reciprocal)) => {
+        m.say("", said=if reciprocal { "task_requests_invite_accepted" } else { "task_requests_invite_accepted_one_way" }, said_args=[("name", inviter)])
+        let same = match m.settings_feed.get().entered { Some(e) => e.read == read; None => false }
+        if same && settings_subpage_now(comma_app_state::SettingsTab::TaskRequests) == Some(SettingsSubpage::TaskRequestInvite) {
+          act_do(m, comma_app_state::SettingsCmd::ClearInvite)
+          let _ = settings_pop_subpage()
+        }
+      }
+      None => ()
+    }
+  }
+}
+
+// (Review (useTaskRequestsCategory.tsx `detail.kind === "review"`): back to Requests, "From <name>", the request's words
+// as they were when it was opened, its Task's title to edit, Decline and Create task, held while a change of the page is
+// under way; it is left once its change ends without a refusal (`requests_page_result`))
+fn task_request_review_page(c : view::View, m : comma_app_state::AppModel, r : comma_app_state::IncomingRequestRow, busy : () -> Bool) -> Unit {
+  let id = r.id
+  let back = fn() { let _ = settings_pop_subpage() }
+  let title = ui::Field::new()
+  title.set(r.title)
+  let accept = fn() { req_do(m, comma_app_state::SettingsCmd::AcceptTaskRequest(id, title.text())) }
+  settings_subpage_head(c, msg("task_requests"), msg("task_requests_from", args=[("name", requests_person(r.sender, r.email))]), back~, description=r.content)
+  // (content of its own lines up with the text: `px-xl` in the detail's column, itself `px-xl`)
+  let _ = c.box(fn(body : view::View) -> Unit {
+    let _ = body.padding(view::Live::Is((comma_tokens::space_xl, 0.0, comma_tokens::space_xl, 0.0)))
+    // (InputField: its label `text-sm font-medium text-secondary` over the field, `gap-1.5`; Enter submits, as the
+    // detail's `onSubmit`, which `run` holds no more than the buttons)
+    let _ = body.gap(view::Live::Is(comma_ui::tw(1.5)))
+    let _ = words_node(body, fn() { msg("task_requests_title_label") }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, weight=comma_tokens::weight_medium)
+    let _ = comma_ui::input_node(body, title, label=msg("task_requests_title_label"), submitted=fn(_t : String) { accept() })
+  })
+  let _ = c.box(fn(acts : view::View) -> Unit {
+    let _ = acts.row(view::Live::Is(true)).lies_along(view::Live::Is(view::Lies::End)).gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((comma_tokens::space_xl, 0.0, comma_tokens::space_xl, 0.0)))
+    let _ = comma_ui::button_node(acts, fn() { msg("task_requests_decline") }, fn() { req_do(m, comma_app_state::SettingsCmd::DeclineTaskRequest(id, "")) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm, disabled=busy)
+    let _ = comma_ui::button_node(acts, fn() { msg("task_requests_accept") }, accept, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Sm, disabled=busy)
+  })
+}
+
+// (useTaskRequestsCategory.tsx `personName`: a person's name, else their email)
+fn requests_person(name : String, email : String) -> String {
+  if name != "" { name } else { email }
+}
+
+// (Enter invite (useTaskRequestsCategory.tsx `detail.kind === "invite"`): the link typed is read as it changes, for the
+// workspace the page is on (again when that changes, an answer for a link or workspace left since dropped); what it
+// says of the inviter; Enter invite once it was read and is not the person's own)
+fn task_request_invite_page(c : view::View, m : comma_app_state::AppModel, held : () -> Bool) -> Unit {
+  let link = ui::Field::new()
+  let back = fn() {
+    act_do(m, comma_app_state::SettingsCmd::ClearInvite)
+    let _ = settings_pop_subpage()
+  }
+  let from = fn() -> Option[comma_app_state::EnteredLink] {
+    match m.settings_feed.get().entered {
+      Some(e) if e.kind == "invite" && e.ready => Some(e)
+      _ => None
+    }
+  }
+  let accept = fn() {
+    match signals::untracked(from) {
+      Some(e) if !e.own => req_do(m, comma_app_state::SettingsCmd::AcceptEntered)
+      _ => ()
+    }
+  }
+  let said = fn() -> String {
+    let f = m.settings_feed.get()
+    match f.failed {
+      Some(("invite:enter", code)) => return msg(if code == "not_found" { "task_requests_invite_gone" } else { "task_requests_invite_unread" })
+      _ => ()
+    }
+    // (a chat account's link is no invite: `invitePreview` refuses it)
+    match f.entered {
+      Some(e) if e.kind != "invite" => return msg("task_requests_invite_unread")
+      _ => ()
+    }
+    match from() {
+      None => ""
+      Some(e) =>
+        if e.own {
+          msg("task_requests_invite_own")
+        } else {
+          let theirs = if e.workspace != "" { e.workspace } else { e.inviter }
+          match e.back {
+            None => msg("task_requests_invite_from_one_way", args=[("name", e.inviter), ("workspace", theirs)])
+            Some((ours, auto)) => {
+              let own = if ours != "" { ours } else { msg("task_requests_invite_your_workspace") }
+              msg(if auto { "task_requests_invite_from_auto" } else { "task_requests_invite_from_review" }, args=[("name", e.inviter), ("workspace", theirs), ("own", own)])
+            }
+          }
+        }
+    }
+  }
+  let _ = c.box(fn(head : view::View) -> Unit {
+    head.switch_by(said, fn(h : view::View, words : String) -> Unit {
+      settings_subpage_head(h, msg("task_requests"), msg("task_requests_enter_invite"), back~, description=words)
+    })
+  })
+  let _ = c.box(fn(body : view::View) -> Unit {
+    let _ = body.padding(view::Live::Is((comma_tokens::space_xl, 0.0, comma_tokens::space_xl, 0.0))).gap(view::Live::Is(comma_ui::tw(1.5)))
+    let _ = words_node(body, fn() { msg("task_requests_invite_link") }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, weight=comma_tokens::weight_medium)
+    let _ = comma_ui::input_node(body, link, label=msg("task_requests_invite_link"), submitted=fn(_t : String) { accept() })
+    // (each change of the link is read again: `inviteLink`'s effect; nothing typed reads nothing)
+    body.reacts(fn() { link.text() }, fn(t : String) {
+      if t.trim(" ").to_string() == "" {
+        act_do(m, comma_app_state::SettingsCmd::ClearInvite)
+      } else {
+        act_do(m, comma_app_state::SettingsCmd::EnterInvite(t))
+      }
+    }, at_start=false)
+  })
+  let _ = c.box(fn(acts : view::View) -> Unit {
+    let _ = acts.row(view::Live::Is(true)).lies_along(view::Live::Is(view::Lies::End)).padding(view::Live::Is((comma_tokens::space_xl, 0.0, comma_tokens::space_xl, 0.0)))
+    let _ = comma_ui::button_node(acts, fn() { msg("task_requests_enter_invite") }, accept, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Sm, disabled=fn() {
+      held() || match from() { Some(e) => e.own; None => true }
+    })
+  })
+}
+
+// (what a refused change says (`run`): billingError.ts `taskRequestAcceptBillingFailure` for `billing:<reason>:<scope>`,
+// else "Couldn't update the request")
+fn task_request_refusal_words(code : String) -> String {
+  if !code.starts_with("billing:") {
+    return msg("task_requests_failed")
+  }
+  let parts : Array[String] = []
+  for x in code.split(":") {
+    parts.push(x.to_string())
+  }
+  let reason = if parts.length() > 1 { parts[1] } else { "" }
+  let exhaustion = if parts.length() > 2 { parts[2] } else { "" }
+  if reason == "insufficient_credits" {
+    if exhaustion == "team_member_cap" {
+      return msg("billing_team_member_cap_detail")
+    }
+    if exhaustion == "team_pool_exhausted" || exhaustion == "org_spend_cap_exceeded" {
+      return msg("billing_team_pool_exhausted_detail")
+    }
+  }
+  match reason {
+    "insufficient_credits" => msg("task_requests_accept_insufficient_credits")
+    "account_inactive" => msg("task_requests_accept_account_inactive")
+    "missing_account" => msg("task_requests_accept_account_missing")
+    "sandbox_restricted" => msg("task_requests_accept_sandbox_restricted")
+    _ => msg("task_requests_accept_billing_unavailable")
+  }
+}
+
+fn task_requests_list(c : view::View, f : Frame, nearby : NearbyPeople, busy : () -> Bool) -> Unit {
+  let m = f.model
   let _ = c.box(fn(inc_wrap : view::View) -> Unit {
-    inc_wrap.switch_by(fn() { let sf = m.settings_feed.get(); (sf.incoming_requests, sf.incoming_requests_failed, sf.busy, sf.failed, locale()) }, fn(iv : view::View, k : (Option[Array[comma_app_state::IncomingRequestRow]], Bool, Array[String], Option[(String, String)], comma_i18n::Locale)) -> Unit {
-      let (maybe_reqs, failed, busy_keys, last_failed, _) = k
+    // (`busy` is in the key: a change starting or ending makes the rows again, each button's hold fixed, rather than
+    // every button following it)
+    inc_wrap.switch_by(fn() { let sf = m.settings_feed.get(); (sf.incoming_requests, sf.incoming_requests_failed, busy(), locale()) }, fn(iv : view::View, k : (Option[Array[comma_app_state::IncomingRequestRow]], Bool, Bool, comma_i18n::Locale)) -> Unit {
+      let (maybe_reqs, failed, held, _) = k
+      let busy = fn() { held }
       section(iv, msg("task_requests_incoming"), fn(card : view::View) {
-        match maybe_reqs {
-          None =>
-            if failed {
-              note_row(card, msg("task_requests_failed"), retry=fn() { act_do(m, comma_app_state::SettingsCmd::OpenArea("task_requests")) })
-            } else {
-              note_row(card, msg("common_loading"))
-            }
-          Some(reqs) =>
-            if reqs.length() == 0 {
-              note_row(card, msg("task_requests_incoming_empty"))
-            } else {
-              for i, r in reqs {
-                let rid = r.id
-                let busy = busy_keys.contains("task_request:" + rid)
-                let row_failed = match last_failed { Some((fk, _)) => fk == "task_request:" + rid; None => false }
-                let status_key = match r.status {
-                  "pending" => "task_requests_status_pending"
-                  "accepted" => "task_requests_status_accepted"
-                  "declined" => "task_requests_status_declined"
-                  "withdrawn" => "task_requests_status_withdrawn"
-                  _ => "task_requests_status_expired"
-                }
-                let base_desc = if r.sender != "" { r.sender + " · " + msg(status_key) } else { msg(status_key) }
-                let desc = if row_failed { msg("task_requests_failed") } else { base_desc }
-                row(card, if r.title != "" { r.title } else { r.content }, desc, fn(x : view::View) {
-                  if r.status == "pending" {
-                    let _ = x.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_xs))
-                    let _ = comma_ui::button_node(x, fn() { msg("task_requests_accept") }, fn() { act_do(m, comma_app_state::SettingsCmd::AcceptTaskRequest(rid)) }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Xs, disabled=fn() { busy })
-                    let _ = comma_ui::button_node(x, fn() { msg("task_requests_decline") }, fn() { act_do(m, comma_app_state::SettingsCmd::DeclineTaskRequest(rid, "")) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Xs, disabled=fn() { busy })
-                  }
-                }, last=i == reqs.length() - 1)
-              }
-            }
+        // (task-requests.ts: Waiting for you lists the requests still waiting; decided ones are People's history)
+        let reqs : Array[comma_app_state::IncomingRequestRow] = []
+        for r in maybe_reqs.unwrap_or([]) {
+          if r.status == "pending" {
+            reqs.push(r)
+          }
+        }
+        if maybe_reqs is Some(_) && reqs.length() == 0 {
+          note_row(card, msg("task_requests_incoming_empty"))
+        }
+        for i, r in reqs {
+          // (`incomingRows`: "From <name> · when", and Review, which opens the request to read it first)
+          let parts : Array[String] = [msg("task_requests_from", args=[("name", requests_person(r.sender, r.email))])]
+          if r.created_ms > 0L {
+            parts.push(date_time_of(r.created_ms))
+          }
+          row(card, r.title, parts.join(" · "), fn(x : view::View) {
+            row_button(x, fn() { msg("task_requests_review") }, fn() { settings_push_subpage(comma_app_state::SettingsTab::TaskRequests, SettingsSubpage::TaskRequestReview(r)) }, busy~)
+          }, last=!failed && i == reqs.length() - 1)
+        }
+        // (a read refused: the list as it was, the failure and Retry under it, which is never held,
+        // useTaskRequestsCategory.tsx:547-556 `value.error`)
+        if failed {
+          note_row(card, msg("task_requests_failed"), retry=fn() { act_do(m, comma_app_state::SettingsCmd::OpenArea("task_requests")) })
         }
       })
     })
   })
-  let people = fn() { match m.settings_feed.get().people { Some(p) => p; None => [] } }
-  let entering = signals::signal(false)
-  let nearby = NearbyPeople::new()
-  nearby_people_node(f, nearby)
   let _ = c.box(fn(col : view::View) -> Unit {
     let _ = col.gap(view::Live::Is(comma_tokens::space_3xl))
-    col.switch_by(fn() { (people(), locale()) }, fn(s : view::View, k : (Array[comma_app_state::PersonRow], comma_i18n::Locale)) -> Unit {
+    col.switch_by(fn() { let sf = m.settings_feed.get(); (sf.grants, sf.targets, m.workspace_team.get() || sf.team, busy(), locale()) }, fn(s : view::View, k : (Option[Array[comma_app_state::GrantRow]], Array[comma_app_state::TargetRow], Bool, Bool, comma_i18n::Locale)) -> Unit {
+      let (grants, targets, team, held, _) = k
+      let busy = fn() { held }
       let _ = s.gap(view::Live::Is(comma_tokens::space_3xl))
-      let senders : Array[comma_app_state::PersonRow] = []
-      let targets : Array[comma_app_state::PersonRow] = []
-      for p in k.0 {
-        if p.sends is Some(_) {
-          senders.push(p)
-        }
-        if p.receives != "" {
-          targets.push(p)
-        }
-      }
+      // (useTaskRequestsCategory.tsx: a Team workspace's sections have no title actions)
       section_with(s, msg("task_requests_senders"), fn(a : view::View) {
-        // (where this computer can look nearby, and the workspace is a personal one, one Add offers both ways of giving
-        // an invite: someone nearby, a link (useTaskRequestsCategory.tsx))
-        a.switch_by(fn() { nearby_available(m) && !m.settings_feed.get().team }, fn(x : view::View, both : Bool) -> Unit {
-          if both {
-            let open = signals::signal(false)
-            let add = comma_ui::button_node(x, fn() { msg("task_requests_add") }, fn() { comma_ui::cause(fn() { open.set(!signals::untracked(fn() { open.get() })) }) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm, leading=ic("PlusIcon"), disabled=fn() { m.settings_busy("invite:create") })
-            comma_ui::menu_node(f.layer, add, open, fn() {
-              [
-                comma_ui::menu_item(msg("nearby_dialog_title"), fn() { nearby.show(m) }),
-                comma_ui::menu_item(msg("task_requests_create_invite"), fn() { act_do(m, comma_app_state::SettingsCmd::CreateInvite) }),
-              ]
-            }, label=msg("task_requests_add"), along=view::Along::End)
-          } else {
-            let _ = comma_ui::button_node(x, fn() { msg("task_requests_create_invite") }, fn() { act_do(m, comma_app_state::SettingsCmd::CreateInvite) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm, leading=ic("PlusIcon"), disabled=fn() { m.settings_busy("invite:create") })
-          }
-        })
+        if !team {
+          // (where this computer can look nearby, one Add offers both ways of giving an invite: someone nearby, a link)
+          a.switch_by(fn() { nearby_available(m) }, fn(x : view::View, both : Bool) -> Unit {
+            if both {
+              let open = signals::signal(false)
+              let add = comma_ui::button_node(x, fn() { msg("task_requests_add") }, fn() { comma_ui::cause(fn() { open.set(!signals::untracked(fn() { open.get() })) }) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm, leading=ic("PlusIcon"), disabled=busy)
+              comma_ui::menu_node(f.layer, add, open, fn() {
+                [
+                  comma_ui::menu_item(msg("nearby_dialog_title"), fn() { nearby.show(m) }),
+                  comma_ui::menu_item(msg("task_requests_create_invite"), fn() { req_do(m, comma_app_state::SettingsCmd::CreateInvite) }),
+                ]
+              }, label=msg("task_requests_add"), along=view::Along::End)
+            } else {
+              let _ = comma_ui::button_node(x, fn() { msg("task_requests_create_invite") }, fn() { req_do(m, comma_app_state::SettingsCmd::CreateInvite) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm, leading=ic("PlusIcon"), disabled=busy)
+            }
+          })
+        }
       }, fn(card : view::View) {
-        if senders.length() == 0 {
+        // (`grantRows`: each grant this workspace gave, an invite not taken yet as such, with its ⋯ menu)
+        let rows = grants.unwrap_or([])
+        if grants is Some(_) && rows.length() == 0 {
           note_row(card, msg("task_requests_senders_empty"))
         }
-        for i, p in senders {
-          let desc = if p.blocked {
-            msg("people_blocked", args=[("name", p.name)])
+        for i, g in rows {
+          let open = signals::signal(false)
+          let (title, about) = if g.invited {
+            (msg("task_requests_open_invite"), msg("task_requests_invite_expires", args=[("date", if g.invite_expires_ms > 0L { date_time_of(g.invite_expires_ms) } else { "" })]))
           } else {
-            match p.sends {
-              Some((_, true)) => msg("task_requests_mode_auto")
-              _ => msg("task_requests_mode_review")
-            }
+            (g.name, msg("task_requests_limits", args=[("mode", msg(if g.auto { "task_requests_mode_auto" } else { "task_requests_mode_review" })), ("daily", g.daily_limit.to_string())]))
           }
-          row(card, p.name, desc, fn(x : view::View) {
-            let _ = comma_ui::icon_button_node(x, ic("MoreHorizontalIcon"), fn() { msg("task_requests_manage") }, open_people, size=comma_ui::Size::Xs)
-          }, last=i == senders.length() - 1)
+          let items : Array[(String, String)] = if g.invited {
+            [("copy", msg("task_requests_copy_link")), ("revoke", msg("task_requests_revoke"))]
+          } else if team {
+            if g.person != "" { [("block", msg("people_block", args=[("name", g.name)]))] } else { [] }
+          } else {
+            [("mode", msg(if g.auto { "task_requests_switch_review" } else { "task_requests_switch_auto" })), ("revoke", msg("task_requests_revoke"))]
+          }
+          row(card, title, about, fn(x : view::View) {
+            if items.length() > 0 {
+              let trig = comma_ui::icon_button_node(x, ic("MoreHorizontalIcon"), fn() { msg("task_requests_manage") }, fn() {
+                comma_ui::cause(fn() { open.set(!signals::untracked(fn() { open.get() })) })
+              }, size=comma_ui::Size::Sm, disabled=busy)
+              menu_of(f.layer, trig, open, msg("task_requests_manage"), fn() { items }, fn() { "" }, fn(id : String) {
+                if id == "copy" {
+                  if g.invite_url != "" {
+                    ui::clipboard_set(g.invite_url)
+                    m.say("", said="task_requests_invite_copied")
+                  }
+                } else if id == "revoke" {
+                  req_do(m, comma_app_state::SettingsCmd::RevokeGrant(g.id))
+                } else if id == "mode" {
+                  req_do(m, comma_app_state::SettingsCmd::SetRequestMode(g.id, !g.auto))
+                } else if id == "block" {
+                  req_do(m, comma_app_state::SettingsCmd::Block(g.person))
+                }
+              })
+            }
+          }, last=i == rows.length() - 1)
         }
       })
       section_with(s, msg("task_requests_targets"), fn(a : view::View) {
-        let _ = comma_ui::button_node(a, fn() { msg("task_requests_enter_invite") }, fn() { comma_ui::cause(fn() { entering.set(true) }) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm, leading=ic("PlusIcon"))
+        if !team {
+          let _ = comma_ui::button_node(a, fn() { msg("task_requests_enter_invite") }, fn() { settings_push_subpage(comma_app_state::SettingsTab::TaskRequests, SettingsSubpage::TaskRequestInvite) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm, leading=ic("PlusIcon"), disabled=busy)
+        }
       }, fn(card : view::View) {
-        if targets.length() == 0 {
+        if grants is Some(_) && targets.length() == 0 {
           note_row(card, msg("task_requests_targets_empty"))
         }
-        for i, p in targets {
-          row(card, p.name, p.email, fn(x : view::View) { row_button(x, fn() { msg("task_requests_send") }, open_people) }, last=i == targets.length() - 1)
+        // (`targetRows`: "owner · workspace", what was sent today of its limit; Send writes a New request to it in the
+        // New task window)
+        for i, t in targets {
+          let words : Array[String] = []
+          for w in [t.owner, t.workspace] {
+            if w != "" && !words.contains(w) {
+              words.push(w)
+            }
+          }
+          let grant = t.grant
+          let to = t.owner
+          row(card, words.join(" · "), msg("task_requests_sent_today", args=[("count", t.sent_today.to_string()), ("limit", t.daily_limit.to_string())]), fn(x : view::View) {
+            row_button(x, fn() { msg("task_requests_send") }, fn() {
+              m.act(comma_app_state::AppAction::CloseSettings)
+              m.act(comma_app_state::AppAction::OpenNewTask)
+              m.act(comma_app_state::AppAction::NewTaskKind("request"))
+              m.act(comma_app_state::AppAction::NewTaskRecipient(grant, to))
+            }, busy~)
+          }, last=i == targets.length() - 1)
         }
       })
     })
   })
-  invite_made(c, m)
-  invite_entry(c, m, entering)
-  sent_requests_section(c, f)
-  cft_links_section(c, m)
-  linked_accounts_section(c, m)
-}
-
-// (an invite just made (useTaskRequestsCategory.tsx `createInvite`): its link, when it ends, Copy (the clipboard, then
-// Invite link copied))
-fn invite_made(c : view::View, m : comma_app_state::AppModel) -> Unit {
-  c.switch_by(fn() { m.settings_feed.get().invite }, fn(s : view::View, inv : Option[(String, Int64)]) -> Unit {
-    match inv {
-      None => ()
-      Some((url, ends)) =>
-        section(s, msg("task_requests_invite_link"), fn(card : view::View) {
-          row(card, url, if ends > 0L { msg("task_requests_invite_expires", args=[("date", date_of(ends))]) } else { "" }, fn(x : view::View) {
-            let _ = x.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_xs))
-            row_button(x, fn() { msg("task_requests_copy_link") }, fn() {
-              ui::clipboard_set(url)
-              m.say("", said="task_requests_invite_copied")
-            })
-            let _ = comma_ui::icon_button_node(x, ic("CrossLargeIcon"), fn() { msg("common_close") }, fn() { act_do(m, comma_app_state::SettingsCmd::ClearInvite) }, size=comma_ui::Size::Xs)
-          }, last=true)
-        })
-    }
-  })
+  sent_requests_section(c, f, busy)
+  cft_links_section(c, m, busy)
+  linked_accounts_section(c, m, busy)
 }
 
 // (a chat app's name: useTaskRequestsCategory.tsx `providerName`)
@@ -3742,69 +4002,13 @@ fn provider_label(p : String) -> String {
   }
 }
 
-// (Accept an invite (useTaskRequestsCategory.tsx `detail`): a link pasted is read; an invite says whose it is and is
-// accepted, a chat account link asks to link the account; a link that cannot be read says so)
-fn invite_entry(c : view::View, m : comma_app_state::AppModel, entering : signals::Signal[Bool]) -> Unit {
-  c.show(fn() { entering.get() }, fn(s : view::View) -> Unit {
-    let link = ui::Field::new()
-    section(s, msg("task_requests_enter_invite"), fn(card : view::View) {
-      let _ = card.box(fn(b : view::View) -> Unit {
-        let _ = b.gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_lg, comma_tokens::space_xl, comma_tokens::space_lg)))
-        let _ = b.box(fn(r : view::View) -> Unit {
-          let _ = r.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::End))).gap(view::Live::Is(comma_tokens::space_sm))
-          let _ = r.box(fn(w : view::View) -> Unit {
-            let _ = w.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
-            let _ = comma_ui::input_node(w, link, placeholder="https://", label=msg("task_requests_invite_link"), size=comma_ui::ControlSize::ControlSm)
-          })
-          row_button(r, fn() { msg("task_requests_view") }, fn() { act_do(m, comma_app_state::SettingsCmd::EnterInvite(link.text())) }, busy=fn() { link.text().trim(" ").to_string() == "" })
-          let _ = comma_ui::icon_button_node(r, ic("CrossLargeIcon"), fn() { msg("common_close") }, fn() {
-            comma_ui::cause(fn() { entering.set(false) })
-            act_do(m, comma_app_state::SettingsCmd::ClearInvite)
-          }, size=comma_ui::Size::Xs)
-        })
-        b.switch_by(fn() { let f = m.settings_feed.get(); (f.entered, f.failed) }, fn(d : view::View, k : (Option[comma_app_state::EnteredLink], Option[(String, String)])) -> Unit {
-          let say = fn(words : String, tone : Int64) { let _ = words_node(d, fn() { words }, comma_tokens::type_small, fn() { tone }, wrap=true) }
-          match k.1 {
-            Some(("invite:enter", code)) => {
-              let link_gone = match k.0 { Some(e) => e.kind == "link"; None => false }
-              say(msg(if code == "invalid_link" { "task_requests_invite_unread" } else if link_gone { "task_requests_link_gone" } else { "task_requests_invite_gone" }), comma_ui::colors().text_error_primary)
-              return
-            }
-            Some(("invite:accept", _)) => say(msg("task_requests_failed"), comma_ui::colors().text_error_primary)
-            _ => ()
-          }
-          match k.0 {
-            None => ()
-            Some(e) =>
-              if !e.ready {
-                say(msg("common_loading"), comma_ui::colors().text_tertiary)
-              } else if e.kind == "invite" {
-                if e.own {
-                  say(msg("task_requests_invite_own"), comma_ui::colors().text_secondary)
-                } else if e.accepted {
-                  say(msg("task_requests_invite_accepted_one_way", args=[("name", e.inviter)]), comma_ui::colors().text_success_primary)
-                } else {
-                  say(msg("task_requests_invite_from_one_way", args=[("name", e.inviter), ("workspace", if e.workspace != "" { e.workspace } else { e.inviter })]), comma_ui::colors().text_secondary)
-                  let _ = comma_ui::button_node(d, fn() { msg("task_requests_add") }, fn() { act_do(m, comma_app_state::SettingsCmd::AcceptEntered) }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Sm, disabled=fn() { m.settings_busy("invite:accept") })
-                }
-              } else if e.accepted {
-                say(msg("task_requests_link_account", args=[("provider", provider_label(e.provider))]) + " · " + e.account, comma_ui::colors().text_success_primary)
-              } else {
-                say(msg("task_requests_link_confirm", args=[("provider", provider_label(e.provider)), ("name", e.account)]), comma_ui::colors().text_secondary)
-                let _ = comma_ui::button_node(d, fn() { msg("task_requests_link_accept") }, fn() { act_do(m, comma_app_state::SettingsCmd::AcceptEntered) }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Sm, disabled=fn() { m.settings_busy("invite:accept") })
-              }
-          }
-        })
-      })
-    })
-  })
-}
-
 // (Sent by you (useTaskRequestsCategory.tsx `sentRows`): each request's title, to whom, where it stands, why it was
 // declined and its reply; Withdraw while it waits, Delete once decided)
-fn sent_requests_section(c : view::View, f : Frame) -> Unit {
+fn sent_requests_section(c : view::View, f : Frame, busy : () -> Bool) -> Unit {
   let m = f.model
-  c.switch_by(fn() { let sf = m.settings_feed.get(); (sf.sent_requests, sf.busy, locale()) }, fn(s : view::View, k : (Option[Array[comma_app_state::SentRequestRow]], Array[String], comma_i18n::Locale)) -> Unit {
+  c.switch_by(fn() { let sf = m.settings_feed.get(); (sf.sent_requests, busy(), locale()) }, fn(s : view::View, k : (Option[Array[comma_app_state::SentRequestRow]], Bool, comma_i18n::Locale)) -> Unit {
+    let held = k.1
+    let busy = fn() { held }
     section(s, msg("task_requests_sent"), fn(card : view::View) {
       match k.0 {
         None => note_row(card, msg("common_loading"))
@@ -3832,24 +4036,23 @@ fn sent_requests_section(c : view::View, f : Frame) -> Unit {
                   parts.push(w)
                 }
               }
-              let busy = k.1.contains("sent_request:" + rid)
               row(card, if r.title != "" { r.title } else { msg("task_requests_sent_to", args=[("name", r.to)]) }, parts.join(" · "), fn(x : view::View) {
                 if r.status == "pending" {
-                  row_button(x, fn() { msg("task_requests_withdraw") }, fn() { act_do(m, comma_app_state::SettingsCmd::WithdrawSentRequest(rid)) }, busy=fn() { busy })
+                  row_button(x, fn() { msg("task_requests_withdraw") }, fn() { req_do(m, comma_app_state::SettingsCmd::WithdrawSentRequest(rid)) }, busy~)
                 } else {
                   let mopen = signals::signal(false)
-                  let more = comma_ui::icon_button_node(x, ic("MoreHorizontalIcon"), fn() { msg("task_requests_manage") }, fn() { comma_ui::cause(fn() { mopen.set(!signals::untracked(fn() { mopen.get() })) }) }, size=comma_ui::Size::Xs, disabled=fn() { busy })
+                  let more = comma_ui::icon_button_node(x, ic("MoreHorizontalIcon"), fn() { msg("task_requests_manage") }, fn() { comma_ui::cause(fn() { mopen.set(!signals::untracked(fn() { mopen.get() })) }) }, size=comma_ui::Size::Xs, disabled=busy)
                   comma_ui::menu_node(f.layer, more, mopen, fn() {
                     let items : Array[comma_ui::MenuRow] = []
                     if r.status == "accepted" && (ss == "accepted" || ss == "replied" || ss == "cancelled") {
-                      items.push(comma_ui::menu_item(msg("task_requests_mark_done"), fn() { act_do(m, comma_app_state::SettingsCmd::UpdateSentRequest(rid, "complete")) }, icon=ic("CircleCheckIcon")))
+                      items.push(comma_ui::menu_item(msg("task_requests_mark_done"), fn() { req_do(m, comma_app_state::SettingsCmd::UpdateSentRequest(rid, "complete")) }, icon=ic("CircleCheckIcon")))
                     }
                     if r.status == "accepted" && (ss == "accepted" || ss == "replied" || ss == "completed") {
-                      items.push(comma_ui::menu_item(msg("task_requests_cancel"), fn() { act_do(m, comma_app_state::SettingsCmd::UpdateSentRequest(rid, "cancel")) }, icon=ic("CircleXIcon")))
+                      items.push(comma_ui::menu_item(msg("task_requests_cancel"), fn() { req_do(m, comma_app_state::SettingsCmd::UpdateSentRequest(rid, "cancel")) }, icon=ic("CircleXIcon")))
                     }
-                    items.push(comma_ui::menu_item(msg("task_requests_archive"), fn() { act_do(m, comma_app_state::SettingsCmd::UpdateSentRequest(rid, "archive")) }, icon=ic("ArchiveIcon")))
+                    items.push(comma_ui::menu_item(msg("task_requests_archive"), fn() { req_do(m, comma_app_state::SettingsCmd::UpdateSentRequest(rid, "archive")) }, icon=ic("ArchiveIcon")))
                     if r.status != "withdrawn" {
-                      items.push(comma_ui::menu_item(msg("task_requests_delete"), fn() { act_do(m, comma_app_state::SettingsCmd::HideSentRequest(rid)) }, icon=ic("TrashCanIcon"), danger=true))
+                      items.push(comma_ui::menu_item(msg("task_requests_delete"), fn() { req_do(m, comma_app_state::SettingsCmd::HideSentRequest(rid)) }, icon=ic("TrashCanIcon"), danger=true))
                     }
                     items
                   }, label=msg("task_requests_manage"), width=comma_ui::tw(44.0), along=view::Along::End, ground_first=true)
@@ -3865,16 +4068,18 @@ fn sent_requests_section(c : view::View, f : Frame) -> Unit {
 
 // (Linked organizations (Comma for Teams personal links): each organization with Unlink; Link an organization opens
 // the web app's Settings › Task requests, where the link is made, as the Electron app does)
-fn cft_links_section(c : view::View, m : comma_app_state::AppModel) -> Unit {
-  c.switch_by(fn() { let f = m.settings_feed.get(); (f.cft_links, f.busy) }, fn(s : view::View, k : (Option[Array[(String, String)]], Array[String])) -> Unit {
-    match k.0 {
+fn cft_links_section(c : view::View, m : comma_app_state::AppModel, busy : () -> Bool) -> Unit {
+  c.switch_by(fn() { (m.settings_feed.get().cft_links, busy()) }, fn(s : view::View, k : (Option[Array[(String, String)]], Bool)) -> Unit {
+    let (links, held) = k
+    let busy = fn() { held }
+    match links {
       None => ()
       Some(orgs) =>
         section_with(s, msg("cft_link_organizations"), fn(a : view::View) {
           let _ = comma_ui::button_node(a, fn() { msg("cft_link_start") }, fn() {
             let base = comma_app_state::web_base_of(signals::untracked(fn() { m.settings_feed.get().channel }))
             m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::OpenExternal(base + "/#/settings?category=task-requests")))
-          }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm)
+          }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm, disabled=busy)
         }, fn(card : view::View) {
           if orgs.length() == 0 {
             note_row(card, msg("cft_link_empty"))
@@ -3882,7 +4087,7 @@ fn cft_links_section(c : view::View, m : comma_app_state::AppModel) -> Unit {
           for i, o in orgs {
             let org = o.0
             row(card, o.1, msg("cft_link_linked"), fn(x : view::View) {
-              row_button(x, fn() { msg("task_requests_unlink") }, fn() { act_do(m, comma_app_state::SettingsCmd::UnlinkCft(org)) }, busy=fn() { k.1.contains("cft:" + org) })
+              row_button(x, fn() { msg("task_requests_unlink") }, fn() { req_do(m, comma_app_state::SettingsCmd::UnlinkCft(org)) }, busy~)
             }, last=i == orgs.length() - 1)
           }
         })
@@ -3894,8 +4099,10 @@ fn cft_links_section(c : view::View, m : comma_app_state::AppModel) -> Unit {
 // the chat app's logo (`providerLogo`: Slack, Feishu, Lark) and its chat app, email, organization and bot, with Unlink;
 // then whether the person's own requests from them become Tasks at once, as the server keeps it
 // (`task-request-own`), the switch going back where the server refused)
-fn linked_accounts_section(c : view::View, m : comma_app_state::AppModel) -> Unit {
-  c.switch_by(fn() { let f = m.settings_feed.get(); (f.linked_accounts, f.own_auto, f.busy) }, fn(s : view::View, k : (Option[Array[comma_app_state::LinkedAccountRow]], Option[Bool], Array[String])) -> Unit {
+fn linked_accounts_section(c : view::View, m : comma_app_state::AppModel, busy : () -> Bool) -> Unit {
+  c.switch_by(fn() { let f = m.settings_feed.get(); (f.linked_accounts, f.own_auto, busy()) }, fn(s : view::View, k : (Option[Array[comma_app_state::LinkedAccountRow]], Option[Bool], Bool)) -> Unit {
+    let held = k.2
+    let busy = fn() { held }
     section(s, msg("task_requests_links"), fn(card : view::View) {
       let own_shown = k.1 is Some(_)
       match k.0 {
@@ -3918,7 +4125,7 @@ fn linked_accounts_section(c : view::View, m : comma_app_state::AppModel) -> Uni
             // (SettingsPanel's item icon: `inline-flex size-2xl shrink-0 items-center justify-center`)
             let mark = fn(g : view::View) { let _ = g.width(view::Live::Is(Some(comma_tokens::space_2xl))).height(view::Live::Is(Some(comma_tokens::space_2xl))); let _ = comma_ui::brand_logo_node(g, l.provider, comma_tokens::space_2xl) }
             row(card, title, parts.join(" · "), fn(x : view::View) {
-              row_button(x, fn() { msg("task_requests_unlink") }, fn() { act_do(m, comma_app_state::SettingsCmd::Unlink(id)) }, busy=fn() { k.2.contains("link:" + id) })
+              row_button(x, fn() { msg("task_requests_unlink") }, fn() { req_do(m, comma_app_state::SettingsCmd::Unlink(id)) }, busy~)
             }, last=!own_shown && i == links.length() - 1, leading?=if logo { Some(mark) } else { None })
           }
         }
@@ -3926,7 +4133,9 @@ fn linked_accounts_section(c : view::View, m : comma_app_state::AppModel) -> Uni
       match k.1 {
         Some(auto) =>
           row(card, msg("task_requests_own_auto"), msg("task_requests_own_auto_description"), fn(x : view::View) {
-            model_toggle(x, fn() { m.settings_feed.get().own_auto.unwrap_or(auto) }, fn(on : Bool) { act_do(m, comma_app_state::SettingsCmd::SetOwnAuto(on)) }, msg("task_requests_own_auto"))
+            // (a controlled switch: the server's mode as last read, never what was asked, held while a change is under
+            // way, useTaskRequestsCategory.tsx:586-601)
+            let _ = comma_ui::toggle_node(x, fn() { m.settings_feed.get().own_auto.unwrap_or(auto) }, fn(on : Bool) { req_do(m, comma_app_state::SettingsCmd::SetOwnAuto(on)) }, fn() { msg("task_requests_own_auto") }, size=comma_ui::ControlSize::ControlMd, slim=true, under=fn() { comma_ui::colors().main_panel_item_bg }, disabled=busy)
           }, last=true)
         None => ()
       }

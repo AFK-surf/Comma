@@ -51,6 +51,11 @@ pub struct PersonalMeetingBot {
   pub meet_url : String
   pub meet_code : String
   pub conversation_id : String
+  // Its title ("" none), when it started (ms, 0 not said), and why it failed (`reasonCode`, `errorReason`; "" none).
+  pub title : String
+  pub started_ms : Int64
+  pub reason_code : String
+  pub error_reason : String
 }
 
 pub let upcoming_meetings_none : UpcomingMeetingsFeed = UpcomingMeetingsFeed::{
@@ -316,6 +321,25 @@ pub enum NewTaskTarget {
   TargetStation(String, String)
   TargetRepo(String, String, String)
   TargetComputer(String)
+}
+
+///|
+/// What the New task window puts back as it opens, while it waits on the lists it depends on: the place kept for the
+/// workspace, or nothing kept (the place then the first station reached, `firstReached`).
+#derive(Eq, Debug)
+pub enum NewTaskKept {
+  KeptPlace(NewTaskTarget)
+  KeptNothing
+}
+
+///|
+/// The New task window's place now (`AppModel::new_task_place_now`): waiting on what it depends on; ready, where the
+/// Task goes; or chosen but no longer listed.
+#derive(Eq, Debug)
+pub enum NewTaskPlaceNow {
+  PlaceWaiting
+  PlaceReady(NewTaskTarget)
+  PlaceUnavailable(NewTaskTarget)
 }
 
 ///|
@@ -600,6 +624,18 @@ fn AppModel::followups(self : AppModel, a : AppAction) -> Array[Effect] {
       }
       none
     }
+    AppAction::PersonalMeetingFailedLoaded(failed, stale, here) => {
+      if signals::untracked(fn() { self.personal_meetings_here.get() }) != here {
+        self.personal_meetings_here.set(here)
+      }
+      if signals::untracked(fn() { self.personal_meeting_failed.get() }) != failed {
+        self.personal_meeting_failed.set(failed)
+      }
+      if signals::untracked(fn() { self.personal_meetings_stale.get() }) != stale {
+        self.personal_meetings_stale.set(stale)
+      }
+      none
+    }
     AppAction::PersonalMeetingJoiningLoaded(urls) => {
       if signals::untracked(fn() { self.personal_meeting_joining_urls.get() }) != urls {
         self.personal_meeting_joining_urls.set(urls)
@@ -689,6 +725,8 @@ fn AppModel::followups(self : AppModel, a : AppAction) -> Array[Effect] {
       match signals::untracked(fn() { self.new_task.get() }) {
         Some(d) =>
           if d.stage != NewTaskStage::NewTaskStarting && d.collaborator_id == "" {
+            // (the person's choice: no list read after moves it)
+            self.new_task_kept.set(None)
             match t {
               NewTaskTarget::TargetStation(device, station) => self.remember_station(device, station)
               _ => ()
@@ -716,29 +754,17 @@ fn AppModel::followups(self : AppModel, a : AppAction) -> Array[Effect] {
     }
     AppAction::NewTaskDevicesLoaded(ds) => {
       self.new_task_devices.set(ds)
-      // (a station chosen that its device no longer lists falls back to the device's own)
-      match signals::untracked(fn() { self.new_task.get() }) {
-        Some(d) =>
-          match d.target {
-            NewTaskTarget::TargetStation(device, station) => {
-              let mut found = false
-              for dv in ds {
-                if dv.id == device {
-                  found = true
-                  let s = self.station_for(dv)
-                  if s != station {
-                    self.new_task.set(Some(NewTaskDraft::{ ..d, target: NewTaskTarget::TargetStation(device, s) }))
-                  }
-                }
-              }
-              if !found {
-                self.new_task.set(Some(NewTaskDraft::{ ..d, target: NewTaskTarget::TargetCloud }))
-              }
-            }
-            _ => ()
-          }
-        None => ()
+      self.settle_new_task_place()
+      none
+    }
+    AppAction::NewTaskPlacesKnown(roster, devices_known) => {
+      if signals::untracked(fn() { self.new_task_roster.get() }) != roster {
+        self.new_task_roster.set(roster)
       }
+      if signals::untracked(fn() { self.new_task_devices_known.get() }) != devices_known {
+        self.new_task_devices_known.set(devices_known)
+      }
+      self.settle_new_task_place()
       none
     }
     AppAction::OauthHandleCaptured(h) => {
@@ -804,9 +830,140 @@ fn AppModel::forget_followups(self : AppModel) -> Unit {
   self.task_paging.set(TaskPaging::{ has_more: false, loading_more: false })
   self.chat_loading.set(false)
   self.new_task_devices.set([])
+  self.new_task_roster.set(None)
+  self.new_task_devices_known.set(false)
+  self.new_task_kept.set(None)
   self.new_task_computer.set(new_task_computer_none)
   self.new_task_computer_pick.set("")
   self.new_task_computer_devices.set([])
+}
+
+///|
+/// The New task window's place now, as `NewTaskPlaceNow` says it: the one source for what the Machine chip shows,
+/// whether Create can make the Task, where it goes, and where a place put back settles (the table in the review of
+/// this change; NewStationTaskDialog.tsx :1392-1418 `chosen`, :1216-1232 `chosenStillfail`/`chosenStillfailStation`,
+/// :1917-1926 `ready`). A place kept for the workspace (`new_task_kept`) is put back once what it depends on is known:
+/// the place kept where it is there (a still.fail station no longer listed: its device's own), else the first station
+/// reached (`firstReached`), else the cloud; Comma's cloud and Code at once (on purpose: the desktop waits for the
+/// machines first, to the same end). A place the person chose, or settled, stays: one whose computer or still.fail
+/// device is no longer listed is unavailable.
+pub fn AppModel::new_task_place_now(self : AppModel) -> NewTaskPlaceNow {
+  let d = match self.new_task.get() {
+    Some(d) => d
+    None => return NewTaskPlaceNow::PlaceWaiting
+  }
+  let roster = self.new_task_roster.get()
+  let devices_known = self.new_task_devices_known.get()
+  let devices = self.new_task_devices.get()
+  let mut first = NewTaskTarget::TargetCloud
+  match roster {
+    Some(r) if !self.workspace_team.get() => {
+      for x in r {
+        if x.1 && first == NewTaskTarget::TargetCloud {
+          first = NewTaskTarget::TargetComputer(x.0)
+        }
+      }
+    }
+    _ => ()
+  }
+  // (a still.fail device listed: the station named where the device has it, else its own (`options[0]`))
+  let on_device = fn(device : String, station : String) -> Option[NewTaskTarget] {
+    let mut at : Option[NewTaskTarget] = None
+    for dv in devices {
+      if dv.id == device {
+        let mut has = station == dv.own_station
+        for st in dv.stations {
+          if st.0 == station {
+            has = true
+          }
+        }
+        at = Some(NewTaskTarget::TargetStation(device, if has { station } else { dv.own_station }))
+      }
+    }
+    at
+  }
+  match self.new_task_kept.get() {
+    // (nothing kept: the first station reached once the machines are known, :1396-1397; "reached" is a station the
+    // roster says online on a host with the mesh, as near as this app comes to the desktop's per-station link)
+    Some(NewTaskKept::KeptNothing) =>
+      match roster {
+        None => NewTaskPlaceNow::PlaceWaiting
+        Some(_) => NewTaskPlaceNow::PlaceReady(first)
+      }
+    // (put back: R1-R9)
+    Some(NewTaskKept::KeptPlace(kept)) =>
+      match kept {
+        NewTaskTarget::TargetComputer(id) =>
+          match roster {
+            None => NewTaskPlaceNow::PlaceWaiting
+            Some(r) => {
+              let mut reached = false
+              for x in r {
+                if x.0 == id && x.1 {
+                  reached = true
+                }
+              }
+              NewTaskPlaceNow::PlaceReady(if reached { kept } else { first })
+            }
+          }
+        NewTaskTarget::TargetStation(device, station) =>
+          if roster is None || !devices_known {
+            NewTaskPlaceNow::PlaceWaiting
+          } else {
+            NewTaskPlaceNow::PlaceReady(on_device(device, station).unwrap_or(first))
+          }
+        _ => NewTaskPlaceNow::PlaceReady(kept)
+      }
+    // (settled or chosen: C1-C8)
+    None =>
+      match d.target {
+        NewTaskTarget::TargetComputer(id) if id.starts_with(work_device_prefix) => NewTaskPlaceNow::PlaceReady(d.target)
+        NewTaskTarget::TargetComputer(id) =>
+          match roster {
+            Some(r) => {
+              let mut listed = false
+              for x in r {
+                if x.0 == id {
+                  listed = true
+                }
+              }
+              if listed { NewTaskPlaceNow::PlaceReady(d.target) } else { NewTaskPlaceNow::PlaceUnavailable(d.target) }
+            }
+            None => NewTaskPlaceNow::PlaceReady(d.target)
+          }
+        NewTaskTarget::TargetStation(device, station) =>
+          if !devices_known {
+            NewTaskPlaceNow::PlaceWaiting
+          } else {
+            match on_device(device, station) {
+              Some(t) => NewTaskPlaceNow::PlaceReady(t)
+              None => NewTaskPlaceNow::PlaceUnavailable(d.target)
+            }
+          }
+        _ => NewTaskPlaceNow::PlaceReady(d.target)
+      }
+  }
+}
+
+///|
+/// A place put back that is now settled (`new_task_place_now`) becomes the window's place.
+pub fn AppModel::settle_new_task_place(self : AppModel) -> Unit {
+  if signals::untracked(fn() { self.new_task_kept.get() }) is None {
+    return
+  }
+  match signals::untracked(fn() { self.new_task_place_now() }) {
+    NewTaskPlaceNow::PlaceReady(t) =>
+      match signals::untracked(fn() { self.new_task.get() }) {
+        Some(d) => {
+          self.new_task_kept.set(None)
+          if t != d.target {
+            self.new_task.set(Some(NewTaskDraft::{ ..d, target: t }))
+          }
+        }
+        None => ()
+      }
+    _ => ()
+  }
 }
 
 // A held OAuth handle resumed once signed in (single use).
@@ -881,8 +1038,11 @@ fn letter_or_number(cp : Int) -> Bool {
     (cp >= 0xFF1A && cp <= 0xFF20) || (cp >= 0xFF3B && cp <= 0xFF40) || (cp >= 0xFF5B && cp <= 0xFF65) || cp >= 0x1F000)
 }
 
-// (`String.prototype.trim`)
-fn js_trim(s : String) -> String {
+///|
+/// `s` as JavaScript's `String.prototype.trim` gives it: its white space at either end gone (ECMAScript's WhiteSpace and
+/// LineTerminator: U+0009-000D, U+0020, U+00A0, U+1680, U+2000-200A, U+2028, U+2029, U+202F, U+205F, U+3000, U+FEFF;
+/// not U+0085).
+pub fn js_trim(s : String) -> String {
   let n = s.length()
   let mut a = 0
   while a < n {

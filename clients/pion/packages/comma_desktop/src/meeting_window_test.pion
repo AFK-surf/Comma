@@ -1,0 +1,257 @@
+// The meeting recorder's own window (meeting_window.pion): its frame beside its card, where a menu opens, opened and
+// closed with the recorder's state, where it first opens and where it opens again, fitting its card, moved by a drag
+// and kept on its screen.
+
+import "comma_app"
+import "comma_app_state"
+import "view"
+
+struct RwHost {
+  mut opened : Array[String]
+  mut closed : Array[Int]
+  mut frames : Array[(Int, Double, Double, Double, Double)]
+  mut area : (Double, Double, Double, Double)
+  mut gives : Int
+  mut reduced : Bool
+  // what the system's closing of a window is told to
+  mut on_closed : Array[(Int) -> Unit]
+}
+
+fn rw_host() -> RwHost {
+  RwHost::{ opened: [], closed: [], frames: [], area: (0.0, 25.0, 1920.0, 1055.0), gives: 7, reduced: true, on_closed: [] }
+}
+
+fn rw_ports(h : RwHost) -> RecorderWindowPorts {
+  RecorderWindowPorts::{
+    open: fn(spec : String) { h.opened.push(spec); h.gives },
+    close: fn(wid : Int) { h.closed.push(wid) },
+    set_frame: fn(wid : Int, x : Double, y : Double, w : Double, hh : Double) { h.frames.push((wid, x, y, w, hh)) },
+    work: fn(_wid : Int) { h.area },
+    work_at_cursor: fn() { h.area },
+    reduced_motion: fn() { h.reduced },
+    when_closed: fn(f : (Int) -> Unit) { h.on_closed.push(f) },
+  }
+}
+
+fn rw_frame(h : RwHost) -> (Int, Double, Double, Double, Double) {
+  if h.frames.length() == 0 { (0, 0.0, 0.0, 0.0, 0.0) } else { h.frames[h.frames.length() - 1] }
+}
+
+// (what the card of the opening now tells: its size, an open menu and that menu's size once laid)
+fn rw_card(rw : RecorderWindow, w : Double, h : Double, menu : Bool, laid? : (Double, Double)) -> Unit {
+  (rw.side().card)(w, h, menu, laid)
+}
+
+fn rw_drag(rw : RecorderWindow, k : view::DragIs, dx : Double, dy : Double) -> Unit {
+  (rw.side().drag)(k, dx, dy)
+}
+
+fn rw_model() -> comma_app_state::AppModel {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities(["meeting"]))))
+  m
+}
+
+fn rw_act(m : comma_app_state::AppModel, e : comma_app_state::MeetingEvent) -> Unit {
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(e)))
+}
+
+test "the recorder window's frame: its card's size, room for a menu below or above with the card under the pointer, kept on its screen" {
+  let area = (0.0, 25.0, 1920.0, 1055.0)
+  let f = recorder_window_frame((960.0, 100.0), (370.0, 112.0), RecorderMenu::Closed, None, area, true)
+  debug_assert(f.x == 775.0 && f.y == 44.0 && f.w == 370.0 && f.h == 112.0, "the card's size about its middle: \{f.x} \{f.y} \{f.w} \{f.h}")
+  debug_assert(f.takes.length() == 0, "the whole window takes the pointer")
+  let below = recorder_window_frame((960.0, 100.0), (370.0, 112.0), RecorderMenu::Below, None, area, true)
+  debug_assert(below.h == 360.0 && below.y == 44.0, "a menu below: the card where it was, the window taller below it")
+  let above = recorder_window_frame((960.0, 900.0), (370.0, 112.0), RecorderMenu::Above, None, area, true)
+  debug_assert(above.h == 360.0 && above.y == 900.0 - 304.0, "a menu above: the card where it was, the window taller above it: \{above.y}")
+  let off = recorder_window_frame((-100.0, 2000.0), (370.0, 112.0), RecorderMenu::Closed, None, area, true)
+  debug_assert(off.x == 0.0 && off.y == 25.0 + 1055.0 - 112.0, "kept on the screen: \{off.x} \{off.y}")
+  let free = recorder_window_frame((-100.0, 2000.0), (370.0, 112.0), RecorderMenu::Closed, None, area, false)
+  debug_assert(free.x == -285.0, "not kept while dragged: \{free.x}")
+  let big = recorder_window_frame((960.0, 500.0), (900.0, 900.0), RecorderMenu::Closed, None, area, true)
+  debug_assert(big.w == 720.0 && big.h == 640.0, "at most 720 by 640")
+  debug_assert(recorder_menu_side(1000.0, 112.0, area) == RecorderMenu::Above, "no room below: above")
+  debug_assert(recorder_menu_side(100.0, 112.0, area) == RecorderMenu::Below, "room below: below")
+}
+
+test "the recorder window opens with an offer, on the pointer's screen, fits its card, closes with nothing to show and opens where it was" {
+  let m = rw_model()
+  let h = rw_host()
+  let rw = RecorderWindow::new(m, rw_ports(h))
+  rw.follow()
+  debug_assert(comma_app::meeting_window_port.get(), "the app's window told the offer is the window's")
+  debug_assert(h.opened.length() == 0, "nothing to show: no window")
+  rw_act(m, comma_app_state::MeetingEvent::MeetingFound("Zoom"))
+  debug_assert(h.opened.length() == 1, "an offer opens it")
+  let spec = h.opened[0]
+  for k in ["\"panel\":true", "\"noActivate\":true", "\"level\":\"floating\"", "\"clear\":true", "\"ignoresMouseEvents\":false", "\"minW\":1", "\"minH\":1"] {
+    debug_assert(spec.contains(k), "its spec has \{k}: \{spec}")
+  }
+  // (first: centered on the pointer's screen, its card's top 32 below the work area's)
+  let (_, x0, y0, w0, h0) = rw_frame(h)
+  debug_assert(x0 == 960.0 - 209.0 && y0 == 25.0 + 32.0 && w0 == 418.0 && h0 == 112.0, "first place: \{x0} \{y0} \{w0} \{h0}")
+  // (its card's size told: about the same middle)
+  rw_card(rw, 400.0, 100.0, false)
+  let (_, x1, y1, w1, h1) = rw_frame(h)
+  debug_assert(w1 == 400.0 && h1 == 100.0 && x1 == 760.0 && y1 == 63.0, "fits its card about its middle: \{x1} \{y1} \{w1} \{h1}")
+  // (a menu opens below: the window taller, the card where it was)
+  rw_card(rw, 400.0, 100.0, true)
+  let (_, _, y2, _, h2) = rw_frame(h)
+  debug_assert(h2 == 348.0 && y2 == 63.0 && rw.menu == RecorderMenu::Below, "room for the menu below: \{y2} \{h2}")
+  rw_card(rw, 400.0, 100.0, false)
+  // (nothing to show: closed)
+  rw_act(m, comma_app_state::MeetingEvent::MeetingGone)
+  debug_assert(h.closed == [7] && rw.wid == 0, "closed with nothing to show")
+  // (a late word from the closed window's card changes nothing)
+  let n = h.frames.length()
+  rw_card(rw, 300.0, 300.0, false)
+  debug_assert(h.frames.length() == n, "a closed window's card is not heard")
+  // (offered again: where it was left)
+  rw_act(m, comma_app_state::MeetingEvent::MeetingFound("Zoom"))
+  debug_assert(h.opened.length() == 2, "opened again")
+  let (_, x3, y3, _, _) = rw_frame(h)
+  debug_assert(x3 + 200.0 == 960.0 && y3 + 50.0 == 113.0, "where it was: \{x3} \{y3}")
+  comma_app::meeting_window_port.set(false)
+}
+
+test "the recorder window: hidden in settings it opens only for an offer and a failure; one that cannot open leaves the offer to the app's window" {
+  let m = rw_model()
+  let h = rw_host()
+  let rw = RecorderWindow::new(m, rw_ports(h))
+  rw.follow()
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("meetingHideRecorder", "true"))))
+  rw_act(m, comma_app_state::MeetingEvent::StartManual(1000L))
+  debug_assert(h.opened.length() == 0, "hidden: no window while it records")
+  rw_act(m, comma_app_state::MeetingEvent::Discard)
+  rw_act(m, comma_app_state::MeetingEvent::MeetingFound("Zoom"))
+  debug_assert(h.opened.length() == 1 && rw.wid == 7, "an offer opens it even hidden")
+  rw_act(m, comma_app_state::MeetingEvent::Record(2000L))
+  debug_assert(h.closed == [7] && rw.wid == 0, "recording while hidden: closed")
+  // (a window that could not be opened)
+  let h2 = rw_host()
+  h2.gives = 0
+  let m2 = rw_model()
+  let rw2 = RecorderWindow::new(m2, rw_ports(h2))
+  rw2.follow()
+  rw_act(m2, comma_app_state::MeetingEvent::MeetingFound("Zoom"))
+  debug_assert(!comma_app::meeting_window_port.get(), "the app's window asks again")
+  rw_act(m2, comma_app_state::MeetingEvent::MeetingGone)
+  rw_act(m2, comma_app_state::MeetingEvent::MeetingFound("Zoom"))
+  debug_assert(h2.opened.length() == 1 && rw2.wid == 0, "not tried again")
+  comma_app::meeting_window_port.set(false)
+}
+
+test "the recorder window moves with its card's drag, comes back onto its screen when let go, and onto a changed screen as its state changes" {
+  let m = rw_model()
+  let h = rw_host()
+  let rw = RecorderWindow::new(m, rw_ports(h))
+  rw.follow()
+  rw_act(m, comma_app_state::MeetingEvent::MeetingFound("Zoom"))
+  rw_card(rw, 400.0, 100.0, false)
+  let (_, x0, y0, _, _) = rw_frame(h)
+  rw_drag(rw, view::DragIs::Down, 0.0, 0.0)
+  rw_drag(rw, view::DragIs::Moved, 30.0, -50.0)
+  let (_, x1, y1, _, _) = rw_frame(h)
+  debug_assert(x1 == x0 + 30.0 && y1 == y0 - 50.0 && y1 < 25.0, "moved with the pointer, past the screen's top: \{x1} \{y1}")
+  // (a state change while it is dragged leaves it where the pointer has it)
+  rw_act(m, comma_app_state::MeetingEvent::Record(2000L))
+  let (_, _, y2, _, _) = rw_frame(h)
+  debug_assert(y2 == y1, "not put back while dragged")
+  rw_drag(rw, view::DragIs::Up, 30.0, -50.0)
+  let (_, x3, y3, _, _) = rw_frame(h)
+  debug_assert(x3 == x1 && y3 == 25.0, "let go: back onto its screen (at once, motion reduced): \{x3} \{y3}")
+  // (its screen made smaller: put back as the state changes)
+  h.area = (0.0, 0.0, 800.0, 600.0)
+  rw_act(m, comma_app_state::MeetingEvent::StopRecording(3000L))
+  let (_, x4, _, w4, _) = rw_frame(h)
+  debug_assert(x4 + w4 <= 800.0, "put back onto the smaller screen: \{x4}")
+  comma_app::meeting_window_port.set(false)
+}
+
+test "the recorder window's frame for a laid menu: its height and 8 at most 256, at least its width, the card under the pointer below and above" {
+  let area = (0.0, 25.0, 1920.0, 1055.0)
+  // (a short menu below: 80 high, so 88 more than the card, not 248)
+  let short = recorder_window_frame((960.0, 100.0), (370.0, 112.0), RecorderMenu::Below, Some((224.0, 80.0)), area, true)
+  debug_assert(short.h == 112.0 + 88.0 && short.y == 44.0 && short.w == 370.0, "a short menu below: \{short.y} \{short.w} \{short.h}")
+  // (a long one: at most 256)
+  let long = recorder_window_frame((960.0, 100.0), (370.0, 112.0), RecorderMenu::Below, Some((224.0, 300.0)), area, true)
+  debug_assert(long.h == 112.0 + 256.0 && long.y == 44.0, "a long menu below: \{long.y} \{long.h}")
+  // (above: the card at the window's foot, its middle where it was)
+  let up = recorder_window_frame((960.0, 900.0), (370.0, 112.0), RecorderMenu::Above, Some((224.0, 80.0)), area, true)
+  debug_assert(up.h == 200.0 && up.y + up.h - 56.0 == 900.0, "a short menu above: \{up.y} \{up.h}")
+  let up_long = recorder_window_frame((960.0, 900.0), (370.0, 112.0), RecorderMenu::Above, Some((224.0, 300.0)), area, true)
+  debug_assert(up_long.h == 368.0 && up_long.y + up_long.h - 56.0 == 900.0, "a long menu above: \{up_long.y} \{up_long.h}")
+  // (a menu wider than the card: the window as wide as the menu)
+  let wide = recorder_window_frame((960.0, 100.0), (200.0, 42.0), RecorderMenu::Below, Some((240.0, 60.0)), area, true)
+  debug_assert(wide.w == 240.0 && wide.x == 840.0, "as wide as the menu: \{wide.x} \{wide.w}")
+}
+
+test "the recorder window fits a menu once it is laid: 248 till then, then its size, closed back to the card" {
+  let m = rw_model()
+  let h = rw_host()
+  let rw = RecorderWindow::new(m, rw_ports(h))
+  rw.follow()
+  rw_act(m, comma_app_state::MeetingEvent::MeetingFound("Zoom"))
+  rw_card(rw, 400.0, 100.0, false)
+  rw_card(rw, 400.0, 100.0, true)
+  let (_, _, y0, _, h0) = rw_frame(h)
+  debug_assert(h0 == 348.0, "not laid yet: 248 for it: \{h0}")
+  rw_card(rw, 400.0, 100.0, true, laid=(224.0, 60.0))
+  let (_, _, y1, _, h1) = rw_frame(h)
+  debug_assert(h1 == 168.0 && y1 == y0, "laid: its height and 8, the card where it was: \{y1} \{h1}")
+  rw_card(rw, 400.0, 100.0, false, laid=(224.0, 60.0))
+  let (_, _, _, _, h2) = rw_frame(h)
+  debug_assert(h2 == 100.0, "closed: the card's height: \{h2}")
+  comma_app::meeting_window_port.set(false)
+}
+
+test "the recorder window: what a closed opening's card says comes to nothing in the next one" {
+  let m = rw_model()
+  let h = rw_host()
+  let rw = RecorderWindow::new(m, rw_ports(h))
+  rw.follow()
+  rw_act(m, comma_app_state::MeetingEvent::MeetingFound("Zoom"))
+  let old = rw.side()
+  rw_act(m, comma_app_state::MeetingEvent::MeetingGone)
+  h.gives = 8
+  rw_act(m, comma_app_state::MeetingEvent::MeetingFound("Meet"))
+  let before = rw_frame(h)
+  (old.card)(600.0, 300.0, true, Some((224.0, 200.0)))
+  (old.drag)(view::DragIs::Down, 0.0, 0.0)
+  (old.drag)(view::DragIs::Moved, 300.0, 300.0)
+  debug_assert(rw_frame(h) == before && rw.menu == RecorderMenu::Closed, "the old card changed the new window")
+  // (the new opening's card is heard)
+  rw_card(rw, 400.0, 100.0, false)
+  let (wid, _, _, w, hh) = rw_frame(h)
+  debug_assert(wid == 8 && w == 400.0 && hh == 100.0, "the new card heard: \{wid} \{w} \{hh}")
+  comma_app::meeting_window_port.set(false)
+}
+
+test "the recorder window closed by the system: the app's window offers the meeting till nothing is recorded or offered, then it opens again" {
+  let m = rw_model()
+  let h = rw_host()
+  let rw = RecorderWindow::new(m, rw_ports(h))
+  rw.follow()
+  rw_act(m, comma_app_state::MeetingEvent::MeetingFound("Zoom"))
+  let side = rw.side()
+  debug_assert(rw.wid == 7 && h.on_closed.length() == 1, "open, the system's closing heard")
+  // (another window closed: nothing)
+  (h.on_closed[0])(3)
+  debug_assert(rw.wid == 7 && comma_app::meeting_window_port.get(), "another window's closing changes nothing")
+  (h.on_closed[0])(7)
+  debug_assert(rw.wid == 0 && !comma_app::meeting_window_port.get(), "closed by the system: the app's window offers it")
+  debug_assert(h.closed.length() == 0, "not closed again by us")
+  let n = h.frames.length()
+  (side.card)(500.0, 200.0, false, None)
+  debug_assert(h.frames.length() == n, "its card not heard after")
+  // (the offer goes on, recording starts: not opened again)
+  rw_act(m, comma_app_state::MeetingEvent::Record(2000L))
+  debug_assert(h.opened.length() == 1 && !comma_app::meeting_window_port.get(), "not opened while the same meeting goes on")
+  rw_act(m, comma_app_state::MeetingEvent::Discard)
+  debug_assert(comma_app::meeting_window_port.get(), "nothing recorded or offered: the offer the window's again")
+  h.gives = 9
+  rw_act(m, comma_app_state::MeetingEvent::MeetingFound("Zoom"))
+  debug_assert(h.opened.length() == 2 && rw.wid == 9, "the next offer opens it")
+  comma_app::meeting_window_port.set(false)
+}

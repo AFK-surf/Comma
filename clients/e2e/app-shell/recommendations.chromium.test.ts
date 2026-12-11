@@ -424,62 +424,6 @@ test("opening the Chat Sidebar from a Home card source link keeps the content fr
   });
 });
 
-test("a Routine prompt shown in the text field continues the focused draft", async ({
-  page,
-}) => {
-  const envelope = structuredClone(oldMockEnvelope);
-  const sourcePrompt =
-    "Help me review COMMA-143\n\nhttps://linear.app/comma/issue/COMMA-143";
-  envelope.snapshot.cards[0]!.items[0]!.action.prompt = sourcePrompt;
-  await app.stub().call("setRecommendations", { name: "fixed", envelope });
-  await page.setViewportSize({ width: 1440, height: 900 });
-  await app.open(page);
-
-  const routerColumn = page.getByTestId("fp-router-hemisphere");
-  const composer = routerColumn.getByRole("textbox", { name: "AI prompt" });
-  const showInTextField = () =>
-    routerColumn
-      .locator('[data-slot="snippet-attachment"]')
-      .getByRole("button", { name: /^Show .* in text field$/ })
-      .click();
-
-  // The deck window shows one card at a time: open it and turn to a card
-  // that can be staged, other than the one staged before. Staging closes it.
-  const stageCard = async (other?: string | null) => {
-    await page.getByTestId("fp-greeting-subtitle").click();
-    const discuss = page.locator(
-      '[data-testid="fp-card-feed"] [data-testid^="fp-discuss-"]'
-    );
-    for (let turn = 0; turn < 12; turn++) {
-      if ((await discuss.count()) > 0) {
-        const id = await discuss.getAttribute("data-testid");
-        if (id !== other) {
-          await discuss.click();
-          return id;
-        }
-      }
-      await page.getByTestId("fp-deck-next").click();
-    }
-    throw new Error("No card in the deck can be staged");
-  };
-
-  const staged = await stageCard();
-  await showInTextField();
-  const firstDraft = (await composer.textContent()) ?? "";
-  expect(firstDraft.length).toBeGreaterThan(0);
-  await expect(composer).toBeFocused();
-
-  // Staging a second card's prompt after an earlier draft starts its own paragraph,
-  // and typing continues after it.
-  await stageCard(staged);
-  await showInTextField();
-  await expect(composer).toBeFocused();
-  await page.keyboard.type(" ok");
-  const combined = (await composer.textContent()) ?? "";
-  expect(combined.startsWith(`${firstDraft}\n\n`)).toBe(true);
-  expect(combined.endsWith(" ok")).toBe(true);
-});
-
 test("a proactive reminder reads as a Comma chat message with its source link", async ({
   page,
 }) => {

@@ -482,4 +482,4 @@ shape, not a dynamic namespace such as item ids.
 Persisted `running` means only that no terminal lifecycle fact exists. It does
 not prove the process is alive. There are no heartbeats. `evalens run` does not
 emit an early run id or event stream. Callers use a supplied id, the newest
-filtered run, or the local run directory. See [todo.md](../todo.md).
+filtered run, or the local run directory.

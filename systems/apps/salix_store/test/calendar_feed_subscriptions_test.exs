@@ -4,7 +4,7 @@ defmodule SalixStore.CalendarFeedSubscriptionsTest do
   alias SalixStore.{CalendarFeedSubscriptions, Ids, Repo}
 
   setup do
-    Repo.query!("TRUNCATE calendar_feed_subscriptions")
+    Repo.query!("DELETE FROM calendar_feed_subscriptions")
     :ok
   end
 

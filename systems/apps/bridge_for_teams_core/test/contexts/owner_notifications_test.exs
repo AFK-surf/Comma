@@ -48,7 +48,10 @@ defmodule BridgeForTeams.OwnerNotificationsTest do
       Enum.find_value(1..10, fn _ ->
         p = 40000 + :erlang.phash2(SystemsRuntime.Proc.make_ref(), 20000)
 
-        case start_supervised({Bandit, plug: MockPostmark, port: p}, id: {:bandit, p}) do
+        case start_supervised(
+               {Bandit, plug: MockPostmark, port: p, thousand_island_options: [num_acceptors: 2]},
+               id: {:bandit, p}
+             ) do
           {:ok, _pid} -> p
           {:error, _} -> nil
         end

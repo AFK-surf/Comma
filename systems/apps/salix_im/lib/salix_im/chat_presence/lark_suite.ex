@@ -113,7 +113,7 @@ defmodule SalixIM.ChatPresence.LarkSuite do
          "chat_id" => id,
          "dedupe_key" => Enum.join([connect["provider"], tenant_key, id], ":"),
          "dedupe_scope" => "provider_tenant",
-         "name" => chat["name"],
+         "name" => present_name(chat["name"]),
          "observed_boundary" => boundary,
          "boundary_basis" => basis
        }}
@@ -123,6 +123,15 @@ defmodule SalixIM.ChatPresence.LarkSuite do
   end
 
   defp chat_presence(_connect, _chat), do: {:error, :invalid_chat}
+
+  defp present_name(name) when is_binary(name) do
+    case String.trim(name) do
+      "" -> nil
+      trimmed -> trimmed
+    end
+  end
+
+  defp present_name(_name), do: nil
 
   defp boundary(true, _scope), do: {"external", "platform_flag_external"}
   defp boundary(false, "organization"), do: {"internal", "platform_flag_org_connect"}

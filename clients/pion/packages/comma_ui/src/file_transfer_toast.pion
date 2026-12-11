@@ -41,7 +41,8 @@ pub struct TransferSaid {
 }
 
 ///|
-/// A transfer toast's button (ToastAction): its words, whether it is tertiary (`toastTertiaryAction`), what it does.
+/// A toast's button (ToastAction), a transfer's or any toast's: its words, whether it is tertiary
+/// (`toastTertiaryAction`), what it does.
 pub struct TransferAction {
   pub label : String
   pub tertiary : Bool
@@ -173,13 +174,12 @@ pub fn file_transfer_look(card : view::View, said : () -> TransferSaid, actions 
       let _ = row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md))
       for i, l in labels {
         let at = i
-        let b = button_node(row, fn() { l.0 }, fn() {
+        holds(toast_action_node(row, l.0, l.1, fn() {
           let acts = signals::untracked(actions)
           if at < acts.length() {
             (acts[at].press)()
           }
-        }, hierarchy=if l.1 { Hierarchy::TertiaryGray } else { Hierarchy::SecondaryGray }, size=Size::Xs)
-        holds(b)
+        }))
       }
     })
   })

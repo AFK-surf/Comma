@@ -304,7 +304,9 @@ pub fn nearby_card_node(layer : comma_ui::Layer, m : comma_app_state::AppModel) 
       Some((id, Some(reciprocal), _, name, email, _)) =>
         if busy.get() {
           busy.set(false)
-          comma_ui::cause(fn() { connected.set(Some((name, email, !reciprocal))) })
+          // (the core's answer, no person's act: the card's words and action there at once, as NearbyInvites.tsx sets
+          // its phase; the check lands on its own way)
+          connected.set(Some((name, email, !reciprocal)))
           m.act(comma_app_state::AppAction::Nearby(comma_app_state::NearbyAct::Answer(true, id)))
         }
       Some((id, None, true, _, _, _)) =>

@@ -221,7 +221,12 @@ config :comma_core,
   # `comma.team_workspaces_enabled`, or per Organization
   # `comma.team_workspaces_org_ids`).
   team_workspaces_enabled: false,
-  team_workspaces_org_ids: []
+  team_workspaces_org_ids: [],
+  # Proactivity (`Comma.Proactivity.Availability`): off in every environment
+  # unless `comma.proactivity_enabled` or `comma.proactivity_user_ids` turns
+  # it on.
+  proactivity_enabled: false,
+  proactivity_user_ids: []
 
 config :comma_core, Comma.Repo,
   username: "postgres",
@@ -263,6 +268,7 @@ config :comma_core, Oban,
      crontab: [
        {"*/5 * * * *", Comma.Workers.ProfileAvatarCleanup},
        {"17 * * * *", Comma.Workers.MemberSourceItemRetention},
+       {"23 * * * *", CommaWeb.ProactiveDraftReaper, args: %{"sweep" => true}},
        {"23 * * * *", CommaWeb.MemberSourceIngest, args: %{"reconcile_chains" => true}},
        {"41 * * * *", Comma.Workers.MiniAppCleanup},
        {"53 * * * *", Comma.Workers.AccountDeletionSweep},
@@ -618,10 +624,12 @@ config :salix_im, inbound_whitelist_mod: Salix.Bindings.InboundWhitelist
 config :salix_im, dreaming_skill_proposals_mod: Salix.Bindings.DreamingSkillProposals
 config :salix_im, cross_swarm_asks_mod: Salix.Bindings.CrossSwarmAsks
 config :salix_agent, cross_swarm_ask_mod: Salix.Bindings.CrossSwarmAsks
+config :salix_agent, operator_probation_mod: Salix.Bindings.Operators
 config :salix_agent, cxo_dreaming_mod: Salix.Bindings.CxoDreaming
 config :salix_im, cxo_dreaming_mod: Salix.Bindings.CxoDreaming
-# Group chat triage's model call (SalixIM.GroupTriage).
+# Group chat triage's model call and its read-only investigation Worker (SalixIM.GroupTriage).
 config :salix_im, group_triage_evaluator: SalixWeb.GroupTriageEvaluator
+config :salix_im, group_triage_workers_mod: Salix.Bindings.GroupTriageWorkers
 # Stage-1 toolless intake pre-gate for ambient Slack Triage (`SalixIM.Ports.TriageIntakeGate`).
 config :salix_im, triage_intake_gate: SalixWeb.TriageIntakeGate
 # Dynamic Task title refinement once conversation content crosses the threshold

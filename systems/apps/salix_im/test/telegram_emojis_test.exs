@@ -51,7 +51,7 @@ defmodule SalixIM.TelegramEmojisTest do
     :ok = SalixStore.S3.Fake.reset()
 
     start_supervised!(BotApi)
-    port = BanditServer.start!(fn p -> {Bandit, plug: BotApi, port: p} end)
+    port = BanditServer.start_plug!(BotApi)
     SystemsRuntime.put_env(:salix_im, :telegram_api_base_url, "http://127.0.0.1:#{port}")
 
     on_exit(fn ->

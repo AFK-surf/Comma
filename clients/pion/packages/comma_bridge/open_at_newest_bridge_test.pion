@@ -1,0 +1,308 @@
+// A conversation opens at its newest content through the whole chain: the core reading a Task's detail and Home's
+// Router chat over the scripted server (comma_core's FakeHost), the bridge carrying them into the model, the pages in a
+// window (ui::Tester). A long Task opened the first time, Home back from another workspace, and a turn sent from Home's
+// composer against the same turn synced from another device.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_core"
+import "comma_i18n"
+import "comma_protocol"
+import "comma_ui"
+import "ui"
+import "view"
+
+// (`turns` turns, the person's ask then the Worker's replies, the newest turn `last` of them: as the server sends them)
+fn oan_rows(turns : Int, per : Int, last : Int, tag : String) -> Array[String] {
+  let out : Array[String] = []
+  let mut seq = 1
+  for t in 0..<turns {
+    out.push("{\"message_id\":\"\{tag}u\{t}\",\"seq\":\{seq},\"kind\":\"message\",\"actor_type\":\"user\",\"created_at\":\{1720000000 + seq},\"content\":[{\"type\":\"text\",\"text\":\"Turn \{t}: please go on with the next part.\"}]}")
+    seq = seq + 1
+    for r in 0..<(if t == turns - 1 { last } else { per }) {
+      out.push("{\"message_id\":\"\{tag}a\{t}-\{r}\",\"seq\":\{seq},\"kind\":\"message\",\"actor_type\":\"agent\",\"agent_id\":\"ag-w\",\"role_label\":\"worker\",\"created_at\":\{1720000000 + seq},\"content\":[{\"type\":\"text\",\"text\":\"Turn \{t} step \{r}: the work goes on.\\n\\nThe checks ran on every platform and the notes are drafted for review.\"}]}")
+      seq = seq + 1
+    }
+  }
+  out
+}
+
+struct Oan {
+  host : comma_core::FakeHost
+  b : Bridge
+  t : ui::Tester
+  settle : () -> Unit
+}
+
+// (signed in over the scripted server, two workspaces, the window made)
+fn oan_signed_in() -> Oan {
+  comma_app::set_locale(comma_i18n::Locale::En)
+  let host = comma_core::FakeHost::new(test_info())
+  let sig = comma_core::CoreSignals::new(host.core)
+  let ports = BridgePorts::{
+    core: host.core,
+    signals: sig,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      host.cmd(c)
+      let _ = sig.apply(host.core)
+    },
+    open_url: fn(_u : String) { () },
+    platform: comma_app_state::Platform::Linux,
+    traffic_lights: false,
+  }
+  let b = Bridge::new(ports)
+  let t = ui::Tester::tree(fn(root : view::View) { render_app(root, b) }, w=1440.0, h=900.0, dark=false, theme=comma_ui::ui_theme, platform=0)
+  let settle = fn() {
+    let _ = sig.apply(host.core)
+    b.sync()
+    t.run_shown(16.0)
+  }
+  host.start()
+  settle()
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  let _ = host.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_oan\",\"expires_in\":600}")
+  settle()
+  b.act(comma_app_state::AppAction::TypeCode("123456"))
+  let _ = host.respond("POST", "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_oan\",\"token\":\"t-oan\",\"user\":{\"id\":\"u_oan\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}}")
+  let _ = host.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u_oan\",\"email\":\"lin@example.com\",\"name\":\"Lin\",\"locale\":\"en\"}")
+  let _ = host.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"group_id\":\"g_p\",\"id\":\"ws_personal\",\"name\":\"Mine\",\"kind\":\"standard\",\"status\":\"ready\"},{\"group_id\":\"g_t\",\"id\":\"ws_team\",\"name\":\"Acme Team\",\"kind\":\"team\",\"org_name\":\"Acme\",\"status\":\"ready\"}]}")
+  settle()
+  Oan::{ host, b, t, settle }
+}
+
+fn oan_back_shown(t : ui::Tester) -> Bool {
+  for d in t.drawn() {
+    if d.words == comma_app::msg("chat_back_to_bottom") && d.alpha > 0.01 {
+      return true
+    }
+  }
+  false
+}
+
+// (the newest reply's actions, the lowest Copy reply: its box whole in sight; and Back to bottom shown in none of
+// `ms` of frames)
+fn oan_at_newest(label : String, o : Oan, ms : Double) -> Unit {
+  let mut left = ms
+  let mut back = false
+  while left > 0.0 {
+    o.settle()
+    if oan_back_shown(o.t) {
+      back = true
+    }
+    left = left - 16.0
+  }
+  let copies = o.t.all(view::Role::Button, label=comma_app::msg("chat_copy_reply"))
+  debug_assert(copies.length() > 0, "\{label}: a reply's actions")
+  let mut low = copies[0]
+  for c in copies {
+    if c.rect.1 > low.rect.1 {
+      low = c
+    }
+  }
+  let (_, y, _, h) = low.rect
+  let (_, sy0, _, sy1) = o.t.seen_bounds_of(low)
+  debug_assert(sy0 <= y + 0.5 && sy1 >= y + h - 0.5 && !back, "\{label}: the newest reply's actions whole in sight (rect y=\{y} h=\{h}, seen \{sy0}..\{sy1}), Back to bottom shown: \{back}")
+}
+
+fn oan_waiting(o : Oan) -> String {
+  let out : Array[String] = []
+  for s in o.host.waiting() {
+    out.push(s.req.method + " " + s.req.path)
+  }
+  out.join("\n")
+}
+
+test "Open at newest: a long Task opened the first time, its detail read as the server answers it, opens at its newest reply" {
+  let o = oan_signed_in()
+  let _ = o.host.respond("GET", "/v1/comma/groups/g_p/conversations?archive=include", 200, "{\"data\":[" + "{\"group_id\":\"g_p\",\"id\":\"t-long\",\"kind\":\"agent_task\",\"status\":\"active\",\"title\":\"Long\",\"updated_at\":1720000100}" + "]}")
+  o.settle()
+  o.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-long"))))
+  o.settle()
+  o.settle()
+  let before = oan_waiting(o)
+  let detail = "/v1/comma/groups/g_p/conversations/t-long"
+  let rows = oan_rows(6, 4, 9, "")
+  let answered = o.host.respond("GET", detail, 200, "{\"group_id\":\"g_p\",\"id\":\"t-long\",\"title\":\"Long\",\"status\":\"active\",\"kind\":\"agent_task\",\"messages\":[" + rows.join(",") + "]}")
+  oan_at_newest("first open (answered \{answered}; waiting before:\n\{before}\n)", o, 1200.0)
+  o.t.dispose()
+}
+
+test "Open at newest: Home back from another workspace, its Router chat read again, opens at its newest reply" {
+  let o = oan_signed_in()
+  let _ = o.host.respond("POST", "/v1/comma/groups/g_p/assistant-chat", 200, "{\"group_id\":\"g_p\",\"id\":\"r_home\",\"title\":\"Comma\",\"status\":\"active\",\"kind\":\"user_chat\"}")
+  o.settle()
+  let page = "{\"data\":[" + oan_rows(6, 4, 9, "").join(",") + "]}"
+  let first = home_history(o.host, "g_p", "r_home", page)
+  oan_at_newest("Home first (history \{first}; waiting:\n\{oan_waiting(o)}\n)", o, 800.0)
+  o.host.cmd(comma_core::CoreCmd::SelectWorkspace("ws_team"))
+  o.settle()
+  let _ = o.host.respond("POST", "/v1/comma/groups/g_t/assistant-chat", 200, "{\"group_id\":\"g_t\",\"id\":\"r_team\",\"title\":\"Comma\",\"status\":\"active\",\"kind\":\"user_chat\"}")
+  o.settle()
+  let _ = home_history(o.host, "g_t", "r_team", "{\"data\":[" + oan_rows(2, 1, 1, "t").join(",") + "]}")
+  for _ in 0..<40 {
+    o.settle()
+  }
+  o.host.cmd(comma_core::CoreCmd::SelectWorkspace("ws_personal"))
+  o.settle()
+  let w = oan_waiting(o)
+  let _ = o.host.respond("POST", "/v1/comma/groups/g_p/assistant-chat", 200, "{\"group_id\":\"g_p\",\"id\":\"r_home\",\"title\":\"Comma\",\"status\":\"active\",\"kind\":\"user_chat\"}")
+  o.settle()
+  let again = home_history(o.host, "g_p", "r_home", page)
+  oan_at_newest("Home back (history again \{again}; waiting after the switch back:\n\{w}\n)", o, 1200.0)
+  o.t.dispose()
+}
+
+test "Open at newest: a long Task whose detail carries only its newest replies, the ask in an older page, opens at its newest reply" {
+  let o = oan_signed_in()
+  let _ = o.host.respond("GET", "/v1/comma/groups/g_p/conversations?archive=include", 200, "{\"data\":[{\"group_id\":\"g_p\",\"id\":\"t-long\",\"kind\":\"agent_task\",\"status\":\"active\",\"title\":\"Long\",\"updated_at\":1720000100}]}")
+  o.settle()
+  o.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-long"))))
+  o.settle()
+  // (6 turns, the newest 20 replies long; the detail its last 12 messages only, all of them replies)
+  let rows = oan_rows(6, 4, 20, "")
+  let n = rows.length()
+  let newest : Array[String] = []
+  for i in (n - 12)..<n {
+    newest.push(rows[i])
+  }
+  let _ = o.host.respond("GET", "/v1/comma/groups/g_p/conversations/t-long", 200, "{\"group_id\":\"g_p\",\"id\":\"t-long\",\"title\":\"Long\",\"status\":\"active\",\"kind\":\"agent_task\",\"messages\":[" + newest.join(",") + "]}")
+  let asked : Array[String] = []
+  for _ in 0..<80 {
+    // (an older page asked: everything before it)
+    for s in o.host.waiting() {
+      if s.req.method == "GET" && s.req.path.contains("/conversations/t-long/messages") {
+        asked.push(s.req.path)
+        let older : Array[String] = []
+        for i in 0..<(n - 12) {
+          older.push(rows[i])
+        }
+        o.host.answer_id(s.id, 200, [], ("{\"data\":[" + older.join(",") + "],\"has_older\":false}").to_bytes())
+      }
+    }
+    o.settle()
+  }
+  oan_at_newest("newest replies first, older asked: \{asked.join(" ")}", o, 400.0)
+  o.t.dispose()
+}
+
+// (the Task t-long open at its foot on `rows`, every read of its detail answered with what `rows` holds then; a send
+// accepted as the server does, its message carrying its client_request_id, the reply after it)
+fn oan_task_open(rows : Array[String]) -> Oan {
+  let o = oan_signed_in()
+  let _ = o.host.respond("GET", "/v1/comma/groups/g_p/conversations?archive=include", 200, "{\"data\":[{\"group_id\":\"g_p\",\"id\":\"t-long\",\"kind\":\"agent_task\",\"status\":\"active\",\"title\":\"Long\",\"updated_at\":1720000100}]}")
+  o.settle()
+  o.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-long"))))
+  o.settle()
+  oan_answer(o, rows)
+  for _ in 0..<40 {
+    o.settle()
+  }
+  o
+}
+
+fn oan_detail(rows : Array[String]) -> String {
+  "{\"group_id\":\"g_p\",\"id\":\"t-long\",\"title\":\"Long\",\"status\":\"active\",\"kind\":\"agent_task\",\"messages\":[" + rows.join(",") + "]}"
+}
+
+// (each read of the detail waiting answered with `rows`)
+fn oan_answer(o : Oan, rows : Array[String]) -> Unit {
+  let base = "/v1/comma/groups/g_p/conversations/t-long"
+  for s in o.host.waiting() {
+    if s.req.method == "GET" && (s.req.path == base || s.req.path.starts_with(base + "?")) {
+      o.host.answer_id(s.id, 200, [], oan_detail(rows).to_bytes())
+    }
+  }
+}
+
+fn oan_ask(id : String, seq : Int, crid : String) -> String {
+  let cr = if crid == "" { "" } else { ",\"client_request_id\":\"" + crid + "\"" }
+  "{\"message_id\":\"" + id + "\",\"seq\":\{seq},\"kind\":\"message\",\"actor_type\":\"user\",\"created_at\":\{1720000000 + seq}" + cr + ",\"content\":[{\"type\":\"text\",\"text\":\"Write the release notes\"}]}"
+}
+
+fn oan_reply(seq : Int) -> String {
+  let mut words = "Release notes:"
+  for i in 0..<30 {
+    words = words + "\\n\\nLine \{i}: a paragraph of the notes, long enough to wrap onto a second line in the column."
+  }
+  "{\"message_id\":\"a-notes\",\"seq\":\{seq},\"kind\":\"message\",\"actor_type\":\"agent\",\"agent_id\":\"ag-w\",\"role_label\":\"worker\",\"created_at\":\{1720000000 + seq},\"content\":[{\"type\":\"text\",\"text\":\"" + words + "\"}]}"
+}
+
+// (the demo signed in at Home over the scripted server, its Router chat `history`, the window made)
+fn oan_demo(history : Array[(String, String)]) -> (DemoApp, Bridge, ui::Tester, () -> Unit) {
+  comma_app::set_locale(comma_i18n::Locale::En)
+  let app = DemoApp::new(test_info(), fn(_s : comma_core::Settings) { () }, router_history=history)
+  let b = Bridge::new(app.ports(fn(_u : String) { () }, comma_app_state::Platform::Linux, false))
+  app.on_step(fn() { b.sync() })
+  let t = ui::Tester::tree(fn(root : view::View) { render_app(root, b) }, w=1440.0, h=900.0, dark=false, theme=comma_ui::ui_theme, platform=0)
+  app.start()
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  b.act(comma_app_state::AppAction::TypeCode("424242"))
+  let settle = fn() {
+    app.settle()
+    b.sync()
+    t.run_shown(16.0)
+  }
+  (app, b, t, settle)
+}
+
+test "Open at newest: a turn sent from Home's composer is held at its ask as the long reply comes; the same turn only synced is not" {
+  let history : Array[(String, String)] = []
+  // (seq 1-6: under the demo's sent message's seq, 11)
+  for i in 0..<2 {
+    history.push(("user", "Turn \{i}: please go on with the next part."))
+    for r in 0..<2 {
+      history.push(("agent", "Turn \{i} step \{r}: the work goes on.\n\nThe checks ran on every platform and the notes are drafted for review."))
+    }
+  }
+  let events = "/v1/comma/groups/g_demo/conversations/r-demo/events"
+  for here in [true, false] {
+    let (app, b, t, settle) = oan_demo(history)
+    for _ in 0..<40 {
+      settle()
+    }
+    let mut ask = ""
+    if here {
+      // (the person sends from Home's composer: SendTo, the core's POST under its client_request_id, taken by the server)
+      b.act(comma_app_state::AppAction::SendTo("home", "Write the release notes"))
+      for _ in 0..<10 {
+        settle()
+      }
+      for m in b.model.chat.get() {
+        for p in m.parts {
+          if p == comma_app_state::Part::Said("Write the release notes") {
+            ask = m.id
+          }
+        }
+      }
+      debug_assert(ask != "" && b.model.sent_rows_of("home").length() > 0, "the send taken, a row this device sent: \{ask}")
+    } else {
+      // (the same ask, sent from another device, synced in)
+      let _ = app.host.stream_push(events, "data: {\"type\":\"snapshot\",\"messages\":[" + oan_ask("m-else", 90, "cr-elsewhere") + "]}\n\n")
+      for _ in 0..<10 {
+        settle()
+      }
+    }
+    // (the reply, long, as the stream brings it)
+    let _ = app.host.stream_push(events, "data: {\"type\":\"snapshot\",\"messages\":[" + oan_reply(95) + "]}\n\n")
+    let mut back = false
+    for _ in 0..<60 {
+      settle()
+      back = back || oan_back_shown(t)
+    }
+    // (where the ask's words are drawn)
+    let mut y = -1.0
+    for d in t.drawn() {
+      if d.words.contains("Write the release notes") && d.alpha > 0.5 {
+        y = d.y
+      }
+    }
+    if here {
+      debug_assert(y > 0.0 && oan_back_shown(t), "sent from here: held at its ask (drawn at \{y}), the reply's rest under it")
+    } else {
+      debug_assert(!back, "only synced: at its foot, no Back to bottom in any frame (the ask at \{y})")
+    }
+    t.dispose()
+  }
+}

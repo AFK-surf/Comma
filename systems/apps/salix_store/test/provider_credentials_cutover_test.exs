@@ -15,7 +15,7 @@ defmodule SalixStore.ProviderCredentialsCutoverTest do
 
   setup do
     S3.Fake.reset()
-    Repo.query!("TRUNCATE composio_settings, feishu_tenant_apps")
+    Repo.query!("WITH _a AS (DELETE FROM composio_settings) DELETE FROM feishu_tenant_apps")
     Repo.query!("DELETE FROM salix_cutover_markers WHERE name = 'provider_credentials_v1'")
 
     on_exit(fn ->

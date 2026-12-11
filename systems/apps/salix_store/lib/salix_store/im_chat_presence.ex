@@ -627,11 +627,15 @@ defmodule SalixStore.IMChatPresence do
         SELECT p.provider, p.dedupe_key, p.dedupe_scope,
                CASE WHEN $7 THEN p.group_id END AS group_id,
                CASE WHEN $7 THEN p.connect_id END AS connect_id,
-               CASE WHEN $7 AND a.last_error IS NULL AND $8::timestamp IS NOT NULL
+               CASE WHEN $7 AND p.provider IN ('feishu', 'lark')
+                    THEN NULLIF(BTRIM(p.name), '')
+                    WHEN $7 AND a.last_error IS NULL AND $8::timestamp IS NOT NULL
                          AND a.last_complete_started_at >= GREATEST($4, $8::timestamp)
                          AND p.verified_at = a.last_complete_at
                          AND p.dashboard_name_verified_at = a.last_complete_started_at
                     THEN p.dashboard_name END AS dashboard_name,
+               CASE WHEN $7 AND p.provider IN ('feishu', 'lark')
+                    THEN (extract(epoch FROM p.updated_at) * 1000000)::bigint END AS name_updated_at,
                CASE WHEN a.org_boundary_allowed IS FALSE
                      AND p.boundary_basis IN ('platform_flag_org_connect', 'member_audit_org_connect')
                     THEN 'unknown' ELSE p.observed_boundary END AS observed_boundary,

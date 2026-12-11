@@ -6,15 +6,12 @@ import { useWebApp } from "./support/web-app";
 // the network or the server took.
 const assistantDraft = "STREAMING_E2E_";
 const assistantReply = "STREAMING_E2E_COMPLETE";
-const app = useWebApp(
-  {
-    assistantDraft,
-    assistantReply,
-    holdStreamingReplyStart: true,
-    streamAssistantReply: true,
-  },
-  { records: true }
-);
+const app = useWebApp({
+  assistantDraft,
+  assistantReply,
+  holdStreamingReplyStart: true,
+  streamAssistantReply: true,
+});
 
 /** The scenario's steps and assertions. */
 async function streamedReply(page: Page) {

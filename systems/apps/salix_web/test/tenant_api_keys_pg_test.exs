@@ -15,7 +15,7 @@ defmodule SalixWeb.TenantApiKeysPgTest do
     # leak). The cutover marker is seeded once by RepoTestSetup for the VM and
     # is not touched here — serving no longer consults it per request.
     S3.Fake.reset()
-    SalixStore.Repo.query!("TRUNCATE tenant_api_keys")
+    SalixStore.Repo.query!("DELETE FROM tenant_api_keys")
     on_exit(fn -> S3.Fake.reset() end)
     :ok
   end

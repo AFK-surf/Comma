@@ -16,7 +16,6 @@ import {
   devicesFixture,
   mediaFixture,
   newsFixture,
-  orderFixture,
   placeFixture,
   placeMapFixture,
   placePinFixture,
@@ -465,29 +464,6 @@ describe("card content", () => {
     expect(shown("America/New_York").querySelector("footer")?.textContent).toContain(
       "GitHub · 10/4 23:17"
     );
-  });
-
-  it("shows an order's arrival moment on the viewer's clock and how far its stages got", () => {
-    vi.setSystemTime(Date.parse("2026-10-29T02:00:00Z"));
-    const target = document.createElement("section");
-    document.body.append(target);
-    const engine = cardEngine({
-      seed: "block-1",
-      locale: "zh-CN",
-      timeZone: "Asia/Shanghai",
-      copy: { arrivesBy: "预计 {time} 前送达", orderHeadline: "{status}，{arrival}" },
-      icons: {},
-      state: {},
-      send: () => {},
-    });
-    const data = { ...orderFixture, arrivesBy: "2026-10-29T07:18:00Z" };
-    target.replaceChildren(
-      engine.mount(target, { kind: "order", data, variant: "compact" }, "card")
-    );
-    expect(target.textContent).toContain("正在出库，预计 15:18 前送达");
-    // Order placed, now leaving the warehouse: the second of four stages.
-    expect(target.querySelector("progress")?.value).toBe(33);
-    engine.dispose();
   });
 
   it("shows each end of a ticket at its own place's clock", () => {

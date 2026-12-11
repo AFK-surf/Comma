@@ -126,7 +126,13 @@ defmodule SalixIM.FeishuMessageMirrorBackfillRunnerTest do
   end
 
   setup do
-    Repo.query!("TRUNCATE feishu_mirror_containers")
+    Repo.query!("DELETE FROM feishu_mirror_containers")
+    SystemsRuntime.Test.put_env(:salix_store, :s3_backend, SalixStore.S3.Fake)
+
+    if SystemsRuntime.Proc.whereis(SalixStore.S3.Fake),
+      do: SalixStore.S3.Fake.reset(),
+      else: start_supervised!(SalixStore.S3.Fake)
+
     start_supervised!(Script)
     SystemsRuntime.Test.put_env(:salix_im, :feishu_message_mirror_mod, Writer)
     SystemsRuntime.Test.put_env(:salix_im, :feishu_runner_parent, SystemsRuntime.Proc.self())
@@ -254,11 +260,21 @@ defmodule SalixIM.FeishuMessageMirrorBackfillRunnerTest do
 
   defp connect do
     id = ULID.generate()
+    tenant_id = SalixStore.Ids.new_tenant_id()
+    group_id = SalixStore.Ids.new_group_id(tenant_id)
+
+    {:ok, _} =
+      SalixStore.CasRecord.create(SalixStore.Keys.ctl_group(group_id), %{
+        "group_id" => group_id,
+        "tenant_id" => tenant_id,
+        "name" => "Feishu Backfill Swarm",
+        "router_conversation_id" => "cnv1_router_" <> group_id
+      })
 
     %{
       "connect_id" => "imc_" <> id,
-      "tenant_id" => "tenant_runner",
-      "group_id" => "group_runner",
+      "tenant_id" => tenant_id,
+      "group_id" => group_id,
       "app_id" => "app_" <> id,
       "app_secret" => "secret",
       "status" => "connected"

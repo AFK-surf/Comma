@@ -24,7 +24,11 @@ defmodule BridgeForTeamsWeb.CftAnalyticsCollector do
   def start do
     server =
       start_supervised!(
-        {Bandit, plug: {Plug, owner: SystemsRuntime.Proc.self()}, port: 0, startup_log: false}
+        {Bandit,
+         plug: {Plug, owner: SystemsRuntime.Proc.self()},
+         port: 0,
+         startup_log: false,
+         thousand_island_options: [num_acceptors: 2]}
       )
 
     {:ok, {_address, port}} = ThousandIsland.listener_info(server)

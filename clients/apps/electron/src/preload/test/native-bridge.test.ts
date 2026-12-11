@@ -147,6 +147,23 @@ describe("createNativeBridgePreload", () => {
     });
   });
 
+  it("recognizes the draft preview window's role", () => {
+    const bridge = createNativeBridgePreload(
+      { invoke: vi.fn(), on: vi.fn(), off: vi.fn() },
+      {
+        argv: [
+          "--window-id=win_proactive_preview",
+          "--window-role=proactive-preview-window",
+        ],
+      }
+    );
+
+    expect(bridge.self).toEqual({
+      role: "proactive-preview-window",
+      windowId: "win_proactive_preview",
+    });
+  });
+
   it("binds every runtime leaf to its generated main channel", async () => {
     const { invoke, invoked } = createInvokeHarness(async (channel) => ({
       ok: true,
@@ -1134,6 +1151,74 @@ function sampleCommandInput(id: string) {
       return { allowAutoPaste: true, variant: "file" };
     case "proactivity.setPaused":
       return { paused: true };
+    case "proactivity.previewDraft":
+      return { workspaceId: "ws-1", draftId: "draft-1" };
+    case "proactivity.discardDraft":
+      return { workspaceId: "ws-1", draftId: "draft-1", draftRev: 1 };
+    case "proactivity.saveDraftLocal":
+      return {
+        workspaceId: "ws-1",
+        draftId: "draft-1",
+        draftRev: 1,
+        suggestedFileName: "prd.md",
+        burnAfterSave: true,
+      };
+    case "proactivity.undoDiscardDraft":
+      return { workspaceId: "ws-1", draftId: "draft-1", rowGeneration: 1 };
+    case "proactivity.applyProposal":
+      return {
+        workspaceId: "ws-1",
+        mailKey: "mail-1",
+        lane: "T",
+        intentEpoch: "ie-1",
+        target: { kind: "sandbox" },
+      };
+    case "proactivity.dismissProposal":
+      return { workspaceId: "ws-1", mailKey: "mail-1", intentEpoch: "ie-1" };
+    case "proactivity.listDrafts":
+      return { workspaceId: "ws-1" };
+    case "proactivity.refreshLocalRun":
+    case "proactivity.clearLocalCliChoice":
+    case "proactivity.pickTargetDirectory":
+      return {
+        workspaceId: "ws-1",
+        deviceId: "dev-1",
+        userId: "user-1",
+        scopeEpoch: 1,
+      };
+    case "proactivity.setLocalCliPreference":
+      return {
+        workspaceId: "ws-1",
+        deviceId: "dev-1",
+        userId: "user-1",
+        scopeEpoch: 1,
+        runtime: "claude",
+        enabled: false,
+      };
+    case "proactivity.saveLocalCliChoice":
+      return {
+        workspaceId: "ws-1",
+        deviceId: "dev-1",
+        userId: "user-1",
+        scopeEpoch: 1,
+        runtime: "agy",
+        targetDir: "/Users/ada/src/api",
+        revision: 0,
+      };
+    case "proactivity.runOnThisMac":
+      return {
+        workspaceId: "ws-1",
+        deviceId: "dev-1",
+        userId: "user-1",
+        scopeEpoch: 1,
+        draftId: "draft-1",
+        draftRev: 1,
+        runtime: "claude",
+        targetDir: "/Users/ada/src/api",
+        mode: "remembered",
+      };
+    case "proactivity.openExternalSource":
+      return { url: "https://github.com/acme/api/issues/7" };
     case "surfaces.windowControl":
       return { action: "minimize" };
     default:

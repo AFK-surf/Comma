@@ -206,27 +206,4 @@ describe("TaskTurnFailedCard", () => {
     expect(screen.getByText("Claude Code is out of date")).toBeInTheDocument();
     expect(screen.queryByRole("button")).not.toBeInTheDocument();
   });
-
-  it("renders localized guidance for no_result without a model switch button", () => {
-    const message = failedMessage({
-      turnFailed: {
-        reason: "no_result",
-        error: "",
-      },
-    });
-
-    render(
-      <CommaI18nProvider locale="zh-CN">
-        <TaskTurnFailureContext.Provider
-          value={{ failedMessageId: "msg_failed", openSwitch: vi.fn() }}
-        >
-          <TaskTurnFailedCard message={message} />
-        </TaskTurnFailureContext.Provider>
-      </CommaI18nProvider>
-    );
-
-    expect(screen.getByText("这一轮未返回结果")).toBeInTheDocument();
-    expect(screen.getByText("回复一条消息即可继续。")).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "换模型" })).not.toBeInTheDocument();
-  });
 });

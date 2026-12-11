@@ -6,3 +6,38 @@
 // beside a running app.
 1 ICON "../../../../apps/electron/build/icons/prod/icon.ico"
 MBUI_ENV RCDATA "mbui.env"
+
+// The program's version resource, as the Electron program carries it (@electron/packager's resedit from Forge's
+// packagerConfig): Windows names the app by FileDescription (the taskbar, Task Manager, the firewall prompt, "Open
+// with"), else by the file's name. These are the production own build's values: scripts/package-win.ps1 writes the
+// channel's name, the packed file's name and the build's version here for a release, and puts this back after. The
+// numbers are the version's first four dot-separated parts, each read as a whole number (resedit's parseVersionString:
+// 2.0.0-pion.7 is 2,0,0,7). ASCII only: Pion compiles this with llvm-rc and no code page. (FILEOS 0x40004 is
+// VOS_NT_WINDOWS32, FILETYPE 1 is VFT_APP: winver.h's values, written out.)
+1 VERSIONINFO
+FILEVERSION 0,1,1,0
+PRODUCTVERSION 0,1,1,0
+FILEFLAGSMASK 0x3F
+FILEFLAGS 0x0
+FILEOS 0x40004
+FILETYPE 0x1
+FILESUBTYPE 0x0
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904B0"
+    BEGIN
+      VALUE "CompanyName", "Comma"
+      VALUE "FileDescription", "Comma"
+      VALUE "FileVersion", "0.1.1"
+      VALUE "InternalName", "Comma"
+      VALUE "OriginalFilename", "Comma.exe"
+      VALUE "ProductName", "Comma"
+      VALUE "ProductVersion", "0.1.1"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x409, 1200
+  END
+END

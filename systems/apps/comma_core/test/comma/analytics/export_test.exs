@@ -13,7 +13,8 @@ defmodule Comma.Analytics.ExportTest do
         {Bandit,
          plug: {Collector, owner: SystemsRuntime.Proc.self(), status: status},
          port: 0,
-         startup_log: false}
+         startup_log: false,
+         thousand_island_options: [num_acceptors: 2]}
       )
 
     {:ok, {_address, port}} = ThousandIsland.listener_info(server)
@@ -242,7 +243,8 @@ defmodule Comma.Analytics.ExportTest do
 
     server =
       start_supervised!(
-        {Bandit, plug: plug, port: 0, startup_log: false},
+        {Bandit,
+         plug: plug, port: 0, startup_log: false, thousand_island_options: [num_acceptors: 2]},
         id: :posthog_delete_person_mock
       )
 

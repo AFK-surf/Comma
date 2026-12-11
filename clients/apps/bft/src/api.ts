@@ -9,6 +9,15 @@ import {
 } from "./groupCoverageApi";
 import { z } from "zod";
 import { messages } from "./messages";
+import {
+  hireOptionsSchema,
+  hireReplySchema,
+  operatorReplySchema,
+  pauseReplySchema,
+  type HireOptions,
+  type OperatorBadgeData,
+  type OperatorChange,
+} from "./operatorModel";
 import { usageSchema, usageSearch, type Usage, type UsageQuery } from "./usageApi";
 import {
   autoTopupSaveSchema,
@@ -132,6 +141,9 @@ export const projectOverviewSchema = z.object({
     created_by: z.string().nullable(),
     // Least privilege when the server adds a role this client does not know.
     role: z.enum(["admin", "user"]).catch("user"),
+    kind: z.string().optional().default("standard"),
+    // Set when the Swarm is an AI colleague (`operator`).
+    operator_role_template: z.string().nullish().catch(null),
   }),
   usage: z.object({
     conversation_count: z.number().int(),
@@ -2788,9 +2800,10 @@ export const triageChannelsSchema = z.object({
 
 export const triageNoticeSchema = z.object({ notice: z.string().catch("") });
 
-/* Feishu / Lark triage (`/orgs/:org/lark-triage`): the Swarms' Feishu and
- * Lark connects, their watched group chats and the settled batches. */
-export const larkTriageProviders = ["feishu", "lark", "telegram"] as const;
+/* Group chat triage (`/orgs/:org/lark-triage`): the Swarms' Feishu, Lark,
+ * Telegram and Slack connects (Slack only for an organization on Slack group
+ * triage), their watched group chats and the settled batches. */
+export const larkTriageProviders = ["feishu", "lark", "telegram", "slack"] as const;
 export type BftLarkTriageProvider = (typeof larkTriageProviders)[number];
 
 const larkTriageChatSchema = z.object({
@@ -3695,6 +3708,29 @@ export interface BftApi {
     project: string,
     signal?: AbortSignal
   ): Promise<BftProjectOverview>;
+  /** What the hire form offers: leads, departments, plugins and defaults. */
+  operatorHireOptions(org: string, signal?: AbortSignal): Promise<HireOptions>;
+  /** Hires an AI colleague: one Swarm, set up and onboarding at once. */
+  hireOperator(
+    org: string,
+    body: Record<string, unknown>
+  ): Promise<{ project: { id: string; name: string }; href: string }>;
+  /** One AI colleague's badge. */
+  operator(
+    org: string,
+    project: string,
+    signal?: AbortSignal
+  ): Promise<OperatorBadgeData>;
+  updateOperator(
+    org: string,
+    project: string,
+    change: OperatorChange
+  ): Promise<OperatorBadgeData>;
+  pauseOperator(
+    org: string,
+    project: string,
+    paused: boolean
+  ): Promise<{ paused: boolean }>;
   /** One page of Agent Swarms matching `query`; `cursor` continues a page. */
   swarms(
     org: string,
@@ -5085,6 +5121,25 @@ export function createBftApi(options: BftApiOptions = {}): BftApi {
       send("POST", `${orgPath(org)}/onboarding/remind-admins`, onboardingSchema),
     projectOverview: (org, project, signal) =>
       getJson(swarmPath(org, project, "/overview"), projectOverviewSchema, signal),
+    operatorHireOptions: (org, signal) =>
+      getJson(`${orgPath(org)}/operators/hire-options`, hireOptionsSchema, signal),
+    hireOperator: (org, body) =>
+      send("POST", `${orgPath(org)}/operators/hire`, hireReplySchema, body),
+    operator: (org, project, signal) =>
+      getJson(swarmPath(org, project, "/operator"), operatorReplySchema, signal).then(
+        (reply) => reply.operator
+      ),
+    updateOperator: (org, project, change) =>
+      send(
+        "PATCH",
+        swarmPath(org, project, "/operator"),
+        operatorReplySchema,
+        change
+      ).then((reply) => reply.operator),
+    pauseOperator: (org, project, paused) =>
+      send("POST", swarmPath(org, project, "/operator/pause"), pauseReplySchema, {
+        paused,
+      }),
     swarms: (org, query, cursor, signal) => {
       const params = new URLSearchParams();
       if (query.trim()) params.set("query", query.trim());

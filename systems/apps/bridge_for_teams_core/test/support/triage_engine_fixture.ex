@@ -356,7 +356,7 @@ defmodule BridgeForTeams.TriageEngineFixture do
   previous reader on exit.
   """
   def install_clickhouse_reader!(owner) do
-    previous_reader = SystemsRuntime.get_env(:salix_im, :slack_triage_clickhouse_reader_mod)
+    previous_reader = SystemsRuntime.get_env(:salix_im, :slack_message_mirror_reader_mod)
     previous_base_url = SystemsRuntime.get_env(:salix_im, :slack_api_base_url)
     previous_review_ingress = SystemsRuntime.get_env(:salix_im, :slack_triage_review_ingress)
 
@@ -365,7 +365,7 @@ defmodule BridgeForTeams.TriageEngineFixture do
         {Bandit, plug: SlackLoopback, port: port, startup_log: false}
       end)
 
-    SystemsRuntime.put_env(:salix_im, :slack_triage_clickhouse_reader_mod, ClickHouseReader)
+    SystemsRuntime.put_env(:salix_im, :slack_message_mirror_reader_mod, ClickHouseReader)
     SystemsRuntime.put_env(:salix_im, :slack_api_base_url, "http://127.0.0.1:#{port}/api")
     SystemsRuntime.delete_env(:salix_im, :slack_triage_review_ingress)
     SystemsRuntime.put_env(:bridge_for_teams_core, @owner_env_key, owner)
@@ -381,9 +381,8 @@ defmodule BridgeForTeams.TriageEngineFixture do
       retire_test_sources!()
 
       if is_nil(previous_reader),
-        do: SystemsRuntime.delete_env(:salix_im, :slack_triage_clickhouse_reader_mod),
-        else:
-          SystemsRuntime.put_env(:salix_im, :slack_triage_clickhouse_reader_mod, previous_reader)
+        do: SystemsRuntime.delete_env(:salix_im, :slack_message_mirror_reader_mod),
+        else: SystemsRuntime.put_env(:salix_im, :slack_message_mirror_reader_mod, previous_reader)
 
       if is_nil(previous_base_url),
         do: SystemsRuntime.delete_env(:salix_im, :slack_api_base_url),
@@ -1015,13 +1014,32 @@ defmodule BridgeForTeams.TriageEngineFixture do
 
   @doc "Polls `fun` until it returns something other than nil/false/[]."
   def eventually(fun, attempts \\ 1200)
-  def eventually(fun, 0), do: fun.()
 
-  def eventually(fun, attempts) do
+  def eventually(fun, attempts) when is_integer(attempts) do
+    if SystemsClock.drives?() do
+      {:value, value} =
+        SystemsClock.settle(
+          until: fn ->
+            case fun.() do
+              value when value in [nil, false, []] -> nil
+              value -> {:value, value}
+            end
+          end
+        )
+
+      value
+    else
+      poll_eventually(fun, attempts, 5)
+    end
+  end
+
+  defp poll_eventually(fun, 0, _sleep_ms), do: fun.()
+
+  defp poll_eventually(fun, attempts, sleep_ms) do
     case fun.() do
       value when value in [nil, false, []] ->
-        SystemsRuntime.Proc.sleep(25)
-        eventually(fun, attempts - 1)
+        SystemsRuntime.Proc.sleep(sleep_ms)
+        poll_eventually(fun, attempts - 1, min(sleep_ms * 2, 25))
 
       value ->
         value

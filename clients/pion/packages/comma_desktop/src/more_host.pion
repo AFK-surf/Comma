@@ -77,6 +77,9 @@ pub struct MoreHost {
   mut presence_probing : Bool
   mut presence_last_ms : Int64
   mut presence_wake_armed : Int64
+  // (what wakes the frame for the next presence probe whether a window draws or not: the app's `WakeClock`; none, a
+  // frame's own `ui::wake_after`)
+  pub mut wake : Option[WakeClock]
   mut detected_meetings : Array[DetectedMeeting]
   // Key of an Ask-offered meeting whose Task was entered on offer (dismissed on replace/withdraw/reject/manual).
   mut entered_offer_key : String
@@ -128,6 +131,7 @@ pub fn MoreHost::new(bridge : comma_bridge::Bridge, desk? : DeskHost, audio? : A
     presence_probing: false,
     presence_last_ms: -1L,
     presence_wake_armed: -1L,
+    wake: None,
     detected_meetings: [],
     entered_offer_key: "",
     cloud_bot_ws: "",
@@ -1008,6 +1012,15 @@ pub fn MoreHost::apply_presence(self : MoreHost, now_ms : Int64) -> Unit {
 
 ///|
 /// Bounded 2 s OS meeting presence poll on the isolated probe thread (never blocks render or WAV finalize threads).
+// The frame woken `ms` after `now_ms` (on `qc_mono_ms`) for the next presence probe: by the app's `WakeClock`, so it
+// comes while the window is minimized or put away to the tray as Electron's 2 s timer in Main does.
+fn MoreHost::wake_in(self : MoreHost, now_ms : Int64, ms : Int64) -> Unit {
+  match self.wake {
+    Some(c) => c.wake_at(now_ms + ms)
+    None => ui::wake_after(ms.to_double())
+  }
+}
+
 pub fn MoreHost::poll_presence(self : MoreHost) -> Unit {
   if self.session_gen() < 0 {
     return
@@ -1022,12 +1035,12 @@ pub fn MoreHost::poll_presence(self : MoreHost) -> Unit {
         self.presence_last_ms = mono_ms
         self.presence_probing = a.probe_meeting_processes(epoch=self.host_epoch)
         self.presence_wake_armed = mono_ms
-        ui::wake_after(MEETING_PRESENCE_POLL_MS.to_double())
+        self.wake_in(mono_ms, MEETING_PRESENCE_POLL_MS)
       } else if self.presence_wake_armed != self.presence_last_ms && self.presence_last_ms >= 0L {
         let rem = MEETING_PRESENCE_POLL_MS - (mono_ms - self.presence_last_ms)
         if rem > 0L {
           self.presence_wake_armed = self.presence_last_ms
-          ui::wake_after(rem.to_double())
+          self.wake_in(mono_ms, rem)
         }
       }
     }
@@ -1160,15 +1173,6 @@ pub fn Shell::more_effect(self : Shell, c : comma_app_state::MoreCmd) -> Unit {
   h.desk = self.desk
   h.audio = self.audio
   h.effect(c)
-}
-
-///|
-/// Starts a manual meeting recording through the live `MoreHost` (used by the custom tray menu's Record Meeting row).
-pub fn Shell::start_manual_meeting(self : Shell) -> Unit {
-  let h = self.more_host()
-  h.desk = self.desk
-  h.audio = self.audio
-  h.start_manual()
 }
 
 ///|

@@ -6,6 +6,12 @@ import { partsDocument, partsDocumentNodes } from "./parts.ts";
 import { toMarkdownTree, type MarkdownTree } from "./tree.ts";
 
 export function messageMarkdown(parts: readonly ChatMessagePart[]): MarkdownTree {
+  if (
+    parts.length === 0 ||
+    (parts.length === 1 && parts[0]!.kind === "markdown" && parts[0]!.text === "")
+  ) {
+    return [];
+  }
   return toMarkdownTree(
     partsDocumentNodes(
       partsDocument(parts, {

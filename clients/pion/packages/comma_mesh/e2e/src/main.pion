@@ -40,6 +40,386 @@ fn text(v : json::Json) -> String {
   }
 }
 
+// Whether the relay's log says `line` within `ms`: the relay notes a close once it sees it, after the library did.
+fn relay_logged(world : World, log : String, line : String, ms : Int) -> Bool {
+  let t0 = clock_monotonic_us()
+  while !(fs_read(world, log).unwrap_or("").contains(line)) && (clock_monotonic_us() - t0) / 1000L < ms.to_int64() {
+    sleep_ms(world, 50)
+  }
+  fs_read(world, log).unwrap_or("").contains(line)
+}
+
+// What a socket through Salix said of itself: "carried", "uncarried", "failed <why>", or "" (nothing in time).
+fn carry_said(hub : comma_mesh::MeshHub, id : Int, ms : Int) -> String {
+  let t0 = clock_monotonic_us()
+  while (clock_monotonic_us() - t0) / 1000L < ms.to_int64() {
+    for d in hub.step(50) {
+      if d.0 == id {
+        match d.1 {
+          comma_mesh::MeshOutcome::Carried => return "carried"
+          comma_mesh::MeshOutcome::Uncarried => return "uncarried"
+          comma_mesh::MeshOutcome::Failed(_, why) => return "failed " + why
+          _ => ()
+        }
+      }
+    }
+  }
+  ""
+}
+
+// An endpoint bound with Salix, carried on a socket of the test's Comma client relay (`COMMA_SALIX_URL`), and the
+// station carried there (`COMMA_CARRIED_ID`): reached with no other path, a ticket used once, and with a direct path
+// too, the connection moves to the direct path when Salix is the slower one and ends on a path that answers when they tie.
+fn salix_part(world : World, c : comma_mesh::MeshCaller, key : Bytes, failures : Array[String]) -> Unit {
+  let url = env(world, "COMMA_SALIX_URL")
+  let carried = env(world, "COMMA_CARRIED_ID")
+  let carried_addr = env(world, "COMMA_CARRIED_ADDR")
+  let k2 = Bytes::new(32)
+  for i in 0..<32 {
+    k2[i] = (if i == 0 { 200 } else { key[i].to_int() }).to_byte()
+  }
+  let ep = match comma_mesh::mesh_bind(c, k2, salix_relay=true) {
+    Ok(e) => e
+    Err(e) => {
+      check(world, false, "bind with Salix: " + e.message, failures)
+      return
+    }
+  }
+  let hub = comma_mesh::MeshHub::new(c, ep)
+  hub.carry(100, url, "c1.secret-one")
+  check(world, carry_said(hub, 100, 15000) == "carried", "a socket through Salix registers this endpoint", failures)
+  // (Salix alone: no address, no relay)
+  let only = comma_mesh::MeshAddr::{ id: carried, relays: [], ips: [], salix: true }
+  match comma_mesh::mesh_dial(c, ep, only, fn() { "good" }, timeout_ms=20000) {
+    Ok(st) => {
+      match st.next_via(c, "") {
+        Ok(via) => check(world, via == "salix", "with no other path the connection runs through Salix: " + via, failures)
+        Err(e) => check(world, false, "nextVia through Salix: " + e.message, failures)
+      }
+      match st.request(c, "GET", "/echo", timeout_ms=20000) {
+        Ok(r) => check(world, r.status == 200 && text(field(r.body, "path")) == "/echo", "a request through Salix is answered", failures)
+        Err(e) => check(world, false, "a request through Salix: " + e.code + " " + e.message, failures)
+      }
+      st.close(c, comma_mesh::MESH_CLOSE_DONE, "done")
+    }
+    Err(e) => check(world, false, "dial through Salix alone: " + e.code + " " + e.message, failures)
+  }
+  // (the hub's dial goes through Salix as well: from an endpoint of its own, which knows no other path to the station)
+  let k4 = Bytes::new(32)
+  for i in 0..<32 {
+    k4[i] = (if i == 0 { 202 } else { key[i].to_int() }).to_byte()
+  }
+  let ep4 = match comma_mesh::mesh_bind(c, k4, salix_relay=true) {
+    Ok(e) => e
+    Err(e) => {
+      check(world, false, "bind a hub's endpoint with Salix: " + e.message, failures)
+      return
+    }
+  }
+  let hub4 = comma_mesh::MeshHub::new(c, ep4)
+  hub4.carry(103, url, "c3.secret-three")
+  check(world, carry_said(hub4, 103, 15000) == "carried", "the hub's endpoint is carried too", failures)
+  hub4.ask(7, comma_mesh::MeshAsk::{ link: carried + "@ws_s", station: carried, relays: [], ips: [], credential: "good", method: "GET", path: "/echo", headers: [], body: Bytes::new(0), timeout_ms: 20000 })
+  let mut said = ""
+  let t0 = clock_monotonic_us()
+  while said == "" && (clock_monotonic_us() - t0) / 1000L < 25000L {
+    for d in hub4.step(50) {
+      if d.0 == 7 {
+        said = match d.1 {
+          comma_mesh::MeshOutcome::Answered(status, _, _) => "answered " + status.to_string()
+          comma_mesh::MeshOutcome::Failed(code, why) => "failed " + code + " " + why
+          _ => ""
+        }
+      }
+    }
+  }
+  check(world, said == "answered 200", "the hub reaches a station through Salix alone: " + said, failures)
+  hub4.reset()
+  ep4.close(c)
+  // (a ticket opens one socket: used again, it is refused before the upgrade)
+  hub.carry(101, url, "c1.secret-one")
+  let again = carry_said(hub, 101, 15000)
+  check(world, again.starts_with("failed") && again.contains("401"), "a ticket used again is refused: " + again, failures)
+  check(world, !again.contains("secret-one"), "the refusal does not say the ticket", failures)
+  // (a direct path and Salix both. With Salix slower, as through the cloud, each of 20 fresh endpoints is on the direct
+  // path within 10 s and still there 3 s later. With both alike (loopback), either may win: the connection ends on a
+  // path that answers.)
+  // (the relay's delay holds: through Salix alone, on a socket 40 ms slower each way, the dial and first request take
+  // at least one such round trip, 80 ms)
+  let slow = salix_only_ms(c, key, carried, url)
+  check(world, slow >= 80L, "through Salix alone on a socket 40 ms slower each way the dial and first request take " + slow.to_string() + " ms", failures)
+  let runs = 20
+  let moved : Array[String] = []
+  let stuck : Array[String] = []
+  for i in 0..<runs {
+    let said = both_paths(c, key, carried, carried_addr, url, i, 40)
+    if said.0 {
+      moved.push(said.1)
+    } else {
+      stuck.push("run " + i.to_string() + ": " + said.1)
+    }
+  }
+  check(world, stuck.length() == 0, moved.length().to_string() + " of " + runs.to_string() + " runs with Salix 40 ms slower each way were on the direct path within 10 s and stayed 3 s (direct at " + moved.join(", ") + (if stuck.length() > 0 { "; " + stuck.join("; ") } else { "" }) + ")", failures)
+  let tie = both_paths(c, key, carried, carried_addr, url, runs, 0)
+  check(world, tie.2, "with Salix as fast as the direct path the connection ends on a path that answers (" + tie.1 + ")", failures)
+  // (no address given, as for a computer the control plane says nothing of: each fresh dial is answered on a working
+  // path, and at least one of them is seen on a direct path that stays and answers. Whether a given dial finds one is
+  // not promised (the endpoint looks for it on its own), so dials go on until one does, at most 20. This does not show
+  // one connection moving from Salix to direct: a dial may be direct from its first look.)
+  let mut taken = ""
+  let unanswered : Array[String] = []
+  let mut tries = 0
+  let t_no = clock_monotonic_us()
+  while taken == "" && tries < 20 {
+    let r = both_paths(c, key, carried, carried_addr, url, runs + 1 + tries, 40, ips_known=false)
+    if !r.2 {
+      unanswered.push("run " + tries.to_string() + ": " + r.1)
+    }
+    if r.0 {
+      taken = r.1
+    }
+    tries = tries + 1
+  }
+  check(world, unanswered.length() == 0, "with no address given each of " + tries.to_string() + " fresh dials is answered on a working path" + (if unanswered.length() > 0 { " (" + unanswered.join("; ") + ")" } else { "" }), failures)
+  check(world, taken != "", "with no address given at least one fresh dial is seen on a direct path that stays 3 s and answers (dial " + tries.to_string() + ", direct at " + taken + ", " + ((clock_monotonic_us() - t_no) / 1000L).to_string() + " ms in all)", failures)
+  // (each of the three endings only closes the socket: its wait for its close, started when the library made it, lets
+  // the library's handle go and says `Uncarried`. Closed from here:)
+  let log = env(world, "COMMA_SALIX_LOG")
+  hub.uncarry(100)
+  check(world, carry_said(hub, 100, 5000) == "uncarried", "a socket closed from here is said closed once it closed", failures)
+  // (given up after the library registered it, before the hub took that: the hub still closes the socket, and its wait
+  // says so)
+  hub.carry(104, url, "c4.secret-four")
+  let t2 = clock_monotonic_us()
+  while !(fs_read(world, log).unwrap_or("").contains("registered c4")) && (clock_monotonic_us() - t2) / 1000L < 15000L {
+    sleep_ms(world, 50)
+  }
+  check(world, fs_read(world, log).unwrap_or("").contains("registered c4"), "the relay registered the socket before the hub took its result", failures)
+  hub.uncarry(104)
+  let late = carry_said(hub, 104, 5000)
+  check(world, late == "uncarried" && relay_logged(world, log, "closed c4", 3000), "a socket given up while it opened is closed once its late result comes, and said closed (" + late + ")", failures)
+  // (the account changed: reset closes it, and its wait still says so)
+  hub.carry(105, url, "c5.secret-five")
+  check(world, carry_said(hub, 105, 15000) == "carried", "another socket is carried", failures)
+  hub.reset()
+  let after = carry_said(hub, 105, 5000)
+  check(world, after == "uncarried" && relay_logged(world, log, "closed c5", 3000), "a socket the account's change closed is said closed (" + after + ")", failures)
+  // (what that wait is, on the library itself: started when the socket is made, it answers once the socket closed, and
+  // the handle is gone then: the first ask for it after says so)
+  match c.call("mesh.carry", json::Json::obj([("id", json::Json::Int(ep.handle)), ("url", json::Json::Str(url)), ("ticket", json::Json::Str("c6.secret-six"))])) {
+    Ok(made) => {
+      let sock = made.json.get("id").unwrap_or(json::Json::Null)
+      let wait = c.start("mesh.carried", json::Json::obj([("id", sock)]), None)
+      let _ = c.call("mesh.uncarry", json::Json::obj([("id", sock)]))
+      let waited = c.next_for(fn(k : Int64) { k == wait }, 5000)
+      check(world, waited is Some(_) && relay_logged(world, log, "closed c6", 3000), "a socket's wait for its close answers once it closed", failures)
+      let again = match c.call("mesh.carried", json::Json::obj([("id", sock)]), timeout_ms=2000) {
+        Ok(_) => "answered"
+        Err(e) => e.message
+      }
+      check(world, again.contains("no handle"), "the first ask for its handle after that finds none: " + again, failures)
+    }
+    Err(e) => check(world, false, "carry on the library: " + e.message, failures)
+  }
+  hub.reset()
+  ep.close(c)
+}
+
+// A fresh endpoint carried on a socket 40 ms slower each way dials the carried station through Salix alone: how long
+// the dial and a first request take (-1 if none was answered). Only the first: the handshake knows no other path, but
+// the two may find a direct one on loopback right after.
+fn salix_only_ms(c : comma_mesh::MeshCaller, key : Bytes, carried : String, url : String) -> Int64 {
+  let k = Bytes::new(32)
+  for j in 0..<32 {
+    k[j] = (if j == 0 { 204 } else { key[j].to_int() }).to_byte()
+  }
+  let ep = match comma_mesh::mesh_bind(c, k, salix_relay=true) {
+    Ok(e) => e
+    Err(_) => return -1L
+  }
+  let hub = comma_mesh::MeshHub::new(c, ep)
+  hub.carry(699, url, "d40-only.slow")
+  let mut ms = -1L
+  if carry_said(hub, 699, 15000) == "carried" {
+    let only = comma_mesh::MeshAddr::{ id: carried, relays: [], ips: [], salix: true }
+    let t0 = clock_monotonic_us()
+    match comma_mesh::mesh_dial(c, ep, only, fn() { "good" }, timeout_ms=20000) {
+      Ok(st) => {
+        match st.request(c, "GET", "/echo", timeout_ms=20000) {
+          Ok(r) => if r.status == 200 { ms = (clock_monotonic_us() - t0) / 1000L }
+          Err(_) => ()
+        }
+        st.close(c, comma_mesh::MESH_CLOSE_DONE, "done")
+      }
+      Err(_) => ()
+    }
+  }
+  hub.uncarry(699)
+  hub.reset()
+  ep.close(c)
+  ms
+}
+
+// One fresh endpoint bound with Salix and carried on a ticket `ms` slower each way, which dials the carried station at
+// its direct address and through Salix and watches the connection for up to 10 s: (on the direct path in 10 s and
+// still there 3 s later, what it saw, whether a request was then answered).
+fn both_paths(c : comma_mesh::MeshCaller, key : Bytes, carried : String, carried_addr : String, url : String, i : Int, ms : Int, ips_known~ : Bool = true, dial_first~ : Bool = false) -> (Bool, String, Bool) {
+  let k = Bytes::new(32)
+  for j in 0..<32 {
+    k[j] = (if j == 0 { 201 } else if j == 1 { i } else if j == 2 { ms } else if j == 3 { (if ips_known { 1 } else { 0 }) + (if dial_first { 2 } else { 0 }) } else { key[j].to_int() }).to_byte()
+  }
+  let ep = match comma_mesh::mesh_bind(c, k, salix_relay=true) {
+    Ok(e) => e
+    Err(e) => return (false, "bind: " + e.message, false)
+  }
+  let hub = comma_mesh::MeshHub::new(c, ep)
+  hub.carry(700 + i, url, "d" + ms.to_string() + "-" + i.to_string() + "-" + k[3].to_int().to_string() + ".both")
+  // (the product starts a workspace's socket and its first dial together: `station_send`)
+  let reg = if dial_first { "carried" } else { carry_said(hub, 700 + i, 15000) }
+  let mut result = (false, "carry: " + reg, false)
+  if reg == "carried" {
+    let both = comma_mesh::MeshAddr::{ id: carried, relays: [], ips: if ips_known { [carried_addr] } else { [] }, salix: true }
+    result = match comma_mesh::mesh_dial(c, ep, both, fn() { "good" }, timeout_ms=20000) {
+      Ok(st) => {
+        let seen : Array[String] = []
+        let mut via = ""
+        let t0 = clock_monotonic_us()
+        let mut direct_at = -1L
+        while via != "direct" && (clock_monotonic_us() - t0) / 1000L < 10000L {
+          let left = (10000L - (clock_monotonic_us() - t0) / 1000L).to_int()
+          match st.next_via(c, via, timeout_ms=if left < 1 { 1 } else { left }) {
+            Ok(v) => {
+              via = v
+              seen.push(((clock_monotonic_us() - t0) / 1000L).to_string() + " ms " + (if v == "" { "closed" } else { v }))
+              if v == "direct" {
+                direct_at = (clock_monotonic_us() - t0) / 1000L
+              }
+              if v == "" {
+                break
+              }
+            }
+            Err(_) => break
+          }
+        }
+        // (and where it is 3 s later)
+        let stayed = via == "direct" && match st.next_via(c, "direct", timeout_ms=3000) {
+          Ok(v) => {
+            seen.push("then " + (if v == "" { "closed" } else { v }))
+            false
+          }
+          Err(_) => true
+        }
+        let answered = match st.request(c, "GET", "/echo", timeout_ms=10000) {
+          Ok(r) => r.status == 200
+          Err(_) => false
+        }
+        st.close(c, comma_mesh::MESH_CLOSE_DONE, "done")
+        let ok = stayed && answered
+        (ok, if ok { direct_at.to_string() + " ms" } else { seen.join(" → ") + (if answered { ", answered" } else { ", no answer" }) }, answered && via != "")
+      }
+      Err(e) => (false, "dial: " + e.code + " " + e.message, false)
+    }
+  }
+  hub.uncarry(700 + i)
+  hub.reset()
+  ep.close(c)
+  result
+}
+
+// A measurement, not a check (COMMA_VIA_PROBE=<runs>): for each run a fresh endpoint bound with Salix under `policy`
+// ("" salix-first, or "relay-first"), carried, dials the carried station at its direct address and through Salix, and
+// prints its first via and each change with its time, over 30 s, idle or with a request every 500 ms (`busy`); then the
+// cost of a first request with no direct path at all.
+fn via_probe(world : World, c : comma_mesh::MeshCaller, key : Bytes, policy : String, busy : Bool, runs : Int) -> Unit {
+  let url = env(world, "COMMA_SALIX_URL")
+  let carried = env(world, "COMMA_CARRIED_ID")
+  let carried_addr = env(world, "COMMA_CARRIED_ADDR")
+  let name = (if policy == "" { "salix-first" } else { policy }) + (if busy { " busy" } else { " idle" })
+  for i in 0..<runs {
+    let k = Bytes::new(32)
+    for j in 0..<32 {
+      k[j] = (if j == 0 { 100 + i } else if j == 1 { if policy == "" { 1 } else { 2 } } else if j == 2 { if busy { 1 } else { 2 } } else { key[j].to_int() }).to_byte()
+    }
+    let ep = match comma_mesh::mesh_bind(c, k, salix_relay=true, route_policy=policy) {
+      Ok(e) => e
+      Err(e) => {
+        io_println("probe " + name + " bind: " + e.message)
+        return
+      }
+    }
+    let hub = comma_mesh::MeshHub::new(c, ep)
+    let tag = (if policy == "" { "sf" } else { "rf" }) + (if busy { "b" } else { "i" }) + i.to_string()
+    hub.carry(500 + i, url, (if env(world, "COMMA_PROBE_DELAY_MS") != "" { "d" + env(world, "COMMA_PROBE_DELAY_MS") + "-" } else { "" }) + tag + ".probe")
+    let reg = carry_said(hub, 500 + i, 15000)
+    let both = comma_mesh::MeshAddr::{ id: carried, relays: [], ips: [carried_addr], salix: true }
+    let t0 = clock_monotonic_us()
+    let line = StringBuilder::new()
+    line.write_string("probe " + name + " run " + i.to_string() + " (" + reg + "):")
+    match comma_mesh::mesh_dial(c, ep, both, fn() { "good" }, timeout_ms=20000) {
+      Ok(st) => {
+        let mut via = ""
+        let mut asked = 0
+        while (clock_monotonic_us() - t0) / 1000L < 30000L {
+          if busy {
+            match st.request(c, "GET", "/echo", timeout_ms=5000) {
+              Ok(_) => asked = asked + 1
+              Err(_) => ()
+            }
+          }
+          match st.next_via(c, via, timeout_ms=if busy { 500 } else { 30000 }) {
+            Ok(v) =>
+              if v != via {
+                line.write_string(" " + ((clock_monotonic_us() - t0) / 1000L).to_string() + "ms=" + (if v == "" { "closed" } else { v }))
+                via = v
+                if v == "" {
+                  break
+                }
+              }
+            Err(_) => ()
+          }
+        }
+        line.write_string(" (" + asked.to_string() + " requests)")
+        st.close(c, comma_mesh::MESH_CLOSE_DONE, "done")
+      }
+      Err(e) => line.write_string(" dial failed " + e.code)
+    }
+    io_println(line.to_string())
+    // (no direct path at all: what the first request costs through Salix)
+    let only = comma_mesh::MeshAddr::{ id: carried, relays: [], ips: [], salix: true }
+    let k2 = Bytes::new(32)
+    for j in 0..<32 {
+      k2[j] = (if j == 0 { 150 + i } else { k[j].to_int() }).to_byte()
+    }
+    match comma_mesh::mesh_bind(c, k2, salix_relay=true, route_policy=policy) {
+      Ok(ep2) => {
+        let hub2 = comma_mesh::MeshHub::new(c, ep2)
+        hub2.carry(600 + i, url, tag + "o.probe")
+        let _ = carry_said(hub2, 600 + i, 15000)
+        let t1 = clock_monotonic_us()
+        let first = match comma_mesh::mesh_dial(c, ep2, only, fn() { "good" }, timeout_ms=30000) {
+          Ok(st) => {
+            let r = match st.request(c, "GET", "/echo", timeout_ms=30000) {
+              Ok(a) => "answered " + a.status.to_string()
+              Err(e) => "failed " + e.code
+            }
+            st.close(c, comma_mesh::MESH_CLOSE_DONE, "done")
+            r
+          }
+          Err(e) => "dial failed " + e.code
+        }
+        io_println("probe " + name + " run " + i.to_string() + " Salix only: dial and first request " + first + " in " + ((clock_monotonic_us() - t1) / 1000L).to_string() + " ms")
+        hub2.uncarry(600 + i)
+        hub2.reset()
+        ep2.close(c)
+      }
+      Err(e) => io_println("probe bind2: " + e.message)
+    }
+    hub.uncarry(500 + i)
+    hub.reset()
+    ep.close(c)
+  }
+}
+
 pub fn main(world : World) -> Int {
   let failures : Array[String] = []
   let lib = env(world, "COMMA_MESH_LIB")
@@ -203,6 +583,9 @@ pub fn main(world : World) -> Int {
             comma_mesh::MeshOutcome::Answered(status, _, _) => "answered " + status.to_string()
             comma_mesh::MeshOutcome::Refused(code, _) => "refused " + code
             comma_mesh::MeshOutcome::Failed(code, _) => "failed " + code
+            // (a request's answer is whole: no head or piece is said of it)
+            comma_mesh::MeshOutcome::Head(_, _) | comma_mesh::MeshOutcome::Chunk(_) => ""
+            comma_mesh::MeshOutcome::Carried | comma_mesh::MeshOutcome::Uncarried => ""
           }
         }
       }
@@ -212,10 +595,126 @@ pub fn main(world : World) -> Int {
   }
   check(world, hub_ask(1) == "answered 200" && hub.link_count() == 1, "a link's request answered on its own connection", failures)
   check(world, hub_ask(2) == "answered 200" && hub.link_count() == 1, "the next one on the same connection", failures)
+  // A station's event stream (`MeshHub::stream`): its head, then each event as the station writes it, open until it is
+  // given up; given up, nothing more is said of it.
+  hub.stream(10, comma_mesh::MeshAsk::{ link: station_id + "@ws_1", station: station_id, relays: [], ips: [station_addr], credential: "good", method: "GET", path: "/events?since=ab.1", headers: [("accept", "text/event-stream")], body: Bytes::new(0), timeout_ms: 10000 })
+  let mut status = 0
+  let mut resumed = false
+  let mut heads = 0
+  let mut body = ""
+  let mut ended = false
+  let mut n = 0
+  while n < 500 && !body.contains("id: ab.3") && !ended {
+    for d in hub.step(20) {
+      if d.0 == 10 {
+        match d.1 {
+          comma_mesh::MeshOutcome::Head(st, hs) => {
+            heads = heads + 1
+            status = st
+            for h in hs {
+              if h.0 == "comma-station-resumed" && h.1 == "1" {
+                resumed = true
+              }
+            }
+          }
+          comma_mesh::MeshOutcome::Chunk(b) => body = body + b.to_string()
+          _ => ended = true
+        }
+      }
+    }
+    n = n + 1
+  }
+  check(world, heads == 1 && status == 200 && resumed, "a stream's head once, resumed from where it was asked (status " + status.to_string() + ")", failures)
+  check(world, body.contains("id: ab.2\nevent: chat") && body.contains("id: ab.3\nevent: chat") && !ended, "its events as the station wrote them, the stream still open", failures)
+  hub.cancel(10)
+  let mut told = false
+  for _ in 0..<20 {
+    for d in hub.step(20) {
+      if d.0 == 10 {
+        told = true
+      }
+    }
+  }
+  check(world, !told, "a stream given up says nothing more", failures)
+  check(world, hub_ask(4) == "answered 200" && hub.link_count() == 1, "the connection takes the next request after a stream was given up", failures)
   hub.reset()
   check(world, hub.link_count() == 0 && !hub.busy(), "the account changed: every link let go", failures)
   check(world, hub_ask(3) == "answered 200" && hub.link_count() == 1, "the next request dials anew", failures)
   hub.reset()
+
+  // The one wait of the mesh's thread (`next_or_woken`): a wake given before the wait begins ends it at once (kept, not
+  // lost between the thread finding no job and its wait), and is used up by it.
+  comma_mesh::mesh_wake()
+  let w0 = clock_monotonic_us()
+  let woken = c.next_or_woken(fn(_k : Int64) { false }, 5000)
+  let woke = (clock_monotonic_us() - w0) / 1000L
+  check(world, woken is None && woke < 200L, "a wake given before the wait ends it at once (" + woke.to_string() + " ms)", failures)
+  let w1 = clock_monotonic_us()
+  let _ = c.next_or_woken(fn(_k : Int64) { false }, 300)
+  let slept = (clock_monotonic_us() - w1) / 1000L
+  check(world, slept >= 280L, "the wake is used up: the next wait runs its time (" + slept.to_string() + " ms)", failures)
+  // A request the station holds 3 s, waited for as the mesh's thread waits (`wait_ms`): the hub's steps end for the
+  // mesh's answers and the request's deadline only, not on a tick.
+  hub.ask(9, comma_mesh::MeshAsk::{ link: station_id + "@ws_1", station: station_id, relays: [], ips: [station_addr], credential: "good", method: "GET", path: "/hold/3000", headers: [], body: Bytes::new(0), timeout_ms: 10000 })
+  let due = hub.wait_ms()
+  check(world, due > 9000 && due <= 10001, "the hub may sleep until the request's deadline (" + due.to_string() + " ms)", failures)
+  let h0 = clock_monotonic_us()
+  let mut steps = 0
+  let mut held = ""
+  while held == "" && steps < 1000 {
+    for d in hub.step(hub.wait_ms()) {
+      if d.0 == 9 {
+        held = match d.1 {
+          comma_mesh::MeshOutcome::Answered(status, _, _) => "answered " + status.to_string()
+          comma_mesh::MeshOutcome::Refused(code, _) => "refused " + code
+          comma_mesh::MeshOutcome::Failed(code, _) => "failed " + code
+          comma_mesh::MeshOutcome::Head(_, _) | comma_mesh::MeshOutcome::Chunk(_) | comma_mesh::MeshOutcome::Carried | comma_mesh::MeshOutcome::Uncarried => ""
+        }
+      }
+    }
+    steps = steps + 1
+  }
+  let hms = (clock_monotonic_us() - h0) / 1000L
+  check(world, held == "answered 200" && hms >= 2900L && steps <= 20, "a request held 3 s took " + steps.to_string() + " steps of the hub (" + hms.to_string() + " ms, " + held + ")", failures)
+  check(world, hub.wait_ms() == -1, "nothing due: the hub may sleep with no limit", failures)
+  hub.reset()
+
+  match env(world, "COMMA_ORDER_PROBE").to_int() {
+    Some(n) => {
+      let url = env(world, "COMMA_SALIX_URL")
+      let carried = env(world, "COMMA_CARRIED_ID")
+      let carried_addr = env(world, "COMMA_CARRIED_ADDR")
+      let mut base = 0
+      for ms in [40, 0] {
+        for v in [(true, false), (false, false), (false, true), (true, true)] {
+          let ok : Array[String] = []
+          let bad : Array[String] = []
+          for i in 0..<n {
+            let r = both_paths(c, key, carried, carried_addr, url, base + i, ms, ips_known=v.0, dial_first=v.1)
+            if r.0 { ok.push(r.1) } else { bad.push("run " + i.to_string() + ": " + r.1) }
+          }
+          base = base + n
+          io_println("order d" + ms.to_string() + (if v.0 { " ips-known" } else { " no-ips" }) + (if v.1 { " dial-with-carry" } else { " carry-first" }) + ": " + ok.length().to_string() + "/" + n.to_string() + " direct in 10 s and 3 s later (" + ok.join(", ") + ")" + (if bad.length() > 0 { " NOT: " + bad.join("; ") } else { "" }))
+        }
+      }
+      if env(world, "COMMA_PROBE_DELAY_MS") != "" {
+        via_probe(world, c, key, "", false, match env(world, "COMMA_PROBE_RUNS").to_int() { Some(r) => r
+          None => n })
+      }
+      return 0
+    }
+    None => ()
+  }
+  match env(world, "COMMA_VIA_PROBE").to_int() {
+    Some(n) =>
+      if n > 0 {
+        for policy in ["", "relay-first"] {
+          via_probe(world, c, key, policy, false, n)
+          via_probe(world, c, key, policy, true, n)
+        }
+      }
+    None => salix_part(world, c, key, failures)
+  }
 
   station.close(c, comma_mesh::MESH_CLOSE_DONE, "done")
   match station.request(c, "GET", "/echo", timeout_ms=5000) {

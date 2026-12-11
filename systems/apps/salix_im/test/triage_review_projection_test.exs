@@ -79,10 +79,10 @@ defmodule SalixIM.TriageReviewProjectionTest do
       canonical_without_id =
         artifact
         |> Map.delete("artifact_id")
-        |> SalixIM.Triage.CanonicalJSON.encode!()
+        |> SalixIM.CanonicalJSON.encode!()
 
       assert artifact["artifact_id"] ==
-               "triage-review-" <> SalixIM.Triage.CanonicalJSON.sha256(canonical_without_id)
+               "triage-review-" <> SalixIM.CanonicalJSON.sha256(canonical_without_id)
     end)
   end
 end

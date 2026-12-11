@@ -1,0 +1,165 @@
+// Settings › Requests as useTaskRequestsCategory.tsx has it, its timings run on the Electron hook as is
+// (reqdesign/d5, PR2-scenarios.md D): the page's own `busy` (D5), Review left once its own change ends without a refusal
+// (D1), Retry never held (D2), the own-requests switch the server's value, held while a change is out (D3), and a refused
+// change said once in a toast, a billing refusal by its reason.
+
+fn sr_req(id : String, status : String) -> comma_app_state::IncomingRequestRow {
+  comma_app_state::IncomingRequestRow::{ avatar: "", id, sender_id: "u2", task: "", sender: "Kai", email: "kai@example.com", title: "Audit release notes", content: "Check the changelog", status, task_status: "", created_ms: 1719990000000L, decline_reason: "", cft: None }
+}
+
+fn sr_count(t : ui::Tester, w : String) -> Int {
+  let mut n = 0
+  for x in fs_words(t) {
+    if x == w {
+      n = n + 1
+    }
+  }
+  n
+}
+
+fn sr_feed(m : comma_app_state::AppModel, f : comma_app_state::SettingsFeed) -> Unit {
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(f)))
+}
+
+fn sr_base() -> comma_app_state::SettingsFeed {
+  comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, incoming_requests: Some([sr_req("r1", "pending"), sr_req("r0", "accepted")]), grants: Some([]), own_auto: Some(false), linked_accounts: Some([]) }
+}
+
+fn sr_result(id : Int, key : String, failed : String, origins : Array[String]) -> comma_app_state::RequestResultRow {
+  comma_app_state::RequestResultRow::{ id, place: "ws_1", key, failed, origins, invite: None }
+}
+
+fn sr_open(m : comma_app_state::AppModel) -> ui::Tester {
+  settings_clear_subpages()
+  sr_feed(m, sr_base())
+  m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::TaskRequests))
+  let t = fs_page(m)
+  t.run_for(300.0)
+  t
+}
+
+fn sr_page(view : String, c : comma_app_state::SettingsCmd) -> comma_app_state::Effect {
+  comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::RequestFrom(view, c))
+}
+
+test "Settings Requests: Waiting for you lists the waiting requests (From <name> · when) with Review; Review opens the request, its title to edit; Create task asks with the title as typed, as the page's (A1, B1)" {
+  let m = comma_app_state::AppModel::new()
+  let fx = fs_effects(m)
+  let t = sr_open(m)
+  debug_assert(fs_shows(t, "Audit release notes") && fs_shows(t, msg("task_requests_from", args=[("name", "Kai")]) + " · " + date_time_of(1719990000000L)), "the waiting one, from whom and when: \{fs_all(t)}")
+  debug_assert(sr_count(t, "Audit release notes") == 1, "the accepted one is not waiting")
+  t.click(view::Role::Button, label=msg("task_requests_review"))
+  t.run_for(300.0)
+  debug_assert(fs_shows(t, msg("task_requests_from", args=[("name", "Kai")])) && fs_shows(t, "Check the changelog"), "Review: from whom and its words: \{fs_all(t)}")
+  t.click(view::Role::Button, label=msg("task_requests_accept"))
+  t.run_for(200.0)
+  debug_assert(fx.contains(sr_page("settings", comma_app_state::SettingsCmd::AcceptTaskRequest("r1", "Audit release notes"))), "Create task asks as the page's, with the title")
+  t.dispose()
+}
+
+test "Settings Requests: Review stays while its change is out, the list read again changing nothing; it is left once its own change ends without a refusal, not by another's end (D1a, D1b)" {
+  let m = comma_app_state::AppModel::new()
+  let t = sr_open(m)
+  t.click(view::Role::Button, label=msg("task_requests_review"))
+  t.run_for(300.0)
+  t.click(view::Role::Button, label=msg("task_requests_accept"))
+  sr_feed(m, comma_app_state::SettingsFeed::{ ..sr_base(), request_busy_origins: ["settings"] })
+  t.run_for(200.0)
+  debug_assert(t.get(view::Role::Button, label=msg("task_requests_accept")).disabled && t.get(view::Role::Button, label=msg("task_requests_decline")).disabled, "both held while it is out")
+  // (the request answered and the list read again under it: Review stays until the call ends, D1a)
+  sr_feed(m, comma_app_state::SettingsFeed::{ ..sr_base(), incoming_requests: Some([sr_req("r1", "accepted")]), request_busy_origins: ["settings"], request_results: [sr_result(1, "own", "", ["settings"])] })
+  t.run_for(200.0)
+  debug_assert(fs_shows(t, "Check the changelog"), "still Review: \{fs_all(t)}")
+  // (its own end, its read again having failed: left all the same, no toast, D1b)
+  // (the list as the read before it left it: r1 accepted; its own read again failed)
+  sr_feed(m, comma_app_state::SettingsFeed::{ ..sr_base(), incoming_requests: Some([sr_req("r1", "accepted")]), incoming_requests_failed: true, request_results: [sr_result(1, "own", "", ["settings"]), sr_result(2, "task_request:r1", "", ["settings"])] })
+  t.run_for(300.0)
+  debug_assert(!fs_shows(t, msg("task_requests_title_label")) && fs_shows(t, msg("task_requests_incoming")), "back on the list: \{fs_all(t)}")
+  debug_assert(sr_count(t, msg("task_requests_failed")) == 1, "only the list's failure row, no toast: \{fs_all(t)}")
+  t.dispose()
+}
+
+test "Settings Requests: a refused change stays on Review, its buttons back, said once in a toast; a billing refusal by its reason (D1c, run)" {
+  let m = comma_app_state::AppModel::new()
+  let t = sr_open(m)
+  t.click(view::Role::Button, label=msg("task_requests_review"))
+  t.run_for(300.0)
+  t.click(view::Role::Button, label=msg("task_requests_accept"))
+  sr_feed(m, comma_app_state::SettingsFeed::{ ..sr_base(), request_busy_origins: ["settings"] })
+  t.run_for(100.0)
+  sr_feed(m, comma_app_state::SettingsFeed::{ ..sr_base(), request_results: [sr_result(1, "task_request:r1", "conflict", ["settings"])] })
+  t.run_for(300.0)
+  debug_assert(fs_shows(t, "Check the changelog") && !t.get(view::Role::Button, label=msg("task_requests_accept")).disabled, "still Review, Create task back")
+  debug_assert(fs_shows(t, msg("task_requests_failed")), "the toast: \{fs_all(t)}")
+  sr_feed(m, comma_app_state::SettingsFeed::{ ..sr_base(), request_results: [sr_result(1, "task_request:r1", "conflict", ["settings"]), sr_result(2, "task_request:r1", "billing:insufficient_credits:", ["settings"])] })
+  t.run_for(300.0)
+  debug_assert(fs_shows(t, msg("task_requests_accept_insufficient_credits")), "billing by its reason: \{fs_all(t)}")
+  t.dispose()
+}
+
+test "Settings Requests: the page is held by its own changes only: another view's change out holds nothing, the page's holds every button and the switch (D5, C1)" {
+  let m = comma_app_state::AppModel::new()
+  let t = sr_open(m)
+  sr_feed(m, comma_app_state::SettingsFeed::{ ..sr_base(), request_busy_origins: ["forward"], busy: ["task_request:r1"] })
+  t.run_for(200.0)
+  debug_assert(!t.get(view::Role::Button, label=msg("task_requests_review")).disabled && !t.get(view::Role::Switch, label=msg("task_requests_own_auto")).disabled, "another view's: nothing held")
+  sr_feed(m, comma_app_state::SettingsFeed::{ ..sr_base(), request_busy_origins: ["settings"] })
+  t.run_for(200.0)
+  debug_assert(t.get(view::Role::Button, label=msg("task_requests_review")).disabled && t.get(view::Role::Switch, label=msg("task_requests_own_auto")).disabled && t.get(view::Role::Button, label=msg("task_requests_enter_invite")).disabled, "the page's: all held")
+  t.dispose()
+}
+
+test "Settings Requests: the list's Retry is never held, a change out or not, and reads the page again (D2)" {
+  let m = comma_app_state::AppModel::new()
+  let fx = fs_effects(m)
+  let t = sr_open(m)
+  sr_feed(m, comma_app_state::SettingsFeed::{ ..sr_base(), incoming_requests_failed: true, request_busy_origins: ["settings"] })
+  t.run_for(200.0)
+  debug_assert(fs_shows(t, msg("task_requests_failed")) && !t.get(view::Role::Button, label=msg("tasks_archive_retry")).disabled, "Retry while the page is busy")
+  t.act(view::Role::Button, view::Action::Activate, label=msg("tasks_archive_retry"))
+  t.run_for(100.0)
+  debug_assert(fx.contains(comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::OpenArea("task_requests"))), "read again")
+  t.dispose()
+}
+
+test "Settings Requests: the own-requests switch shows the server's mode, not what was asked, held while it is out; refused it stays as the server has it, with a toast (D3)" {
+  let m = comma_app_state::AppModel::new()
+  let fx = fs_effects(m)
+  let t = sr_open(m)
+  debug_assert(t.get(view::Role::Switch, label=msg("task_requests_own_auto")).check != Some(view::Check::On), "off")
+  t.act(view::Role::Switch, view::Action::Activate, label=msg("task_requests_own_auto"))
+  t.run_for(100.0)
+  debug_assert(fx.contains(sr_page("settings", comma_app_state::SettingsCmd::SetOwnAuto(true))), "asked as the page's")
+  sr_feed(m, comma_app_state::SettingsFeed::{ ..sr_base(), request_busy_origins: ["settings"] })
+  t.run_for(200.0)
+  let sw = t.get(view::Role::Switch, label=msg("task_requests_own_auto"))
+  debug_assert(sw.check != Some(view::Check::On) && sw.disabled, "PATCH out (and its read again): still off, held")
+  sr_feed(m, comma_app_state::SettingsFeed::{ ..sr_base(), own_auto: Some(true), request_results: [sr_result(1, "own", "", ["settings"])] })
+  t.run_for(200.0)
+  debug_assert(t.get(view::Role::Switch, label=msg("task_requests_own_auto")).check == Some(view::Check::On), "on once read")
+  sr_feed(m, comma_app_state::SettingsFeed::{ ..sr_base(), own_auto: Some(true), request_results: [sr_result(1, "own", "", ["settings"]), sr_result(2, "own", "internal", ["settings"])] })
+  t.run_for(300.0)
+  debug_assert(t.get(view::Role::Switch, label=msg("task_requests_own_auto")).check == Some(view::Check::On) && fs_shows(t, msg("task_requests_failed")), "refused: as the server has it, a toast")
+  t.dispose()
+}
+
+test "Settings Requests: Enter invite accepted says the way back as the accept's answer has it, not as the preview expected, and leaves the detail (B2)" {
+  let m = comma_app_state::AppModel::new()
+  let t = sr_open(m)
+  t.act(view::Role::Button, view::Action::Activate, label=msg("task_requests_enter_invite"))
+  t.run_for(300.0)
+  let entered = comma_app_state::EnteredLink::{ kind: "invite", ready: true, accepted: false, inviter: "Ines", workspace: "Theirs", own: false, provider: "", account: "", back: Some(("Mine", false)), reciprocal: None, read: 7 }
+  sr_feed(m, comma_app_state::SettingsFeed::{ ..sr_base(), entered: Some(entered) })
+  t.run_for(200.0)
+  debug_assert(fs_shows(t, msg("task_requests_invite_from_review", args=[("name", "Ines"), ("workspace", "Theirs"), ("own", "Mine")])), "the preview: both ways: \{fs_all(t)}")
+  // (accepted from another opening of the same link: said as its own answer gave it, this opening kept)
+  sr_feed(m, comma_app_state::SettingsFeed::{ ..sr_base(), entered: Some(entered), request_results: [comma_app_state::RequestResultRow::{ ..sr_result(1, "invite:accept", "", ["settings"]), invite: Some((6, "Ray", true)) }] })
+  t.run_for(300.0)
+  debug_assert(fs_shows(t, msg("task_requests_invite_accepted", args=[("name", "Ray")])) && fs_shows(t, msg("task_requests_invite_link")), "Ray's said, this opening kept: \{fs_all(t)}")
+  // (this opening's own: as answered, one way, and the detail left)
+  sr_feed(m, comma_app_state::SettingsFeed::{ ..sr_base(), entered: Some(comma_app_state::EnteredLink::{ ..entered, accepted: true, reciprocal: Some(false) }), request_results: [comma_app_state::RequestResultRow::{ ..sr_result(2, "invite:accept", "", ["settings"]), invite: Some((7, "Ines", false)) }] })
+  t.run_for(300.0)
+  debug_assert(fs_shows(t, msg("task_requests_invite_accepted_one_way", args=[("name", "Ines")])), "one way, as answered: \{fs_all(t)}")
+  debug_assert(!fs_shows(t, msg("task_requests_invite_link")), "the detail left")
+  t.dispose()
+}

@@ -72,7 +72,6 @@ describe.skipIf(process.platform !== "darwin")("native build integration", () =>
     for (const name of [
       "ComputerUseHost_CommaComputerUseDaemon.bundle",
       "ComputerUseHost_CUShared.bundle",
-      "ComputerUseHost_CUForeground.bundle",
       "PermissionFlow_PermissionFlow.bundle",
     ]) {
       mkdirSync(join(bin, name));

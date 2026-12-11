@@ -1,4 +1,6 @@
 defmodule SalixAgent.StreamProgressTest do
+  require SystemsRuntime.Proc
+
   use SystemsClock.Case, async: true
 
   alias SalixAgent.StreamProgress
@@ -20,7 +22,10 @@ defmodule SalixAgent.StreamProgressTest do
         SystemsRuntime.Proc.sleep(:infinity)
       end)
 
-    assert_receive :written
+    SystemsRuntime.Proc.receive do
+      :written -> :ok
+    end
+
     SystemsRuntime.Proc.exit(writer, :kill)
 
     assert %{

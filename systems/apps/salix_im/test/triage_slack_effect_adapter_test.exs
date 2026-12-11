@@ -1,7 +1,8 @@
 defmodule SalixIM.Triage.SlackEffectAdapterTest do
   use SystemsClock.Case, async: true
 
-  alias SalixIM.Triage.{ExpressionContext, SlackEffectAdapter}
+  alias SalixIM.Triage.SlackEffectAdapter
+  alias SalixIM.ExpressionContext
   alias SalixIM.Triage.SlackEffectAdapter.{Freshness, Reaction, Reply}
 
   test "reply is delivered directly after two freshness checks without Conversation" do
@@ -228,6 +229,49 @@ defmodule SalixIM.Triage.SlackEffectAdapterTest do
 
       refute_received {:deliver_reply, _claim, _prepared}
       refute_received {:freshness, _claim}
+    end
+
+    # A paused AI colleague is silent, and stays silent: its effect settles
+    # terminal with nothing written, so the worker never claims it again and
+    # nothing is sent once its lead resumes it. (The worker's claim and settle
+    # stand in for the store: a retry makes the claim pending again.)
+    test "a paused colleague's reply settles silent and is not sent after it resumes" do
+      claim = Map.put(claim("reply"), :attempt, 1)
+      parent = SystemsRuntime.Proc.self()
+      Process.put(:paused_claimable, true)
+
+      run = fn voice ->
+        SalixIM.Triage.ProductEffectWorker.process_once(
+          holder: "local-pod",
+          adapter: SlackEffectAdapter,
+          adapter_opts: [
+            voice_port: voice,
+            freshness_port: __MODULE__.FreshPort,
+            reply_port: __MODULE__.ReplyPort,
+            effect_guard: __MODULE__.EffectGuard,
+            port_opts: [test_pid: parent]
+          ],
+          claim_fun: fn _holder, _opts ->
+            {:ok, if(Process.get(:paused_claimable), do: [claim], else: [])}
+          end,
+          settle_fun: fn ^claim, effect ->
+            Process.put(:paused_claimable, effect[:retry] == true)
+            SystemsRuntime.Proc.send(parent, {:settled_effect, effect})
+            {:ok, %{state: if(effect[:retry] == true, do: :pending, else: :stale)}}
+          end
+        )
+      end
+
+      assert {:ok, %{claimed: 1, retried: 0}} = run.(__MODULE__.PausedVoice)
+      assert_received {:settled_effect, effect}
+      assert effect.external_writes == 0
+      assert effect.outcome in [:stale, :applied]
+      refute effect[:retry] == true
+
+      # Resumed: nothing is claimed, nothing is sent.
+      assert {:ok, %{claimed: 0}} = run.(__MODULE__.TriageVoice)
+      refute_received {:deliver_reply, _claim, _prepared}
+      refute_received {:settled_effect, _effect}
     end
 
     test "a reply Triage already delivered stays delivered" do
@@ -646,6 +690,14 @@ defmodule SalixIM.Triage.SlackEffectAdapterTest do
 
   defmodule AuthorityStalePort do
     def check(_claim, _opts), do: {:ok, %{status: :stale, reason: :stale_source}}
+  end
+
+  defmodule PausedVoice do
+    def triage_voice(_group_id), do: {:ok, :paused}
+  end
+
+  defmodule TriageVoice do
+    def triage_voice(_group_id), do: {:ok, :triage}
   end
 
   defmodule UnreadableVoice do

@@ -1,0 +1,135 @@
+// One reporting's events (design v3.1 §5, §7), as client.ts `report` makes them: names in order, who each was made
+// under.
+
+import "json"
+import "signals"
+
+fn rep(resumed~ : Bool = false, generation~ : Int = 0, id~ : Int = 1) -> AnalyticsReporter {
+  AnalyticsReporter::new(id, generation, resumed, AnalyticsCommon::{ channel: "prod", app_version: "2.0.0", build_sha: "unknown" }, signals::ref_new(0))
+}
+
+fn names(rs : Array[AnalyticsRecord]) -> String {
+  let out : Array[String] = []
+  for r in rs {
+    out.push(r.event.name)
+  }
+  out.join(",")
+}
+
+fn prop(r : AnalyticsRecord, k : String) -> String {
+  for p in r.event.props {
+    if p.0 == k {
+      return match p.1 {
+        json::Json::Str(s) => s
+        json::Json::Int(i) => i.to_string()
+        _ => "?"
+      }
+    }
+  }
+  "-"
+}
+
+test "analytics reporter: the first resolved snapshot opens it, waiting past initializing" {
+  let r = rep()
+  r.navigated("#/tasks", "/tasks")
+  r.launched("existing_profile")
+  r.ui_committed(800L)
+  r.session("initializing", None, 100L)
+  debug_assert(r.take().length() == 0, "initializing: nothing yet")
+  r.session("signed_out", None, 1200L)
+  let got = r.take()
+  debug_assert(names(got) == "comma_session_state_changed,comma_client_opened,comma_desktop_launched,$pageview,comma_client_ready", names(got))
+  debug_assert(prop(got[0], "phase") == "signed_out" && prop(got[0], "duration_ms") == "1200", "first phase with its duration")
+  debug_assert(prop(got[4], "duration_ms") == "1200", "ready at the later of the frame and the resolution")
+  debug_assert(prop(got[3], "route") == "/tasks" && prop(got[1], "client_engine") == "pion" && prop(got[1], "runtime") == "electron", "route and common properties")
+  r.navigated("#/tasks", "/tasks")
+  r.launched("existing_profile")
+  r.ui_committed(2000L)
+  debug_assert(r.take().length() == 0, "each once")
+}
+
+test "analytics reporter: a sign-in identifies on the anonymous id; a sign-out moves to a fresh one" {
+  let r = rep()
+  r.session("signed_out", None, 10L)
+  let _ = r.take()
+  r.session("signed_in", Some("u_a"), 20L)
+  let got = r.take()
+  debug_assert(names(got) == "$identify,comma_session_state_changed", names(got))
+  debug_assert(got[0].who == AnalyticsWho::Identified("u_a") && got[0].anon == 0, "identify joins the anonymous id")
+  r.session("signed_out", None, 30L)
+  let out = r.take()
+  debug_assert(names(out) == "comma_session_state_changed" && out[0].who == AnalyticsWho::Anonymous(1), "signed out: a fresh anonymous id")
+}
+
+// (the reviewer's sequence, v3.1 §8.3) client.ts reads a transient phase after resolution as no user: the identity
+// changes, a fresh anonymous id, and the same user identified again after it.
+test "analytics reporter: signed in A, a transient phase, A again" {
+  let r = rep()
+  r.session("signed_in", Some("u_a"), 10L)
+  let _ = r.take()
+  r.session("authenticating", None, 20L)
+  let mid = r.take()
+  debug_assert(names(mid) == "comma_session_state_changed" && mid[0].who == AnalyticsWho::Anonymous(1), "transient: anonymous, fresh")
+  r.session("signed_in", Some("u_a"), 30L)
+  let back = r.take()
+  debug_assert(names(back) == "$identify,comma_session_state_changed" && back[0].anon == 1 && back[1].who == AnalyticsWho::Identified("u_a"), names(back))
+}
+
+test "analytics reporter: a resumed reporting makes no first-time events, page views after go on" {
+  let r = rep(resumed=true, generation=1)
+  r.navigated("#/", "/")
+  r.launched("returning")
+  r.ui_committed(5L)
+  r.session("signed_in", Some("u_a"), 50L)
+  let got = r.take()
+  debug_assert(names(got) == "$identify", names(got))
+  debug_assert(got[0].generation == 1, "made in its generation")
+  r.navigated("#/inbox", "/inbox")
+  debug_assert(names(r.take()) == "$pageview", "a later page view")
+}
+
+test "analytics reporter: a send's result is its own attempt's, dropped after a change of who" {
+  let r = rep()
+  r.session("signed_in", Some("u_a"), 1L)
+  let _ = r.take()
+  let a = r.send_requested("home", 100L)
+  r.send_result(a, false, "server", "chat_refused", 140L)
+  let got = r.take()
+  debug_assert(names(got) == "comma_message_send_requested,comma_message_send_failed", names(got))
+  debug_assert(prop(got[1], "error_kind") == "chat_refused" && prop(got[1], "duration_ms") == "40" && prop(got[1], "boundary") == "server", "failed: its code, duration, boundary")
+  let b = r.send_requested("rail", 200L)
+  r.session("signed_out", None, 210L)
+  let _ = r.take()
+  r.send_result(b, true, "server", "", 250L)
+  debug_assert(r.take().length() == 0, "after a sign-out: dropped")
+  let other = rep(id=2)
+  r.send_result(other.send_requested("home", 1L), true, "server", "", 2L)
+  debug_assert(r.take().length() == 0, "another reporting's attempt: dropped")
+  debug_assert(analytics_send_failure_kind("text of a server error") == "other", "an unlisted code: other")
+}
+
+test "analytics place: each route's identity and the template it reports" {
+  debug_assert(analytics_place(Route::Home, false) == ("home", "/"), "home")
+  debug_assert(analytics_place(Route::Home, true) == ("settings", "/settings"), "settings over any route")
+  debug_assert(analytics_place(Route::InboxOpen("c_1"), false) == ("inbox:c_1", "/inbox/:workspaceId/:groupId/:conversationId"), "an open notification: ids in the identity, never in the route")
+  debug_assert(analytics_place(Route::Place(Nav::Drive), false).1 == "/other", "no route of the desktop app's own: other")
+  debug_assert(analytics_route("#/inbox/ws/g/c_1") == analytics_place(Route::InboxOpen("c_1"), false).1, "the same template the desktop app's hash reports")
+}
+
+// (the reviewer's) A result asked under one sign-in is never another's, the same person's after a re-authentication
+// included: before, it was counted for the person signed in again.
+test "analytics reporter: a person re-authenticated as the same one never gets the earlier attempt's result" {
+  let r = rep()
+  r.session("signed_in", Some("u_a"), 1L)
+  let attempt = r.send_requested("route", 2L)
+  r.session("authenticating", None, 3L)
+  r.session("signed_in", Some("u_a"), 4L)
+  let _ = r.take()
+  debug_assert(!r.owns(attempt), "the earlier sign-in's attempt is not this one's")
+  r.send_result(attempt, true, "runtime", "", 5L)
+  let out = r.take()
+  debug_assert(out.length() == 0, "late result credited to returned user: " + names(out))
+  let now = r.send_requested("route", 6L)
+  r.send_result(now, true, "runtime", "", 7L)
+  debug_assert(names(r.take()) == "comma_message_send_requested,comma_message_send_accepted", "this sign-in's own")
+}

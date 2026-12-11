@@ -2,10 +2,11 @@ import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
 import { resolve } from "node:path";
+import { nativeCapabilityArtifacts } from "../../vite/native-capability-artifacts";
 
 export default defineConfig({
   root: resolve(import.meta.dirname, "src/devtools/proactive-chat-prototype"),
-  plugins: [react(), tailwindcss()],
+  plugins: [nativeCapabilityArtifacts(), react(), tailwindcss()],
   server: {
     host: "127.0.0.1",
     port: 54870,

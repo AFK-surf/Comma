@@ -331,13 +331,42 @@ defmodule SalixAgent.ToolCallProvenance do
     if to_string(value(call, :name) || "") == @task_create and
          not Enum.any?(origins, &proactive_handoff?/1) and
          not (truncated?(context) and has_triage_source?(origins, context)) do
-      if Map.get(context, :acting_bound) == true do
-        guidance <>
-          " For your own scheduled or background work that nobody in this activation requested, call im_api.internal.task.create directly at the top level (outside script.run) with own_work: true in params instead."
-      else
-        guidance <>
-          " For your own scheduled or background work that nobody in this activation requested, pass own_work: true in params instead."
-      end
+      guidance <> own_work_hint(context)
+    else
+      guidance
+    end
+  end
+
+  # A call nested in `script.run` keeps the person its outer call acts for, so
+  # the Router's own Task is created at the top level.
+  defp own_work_hint(context) do
+    if Map.get(context, :acting_bound) == true do
+      " For your own scheduled or background work that nobody in this activation requested, call im_api.internal.task.create directly at the top level (outside script.run) with own_work: true in params instead."
+    else
+      " For your own scheduled or background work that nobody in this activation requested, pass own_work: true in params instead."
+    end
+  end
+
+  @doc """
+  The way out of a refused Task source. A Task that names no source beside a
+  Triage handoff is refused with `triage_delegation_ref_required`. When the
+  activation also holds a schedule, Loop or person input, the Router's own
+  Task is admitted with `own_work: true`: name that path only where
+  `select/2` admits it.
+  """
+  def task_source_guidance(reason, call, context) when is_binary(reason) do
+    guidance =
+      "Select one admitted Task source: triage_delegation_ref for Triage, or source_message_id for a human request. Do not combine them: " <>
+        reason
+
+    if reason == "triage_delegation_ref_required" and
+         value(value(call, :args) || %{}, :own_work) != true and not truncated?(context) and
+         not Enum.any?(origins(context), &proactive_handoff?/1) and
+         has_non_triage_source?(context) do
+      guidance <>
+        "." <>
+        own_work_hint(context) <>
+        " Send neither triage_delegation_ref nor source_message_id with it."
     else
       guidance
     end

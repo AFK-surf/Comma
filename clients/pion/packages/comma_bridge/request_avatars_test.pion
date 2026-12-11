@@ -44,10 +44,40 @@ test "request avatars: a sender's and a recipient's avatar are read from their o
   let (host, b, settle) = signed_in_host("{\"data\":[{\"id\":\"ws_1\",\"group_id\":\"g_1\",\"name\":\"Mine\",\"status\":\"ready\"}]}")
   let sender = comma_app::sender_avatar_key("ws_1", "rq_1", "rev_a")
   let recipient = comma_app::recipient_avatar_key("sr_1", "rev_b", "ws_1")
-  debug_assert(comma_app_state::avatar_media_key(sender) && comma_app_state::avatar_media_key(recipient), "both are avatars: read again as one is")
+  let collab = comma_app::collab_avatar_key("g_c", "t_c", "u_c", "rev_c")
+  debug_assert(comma_app_state::avatar_media_key(sender) && comma_app_state::avatar_media_key(recipient) && comma_app_state::avatar_media_key(collab), "all are avatars: read again as one is")
   b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::LoadMedia(sender))))
   b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::LoadMedia(recipient))))
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::LoadMedia(collab))))
   settle()
   debug_assert(host.has_request("GET", "/v1/comma/workspaces/ws_1/task-requests/rq_1/sender-avatar/rev_a"), "the sender's avatar asked:" + waiting_paths(host))
   debug_assert(host.has_request("GET", "/v1/comma/sent-task-requests/sr_1/recipient-avatar/rev_b?workspace_id=ws_1"), "the recipient's avatar asked:" + waiting_paths(host))
+  let collab_path = comma_protocol::file_source_path(comma_protocol::FileSource::CollaborationAvatar("g_c", "t_c", "u_c", "rev_c"), false).unwrap_or("")
+  debug_assert(collab_path != "", "collaboration avatar path valid")
+  debug_assert(host.has_request("GET", collab_path), "the collaboration member's avatar asked:" + waiting_paths(host))
+}
+
+test "request avatars: wire collaborations preserve named guests and exclude invited members on active rows" {
+  let wire = "{\"data\":[{\"id\":\"c_act\",\"status\":\"active\",\"title\":\"Active guest room\",\"invited_at\":1720000000,\"task\":{\"id\":\"t_act\",\"group_id\":\"g_c\",\"workspace_id\":\"ws_c\"},\"host\":{\"id\":\"u_carol\",\"name\":\"Carol Chen\",\"email\":\"carol@example.com\",\"avatar_id\":\"av_c\"},\"members\":[{\"status\":\"active\",\"person\":{\"id\":\"u_me\",\"name\":\"Me\",\"email\":\"me@example.com\"}},{\"status\":\"active\",\"person\":null,\"guest_name\":\"Sam Guest\"},{\"status\":\"invited\",\"person\":{\"id\":\"u_dana\",\"name\":\"Dana Pending\",\"email\":\"dana@example.com\"}}]},{\"id\":\"c_inv\",\"status\":\"invited\",\"title\":\"Pending guest room\",\"invited_at\":1720000001,\"task\":{\"id\":\"t_inv\",\"group_id\":\"g_c\",\"workspace_id\":\"ws_c\"},\"host\":{\"id\":\"u_carol\",\"name\":\"Carol Chen\",\"email\":\"carol@example.com\",\"avatar_id\":\"av_c\"},\"members\":[{\"status\":\"active\",\"person\":null,\"guest_name\":\"Sam Guest\"},{\"status\":\"invited\",\"person\":{\"id\":\"u_dana\",\"name\":\"Dana Pending\",\"email\":\"dana@example.com\"}}]}]}"
+  let decoded = match json::parse(wire) {
+    Ok(v) =>
+      match comma_protocol::decode_person_collabs(v, "collabs") {
+        Ok(cs) => cs
+        Err(_) => { debug_assert(false, "decode_person_collabs ok"); [] }
+      }
+    Err(_) => { debug_assert(false, "valid json"); [] }
+  }
+  let rows = collabs_of(decoded)
+  debug_assert(rows.length() == 2, "two collab rows decoded")
+  let home = comma_app::daily_collabs([], [], rows, [], "u_me")
+  debug_assert(home.length() == 2, "two Home daily collab rows")
+  // Invited row sorts first (and has Carol + active guest Sam + invited Dana)
+  debug_assert(home[0].id == "collab:member:c_inv", "invited row first")
+  debug_assert(home[0].faces.length() == 3, "invited row keeps host, active guest, and invited member: " + home[0].faces.length().to_string())
+  debug_assert(home[0].faces[0].name == "Carol Chen" && home[0].faces[1].name == "Sam Guest" && home[0].faces[2].name == "Dana Pending", "invited row faces match")
+  // Active row keeps Carol + active guest Sam, excludes me and excludes invited Dana
+  debug_assert(home[1].id == "collab:member:c_act", "active row second")
+  debug_assert(home[1].faces.length() == 2, "active row keeps host and active guest, excludes invited member: " + home[1].faces.length().to_string())
+  debug_assert(home[1].faces[0].name == "Carol Chen" && home[1].faces[1].name == "Sam Guest", "active row faces match")
+  debug_assert(home[1].meta == "Carol Chen, Sam Guest", "active row meta includes guest and excludes invited member: " + home[1].meta)
 }

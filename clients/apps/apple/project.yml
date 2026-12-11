@@ -61,6 +61,7 @@ targets:
       # phone reads the core instead (iOS/State, iOS/Chat).
       - path: Shared
         excludes: ["State/**", "Chat/**"]
+      - path: Shared/Chat/ThinkingBubble.swift
       - path: Resources
       # The client core's engine, which the Android app shares.
       - path: ../../packages/core/native

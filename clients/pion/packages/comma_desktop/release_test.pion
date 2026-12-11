@@ -193,3 +193,9 @@ test "release: what the program was packed as, from its own settings, for the pa
   debug_assert(packed_identity_report("") == "app_id=\n", "none")
   debug_assert(packed_identity_report("MBUI_APP_NAME=x=y\n=surf.comma.desktop\n") == "app_id=\n", "no MBUI_APP_ID line")
 }
+
+test "release: an inheriting program's report says the data folder it is packed with" {
+  let settings = "MBUI_APP_ID=surf.comma.desktop.staging\r\nMBUI_DATA_DIR=%LOCALAPPDATA%\\Comma\\surf.comma.desktop.staging\\staging\\host\r\n"
+  debug_assert(packed_identity_report(settings) == "app_id=surf.comma.desktop.staging\ndata_dir=%LOCALAPPDATA%\\Comma\\surf.comma.desktop.staging\\staging\\host\n", "the report says the data folder")
+  debug_assert(packed_setting_of(settings, "MBUI_DATA_DIR") == "%LOCALAPPDATA%\\Comma\\surf.comma.desktop.staging\\staging\\host", "one setting read")
+}

@@ -14,15 +14,8 @@ defmodule CommaWeb.WindowTasksTest do
     workspace = workspace!(owner_user)
     member!(workspace, viewer, "viewer")
 
-    server =
-      start_supervised!(
-        {Bandit, plug: CommaWeb.Router, ip: {127, 0, 0, 1}, port: 0, startup_log: false}
-      )
-
-    {:ok, {_, port}} = ThousandIsland.listener_info(server)
-
     %{
-      url: "http://127.0.0.1:#{port}/v1/comma/workspaces/#{workspace.id}/tasks",
+      url: "/v1/comma/workspaces/#{workspace.id}/tasks",
       workspace: workspace,
       owner_user: owner_user,
       owner: owner_session,
@@ -38,7 +31,9 @@ defmodule CommaWeb.WindowTasksTest do
       "model" => %{"id" => "claude-opus-5-5"}
     }
 
-    assert %{status: 401} = Req.post!(ctx.url, json: body, retry: false)
+    assert %{status: 401} =
+             CommaWeb.TestSupport.RouterClient.request!(:post, ctx.url, json: body, retry: false)
+
     assert %{status: 403} = post(ctx.url, ctx.viewer, body)
 
     assert %{status: 400, body: %{"message" => "text is required"}} =
@@ -294,5 +289,12 @@ defmodule CommaWeb.WindowTasksTest do
   defp auth(session), do: [{"authorization", "Bearer " <> session["token"]}]
 
   defp post(url, session, body),
-    do: Req.post!(url, json: body, headers: auth(session), retry: false)
+    do:
+      CommaWeb.TestSupport.RouterClient.request!(
+        :post,
+        url,
+        json: body,
+        headers: auth(session),
+        retry: false
+      )
 end

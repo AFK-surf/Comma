@@ -28,7 +28,7 @@ defmodule CommaWeb.Proactive do
   @doc """
   Turns the owner's automatic messages on or off. While they are off, source
   collection for them stops. Turning them on again starts from now: what
-  arrived while they were off stays in the Routine briefing.
+  arrived while they were off stays quiet instead of retroactively interrupting.
   """
   def configure(user, session, group, %{"enabled" => enabled, "request_id" => request_id})
       when is_boolean(enabled) and is_binary(request_id) do
@@ -343,7 +343,15 @@ defmodule CommaWeb.Proactive do
     end
   end
 
-  defp resolve(conversation, owner, _args, _ctx) do
+  defp resolve(conversation, owner, _args, _ctx), do: unnamed_matter(conversation, owner)
+
+  @doc """
+  The Home matter a Router action without a key names: the owner's one open
+  matter (`MailInteraction.entries/1`, so never a desktop T/R proposal).
+  Returns `{:ok, key}`, `{:error, :mail_source_not_found}` or
+  `{:error, :proactive_reference_ambiguous}`.
+  """
+  def unnamed_matter(conversation, owner) do
     candidates =
       Enum.filter(MailInteraction.entries(conversation), fn {_key, value} ->
         value["owner_id"] == owner and value["state"] not in ~w(handled quiet)

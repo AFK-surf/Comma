@@ -117,13 +117,61 @@ pub fn escape_left_to_settings(m : comma_app_state::AppModel, code : Int, mods :
 }
 
 ///|
+/// Whether a shortcut's keys are being recorded in Settings: its recorder takes every key then but Tab, with any modifier
+/// (SettingsShortcut.tsx, AppKeybindingShortcut.tsx `handleKeyDown`).
+fn shortcut_recording(m : comma_app_state::AppModel) -> Bool {
+  signals::untracked(fn() {
+    m.settings.get() != None && (match m.settings_dialog.get() {
+      comma_app_state::SettingsDialog::Recording(_) | comma_app_state::SettingsDialog::ShortcutError(_, _) => true
+      _ => false
+    })
+  })
+}
+
+///|
+/// A key only a shortcut's recorder reads, as KeyboardEvent.code with its modifiers: Backspace and Delete (alone
+/// they clear it) and the digits a shortcut may end in (`bindable_code`).
+pub fn recorder_press_of(code : Int, mods : Int) -> Option[comma_app_state::KeyPress] {
+  let name = if code == ui::key_code_backspace {
+    "Backspace"
+  } else if code == ui::key_code_delete {
+    "Delete"
+  } else if code >= 1000 + 48 && code <= 1000 + 57 {
+    "Digit" + (code - 1048).to_string()
+  } else {
+    return None
+  }
+  let has = fn(bit : Int) { mods / bit % 2 == 1 }
+  Some(comma_app_state::KeyPress::{
+    code: name,
+    meta: has(ui::mod_cmd),
+    control: has(ui::mod_ctrl),
+    alt: has(ui::mod_alt),
+    shift: has(ui::mod_shift_key),
+  })
+}
+
+///|
 /// A window's key handed to the model: taken (true) where it did something there, else left to the page, the field
-/// and the system.
+/// and the system. While a shortcut is recorded its recorder takes each key it reads, done or not.
 pub fn handle_window_key(root : view::View, b : Bridge, code : Int, mods : Int) -> Bool {
   if escape_left_to_settings(b.model, code, mods) {
     return false
   }
-  match key_press_of(code, mods) {
+  let recording = shortcut_recording(b.model)
+  if recording && code == ui::key_tab {
+    // (the recorder leaves Tab, with any modifier, to the focus: `if (event.key === "Tab") return`)
+    return false
+  }
+  let press = match key_press_of(code, mods) {
+    Some(k) => Some(k)
+    None => if recording { recorder_press_of(code, mods) } else { None }
+  }
+  if recording && press is Some(k) {
+    b.act(comma_app_state::AppAction::Key(k, hostapi::now(), false))
+    return true
+  }
+  match press {
     None => false
     Some(k) => {
       let (r0, p0, n0, s0) = signals::untracked(fn() { (b.model.route.get(), b.model.palette.get(), b.model.new_task.get(), b.model.settings.get()) })

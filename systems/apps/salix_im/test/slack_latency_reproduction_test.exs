@@ -24,7 +24,7 @@ defmodule SalixIM.SlackLatencyReproductionTest do
     end
 
     def arm(stages), do: Agent.update(__MODULE__, &%{&1 | armed: MapSet.new(stages)})
-    def now, do: System.monotonic_time(:millisecond)
+    def now, do: SystemsClock.monotonic_time(:millisecond)
     def owner, do: Agent.get(__MODULE__, & &1.owner)
 
     def mark(stage, detail \\ nil) do
@@ -51,8 +51,6 @@ defmodule SalixIM.SlackLatencyReproductionTest do
 
           {:DOWN, ^monitor, :process, _, _} ->
             exit(:shutdown)
-        after
-          10_000 -> raise "latency barrier was not released: #{stage}"
         end
       end
     end
@@ -147,9 +145,8 @@ defmodule SalixIM.SlackLatencyReproductionTest do
           exit(:shutdown)
 
         :finish ->
+          SystemsRuntime.Proc.demonitor(monitor, [:flush])
           {:assistant, "", [%{id: "finish", name: "end_turn", args: %{"outcome" => "done"}}]}
-      after
-        10_000 -> raise "latency fixture LLM was not stopped"
       end
     end
   end

@@ -70,7 +70,7 @@ defmodule SalixIM.TelegramInteractionsTest do
   setup do
     SalixStore.S3.Fake.reset()
     start_supervised!({Runtime, SystemsRuntime.Proc.self()})
-    port = SalixIM.TestSupport.BanditServer.start!(fn p -> {Bandit, plug: API, port: p} end)
+    port = SalixIM.TestSupport.BanditServer.start_plug!(API)
 
     env = %{
       telegram_api_base_url: "http://127.0.0.1:#{port}",

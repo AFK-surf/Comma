@@ -59,7 +59,7 @@ failed=0
 
 # cell <target> <signing> <environment>: runs it, prints it, checks it
 cell() {
-  local target="$1" signing="$2" envset="$3" out="$w/out-$1-$2-$3" app path args=() envs=() rc made xcrun sign signed_ok
+  local target="$1" signing="$2" envset="$3" out="$w/out-$1-$2-$3" app path args=() envs=() rc made xcrun sign signed_ok aumid
   : > "$w/calls"
   if [ "$target" = macos ]; then app="$mac"; path="$w/bin:$PATH"; else app="$win"; path="$w/binwin:$w/bin:$PATH"; fi
   args=(--app "$app" --version 1.1.0-pion.1 --out "$out")
@@ -77,11 +77,14 @@ cell() {
   [ "$sign" = 2 ] && grep '^codesign' "$w/calls" | grep -q '/Contents/MacOS/UpdateMac$' && grep '^codesign' "$w/calls" | grep -q '\.app$' && signed_ok=1
   echo "== $target, $signing, $envset"
   grep -m1 '^velopack-bridge: vpk ' "$w/log" | sed 's/^velopack-bridge: /   /'
-  echo "   exit $rc; made: ${made:-nothing}; codesign x$sign, xcrun (notarytool) x$xcrun"
+  # (the AppUserModelID the package names for shortcuts, its manifest's shortcutAumid: Windows the program's, macOS none)
+  aumid="$(unzip -p "$out/surf.comma.desktop.staging-1.1.0-pion.1-staging-full.nupkg" '*.nuspec' 2> /dev/null | sed -n 's#.*<shortcutAumid>\(.*\)</shortcutAumid>.*#\1#p')"
+  echo "   exit $rc; made: ${made:-nothing}; codesign x$sign, xcrun (notarytool) x$xcrun; shortcutAumid '${aumid}'"
   sed 's/^/   recorder: /' "$w/calls" | sed -E 's#(--entitlements|--keychain) [^ ]*#\1 <path>#g'
   # what it must be: made as it should, xcrun never, and signed exactly UpdateMac and the app where asked
   local ok=1
   [ "$rc" = 0 ] && [ "$made" = "$want_files" ] && [ "$xcrun" = 0 ] && [ ! -e "$w/elsewhere" ] || ok=0
+  if [ "$target" = windows ]; then [ "$aumid" = surf.comma.desktop.staging ] || ok=0; else [ -z "$aumid" ] || ok=0; fi
   if [ "$target/$signing" = macos/signed ]; then [ "$signed_ok" = 1 ] || ok=0; else [ "$sign" = 0 ] || ok=0; fi
   if [ "$ok" = 1 ]; then echo "   as it must be"; else echo "   NOT AS IT MUST BE"; tail -5 "$w/log" | sed 's/^/   log: /'; failed=1; fi
 }

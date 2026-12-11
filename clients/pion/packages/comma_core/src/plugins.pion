@@ -3,13 +3,14 @@
 // every 10 s while a read fails and nothing is kept; a plugin is turned on by installing it (an install that needs the
 // person's sign-in answers the page to open, and the sign-in is then checked) and off by uninstalling it.
 //
-// Bounds: one catalog read in flight (given up after 20 s); one install or uninstall in flight per
-// plugin. One sign-in is waited on at a time: one check in flight, every 2 s, at most 60 and for at most 120 s
-// (a page more for a plugin with several accounts: 10 pages at most). Its timer stops while the pages that show it are
-// left (shown again, it is checked once at once), and goes with an uninstall, the workspace or the session. An install
-// by a scan (Lark, Feishu) is that one sign-in: asked at its platform's interval (5 s unless it says, slower once it
-// says so) wherever the person is, until its code's end (10 minutes unless it says), its last check or 3 checks failed
-// in a row, and a code of its own for each step after (the member's sign-in), 10 at most; its Cancel ends it.
+// Bounds: one catalog read in flight (given up after 20 s); one install, reconnect or uninstall in flight per workspace
+// and plugin (each given up after 30 s). One sign-in is waited on at a time, the session's whatever page or workspace
+// shows: one check in flight, every 2 s, for 120 s (a new attempt the server starts, the next account of a plugin with
+// several, has 120 s of its own), checked at once when a window comes to the front; it goes with its Cancel, an
+// uninstall of its plugin, another install or reconnect, or the session. An install by a scan (Lark, Feishu) is that
+// one sign-in: asked at its platform's interval (5 s unless it says, slower once it says so), until its code's end
+// (10 minutes unless it says) or 3 checks failed in a row, and a code of its own for each step after (the member's
+// sign-in).
 // The catalog lists no Mac apps (`UNLISTED`, plugins.ts:87: `mac_apps_row` gives the row to the Mac's own page), and a Team Workspace's neither still.fail nor Blender
 // (`TEAM_UNLISTED`): they work through a station on the person's own computer.
 
@@ -27,11 +28,14 @@ pub struct PluginRow {
 // install_failed | install_timed_out | authorization_timed_out | not_personal | uninstall_failed | reauthorize_failed,
 // or a plugin page's change refused (station_disconnect_failed, tool_group_save_failed: PluginStations.tsx:47,
 // PluginToolGroups.tsx:42); `reason` why an install was refused (`plugin_failure_reason`), `message` the error's words
-// for an uninstall, the station's workspace or the tool group's name.
+// for an uninstall, the station's workspace or the tool group's name. An install's or a reconnect's names its workspace
+// and where it was asked from (plugins | onboarding: its words, PluginNotices).
 #derive(Eq, Debug)
 pub struct PluginNotice {
   pub kind : String
   pub plugin : String
+  pub workspace : String
+  pub origin : String
   pub reason : String
   pub message : String
 }
@@ -39,9 +43,13 @@ pub struct PluginNotice {
 // The credential an install or a reconnect waits for (PluginNotices' `configure`, PluginCredentialsDialog.tsx: a secret
 // typed); its refusal (`plugin_failure_reason`) shown in the form. A reconnect's (`operation: "reauthorize"`,
 // plugins.ts:1040) names its connection and binding, and is sent back to `reauthorize` (pluginInstall.tsx:369); `number`
-// is the send waited on (0 none).
+// is the send waited on (0 none). Its workspace and origin are the install's, whatever page shows.
 #derive(Eq, Debug)
 pub struct PluginCredentialsAsk {
+  // This form's own number (its dialog acts on this one alone)
+  pub id : Int
+  pub workspace : String
+  pub origin : String
   pub plugin : String
   pub setup : comma_protocol::PluginCredentialSetup
   pub installed : Bool
@@ -63,7 +71,7 @@ pub struct PluginsView {
   pub mcp_servers : Array[comma_protocol::McpServer]
   // The MCP servers' read: "" not asked, loading, failed (nothing read yet), ready (McpServers.tsx:89).
   pub mcp_load : String
-  // An install or a reconnect that waits for the person to sign in: the plugin and the page the host opens ("": none).
+  // An install or a reconnect of this workspace that waits for the person to sign in: the plugin and its page ("": none).
   pub authorization : Option[(String, String)]
 }
 
@@ -90,27 +98,44 @@ pub fn Core::plugins(self : Core) -> PluginsView {
     mcp_servers: p.mcp,
     mcp_load: p.mcp_load,
     authorization: match p.sign_in {
-      Some(a) => Some((a.plugin, a.page))
-      None => None
+      Some(a) if a.workspace == p.workspace => Some((a.plugin, a.page))
+      _ => None
     },
   }
 }
 
 fn Core::plugin_row(self : Core, x : comma_protocol::Plugin) -> PluginRow {
   let p = self.live.plugins
-  PluginRow::{
-    plugin: x,
-    activity: match p.busy.get(x.id) {
-      Some((true, _)) => "installing"
-      Some((false, _)) => "uninstalling"
-      None =>
-      match p.sign_in {
-        Some(a) if a.plugin == x.id && a.scan is Some(_) => "scanning"
-        Some(a) if a.install && a.plugin == x.id => "authorizing"
-        _ => "idle"
-      }
-    },
-    error: p.errors.get(x.id),
+  // (a reconnect is shown on its source's row, `PluginDetailView.sources_busy`, as PluginsRoute shows `reauthorizing`
+  // on the connection it names: the plugin's own row stays as it is)
+  let reconnect = match p.sign_in {
+    Some(a) => a.workspace == p.workspace && a.plugin == x.id && !a.install
+    None => false
+  }
+  let activity = match self.plugin_activity(p.workspace, x.id) {
+    "reauthorizing" => "idle"
+    "authorizing" | "verifying" if reconnect => "idle"
+    a => a
+  }
+  PluginRow::{ plugin: x, activity, error: p.errors.get(x.id) }
+}
+
+///|
+/// What `plugin` in `workspace` is at, whatever catalog is shown (`#activity`, plugins.ts:830-850): uninstalling |
+/// installing | reauthorizing (a reconnect's request in flight) | scanning | authorizing (waiting on the person in the
+/// browser) | verifying (a check of that sign-in in flight: nothing more is started meanwhile) | idle.
+pub fn Core::plugin_activity(self : Core, workspace : String, plugin : String) -> String {
+  let p = self.live.plugins
+  match p.requests.get(target_key(workspace, plugin)) {
+    Some(r) if r.operation == "uninstall" => "uninstalling"
+    Some(r) if r.operation == "install" => "installing"
+    Some(r) if r.operation == "reauthorize" => "reauthorizing"
+    _ =>
+    match p.sign_in {
+      Some(a) if a.workspace == workspace && a.plugin == plugin =>
+        if a.scan is Some(_) { "scanning" } else if a.checking { "verifying" } else { "authorizing" }
+      _ => "idle"
+    }
   }
 }
 
@@ -134,12 +159,30 @@ fn Core::bump_plugins(self : Core) -> Unit {
   self.live.ver_plugins = self.live.ver_plugins + 1
 }
 
-// Another workspace's plugins (`ws`; "": none): nothing of the one before is kept, its timers neither.
+// Another workspace's plugins (`ws`; "": none): its catalog and its pages' reads. What an install or a reconnect started
+// goes on: its request, its sign-in, what it says and the credential it waits for are the session's, not the page's
+// (a workspace switch only invalidates the catalogs, plugins.ts:407-410).
 fn Core::forget_plugins(self : Core, ws : String) -> Unit {
+  let old = self.live.plugins
   self.cancel_all_stations_polls()
-  self.stop_sign_in()
   self.cancel_catalog_retry()
-  self.live.plugins = PluginsState::{ ..new_plugins(), workspace: ws }
+  self.live.plugins = PluginsState::{
+    ..new_plugins(),
+    workspace: ws,
+    requests: old.requests,
+    legacy: old.legacy,
+    sign_in: old.sign_in,
+    notices: old.notices,
+    credentials: old.credentials,
+  }
+}
+
+// Signed out (another account, plugins.ts:416-418): nothing of the session's is kept, its sign-in neither.
+fn Core::sign_out_plugins(self : Core) -> Unit {
+  self.stop_sign_in()
+  self.cancel_all_stations_polls()
+  self.cancel_catalog_retry()
+  self.live.plugins = new_plugins()
 }
 
 fn Core::cancel_catalog_retry(self : Core) -> Unit {
@@ -152,7 +195,8 @@ fn Core::cancel_catalog_retry(self : Core) -> Unit {
 }
 
 ///|
-/// What there is to tell the person since it was last asked, each once.
+/// What there is to tell the person since it was last asked, each once and in the order it came (`#notice`,
+/// plugins.ts:692-697), whatever page shows: a scan's end (`scan_*`) among the rest.
 pub fn Core::take_plugin_notices(self : Core) -> Array[PluginNotice] {
   let p = self.live.plugins
   let out = p.notices
@@ -160,17 +204,18 @@ pub fn Core::take_plugin_notices(self : Core) -> Array[PluginNotice] {
   out
 }
 
-// (the newest few, should nobody take them)
-fn Core::plugin_notice(self : Core, kind : String, plugin : String, reason~ : String = "", message~ : String = "") -> Unit {
-  let p = self.live.plugins
-  let next : Array[PluginNotice] = []
-  for i, x in p.notices {
-    if i + 8 > p.notices.length() {
-      next.push(x)
-    }
-  }
-  next.push(PluginNotice::{ kind, plugin, reason, message })
-  p.notices = next
+fn Core::plugin_notice(
+  self : Core,
+  kind : String,
+  plugin : String,
+  workspace~ : String = "",
+  origin~ : String = "plugins",
+  reason~ : String = "",
+  message~ : String = "",
+) -> Unit {
+  // (kept until taken, none dropped, as `#notice` appends, plugins.ts:692-697: each comes of a person's press or of the
+  // one sign-in waited on, and the app takes them at its next step; a sign-out lets them go)
+  self.live.plugins.notices.push(PluginNotice::{ kind, plugin, workspace, origin, reason, message })
 }
 
 fn Core::open_plugins(self : Core) -> Unit {
@@ -201,8 +246,6 @@ fn Core::open_plugins(self : Core) -> Unit {
   if self.live_request("GET", comma_protocol::mcp_servers_path(ws), None, LiveReq::McpServers(ws)) && p.mcp_load != "ready" {
     p.mcp_load = "loading"
   }
-  // (the lease closed under a sign-in waited on, and opened again)
-  self.follow_sign_in()
   self.bump_plugins()
 }
 
@@ -295,57 +338,167 @@ fn Core::catalog_plugin(self : Core, id : String) -> Option[comma_protocol::Plug
   None
 }
 
-// On: install (`/install`, plugins.ts:1165). Off: uninstall (DELETE, plugins.ts:1490). A locked plugin stays.
-fn Core::set_plugin(self : Core, id : String, on : Bool) -> Unit {
+// --- Install, reconnect, uninstall (`#start`, `#uninstall`, `#cancel`, plugins.ts:938-1560) ----------------------------
+
+// `targetKey` (plugins.ts:91): a request is the workspace's and the plugin's, whatever page shows.
+fn target_key(workspace : String, plugin : String) -> String {
+  workspace + "\n" + plugin
+}
+
+///|
+/// An install or a reconnect asked for (`plugin.install`, `plugin.reauthorize`, plugins.ts:458-502): the workspace it is
+/// for (the caller's, never the page's), the plugin, where it was asked from (`origin`: plugins | onboarding), and each
+/// field its request carries where given (`#ask`, plugins.ts:1171-1199). A reconnect names its connection, its binding
+/// or both. (`Send`: it crosses to the core as a `CoreCmd`.)
+pub struct PluginAsk {
+  pub workspace : String
+  pub plugin : String
+  pub origin : String
+  pub connection : String
+  pub binding : String
+  pub account : String
+  pub mode : String
+  pub attempt_id : String
+  pub device_id : String
+  pub config_values : ImmArray[(String, String)]
+}
+
+///|
+/// The ask for `plugin` in `workspace`, nothing else given.
+pub fn plugin_ask(workspace : String, plugin : String, origin~ : String = "plugins") -> PluginAsk {
+  PluginAsk::{ workspace, plugin, origin, connection: "", binding: "", account: "", mode: "", attempt_id: "", device_id: "", config_values: [].to_imm() }
+}
+
+// A request in flight (`Request`, plugins.ts:111): install | reauthorize | uninstall, as asked, and its number (the
+// answer of one let go or replaced is no longer this one's).
+struct PluginRequest {
+  operation : String
+  ask : PluginAsk
+  number : Int
+}
+
+// What a reconnect is of (`reauthTarget`, plugins.ts:951): its connection, else its binding.
+fn PluginAsk::target(self : PluginAsk) -> String {
+  if self.connection != "" { self.connection } else { self.binding }
+}
+
+// An install or a reconnect (`#start`, plugins.ts:938-968). The same one asked again while its request is in flight is
+// that one (0: nothing sent; -1 when it carries a credential, which the form says as busy); a reconnect of another
+// source of the plugin replaces the one in flight. One sign-in at a time: what was waited on stops. `form` the request
+// is the credential form's (its refusal is said in the form, not told).
+fn Core::start_plugin(self : Core, operation : String, ask : PluginAsk, form~ : Bool = false) -> Int {
   let p = self.live.plugins
-  if p.workspace == "" {
-    return
+  if ask.workspace == "" || ask.plugin == "" {
+    return 0
   }
-  match p.busy.get(id) {
-    Some(_) => return
-    None => ()
+  let key = target_key(ask.workspace, ask.plugin)
+  match p.requests.get(key) {
+    Some(r) if (operation == "install" && r.operation == "install") || (operation == "reauthorize" && r.operation == "reauthorize" && r.ask.target() == ask.target()) =>
+      return if ask.config_values.length() > 0 { -1 } else { 0 }
+    Some(r) if operation == "reauthorize" && r.operation == "reauthorize" => p.requests.remove(key)
+    _ => ()
   }
-  let x = match self.catalog_plugin(id) {
-    Some(x) => x
-    None => return
+  self.stop_sign_in()
+  let number = self.fresh_id()
+  let config_values : Array[(String, String)] = []
+  for kv in ask.config_values {
+    config_values.push(kv)
   }
-  let waited = match p.sign_in {
-    Some(a) => a.plugin == id
-    None => false
+  let (path, body) = if operation == "install" {
+    (
+      comma_protocol::plugin_install_path(ask.workspace, ask.plugin),
+      comma_protocol::plugin_install_body(config_values~, attempt_id=ask.attempt_id, mode=ask.mode, device_id=ask.device_id),
+    )
+  } else {
+    (
+      comma_protocol::plugin_reauthorize_path(ask.workspace, ask.plugin),
+      comma_protocol::plugin_reauthorize_body(connection=ask.connection, binding=ask.binding, attempt_id=ask.attempt_id, mode=ask.mode, account_id=ask.account, config_values~),
+    )
   }
-  // One sign-in at a time: an install replaces what was waited on (plugins.ts:977); an uninstall lets go of its own. One
-  // not installed yet is only let go: the server takes out what is installed alone (plugin_connections.ex:1999).
-  if !on && waited {
-    self.stop_sign_in()
+  let req = if form { LiveReq::PluginCredentials(ask.workspace, ask.plugin, number) } else { LiveReq::PluginChange(ask.workspace, ask.plugin, operation, number) }
+  if !self.live_request_within("POST", path, Some(body), req, comma_protocol::PLUGIN_REQUEST_TIMEOUT_MS) {
     self.bump_plugins()
+    return 0
   }
-  // Allow re-running `/install` on an already-installed multi-station plugin (e.g., Monoid `+ Connect another` in
-  // `PluginsRoute.tsx:367`) to obtain a fresh workspace connection/enrollment URL, and on one whose page is asked again.
-  // (and on one installed with a credential: Update key asks the server for its form again, PluginsRoute.tsx:333)
-  if (x.installed == on && !(on && (x.stations || waited || x.credential_setup.is_some()))) || (x.locked && !on) {
+  p.requests.set(key, PluginRequest::{ operation, ask, number })
+  if ask.workspace == p.workspace {
+    p.errors.remove(ask.plugin)
+  }
+  self.bump_plugins()
+  number
+}
+
+///|
+/// An install (`plugin.install`): see `PluginAsk`.
+pub fn Core::install_plugin(self : Core, ask : PluginAsk) -> Unit {
+  let _ = self.start_plugin("install", ask)
+}
+
+///|
+/// A reconnect (`plugin.reauthorize`): its connection or its binding is required (plugins.ts:482-483).
+pub fn Core::reauthorize_plugin(self : Core, ask : PluginAsk) -> Unit {
+  if ask.target() == "" {
     return
   }
-  // (an install is asked for at one of the pages)
-  if on {
-    self.stop_sign_in()
-    p.away = false
+  let _ = self.start_plugin("reauthorize", ask)
+}
+
+// `#uninstall` (plugins.ts:1537): what is under way for the plugin is let go first. One the catalog shown lists as not
+// installed yet is only let go (the server takes out what is installed alone, plugin_connections.ex:1999), and a
+// locked one stays.
+fn Core::uninstall_plugin(self : Core, ws : String, id : String) -> Unit {
+  let p = self.live.plugins
+  if ws == "" || id == "" {
+    return
+  }
+  let key = target_key(ws, id)
+  match p.requests.get(key) {
+    Some(r) if r.operation == "uninstall" => return
+    _ => ()
+  }
+  self.cancel_plugin(ws, id, None)
+  if ws == p.workspace {
+    match self.catalog_plugin(id) {
+      Some(x) if !x.installed || x.locked => return
+      _ => ()
+    }
   }
   let number = self.fresh_id()
-  let sent = if on {
-    self.live_request("POST", comma_protocol::plugin_install_path(p.workspace, id), Some(comma_protocol::plugin_install_body()), LiveReq::PluginChange(p.workspace, id, true, number))
-  } else {
-    self.live_request("DELETE", comma_protocol::plugin_path(p.workspace, id), None, LiveReq::PluginChange(p.workspace, id, false, number))
-  }
-  if sent {
-    p.busy.set(id, (on, number))
-    p.errors.remove(id)
+  if self.live_request("DELETE", comma_protocol::plugin_path(ws, id), None, LiveReq::PluginChange(ws, id, "uninstall", number)) {
+    p.requests.set(key, PluginRequest::{ operation: "uninstall", ask: plugin_ask(ws, id), number })
+    if ws == p.workspace {
+      p.errors.remove(id)
+    }
   }
   self.bump_plugins()
 }
 
-// Puts a plugin as an answer gave it into the catalog (`#keepPlugin`).
-fn Core::keep_plugin(self : Core, plugin : comma_protocol::Plugin) -> Unit {
+// Puts a plugin as an answer gave it in its workspace's catalog (`#keepPlugin`, plugins.ts:819): only a row already
+// there, in the catalog shown or the one kept for another workspace; nothing where none was read.
+fn Core::keep_plugin(self : Core, ws : String, plugin : comma_protocol::Plugin) -> Unit {
   let p = self.live.plugins
+  if ws != p.workspace {
+    match self.kept_json("plugins:" + ws) {
+      Some(json::Json::Array(rows)) => {
+        let next : Array[json::Json] = []
+        let mut found = false
+        for r in rows {
+          match comma_protocol::decode_plugin(r, "$") {
+            Ok(x) if x.id == plugin.id => {
+              found = true
+              next.push(plugin.raw)
+            }
+            _ => next.push(r)
+          }
+        }
+        if found {
+          self.put_kept("plugins:" + ws, json::Json::Array(next))
+        }
+      }
+      _ => ()
+    }
+    return
+  }
   let list : Array[comma_protocol::Plugin] = []
   let mut same = true
   for x in p.catalog {
@@ -365,85 +518,274 @@ fn Core::keep_plugin(self : Core, plugin : comma_protocol::Plugin) -> Unit {
   self.keep_catalog()
 }
 
-fn Core::on_plugin_changed(self : Core, ws : String, id : String, install : Bool, number : Int, r : Result[json::Json, comma_protocol::ApiError]) -> Unit {
+// An uninstall answered: the plugin as the server has it now, or why it was refused, told once.
+fn Core::on_uninstalled(self : Core, ws : String, id : String, number : Int, r : Result[json::Json, comma_protocol::ApiError]) -> Unit {
   let p = self.live.plugins
-  // (a change of a workspace left since, even if come back to, is not this one's)
-  if ws != p.workspace || p.busy.get(id) != Some((install, number)) {
-    return
+  let key = target_key(ws, id)
+  match p.requests.get(key) {
+    Some(q) if q.number == number => p.requests.remove(key)
+    // (one an install since replaced is still the server's answer)
+    _ => ()
   }
-  p.busy.remove(id)
   let refused = fn(e : comma_protocol::ApiError) {
-    p.errors.set(id, e.code)
-    if !install {
-      let words = match e.status {
-        Some(s) if e.code == "http_" + s.to_string() => comma_protocol::api_refusal("DELETE", comma_protocol::plugin_path(ws, id), s, None).message
-        _ => e.message
-      }
-      self.plugin_notice("uninstall_failed", id, message=words)
-    } else if e.code == "member_account_not_personal" {
-      self.plugin_notice("not_personal", id)
-    } else if e.code == "timeout" {
-      self.plugin_notice("install_timed_out", id)
-    } else {
-      self.plugin_notice("install_failed", id, reason=comma_protocol::plugin_failure_reason(e))
+    if ws == p.workspace {
+      p.errors.set(id, e.code)
     }
+    let words = match e.status {
+      Some(s) if e.code == "http_" + s.to_string() => comma_protocol::api_refusal("DELETE", comma_protocol::plugin_path(ws, id), s, None).message
+      _ => e.message
+    }
+    self.plugin_notice("uninstall_failed", id, workspace=ws, message=words)
   }
   match r {
     Ok(v) =>
-    match comma_protocol::decode_plugin_install(v, "$") {
-      Ok(answer) => {
-        self.keep_plugin(answer.plugin)
-        if install {
-          self.follow_install(id, answer)
-        }
+    match comma_protocol::decode_plugin(v, "$") {
+      Ok(x) => self.keep_plugin(ws, x)
+      Err(_) =>
+      match comma_protocol::decode_plugin_install(v, "$") {
+        Ok(answer) => self.keep_plugin(ws, answer.plugin)
+        Err(_) => refused(comma_protocol::ApiError::{ code: "bad_response", message: "bad_response", status: None })
       }
-      Err(_) => refused(comma_protocol::ApiError::{ code: "bad_response", message: "bad_response", status: None })
     }
     Err(e) => refused(e)
   }
   self.bump_plugins()
 }
 
-// What an install answered beyond the plugin (plugins.ts:993-1060), in this order: a scan to show (its code waited on),
-// a scan refused before it began (said as one that failed later is, never an install ending in silence), the
-// credential it waits for, or a sign-in in the browser.
-fn Core::follow_install(self : Core, id : String, answer : comma_protocol::PluginInstallAnswer) -> Unit {
+// An install's or a reconnect's request answered (`number` its own: one let go or replaced since is not), or (`form`) the
+// credential form's. A server from before the one install answered the plugin alone: its authorize step is taken here.
+fn Core::on_plugin_started(self : Core, ws : String, id : String, number : Int, form : Bool, r : Result[json::Json, comma_protocol::ApiError]) -> Unit {
+  let p = self.live.plugins
+  let req = match p.requests.get(target_key(ws, id)) {
+    Some(q) if q.number == number => q
+    _ => return
+  }
+  match r {
+    Ok(v) =>
+    match comma_protocol::decode_plugin_install(v, "$") {
+      Ok(answer) if answer.legacy && req.operation == "install" => self.legacy_authorize(ws, id, number, if form { "form" } else { "start" }, answer.plugin)
+      Ok(answer) if !answer.legacy => self.on_start_answer(req, form, Ok(answer))
+      _ => self.on_start_answer(req, form, Err(comma_protocol::ApiError::{ code: "bad_response", message: "bad_response", status: Some(200) }))
+    }
+    Err(e) => self.on_start_answer(req, form, Err(e))
+  }
+}
+
+// What a request answered (`#start`, plugins.ts:996-1140), in this order: a scan to show (its code waited on), a scan
+// refused before it began (said as one that failed later is, never a request ending in silence), the credential it
+// waits for, done (a reconnect's connections read again, and when the server says so, that it reconnected), or a
+// sign-in in the browser. Refused: the form says why (`form`), else it is told once.
+fn Core::on_start_answer(self : Core, req : PluginRequest, form : Bool, r : Result[comma_protocol::PluginInstallAnswer, comma_protocol::ApiError]) -> Unit {
+  let p = self.live.plugins
+  let ask = req.ask
+  let ws = ask.workspace
+  let id = ask.plugin
+  let reconnect = req.operation == "reauthorize"
+  p.requests.remove(target_key(ws, id))
+  let sources_read = fn() {
+    if reconnect {
+      let _ = self.live_request("GET", comma_protocol::plugin_personal_sources_path(ws, id), None, LiveReq::PluginPersonalSources(ws, id))
+    }
+  }
+  let answer = match r {
+    Ok(a) => a
+    Err(e) => {
+      if form {
+        match p.credentials {
+          Some(c) if c.workspace == ws && c.plugin == id => p.credentials = Some(PluginCredentialsAsk::{ ..c, pending: false, error: comma_protocol::plugin_failure_reason(e), number: 0 })
+          _ => ()
+        }
+      } else {
+        if ws == p.workspace {
+          p.errors.set(id, e.code)
+        }
+        if e.code == "member_account_not_personal" {
+          self.plugin_notice("not_personal", id, workspace=ws, origin=ask.origin)
+        } else if e.code == "timeout" {
+          self.plugin_notice("install_timed_out", id, workspace=ws, origin=ask.origin)
+        } else {
+          self.plugin_notice(if reconnect { "reauthorize_failed" } else { "install_failed" }, id, workspace=ws, origin=ask.origin, reason=comma_protocol::plugin_failure_reason(e))
+        }
+      }
+      return self.bump_plugins()
+    }
+  }
+  if form {
+    p.credentials = None
+  }
+  self.keep_plugin(ws, answer.plugin)
+  let attempt = PluginAttempt::{ number: 0, workspace: ws, plugin: id, origin: ask.origin, install: !reconnect, connection: ask.connection, state: "", page: "", first: true }
   match answer.registration {
-    Some(r) =>
-      if r.state == "waiting" && r.token != "" && r.url != "" {
-        return self.wait_scan(id, true, "", r, sign_in_steps)
-      } else if r.state != "waiting" {
-        return self.scan_notice(id, r.state, r.step, message=r.error)
+    Some(reg) =>
+      if reg.state == "waiting" && reg.token != "" && reg.url != "" {
+        self.wait_scan(attempt, reg)
+        return self.bump_plugins()
+      } else if reg.state != "waiting" {
+        self.scan_notice(attempt, reg.state, reg.step, message=reg.error)
+        sources_read()
+        return self.bump_plugins()
       }
     None => ()
   }
   if answer.configuration is Some(_) {
-    return self.ask_credentials(id, answer)
+    self.ask_credentials(attempt, answer, binding=ask.binding)
+    return self.bump_plugins()
   }
   match answer.authorization {
-    Some(a) => self.wait_sign_in(id, true, "", a, sign_in_steps)
-    None => ()
+    Some(a) => self.wait_sign_in(attempt, a)
+    None => {
+      sources_read()
+      if reconnect && answer.reauthorized {
+        self.plugin_notice("reauthorized", id, workspace=ws, origin=ask.origin, message=ask.target())
+      }
+    }
+  }
+  self.bump_plugins()
+}
+
+// --- A server from before the one install (`#legacyInstall`, plugins.ts:1220-1255) --------------------------------------
+
+// The plugin alone answered: its authorize step (`POST …/authorize`) gives the page to sign in at. A check cannot verify
+// an exact attempt (each authorize starts another): it takes the install back. `kind` whose answer it is: start, form
+// (the credential form's request) or check (the sign-in `number`).
+fn Core::legacy_authorize(self : Core, ws : String, id : String, number : Int, kind : String, plugin : comma_protocol::Plugin) -> Unit {
+  let p = self.live.plugins
+  if self.live_request_within("POST", comma_protocol::plugin_authorize_path(ws, id), Some(json::Json::obj([])), LiveReq::PluginAuthorize(ws, id, number, kind), comma_protocol::PLUGIN_REQUEST_TIMEOUT_MS) {
+    p.legacy.set(number, plugin)
+  } else {
+    self.legacy_done(ws, id, number, kind, Err(comma_protocol::ApiError::{ code: "network", message: "network", status: None }))
   }
 }
 
-// --- A sign-in in the browser (`#authorize`, `#check`, plugins.ts:1228-1440) ---------------------------------------------
+fn Core::on_legacy_authorized(self : Core, ws : String, id : String, number : Int, kind : String, r : Result[json::Json, comma_protocol::ApiError]) -> Unit {
+  let p = self.live.plugins
+  let plugin = match p.legacy.get(number) {
+    Some(x) => x
+    None => return
+  }
+  p.legacy.remove(number)
+  // (one let go or replaced meanwhile is over: nothing more of it is asked, its install not taken back, as the
+  // interrupted fiber's `#legacyInstall` asks nothing more, plugins.ts:1505-1510)
+  if !self.legacy_current(ws, id, number, kind) {
+    return
+  }
+  // (taken back, then what it ends with: the request stays in flight meanwhile, so another press is the one under way,
+  // plugins.ts:1248-1252; `failed` is what it ends with whatever the take-back answers, else the plugin it answers)
+  let roll_back = fn(failed : Option[comma_protocol::ApiError]) {
+    if !self.live_request("DELETE", comma_protocol::plugin_path(ws, id), None, LiveReq::PluginRollBack(ws, id, number, kind, failed)) {
+      self.legacy_done(ws, id, number, kind, Err(failed.unwrap_or(comma_protocol::ApiError::{ code: "network", message: "network", status: None })))
+    }
+  }
+  let answer = fn(x : comma_protocol::Plugin, a : Option[comma_protocol::PluginAuthorization]) {
+    comma_protocol::PluginInstallAnswer::{ plugin: x, authorization: a, configuration: None, registration: None, reauthorized: false, legacy: false }
+  }
+  match r {
+    Ok(v) =>
+    match comma_protocol::decode_plugin_authorization(v, "$") {
+      Ok(a) =>
+        if kind == "check" {
+          roll_back(None)
+        } else {
+          let raw = match plugin.raw.set_field("installed", json::Json::Bool(false)) {
+            Ok(x) => x
+            Err(_) => plugin.raw
+          }
+          self.legacy_done(ws, id, number, kind, Ok(answer(comma_protocol::Plugin::{ ..plugin, installed: false, raw }, Some(a))))
+        }
+      Err(_) => roll_back(Some(comma_protocol::ApiError::{ code: "bad_response", message: "bad_response", status: Some(200) }))
+    }
+    // (nothing to connect: installed as it is)
+    Err(e) if e.status == Some(400) && (e.code == "this plugin has no connectable data source" || e.code == "all plugin data sources are already connected") =>
+      self.legacy_done(ws, id, number, kind, Ok(answer(plugin, None)))
+    Err(e) => roll_back(Some(e))
+  }
+}
 
-let sign_in_steps : Int = 10
+// The take-back answered: the refusal it followed, else (a check's) the plugin as it is now.
+fn Core::on_legacy_rolled_back(self : Core, ws : String, id : String, number : Int, kind : String, failed : Option[comma_protocol::ApiError], r : Result[json::Json, comma_protocol::ApiError]) -> Unit {
+  match failed {
+    Some(e) => return self.legacy_done(ws, id, number, kind, Err(e))
+    None => ()
+  }
+  match r {
+    Ok(v) =>
+    match comma_protocol::decode_plugin(v, "$") {
+      Ok(back) => self.legacy_done(ws, id, number, kind, Ok(comma_protocol::PluginInstallAnswer::{ plugin: back, authorization: None, configuration: None, registration: None, reauthorized: false, legacy: false }))
+      Err(_) => self.legacy_done(ws, id, number, kind, Err(comma_protocol::ApiError::{ code: "bad_response", message: "bad_response", status: Some(200) }))
+    }
+    Err(e) => self.legacy_done(ws, id, number, kind, Err(e))
+  }
+}
 
-let sign_in_checks : Int = (comma_protocol::PLUGIN_AUTHORIZATION_MS / comma_protocol::PLUGIN_CHECK_EVERY_MS).to_int()
+// Whether the request (start, form) or the sign-in (check) a legacy step is of is still the one under way.
+fn Core::legacy_current(self : Core, ws : String, id : String, number : Int, kind : String) -> Bool {
+  let p = self.live.plugins
+  if kind == "check" {
+    return match p.sign_in {
+      Some(a) => a.number == number
+      None => false
+    }
+  }
+  match p.requests.get(target_key(ws, id)) {
+    Some(q) => q.number == number
+    None => false
+  }
+}
 
-fn Core::wait_sign_in(self : Core, plugin : String, install : Bool, connection : String, a : comma_protocol::PluginAuthorization, steps : Int) -> Unit {
+fn Core::legacy_done(self : Core, ws : String, id : String, number : Int, kind : String, r : Result[comma_protocol::PluginInstallAnswer, comma_protocol::ApiError]) -> Unit {
+  if kind == "check" {
+    return self.on_sign_in_checked(number, r)
+  }
+  match self.live.plugins.requests.get(target_key(ws, id)) {
+    Some(q) if q.number == number => self.on_start_answer(q, kind == "form", r)
+    _ => ()
+  }
+}
+
+// --- A sign-in in the browser (`#authorize`, `#check`, plugins.ts:1257-1440) ---------------------------------------------
+
+///|
+/// The sign-in or the scan waited on (`Authorization`, plugins.ts:95): its workspace and plugin, where it was asked from,
+/// an install's or a reconnect's (of `connection`), the server's attempt (`state`) and its page ("" none to open).
+#derive(Eq, Debug)
+pub struct PluginAttempt {
+  // This wait's own number: a new press, or a new state a check found, is another (its page opened once each).
+  pub number : Int
+  pub workspace : String
+  pub plugin : String
+  pub origin : String
+  pub install : Bool
+  pub connection : String
+  pub state : String
+  pub page : String
+  // The page the press's own answer gave (a failure to open it lets the attempt go, pluginInstall.tsx:59-70), else one a
+  // check found, the next account's (only said when it fails to open, :185-198).
+  pub first : Bool
+}
+
+///|
+/// The sign-in in the browser waited on, whatever page shows: the host opens its page (one at a time).
+pub fn Core::plugin_attempt(self : Core) -> Option[PluginAttempt] {
+  match self.live.plugins.sign_in {
+    Some(a) if a.scan.is_none() => Some(PluginAttempt::{ number: a.number, workspace: a.workspace, plugin: a.plugin, origin: a.origin, install: a.install, connection: a.connection, state: a.state, page: a.page, first: a.first })
+    _ => None
+  }
+}
+
+// One sign-in at a time, checked every 2 s until its end, 120 s on (`AUTHORIZATION_MS`, plugins.ts:1080).
+fn Core::wait_sign_in(self : Core, at : PluginAttempt, a : comma_protocol::PluginAuthorization) -> Unit {
   self.stop_sign_in()
   self.live.plugins.sign_in = Some(PluginSignIn::{
     number: self.fresh_id(),
-    plugin,
-    install,
-    connection,
+    workspace: at.workspace,
+    plugin: at.plugin,
+    origin: at.origin,
+    install: at.install,
+    connection: at.connection,
     state: a.state,
     page: a.authorization_url.unwrap_or(""),
+    first: at.first,
     expires_at: self.now + comma_protocol::PLUGIN_AUTHORIZATION_MS,
-    steps_left: steps,
-    checks_left: sign_in_checks,
     checking: false,
     timer: None,
     scan: None,
@@ -452,21 +794,22 @@ fn Core::wait_sign_in(self : Core, plugin : String, install : Bool, connection :
 }
 
 // A scan's code (`#authorize` with `scan`, plugins.ts:1001): asked again with its sealed registration at the interval
-// the platform gave, until the code's end; each check bounded by it (its lifetime over its interval, one more).
-fn Core::wait_scan(self : Core, plugin : String, install : Bool, connection : String, r : comma_protocol::PluginRegistration, steps : Int) -> Unit {
+// the platform gave, until the code's end.
+fn Core::wait_scan(self : Core, at : PluginAttempt, r : comma_protocol::PluginRegistration) -> Unit {
   let every = if r.interval_s > 0L { r.interval_s * 1000L } else { comma_protocol::PLUGIN_SCAN_EVERY_MS }
   let lasts = if r.expires_in_s > 0L { r.expires_in_s * 1000L } else { comma_protocol::PLUGIN_SCAN_MS }
   self.stop_sign_in()
   self.live.plugins.sign_in = Some(PluginSignIn::{
     number: self.fresh_id(),
-    plugin,
-    install,
-    connection,
+    workspace: at.workspace,
+    plugin: at.plugin,
+    origin: at.origin,
+    install: at.install,
+    connection: at.connection,
     state: r.token,
     page: "",
+    first: at.first,
     expires_at: self.now + lasts,
-    steps_left: steps,
-    checks_left: (lasts / every).to_int() + 1,
     checking: false,
     timer: None,
     scan: Some(PluginScan::{ url: r.url, every_ms: every, failed: 0, step: r.step }),
@@ -486,58 +829,78 @@ struct PluginScan {
 
 // A scan that ended without its plugin: denied, expired or failed, at its step (`scan_failed`, pluginInstall.tsx:146), with
 // the server's words or why its checks failed. Its kind names its words: scan_[member_](denied|expired|failed).
-fn Core::scan_notice(self : Core, plugin : String, state : String, step : String, message~ : String = "", reason~ : String = "") -> Unit {
-  let p = self.live.plugins
+fn Core::scan_notice(self : Core, at : PluginAttempt, state : String, step : String, message~ : String = "", reason~ : String = "") -> Unit {
   let kind = "scan_" + (if step == "member" { "member_" } else { "" }) + (if state == "denied" || state == "expired" { state } else { "failed" })
-  let next : Array[PluginNotice] = []
-  for i, x in p.install_notices {
-    if i + 8 > p.install_notices.length() {
-      next.push(x)
+  self.plugin_notice(kind, at.plugin, workspace=at.workspace, origin=at.origin, reason~, message~)
+}
+
+// `#cancel` (plugins.ts:1490-1517). With `state`: only that sign-in, should it still be the one waited on (an old
+// attempt's failed page never stops a newer one). Without: the plugin's request in flight (an uninstall goes on) and
+// its sign-in. A reconnect's sign-in is let go at the server too (`#letGo`: `personal-sources/cancel`).
+fn Core::cancel_plugin(self : Core, ws : String, plugin : String, state : Option[String]) -> Unit {
+  let p = self.live.plugins
+  match state {
+    Some(st) => {
+      match p.sign_in {
+        Some(a) if a.workspace == ws && a.plugin == plugin && a.state == st => {
+          if !a.install {
+            self.let_go(ws, plugin, a.state)
+          }
+          self.stop_sign_in()
+        }
+        _ => ()
+      }
+      return self.bump_plugins()
     }
+    None => ()
   }
-  next.push(PluginNotice::{ kind, plugin, reason, message })
-  p.install_notices = next
-}
-
-///|
-/// How the scans that ended went since last asked, each once.
-pub fn Core::take_plugin_install_notices(self : Core) -> Array[PluginNotice] {
-  let p = self.live.plugins
-  let out = p.install_notices
-  p.install_notices = []
-  out
-}
-
-// The install of `plugin` let go (`#cancel`, plugins.ts:1450): its request's answer is no longer waited on, and the
-// scan or sign-in it waits on ends. An uninstall under way goes on.
-fn Core::cancel_plugin_install(self : Core, plugin : String) -> Unit {
-  let p = self.live.plugins
-  match p.busy.get(plugin) {
-    Some((true, _)) => p.busy.remove(plugin)
+  let key = target_key(ws, plugin)
+  match p.requests.get(key) {
+    Some(r) if r.operation != "uninstall" => p.requests.remove(key)
     _ => ()
   }
   match p.sign_in {
-    Some(a) if a.plugin == plugin => self.stop_sign_in()
+    Some(a) if a.workspace == ws && a.plugin == plugin => {
+      if !a.install {
+        self.let_go(ws, plugin, a.state)
+      }
+      self.stop_sign_in()
+    }
     _ => ()
   }
   self.bump_plugins()
 }
 
-// The next check is set, or the sign-in is given up at its end; nothing while the pages that show it are left.
+// A dialog's Cancel (PluginScanDialog's): the scan it shows, by its workspace, plugin and wait (`request`); one ended or
+// replaced since is not let go.
+fn Core::cancel_plugin_dialog(self : Core, ws : String, plugin : String, request : Int) -> Unit {
+  match self.live.plugins.sign_in {
+    Some(a) if a.workspace == ws && a.plugin == plugin && a.number == request => self.cancel_plugin(ws, plugin, None)
+    _ => self.bump_plugins()
+  }
+}
+
+// `#letGo` (plugins.ts:1520): nothing waits on its answer.
+fn Core::let_go(self : Core, ws : String, plugin : String, state : String) -> Unit {
+  let _ = self.live_request("POST", comma_protocol::plugin_sources_cancel_path(ws, plugin), Some(comma_protocol::plugin_sources_state_body(state)), LiveReq::PluginSourcesCancel)
+}
+
+// The next check is set, or the sign-in is given up at its end, whatever page shows (`#authorize`'s checker,
+// plugins.ts:1260-1291: only its end stops it).
 fn Core::follow_sign_in(self : Core) -> Unit {
   let p = self.live.plugins
   match p.sign_in {
     Some(a) => {
-      // (a scan is followed wherever the person is: its dialog is the core's, shown again on the pages that show it)
-      if (p.away && a.scan.is_none()) || a.checking || a.timer.is_some() {
+      if a.checking || a.timer.is_some() {
         return
       }
       let left = a.expires_at - self.now
-      if left <= 0L || a.checks_left <= 0 {
+      if left <= 0L {
         self.stop_sign_in()
+        let at = PluginAttempt::{ number: a.number, workspace: a.workspace, plugin: a.plugin, origin: a.origin, install: a.install, connection: a.connection, state: a.state, page: a.page, first: false }
         match a.scan {
-          Some(s) => self.scan_notice(a.plugin, "expired", s.step)
-          None => self.plugin_notice("authorization_timed_out", a.plugin)
+          Some(s) => self.scan_notice(at, "expired", s.step)
+          None => self.plugin_notice("authorization_timed_out", a.plugin, workspace=a.workspace, origin=a.origin)
         }
         self.bump_plugins()
         return
@@ -580,35 +943,22 @@ fn Core::stop_sign_in(self : Core) -> Unit {
   self.live.plugins.sign_in = None
 }
 
-///|
-/// Whether `PluginsShown(on)` would change anything: a sign-in is waited on, and it is followed otherwise or is another
-/// workspace's.
-pub fn Core::sign_in_told(self : Core, on : Bool) -> Bool {
+// `plugin.authorization.check` (`#checkNow`, plugins.ts:1460-1474): a window came to the front, or a connect line's
+// form closed. The sign-in is checked at once, a check in flight being that one; a scan keeps its platform's interval
+// (asked sooner, Lark and Feishu throttle it). A still.fail plugin's page shown reads its stations again.
+fn Core::check_plugin_authorization(self : Core) -> Unit {
   let p = self.live.plugins
-  p.sign_in.is_some() && (p.away == on || self.current_workspace != Some(p.workspace))
-}
-
-// The pages that show a sign-in are shown or were left. Shown again it is checked at once, past its end too: the person
-// may have finished in the browser meanwhile, and only a check has the server finish the install.
-fn Core::plugins_shown(self : Core, on : Bool) -> Unit {
-  let p = self.live.plugins
-  if self.current_workspace != Some(p.workspace) {
-    self.stop_sign_in()
-    self.bump_plugins()
-    return
-  }
-  if p.away == !on {
-    return
-  }
-  p.away = !on
-  // (a scan goes on at its own interval: asked sooner, Lark and Feishu throttle it, plugins.ts:1426)
   match p.sign_in {
-    Some(a) if a.scan is Some(_) => return self.bump_plugins()
+    Some(a) if a.scan.is_none() && self.now < a.expires_at => self.check_sign_in()
     _ => ()
   }
-  self.rest_sign_in()
-  if on {
-    self.check_sign_in()
+  if p.detail_open != "" && p.workspace != "" {
+    match self.catalog_plugin(p.detail_open) {
+      Some(x) if x.stations => {
+        let _ = self.live_request("GET", comma_protocol::plugin_stations_path(p.workspace, x.id), None, LiveReq::PluginStations(p.workspace, x.id))
+      }
+      _ => ()
+    }
   }
   self.bump_plugins()
 }
@@ -618,10 +968,7 @@ fn Core::on_sign_in_timer(self : Core, number : Int) -> Unit {
   match p.sign_in {
     Some(a) if a.number == number => {
       a.timer = None
-      if self.current_workspace != Some(p.workspace) {
-        self.stop_sign_in()
-        self.bump_plugins()
-      } else if self.now >= a.expires_at {
+      if self.now >= a.expires_at {
         self.follow_sign_in()
       } else {
         self.check_sign_in()
@@ -639,16 +986,15 @@ fn Core::check_sign_in(self : Core) -> Unit {
         return
       }
       let (path, body) = if a.scan is Some(_) {
-        (comma_protocol::plugin_install_path(p.workspace, a.plugin), comma_protocol::plugin_install_scan_body(a.state))
+        (comma_protocol::plugin_install_path(a.workspace, a.plugin), comma_protocol::plugin_install_scan_body(a.state))
       } else if a.install {
-        (comma_protocol::plugin_install_path(p.workspace, a.plugin), comma_protocol::plugin_install_verify_body(a.state))
+        (comma_protocol::plugin_install_path(a.workspace, a.plugin), comma_protocol::plugin_install_verify_body(a.state))
       } else {
-        (comma_protocol::plugin_reauthorize_path(p.workspace, a.plugin), comma_protocol::plugin_reauthorize_verify_body(a.connection, a.state))
+        (comma_protocol::plugin_reauthorize_path(a.workspace, a.plugin), comma_protocol::plugin_reauthorize_verify_body(a.connection, a.state))
       }
-      // (given up at the sign-in's end; the one check past it, as any request)
+      // (given up at the sign-in's end, plugins.ts:1300)
       let left = a.expires_at - self.now
       let within = if left > 0L && left < comma_protocol::PLUGIN_REQUEST_TIMEOUT_MS { left } else { comma_protocol::PLUGIN_REQUEST_TIMEOUT_MS }
-      a.checks_left = a.checks_left - 1
       a.checking = self.live_request_within("POST", path, Some(body), LiveReq::PluginCheck(a.number), within)
       if !a.checking {
         self.follow_sign_in()
@@ -658,40 +1004,47 @@ fn Core::check_sign_in(self : Core) -> Unit {
   }
 }
 
-fn Core::on_sign_in_checked(self : Core, number : Int, r : Result[json::Json, comma_protocol::ApiError]) -> Unit {
+// A check answered as it came: the plugin alone (a server from before the one install) takes its authorize step first.
+fn Core::on_sign_in_answer(self : Core, number : Int, r : Result[json::Json, comma_protocol::ApiError]) -> Unit {
+  let a = match self.live.plugins.sign_in {
+    Some(a) if a.number == number => a
+    _ => return
+  }
+  match r {
+    Ok(v) =>
+    match comma_protocol::decode_plugin_install(v, "$") {
+      Ok(x) if x.legacy && a.install && a.scan.is_none() => self.legacy_authorize(a.workspace, a.plugin, number, "check", x.plugin)
+      Ok(x) if !x.legacy => self.on_sign_in_checked(number, Ok(x))
+      _ => self.on_sign_in_checked(number, Err(comma_protocol::ApiError::{ code: "bad_response", message: "bad_response", status: Some(200) }))
+    }
+    Err(e) => self.on_sign_in_checked(number, Err(e))
+  }
+}
+
+fn Core::on_sign_in_checked(self : Core, number : Int, r : Result[comma_protocol::PluginInstallAnswer, comma_protocol::ApiError]) -> Unit {
   let p = self.live.plugins
   let a = match p.sign_in {
     Some(a) if a.number == number => a
-    // (one replaced, stopped, or of another workspace)
+    // (one replaced or stopped)
     _ => return
   }
   a.checking = false
-  let answer = match r {
-    Ok(v) =>
-    match comma_protocol::decode_plugin_install(v, "$") {
-      Ok(x) => Ok(x)
-      Err(_) => Err(comma_protocol::ApiError::{ code: "bad_response", message: "bad_response", status: Some(200) })
-    }
+  let at = PluginAttempt::{ number: a.number, workspace: a.workspace, plugin: a.plugin, origin: a.origin, install: a.install, connection: a.connection, state: a.state, page: a.page, first: false }
+  match r {
+    // (a failed check does not end the provider's sign-in: the same one is checked again until its end. A scan ends
+    // once the server failed 3 checks in a row; a lost connection is asked through: plugins.ts:1405-1440)
     Err(e) => {
       if e.code == "member_account_not_personal" {
         self.stop_sign_in()
-        self.plugin_notice("not_personal", a.plugin)
-        self.bump_plugins()
-        return
+        self.plugin_notice("not_personal", a.plugin, workspace=a.workspace, origin=a.origin)
+        return self.bump_plugins()
       }
-      Err(e)
-    }
-  }
-  match answer {
-    // (a failed check does not end the provider's sign-in: the same one is checked again until its end. A scan ends
-    // once the server failed 3 checks in a row; a lost connection is asked through: plugins.ts:1391)
-    Err(e) => {
       match a.scan {
         Some(s) if e.status.is_some() || e.code == "timeout" => {
           s.failed = s.failed + 1
           if s.failed >= comma_protocol::PLUGIN_SCAN_FAILED_CHECKS {
             self.stop_sign_in()
-            self.scan_notice(a.plugin, "failed", s.step, reason=comma_protocol::plugin_failure_reason(e))
+            self.scan_notice(at, "failed", s.step, reason=comma_protocol::plugin_failure_reason(e))
             return self.bump_plugins()
           }
         }
@@ -699,18 +1052,15 @@ fn Core::on_sign_in_checked(self : Core, number : Int, r : Result[json::Json, co
       }
       self.follow_sign_in()
     }
+    // (answered at or past its end: it is given up, plugins.ts:1316)
+    Ok(_) if self.now >= a.expires_at => self.follow_sign_in()
     Ok(x) => {
-      self.keep_plugin(x.plugin)
+      self.keep_plugin(a.workspace, x.plugin)
       match (a.scan, x.registration) {
         (Some(s), Some(reg)) =>
           if reg.state == "waiting" && reg.token != "" && reg.url != "" && reg.url != s.url {
             // (the scan made the app; the same dialog now shows the code of the member's own sign-in with it)
-            if a.steps_left > 0 {
-              self.wait_scan(a.plugin, a.install, a.connection, reg, a.steps_left - 1)
-            } else {
-              self.stop_sign_in()
-              self.scan_notice(a.plugin, "expired", reg.step)
-            }
+            self.wait_scan(at, reg)
             return self.bump_plugins()
           } else if reg.state == "waiting" && reg.token != "" {
             // (the same scan, asked next with the registration the server sealed again)
@@ -723,7 +1073,7 @@ fn Core::on_sign_in_checked(self : Core, number : Int, r : Result[json::Json, co
             return self.bump_plugins()
           } else if reg.state != "waiting" {
             self.stop_sign_in()
-            self.scan_notice(a.plugin, reg.state, s.step, message=reg.error)
+            self.scan_notice(at, reg.state, s.step, message=reg.error)
             return self.bump_plugins()
           }
         _ => ()
@@ -731,20 +1081,19 @@ fn Core::on_sign_in_checked(self : Core, number : Int, r : Result[json::Json, co
       match x.authorization {
         Some(next) =>
         if next.state == a.state {
+          // (the same attempt: its end is not moved, plugins.ts:1375)
           self.follow_sign_in()
-        } else if a.steps_left > 0 {
-          // (the next account of a plugin with several: its own page and time)
-          self.wait_sign_in(a.plugin, a.install, a.connection, next, a.steps_left - 1)
         } else {
-          self.stop_sign_in()
-          self.plugin_notice("authorization_timed_out", a.plugin)
+          // (a new attempt the server started, the next account of a plugin with several: its own 120 s, its page
+          // opened once, plugins.ts:1378-1391)
+          self.wait_sign_in(at, next)
         }
         None => {
           self.stop_sign_in()
           if !a.install {
-            let _ = self.live_request("GET", comma_protocol::plugin_personal_sources_path(p.workspace, a.plugin), None, LiveReq::PluginPersonalSources(p.workspace, a.plugin))
+            let _ = self.live_request("GET", comma_protocol::plugin_personal_sources_path(a.workspace, a.plugin), None, LiveReq::PluginPersonalSources(a.workspace, a.plugin))
             if x.reauthorized {
-              self.plugin_notice("reauthorized", a.plugin, message=a.connection)
+              self.plugin_notice("reauthorized", a.plugin, workspace=a.workspace, origin=a.origin, message=a.connection)
             }
           }
         }
@@ -788,11 +1137,11 @@ pub fn Core::plugin_detail(self : Core, plugin_id : String) -> PluginDetailView 
     tool_groups_busy: p.tool_groups_busy.get(plugin_id),
     sources: p.sources.get(plugin_id).unwrap_or([]),
     sources_error: p.sources_error.get(plugin_id),
-    sources_busy: match p.sources_busy.get(plugin_id) {
-      Some(b) => Some(b)
-      None =>
+    sources_busy: match p.requests.get(target_key(p.workspace, plugin_id)) {
+      Some(r) if r.operation == "reauthorize" => Some(r.ask.target())
+      _ =>
       match p.sign_in {
-        Some(a) if !a.install && a.plugin == plugin_id && a.connection != "" => Some(a.connection)
+        Some(a) if a.workspace == p.workspace && !a.install && a.plugin == plugin_id && a.connection != "" => Some(a.connection)
         _ => None
       }
     },
@@ -832,7 +1181,7 @@ fn Core::cancel_all_stations_polls(self : Core) -> Unit {
 fn Core::close_plugin_detail(self : Core) -> Unit {
   let p = self.live.plugins
   if p.detail_open != "" {
-    self.cancel_plugin_source(p.detail_open)
+    self.cancel_plugin_source(p.workspace, p.detail_open)
   }
   p.detail_open = ""
   self.cancel_all_stations_polls()
@@ -852,7 +1201,7 @@ fn Core::load_plugin_detail(self : Core, plugin_id : String) -> Unit {
   }
   let p = self.live.plugins
   if p.detail_open != "" && p.detail_open != plugin_id {
-    self.cancel_plugin_source(p.detail_open)
+    self.cancel_plugin_source(p.workspace, p.detail_open)
     self.cancel_stations_poll(p.detail_open)
     p.stations_poll_rem.remove(p.detail_open)
   }
@@ -913,13 +1262,10 @@ fn Core::on_plugin_stations(self : Core, ws : String, plugin : String, r : Resul
   self.bump_plugins()
 }
 
-fn Core::disconnect_plugin_station(self : Core, plugin : String, station : String) -> Unit {
+// (`ws` the page's: the workspace its stations were read in)
+fn Core::disconnect_plugin_station(self : Core, ws : String, plugin : String, station : String) -> Unit {
   let p = self.live.plugins
-  let ws = match self.current_workspace {
-    Some(w) => w
-    None => return
-  }
-  if plugin == "" || station == "" || p.stations_busy.get(plugin).is_some() {
+  if ws == "" || plugin == "" || station == "" || p.stations_busy.get(plugin).is_some() {
     return
   }
   if p.workspace != ws {
@@ -989,13 +1335,9 @@ fn Core::on_plugin_tool_groups(self : Core, ws : String, plugin : String, r : Re
   self.bump_plugins()
 }
 
-fn Core::set_plugin_tool_group(self : Core, plugin : String, group : String, enabled : Bool) -> Unit {
+fn Core::set_plugin_tool_group(self : Core, ws : String, plugin : String, group : String, enabled : Bool) -> Unit {
   let p = self.live.plugins
-  let ws = match self.current_workspace {
-    Some(w) => w
-    None => return
-  }
-  if plugin == "" || group == "" || p.tool_groups_busy.get(plugin).is_some() {
+  if ws == "" || plugin == "" || group == "" || p.tool_groups_busy.get(plugin).is_some() {
     return
   }
   if p.workspace != ws {
@@ -1072,100 +1414,13 @@ fn Core::on_plugin_personal_sources(self : Core, ws : String, plugin : String, r
   self.bump_plugins()
 }
 
-// A reconnect (`plugin.reauthorize`, plugins.ts:1156): a confirmation open is let go first (PluginsRoute.tsx:298).
-fn Core::reauthorize_plugin_source(
-  self : Core,
-  plugin : String,
-  connection_id : String,
-  binding_id : Option[String],
-  mode : Option[String] = None,
-  account_id : Option[String] = None
-) -> Unit {
-  let p = self.live.plugins
-  let ws = match self.current_workspace {
-    Some(w) => w
-    None => return
-  }
-  if plugin == "" || connection_id == "" || p.sources_busy.get(plugin) == Some(connection_id) {
-    return
-  }
-  if p.workspace != ws {
-    self.forget_plugins(ws)
-  }
-  self.cancel_plugin_source(plugin)
-  self.stop_sign_in()
-  self.live.plugins.away = false
-  if self.live_request("POST", comma_protocol::plugin_reauthorize_path(ws, plugin), Some(comma_protocol::plugin_reauthorize_body(connection_id, binding_id, mode~, account_id~)), LiveReq::PluginReauthorize(ws, plugin, connection_id, binding_id.unwrap_or(""))) {
-    self.live.plugins.sources_busy.set(plugin, connection_id)
-  }
-  self.bump_plugins()
-}
-
-fn Core::on_plugin_reauthorized(self : Core, ws : String, plugin : String, connection : String, binding : String, r : Result[json::Json, comma_protocol::ApiError]) -> Unit {
-  let p = self.live.plugins
-  // (one of a workspace left since, or superseded by a newer source on the same plugin, is ignored)
-  if ws != p.workspace || p.sources_busy.get(plugin) != Some(connection) {
-    return
-  }
-  p.sources_busy.remove(plugin)
-  let refused = fn(e : comma_protocol::ApiError) {
-    if e.code == "member_account_not_personal" {
-      self.plugin_notice("not_personal", plugin)
-    } else if e.code == "timeout" {
-      self.plugin_notice("install_timed_out", plugin)
-    } else {
-      self.plugin_notice("reauthorize_failed", plugin, reason=comma_protocol::plugin_failure_reason(e))
-    }
-  }
-  match r {
-    Ok(v) =>
-    match comma_protocol::decode_plugin_install(v, "$") {
-      Ok(answer) => self.follow_reconnect(ws, plugin, connection, binding, answer)
-      Err(_) => refused(comma_protocol::ApiError::{ code: "bad_response", message: "bad_response", status: None })
-    }
-    Err(e) => refused(e)
-  }
-  self.bump_plugins()
-}
-
-// What a reconnect answered (`#start`, plugins.ts:996-1080, for `reauthorize`): a scan's code to wait on, or one refused
-// before it began; the credential it asks for (Colab's code pasted back after a new sign-in: the form, as a reconnect);
-// its page to sign in at (the connections read again once the sign-in is done); or done, the connections read again
-// and, when the server says so, that it reconnected.
-fn Core::follow_reconnect(self : Core, ws : String, plugin : String, connection : String, binding : String, answer : comma_protocol::PluginInstallAnswer) -> Unit {
-  let sources_read = fn() {
-    let _ = self.live_request("GET", comma_protocol::plugin_personal_sources_path(ws, plugin), None, LiveReq::PluginPersonalSources(ws, plugin))
-  }
-  match answer.registration {
-    Some(r) =>
-      if r.state == "waiting" && r.token != "" && r.url != "" {
-        return self.wait_scan(plugin, false, connection, r, sign_in_steps)
-      } else if r.state != "waiting" {
-        self.scan_notice(plugin, r.state, r.step, message=r.error)
-        return sources_read()
-      }
-    None => ()
-  }
-  if answer.configuration is Some(_) {
-    return self.ask_credentials(plugin, answer, reconnect=true, connection~, binding~)
-  }
-  match answer.authorization {
-    Some(a) => self.wait_sign_in(plugin, false, connection, a, sign_in_steps)
-    None => {
-      sources_read()
-      if answer.reauthorized {
-        self.plugin_notice("reauthorized", plugin, message=if connection != "" { connection } else { binding })
-      }
-    }
-  }
-}
-
 // --- Switching or checking a source's account (`#prepare`, `#confirm`, `#cancelConfirmation`, plugins.ts:1615-2144) ----
 
-fn Core::prepare_plugin_source(self : Core, plugin : String, toolkit : String, account : String, mode : Option[String] = None) -> Unit {
+// (a source's page acts in the workspace its sources were read in: `ws` names it, and one that is not those sources' asks
+// nothing)
+fn Core::prepare_plugin_source(self : Core, ws : String, plugin : String, toolkit : String, account : String, mode : Option[String] = None) -> Unit {
   let p = self.live.plugins
-  let ws = p.workspace
-  if ws == "" || plugin == "" || account == "" || p.sources_pending.get(plugin).is_some() {
+  if ws == "" || ws != p.workspace || plugin == "" || account == "" || p.sources_pending.get(plugin).is_some() {
     return
   }
   if self.live_request("POST", comma_protocol::plugin_sources_prepare_path(ws, plugin), Some(comma_protocol::plugin_sources_prepare_body(toolkit, account, mode~)), LiveReq::PluginSourcesPrepare(ws, plugin)) {
@@ -1175,13 +1430,12 @@ fn Core::prepare_plugin_source(self : Core, plugin : String, toolkit : String, a
   }
 }
 
-fn Core::remove_plugin_source_account(self : Core, plugin : String, toolkit : String, account : String) -> Unit {
+fn Core::remove_plugin_source_account(self : Core, ws : String, plugin : String, toolkit : String, account : String) -> Unit {
   let p = self.live.plugins
-  let ws = p.workspace
-  if ws == "" || plugin == "" || account == "" || p.sources_pending.get(plugin).is_some() {
+  if ws == "" || ws != p.workspace || plugin == "" || account == "" || p.sources_pending.get(plugin).is_some() {
     return
   }
-  self.cancel_plugin_source(plugin)
+  self.cancel_plugin_source(ws, plugin)
   if self.live_request("DELETE", comma_protocol::plugin_sources_remove_path(ws, plugin, account, toolkit), None, LiveReq::PluginSourcesRemove(ws, plugin)) {
     p.sources_pending.set(plugin, ("remove", account))
     p.sources_error.remove(plugin)
@@ -1227,9 +1481,11 @@ fn Core::on_plugin_source_prepared(self : Core, ws : String, plugin : String, r 
   self.bump_plugins()
 }
 
-fn Core::confirm_plugin_source(self : Core, plugin : String) -> Unit {
+fn Core::confirm_plugin_source(self : Core, ws : String, plugin : String) -> Unit {
   let p = self.live.plugins
-  let ws = p.workspace
+  if ws != p.workspace {
+    return
+  }
   let c = match p.sources_confirmation.get(plugin) {
     Some(c) => c
     None => return
@@ -1263,8 +1519,11 @@ fn Core::on_plugin_source_confirmed(self : Core, ws : String, plugin : String, r
 }
 
 // The confirmation open let go, on the server too.
-fn Core::cancel_plugin_source(self : Core, plugin : String) -> Unit {
+fn Core::cancel_plugin_source(self : Core, ws : String, plugin : String) -> Unit {
   let p = self.live.plugins
+  if ws != p.workspace {
+    return
+  }
   match p.sources_confirmation.get(plugin) {
     Some(c) => {
       p.sources_confirmation.remove(plugin)
@@ -1277,70 +1536,43 @@ fn Core::cancel_plugin_source(self : Core, plugin : String) -> Unit {
 
 // --- The credential an install waits for (PluginNotices' `configure`, pluginInstall.tsx:273) ---------------------------
 
-// Typed (as PluginCredentialsDialog.tsx:173 sends it: trimmed, checked): the install asked again with it.
-fn Core::submit_plugin_credentials(self : Core, plugin : String, value : String) -> Unit {
+// Typed (as PluginCredentialsDialog.tsx:173 sends it: trimmed, checked): the install or the reconnect asked again with
+// it, its attempt and (a reconnect's) its connection and binding (pluginInstall.tsx:384-403). The same one still in
+// flight: the form says busy (plugins.ts:959).
+// (`ws`, `plugin` and `form` are the form's that was shown when typed: another form since, or none, takes nothing)
+fn Core::submit_plugin_credentials(self : Core, ws : String, plugin : String, form : Int, value : String) -> Unit {
   let p = self.live.plugins
   let c = match p.credentials {
-    Some(c) if c.plugin == plugin && !c.pending => c
+    Some(c) if c.workspace == ws && c.plugin == plugin && c.id == form && !c.pending => c
     _ => return
   }
-  if p.workspace == "" || value == "" {
+  if value == "" {
     return
   }
-  let number = self.fresh_id()
-  // (a reconnect's is sent back to `reauthorize` with its connection, binding and attempt: pluginInstall.tsx:369; the
-  // source's row waits with it, as `reauthorizing`)
-  if c.reconnect {
-    let target = if c.connection != "" { c.connection } else { c.binding }
-    if self.live_request("POST", comma_protocol::plugin_reauthorize_path(p.workspace, plugin), Some(comma_protocol::plugin_reauthorize_config_body(c.connection, c.binding, c.setup.key, value, c.setup.attempt_id)), LiveReq::PluginCredentials(p.workspace, plugin, number)) {
-      p.sources_busy.set(plugin, target)
-      p.credentials = Some(PluginCredentialsAsk::{ ..c, pending: true, error: "", number })
-      self.bump_plugins()
-    }
-    return
+  let ask = PluginAsk::{
+    ..plugin_ask(c.workspace, plugin, origin=c.origin),
+    connection: c.connection,
+    binding: c.binding,
+    attempt_id: c.setup.attempt_id,
+    config_values: [(c.setup.key, value)].to_imm(),
   }
-  if self.live_request("POST", comma_protocol::plugin_install_path(p.workspace, plugin), Some(comma_protocol::plugin_install_config_body(c.setup.key, value, c.setup.attempt_id)), LiveReq::PluginCredentials(p.workspace, plugin, number)) {
-    p.busy.set(plugin, (true, number))
+  let number = self.start_plugin(if c.reconnect { "reauthorize" } else { "install" }, ask, form=true)
+  if number > 0 {
     p.credentials = Some(PluginCredentialsAsk::{ ..c, pending: true, error: "", number })
-    self.bump_plugins()
-  }
-}
-
-// A reconnect's credential answered: refused, said in the form; else the form closes and the reconnect goes on as
-// its answer says (`follow_reconnect`).
-fn Core::on_reconnect_credentials(self : Core, ws : String, plugin : String, c : PluginCredentialsAsk, r : Result[json::Json, comma_protocol::ApiError]) -> Unit {
-  let p = self.live.plugins
-  // (its own source's wait let go; a reconnect of another source begun since keeps its own, so its answer is taken)
-  let target = if c.connection != "" { c.connection } else { c.binding }
-  if p.sources_busy.get(plugin) == Some(target) {
-    p.sources_busy.remove(plugin)
-  }
-  let refused = fn(e : comma_protocol::ApiError) {
-    p.credentials = Some(PluginCredentialsAsk::{ ..c, pending: false, error: comma_protocol::plugin_failure_reason(e), number: 0 })
-  }
-  match r {
-    Ok(v) =>
-    match comma_protocol::decode_plugin_install(v, "$") {
-      Ok(answer) => {
-        self.keep_plugin(answer.plugin)
-        p.credentials = None
-        self.follow_reconnect(ws, plugin, c.connection, c.binding, answer)
-      }
-      Err(_) => refused(comma_protocol::ApiError::{ code: "bad_response", message: "bad_response", status: None })
-    }
-    Err(e) => refused(e)
+  } else if number < 0 {
+    p.credentials = Some(PluginCredentialsAsk::{ ..c, pending: false, error: "busy", number: 0 })
   }
   self.bump_plugins()
 }
 
 // Closed. A connect line's Done has the plugin's stations read again (the one it made is listed, plugins.ts:1438).
-fn Core::close_plugin_credentials(self : Core) -> Unit {
+fn Core::close_plugin_credentials(self : Core, ws : String, plugin : String, form : Int) -> Unit {
   let p = self.live.plugins
   match p.credentials {
-    Some(c) if !c.pending => {
+    Some(c) if c.workspace == ws && c.plugin == plugin && c.id == form && !c.pending => {
       p.credentials = None
-      if c.setup.format == "show" && p.workspace != "" {
-        let _ = self.live_request("GET", comma_protocol::plugin_stations_path(p.workspace, c.plugin), None, LiveReq::PluginStations(p.workspace, c.plugin))
+      if c.setup.format == "show" {
+        let _ = self.live_request("GET", comma_protocol::plugin_stations_path(c.workspace, c.plugin), None, LiveReq::PluginStations(c.workspace, c.plugin))
       }
       self.bump_plugins()
     }
@@ -1348,53 +1580,29 @@ fn Core::close_plugin_credentials(self : Core) -> Unit {
   }
 }
 
-// What the install with the credential answered: done (the form closes), the form again (its setup's error), a sign-in,
-// or its refusal said in the form.
-fn Core::on_plugin_credentials(self : Core, ws : String, plugin : String, number : Int, r : Result[json::Json, comma_protocol::ApiError]) -> Unit {
-  let p = self.live.plugins
-  if ws != p.workspace {
-    return
-  }
-  match p.credentials {
-    Some(c) if c.reconnect && c.plugin == plugin && c.pending && c.number == number =>
-      return self.on_reconnect_credentials(ws, plugin, c, r)
-    _ => ()
-  }
-  if p.busy.get(plugin) != Some((true, number)) {
-    return
-  }
-  p.busy.remove(plugin)
-  let refused = fn(e : comma_protocol::ApiError) {
-    match p.credentials {
-      Some(c) if c.plugin == plugin => p.credentials = Some(PluginCredentialsAsk::{ ..c, pending: false, error: comma_protocol::plugin_failure_reason(e), number: 0 })
-      _ => ()
-    }
-  }
-  match r {
-    Ok(v) =>
-    match comma_protocol::decode_plugin_install(v, "$") {
-      Ok(answer) => {
-        self.keep_plugin(answer.plugin)
-        p.credentials = None
-        self.follow_install(plugin, answer)
-      }
-      Err(_) => refused(comma_protocol::ApiError::{ code: "bad_response", message: "bad_response", status: None })
-    }
-    Err(e) => refused(e)
-  }
-  self.bump_plugins()
-}
-
-// An install answered with the credential it waits for (`configure`): a secret typed, a connect line shown to copy, or
-// a code pasted back after a sign-in (PluginCredentialsDialog.tsx). A connect line made a station of its own: the page
-// that lists them reads them again.
-fn Core::ask_credentials(self : Core, plugin : String, answer : comma_protocol::PluginInstallAnswer, reconnect~ : Bool = false, connection~ : String = "", binding~ : String = "") -> Unit {
+// An install or a reconnect answered with the credential it waits for (`configure`): a secret typed, a connect line shown
+// to copy, or a code pasted back after a sign-in (PluginCredentialsDialog.tsx). A connect line made a station of its
+// own: the page that lists them reads them again.
+fn Core::ask_credentials(self : Core, at : PluginAttempt, answer : comma_protocol::PluginInstallAnswer, binding~ : String = "") -> Unit {
   let p = self.live.plugins
   match answer.configuration {
     Some(setup) => {
-      p.credentials = Some(PluginCredentialsAsk::{ plugin, setup, installed: answer.plugin.installed, pending: false, error: "", reconnect, connection, binding, number: 0 })
-      if p.detail_open == plugin {
-        let _ = self.live_request("GET", comma_protocol::plugin_stations_path(p.workspace, plugin), None, LiveReq::PluginStations(p.workspace, plugin))
+      p.credentials = Some(PluginCredentialsAsk::{
+        id: self.fresh_id(),
+        workspace: at.workspace,
+        origin: at.origin,
+        plugin: at.plugin,
+        setup,
+        installed: answer.plugin.installed,
+        pending: false,
+        error: "",
+        reconnect: !at.install,
+        connection: at.connection,
+        binding,
+        number: 0,
+      })
+      if p.detail_open == at.plugin && p.workspace == at.workspace {
+        let _ = self.live_request("GET", comma_protocol::plugin_stations_path(at.workspace, at.plugin), None, LiveReq::PluginStations(at.workspace, at.plugin))
       }
     }
     None => ()
@@ -1405,6 +1613,10 @@ fn Core::ask_credentials(self : Core, plugin : String, answer : comma_protocol::
 /// What an install waits on from the person (one at a time): its scan's code, or the credential it asks for.
 #derive(Eq, Debug)
 pub struct PluginInstallView {
+  // The workspace the install is for, and the one this dialog is of (the scan's wait, or the form's number): its acts
+  // name both, and act on that one alone.
+  pub workspace : String
+  pub request : Int
   pub plugin : String
   pub name : String
   pub installed : Bool
@@ -1435,7 +1647,7 @@ pub fn Core::plugin_install(self : Core) -> Option[PluginInstallView] {
     match a.scan {
       Some(s) => {
         let (name, installed) = named(a.plugin)
-        return Some(PluginInstallView::{ plugin: a.plugin, name, installed, kind: "scan", reconnect: false, setup: None, pending: false, refused: "", url: s.url, step: s.step })
+        return Some(PluginInstallView::{ workspace: a.workspace, request: a.number, plugin: a.plugin, name, installed, kind: "scan", reconnect: false, setup: None, pending: false, refused: "", url: s.url, step: s.step })
       }
       None => ()
     }
@@ -1445,7 +1657,7 @@ pub fn Core::plugin_install(self : Core) -> Option[PluginInstallView] {
     Some(c) => {
       let (name, _) = named(c.plugin)
       let kind = if c.setup.format == "" { "credentials" } else { c.setup.format }
-      Some(PluginInstallView::{ plugin: c.plugin, name, installed: c.installed, kind, reconnect: c.reconnect, setup: Some(c.setup), pending: c.pending, refused: c.error, url: "", step: "" })
+      Some(PluginInstallView::{ workspace: c.workspace, request: c.id, plugin: c.plugin, name, installed: c.installed, kind, reconnect: c.reconnect, setup: Some(c.setup), pending: c.pending, refused: c.error, url: "", step: "" })
     }
     None => None
   }

@@ -159,7 +159,7 @@ export function HtmlFilePreview({
   );
 }
 
-function SandboxedHtmlFrame({
+export function SandboxedHtmlFrame({
   bytes,
   title,
   notice,

@@ -98,15 +98,15 @@ test "device preferences: notifications off post none; Router replies need both 
   let _ = m.dispatch(AppAction::Settings(SettingsAction::Do(SettingsCmd::SetPref("systemNotifications", "false"))))
   let off = m.dispatch(AppAction::TasksLoaded([t("a", TaskState::NeedsReview)]))
   debug_assert(off.length() == 0 && m.unread("a"), "no notification, still unread in the Inbox")
-  // (the Router's replies: the first count says nothing; a new one notifies only with both switches on)
-  let r = AppModel::new(chat=[Message::{ id: "m1", from: "Comma", at_ms: 0L, parts: [Part::Markdown("The plan is ready.")] }])
-  debug_assert(r.dispatch(AppAction::RouterUnread(1L)).length() == 0, "the first count")
-  debug_assert(r.dispatch(AppAction::RouterUnread(2L)) == [Effect::NotifyRouter("The plan is ready.")], "a new reply")
+  // (the Router's messages that arrived notify only with both switches on)
+  let r = AppModel::new(chat=[])
+  let said = [RouterNotice::{ tag: "reply:m1", title: "Comma", body: "The plan is ready.", opens: ROUTER_NOTICE }]
+  debug_assert(r.dispatch(AppAction::RouterSaid(said)) == [Effect::NotifyRouter(said)], "a reply")
   let _ = r.dispatch(AppAction::Settings(SettingsAction::Do(SettingsCmd::SetPref("routerNotifications", "false"))))
-  debug_assert(r.dispatch(AppAction::RouterUnread(3L)).length() == 0, "Router messages off")
+  debug_assert(r.dispatch(AppAction::RouterSaid(said)).length() == 0, "Router messages off")
   let _ = r.dispatch(AppAction::Settings(SettingsAction::Do(SettingsCmd::SetPref("routerNotifications", "true"))))
   let _ = r.dispatch(AppAction::Settings(SettingsAction::Do(SettingsCmd::SetPref("systemNotifications", "false"))))
-  debug_assert(r.dispatch(AppAction::RouterUnread(4L)).length() == 0, "System notifications off")
+  debug_assert(r.dispatch(AppAction::RouterSaid(said)).length() == 0, "System notifications off")
   let _ = r.dispatch(AppAction::Navigate(Route::Place(Nav::Drive)))
   let _ = r.dispatch(AppAction::NoticeOpened(ROUTER_NOTICE))
   debug_assert(r.router_open() && r.router_expanded() && r.route.get() == Route::Place(Nav::Drive), "a Router reply's notification opens and expands floating Router in place")
@@ -163,4 +163,16 @@ test "per-key AppModel::pref isolation avoids unrelated fan-out" {
   let _ = m.dispatch(AppAction::Settings(SettingsAction::PrefsLoaded([("fontSize", "large"), ("homeGreetWidth", "384")])))
   debug_assert(font_size.get() == "large" && font_evals.v == 2, "PrefsLoaded updates fontSize")
   debug_assert(rail_w.get() == 384.0 && rail_evals.v == 3, "PrefsLoaded updates rail width")
+}
+
+test "requests: a change's refusal shows in its own workspace (or the account's) and not while another of it is under way" {
+  let rs = [
+    RequestResultRow::{ id: 1, place: "ws_1", key: "own", failed: "unavailable", origins: [], invite: None },
+    RequestResultRow::{ id: 2, place: "ws_2", key: "own", failed: "", origins: [], invite: None },
+    RequestResultRow::{ id: 3, place: "", key: "invite:accept", failed: "gone", origins: [], invite: None },
+  ]
+  debug_assert(request_failed_in(rs, [], "ws_1", "own") == "unavailable", "ws_1's own refusal")
+  debug_assert(request_failed_in(rs, [], "ws_2", "own") == "", "ws_2's went through")
+  debug_assert(request_failed_in(rs, ["own"], "ws_1", "own") == "", "another under way: none shown")
+  debug_assert(request_failed_in(rs, [], "ws_2", "invite:accept") == "gone", "the account's own in any workspace")
 }

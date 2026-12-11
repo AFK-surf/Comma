@@ -210,8 +210,8 @@ defmodule SalixIM.LarkDocsTest do
 
     start_supervised!(FakeLark)
     start_supervised!(FakeWorkspace)
-    port = BanditServer.start!(fn p -> {Bandit, plug: FakeLark, port: p} end)
-    SystemsRuntime.put_env(:salix_im, :lark_api_base_url, "http://127.0.0.1:#{port}/open-apis")
+    base_url = BanditServer.serve_shared_plug!(FakeLark)
+    SystemsRuntime.put_env(:salix_im, :lark_api_base_url, base_url <> "/open-apis")
     SystemsRuntime.put_env(:salix_im, :agent_workspace_mod, FakeWorkspace)
 
     on_exit(fn ->

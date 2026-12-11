@@ -390,6 +390,8 @@ defmodule SalixAgent.RoundConfig do
     cross_swarm_ask_policy = SalixAgent.CrossSwarmAskPolicy.resolve(runtime_config[:purpose])
     # A Dreaming distillation Worker runs read-only (`SalixAgent.CxoDreamingPolicy`).
     cxo_dreaming_policy = SalixAgent.CxoDreamingPolicy.resolve(runtime_config[:purpose])
+    # A group triage investigation Worker runs read-only (`SalixAgent.GroupTriagePolicy`).
+    group_triage_policy = SalixAgent.GroupTriagePolicy.resolve(runtime_config[:purpose])
 
     base_disclosure_context =
       session_context
@@ -408,6 +410,7 @@ defmodule SalixAgent.RoundConfig do
       |> Map.merge(privacy_cft_context(privacy_cft_policy, privacy_cft_scope))
       |> Map.put(:cross_swarm_ask_policy, cross_swarm_ask_policy)
       |> Map.put(:cxo_dreaming_policy, cxo_dreaming_policy)
+      |> Map.put(:group_triage_policy, group_triage_policy)
 
     im_disclosure_context =
       base_disclosure_context
@@ -463,6 +466,7 @@ defmodule SalixAgent.RoundConfig do
          group_flags = isolate_group_flags(group_flags, privacy_cft_policy),
          group_flags = isolate_group_flags(group_flags, cross_swarm_ask_policy),
          group_flags = isolate_group_flags(group_flags, cxo_dreaming_policy),
+         group_flags = isolate_group_flags(group_flags, group_triage_policy),
          {:ok, im_entries} <- im_entries_result,
          {:ok, mcp_entries} <- mcp_entries_result,
          {:ok, mcp_provider_state} <- mcp_state_result do
@@ -500,6 +504,7 @@ defmodule SalixAgent.RoundConfig do
           )
           |> Map.merge(SalixAgent.CrossSwarmAskPolicy.disclosure(cross_swarm_ask_policy))
           |> Map.merge(SalixAgent.CxoDreamingPolicy.disclosure(cxo_dreaming_policy))
+          |> Map.merge(SalixAgent.GroupTriagePolicy.disclosure(group_triage_policy))
           |> Map.put("automatic_task_model", group_flags.task_model_selection)
           |> Map.put("cloud_vm_retired", group_flags.cloud_vm_retired)
           |> Map.put("sandbox_runtimes", group_flags[:sandbox_runtimes])

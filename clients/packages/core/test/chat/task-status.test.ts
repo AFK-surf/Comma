@@ -27,7 +27,7 @@ const task = (updatedAt: number, status = "ready_for_review") => ({
   messages: [],
 });
 
-// The real core, its clock and its HTTP boundary; startTestCore also replays each run.
+// The real core, its clock and its HTTP boundary.
 describe("manual Task status on the core protocol", () => {
   it("refreshes past an old detail response after a conflict, then retries with the new version", async () => {
     const host = new FakeHost();

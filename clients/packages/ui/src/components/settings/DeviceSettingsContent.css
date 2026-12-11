@@ -111,6 +111,17 @@
   font-weight: var(--font-weight-medium);
   overflow-wrap: anywhere;
 }
+.compute-row-title--with-icon {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--spacing-md);
+}
+.compute-row-icon {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+}
 /*
  * A setting's row in a card reads as a native settings row (SettingsPanel):
  * 76px at the least, its title in the regular weight, its description in the
@@ -184,20 +195,11 @@
   gap: var(--spacing-lg);
   flex-wrap: wrap;
 }
-.compute-list-foot {
-  border: 0;
-  padding-inline: var(--compute-text-inset);
-  background: transparent;
-}
 .compute-workload {
   display: flex;
   align-items: center;
   gap: var(--spacing-sm);
   margin-inline: var(--compute-inset);
-}
-/* The icon button's own padding hangs past the edge, so the icon sits on it. */
-.compute-menu {
-  margin-right: calc(-1 * var(--spacing-sm));
 }
 .compute-workload + .compute-workload {
   border-top: var(--compute-hairline);
@@ -389,12 +391,6 @@
 .compute-summary-actions {
   border-top: var(--compute-hairline);
 }
-.compute-node-name {
-  color: var(--color-text-primary);
-  font-size: var(--text-sm);
-  line-height: var(--text-sm--line-height);
-  font-weight: 500;
-}
 @container (max-width: 420px) {
   .compute-row,
   .compute-summary-actions {
@@ -422,11 +418,6 @@
 .compute-home {
   height: 100%;
   min-height: 0;
-}
-
-.compute-recovery-content {
-  display: grid;
-  gap: var(--spacing-lg);
 }
 
 .compute-resource-identity > .compute-muted {

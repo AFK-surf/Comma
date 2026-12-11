@@ -1,0 +1,62 @@
+// A Drive file whose time is not known (a node file listed without one, a System File: `modified_ms` 0) previews with
+// its Modified row blank, as the list's column leaves it, and a copy in the versions panel whose time is not known
+// says its size alone: never the epoch's date (old behavior: "Jan 1, 1970").
+
+import "comma_app_state"
+import "ui"
+
+fn dut_drawn_has(t : ui::Tester, needle : String) -> Bool {
+  for d in t.drawn() {
+    if d.alpha > 0.5 && d.words.contains(needle) {
+      return true
+    }
+  }
+  false
+}
+
+fn dut_drawn_exact(t : ui::Tester, words : String) -> Bool {
+  for d in t.drawn() {
+    if d.alpha > 0.5 && d.words == words {
+      return true
+    }
+  }
+  false
+}
+
+test "drive preview: a file whose time is not known shows no date; one whose time is known shows it" {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Drive))
+  let files = m.files.get().copy()
+  files.push(comma_app_state::DriveFile::{ id: "p-nt", space: "s-smoke", path: [], name: "no-time.md", folder: false, size: 2048L, modified_ms: 0L, versions: 1, kind: comma_app_state::FileKind::KindOther, body: "" })
+  files.push(comma_app_state::DriveFile::{ id: "p-kt", space: "s-smoke", path: [], name: "known-time.md", folder: false, size: 2048L, modified_ms: comma_app_state::fixture_now_ms, versions: 1, kind: comma_app_state::FileKind::KindOther, body: "" })
+  m.act(comma_app_state::AppAction::DriveLoaded(m.drive_spaces.get(), files))
+  let t = page(m, w=1440.0, h=900.0)
+  t.run_for(400.0)
+  m.act(comma_app_state::AppAction::PreviewFile(Some("p-nt")))
+  t.run_for(600.0)
+  debug_assert(dut_drawn_has(t, msg("drive_preview_meta_modified")), "the Modified row is there")
+  debug_assert(!dut_drawn_has(t, "1970"), "no epoch date")
+  m.act(comma_app_state::AppAction::PreviewFile(Some("p-kt")))
+  t.run_for(600.0)
+  debug_assert(dut_drawn_has(t, comma_app_state::drive_stamp(comma_app_state::fixture_now_ms, false)), "a known time shown")
+}
+
+test "drive versions: a copy whose time is not known says its size alone" {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Drive))
+  let loc = comma_app_state::fixture_drive_local()
+  let vers : Array[(String, Array[comma_app_state::DriveFileVersion])] = []
+  for fv in loc.file_versions {
+    let copies : Array[comma_app_state::DriveFileVersion] = []
+    for v in fv.1 {
+      copies.push(comma_app_state::DriveFileVersion::{ ..v, modified_ms: 0L })
+    }
+    vers.push((fv.0, copies))
+  }
+  m.ui.drive_local.set(comma_app_state::DriveLocalState::{ ..loc, file_versions: vers })
+  let t = page(m, w=1440.0, h=900.0)
+  t.run_for(400.0)
+  m.act(comma_app_state::AppAction::PreviewFile(Some("f-greet")))
+  t.run_for(600.0)
+  // (388 B: the older copy's size alone, a value the Size row (412 B) does not show)
+  debug_assert(dut_drawn_exact(t, comma_app_state::drive_size_label(388L)), "the older copy's size alone")
+  debug_assert(!dut_drawn_has(t, "1970"), "no epoch date")
+}

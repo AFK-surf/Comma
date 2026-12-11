@@ -16,7 +16,12 @@ defmodule AlertRouter.LifecycleDeliveryTest do
 
     bandit =
       start_supervised!(
-        {Bandit, plug: AlertRouter.MockSlackAPI, ip: {127, 0, 0, 1}, port: 0, startup_log: false},
+        {Bandit,
+         plug: AlertRouter.MockSlackAPI,
+         ip: {127, 0, 0, 1},
+         port: 0,
+         startup_log: false,
+         thousand_island_options: [num_acceptors: 2]},
         id: {__MODULE__, :mock_slack}
       )
 

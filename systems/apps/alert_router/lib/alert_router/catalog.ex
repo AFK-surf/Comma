@@ -137,6 +137,28 @@ defmodule AlertRouter.Catalog do
       ],
       runbook: @salix_agent_runtime_runbook
     },
+    ["gcp_monitoring", "comma_alerting", "llm_model_not_found"] => %{
+      source: "gcp_monitoring",
+      source_accounts: [:staging, :production],
+      environments: ~w(staging production),
+      priority: "P2",
+      team: "comma",
+      service: "salix_agent",
+      family: "availability",
+      summary: "供应商不再提供某个目录模型",
+      impact: "用这个模型的成员每次调用都失败，重试和成员自己都修不了，要运维改模型目录或换平台模型。",
+      firing_latest: "供应商对产品目录里的一个模型回答了“模型不存在”（404 或 model_not_found）。",
+      evidence_values: %{
+        "threshold" => ">= 1 次 llm_model_not_found",
+        "duration" => "达到事件门槛",
+        "sample_count" => "按 model、provider、funding 分开；有备用线路接手也计入；成员自定义模型和自带 endpoint 的 key 不计入"
+      },
+      first_checks: [
+        "在 Logs 里按 llm_model_not_found 看 model、provider、funding",
+        "在 llm_call_events_v2 按 model、http_status=404 看从哪天开始、还有没有成功调用；下线了就改 model_catalog.json 或换平台模型"
+      ],
+      runbook: @salix_agent_runtime_runbook
+    },
     ["gcp_monitoring", "comma_alerting", "station_task_stalled"] => %{
       source: "gcp_monitoring",
       source_accounts: [:staging, :production],

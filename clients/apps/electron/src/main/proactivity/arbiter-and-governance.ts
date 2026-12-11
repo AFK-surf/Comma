@@ -11,24 +11,18 @@ export type ArbiterVerdict = "show" | "suppressed";
 
 /**
  * `ActiveProposalArbiter`: explicit surfaces (AirDrop, a Settings preview, an active Computer Use run) outrank lane F,
- * which outranks the Notch's R and T proposals. F reads the explicit flag before it shows, so it never shows first and
- * apologizes after; when only a Notch proposal is up, F shows and asks Main to fold the Notch.
+ * which outranks lanes R and T's proposal rows. F reads the explicit flag before it shows, so it never shows first and
+ * apologizes after. An R or T row asks first too: it shows only while neither an explicit surface nor an F card is up,
+ * and it is taken down (synchronously, well inside REQ-GOV-01's 250 ms) the moment one of them comes.
  */
 export class ActiveProposalArbiter {
   readonly #explicit = new Set<string>();
-  #notchProposalVisible = false;
+  #proposalFloatVisible = false;
   #fileCardVisible = false;
-  readonly #collapseNotch: () => void;
   readonly #hideFileCard: () => void;
+  readonly #proposalFloatPreempted = new Set<() => void>();
 
-  constructor({
-    collapseNotch,
-    hideFileCard,
-  }: {
-    collapseNotch: () => void;
-    hideFileCard: () => void;
-  }) {
-    this.#collapseNotch = collapseNotch;
+  constructor({ hideFileCard }: { hideFileCard: () => void }) {
     this.#hideFileCard = hideFileCard;
   }
 
@@ -48,17 +42,40 @@ export class ActiveProposalArbiter {
         this.#fileCardVisible = false;
         this.#hideFileCard();
       }
+      this.#preemptProposalFloat();
     } else this.#explicit.delete(surface);
   }
 
-  setNotchProposalVisible(visible: boolean) {
-    this.#notchProposalVisible = visible;
+  get proposalFloatVisible() {
+    return this.#proposalFloatVisible;
+  }
+
+  setProposalFloatVisible(visible: boolean) {
+    this.#proposalFloatVisible = visible;
+  }
+
+  /** Lane R or T asks to show its rows; on `show` the caller shows them now. */
+  requestProposalFloat(): ArbiterVerdict {
+    if (this.#explicit.size > 0 || this.#fileCardVisible) return "suppressed";
+    return "show";
+  }
+
+  /** Called, synchronously, when the R/T rows must go (an F card or an explicit surface came). */
+  onProposalFloatPreempted(listener: () => void) {
+    this.#proposalFloatPreempted.add(listener);
+    return () => void this.#proposalFloatPreempted.delete(listener);
+  }
+
+  #preemptProposalFloat() {
+    if (!this.#proposalFloatVisible) return;
+    this.#proposalFloatVisible = false;
+    for (const listener of this.#proposalFloatPreempted) listener();
   }
 
   /** Lane F asks to show; on `show` the caller shows the card now. */
   requestFileCard(): ArbiterVerdict {
     if (this.#explicit.size > 0) return "suppressed";
-    if (this.#notchProposalVisible) this.#collapseNotch();
+    this.#preemptProposalFloat();
     this.#fileCardVisible = true;
     return "show";
   }
@@ -83,6 +100,8 @@ export interface DismissKey {
   appBundleId: string;
   peerHash: string;
   canonicalPath: string;
+  /** The window the card stood beside: a file taken there stays quiet in that window only. */
+  windowId?: number;
 }
 
 export interface MutedApp {
@@ -91,10 +110,26 @@ export interface MutedApp {
   mutedUntilMs: number;
 }
 
-/** The local calendar day of `ms`, which the daily budgets reset on. */
+const twoDigits = (n: number) => String(n).padStart(2, "0");
+
+/** The local calendar day of `ms`, which the daily budgets reset on: `YYYY-MM-DD`. */
 function dayOf(ms: number) {
   const date = new Date(ms);
-  return `${date.getFullYear()}-${date.getMonth()}-${date.getDate()}`;
+  return `${date.getFullYear()}-${twoDigits(date.getMonth() + 1)}-${twoDigits(date.getDate())}`;
+}
+
+/**
+ * The calendar day a saved state was written on. Version 1 wrote it with a zero-based month and no padding
+ * (`2026-11-11` for 11 December 2026); version 2 writes `YYYY-MM-DD`. Null when a version 1 day is no date.
+ */
+function savedDay(state: PersistedGovernance): string | null {
+  if (state.version === 2) return state.day;
+  const parts = /^(\d{4})-(\d{1,2})-(\d{1,2})$/.exec(state.day);
+  if (!parts) return null;
+  const month = Number(parts[2]) + 1;
+  const date = Number(parts[3]);
+  if (month > 12 || date < 1 || date > 31) return null;
+  return `${parts[1]}-${twoDigits(month)}-${twoDigits(date)}`;
 }
 
 /**
@@ -102,7 +137,8 @@ function dayOf(ms: number) {
  * Written to a small local state file so a restart does not reset the daily budgets or a 7-day mute.
  */
 export interface PersistedGovernance {
-  version: 1;
+  /** 1: `day` has a zero-based month (written before the day key was fixed); 2: `day` is `YYYY-MM-DD`. */
+  version: 1 | 2;
   day: string;
   shownToday: number;
   t1Today: number;
@@ -113,7 +149,7 @@ export function isPersistedGovernance(value: unknown): value is PersistedGoverna
   const v = value as Partial<PersistedGovernance> | null;
   return (
     !!v &&
-    v.version === 1 &&
+    (v.version === 1 || v.version === 2) &&
     typeof v.day === "string" &&
     Number.isInteger(v.shownToday) &&
     Number.isInteger(v.t1Today) &&
@@ -151,7 +187,7 @@ export class ProactivityGovernance {
   /** Takes back the counters and mutes saved before a restart; a saved day that is over counts nothing. */
   restore(state: PersistedGovernance) {
     const now = this.#clock.now();
-    if (state.day === dayOf(now)) {
+    if (savedDay(state) === dayOf(now)) {
       this.#shownToday = Math.max(this.#shownToday, state.shownToday);
       this.#t1Today = Math.max(this.#t1Today, state.t1Today);
     }
@@ -167,7 +203,7 @@ export class ProactivityGovernance {
   persisted(): PersistedGovernance {
     this.#rollDay();
     return {
-      version: 1,
+      version: 2,
       day: this.#day,
       shownToday: this.#shownToday,
       t1Today: this.#t1Today,
@@ -232,8 +268,15 @@ export class ProactivityGovernance {
     return null;
   }
 
+  /** Dismissed in this conversation, or taken in this window. */
   isDismissed(key: DismissKey) {
-    const digest = dismissKeyDigest(key);
+    return (
+      this.#quiet(dismissKeyDigest(key)) ||
+      (key.windowId !== undefined && this.#quiet(takenKeyDigest(key, key.windowId)))
+    );
+  }
+
+  #quiet(digest: string) {
     const until = this.#dismissals.get(digest);
     if (until === undefined) return false;
     if (until > this.#clock.now()) return true;
@@ -261,8 +304,18 @@ export class ProactivityGovernance {
     return true;
   }
 
-  recordAccepted(appBundleId: string) {
-    this.#rejections.delete(appBundleId);
+  /**
+   * The person took the file: it is in that window's draft now, so offering it there again is noise. It stays quiet
+   * in that window (at most 24 h), not in the whole conversation: a new draft has the same title until it gets a
+   * subject. The app is not cooled down and its rejection count starts again.
+   */
+  recordAccepted(key: DismissKey) {
+    this.#rejections.delete(key.appBundleId);
+    if (key.windowId !== undefined)
+      this.#dismissals.set(
+        takenKeyDigest(key, key.windowId),
+        this.#clock.now() + DISMISS_TTL_MS
+      );
   }
 
   /**
@@ -319,6 +372,20 @@ function dismissKeyDigest(key: DismissKey) {
     .digest("base64url");
 }
 
+function takenKeyDigest(key: DismissKey, windowId: number) {
+  return createHash("sha256")
+    .update(
+      JSON.stringify([
+        "taken",
+        key.authEpoch,
+        key.appBundleId,
+        windowId,
+        key.canonicalPath,
+      ])
+    )
+    .digest("base64url");
+}
+
 // -- Telemetry --------------------------------------------------------------------
 
 /**
@@ -346,6 +413,31 @@ export type OutcomeKind =
   | "withdrawn"
   | "abstained";
 
+/**
+ * Lane F's funnel, one counter per gate a settled text passes or stops at: no text, no file name, no path, only
+ * counts. `hard_refusal` and `non_file_target` stop before the engine (`fileSuggestionGate`); `no_evidence` is a
+ * moment the engine would not ask its ranker about, `no_evidence_lexical` one where a file's name still matched (the
+ * share that a wider admission would ask about). `abstained_other` holds the engine's remaining abstentions (a
+ * switch off, the context moved, a bulk paste).
+ */
+export const FUNNEL_STAGES = [
+  "hard_refusal",
+  "non_file_target",
+  "decided",
+  "no_evidence",
+  "no_evidence_lexical",
+  "no_candidates",
+  "t0_direct",
+  "t1_budget_cap",
+  "t1_sent",
+  "t1_shown",
+  "t1_abstained",
+  "t1_timeout",
+  "t1_no_answer",
+  "abstained_other",
+] as const;
+export type FunnelStage = (typeof FUNNEL_STAGES)[number];
+
 export interface TelemetryRecord {
   atMs: number;
   kind: "latency" | "outcome";
@@ -362,6 +454,7 @@ export interface TelemetryRecord {
 /** In-memory ring of at most `capacity` records: aggregate facts only, no text, file names or paths. */
 export class ProactivityTelemetry {
   readonly #records: TelemetryRecord[] = [];
+  readonly #funnel = new Map<FunnelStage, number>();
   readonly #capacity: number;
   readonly #clock: MainClock;
 
@@ -379,6 +472,18 @@ export class ProactivityTelemetry {
     details: Pick<TelemetryRecord, "reason" | "via" | "shadow"> = {}
   ) {
     this.#push({ atMs: this.#clock.now(), kind: "outcome", outcome, ...details });
+  }
+
+  /** Counts one settled text at `stage` of lane F's funnel. */
+  funnel(stage: FunnelStage) {
+    this.#funnel.set(stage, (this.#funnel.get(stage) ?? 0) + 1);
+  }
+
+  /** A copy of the funnel's counters, every stage present. */
+  funnelSnapshot(): Readonly<Record<FunnelStage, number>> {
+    return Object.fromEntries(
+      FUNNEL_STAGES.map((stage) => [stage, this.#funnel.get(stage) ?? 0])
+    ) as Record<FunnelStage, number>;
   }
 
   records(): readonly TelemetryRecord[] {

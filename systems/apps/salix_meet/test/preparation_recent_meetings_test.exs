@@ -13,7 +13,7 @@ defmodule SalixMeet.PreparationRecentMeetingsTest do
 
   setup do
     start_supervised!(SalixStore.S3.Fake)
-    Repo.query!("TRUNCATE meeting_group_projections")
+    Repo.query!("DELETE FROM meeting_group_projections")
     :ok = MeetingGroupProjections.mark_ready(%{"mode" => "test"})
     :ok = MeetingGroupProjectionReadiness.refresh()
 

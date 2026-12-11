@@ -1,0 +1,176 @@
+// This device's kept preferences across starts: what the core does not understand is kept as it was through any
+// other write, replaced only by a set of its own key; what it could not read at all, or a store not read whole, is
+// not written over in that run.
+
+import "comma_protocol"
+import "json"
+
+// Two starts on one device: the first with `kept` (and the store read whole or not), a write of another preference,
+// the second on what the first wrote.
+fn prefs_two_starts(kept : String, unread~ : Bool = false, set~ : Option[(String, String)] = None) -> (FakeHost, FakeHost) {
+  let a = FakeHost::new(test_host_info())
+  a.store.set(PREFS_KEY, kept)
+  if unread {
+    a.store.set(STORE_UNREAD_ENTRY, "1")
+  }
+  a.start()
+  match set {
+    Some((k, v)) => a.cmd(CoreCmd::Extra(ExtraCmd::SetPref(k, v)))
+    None => ()
+  }
+  a.cmd(CoreCmd::Extra(ExtraCmd::SetPref("fontSize", "large")))
+  let b = FakeHost::new(test_host_info())
+  match a.store.get(PREFS_KEY) {
+    Some(t) => b.store.set(PREFS_KEY, t)
+    None => ()
+  }
+  b.start()
+  (a, b)
+}
+
+// (the reviewer's two starts) Old: a row with a value not a string was skipped, and the next write of any preference
+// rebuilt the whole from the rows read: gone at the next start, read as none kept. New: kept, unreadable, start after
+// start.
+test "prefs: a row not understood outlives another preference's write and a restart" {
+  let (a, b) = prefs_two_starts("[[\"usageAnalyticsEnabled\",false],[\"future\",42]]")
+  debug_assert(a.core.device_pref_unreadable("usageAnalyticsEnabled") && a.core.device_pref("usageAnalyticsEnabled") is None, "unreadable, not none kept")
+  debug_assert(b.core.device_pref_unreadable("usageAnalyticsEnabled") && b.core.device_pref_unreadable("future"), "still unreadable after a restart")
+  debug_assert(b.core.device_pref("fontSize") == Some("large"), "the other write kept")
+}
+
+// For each way a preference cannot be known: through another preference's write and a restart, it is not taken for
+// none kept.
+test "prefs: no way to unreadable becomes none kept through another write and a restart" {
+  let cases : Array[(String, String, Bool)] = [
+    ("a value not a string", "[[\"k\",false]]", false),
+    ("a row naming no key", "[[1,\"true\"],[\"theme\",\"dark\"]]", false),
+    ("the whole unreadable", "{\"k\":\"true\"}", false),
+    ("the store not read whole", "[[\"k\",\"false\"]]", true),
+  ]
+  for c in cases {
+    let (name, kept, unread) = c
+    let (a, b) = prefs_two_starts(kept, unread~)
+    debug_assert(a.core.device_pref_unreadable("k"), name + ": unreadable at first")
+    // (read again: unreadable still, or what was kept as it was, never none)
+    debug_assert(b.core.device_pref_unreadable("k") || b.core.device_pref("k") == Some("false"), name + ": not none kept after a restart")
+  }
+  let (w, _) = prefs_two_starts("{\"k\":\"true\"}")
+  debug_assert(w.store.get(PREFS_KEY) == Some("{\"k\":\"true\"}"), "unreadable as a whole: not written over")
+  let (u, _) = prefs_two_starts("[[\"k\",\"false\"]]", unread=true)
+  debug_assert(u.store.get(PREFS_KEY) == Some("[[\"k\",\"false\"]]"), "the store not read whole: not written over")
+}
+
+// A set of the key itself replaces its row not understood: one row of it, the value set, known after a restart.
+test "prefs: setting a key replaces its row not understood, leaving one" {
+  let (a, b) = prefs_two_starts("[[\"k\",false],[\"future\",42]]", set=Some(("k", "true")))
+  debug_assert(!a.core.device_pref_unreadable("k") && a.core.device_pref("k") == Some("true"), "known once set")
+  let kept = a.store.get(PREFS_KEY).unwrap_or("")
+  let rows = match comma_protocol::parse_body(kept.to_bytes()) {
+    Some(json::Json::Array(all)) => all
+    _ => []
+  }
+  let mut of_k = 0
+  for r in rows {
+    match r {
+      json::Json::Array(kv) => if kv.length() > 0 && (match kv[0] { json::Json::Str(x) => x == "k"; _ => false }) { of_k = of_k + 1 }
+      _ => ()
+    }
+  }
+  debug_assert(of_k == 1 && kept.contains("[\"future\",42]"), "one row of k, the other not understood kept: " + kept)
+  debug_assert(!b.core.device_pref_unreadable("k") && b.core.device_pref("k") == Some("true"), "after a restart: the value set")
+}
+
+// (on what the store holds alone, so it runs on the code before too) Old: another preference's write dropped the rows
+// not understood. New: they are written back as they were.
+test "prefs: another preference's write keeps the rows not understood in the store" {
+  let h = FakeHost::new(test_host_info())
+  h.store.set(PREFS_KEY, "[[\"usageAnalyticsEnabled\",false],[\"future\",42]]")
+  h.start()
+  h.cmd(CoreCmd::Extra(ExtraCmd::SetPref("fontSize", "large")))
+  let kept = h.store.get(PREFS_KEY).unwrap_or("")
+  debug_assert(kept.contains("[\"usageAnalyticsEnabled\",false]") && kept.contains("[\"future\",42]") && kept.contains("[\"fontSize\",\"large\"]"), "kept: " + kept)
+}
+
+// (the reviewer's) Old: a row naming no key left every key unknowable, the person's own choice too, start after start.
+// New: a key's string row is all there is of it (one row a key, one place writing them): the choice is known.
+test "prefs: an explicit choice remains known across a restart beside a row naming no key" {
+  let (a, b) = prefs_two_starts("[[1,42]]", set=Some(("usageAnalyticsEnabled", "false")))
+  debug_assert(!a.core.device_pref_unreadable("usageAnalyticsEnabled"), "known in the run")
+  debug_assert(b.core.device_pref("usageAnalyticsEnabled") == Some("false"), "kept")
+  debug_assert(!b.core.device_pref_unreadable("usageAnalyticsEnabled"), "known after a restart")
+  debug_assert(b.core.device_pref_unreadable("other"), "a key never set: still may be in the row naming no key")
+  debug_assert(a.store.get(PREFS_KEY).unwrap_or("").contains("[1,42]"), "the row naming no key kept as it was")
+}
+
+// (the reviewer's) Old: a preference set under the empty name took the rows naming no key with it. New: refused, nothing
+// changed.
+test "prefs: a preference with no name is refused, the rows naming no key untouched" {
+  let (a, b) = prefs_two_starts("[[1,42]]", set=Some(("", "x")))
+  debug_assert(a.store.get(PREFS_KEY).unwrap_or("").contains("[1,42]"), "the row naming no key kept")
+  debug_assert(a.core.device_pref("") is None, "nothing kept under no name")
+  debug_assert(b.core.device_pref_unreadable("usageAnalyticsEnabled"), "a key never set stays unknown")
+}
+
+// The one place writing the preferences writes one row for a key with a string value, whatever was kept and whatever is
+// set after; a key with only rows not understood keeps them all, as they were, till it is set.
+test "prefs: after any writes a key with a string value is one row" {
+  let h = FakeHost::new(test_host_info())
+  h.store.set(PREFS_KEY, "[[\"k\",\"true\"],[\"k\",false],[\"j\",7],[1,2],[\"theme\",\"dark\"],[\"future\",7],[\"future\",8]]")
+  h.start()
+  for kv in [("theme", "light"), ("j", "x"), ("fontSize", "large"), ("k", "false"), ("j", "y")] {
+    h.cmd(CoreCmd::Extra(ExtraCmd::SetPref(kv.0, kv.1)))
+    let rows = match comma_protocol::parse_body(h.store.get(PREFS_KEY).unwrap_or("").to_bytes()) {
+      Some(json::Json::Array(all)) => all
+      _ => []
+    }
+    let seen : Array[String] = []
+    for r in rows {
+      match r {
+        json::Json::Array(x) =>
+          if x.length() > 0 {
+            match x[0] {
+              json::Json::Str(name) =>
+                if name != "future" {
+                  debug_assert(!seen.contains(name), "one row of " + name + " after setting " + kv.0)
+                  seen.push(name)
+                }
+              _ => ()
+            }
+          }
+        _ => ()
+      }
+    }
+  }
+}
+
+// (the reviewer's) An automatic fill (the old app's settings' import) fills only a key surely not kept: beside a row
+// naming no key it may be the key's, so it is left; the person's own choice replaces. Two starts each.
+test "prefs: an automatic fill leaves a key that cannot be known; a choice sets it" {
+  let a = FakeHost::new(test_host_info())
+  a.store.set(PREFS_KEY, "[[1,42]]")
+  a.start()
+  debug_assert(!a.core.fill_pref_if_absent("usageAnalyticsEnabled", "true"), "not filled beside a row naming no key")
+  match a.core.prefs_text() {
+    Some(t) => a.store.set(PREFS_KEY, t)
+    None => ()
+  }
+  let b = FakeHost::new(test_host_info())
+  b.store.set(PREFS_KEY, a.store.get(PREFS_KEY).unwrap_or(""))
+  b.start()
+  debug_assert(b.core.device_pref_unreadable("usageAnalyticsEnabled") && b.core.device_pref("usageAnalyticsEnabled") is None, "after a restart: still unknown")
+  let (_, c) = prefs_two_starts("[[1,42]]", set=Some(("usageAnalyticsEnabled", "true")))
+  debug_assert(c.core.device_pref("usageAnalyticsEnabled") == Some("true") && !c.core.device_pref_unreadable("usageAnalyticsEnabled"), "chosen: on after a restart")
+  let n = FakeHost::new(test_host_info())
+  n.store.set(PREFS_KEY, "[[\"theme\",\"dark\"]]")
+  n.start()
+  debug_assert(n.core.fill_pref_if_absent("usageAnalyticsEnabled", "true") && !n.core.fill_pref_if_absent("theme", "light"), "surely absent: filled; read: never over it")
+}
+
+// (the reviewer's) A key with only rows not understood keeps them all through other writes and a restart: neither is
+// chosen over the other, and the key stays unknown.
+test "prefs: a key with only rows not understood keeps them all" {
+  let (a, b) = prefs_two_starts("[[\"future\",7],[\"future\",8]]")
+  let kept = a.store.get(PREFS_KEY).unwrap_or("")
+  debug_assert(kept.contains("[\"future\",7]") && kept.contains("[\"future\",8]"), "both kept: " + kept)
+  debug_assert(b.core.device_pref_unreadable("future"), "still unknown after a restart")
+}

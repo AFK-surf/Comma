@@ -38,6 +38,13 @@ enum Pending {
   Workspaces(Int)
   Bootstrap(Int)
   Messages(Int, String, Bool)
+  // A joined Task's conversation read again after it changed (conversationChannel.ts `pollDetail`).
+  Detail(Int, String, Int)
+  // A page that fills a gap between two ranges read (conversationChannel.ts `fillGaps`), of a detail round, the pages
+  // read so far.
+  GapPage(Int, String, Int, Int)
+  // A page before what is held (conversationChannel.ts `loadOlder`), of a round, the pages read so far, read before.
+  OlderPage(Int, String, Int, Int, Int64)
   // A page of a Task's history for its Activity (gen, conversation, the seq it read before), and the messages around
   // one message (gen, conversation, message) (chat.pion).
   ActivityPage(Int, String, Int64)
@@ -103,9 +110,21 @@ enum Timer {
   StationChatPoll(String, Int)
   // A held workspace's station events open again (station_list.pion): the workspace, its record.
   StationEvents(String, Int)
+  // A followed station's next pass (station_activity.pion): the station, the pass before it.
+  StationFollow(String, Int)
+  // The followed stations' rows written to the device.
+  StationRowsWrite
+  // A workspace's next ticket for its socket through Salix (station_relay.pion).
+  StationRelay(String)
   Reprobe(Int, Int)
   BootstrapRetry(Int)
-  ChatReconnect(String, Int)
+  // A chat's read waiting (read_loop.pion): its round.
+  ChatWait(String, Int)
+  // A chat's reply awaited 150 s (read_loop.pion `reply_wait`): its conversation.
+  ReplyWait(String)
+  // A closed conversation let go 30 s after its last view released it (SurfaceLeases.ts `releaseDelayMs`): its id and
+  // instance.
+  ChatRelease(String, Int)
   TasksReconnect(String, Int)
   CaptchaTimeout(Int)
   Live(LiveTimer)
@@ -123,6 +142,10 @@ enum Timer {
   GuestPowStep(Int, Int, comma_protocol::GuestPowChallenge, Int)
   // Subscription OAuth device-code poll (workspace_extra.pion): (extra_epoch, sign_in_gen, attempt_id).
   SignInPoll(Int, Int, String)
+  // A Requests page read again after a failed or provisioning read (task_requests.pion): (lease_gen, page, its read).
+  RequestsRetry(Int, String, Int)
+  // A Requests page no view watches any more stops (task_requests.pion): (lease_gen, page).
+  RequestsEvict(Int, String)
   // Chat credit warning periodic poll (`useCreditWarning.ts`, 60s): (lease_gen, workspace_id).
   CreditWarningPoll(Int, String)
   // A followed Worker's stream (worker_steps.pion): its reconnect (follow), its connection's end (follow, stream), the
@@ -217,6 +240,75 @@ pub struct ChatState {
   // leaves it be.
   mut context : Array[comma_protocol::SalixMessage]
   mut context_req : Int
+  // The conversation's kind as the server said it ("user_chat", "agent_task"; "" not said yet), and whether its
+  // canonical transcript was read once (conversationChannel.ts `hasObservedCanonicalSnapshot`): the first is history,
+  // what later ones add arrived.
+  mut kind : String
+  mut canonical : Bool
+  // Its read (read_loop.pion, conversationChannel.ts `connect`): the phase it is in and the one thing the phase owns
+  // (`detail_req` reading, `stream_id` following, `wait_timer` waiting; -1 none); how it is followed is
+  // `Core::read_mode`. Its round (`detail_round`): closing it or its session ends it, so nothing of a round before
+  // lands. The detail's etag (a Task's), the Tasks' list version its stream said last; a detail to be read
+  // (`taskDetailRefreshNeeded`), a refresh and a restart that came during a round (`refreshAfter`, `restartAfter`);
+  // the one refusal let pass (`refusedOnce`); the wait after a network failure (`lastBackoffMs`, 0 none); live (a
+  // frame or an answer taken since it opened); what its sync says ("" fine, "suspect-empty", "stale": `syncWarning`).
+  mut phase : ReadPhase
+  mut detail_req : Int
+  mut wait_timer : Int
+  mut detail_round : Int
+  mut etag : String
+  mut list_version : String
+  mut refresh_needed : Bool
+  mut refresh_after : Bool
+  mut restart_after : Bool
+  mut refused_once : Bool
+  mut backoff_ms : Int64
+  mut live : Bool
+  // The read's connection as conversationChannel.ts says it (`connection`, :110-115): idle, connecting, live,
+  // reconnecting, paused (`Core::chat_connection`).
+  mut connection : String
+  mut sync_warning : String
+  // What the conversation shows of its Task's participants and run (`TaskShown`, read_loop.pion), its instance (one
+  // more each time it is made anew after it was let go), the release that lets it go 30 s after it was closed (-1
+  // none), and the conversation's revision its detail said last (a command's older answer is not taken).
+  mut shown : TaskShown
+  mut instance : Int
+  mut release_timer : Int
+  mut conv_updated : Double
+  // What the conversation says of itself (its status, its activity's) and the reply it waits on: the send taken that
+  // nothing answered yet (`locallyAwaitedClientRequestId`, "" none) and since when (0), and since when a reply has been
+  // awaited (`awaitingSince`, 0 none).
+  mut conv_status : String
+  mut activity_status : String
+  mut awaited_crid : String
+  mut awaited_since : Int64
+  mut awaiting_since : Int64
+  // The one wake at the 150 s a reply is awaited (`localReplyTimer`, -1 none): what the chat shows turns to timed out.
+  mut reply_timer : Int
+  mut reply_due : Int64
+  // The seq ranges read (`coverage.pion`, conversationChannel.ts `coverage`): what is new is read after the newest's
+  // end. A gap below it is filled by its own chain (`fillingGaps`), older pages by another (`loadingOlder`), each one
+  // request at a time of the round (-1 none), neither raising a notice; where the server's history begins
+  // (`historyHead`).
+  mut coverage : Array[(Int64, Int64)]
+  mut filling : Bool
+  mut gap_req : Int
+  mut older_req : Int
+  mut history_head : Option[Int64]
+}
+
+///|
+/// A system notification for a message the Router sent, as it arrives (`clients/packages/core/src/chat/index.ts`
+/// `ChatNotice`, `chatAppended`): the conversation it is in, whether that is Home's chat (else a Task), the Task's title
+/// ("" none), the message and its words (`comma_protocol::notice_preview`).
+pub struct ChatNotice {
+  pub workspace_id : String
+  pub group_id : String
+  pub conversation_id : String
+  pub home : Bool
+  pub title : String
+  pub message_id : String
+  pub preview : String
 }
 
 pub enum BootstrapStatus {
@@ -295,6 +387,8 @@ pub struct Core {
   mut drain_attempted : Array[String]
   mut drain_queue : Array[String]
   mut started : Bool
+  // How many sends a person made (`sends_made`).
+  mut sends_made_count : Int
   pending : Map[Int, Pending]
   vault_pending : Map[Int, VaultPending]
   timers : Map[Int, Timer]
@@ -302,10 +396,29 @@ pub struct Core {
   timeouts : Map[Int, Int]
   // Account data.
   mut profile : Option[comma_protocol::UserProfile]
+  // A write of the profile out; the ones asked after it, in order (`profile_write`).
+  mut profile_writing : Bool
+  profile_writes : Array[(ExtraReq, () -> Bool)]
+  // The language last chosen while its saves are out, and how many are (`profile_locale_choice`).
+  mut locale_choice : Option[String]
+  mut locale_saves : Int
   mut workspaces : Array[comma_protocol::Workspace]
   mut workspaces_error : Option[String]
+  // The lease generation the workspace list was last answered under (-1 none: `workspaces_answered`).
+  mut workspaces_answered : Int
   mut current_workspace : Option[String]
   mut bootstrap : BootstrapStatus
+  // Whether the store's cold read at start read it all (`STORE_UNREAD_ENTRY` says it did not); the batches whose answer
+  // is wanted (`keep_batch`): the last id given, and each one's answer till it is taken (None: not answered yet).
+  mut store_whole : Bool
+  mut keep_last : Int
+  batch_kept : Map[Int, Option[Bool]]
+  // (batches asked between steps, sent at the start of the next: a step begins with no effects of its own; whether a
+  // step is under way, when one asked goes out with it)
+  keep_waiting : Array[Effect]
+  mut stepping : Bool
+  // The settings import's batch, till its answer is taken (legacy_settings.pion).
+  mut legacy_keep : Option[Int]
   mut account_key : String
   // The open Account instance's number: it moves on each time the account state is closed (`forget_account_state`),
   // never with the lease alone.
@@ -313,6 +426,9 @@ pub struct Core {
   chats : Map[String, ChatState]
   // Stream id -> conversation id.
   chat_streams : Map[Int, String]
+  // The run each Task's conversation last confirmed, by group and conversation, newest last, 64 at most
+  // (conversationChannel.ts `rememberedTaskRuns`): what a conversation made anew shows at once.
+  mut run_memory : Array[(String, comma_protocol::TaskRunInfo)]
   tasks : TasksState
   mut task_filter : Option[comma_protocol::TaskBucket]
   mut settings : Settings
@@ -344,6 +460,9 @@ pub struct Core {
   mut ver_mini : Int
   // Settings' areas and People (workspace_extra.pion).
   mut extra : ExtraState
+  // Settings › Requests' state and its reads, by page (task_requests.pion): kept across a workspace switch, as
+  // task-requests.ts keeps its pages; another account starts it over.
+  mut treq : TaskRequests
   // Settings › Devices (settings_devices.pion).
   mut sdev : SettingsDevicesState
   // Follow-up suggestions (suggestions.pion), Home's Routines (recommendations.pion), the devices a new Task can run
@@ -389,6 +508,10 @@ pub struct Core {
   voice_call : VoiceCallState
   // Desktop host-only RPCs & local_file sends (local_station.pion).
   host_rpc : HostRpcState
+  // The `client_request_id`s this device's sends went under since the core started (Core::send_id), each with its
+  // place in the order they were sent (1 the first): what tells a turn sent here from the same turn read back or synced,
+  // and one sent before a view opened from one sent since (Core::sent_order, Core::newest_sent_order).
+  sent_ids : Map[String, Int]
   // Latest device coordinates reported by the host when Share location is enabled (P1-267).
   mut client_location : Option[comma_protocol::ClientLocation]
 }
@@ -466,19 +589,32 @@ pub fn Core::new(info : HostInfo) -> Core {
     drain_attempted: [],
     drain_queue: [],
     started: false,
+    sends_made_count: 0,
     pending: Map::new(),
     vault_pending: Map::new(),
     timers: Map::new(),
     timeouts: Map::new(),
     profile: None,
+    profile_writing: false,
+    profile_writes: [],
+    locale_choice: None,
+    locale_saves: 0,
     workspaces: [],
     workspaces_error: None,
+    workspaces_answered: -1,
     current_workspace: None,
     bootstrap: BootstrapStatus::Preparing(false),
+    store_whole: false,
+    keep_last: 0,
+    batch_kept: Map::new(),
+    keep_waiting: [],
+    stepping: false,
+    legacy_keep: None,
     account_key: "",
     account_open: 0,
     chats: Map::new(),
     chat_streams: Map::new(),
+    run_memory: [],
     tasks: new_tasks_state(),
     task_filter: None,
     settings: default_settings(),
@@ -500,6 +636,7 @@ pub fn Core::new(info : HostInfo) -> Core {
     mini: new_mini_apps(),
     ver_mini: 0,
     extra: new_extra_state(),
+    treq: new_task_requests(),
     sdev: new_settings_devices(),
     sug: new_sug_state(),
     rec: new_rec_state(),
@@ -527,6 +664,7 @@ pub fn Core::new(info : HostInfo) -> Core {
     meeting: new_meeting_lane(),
     voice_call: new_voice_call_state(info.client_kind == comma_protocol::ClientKind::Electron),
     host_rpc: new_host_rpc_state(),
+    sent_ids: Map::new(),
     client_location: None,
   }
   core.snapshot = comma_protocol::SessionSnapshot::{ ..core.snapshot, authority_instance_id: core.random_id("auth") }
@@ -568,6 +706,30 @@ fn hex64(v : Int64) -> String {
 
 fn Core::random_id(self : Core, prefix : String) -> String {
   prefix + "_" + hex64(self.next_random()) + hex64(self.next_random()).slice(0, 8)
+}
+
+// A send's `client_request_id`, kept as one this device sent, next in the order of its sends.
+fn Core::send_id(self : Core) -> String {
+  let crid = self.random_id("cr")
+  self.sent_ids.set(crid, self.sent_ids.length() + 1)
+  crid
+}
+
+///|
+/// Where a message's `client_request_id` is in the order of this device's sends since the core started (1 the first);
+/// 0 where no send of this device went under it.
+pub fn Core::sent_order(self : Core, crid : String) -> Int {
+  match self.sent_ids.get(crid) {
+    Some(n) => n
+    None => 0
+  }
+}
+
+///|
+/// The order of this device's newest send since the core started (Core::sent_order): how many it made, every way a
+/// message goes from here (not only those Core::sends_made counts as taken into the queue); 0 for none.
+pub fn Core::newest_sent_order(self : Core) -> Int {
+  self.sent_ids.length()
 }
 
 fn Core::emit(self : Core, e : Effect) -> Unit {
@@ -663,8 +825,8 @@ fn Core::auth_request(
 }
 
 // A product request under the current lease (`Api.#send`); None when no lease is open.
-fn Core::api_request(self : Core, method : String, path : String, body : Option[json::Json], p : Pending) -> Option[Int] {
-  self.api_request_within(method, path, body, p, comma_protocol::REQUEST_TIMEOUT_MS)
+fn Core::api_request(self : Core, method : String, path : String, body : Option[json::Json], p : Pending, headers~ : Array[(String, String)] = []) -> Option[Int] {
+  self.api_request_within(method, path, body, p, comma_protocol::REQUEST_TIMEOUT_MS, extra=headers)
 }
 
 // A product request given up after `timeout` ms.
@@ -675,12 +837,16 @@ fn Core::api_request_within(
   body : Option[json::Json],
   p : Pending,
   timeout : Int64,
+  extra~ : Array[(String, String)] = [],
 ) -> Option[Int] {
   match self.lease() {
     None => None
     Some(lease) => {
       let id = self.fresh_id()
       let headers = self.base_headers()
+      for x in extra {
+        headers.push(x)
+      }
       if path.starts_with(comma_protocol::AUTH_PATH_PREFIX) && !self.is_web_cookie() {
         headers.push((comma_protocol::SESSION_TRANSPORT_HEADER, comma_protocol::SESSION_TRANSPORT_BEARER))
       }
@@ -743,6 +909,11 @@ fn Core::lease_gen(self : Core) -> Int {
 pub fn Core::step(self : Core, now : Int64, input : Input) -> Array[Effect] {
   self.now = now
   self.out = []
+  for e in self.keep_waiting {
+    self.out.push(e)
+  }
+  self.keep_waiting.clear()
+  self.stepping = true
   match input {
     Input::Start(entries) => self.on_start(entries)
     Input::Cmd(cmd) => self.on_cmd(cmd)
@@ -760,11 +931,26 @@ pub fn Core::step(self : Core, now : Int64, input : Input) -> Array[Effect] {
     Input::VoiceCallClosed(id, code, reason) => self.on_voice_call_closed(id, code, reason)
     Input::MeshOpened(id, r) => self.on_mesh_opened(id, r)
     Input::MeshDone(id, r) => self.on_mesh_done(id, r)
+    // (an answer to a batch asked and not taken yet; any other is none of this core's)
+    Input::StoreKept(id, ok) =>
+      // (only a batch asked and not answered yet: an answer to none, or a second one, is left alone)
+      match self.batch_kept.get(id) {
+        Some(prev) => if prev.is_none() { self.batch_kept.set(id, Some(ok)) }
+        None => ()
+      }
+    Input::MeshHead(id, status, headers) => self.on_mesh_head(id, status, headers)
+    Input::MeshChunk(id, bytes) => self.on_mesh_chunk(id, bytes)
+    Input::MeshCarried(id, r) => self.on_mesh_carried(id, r)
+    Input::MeshCarryEnded(id) => self.on_mesh_carry_ended(id)
   }
+  self.legacy_settings_settle()
   // (the shown suggestions follow their conversation's tail and busy state, whatever moved it)
   self.observe_suggestions()
   // (the shown Task Feed follows the workspace's Tasks)
   self.observe_task_feed()
+  // (where the host stays on, the account's workspaces follow the stations hosting their unfinished Tasks)
+  self.keep_stations_linked()
+  self.stepping = false
   let out = self.out
   self.out = []
   out
@@ -792,6 +978,7 @@ fn Core::on_cmd(self : Core, cmd : CoreCmd) -> Unit {
     CoreCmd::OpenChat(group, conv) => self.open_chat(group, conv)
     CoreCmd::CloseChat(conv) => self.close_chat(conv)
     CoreCmd::LoadOlder(conv) => self.load_older(conv)
+    CoreCmd::RefreshChat(conv) => self.read_wake(conv, ReadWake::WakeRefresh)
     CoreCmd::ReadTaskActivity(conv) => self.read_activity_history(conv)
     CoreCmd::MessageContext(conv, message) => self.read_message_context(conv, message)
     CoreCmd::SetComposer(conv, text) => self.set_composer(conv, text)
@@ -858,12 +1045,17 @@ fn Core::on_timer(self : Core, id : Int) -> Unit {
     }
     Timer::Reprobe(epoch, idx) => self.on_reprobe(epoch, idx)
     Timer::BootstrapRetry(gen) => if gen == self.lease_gen() { self.request_bootstrap() }
-    Timer::ChatReconnect(conv, inc) => self.on_chat_reconnect(conv, inc)
+    Timer::ChatWait(conv, round) => self.on_chat_wait(conv, round, id)
+    Timer::ReplyWait(conv) => self.on_reply_wait(conv, id)
+    Timer::ChatRelease(conv, inst) => self.on_chat_release(conv, inst, id)
     Timer::TasksReconnect(group, retry) => self.on_tasks_reconnect(group, retry)
     Timer::CaptchaTimeout(epoch) => self.on_captcha_timeout(epoch)
     Timer::Live(t) => self.on_live_timer(t)
     Timer::StationChatPoll(conv, id) => self.poll_station_chat(conv, id)
     Timer::StationEvents(ws, id) => self.station_events_again(ws, id)
+    Timer::StationFollow(station, attempt) => self.station_follow_again(station, attempt)
+    Timer::StationRowsWrite => self.write_station_rows()
+    Timer::StationRelay(ws) => self.on_station_relay_timer(ws, id)
     Timer::Conn(t) => self.on_conn_timer(t)
     Timer::ImClaimRetry(gen, attempt) => self.on_im_claim_retry(gen, attempt)
     Timer::DraftFlush => self.flush_drafts()
@@ -872,6 +1064,8 @@ fn Core::on_timer(self : Core, id : Int) -> Unit {
     Timer::HistoryReconnect(gen, hgen) => self.on_history_reconnect(gen, hgen)
     Timer::GuestPowStep(epoch, round, pow, next_nonce) => self.on_guest_pow_step(epoch, round, pow, next_nonce)
     Timer::SignInPoll(epoch, gen, id) => self.on_sign_in_poll(epoch, gen, id)
+    Timer::RequestsRetry(gen, prefer, seq) => self.on_requests_retry(gen, prefer, seq)
+    Timer::RequestsEvict(gen, prefer) => self.on_requests_evict(gen, prefer)
     Timer::CreditWarningPoll(gen, ws) => self.on_credit_warning_poll(gen, ws)
     Timer::StepsReconnect(_) | Timer::StepsConnection(_, _) | Timer::StepHold(_) | Timer::StepsFeed(_) => self.on_steps_timer(t)
     Timer::DevicesPoll(gen, visit) => self.on_devices_poll(gen, visit)
@@ -925,7 +1119,10 @@ fn Core::on_http_result(self : Core, id : Int, r : HttpResult, timed_out : Bool)
     Pending::Profile(gen) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_profile(v) }, fn(_e : comma_protocol::ApiError) { () })
     Pending::Workspaces(gen) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_workspaces(v) }, fn(e : comma_protocol::ApiError) { self.on_workspaces_error(e) })
     Pending::Bootstrap(gen) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_bootstrap(v) }, fn(e : comma_protocol::ApiError) { self.on_bootstrap_error(e) })
+    Pending::Detail(gen, conv, round) => self.on_detail(gen, conv, round, id, r, timed_out)
+    Pending::GapPage(gen, conv, round, pages) => self.on_gap_page(gen, conv, round, id, pages, r, timed_out)
     Pending::Messages(gen, conv, older) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_messages(conv, older, v) }, fn(e : comma_protocol::ApiError) { self.on_messages_error(conv, older, e) })
+    Pending::OlderPage(gen, conv, round, pages, before) => self.on_older_page(gen, conv, round, id, pages, before, r, timed_out)
     Pending::ActivityPage(gen, conv, before) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_activity_page(conv, before, v) }, fn(_e : comma_protocol::ApiError) { self.activity_stopped(conv) })
     Pending::MessageContext(gen, conv, message) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_message_context(conv, id, message, v) }, fn(_e : comma_protocol::ApiError) { self.message_context_ended(conv, id) })
     Pending::SendMsg(gen, conv, crid) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_sent(conv, crid, v) }, fn(e : comma_protocol::ApiError) { self.on_send_error(conv, crid, e, send_refusal(r)) })
@@ -1231,8 +1428,12 @@ fn Core::on_start(self : Core, entries : Array[(String, String)]) -> Unit {
     return
   }
   self.started = true
+  // (whole from the cold read on, unless it says it did not read all; before it, not known: not whole)
+  self.store_whole = true
   for e in entries {
-    if e.0 == SETTINGS_KEY {
+    if e.0 == STORE_UNREAD_ENTRY {
+      self.store_whole = false
+    } else if e.0 == SETTINGS_KEY {
       self.settings = settings_from(e.1)
       self.ver_settings = self.ver_settings + 1
     } else if e.0.starts_with(comma_protocol::GUEST_IMPORT_MARKER_PREFIX) {
@@ -1241,8 +1442,70 @@ fn Core::on_start(self : Core, entries : Array[(String, String)]) -> Unit {
   }
   self.config = comma_protocol::config_with_api_override(self.info.channel, self.settings.dev_api)
   self.extra_start(entries)
+  self.legacy_settings_start(entries)
   self.stations_start(entries)
   self.meeting_start(entries)
   self.restore_cache(entries)
   self.start_session()
+}
+
+///|
+/// The start entry a host adds when the store's cold read did not read it all (never kept): what the core starts with
+/// is then not all the store keeps, and nothing may take what is missing for none (`Core::store_whole`).
+pub let STORE_UNREAD_ENTRY : String = "comma.store-unread"
+
+///|
+/// How many sends a person made so far, each the core took into its queue as pending (Electron's `accepted`: the core
+/// owns it from there). A host that hands a submission to the core (on its own thread, taken at once) reads it before
+/// and after: the core took this submission, or did not.
+pub fn Core::sends_made(self : Core) -> Int {
+  self.sends_made_count
+}
+
+fn Core::note_send_made(self : Core) -> Unit {
+  self.sends_made_count = self.sends_made_count + 1
+}
+
+///|
+/// Whether the core has started (its `Input::Start` taken): what the store kept is read from then on.
+pub fn Core::started(self : Core) -> Bool {
+  self.started
+}
+
+///|
+/// Whether the store's cold read at start read all it keeps: false till that read has come (`Input::Start`), and after
+/// it when it says it did not read all (`STORE_UNREAD_ENTRY`). The Android store does not tell a failed read from the
+/// end of its file yet (`comma_store/native/kv_android.c` `replay`: a `pread` error ends the replay as its end, and the
+/// open cuts the file there), so on Android a true here is no ground for deleting anything.
+pub fn Core::store_whole(self : Core) -> Bool {
+  self.store_whole
+}
+
+///|
+/// Writes `ops` as one batch whose own answer is wanted (`Effect::StoreKeep`): the id to take it by (`take_kept`).
+pub fn Core::keep_batch(self : Core, ops : Array[StoreOp]) -> Int {
+  self.keep_last = self.keep_last + 1
+  let id = self.keep_last
+  self.batch_kept.set(id, None)
+  // (in a step it goes out with it; asked between steps, with the next one, never into effects already taken)
+  let e = Effect::StoreKeep(id, ops.to_imm())
+  if self.stepping {
+    self.emit(e)
+  } else {
+    self.keep_waiting.push(e)
+  }
+  id
+}
+
+///|
+/// The answer to the batch `id` (`keep_batch`), taken once: Some(true) it was kept on the device, Some(false) not, None
+/// not answered yet (or no such batch, or taken already). Once taken it is forgotten.
+pub fn Core::take_kept(self : Core, id : Int) -> Option[Bool] {
+  match self.batch_kept.get(id) {
+    Some(Some(ok)) => {
+      self.batch_kept.remove(id)
+      Some(ok)
+    }
+    _ => None
+  }
 }

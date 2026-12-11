@@ -210,6 +210,7 @@ pub fn qc_live_should_handoff(buffered_bytes : Int, cap~ : Int = QC_LIVE_FALLBAC
 ///|
 /// Ticket admission resolution delivered from the render thread to the active Quick Chat mic worker.
 pub enum QcTicketSignal {
+  // nosem: javascript.lang.security.detect-insecure-websocket -- a comment naming the scheme, no connection
   // Connect to live WebSocket URL (wss://... or loopback ws://...).
   LiveUrl(String)
   // Ticket failed or unavailable: switch immediately to clip transcription fallback.
@@ -542,7 +543,31 @@ pub fn qc_ws_step(w : World, cmd : QcWsCmd, emit : (QcDictEv) -> Unit) -> Unit {
 pub fn qc_dict_step(w : World, cmd : QcDictCmd, emit : (QcDictEv) -> Unit) -> Unit {
   match cmd {
     QcDictCmd::Start(sid, gen, device, scripted, ctl, ticket_q, ws_out_q, ws_queued_bytes, ws_connected, ws_done, ws_dead, ws_intr) =>
-      qc_run_dictation(w, sid, gen, device, scripted, ctl, ticket_q, ws_out_q, ws_queued_bytes, ws_connected, ws_done, ws_dead, ws_intr, emit)
+      qc_run_dictation(qc_mic_io(w), sid, gen, device, scripted, ctl, ticket_q, ws_out_q, ws_queued_bytes, ws_connected, ws_done, ws_dead, ws_intr, emit)
+  }
+}
+
+///|
+/// The microphone as the dictation's worker uses it: the system's (`qc_mic_io`), or a test's that counts.
+pub struct QcMicIo {
+  // (device, rate, channels) -> a handle (>= 0), or -2 denied, another < 0 unavailable
+  open : (String, Int, Int) -> Int
+  rate : (Int) -> Int
+  channels : (Int) -> Int
+  // (handle, buffer, frames at most, wait ms) -> frames read, < 0 when the device is gone
+  read : (Int, Ptr, Int, Int) -> Int
+  close : (Int) -> Unit
+  sleep : (Int) -> Unit
+}
+
+pub fn qc_mic_io(w : World) -> QcMicIo {
+  QcMicIo::{
+    open: fn(device : String, rate : Int, channels : Int) { comma_audio_open(device.as_cstr(), rate, channels) },
+    rate: fn(h : Int) { comma_audio_rate(h) },
+    channels: fn(h : Int) { comma_audio_channels(h) },
+    read: fn(h : Int, buf : Ptr, frames : Int, wait_ms : Int) { comma_audio_read(h, buf, frames, wait_ms) },
+    close: fn(h : Int) { comma_audio_close(h) },
+    sleep: fn(ms : Int) { sleep_ms(w, ms) },
   }
 }
 
@@ -565,7 +590,7 @@ fn qc_trim_front_small(buf : Array[Byte], drop : Int) -> Unit {
 }
 
 fn qc_run_dictation(
-  w : World,
+  io : QcMicIo,
   sid : Int,
   gen : Int,
   device : String,
@@ -580,8 +605,20 @@ fn qc_run_dictation(
   ws_intr : comma_tls::Interrupt,
   emit : (QcDictEv) -> Unit,
 ) -> Unit {
-  let mut h = if scripted > 0 { -1 } else { comma_audio_open(device.as_cstr(), 16000, 1) }
-  let _ = device.length()
+  // (let go of before this worker took it: the interface's stop came first, so the device is never touched. A send's
+  // finish (2) ends as a finish with nothing heard, as the loop's end does with no samples; a cancel (3) only stops)
+  let early = ctl.load()
+  if early >= 2 {
+    ws_out_q.emit(QcWsOut::Abort)
+    ws_intr.fire()
+    if early == 2 {
+      emit(QcDictEv::ModeClips(sid, gen))
+      emit(QcDictEv::LiveDone(sid, gen))
+    }
+    emit(QcDictEv::Stopped(sid, gen))
+    return
+  }
+  let mut h = if scripted > 0 { -1 } else { (io.open)(device, 16000, 1) }
   if scripted <= 0 && h < 0 {
     if h == -2 {
       emit(QcDictEv::MicDenied(sid, gen))
@@ -591,8 +628,8 @@ fn qc_run_dictation(
     emit(QcDictEv::Stopped(sid, gen))
     return
   }
-  let cur_rate = if scripted > 0 { 48000 } else { comma_audio_rate(h) }
-  let cur_channels = if scripted > 0 { 2 } else { comma_audio_channels(h) }
+  let cur_rate = if scripted > 0 { 48000 } else { (io.rate)(h) }
+  let cur_channels = if scripted > 0 { 2 } else { (io.channels)(h) }
   let chunk_frames = if cur_rate >= 50 { cur_rate / 50 } else { 320 }
   let buf_cap = chunk_frames * 8
   let raw_buf = ptr_alloc((buf_cap * 2 + 16).to_int64())
@@ -691,18 +728,18 @@ fn qc_run_dictation(
     // Read audio frames from OS microphone or scripted test tone.
     let frames : Array[Double] = if scripted > 0 {
       if fed >= scripted {
-        sleep_ms(w, 15)
+        (io.sleep)(15)
         []
       } else {
         let n = if scripted - fed < chunk_frames { scripted - fed } else { chunk_frames }
         let f = scripted_frames(fed, n)
         fed = fed + n
-        sleep_ms(w, 10)
+        (io.sleep)(10)
         f
       }
     } else {
       let max_f = buf_cap / (if cur_channels > 0 { cur_channels } else { 1 })
-      let got = comma_audio_read(h, raw_buf, max_f, 40)
+      let got = (io.read)(h, raw_buf, max_f, 40)
       if got < 0 {
         break
       }
@@ -783,7 +820,7 @@ fn qc_run_dictation(
 
   // Step 1: ALWAYS stop and release the OS microphone hardware FIRST — never wait on a slow/blocked WebSocket!
   if h >= 0 {
-    comma_audio_close(h)
+    (io.close)(h)
     h = -1
   }
   ptr_free(raw_buf)
@@ -810,7 +847,7 @@ fn qc_run_dictation(
         if elapsed_ms >= QC_SEND_FINISH_DEADLINE_MS {
           break
         }
-        sleep_ms(w, 15)
+        (io.sleep)(15)
       }
       if ws_done.load() != 0 || ctl.load() == 3 {
         need_clip_handoff = false
@@ -1215,6 +1252,7 @@ pub fn QuickChatDictation::start(self : QuickChatDictation, sid : Int, existing_
     match ticket_opt {
       Some(ticket) => {
         let url = comma_protocol::dictation_socket_url(ticket)
+        // nosem: javascript.lang.security.detect-insecure-websocket -- the server builds this URL from its own origin (https gives wss://)
         if url.starts_with("ws://") || url.starts_with("wss://") {
           self.live_connects = self.live_connects + 1
           match self.ws_worker {

@@ -408,6 +408,11 @@ fn Core::answer_card(self : Core, conv : String, answer : comma_protocol::Questi
   } else {
     c.sends.push(PendingSend::{ client_request_id: crid, text, status: SendStatus::Sending, created_at: self.now, message_type: None })
   }
+  // (a reply is awaited unless skipping dismisses the card or it is decided outside the conversation:
+  // conversationChannel.ts:1273-1275)
+  if !card.dismiss_on_skip && !card.independent {
+    self.await_reply(c, crid)
+  }
   if self.conv_busy(conv, crid~) {
     self.enqueue_ordered_send(conv, crid, text)
   } else {

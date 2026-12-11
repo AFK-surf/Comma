@@ -214,6 +214,9 @@ defmodule BridgeForTeams.ContextLifecycleDeletionTest do
 
   test "a purge that returns after lease expiry rolls back and emits no completion evidence",
        ctx do
+    :ok = SystemsClock.manual()
+    on_exit(&SystemsClock.reset/0)
+
     previous_bounds =
       SystemsRuntime.get_env(:bridge_for_teams_core, :context_lifecycle_bounds, [])
 
@@ -231,7 +234,7 @@ defmodule BridgeForTeams.ContextLifecycleDeletionTest do
       :bridge_for_teams_core,
       :context_lifecycle_test_purger,
       fn :purge ->
-        SystemsRuntime.Proc.sleep(1_100)
+        SystemsClock.advance(1_100)
         {:ok, %{rows_deleted: 3, payloads_deleted: 2}}
       end
     )

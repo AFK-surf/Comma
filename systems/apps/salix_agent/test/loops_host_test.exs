@@ -60,23 +60,19 @@ defmodule SalixAgent.Loops.HostTest do
     assert failed["diagnostics"] =~ "missing"
   end
 
-  @tag :spinfoam
-  @tag skip:
-         if(File.exists?(SpinfoamFixture.binary()),
-           do: false,
-           else: "spinfoam binary unavailable"
-         )
-  @tag :spinfoam
-  @tag skip:
-         if(File.exists?(SpinfoamFixture.binary()),
-           do: false,
-           else: "spinfoam binary unavailable"
-         )
-  defp await(fun, retries \\ 1200) do
+  defp await(fun, retries \\ 1200), do: do_await(fun, retries, 5)
+
+  defp do_await(fun, retries, sleep_ms) do
     cond do
-      fun.() -> true
-      retries == 0 -> flunk("condition never held")
-      true -> SystemsRuntime.Proc.sleep(25) && await(fun, retries - 1)
+      fun.() ->
+        true
+
+      retries == 0 ->
+        flunk("condition never held")
+
+      true ->
+        SystemsRuntime.Proc.sleep(sleep_ms)
+        do_await(fun, retries - 1, min(sleep_ms * 2, 25))
     end
   end
 end

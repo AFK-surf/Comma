@@ -12,6 +12,7 @@ url = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "url-v0.1.3
 http1 = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "http1-v0.1.1", subdir = "packages/http1" }
 base64 = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "base64-v0.1.2", subdir = "packages/base64" }
 crypto = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "crypto-v0.8.1", subdir = "packages/crypto" }
+netaddr = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "netaddr-v0.1.2", subdir = "packages/netaddr" }
 comma_tls = { path = "../comma_tls" }
 comma_mesh = { path = "../comma_mesh" }
 

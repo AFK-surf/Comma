@@ -6,6 +6,7 @@ defmodule SalixAgent.VFSTest do
   backend.
   """
   use SystemsClock.Case, async: false
+  use SalixAgent.TestSupport.Settle
 
   alias SalixStore.{Blob, Agent, Keys, S3}
   alias SalixAgent.{AgentWorkspace, Fleet, InternalAgentRuntime, State, Tools, WorkspaceEvents}
@@ -204,6 +205,28 @@ defmodule SalixAgent.VFSTest do
       end
     end
 
+    test "a create-only write makes a missing file and leaves an existing one", %{agent: a} do
+      assert {:ok, _} =
+               SalixAgent.Workspace.write(a, "/PLAN.md", "template", if_none_match: true)
+
+      assert {:ok, "template"} = SalixAgent.Workspace.read(a, "/PLAN.md")
+
+      # The same create again (a retry whose answer was lost) is answered as before.
+      assert {:ok, _} =
+               SalixAgent.Workspace.write(a, "/PLAN.md", "template", if_none_match: true)
+
+      assert {:ok, _} = SalixAgent.Workspace.write(a, "/PLAN.md", "the agent's plan")
+
+      assert {:error, :destination_exists} =
+               SalixAgent.Workspace.write(a, "/PLAN.md", "new template", if_none_match: true)
+
+      # A late replay of the first create answers as before and writes nothing.
+      assert {:ok, _} =
+               SalixAgent.Workspace.write(a, "/PLAN.md", "template", if_none_match: true)
+
+      assert {:ok, "the agent's plan"} = SalixAgent.Workspace.read(a, "/PLAN.md")
+    end
+
     test "billing unavailable blocks mutating workspace writes while reads remain available", %{
       agent: a
     } do
@@ -381,7 +404,7 @@ defmodule SalixAgent.VFSTest do
 
       SalixAgent.Server.wake(a)
       {:parked, _owned} = SalixAgent.Server.info(a)
-      assert eventually(fn -> internal_sessions_settled?(a) end, 3000)
+      settle_until(fn -> internal_sessions_settled?(a) end)
 
       write_result = await_tool_terminal!(a, @session_main, "w1")
       read_result = await_tool_terminal!(a, @session_main, "r1")
@@ -389,13 +412,10 @@ defmodule SalixAgent.VFSTest do
       assert tool_result_value(write_result, "status") == "completed"
       assert tool_result_value(read_result, "status") == "completed"
 
-      assert eventually(
-               fn ->
-                 read_session!(a, @session_main).messages
-                 |> Enum.any?(&(&1[:role] == "assistant" and &1[:content] == "done"))
-               end,
-               3000
-             )
+      settle_until(fn ->
+        read_session!(a, @session_main).messages
+        |> Enum.any?(&(&1[:role] == "assistant" and &1[:content] == "done"))
+      end)
 
       # the file is in the manifest
       assert {:ok, "from tool"} = AgentWorkspace.read(a, "/out.txt")
@@ -424,33 +444,12 @@ defmodule SalixAgent.VFSTest do
     end
   end
 
-  defp eventually(fun, retries) do
-    cond do
-      fun.() -> true
-      retries == 0 -> false
-      true -> SystemsRuntime.Proc.sleep(10) && eventually(fun, retries - 1)
-    end
-  end
-
   # A zero-wait tool has two valid terminal encodings: a dependency that wins
   # the zero-time yield is committed directly to the transcript, while a live
   # dependency first publishes `running` and later commits an async result.
   # Observe both; the bounded wait is only for the latter path to settle.
-  defp await_tool_terminal!(agent_id, session_id, tool_call_id, retries \\ 3000)
-
-  defp await_tool_terminal!(_agent_id, _session_id, tool_call_id, 0) do
-    flunk("tool call #{tool_call_id} did not reach a terminal result")
-  end
-
-  defp await_tool_terminal!(agent_id, session_id, tool_call_id, retries) do
-    case terminal_tool_result(agent_id, session_id, tool_call_id) do
-      nil ->
-        SystemsRuntime.Proc.sleep(10)
-        await_tool_terminal!(agent_id, session_id, tool_call_id, retries - 1)
-
-      result ->
-        result
-    end
+  defp await_tool_terminal!(agent_id, session_id, tool_call_id) do
+    settle_until(fn -> terminal_tool_result(agent_id, session_id, tool_call_id) end)
   end
 
   defp terminal_tool_result(agent_id, session_id, tool_call_id) do

@@ -175,7 +175,6 @@ export const meetingTaskReceiptSchema = lazySchema(() =>
       .strip(),
   })
 );
-export type MeetingTaskReceipt = z.infer<typeof meetingTaskReceiptSchema>;
 
 type MeetingTaskCommand = { version: number } & (
   | { action: "recording" | "paused" | "dismiss" | "discard" }

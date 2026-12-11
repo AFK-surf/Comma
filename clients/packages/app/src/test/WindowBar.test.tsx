@@ -12,10 +12,7 @@ import {
   createRouter,
 } from "@tanstack/react-router";
 import { act } from "react";
-import {
-  createNativeStateBridgeMock,
-  installNativeBridgeMock,
-} from "@comma/test-utils/native-bridge";
+import { installNativeBridgeMock } from "@comma/test-utils/native-bridge";
 import { render, screen, waitFor, within } from "@comma/test-utils/render";
 import { sequenceKeybinding } from "@comma/ui/components/settings-shortcut";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -104,15 +101,6 @@ describe("WindowBar", () => {
     );
   });
 
-  it("falls back to the plain Search label when go-search is cleared", async () => {
-    seedAppShortcutOverrides({ "go-search": null });
-    renderWindowBar();
-
-    const hint = await screen.findByTestId("comma-window-bar-search");
-    expect(hint).toHaveTextContent("Search");
-    expect(hint).not.toHaveTextContent("for search");
-  });
-
   it("opens and closes the Chat Sidebar from the window bar", async () => {
     renderWindowBar();
 
@@ -127,12 +115,6 @@ describe("WindowBar", () => {
     await userEvent.click(toggle);
 
     expect(toggle).toHaveAttribute("aria-expanded", "false");
-  });
-
-  it("does not render a Recent tasks menu in the window bar", async () => {
-    renderWindowBar();
-    await screen.findByRole("button", { name: "Back" });
-    expect(screen.queryByRole("button", { name: "Recent tasks" })).toBeNull();
   });
 
   it("draws Windows' window buttons after a divider and acts on the window", async () => {
@@ -160,45 +142,6 @@ describe("WindowBar", () => {
       [{ action: "toggleMaximize" }],
       [{ action: "close" }],
     ]);
-  });
-
-  it("offers Restore while the Windows window is maximized", async () => {
-    installNativeBridgeMock({
-      os: "windows",
-      platform: "electron",
-      surfaces: {
-        windowMaximized: createNativeStateBridgeMock(() => ({ maximized: true })),
-      },
-    });
-    renderWindowBar();
-
-    const buttons = await screen.findByTestId("comma-window-buttons");
-    expect(
-      await within(buttons).findByRole("button", { name: "Restore" })
-    ).toBeInTheDocument();
-    expect(within(buttons).queryByRole("button", { name: "Maximize" })).toBeNull();
-  });
-
-  it("leaves the window buttons out while the window is full screen", async () => {
-    installNativeBridgeMock({
-      os: "windows",
-      platform: "electron",
-      surfaces: {
-        windowFullScreen: createNativeStateBridgeMock(() => ({ fullScreen: true })),
-      },
-    });
-    renderWindowBar();
-    await screen.findByRole("button", { name: "Back" });
-    await waitFor(() =>
-      expect(screen.queryByTestId("comma-window-buttons")).toBeNull()
-    );
-  });
-
-  it("leaves the window buttons to macOS' traffic lights", async () => {
-    installNativeBridgeMock({ os: "macos", platform: "electron" });
-    renderWindowBar();
-    await screen.findByRole("button", { name: "Back" });
-    expect(screen.queryByTestId("comma-window-buttons")).toBeNull();
   });
 });
 

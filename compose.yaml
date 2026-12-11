@@ -10,6 +10,7 @@ x-comma: &comma
     COMMA_SUBSYSTEMS: salix,comma_product
     COMMA_ENVIRONMENT: selfhost
     COMMA_PUBLIC_URL: ${COMMA_PUBLIC_URL:-http://localhost:8080}
+    COMMA_STATION_ORIGIN: ${COMMA_STATION_ORIGIN:-${COMMA_API_URL:-http://localhost:8081}}
     COMMA_REDIS_URL: redis://redis:6379/0
     SALIX_CONFIG_PATH: /config/config.json
     SALIX_SNOWFLAKE_WORKER_ID: "0"

@@ -566,34 +566,6 @@ defmodule BridgeForTeams.Salix.OutboxE2ETest do
     assert statuses() == ["done"]
   end
 
-  test "project VM default uses Salix platform Cloudflare provider without explicit provider" do
-    {:ok, _} =
-      SalixWeb.CloudVM.put_default_vm_config(%{
-        "default_provider" => "cloudflare",
-        "providers" => %{"cloudflare" => %{"enabled" => true}}
-      })
-
-    {:ok, org} = Orgs.create_org(%{"name" => "CloudVM", "slug" => "cloudvm"})
-    {:ok, project} = Projects.create_project(org.id, %{"name" => "P", "slug" => "p"})
-
-    drain_all()
-
-    router_agent = Enum.find(Agents.list_agents(project.id), &(&1.role == "router"))
-
-    assert {:ok, router} =
-             SalixAgent.Control.get(router_agent.salix_agent_id, org.salix_tenant_id)
-
-    assert SalixAgent.CloudVM.allowed?(router)
-
-    assert {:ok, %{"billing_owner" => %{"vm_profile_key" => "cf-standard-2"}}} =
-             Salix.Control.Groups.get(project.salix_group_id)
-
-    assert {:error, :not_found} =
-             SalixWeb.ComputeProviders.Cloudflare.get_record(project.salix_group_id)
-
-    assert statuses() == ["done"]
-  end
-
   test "station-bound worker creation reconciles its binding into Salix" do
     {:ok, org} = Orgs.create_org(%{"name" => "Acme", "slug" => "acme"})
     {:ok, project} = Projects.create_project(org.id, %{"name" => "P", "slug" => "p"})

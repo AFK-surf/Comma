@@ -736,7 +736,7 @@ public enum ProactivityPageOrigin {
 }
 
 /// What a window's `AXDocument` says, by kind: a local file's path; or, in a browser, its page's origin (for the
-/// person's exclusions) and, on the six anchor hosts, its URL (for lanes T and R). Nothing is read of the page itself.
+/// person's exclusions) and, on allowed anchor hosts, its URL (for lanes T and R). Nothing is read of the page itself.
 public enum ProactivityWindowDocument {
     public static func read(
         _ document: String?, isBrowser: Bool
@@ -748,36 +748,39 @@ public enum ProactivityWindowDocument {
     }
 }
 
-/// Lanes T and R's anchor (REQ-TR-01): the focused browser tab's whole URL, only on the six anchor hosts (Slack
-/// workspaces, GitHub, Linear, Notion, Google Docs and Drive), so two issues of one site are told apart where the
-/// page origin cannot. Read from the window's `AXDocument` like the origin, never from the page's text; never logged.
+/// Lanes T and R use the focused tab's URL to distinguish discussions on the same site (REQ-TR-01).
+/// Read only the window's `AXDocument`. Never read page text or log the URL.
 public enum ProactivityAnchorURL {
     public static let maxBytes = 2048
     static let exactHosts: Set<String> = [
         "github.com", "linear.app", "notion.so", "www.notion.so", "docs.google.com", "drive.google.com",
+        "mail.google.com", "outlook.office.com", "outlook.office365.com", "outlook.live.com",
     ]
 
-    /// The URL without its fragment when it is `https`, without user info or port, on an anchor host; nil otherwise.
+    /// Only Gmail uses the fragment to identify the thread. Main validates each provider's route.
     public static func normalize(_ raw: String) -> String? {
-        guard var components = URLComponents(string: raw.trimmingCharacters(in: .whitespacesAndNewlines)),
+        guard raw.utf8.count <= maxBytes else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard var components = URLComponents(string: trimmed),
               components.scheme?.lowercased() == "https",
               components.user == nil, components.password == nil, components.port == nil,
               let host = components.host?.lowercased(), isAnchorHost(host)
         else { return nil }
+        // Require a literal ASCII host even when Foundation decodes escapes or maps Unicode to ASCII.
+        let authority = trimmed.dropFirst("https://".count).prefix { !"/?#".contains($0) }
+        guard authority.allSatisfy(\.isASCII), authority.lowercased() == host else { return nil }
         components.scheme = "https"
         components.host = host
-        components.fragment = nil
+        if host != "mail.google.com" { components.fragment = nil }
         guard let url = components.string, url.utf8.count <= maxBytes else { return nil }
         return url
     }
 
     static func isAnchorHost(_ host: String) -> Bool {
         if exactHosts.contains(host) { return true }
-        // A Slack workspace: exactly one label before `slack.com`.
-        guard host.hasSuffix(".slack.com") else { return false }
-        let label = host.dropLast(".slack.com".count)
-        return !label.isEmpty && !label.contains(".")
-            && label.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-") }
+        // Keep the single workspace label in sync with SUITE_HOST and SLACK_HOST in anchor-trigger.ts.
+        let workspace = /[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.(?:slack\.com|feishu\.cn|larksuite\.com)/
+        return host.wholeMatch(of: workspace) != nil
     }
 
     /// Whether a focus with this veto may name its anchor. Lane F's value vetoes that say only "no composer here"

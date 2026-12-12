@@ -6,7 +6,7 @@
 
 ///|
 /// A step of an entry (TaskFeedMilestone): its words, when (epoch ms; 0 not said), its message ("" none).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct FeedMilestone {
   title : String
   at_ms : Int64
@@ -15,7 +15,7 @@ pub struct FeedMilestone {
 
 ///|
 /// A picture or video an entry shows (TaskFeedMedia): its attachment, kind, size where said (0 not), file name.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct FeedMedia {
   attachment_id : String
   mime_type : String
@@ -26,7 +26,7 @@ pub struct FeedMedia {
 
 ///|
 /// A file an entry names (TaskFeedFile).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct FeedFile {
   name : String
   mime_type : String
@@ -36,7 +36,7 @@ pub struct FeedFile {
 /// A Task Feed entry (TaskFeedEntry): `state` its status column; `review_version` 0 where it has none to accept;
 /// where it was asked from (`origin`, "" not said), whether its Task is a Loop and of what kind (`loop_kind`, "" not
 /// said) and when its Task last changed (`task_updated_ms`), as the filter reads an entry whose Task is not listed.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct FeedEntry {
   id : String
   conversation : String
@@ -63,7 +63,7 @@ pub struct FeedEntry {
 /// The feed as the core holds it (useTaskFeed.ts): its entries, whether more follow, read at all, being read, why the
 /// read failed ("" not), the next page under way or failed, the watermark (epoch ms; 0 none), and each entry's accept
 /// and reply by conversation (`sending`, `sent` or the server's code).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct TaskFeedData {
   entries : Array[FeedEntry]
   has_more : Bool

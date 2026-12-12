@@ -358,13 +358,9 @@ defmodule SalixIM.TaskPlacement do
 
   defp product_requester(attrs, user) when is_binary(user) and user != "" do
     principal = SalixAgent.Principal.encode!({:comma_user, user})
+    requester = %{"ifc_requester" => principal, "requester_origin" => "member_ui"}
 
-    Map.update(
-      attrs,
-      "source_refs",
-      %{"ifc_requester" => principal},
-      &Map.put(&1, "ifc_requester", principal)
-    )
+    Map.update(attrs, "source_refs", requester, &Map.merge(&1, requester))
   end
 
   defp product_requester(attrs, _user), do: attrs

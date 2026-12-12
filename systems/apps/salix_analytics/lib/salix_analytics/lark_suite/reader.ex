@@ -12,7 +12,7 @@ defmodule SalixAnalytics.LarkSuite.Reader do
   path. Values are bound as ClickHouse query parameters, never interpolated.
   """
 
-  alias SalixAnalytics.ClickHouseRead
+  alias SalixAnalytics.{ChatKeywordSearch, ClickHouseRead}
 
   @option_keys [
     :limit,
@@ -44,7 +44,7 @@ defmodule SalixAnalytics.LarkSuite.Reader do
          {:ok, rows} <-
            ClickHouseRead.run(
              &search_sql(&1, parsed, region),
-             binds(scope, parsed),
+             ChatKeywordSearch.binds(scope, parsed),
              query: "feishu_mirror_search"
            ),
          :ok <- validate_rows(rows, scope, parsed, region) do
@@ -85,7 +85,7 @@ defmodule SalixAnalytics.LarkSuite.Reader do
     cursor_ts_us = Keyword.get(opts, :cursor_ts_us)
     cursor_message_id = Keyword.get(opts, :cursor_message_id)
 
-    with {:ok, groups} <- pattern_groups(patterns),
+    with {:ok, groups} <- ChatKeywordSearch.pattern_groups(patterns),
          true <- Enum.all?(exclude_patterns, &(is_binary(&1) and &1 != "")),
          true <- Keyword.keyword?(opts) and length(keys) == length(Enum.uniq(keys)),
          true <- Enum.all?(keys, &(&1 in @option_keys)),
@@ -136,7 +136,7 @@ defmodule SalixAnalytics.LarkSuite.Reader do
       AND ({has_file:UInt8} = 0 OR file_count > 0)
       AND ({has_after:UInt8} = 0 OR create_time_us >= {after_us:UInt64})
       AND ({has_before:UInt8} = 0 OR create_time_us < {before_us:UInt64})
-      AND #{term_predicates(parsed.groups, length(parsed.exclude_patterns))}
+      AND #{ChatKeywordSearch.term_predicates(parsed.groups, length(parsed.exclude_patterns))}
       AND ({has_cursor:UInt8} = 0 OR
            (create_time_us, message_id) #{compare}
              ({cursor_ts_us:UInt64}, {cursor_message_id:String}))
@@ -145,83 +145,6 @@ defmodule SalixAnalytics.LarkSuite.Reader do
     FORMAT JSONEachRow
     """
   end
-
-  defp pattern_groups([]), do: {:ok, []}
-
-  defp pattern_groups(patterns) do
-    cond do
-      Enum.all?(patterns, &(is_binary(&1) and &1 != "")) ->
-        {:ok, [patterns]}
-
-      Enum.all?(patterns, fn group ->
-        is_list(group) and group != [] and Enum.all?(group, &(is_binary(&1) and &1 != ""))
-      end) ->
-        {:ok, patterns}
-
-      true ->
-        :error
-    end
-  end
-
-  defp term_predicates([], 0), do: "1 = 1"
-
-  defp term_predicates(groups, exclude_count) do
-    {include_sql, offset} =
-      case groups do
-        [] ->
-          {"1 = 1", 0}
-
-        groups ->
-          {parts, offset} =
-            Enum.map_reduce(groups, 0, fn terms, offset ->
-              group =
-                offset..(offset + length(terms) - 1)
-                |> Enum.map_join(" AND ", fn i ->
-                  "(text ILIKE {term_#{i}:String} OR content ILIKE {term_#{i}:String})"
-                end)
-
-              {"(#{group})", offset + length(terms)}
-            end)
-
-          {"(#{Enum.join(parts, " OR ")})", offset}
-      end
-
-    excludes =
-      if exclude_count == 0,
-        do: [],
-        else:
-          Enum.map(offset..(offset + exclude_count - 1), &"NOT text ILIKE {term_#{&1}:String}")
-
-    Enum.join([include_sql | excludes], " AND ")
-  end
-
-  defp binds(scope, parsed) do
-    terms = List.flatten(parsed.groups) ++ parsed.exclude_patterns
-
-    [
-      tenant_id: scope["tenant_id"],
-      app_id: scope["app_id"],
-      limit: parsed.limit + 1,
-      has_chat: flag(parsed.chat_id),
-      chat_id: parsed.chat_id || "",
-      has_thread: flag(parsed.thread_id),
-      thread_id: parsed.thread_id || "",
-      has_actor: flag(parsed.actor_id),
-      actor_id: parsed.actor_id || "",
-      has_file: if(parsed.has_file?, do: 1, else: 0),
-      has_after: flag(parsed.after_us),
-      after_us: parsed.after_us || 0,
-      has_before: flag(parsed.before_us),
-      before_us: parsed.before_us || 0,
-      has_cursor: flag(parsed.cursor_ts_us),
-      cursor_ts_us: parsed.cursor_ts_us || 0,
-      cursor_message_id: parsed.cursor_message_id || ""
-    ] ++
-      Enum.with_index(terms, fn pattern, index -> {String.to_atom("term_#{index}"), pattern} end)
-  end
-
-  defp flag(nil), do: 0
-  defp flag(_value), do: 1
 
   # A row outside the caller's scope is never returned, even if the server
   # produced one: the result fails as a whole rather than being filtered.
@@ -330,7 +253,7 @@ defmodule SalixAnalytics.LarkSuite.Reader do
       AND ({has_file:UInt8} = 0 OR file_count > 0)
       AND ({has_after:UInt8} = 0 OR create_time_us >= {after_us:UInt64})
       AND ({has_before:UInt8} = 0 OR create_time_us < {before_us:UInt64})
-      AND #{term_predicates(parsed.groups, length(parsed.exclude_patterns))}
+      AND #{ChatKeywordSearch.term_predicates(parsed.groups, length(parsed.exclude_patterns))}
       AND ({has_cursor:UInt8} = 0 OR
            (create_time_us, message_id) #{compare}
              ({cursor_ts_us:UInt64}, {cursor_message_id:String}))
@@ -344,7 +267,7 @@ defmodule SalixAnalytics.LarkSuite.Reader do
     [
       app_ids: array(app_ids),
       floors: "[" <> Enum.map_join(floors, ",", &Integer.to_string/1) <> "]"
-    ] ++ Keyword.delete(binds(%{"tenant_id" => tenant_id}, parsed), :app_id)
+    ] ++ Keyword.delete(ChatKeywordSearch.binds(%{"tenant_id" => tenant_id}, parsed), :app_id)
   end
 
   # As `validate_rows/4`: a row of another tenant or app, or older than its

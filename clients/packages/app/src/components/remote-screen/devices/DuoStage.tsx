@@ -40,9 +40,13 @@ import {
   type Object3D,
 } from "three";
 import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
-import { DUO_METAL_LIGHT, DUO_METAL_ROUGHNESS, duoStudioCanvas } from "./duoStudio";
+import {
+  DUO_BLACK_COLORS,
+  DUO_METAL_LIGHT,
+  DUO_METAL_ROUGHNESS,
+  duoStudioCanvas,
+} from "./duoStudio";
 import type { ScreenTurn } from "../screenDevice";
-import duoBlackUrl from "./iphone-duo-black.glb?url";
 import duoLightUrl from "./iphone-duo.glb?url";
 import {
   DUO_MODEL_AXES,
@@ -465,7 +469,7 @@ export default function DuoStage(props: DuoStageProps) {
 
     const loader = new GLTFLoader();
     loader.load(
-      finish === "black" ? duoBlackUrl : duoLightUrl,
+      duoLightUrl,
       (gltf) => {
         if (disposed) {
           disposeTree(gltf.scene);
@@ -475,12 +479,14 @@ export default function DuoStage(props: DuoStageProps) {
         const dark = new Map<Mesh, Material | Material[]>();
         gltf.scene.traverse((object) => {
           if (!(object instanceof Mesh)) return;
-          // Polished metal, whatever the file says: near mirror, and the light finish's silver champagne.
-          for (const material of [object.material].flat())
-            if (
-              material instanceof MeshStandardMaterial &&
-              material.name in DUO_METAL_ROUGHNESS
-            ) {
+          // Polished metal, whatever the file says: near mirror, and the finish's PBR colors.
+          for (const material of [object.material].flat()) {
+            if (!(material instanceof MeshStandardMaterial)) continue;
+            if (finish === "black" && material.name in DUO_BLACK_COLORS) {
+              const [r, g, b] = DUO_BLACK_COLORS[material.name]!;
+              material.color = new Color().setRGB(r, g, b);
+            }
+            if (material.name in DUO_METAL_ROUGHNESS) {
               material.metalness = 1;
               material.roughness = DUO_METAL_ROUGHNESS[material.name]!;
               if (finish === "light" && material.name !== "CameraPlate")
@@ -491,6 +497,7 @@ export default function DuoStage(props: DuoStageProps) {
                   SRGBColorSpace
                 );
             }
+          }
           for (const name of ["cover", "inner"] as const)
             if (SCREEN_MESHES[name].includes(object.name)) {
               screens[name].push(object);

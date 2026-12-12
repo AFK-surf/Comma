@@ -41,7 +41,7 @@ let recorder_settle_ms : Double = 200.0
 
 ///|
 /// Where a menu of the card opens: none open, below the card, above it.
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum RecorderMenu {
   Closed
   Below
@@ -51,7 +51,7 @@ pub enum RecorderMenu {
 ///|
 /// The window's frame for a card and what of it takes the pointer: rectangles in the window's points; none, the
 /// whole window.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct RecorderFrame {
   pub x : Double
   pub y : Double

@@ -46,6 +46,7 @@ defmodule SalixIM.ControlCommandTest do
                   "ok" => true,
                   "channel" => %{
                     "id" => params["channel"] || "C1",
+                    "is_channel" => true,
                     "is_member" => true,
                     "is_ext_shared" => false
                   }
@@ -129,6 +130,22 @@ defmodule SalixIM.ControlCommandTest do
       json(conn, %{
         "code" => 0,
         "data" => %{"chat_id" => chat_id, "external" => false, "chat_mode" => "p2p"}
+      })
+    end
+
+    def call(
+          %{method: "GET", request_path: "/open-apis/contact/v3/users/" <> open_id} = conn,
+          _opts
+        ) do
+      json(conn, %{
+        "code" => 0,
+        "data" => %{
+          "user" => %{
+            "open_id" => open_id,
+            "name" => "Lin",
+            "status" => %{"is_activated" => true, "is_frozen" => false}
+          }
+        }
       })
     end
 

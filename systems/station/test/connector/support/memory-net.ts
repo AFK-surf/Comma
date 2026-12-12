@@ -15,12 +15,20 @@ export type ServerEnd = {
 
 export function memoryNet() {
   const listeners = new Map<string, Queue.Queue<ServerEnd>>();
-  const listen = (host: string, port: number) =>
+  let nextPort = 10_000;
+  const allocatePort = () => {
+    const port = nextPort;
+    nextPort += 1;
+    return port;
+  };
+  const listen = (host: string) =>
     Effect.gen(function* () {
+      const port = allocatePort();
       const accepted = yield* Queue.unbounded<ServerEnd>();
       listeners.set(`${host}:${port}`, accepted);
-      return accepted;
+      return { accepted, port };
     });
+  const unusedPort = () => allocatePort();
   const layer = Layer.succeed(Net)({
     dial: (host, port) =>
       Effect.gen(function* () {
@@ -54,7 +62,7 @@ export function memoryNet() {
         return client;
       }),
   });
-  return { listen, layer };
+  return { listen, unusedPort, layer };
 }
 
 /** Lets every runnable fiber run until none is left. */

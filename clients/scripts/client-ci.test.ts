@@ -8,10 +8,8 @@ import {
   computerUseCiChanged,
   electronBuildChanged,
   electronCiChanged,
-  raycastCiChanged,
   synchCiChanged,
   validateClientGate,
-  storybookChanged,
   websiteChanged,
 } from "./client-ci-lib.mjs";
 
@@ -26,8 +24,6 @@ describe("client CI CLI", () => {
       computer_use: true,
       electron: true,
       synch: true,
-      raycast: true,
-      storybook: true,
       workflows: true,
       website: true,
     });
@@ -119,21 +115,6 @@ describe("client CI CLI", () => {
         "clients/packages/ui/src/button.tsx",
       ])
     ).toBe(true);
-  });
-
-  it("builds the Raycast extension only for its own files and the CI that runs it", () => {
-    for (const input of [
-      "clients/apps/raycast/src/ask-comma.ts",
-      "clients/apps/raycast/src/lib/ask.ts",
-      "clients/apps/raycast/package-lock.json",
-      "clients/scripts/client-ci-lib.mjs",
-      ".github/workflows/client-checks.yml",
-    ]) {
-      expect(raycastCiChanged([input])).toBe(true);
-    }
-    expect(raycastCiChanged(["clients/apps/raycast/README.md"])).toBe(false);
-    expect(raycastCiChanged(["clients/apps/electron/src/main.ts"])).toBe(false);
-    expect(raycastCiChanged(["pnpm-lock.yaml"])).toBe(false);
   });
 
   it("runs the Synchronicity smoke only for its pinned binary and client", () => {
@@ -327,7 +308,7 @@ describe("client CI CLI", () => {
     for (const input of [
       "clients/packages/core/src/timeline.ts",
       "clients/packages/core-kernel/src/store.ts",
-      "clients/packages/i18n/messages/en.json",
+      "clients/shared/i18n/messages/en.json",
       ".github/workflows/android-release.yml",
       ".github/scripts/android_signing.py",
       ".github/scripts/public_mirror.py",
@@ -356,7 +337,7 @@ describe("client CI CLI", () => {
     expect(validateClientGate(jobs)).toEqual([]);
   });
 
-  it("skips JS/Electron/Storybook/mobile checks for standalone Pion workspace changes", () => {
+  it("skips JS/Electron/mobile checks for standalone Pion workspace changes", () => {
     const pionInputs = [
       "clients/pion/pion.toml",
       "clients/pion/packages/comma_ui/src/button.pion",
@@ -366,14 +347,13 @@ describe("client CI CLI", () => {
     expect(clientCiChanged(pionInputs)).toBe(false);
     expect(electronCiChanged(pionInputs)).toBe(false);
     expect(clientBuildChanged(pionInputs)).toBe(false);
-    expect(storybookChanged(pionInputs)).toBe(false);
     expect(websiteChanged(pionInputs)).toBe(false);
     expect(androidCiChanged(pionInputs)).toBe(false);
     expect(appleCiChanged(pionInputs)).toBe(false);
   });
 
   it("builds the phone apps for message-only changes on main, not on a pull request", () => {
-    const messages = ["clients/packages/i18n/messages/en.json"];
+    const messages = ["clients/shared/i18n/messages/en.json"];
     expect(appleCiChanged(messages)).toBe(true);
     expect(androidCiChanged(messages)).toBe(true);
     expect(appleCiChanged(messages, { pullRequest: true })).toBe(false);
@@ -395,7 +375,7 @@ describe("client CI CLI", () => {
       expect(electronBuildChanged([path])).toBe(false);
     }
     expect(electronBuildChanged(["clients/packages/ui/src/button.tsx"])).toBe(true);
-    expect(electronBuildChanged(["clients/packages/i18n/messages/en.json"])).toBe(true);
+    expect(electronBuildChanged(["clients/shared/i18n/messages/en.json"])).toBe(true);
     expect(electronBuildChanged([".github/actions/station-native/action.yml"])).toBe(
       true
     );
@@ -437,31 +417,13 @@ describe("client CI CLI", () => {
     expect(websiteChanged(["clients/packages/core/src/tasks.ts"])).toBe(false);
     expect(websiteChanged(["clients/packages/ui/src/styles/theme.css"])).toBe(true);
     expect(websiteChanged(["clients/packages/analytics/src/index.ts"])).toBe(true);
-    expect(websiteChanged(["clients/packages/i18n/messages/zh-CN.json"])).toBe(true);
+    expect(websiteChanged(["clients/shared/i18n/messages/zh-CN.json"])).toBe(true);
     expect(websiteChanged(["clients/packages/i18n/src/index.ts"])).toBe(false);
     expect(websiteChanged(["clients/tsconfig.base.json"])).toBe(true);
     expect(websiteChanged(["pnpm-lock.yaml"])).toBe(true);
     expect(websiteChanged(["systems/apps/salix_agent/priv/model_catalog.json"])).toBe(
       true
     );
-  });
-
-  it("runs the Storybook jobs for the packages their stories read, not for an app", () => {
-    expect(storybookChanged(["clients/packages/ui/src/components/button.tsx"])).toBe(
-      true
-    );
-    expect(storybookChanged(["clients/packages/core/src/tasks.ts"])).toBe(true);
-    expect(storybookChanged(["pnpm-lock.yaml"])).toBe(true);
-    // packages/app's stylesheet scans the web app's sources for Tailwind classes.
-    expect(storybookChanged(["clients/apps/web/src/main.tsx"])).toBe(true);
-    expect(storybookChanged(["clients/apps/electron/src/main/index.ts"])).toBe(false);
-    expect(storybookChanged(["clients/apps/apple/iOS/Home/HomeView.swift"])).toBe(
-      false
-    );
-    expect(storybookChanged(["clients/packages/apple-core/Sources/x.swift"])).toBe(
-      false
-    );
-    expect(storybookChanged(["clients/packages/ui/README.md"])).toBe(false);
   });
 
   it("requires website checks while unrelated client jobs are skipped", () => {

@@ -44,18 +44,7 @@ defmodule BridgeForTeams.OwnerNotificationsTest do
   setup do
     start_supervised!(MockPostmark)
 
-    port =
-      Enum.find_value(1..10, fn _ ->
-        p = 40000 + :erlang.phash2(SystemsRuntime.Proc.make_ref(), 20000)
-
-        case start_supervised(
-               {Bandit, plug: MockPostmark, port: p, thousand_island_options: [num_acceptors: 2]},
-               id: {:bandit, p}
-             ) do
-          {:ok, _pid} -> p
-          {:error, _} -> nil
-        end
-      end)
+    port = SalixIM.TestSupport.BanditServer.start_plug!(MockPostmark)
 
     saved = Enum.map(@env, fn {app, key} -> {app, key, SystemsRuntime.get_env(app, key)} end)
 

@@ -257,14 +257,16 @@ defmodule SalixAgent.RoundConfig do
   end
 
   # The `group.*` tools and their target list follow the Group's
-  # `search_group_ids` and its targets' names, and the `cxo.*` tools its
-  # `cxo_global_read`, which no agent record or catalog revision covers.
+  # `search_group_ids` and its targets' names, the `cxo.*` tools its
+  # `cxo_global_read`, and `swarm.decide_probation` its `operator` mark (set
+  # after the Group exists), which no agent record or catalog revision covers.
   defp group_search_fingerprint(runtime),
     do:
       {SalixAgent.Tools.GroupSearch.disclosure_fingerprint(
          runtime[:tenant_id],
          runtime[:group_id]
-       ), SalixAgent.Tools.CxoTaskSearch.enabled?(runtime[:tenant_id], runtime[:group_id])}
+       ), SalixAgent.Tools.CxoTaskSearch.enabled?(runtime[:tenant_id], runtime[:group_id]),
+       SalixAgent.Tools.OperatorProbation.offered_in?(runtime[:tenant_id], runtime[:group_id])}
 
   @doc false
   def materialize_round_snapshot(agent_id, snapshot, session_context) do
@@ -585,7 +587,10 @@ defmodule SalixAgent.RoundConfig do
       strict_governance: role == "router" and SalixAgent.SwarmGovernance.strict?(group),
       # The Router of a `"standard"` CFT Swarm may ask another Swarm
       # (`SalixAgent.Tools.CrossSwarmAsk`); its turn is checked again on each call.
-      cross_swarm_ask: role == "router" and SalixAgent.Tools.CrossSwarmAsk.standard_swarm?(group)
+      cross_swarm_ask: role == "router" and SalixAgent.Tools.CrossSwarmAsk.standard_swarm?(group),
+      # Only an AI colleague's Group (marked `operator` by CFT) has a
+      # probation for its Router to record (`SalixAgent.Tools.OperatorProbation`).
+      operator_swarm: role == "router" and SalixAgent.Tools.OperatorProbation.offered?(group)
     }
   end
 
@@ -656,6 +661,7 @@ defmodule SalixAgent.RoundConfig do
              personal_meeting_bot_enabled: false
          }
          |> Map.put(:cross_swarm_ask, false)
+         |> Map.put(:operator_swarm, false)
 
   defp isolate_group_flags(flags, _policy), do: flags
 

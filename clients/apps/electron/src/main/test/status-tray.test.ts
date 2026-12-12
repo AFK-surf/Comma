@@ -192,6 +192,8 @@ function trayHarness(
         toolTip,
       }),
     ...(locale ? { locale } : {}),
+    platform,
+    onPointToAsk: vi.fn(),
     ...handlers,
     ...(now ? { clock: { ...realMainClock, now } } : {}),
     productName: "Comma",
@@ -210,10 +212,24 @@ function trayHarness(
               : item.label
       );
   const flush = () => scheduled.splice(0).forEach((run) => run());
-  return { controller, flush, handlers, menus, rows, tray };
+  const hasPointToAsk = () =>
+    menus.at(-1)!.items.some((item) => "id" in item && item.id === "point-to-ask");
+  return { controller, flush, handlers, menus, rows, tray, hasPointToAsk };
 }
 
 describe("createCommaStatusTray", () => {
+  it("offers Point to Ask only on an enabled Mac and removes it on revocation", () => {
+    const off = { inProgressTasks: [] };
+    const on = { ...off, pointToAskEnabled: true };
+    const mac = trayHarness(off, { platform: "darwin" });
+    expect(mac.hasPointToAsk()).toBe(false);
+    mac.controller.update(on);
+    expect(mac.hasPointToAsk()).toBe(true);
+    mac.controller.update(off);
+    expect(mac.hasPointToAsk()).toBe(false);
+    expect(trayHarness(on, { platform: "win32" }).hasPointToAsk()).toBe(false);
+  });
+
   it("shows the global shortcuts beside Open rows and the In progress Tasks in their own section", () => {
     const { handlers, menus, rows, tray } = trayHarness({
       openCommaAccelerator: "Alt+Space",

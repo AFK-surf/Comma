@@ -504,10 +504,10 @@ describe("AdminApp", () => {
     expect(within(userPage).getByText("Comma Android app")).toBeInTheDocument();
     expect(within(userPage).getByText(/Reported Android · Google/)).toBeInTheDocument();
     expect(within(userPage).getByText("Comma on Apple Watch")).toBeInTheDocument();
-    // A session the Raycast extension paired is one more row: the list still reads, and names it.
-    expect(within(userPage).getByText("Comma for Raycast")).toBeInTheDocument();
+    // Historical Raycast sessions degrade to the unknown client fallback without crashing.
+    expect(within(userPage).getByText("Unknown client")).toBeInTheDocument();
     expect(
-      within(userPage).getByText(/Reported Raycast · Paired Raycast/)
+      within(userPage).getByText(/Reported unknown client · Unknown/)
     ).toBeInTheDocument();
     expect(
       within(userPage).getByText(/Reported Apple Watch · Paired Watch/)

@@ -27,9 +27,10 @@ defmodule SalixWeb.AuthTest do
 
     foreign_read_key = "auth-test/foreign-read/#{SystemsRuntime.Proc.unique_integer([:positive])}"
 
-    assert {:error, :not_found} =
-             SystemsRuntime.Task.async(fn -> SalixStore.S3.Fake.get(foreign_read_key, []) end)
-             |> SystemsRuntime.Task.await(:infinity)
+    foreign_read =
+      SystemsRuntime.Task.async(fn -> SalixStore.S3.Fake.get(foreign_read_key, []) end)
+
+    assert {:error, :not_found} = SystemsRuntime.Task.await(foreign_read, :infinity)
 
     on_exit(fn -> restore_env(:salix_store, :s3_backend, previous_backend) end)
 
@@ -127,8 +128,10 @@ defmodule SalixWeb.AuthTest do
     assert conn_503.halted
     assert conn_503.status == 503
     assert Jason.decode!(conn_503.resp_body) == %{"error" => "unavailable"}
+
     assert log_503 =~
              "workload connect rejected stage=auth status=503 reason=credential_signer_unavailable"
+
     refute log_503 =~ secret_token
 
     SystemsRuntime.put_env(
@@ -148,8 +151,10 @@ defmodule SalixWeb.AuthTest do
     assert conn_401.halted
     assert conn_401.status == 401
     assert Jason.decode!(conn_401.resp_body) == %{"error" => "unauthorized"}
+
     assert log_401 =~
              "workload connect rejected stage=auth status=401 reason=invalid_workload_credential"
+
     refute log_401 =~ secret_token
   end
 

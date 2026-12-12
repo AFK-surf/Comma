@@ -114,8 +114,8 @@ defmodule BridgeForTeams.Models do
   What the org's own enabled accounts can serve now, by model id: a map with
   `served_by` (`"subscription"` or `"api_key"`), `plans` (the subscription
   sources, such as `"codex"`) and `key_sources` (the names of the Provider API
-  key sources that serve it pay-per-use, such as `"OpenRouter"`). Custom
-  endpoints add the model ids they list. Reads at most 100 accounts
+  key sources that serve it pay-per-use, such as `"OpenRouter"`). Profiles
+  can list models outside the catalog. Reads at most 100 accounts
   (`SalixAgent.AccountPool.servable_models/2`); a cut list is an error
   (`:truncated`), since a model it leaves out is not known to be unserved.
   """
@@ -135,7 +135,9 @@ defmodule BridgeForTeams.Models do
               "key_sources" =>
                 for(%{"name" => name} <- List.wrap(model["api_key_sources"]), do: name),
               "label" => text(model["name"]) || id,
-              "vendor" => text(model["vendor"])
+              "vendor" => text(model["vendor"]),
+              "efforts" => List.wrap(model["efforts"]),
+              "in_catalog" => Map.get(model, "in_catalog", not is_nil(model["vendor"]))
             }}
          end}
 
@@ -180,11 +182,11 @@ defmodule BridgeForTeams.Models do
     for option <- options, served?(option["choice"], served) do
       case option["choice"] do
         %{"allow_paid" => true} = choice ->
-          plain = option(Map.put(choice, "allow_paid", false), catalog)
+          plain = option(Map.put(choice, "allow_paid", false), catalog, served)
           %{option | "label" => paid_label.(plain), "vendor" => plain["vendor"]}
 
-        _plain ->
-          option
+        choice ->
+          served_option(choice, served) || option
       end
     end
   end
@@ -193,11 +195,8 @@ defmodule BridgeForTeams.Models do
     names = MapSet.new(catalog, & &1["choice"]["model"])
 
     listed =
-      for {id, model} <- served, not MapSet.member?(names, id), is_nil(model["vendor"]) do
-        choice = normalize(%{"kind" => "catalog", "model" => id})
-
-        %{"key" => key(choice), "choice" => choice, "label" => model["label"] || id}
-        |> Map.put("vendor", model["vendor"])
+      for {id, model} <- served, not MapSet.member?(names, id), model["in_catalog"] == false do
+        served_option(%{"kind" => "catalog", "model" => id}, {:ok, served})
       end
       |> Enum.sort_by(& &1["label"])
 
@@ -385,30 +384,33 @@ defmodule BridgeForTeams.Models do
       %Project{org: %Organization{} = org} ->
         if platform?(choice),
           do: {:error, :model_not_allowed},
-          else: org_router_choice(org, default_effort(choice))
+          else: org_router_choice(org, default_effort(org, choice))
 
       _missing ->
         {:error, :target_not_found}
     end
   end
 
-  defp default_effort(%{"kind" => "catalog", "model" => model} = choice) do
-    if choice["reasoning_effort"] in [nil, ""] and @router_effort in efforts(model),
+  defp default_effort(org, %{"kind" => "catalog", "model" => model} = choice) do
+    if choice["reasoning_effort"] in [nil, ""] and @router_effort in efforts(org, model),
       do: Map.put(choice, "reasoning_effort", @router_effort),
       else: choice
   end
 
-  defp default_effort(choice), do: choice
+  defp default_effort(_org, choice), do: choice
 
-  # The reasoning efforts of a catalog model; none when the catalog does not
-  # name it or cannot be read.
-  defp efforts(model) do
+  # The catalog supplies static efforts. The org's own Profiles describe extra models.
+  defp efforts(org, model) do
     with {:ok, models} <- Client.impl().model_catalog(),
          %{"efforts" => efforts} when is_list(efforts) <-
            Enum.find(models, &(&1["id"] == model)) do
       efforts
     else
-      _unknown -> []
+      _unknown ->
+        case servable(org) do
+          {:ok, %{^model => %{"in_catalog" => false, "efforts" => efforts}}} -> efforts
+          _ -> []
+        end
     end
   end
 
@@ -559,6 +561,30 @@ defmodule BridgeForTeams.Models do
     Enum.find(catalog, &(&1["choice"] == choice)) ||
       %{"key" => key(choice), "choice" => choice, "label" => label(choice), "vendor" => nil}
   end
+
+  @doc "A model option with the org's discovery metadata when available."
+  @spec option(choice(), [option()], {:ok, map()} | {:error, term()}) :: option()
+  def option(choice, catalog, served),
+    do: served_option(choice, served) || option(choice, catalog)
+
+  defp served_option(%{"kind" => "catalog", "model" => id} = choice, {:ok, served}) do
+    case served[id] do
+      %{"in_catalog" => false} = model ->
+        choice = normalize(choice)
+
+        %{
+          "key" => key(choice),
+          "choice" => choice,
+          "label" => with_effort(model["label"] || id, choice),
+          "vendor" => model["vendor"]
+        }
+
+      _ ->
+        nil
+    end
+  end
+
+  defp served_option(_choice, _served), do: nil
 
   # Resolve a list of choices with at most one full-catalog lookup when any
   # choice names an older catalog model omitted from `catalog`.

@@ -30,6 +30,8 @@ pub enum StationCmd {
   SnapshotLocalFiles(Int, String, String, String, String, ImmArray[(String, String, String)])
   // (req_id, ref_id, status, err_code)
   LocalFileRefResult(Int, String, Int, String)
+  // (the local file refs a sent message carried, committed: the core's `LocalFilesCommitted`, each bound once)
+  LocalFilesCommitted(ImmArray[String])
   SignOut
   Shutdown
   // This computer's `synch` found (a held Drive node let go within the launch): the Agents' `synch` written again
@@ -92,6 +94,10 @@ pub struct StationWorkerState {
   pub local_files_ready : Map[String, Bool]
   /// `StationUnavailable` told (once)
   pub mut unavailable_said : Bool
+  // (the local file snapshots' cleanup: when the next retention pass is due, 0 before the first; whether the startup
+  // repair has passed over everything)
+  mut lfs_next_ms : Int64
+  mut lfs_repaired : Bool
 }
 
 pub fn StationWorkerState::new(
@@ -123,6 +129,23 @@ pub fn StationWorkerState::new(
     batches: Map::new(),
     local_files_ready: Map::new(),
     unavailable_said: false,
+    lfs_next_ms: 0L,
+    lfs_repaired: false,
+  }
+}
+
+///|
+/// The local file snapshots' upkeep on this worker, at its start and each tick (electron-main.module.ts:1311-1312,
+/// 2112-2118): a retention pass at once, then each hour; the startup repair a bounded pass a tick until it has passed
+/// over everything. `mtime_ms` a file's modification time (-1 unknown: nothing removed by it).
+pub fn StationWorkerState::keep_local_files(self : StationWorkerState, now : Int64, mtime_ms : (String) -> Int64) -> Unit {
+  if self.lfs_next_ms == 0L || now >= self.lfs_next_ms {
+    let _ = self.snapshots.cleanup_expired(now)
+    self.lfs_next_ms = now + LOCAL_FILE_CLEANUP_INTERVAL_MS
+  }
+  if !self.lfs_repaired {
+    let (_, done) = self.snapshots.cleanup_startup(now, mtime_ms)
+    self.lfs_repaired = done
   }
 }
 
@@ -164,6 +187,22 @@ fn StationWorkerState::sync_local_files_readiness(self : StationWorkerState, emi
   }
 }
 
+// (a send's batch ended unsent: each snapshot as its own registration left it (registration.ts, picker.ts:411-430). One
+// whose registration went out may be registered with the server whatever came back, so it is kept, registered or a
+// draft, for its time; only those from `unsent` on, whose registration is known never to have gone out, are released
+// (`release_draft`). None is revoked: the Electron app never revokes one)
+fn StationWorkerState::fail_batch(self : StationWorkerState, req_id : Int, unsent : Int, code : String, emit : (StationEv) -> Unit) -> Unit {
+  let batch = match self.batches.get(req_id) {
+    Some(b) => b
+    None => return
+  }
+  for i in unsent..<batch.entries.length() {
+    let _ = self.snapshots.release_draft(batch.entries[i].local_file_ref)
+  }
+  self.batches.remove(req_id)
+  emit(StationEv::LocalFilesFailed(req_id, batch.conv, code))
+}
+
 fn StationWorkerState::request_mint(self : StationWorkerState, ws : String, emit : (StationEv) -> Unit) -> Unit {
   let stable = match self.connector.slots.get(ws) {
     Some(s) if s.stable_device_id != "" => Some(s.stable_device_id)
@@ -175,6 +214,7 @@ fn StationWorkerState::request_mint(self : StationWorkerState, ws : String, emit
 fn StationWorkerState::dispatch_next_register(
   self : StationWorkerState,
   req_id : Int,
+  now : Int64,
   emit : (StationEv) -> Unit,
 ) -> Unit {
   let batch = match self.batches.get(req_id) {
@@ -183,8 +223,9 @@ fn StationWorkerState::dispatch_next_register(
   }
   if batch.next_idx >= batch.entries.length() {
     let blocks : Array[(String, String, String, Int64)] = []
+    // (registered, not bound: a snapshot is bound once the message that carries it is committed, as the Electron app
+    // binds it on `chat.follow.onCommitted`: `StationCmd::LocalFilesCommitted`)
     for e in batch.entries {
-      let _ = self.snapshots.mark_state(e.local_file_ref, "bound")
       blocks.push((e.local_file_ref, e.display_name, e.media_type, e.size))
     }
     self.batches.remove(req_id)
@@ -194,8 +235,8 @@ fn StationWorkerState::dispatch_next_register(
   let st = match self.connector.read_status(batch.ws) {
     Some(s) if s.state == "connected" && s.local_file_index_version == comma_protocol::LOCAL_FILE_INDEX_VERSION && s.connector_run_id != "" && s.device_id != "" => s
     _ => {
-      self.batches.remove(req_id)
-      emit(StationEv::LocalFilesFailed(req_id, batch.conv, "connector_not_ready"))
+      // (the current snapshot's registration went out already when this is a retry)
+      self.fail_batch(req_id, if batch.attempts > 0 { batch.next_idx + 1 } else { batch.next_idx }, "connector_not_ready", emit)
       return
     }
   }
@@ -217,15 +258,11 @@ fn StationWorkerState::resume_reconfiguring_batches(self : StationWorkerState, n
             batch.waiting_reconfigure = false
             batch.stale_run_id = ""
             batch.reconfigure_deadline_ms = 0L
-            self.dispatch_next_register(id, emit)
+            self.dispatch_next_register(id, now, emit)
           }
           _ =>
             if batch.reconfigure_deadline_ms > 0L && now >= batch.reconfigure_deadline_ms {
-              for e in batch.entries {
-                let _ = self.snapshots.mark_state(e.local_file_ref, "revoked")
-              }
-              self.batches.remove(id)
-              emit(StationEv::LocalFilesFailed(id, batch.conv, "connector_reconfigure_timeout"))
+              self.fail_batch(id, batch.next_idx + 1, "connector_reconfigure_timeout", emit)
             }
         }
       _ => ()
@@ -268,7 +305,7 @@ pub fn station_serve(recv_within : (Int64) -> StationIn, mono_ms : () -> Int64, 
 pub fn station_step(w : World, state : StationWorkerState, cmd : StationCmd, emit : (StationEv) -> Unit) -> Unit {
   station_step_at(clock_now_ms(w), augmented_station_path(w, state.station.os), state, cmd, emit, proxy=fn(server : String) {
     connector_proxy(comma_net::current_proxy_settings(w), server)
-  })
+  }, mtime_ms=fn(path : String) { fs_mtime_ms(w, path) })
 }
 
 // (`proxy`: the proxy the station dials a server through now, asked as a connection file is written for a new token,
@@ -280,7 +317,12 @@ pub fn station_step_at(
   cmd : StationCmd,
   emit : (StationEv) -> Unit,
   proxy~ : (String) -> Option[String] = fn(_server : String) { None },
+  mtime_ms~ : (String) -> Int64 = fn(_path : String) { -1L },
 ) -> Unit {
+  match cmd {
+    StationCmd::Start | StationCmd::Tick => state.keep_local_files(now, mtime_ms)
+    _ => ()
+  }
   match cmd {
     StationCmd::Start => {
       for pair in state.connector.retire_leftovers() {
@@ -365,6 +407,10 @@ pub fn station_step_at(
         match state.snapshots.snapshot_file(f.0, f.1, f.2, owner_user_id, now) {
           Ok(entry) => entries.push(entry)
           Err(err) => {
+            // (none of this send's registrations has gone out: its snapshots so far are released)
+            for e in entries {
+              let _ = state.snapshots.release_draft(e.local_file_ref)
+            }
             emit(StationEv::LocalFilesFailed(req_id, conv, err))
             return
           }
@@ -383,7 +429,7 @@ pub fn station_step_at(
         waiting_reconfigure: false,
         reconfigure_deadline_ms: 0L,
       })
-      state.dispatch_next_register(req_id, emit)
+      state.dispatch_next_register(req_id, now, emit)
     }
     StationCmd::LocalFileRefResult(req_id, ref_id, status, code) => {
       let batch = match state.batches.get(req_id) {
@@ -391,10 +437,19 @@ pub fn station_step_at(
         None => return
       }
       if status == 0 && code == "" {
-        let _ = state.snapshots.mark_state(ref_id, "registered")
+        // (the server took it; only a registered record written makes it so here: a record that is not a valid draft
+        // of a whole object, or a write that fails, ends the send as the Electron app's does, ambiguous
+        // (registration.ts:166-172), this snapshot kept as it is)
+        match state.snapshots.mark_state(ref_id, "registered", now_ms=now) {
+          Ok(_) => ()
+          Err(_) => {
+            state.fail_batch(req_id, batch.next_idx + 1, "local_file_ambiguous", emit)
+            return
+          }
+        }
         batch.next_idx = batch.next_idx + 1
         batch.attempts = 0
-        state.dispatch_next_register(req_id, emit)
+        state.dispatch_next_register(req_id, now, emit)
         return
       }
       if status == 409 && code.contains("connector_reconfiguration_required") && !batch.recycled_once {
@@ -408,13 +463,18 @@ pub fn station_step_at(
       }
       batch.attempts = batch.attempts + 1
       if batch.attempts < LOCAL_FILE_SNAPSHOT_MAX_REGISTER_ATTEMPTS {
-        state.dispatch_next_register(req_id, emit)
+        state.dispatch_next_register(req_id, now, emit)
       } else {
-        for e in batch.entries {
-          let _ = state.snapshots.mark_state(e.local_file_ref, "revoked")
-        }
-        state.batches.remove(req_id)
-        emit(StationEv::LocalFilesFailed(req_id, batch.conv, if code != "" { code } else { "register_failed" }))
+        state.fail_batch(req_id, batch.next_idx + 1, if code != "" { code } else { "register_failed" }, emit)
+      }
+    }
+    // (`chat.follow.onCommitted` -> `markBound`: a registered snapshot bound; one bound already, or not (yet)
+    // registered, as it was. One whose write fails, or whose record is not a valid one, is let go, as the Electron
+    // app lets a failed `markBound` go: it stays registered, kept eight days from its registering, never less than a
+    // bound one would be (local_file_snapshot.pion `lfs_ttl`))
+    StationCmd::LocalFilesCommitted(refs) => {
+      for r in refs.to_array() {
+        let _ = state.snapshots.mark_state(r, "bound", now_ms=now)
       }
     }
     StationCmd::SignOut => {
@@ -550,6 +610,7 @@ pub fn LocalStationHost::new(
       h.snapshot_and_send(req_id, ws, conv, text, files)
     },
   )
+  bridge.on_local_files_committed(fn(refs : Array[String]) { let _ = h.to_worker(StationCmd::LocalFilesCommitted(refs.to_imm())) })
   bridge.on_host_rpc(fn(r : comma_core::HostRpcResult) { h.on_rpc_result(r) })
   worker.bind(fn(ev : StationEv) { h.on_event(ev) })
   aux.bind(fn(ev : StationEv) { h.on_event(ev) })

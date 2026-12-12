@@ -237,7 +237,7 @@ fn nearby_row(row : view::View, m : comma_app_state::AppModel, people : NearbyPe
 
 // (who the card shows and what it is at: the peer, `invited` or `connected`, whether connected one way only, and
 // whether their invite is being read or could not be)
-#derive(Eq, Debug)
+#derive(Eq)
 struct CardShown {
   name : String
   email : String

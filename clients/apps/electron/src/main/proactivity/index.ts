@@ -1,11 +1,8 @@
-// The production wiring of lane F on macOS: the real sensor (through LaunchServices), the card host binary, the
-// file probes on Main's clock and the directory watchers. The composition root (`modules/electron-main.module.ts`)
-// gives it what only it has: the session, the native event bus and the Computer Use permission flow.
+// Wire the macOS sensor, card host, and metadata probes. Tests can substitute the machine boundary.
 import { execFile, spawn } from "node:child_process";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
-import { dirname } from "node:path";
+import { dirname, join } from "node:path";
 import { homedir, tmpdir } from "node:os";
-import { join } from "node:path";
 
 import type { WorkspacesValue } from "@comma/core/contract";
 import type { ProactivityState } from "@comma/native-bridge";
@@ -22,10 +19,11 @@ import {
   createStatProbe,
   createThumbnailProbe,
 } from "./file-probes";
+import { authorizedDocFolder } from "./companion-context";
 import { watchFileIntents } from "./file-intent-watchers";
 import { prewarmRecentFiles, type MdfindRunner } from "./spotlight-prewarm";
 import type { FileDecidePort } from "./lane-f-engine";
-import type { ProactivityLabels } from "./proactivity-labels";
+import type { ProactivityLabels } from "./labels";
 import { ProactivityService, type ProactivityServiceDeps } from "./proactivity-service";
 import {
   openSensorLauncher,
@@ -41,11 +39,6 @@ export {
 } from "./proactivity-service";
 export type { ProactivityProvider } from "./proactivity-service";
 
-/**
- * The server's Proactivity feature flag as the client core's workspace list (`{ topic: "workspaces" }`) says it for
- * the signed-in account: on only while a ready list says so, off while signed out, loading or failed. Every part of
- * Proactivity in Main takes it (`ProactivityService.setFeatureEnabled`).
- */
 export function proactivityFeatureEnabled(
   workspaces: Pick<WorkspacesValue, "status" | "proactivityEnabled"> | null | undefined
 ): boolean {
@@ -54,40 +47,27 @@ export function proactivityFeatureEnabled(
 
 export interface MacProactivityOptions {
   clock: MainClock;
-  /** The standalone Computer Use helper app the sensor runs as (`--prepare-app`). */
   prepareHelperApp: () => Promise<string>;
-  /** `ProactiveFileCardHost`'s executable (`dist/native/macos/ProactiveFileCardHost` or the packaged resource). */
   cardHostPath: string;
-  /**
-   * Where the sensor's private socket directory goes (a 0700 `mkdtemp`). The default is the OS temporary directory:
-   * a deep `userData` path could pass the 104-byte `sockaddr_un` limit and the sensor could not connect.
-   */
   socketParent?: string;
-  /** The local file the device-level budgets and mute ends are kept in (no paths or text). */
   governanceStatePath?: string;
-  /** Shows the macOS app chooser and answers the chosen `.app` path, or null when cancelled. */
+  pickDocFolder?: () => Promise<string | null>;
+  onDocFolderPicked?: (path: string) => void;
   chooseApp?: () => Promise<string | null>;
-  /** Where Settings' preview goes without a box from the page: inside the focused Comma window. */
   previewAnchor?: () =>
     | { x: number; y: number; width: number; height: number }
     | undefined;
-  /** A 144-pixel sample PNG (base64) for the preview's image card, made in memory. */
   sampleThumbnail?: () => string | null;
   createThumbnail: (
     path: string,
     size: { width: number; height: number }
   ) => Promise<{ isEmpty(): boolean; toPNG(): Buffer }>;
   copyFileFallback?: (path: string) => Promise<boolean>;
+  resolveSlack?: ProactivityServiceDeps["resolveSlack"];
   fileDecide?: FileDecidePort | undefined;
   publish: (state: ProactivityState) => void;
   appearance?: () => FileCardShow["appearance"];
   labels?: () => ProactivityLabels;
-  /**
-   * What only an assembly test replaces, at the edge of the machine: the sensor's socket and launch (the sensor speaks
-   * its real protocol through them), the card host's process (its lines are the real bridge's), the directory
-   * watchers, Spotlight's `mdfind` (the warm-up reads its lines), and the file system's `realpath` and `stat`.
-   * Absent: the real ones.
-   */
   machine?: {
     openSensorListener?: OpenSensorListener;
     launchSensor?: LaunchSensor;
@@ -99,7 +79,6 @@ export interface MacProactivityOptions {
   };
 }
 
-/** Installs (or finds) the standalone Computer Use helper app the sensor runs as, as the connector does. */
 export function prepareComputerUseHelperApp(helperApp: string): Promise<string> {
   const executable = join(helperApp, "Contents", "MacOS", "CommaComputerUseDaemon");
   return new Promise((resolve, reject) => {
@@ -117,7 +96,6 @@ export function prepareComputerUseHelperApp(helperApp: string): Promise<string> 
   });
 }
 
-/** The bundle id and display name of an `.app`, read from its Info.plist with `plutil` (binary plists too). */
 export async function readAppBundleInfo(
   appPath: string
 ): Promise<{ bundleId: string; appName: string } | null> {
@@ -143,10 +121,6 @@ export async function readAppBundleInfo(
   return { bundleId, appName: appName.slice(0, 160) };
 }
 
-/**
- * The preview's sample image: a 144-pixel soft gradient drawn in memory (no file is read), as PNG base64, so the
- * image card shows a picture rather than the document icon.
- */
 export function proactivitySampleThumbnail(image: {
   createFromBitmap(
     buffer: Buffer,
@@ -169,7 +143,6 @@ export function proactivitySampleThumbnail(image: {
   return png.isEmpty() ? null : png.toPNG().toString("base64");
 }
 
-/** A small JSON state file, written atomically with mode 0600. */
 function jsonStateFile(path: string) {
   let writing = Promise.resolve();
   return {
@@ -208,6 +181,7 @@ export function createMacProactivityService(options: MacProactivityOptions) {
     spotlight: createSpotlightProbe(clock, { homeDirectory }),
     thumbnail: createThumbnailProbe(clock, options.createThumbnail),
     realpath: options.machine?.realpath ?? createRealpathProbe(clock),
+    resolveSlack: options.resolveSlack,
     fileDecide: options.fileDecide,
     watchFiles:
       options.machine?.watchFiles ??
@@ -262,6 +236,15 @@ export function createMacProactivityService(options: MacProactivityOptions) {
       ]);
       return result.code === 0;
     },
+    ...(options.pickDocFolder
+      ? {
+          pickDocFolder: async () =>
+            authorizedDocFolder(await options.pickDocFolder!(), homeDirectory),
+        }
+      : {}),
+    ...(options.onDocFolderPicked
+      ? { onDocFolderPicked: options.onDocFolderPicked }
+      : {}),
     ...(options.chooseApp
       ? {
           pickApp: async () => {

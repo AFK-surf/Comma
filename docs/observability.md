@@ -50,10 +50,6 @@ Deadlines and schedule reconciliation use `comma_recommendation_control`.
 Existing Oban execution and backlog metrics expose those queues.
 See [Routine generation](product-features.md#routine-generation) for deadlines and recovery limits.
 
-## Cloud VM archive operations
-
-`GET /v1/admin/vm/archive/operation?group_id=GROUP&operation=OPERATION` reads the current or last operation. Errors are in the Container stderr log. A Container that stops by itself loses its disk (`cloud_vm_container_lost`, `salix_vm_container_loss_total`, no `zero_series`).
-
 ## Sandbox operations
 
 Sandbox metrics are `salix_sandbox_*` and `salix_station_tasks_*`; alerts `sandbox_start_failed`, `sandbox_lost`, `sandbox_start_slow`, `sandbox_checks_stalled`, and `station_task_stalled` (Grafana Salix Runtime, Sandbox row).

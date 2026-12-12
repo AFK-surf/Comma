@@ -381,7 +381,7 @@ defmodule BridgeForTeams.TriageDelegationTest do
              )
   end
 
-  test "an AI colleague asks its lead first: on probation always, once confirmed with outsiders",
+  test "an AI colleague speaks as :lead on probation, :operator once confirmed, and not while paused",
        %{project: project} do
     group_id = project.salix_group_id
 

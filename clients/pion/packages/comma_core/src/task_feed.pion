@@ -43,7 +43,7 @@ enum FeedReq {
 
 ///|
 /// The feed as a page shows it.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct TaskFeedView {
   pub workspace : String
   pub entries : Array[comma_protocol::TaskFeedEntry]

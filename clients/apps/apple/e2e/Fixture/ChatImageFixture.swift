@@ -14,7 +14,7 @@ enum ChatImageFixture {
         }
         if ProcessInfo.processInfo.arguments.contains("--chat-video") {
             let name = ProcessInfo.processInfo.arguments.contains("--chat-cover-fails") ? "V5-材质相机灯光验证.mp4" : "clip.mp4"
-            let size = (try? Bundle.main.url(forResource: "chat-video", withExtension: "mp4")?.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+            let size = (try? SyntheticChatVideo.makeData().count) ?? 0
             let video = #"{"type":"file","file_name":"\#(name)","mime_type":"video/mp4","blob_ref":{"kind":"blob","uuid":"\#(String(repeating: "0", count: 32))","hash":"\#(String(repeating: "a", count: 64))","size":\#(size)}}"#
             return [messages[0], #"{"message_id":"mixed","kind":"message","actor_type":"agent","agent_id":"artist","content":[\#(image(1)),\#(video),\#(image(2))]}"#]
         }
@@ -30,7 +30,7 @@ enum ChatImageFixture {
     @MainActor static func response(_ path: String, body: Data?, range: String? = nil) -> FixtureResponse? {
         guard enabled else { return nil }
         if path == "groups/g/conversations/home/messages/mixed/attachments/1",
-           let url = Bundle.main.url(forResource: "chat-video", withExtension: "mp4"), let data = try? Data(contentsOf: url) {
+           let data = try? SyntheticChatVideo.makeData() {
             if ProcessInfo.processInfo.arguments.contains("--chat-cover-fails"), !failedVideoCover {
                 failedVideoCover = true
                 return .json(404, Data(#"{"error":"not_found"}"#.utf8))

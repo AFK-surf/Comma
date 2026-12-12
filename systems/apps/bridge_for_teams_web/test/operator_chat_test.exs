@@ -119,6 +119,7 @@ defmodule BridgeForTeamsWeb.OperatorChatTest do
   end
 
   defmodule UnavailableGroupMark do
+    def get_group(_id), do: {:error, :unavailable}
     def update_group(_id, _tenant, _attrs), do: {:error, :unavailable}
   end
 
@@ -143,6 +144,22 @@ defmodule BridgeForTeamsWeb.OperatorChatTest do
       json(conn, %{
         "code" => 0,
         "data" => %{"chat_id" => chat_id, "external" => false, "chat_mode" => "p2p"}
+      })
+    end
+
+    def call(
+          %{method: "GET", request_path: "/open-apis/contact/v3/users/" <> open_id} = conn,
+          _opts
+        ) do
+      json(conn, %{
+        "code" => 0,
+        "data" => %{
+          "user" => %{
+            "open_id" => open_id,
+            "name" => "Lin",
+            "status" => %{"is_activated" => true, "is_frozen" => false}
+          }
+        }
       })
     end
 
@@ -378,6 +395,26 @@ defmodule BridgeForTeamsWeb.OperatorChatTest do
 
       assert Repo.get!(Project, project.id).operator_probation_ends_at == before
     end
+  end
+
+  test "a CFT Swarm not marked operator cannot record a probation", %{project: project} do
+    before = Repo.get!(Project, project.id).operator_probation_ends_at
+    org = Repo.get!(BridgeForTeams.Schema.Organization, project.org_id)
+
+    {:ok, _group} =
+      Salix.Control.Groups.update(
+        project.salix_group_id,
+        %{"operator" => false},
+        org.salix_tenant_id
+      )
+
+    error =
+      assert_raise RuntimeError, fn ->
+        Tool.decide(%{"decision" => "confirm"}, tool_ctx(project, dm("ou_lead")))
+      end
+
+    assert error.message =~ "not available in this Swarm"
+    assert Repo.get!(Project, project.id).operator_probation_ends_at == before
   end
 
   defp with_erpc(fun) do

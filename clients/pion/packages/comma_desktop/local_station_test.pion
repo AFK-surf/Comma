@@ -565,12 +565,18 @@ test "local_file_snapshot station parseRecord layout 64MiB+ write and 409 wait-f
     _ => debug_assert(false, "expected LocalFilesReadyToSend with req_id 7")
   }
   match st.snapshots.read_entry(ref1) {
-    Some(b) => debug_assert(b.state == "bound", "entry transitioned to bound")
+    Some(b) => debug_assert(b.state == "registered", "registered, not yet bound: no message committed")
+    None => debug_assert(false, "registered entry missing")
+  }
+  // (the message that carried it committed: bound)
+  station_step_at(2200L, "", st, StationCmd::LocalFilesCommitted([ref1].to_imm()), emit)
+  match st.snapshots.read_entry(ref1) {
+    Some(b) => debug_assert(b.state == "bound", "entry bound once its message committed")
     None => debug_assert(false, "bound entry missing")
   }
 
-  // Prune removes expired draft entry and unreferenced objects while keeping bound entry
-  debug_assert(store.prune(1000L, 5000L) >= 1, "pruned expired draft entry")
+  // (a day on: the draft gone, the entry bound at 2100 kept for its seven days)
+  debug_assert(store.cleanup_expired(2L * LOCAL_FILE_DRAFT_TTL_MS) >= 1, "expired draft entry removed")
   debug_assert(st.snapshots.read_entry(ref1).is_some(), "bound entry preserved")
 }
 

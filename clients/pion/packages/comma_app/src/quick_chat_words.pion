@@ -116,7 +116,7 @@ fn qcw_imax(a : Int, b : Int) -> Int {
 /// The words' width on a display `w` × `h` DIPs, as the host's rule: its stage min(w, 500, (h − 2) × 0.38) less 60,
 /// within 360 … 480 and 40 short of the display (`main.rs:741-747`; the overlay two DIPs short of the display's top).
 pub fn quick_chat_words_width(w : Double, h : Double) -> Double {
-  let stage = qcw_min(qcw_min(w, 500.0), (h - 2.0) * 0.38)
+  let stage = quick_chat_stage_width(w, h - 2.0)
   qcw_min(qcw_min(qcw_max(stage - 60.0, 360.0), 480.0), w - 40.0).round()
 }
 
@@ -138,6 +138,137 @@ pub fn quick_chat_words_rect(full : (Double, Double, Double, Double), work : (Do
   let bottom = fy + fh - taskbar - 58.0
   let h = QC_WORDS_ABOVE + QC_WORDS_TALLEST + QC_WORDS_BELOW
   (fx + left - QC_WORDS_PAD, bottom - QC_WORDS_TALLEST - QC_WORDS_ABOVE, tw + 2.0 * QC_WORDS_PAD, h)
+}
+
+// Rasterizes a radius-`r` disk centred at `(cx, cy)` into DPI-aware merged horizontal device-pixel rows whose half-open
+// logical boundaries sit halfway between successive integer Win32 `ScreenToClient` cursor positions `(ix / s, iy / s)`
+// (Invar `win_app.c:4133-4136`, Electron `Controls::at` `<=` radius check): every integer device point `(ix, iy)` hits
+// iff `(ix / s - cx)^2 + (iy / s - cy)^2 <= r^2`.
+fn qcw_push_disk_rows(
+  rects : Array[(Double, Double, Double, Double)],
+  cx : Double,
+  cy : Double,
+  r : Double,
+  scale : Double,
+) -> Unit {
+  let s = if scale > 0.0 { scale } else { 1.0 }
+  let iy_lo = ((cy - r) * s).floor().to_int()
+  let iy_hi = ((cy + r) * s).ceil().to_int()
+  let r2 = r * r
+  let eps = 1.0e-9
+  let in_disk = fn(ix : Int, iy : Int) -> Bool {
+    let dx = ix.to_double() / s - cx
+    let dy = iy.to_double() / s - cy
+    dx * dx + dy * dy <= r2 + eps
+  }
+  let mut run_active = false
+  let mut run_x0 = 0
+  let mut run_x1 = 0
+  let mut run_y0 = 0
+  let mut run_y1 = 0
+  let flush = fn() {
+    if run_active && run_x1 >= run_x0 && run_y1 >= run_y0 {
+      let rx0 = (run_x0.to_double() - 0.5) / s
+      let ry0 = (run_y0.to_double() - 0.5) / s
+      let rw = (run_x1 - run_x0 + 1).to_double() / s
+      let rh = (run_y1 - run_y0 + 1).to_double() / s
+      rects.push((rx0, ry0, rw, rh))
+    }
+    run_active = false
+  }
+  for iy in iy_lo..<(iy_hi + 1) {
+    let dy = iy.to_double() / s - cy
+    let rem = r2 - dy * dy
+    if rem < -eps {
+      flush()
+      continue
+    }
+    let hw = if rem > 0.0 { rem.sqrt() } else { 0.0 }
+    let mut ix_lo = ((cx - hw) * s).ceil().to_int()
+    let mut ix_hi = ((cx + hw) * s).floor().to_int()
+    while in_disk(ix_lo - 1, iy) {
+      ix_lo = ix_lo - 1
+    }
+    while ix_lo <= ix_hi && !in_disk(ix_lo, iy) {
+      ix_lo = ix_lo + 1
+    }
+    while in_disk(ix_hi + 1, iy) {
+      ix_hi = ix_hi + 1
+    }
+    while ix_hi >= ix_lo && !in_disk(ix_hi, iy) {
+      ix_hi = ix_hi - 1
+    }
+    if ix_hi < ix_lo {
+      flush()
+      continue
+    }
+    if run_active && ix_lo == run_x0 && ix_hi == run_x1 && iy == run_y1 + 1 {
+      run_y1 = iy
+    } else {
+      flush()
+      run_active = true
+      run_x0 = ix_lo
+      run_x1 = ix_hi
+      run_y0 = iy
+      run_y1 = iy
+    }
+  }
+  flush()
+}
+
+///|
+/// Clickable regions `(x, y, w, h)` in logical DIPs relative to the Quick Chat panel's top-left `(0, 0)`, matching
+/// Electron's Windows QuickChatHost (`main.rs:1246-1262`, `transcript.rs:283-292`, `editor.rs:138-145`, `controls.rs`):
+/// - Empty `[]` while not laid out yet, revealing (`revealing=true`), leaving, or closed -> caller passes clicks through.
+/// - While editing: the full text box `[QC_WORDS_PAD, box_top, text_w, QC_WORDS_TALLEST]` plus the two radius-16
+///   circular buttons (rasterized as DPI-aware merged pixel rows at `scale`).
+/// - While listening with words: the drawn words' vertical span clamped to `[box_top, box_bottom]` plus the two circular
+///   buttons; surrounding margins, the gap between words and buttons, transparent button corners, and the 12 DIP gap
+///   between buttons pass through.
+/// - While listening with no words (hint only): only the two circular buttons (blank space / hint passes through).
+pub fn quick_chat_words_hit_rects(
+  stage_w : Double,
+  stage_h : Double,
+  phase : comma_app_state::QuickChatOverlayPhase,
+  text : String,
+  text_h : Double,
+  scroll_back : Double,
+  gone~ : Bool = false,
+  revealing~ : Bool = false,
+  scale~ : Double = 1.0,
+) -> Array[(Double, Double, Double, Double)] {
+  if gone || revealing || stage_w <= 0.0 || stage_h <= 0.0 {
+    return []
+  }
+  match phase {
+    comma_app_state::QuickChatOverlayPhase::QcListening | comma_app_state::QuickChatOverlayPhase::QcEditing => ()
+    _ => return []
+  }
+  let rects : Array[(Double, Double, Double, Double)] = []
+  let text_w = qcw_max(stage_w - 2.0 * QC_WORDS_PAD, 0.0)
+  let box_bottom = stage_h - QC_WORDS_BELOW
+  let box_top = box_bottom - QC_WORDS_TALLEST
+  if phase == comma_app_state::QuickChatOverlayPhase::QcEditing {
+    if text_w > 0.0 {
+      rects.push((QC_WORDS_PAD, box_top, text_w, QC_WORDS_TALLEST))
+    }
+  } else if text != "" && text_w > 0.0 && text_h > 0.0 {
+    let bottom_up = quick_chat_words_bottom(text_h, scroll_back)
+    let y0 = qcw_max(box_bottom - bottom_up - text_h, box_top)
+    let y1 = qcw_min(box_bottom - bottom_up, box_bottom)
+    if y1 > y0 {
+      rects.push((QC_WORDS_PAD, y0, text_w, y1 - y0))
+    }
+  }
+  let btn_r = qcw_button / 2.0
+  let btn_bottom_inset = QC_WORDS_BELOW - 28.0 - btn_r
+  let btn_cy = stage_h - btn_bottom_inset - btn_r
+  let half = (qcw_button + qcw_button_gap) / 2.0
+  let close_cx = stage_w / 2.0 - half
+  let send_cx = stage_w / 2.0 + half
+  qcw_push_disk_rows(rects, close_cx, btn_cy, btn_r, scale)
+  qcw_push_disk_rows(rects, send_cx, btn_cy, btn_r, scale)
+  rects
 }
 
 // --- How the words are set -------------------------------------------------------------------------------------------
@@ -333,6 +464,8 @@ pub fn quick_chat_words_layer(
   edited : () -> Unit,
   rise : () -> Double,
   resume_hint : () -> String,
+  revealing~ : () -> Bool = fn() { false },
+  on_hit_rects~ : (Array[(Double, Double, Double, Double)]) -> Unit = fn(_) { () },
 ) -> () -> Unit {
   // (the tree's own clock: the same in the app, a test's run and an offscreen picture)
   let clock = signals::signal(0.0)
@@ -710,14 +843,15 @@ pub fn quick_chat_words_layer(
       })
     })
 
-    // The editor in the words' place, as they are set (left-aligned and without the halo: Invar's field has neither
-    // yet). Shown while editing; there all along, holding the keyboard, so that every key lands in it.
+    // The editor in the words' place, as they are set (centred, with the same dark halo as the drawn words:
+    // editor.rs / TranscriptEditor.swift). Shown while editing; there all along, holding the keyboard, so that every
+    // key lands in it.
     let _ = area.box(fn(eb : view::View) -> Unit {
       let _ = eb
       .over(view::Live::Is(true), edges=(Some(QC_WORDS_PAD), None, Some(QC_WORDS_PAD), Some(QC_WORDS_BELOW)))
       .height(view::Live::By(fn() { Some(qcw_max(QC_WORDS_BOX, qcw_min(fit().1, QC_WORDS_TALLEST))) }))
       .lies_along(view::Live::Is(view::Lies::Middle))
-      .points(view::Live::By(fn() { !gone() }))
+      .points(view::Live::By(fn() { !gone() && (editing() || st_now().text != "") }))
       let tf = ui::field(
         eb,
         field,
@@ -725,6 +859,7 @@ pub fn quick_chat_words_layer(
         min_lines=1,
         max_lines_by=fn() { (QC_WORDS_TALLEST / qcw_line(fit().0)).floor().to_int() },
         enter_sends=true,
+        centered=true,
         edited=fn(next : String) {
           edited()
           model.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::SetText(next)))
@@ -738,7 +873,11 @@ pub fn quick_chat_words_layer(
           if (editing() || field.composing()) && !gone() { (qcw_words_ink, 0xFFFFFF00L, 0xFFFFFFFFL) } else { (0xFFFFFF00L, 0xFFFFFF00L, 0xFFFFFF00L) }
         },
       )
-      let _ = tf.cursor(view::Live::Is(Some(view::Cursor::Arrow)))
+      let _ = tf
+      .cursor(view::Live::Is(Some(view::Cursor::Arrow)))
+      .words_halo(view::Live::By(fn() {
+        if (editing() || field.composing()) && !gone() { qcw_halo } else { (0.0, 0L) }
+      }))
       field_view.v = Some(tf)
       // A click on the words while listening opens them for editing, the caret where it fell (main.rs:897-918): the
       // editor lies over them all along, unseen till then.
@@ -947,6 +1086,26 @@ pub fn quick_chat_words_layer(
       0.85,
     )
   })
+  // Publish declarative OS hit-test rects whenever panel size, DPI scale, reveal state, phase, words, scroll, or leaving changes.
+  let last_rects : signals::Ref[Option[Array[(Double, Double, Double, Double)]]] = signals::ref_new(None)
+  stage.reacts(
+    fn() {
+      let (sw, sh) = stage.laid_size_told().unwrap_or((0.0, 0.0))
+      let st = st_now()
+      let (_, th) = fit()
+      quick_chat_words_hit_rects(sw, sh, st.phase, st.text, th, scroll_back.get(), gone=gone(), revealing=revealing(), scale=stage.pixel_scale())
+    },
+    fn(rects : Array[(Double, Double, Double, Double)]) {
+      let same = match last_rects.v {
+        Some(prev) => prev == rects
+        None => false
+      }
+      if !same {
+        last_rects.v = Some(rects)
+        on_hit_rects(rects)
+      }
+    },
+  )
   // (Return and the send button send by one rule: what the native host's send() takes)
   send
 }

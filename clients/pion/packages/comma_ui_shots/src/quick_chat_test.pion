@@ -1,0 +1,76 @@
+// Use the native offscreen host here so the app's pure tests can run without a GPU.
+import "comma_app"
+import "film"
+import "host"
+import "ui"
+
+test "Quick Chat samples new desktop mips and leaves unaffected pixels transparent" {
+  host::install()
+  debug_assert(film::init_offscreen(512.0, 256.0, 2.0), "offscreen host")
+  guard ui::CustomShader::compile_portable(comma_app::namedrop_shader()) is Ok(fx) else { panic("NameDrop shader") }
+  // Every mip above level zero averages these one-pixel stripes. Change the white stripe
+  // on the second frame so reusing the first mip chain cannot pass.
+  guard ui::CustomShader::compile_portable(
+    "vec4 invar_frag(vec2 uv) { return vec4(mod(floor(uv.x * 1024.0), 2.0) * invar_u(0).xyz, 1.0); }",
+  ) is Ok(stripes) else { panic("desktop shader") }
+  let desktop = ui::ShaderTarget::new(1024, 512, mipmaps=true)
+  let overlay = ui::ShaderTarget::new(1024, 512)
+  let effect = comma_app::NameDropEffect::new()
+  effect.layout(1024.0, 512.0, comma_app::quick_chat_stage_width(1024.0, 512.0, scale=2.0))
+  // Isolate blur from lift, dimming and light. The even pixel underneath is black.
+  let blur = comma_app::NameDropValues::{ ..effect.values(0.0, true, 10.0), blur: 12.0 }
+  let edge = 4 * 400 * 1024
+  let center = edge + 4 * 512
+  for level in [1.0, 0.5] {
+    debug_assert(stripes.run(desktop, uniforms=[level, level, level, 1.0]), "new desktop frame")
+    debug_assert(fx.run(overlay, uniforms=blur.to_uniforms(), inputs=[desktop.texture_id()]), "draw with mips")
+    guard overlay.read_rgba() is Some((_, _, pixels)) else { panic("read overlay") }
+    debug_assert((pixels[center].to_int().to_double() - level * 127.5).abs() <= 2.0, "blur reaches this frame's mean")
+    debug_assert(pixels[center + 3] == pixels[center] && pixels[3].to_int() == 0 && pixels[edge + 3].to_int() == 0, "premultiplied over black, clear above and beside")
+  }
+  effect.present(0.0)
+  let fallback = effect.values(1.6, false, 0.0)
+  debug_assert(fx.run(overlay, uniforms=fallback.to_uniforms()), "waiting for capture")
+  guard overlay.read_rgba() is Some((_, _, px)) else { panic("read fallback") }
+  debug_assert(px[3].to_int() == 0 && px[center + 3].to_int() > 0 && px[edge + 3].to_int() == 0, "local lighting without an opaque desktop")
+  overlay.destroy()
+  desktop.destroy()
+  fx.destroy()
+  stripes.destroy()
+}
+
+test "Quick Chat samples the desktop from the bottom with the Windows two-DIP top inset" {
+  host::install()
+  debug_assert(film::init_offscreen(256.0, 128.0, 2.0), "offscreen host")
+  guard ui::CustomShader::compile_portable(comma_app::namedrop_shader()) is Ok(fx) else { panic("NameDrop shader") }
+  guard ui::CustomShader::compile_portable(
+    "vec4 invar_frag(vec2 uv) { return vec4(vec3(mod(floor(uv.y * 260.0), 2.0)), 1.0); }",
+  ) is Ok(rows) else { panic("desktop rows") }
+  let desktop = ui::ShaderTarget::new(512, 260, mipmaps=true)
+  let overlay = ui::ShaderTarget::new(512, 256)
+  let effect = comma_app::NameDropEffect::new()
+  effect.layout(512.0, 256.0, comma_app::quick_chat_stage_width(512.0, 256.0, scale=2.0))
+  let blur = comma_app::NameDropValues::{ ..effect.values(0.0, true, 9.0), blur: 12.0 }
+  debug_assert(rows.run(desktop), "alternating black and white desktop rows")
+  let u = blur.to_uniforms(texture_size=Some((desktop.width(), desktop.height())))
+  debug_assert(fx.run(overlay, uniforms=u, inputs=[desktop.texture_id()]), "draw inset window")
+  guard overlay.read_rgba() is Some((_, _, pixels)) else { panic("overlay readback") }
+  guard desktop.read_rgba() is Some((_, _, background)) else { panic("desktop readback") }
+  // In the blur core each row should reach the same gray when composited over physical row y+4.
+  // Stretching the capture shifts the stripes and makes the recovered color oscillate.
+  for y in 0..<256 {
+    let edge = 4 * y * 512
+    debug_assert(pixels[edge + 3].to_int() == 0, "clear beside the effect")
+    let i = edge + 4 * 256
+    if y < 50 { debug_assert(pixels[i + 3].to_int() == 0, "clear above the effect") }
+    if y >= 184 {
+      let base = background[i + 4 * 4 * 512].to_int()
+      let color = pixels[i].to_int() + base * (255 - pixels[i + 3].to_int()) / 255
+      debug_assert(color >= 125 && color <= 130, "bottom-aligned row \{y} resolved to \{color}")
+    }
+  }
+  overlay.destroy()
+  desktop.destroy()
+  fx.destroy()
+  rows.destroy()
+}

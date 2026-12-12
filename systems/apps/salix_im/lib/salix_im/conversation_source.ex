@@ -258,6 +258,11 @@ defmodule SalixIM.ConversationSource do
             |> Map.put("session_id", binding.session_id)
         })
 
+      record =
+        if short_lived_task_opening?(binding, message, record),
+          do: Map.put(record, "short_lived_task_opening", true),
+          else: record
+
       with {:ok, _agent_id, payload, opts} <- materialize(binding, message, record) do
         payload =
           payload
@@ -289,6 +294,40 @@ defmodule SalixIM.ConversationSource do
        }}
     end
   end
+
+  defp short_lived_task_opening?(
+         %{
+           agent: %{"role" => "worker"},
+           conversation: %{"kind" => "agent_task"} = conversation,
+           start_seq: 0
+         } = binding,
+         %{"seq" => 1, "kind" => "message", "actor_type" => "agent"} = message,
+         record
+       ) do
+    metadata = conversation["metadata"] || %{}
+    refs = conversation["source_refs"] || %{}
+
+    record["participant_role_label"] != "delegator" and
+      not switch_context?(binding, message) and
+      is_nil(message["agent_redelivery"]) and
+      is_nil(message["agent_input"]) and
+      get_in(message, ["metadata", "message_type"]) == "task_command" and
+      record["owner_comma_interaction_v1"] != true and
+      not is_map(record["task_loop_request"]) and
+      record["conversation_multi_session"] != true and
+      is_nil(conversation["runs_on"]) and
+      get_in(conversation, ["schedule", "schedule_id"]) in [nil, ""] and
+      Enum.all?(
+        ~w(task_request_id requester_origin triage_investigation meeting_preparation meeting_plan_id),
+        &is_nil(refs[&1])
+      ) and
+      Enum.all?(
+        ~w(task_request privacy privacy_cft collaboration desktop_meeting triage_investigation cross_swarm_ask),
+        &is_nil(metadata[&1])
+      )
+  end
+
+  defp short_lived_task_opening?(_binding, _message, _record), do: false
 
   # A scan-only frontier advance can still be the first event that births a new
   # Worker Session (for example a Meeting Task whose `seq=1` is context-only).
@@ -465,6 +504,7 @@ defmodule SalixIM.ConversationSource do
       record =
         record
         |> Map.merge(facts)
+        |> Map.delete("short_lived_task_opening")
         |> Map.put(
           "source_message_id_suffix",
           "redelivery:" <> SalixStore.Crypto.hex(replay["request_id"])

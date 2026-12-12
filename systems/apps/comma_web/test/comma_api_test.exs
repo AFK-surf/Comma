@@ -4479,13 +4479,20 @@ defmodule CommaWeb.CommaApiTest do
      ]}
   end
 
-  defp eventually(fun, retries \\ 1500), do: do_eventually(fun, retries, 5)
+  defp eventually(fun, retries \\ 1500) do
+    do_eventually(fun, max(retries, 0) * 20, 4, 1)
+  end
 
-  defp do_eventually(fun, retries, sleep_ms) do
+  defp do_eventually(fun, remaining_ms, yields_left, sleep_ms) do
     case fun.() do
-      nil when retries > 0 ->
-        SystemsRuntime.Proc.sleep(sleep_ms)
-        do_eventually(fun, retries - 1, min(sleep_ms * 2, 20))
+      nil when yields_left > 0 ->
+        :erlang.yield()
+        do_eventually(fun, remaining_ms, yields_left - 1, sleep_ms)
+
+      nil when remaining_ms > 0 ->
+        step = min(sleep_ms, remaining_ms)
+        SystemsRuntime.Proc.sleep(step)
+        do_eventually(fun, remaining_ms - step, 0, min(sleep_ms * 2, 20))
 
       nil ->
         flunk("condition did not become true")

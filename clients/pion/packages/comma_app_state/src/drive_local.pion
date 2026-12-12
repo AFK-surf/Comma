@@ -11,7 +11,7 @@ pub let drive_sync_history_max : Int = 500
 
 ///|
 /// Status of the local Synchronicity Drive node.
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum DriveNodeStatus {
   NodeOff
   NodeStarting
@@ -22,7 +22,7 @@ pub enum DriveNodeStatus {
 
 ///|
 /// Version selection policy (`clients/packages/core/src/contract.ts` `DriveVersionPolicy`).
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum DriveVersionPolicy {
   PolicyNewest
   PolicyStrict
@@ -39,7 +39,7 @@ pub fn DriveVersionPolicy::wire(self : DriveVersionPolicy) -> String {
 
 ///|
 /// A device participating in the Drive cluster (`DriveDevice`).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct DriveDevice {
   id : String
   label : String
@@ -48,7 +48,7 @@ pub struct DriveDevice {
 
 ///|
 /// One version of a diverged file across devices (`DriveFileVersion`).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct DriveFileVersion {
   id : String
   device_id : String
@@ -61,7 +61,7 @@ pub struct DriveFileVersion {
 
 ///|
 /// Direction of a local sync history entry.
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum DriveSyncDirection {
   SyncUpload
   SyncDownload
@@ -69,7 +69,7 @@ pub enum DriveSyncDirection {
 
 ///|
 /// Operation recorded in local sync history.
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum DriveSyncOperation {
   SyncAdded
   SyncUpdated
@@ -78,7 +78,7 @@ pub enum DriveSyncOperation {
 
 ///|
 /// Outcome of a local sync history entry.
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum DriveSyncStatus {
   SyncSuccess
   SyncFailed
@@ -86,7 +86,7 @@ pub enum DriveSyncStatus {
 
 ///|
 /// One row in `DriveSyncHistoryDialog` (`DriveSyncHistoryEntry`).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct DriveSyncHistoryEntry {
   id : String
   name : String
@@ -102,7 +102,7 @@ pub struct DriveSyncHistoryEntry {
 
 ///|
 /// Local Drive node projection held in `SurfaceState`.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct DriveLocalState {
   node : DriveNodeStatus
   local_sync_enabled : Bool

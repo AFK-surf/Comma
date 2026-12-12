@@ -690,6 +690,9 @@ defmodule SalixAgent.ToolDisclosure do
     candidates
     |> maybe_reject_family("group.", fn -> group_search_configured?(ctx) end)
     |> maybe_reject_family("swarm.", fn -> Map.get(ctx, :cross_swarm_ask) == true end)
+    |> maybe_reject_family(SalixAgent.Tools.OperatorProbation.tool_name(), fn ->
+      Map.get(ctx, :operator_swarm) == true
+    end)
     |> maybe_reject_family("cxo.", fn ->
       SalixAgent.Tools.CxoTaskSearch.enabled?(tenant_id(ctx), group_id(ctx))
     end)

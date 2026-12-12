@@ -48,7 +48,7 @@ test "home rail handle: collapsed left and right handles span full height, cente
   // Collapse right rail (Decisions)
   let right_collapse = msg("home_collapse_panel", args=[("panel", en_zh("Decisions", "待拍板"))])
   t.click(view::Role::Button, label=right_collapse)
-  t.run_shown(250.0)
+  t.run_shown(550.0)
 
   let right_expand = msg("home_expand_panel", args=[("panel", en_zh("Decisions", "待拍板"))])
   let rh = t.get(view::Role::Button, label=right_expand).rect
@@ -107,7 +107,7 @@ test "home rail handle: collapsed left and right handles span full height, cente
   // Collapse left rail (Greeting) and check same full-height & 50% vertical centering
   let left_collapse = msg("home_collapse_panel", args=[("panel", msg("home_greet_panel"))])
   t.click(view::Role::Button, label=left_collapse)
-  t.run_shown(250.0)
+  t.run_shown(550.0)
   let left_expand = msg("home_expand_panel", args=[("panel", msg("home_greet_panel"))])
   let lh = t.get(view::Role::Button, label=left_expand).rect
   debug_assert(lh.2 >= 15.5 && lh.2 <= 16.5, "left collapsed handle width is 16px: got \{lh.2}")
@@ -195,10 +195,10 @@ test "home rail handle: expanded left and right handles show 3s region hint on r
     None => debug_assert(false, "pressed pill visible")
   }
   t.button_up(lx, ly, 1)
-  t.run_shown(250.0)
+  t.run_shown(550.0)
   // Re-expand left rail (since press < 3px collapsed it) to verify right expanded handle symmetry
   t.click(view::Role::Button, label=msg("home_expand_panel", args=[("panel", msg("home_greet_panel"))]))
-  t.run_shown(250.0)
+  t.run_shown(550.0)
 
   // Direct hover on right expanded handle: ResizeX cursor, 1px hairline, 48pt fg_quinary pill
   let rh2 = t.get(view::Role::Button, label=right_label).rect
@@ -247,17 +247,17 @@ test "home rail handle: window-edge pointer move wakes collapsed handle, drag pa
   }
   // Re-expand Decisions
   t.click(view::Role::Button, label=right_expand)
-  t.run_shown(250.0)
+  t.run_shown(550.0)
 
   // 2) Dragging Greet handle below min width (to x=2) collapses Greet rail; dragging Decisions past right edge (x=1438) collapses Decisions
   let lh = t.get(view::Role::Button, label=left_collapse).rect
   t.drag(lh.0 + lh.2 / 2.0, lh.1 + lh.3 / 2.0, 2.0, lh.1 + lh.3 / 2.0, steps=8)
-  t.run_shown(250.0)
+  t.run_shown(550.0)
   debug_assert(t.query(view::Role::Button, label=left_expand) is Some(_) && t.query(view::Role::Button, label=left_collapse) is None, "dragging Greet below min width collapses Greet rail")
 
   // Re-expand Greet, Tab-focus Greet handle, widen via ArrowRight, then press Home key: resets to home_rail_min_width WITHOUT collapsing
   t.click(view::Role::Button, label=left_expand)
-  t.run_shown(250.0)
+  t.run_shown(550.0)
   let mut focused_left = false
   for _i in 0..<80 {
     t.key(ui::key_tab)
@@ -280,7 +280,7 @@ test "home rail handle: window-edge pointer move wakes collapsed handle, drag pa
 
   let r_exp = t.get(view::Role::Button, label=right_collapse).rect
   t.drag(r_exp.0 + r_exp.2 / 2.0, r_exp.1 + r_exp.3 / 2.0, 1438.0, r_exp.1 + r_exp.3 / 2.0, steps=8)
-  t.run_shown(250.0)
+  t.run_shown(550.0)
   debug_assert(t.query(view::Role::Button, label=right_expand) is Some(_) && t.query(view::Role::Button, label=right_collapse) is None, "dragging Decisions below min width collapses Decisions rail")
 
   // 3) Opening Command Palette clears expanded region-hint within 400ms
@@ -312,7 +312,7 @@ test "home rail handle: drag widening then reversing past min width commits last
   debug_assert((previewed_w - 340.0).abs() <= 2.0, "Greet widened to ~340pt during drag: got \{previewed_w}")
   t.move_to(2.0, sy)
   t.button_up(2.0, sy, 1)
-  t.run_shown(250.0)
+  t.run_shown(550.0)
 
   debug_assert(t.query(view::Role::Button, label=left_expand) is Some(_) && t.query(view::Role::Button, label=left_collapse) is None, "Greet collapsed on reverse drag past min width")
   let saved = m.pref("homeGreetWidth", "").to_int()
@@ -348,4 +348,133 @@ test "home rail handle: with the Chat Sidebar open Home lays out its rails as in
   let (alone_card, alone_x, alone_w) = lay(card + comma_app_state::left_rail_width + comma_tokens::space_xs, false)
   debug_assert(alone_card == card, "the same route card: \{alone_card} and \{card}")
   debug_assert(beside_w == alone_w && beside_x == alone_x, "Router Chat's composer as wide beside the sidebar (\{beside_x} +\{beside_w}) as alone (\{alone_x} +\{alone_w})")
+}
+
+fn rh_word_alpha(t : ui::Tester, text : String) -> Double {
+  let mut best = 0.0
+  for d in t.drawn() {
+    if d.words == text && d.alpha > best {
+      best = d.alpha
+    }
+  }
+  best
+}
+
+fn rh_region_word_alpha(t : ui::Tester, r : (Double, Double, Double, Double)) -> Double {
+  let mut best = 0.0
+  for d in t.drawn() {
+    if d.words != "" && d.x >= r.0 - 20.0 && d.x <= r.0 + r.2 + 20.0 && d.y >= r.1 && d.y <= r.1 + r.3 && d.alpha > best {
+      best = d.alpha
+    }
+  }
+  best
+}
+
+test "home rail fold: left and right rails animate with motionRailFold spring, fade out by 40% fold, and settle to 0 FPS" {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let t = rh_page(m)
+  let left_collapse = msg("home_collapse_panel", args=[("panel", msg("home_greet_panel"))])
+  let left_expand = msg("home_expand_panel", args=[("panel", msg("home_greet_panel"))])
+  let right_collapse = msg("home_collapse_panel", args=[("panel", en_zh("Decisions", "待拍板"))])
+  let right_expand = msg("home_expand_panel", args=[("panel", en_zh("Decisions", "待拍板"))])
+  let greet_rect = t.get(view::Role::Group, label=msg("home_greet_panel")).rect
+  let deck_word = en_zh("To decide", "待拍板")
+
+  let lx_open = t.get(view::Role::Button, label=left_collapse).rect.0
+  let rx_open = t.get(view::Role::Button, label=right_collapse).rect.0
+  debug_assert(rh_region_word_alpha(t, greet_rect) >= 0.99, "greeting visible at rest")
+  debug_assert(rh_word_alpha(t, deck_word) >= 0.99, "decisions visible at rest")
+
+  // Collapse left rail: moves smoothly through mid-flight, fades content by 40% fold, settles cleanly to 0 FPS
+  t.click(view::Role::Button, label=left_collapse)
+  t.run_shown(35.0)
+  let lx_early = t.get(view::Role::Button, label=left_expand).rect.0
+  let ga_early = rh_region_word_alpha(t, greet_rect)
+  debug_assert(lx_early < lx_open - 15.0 && lx_early > 140.0, "left handle mid-fold at 35ms: lx_early=\{lx_early}, lx_open=\{lx_open}")
+  debug_assert(ga_early > 0.01 && ga_early < 0.95, "left rail surface fades during early fold: alpha=\{ga_early}")
+  t.run_shown(100.0)
+  let lx_mid = t.get(view::Role::Button, label=left_expand).rect.0
+  let ga_mid = rh_region_word_alpha(t, greet_rect)
+  debug_assert(lx_mid < lx_early - 15.0, "left handle continues gliding left: lx_mid=\{lx_mid}, lx_early=\{lx_early}")
+  debug_assert(ga_mid <= 0.01, "left rail surface faded out past 40% fold: alpha=\{ga_mid}")
+  t.run_shown(500.0)
+  let lx_closed = t.get(view::Role::Button, label=left_expand).rect.0
+  debug_assert(lx_closed < lx_mid - 10.0 && lx_closed < 120.0, "left handle settles at leading edge: lx_closed=\{lx_closed}")
+  t.run_shown(1400.0)
+  debug_assert(!t.wanted_after().is_finite(), "collapsed left rail settles to 0 FPS: why=\{t.wanted_why()}")
+
+  // Expand left rail: glides back smoothly from leading edge to open width
+  t.click(view::Role::Button, label=left_expand)
+  t.run_shown(50.0)
+  let lx_reopen = t.get(view::Role::Button, label=left_collapse).rect.0
+  debug_assert(lx_reopen > lx_closed + 15.0 && lx_reopen < lx_open - 15.0, "left handle mid-expand at 50ms: lx_reopen=\{lx_reopen}, closed=\{lx_closed}, open=\{lx_open}")
+  t.run_shown(550.0)
+  let lx_back = t.get(view::Role::Button, label=left_collapse).rect.0
+  debug_assert((lx_back - lx_open).abs() <= 1.0, "left handle returns to open position: lx_back=\{lx_back}, lx_open=\{lx_open}")
+  debug_assert(rh_region_word_alpha(t, greet_rect) >= 0.99, "greeting fully visible after expand")
+
+  // Collapse right rail: glides smoothly to trailing edge, fades To decide by 40% fold
+  t.click(view::Role::Button, label=right_collapse)
+  t.run_shown(50.0)
+  let rx_early = t.get(view::Role::Button, label=right_expand).rect.0
+  debug_assert(rx_early > rx_open + 15.0 && rx_early < 1380.0, "right handle mid-fold at 50ms: rx_early=\{rx_early}, rx_open=\{rx_open}")
+  t.run_shown(100.0)
+  let rx_mid = t.get(view::Role::Button, label=right_expand).rect.0
+  debug_assert(rx_mid > rx_early + 15.0, "right handle continues gliding right: rx_mid=\{rx_mid}, rx_early=\{rx_early}")
+  debug_assert(rh_word_alpha(t, deck_word) <= 0.01, "decisions faded out past 40% fold")
+  t.run_shown(500.0)
+  let rx_closed = t.get(view::Role::Button, label=right_expand).rect.0
+  debug_assert(rx_closed > rx_mid && rx_closed > 1380.0, "right handle settles at trailing edge: rx_closed=\{rx_closed}")
+
+  // Expand right rail: glides smoothly back to open width and settles to 0 FPS
+  t.click(view::Role::Button, label=right_expand)
+  t.run_shown(50.0)
+  let rx_reopen = t.get(view::Role::Button, label=right_collapse).rect.0
+  debug_assert(rx_reopen < rx_closed - 15.0 && rx_reopen > rx_open + 15.0, "right handle mid-expand at 50ms: rx_reopen=\{rx_reopen}")
+  t.run_shown(600.0)
+  let rx_back = t.get(view::Role::Button, label=right_collapse).rect.0
+  debug_assert((rx_back - rx_open).abs() <= 1.0, "right handle returns to open position: rx_back=\{rx_back}, rx_open=\{rx_open}")
+  debug_assert(rh_word_alpha(t, deck_word) >= 0.99, "decisions fully visible after expand")
+  t.run_shown(3400.0)
+  debug_assert(!t.wanted_after().is_finite(), "expanded rails settle to 0 FPS: why=\{t.wanted_why()}")
+  t.dispose()
+}
+
+test "home rail fold: mid-fold reversal turns smoothly, while reduced motion and route auto-fold snap in one step" {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let t = rh_page(m)
+  let left_collapse = msg("home_collapse_panel", args=[("panel", msg("home_greet_panel"))])
+  let left_expand = msg("home_expand_panel", args=[("panel", msg("home_greet_panel"))])
+  let right_collapse = msg("home_collapse_panel", args=[("panel", en_zh("Decisions", "待拍板"))])
+  let lx_open = t.get(view::Role::Button, label=left_collapse).rect.0
+
+  // Mid-fold reversal: collapse then immediately re-expand at 70ms; spring preserves velocity and turns smoothly back
+  t.click(view::Role::Button, label=left_collapse)
+  t.run_shown(70.0)
+  let lx_turn = t.get(view::Role::Button, label=left_expand).rect.0
+  debug_assert(lx_turn > 140.0 && lx_turn < lx_open - 20.0, "mid-fold before reversal: lx_turn=\{lx_turn}")
+  t.click(view::Role::Button, label=left_expand)
+  t.run_shown(160.0)
+  let lx_after_turn = t.get(view::Role::Button, label=left_collapse).rect.0
+  debug_assert(lx_after_turn > lx_turn, "reversed spring swings back past turn point toward open: lx_after_turn=\{lx_after_turn}, lx_turn=\{lx_turn}")
+  t.run_shown(500.0)
+  debug_assert((t.get(view::Role::Button, label=left_collapse).rect.0 - lx_open).abs() <= 1.0, "reversal settles back at open position")
+
+  // Reduced motion snaps immediately in one frame
+  ui::set_reduced_motion(Some(true))
+  t.click(view::Role::Button, label=left_collapse)
+  t.run_shown(16.0)
+  let lx_rm = t.get(view::Role::Button, label=left_expand).rect.0
+  debug_assert(lx_rm < 120.0, "reduced motion snaps left handle in one step: lx_rm=\{lx_rm}")
+  t.click(view::Role::Button, label=left_expand)
+  t.run_shown(16.0)
+  debug_assert((t.get(view::Role::Button, label=left_collapse).rect.0 - lx_open).abs() <= 1.0, "reduced motion snaps expand in one step")
+  ui::set_reduced_motion(None)
+
+  // Route-width auto-fold lands immediately with no handle and no lingering animation
+  debug_assert(t.query(view::Role::Button, label=right_collapse) is Some(_), "right handle present on wide route")
+  m.act(comma_app_state::AppAction::Resized(820.0 + 72.0, 900.0, 400.0))
+  t.run_shown(16.0)
+  debug_assert(m.folds.get().tasks && t.query(view::Role::Button, label=right_collapse) is None, "narrow route auto-folds right rail in one step")
+  t.dispose()
 }

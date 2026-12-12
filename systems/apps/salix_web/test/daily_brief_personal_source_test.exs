@@ -52,18 +52,7 @@ defmodule Salix.Bindings.DailyBriefPersonalSourceTest do
     start_supervised!(SalixStore.S3.Fake)
     SystemsRuntime.put_env(:salix_web, :daily_brief_test_owner, SystemsRuntime.Proc.self())
 
-    bandit =
-      start_supervised!(
-        {Bandit,
-         plug: SlackStub,
-         scheme: :http,
-         ip: {127, 0, 0, 1},
-         port: 0,
-         startup_log: false,
-         thousand_island_options: [num_acceptors: 2]}
-      )
-
-    {:ok, {_ip, port}} = ThousandIsland.listener_info(bandit)
+    port = SalixIM.TestSupport.BanditServer.start_plug!(SlackStub)
     SystemsRuntime.put_env(:salix_im, :slack_api_base_url, "http://127.0.0.1:#{port}/api")
 
     on_exit(fn ->

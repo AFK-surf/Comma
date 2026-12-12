@@ -12,6 +12,11 @@ defmodule SalixAgent.TailnetTest do
   alias SalixAgent.Tools.Tailnet, as: Tools
   alias SalixStore.{Ids, S3}
 
+  setup_all do
+    peer = TailnetTestPeer.start_shared_peer!()
+    {:ok, shared_peer: peer}
+  end
+
   setup do
     previous = SystemsRuntime.get_env(:salix_store, :s3_backend)
     SystemsRuntime.put_env(:salix_store, :s3_backend, S3.Fake)
@@ -22,6 +27,8 @@ defmodule SalixAgent.TailnetTest do
     end
 
     on_exit(fn ->
+      Owner.drain()
+
       if previous,
         do: SystemsRuntime.put_env(:salix_store, :s3_backend, previous),
         else: SystemsRuntime.delete_env(:salix_store, :s3_backend)
@@ -34,6 +41,8 @@ defmodule SalixAgent.TailnetTest do
 
   test "an approved node serves dials, survives its owner and leaves on disconnect",
        %{group_id: group_id} do
+    # This test asserts an exact singleton peer list (`["nas"]`), so it uses a
+    # fresh testcontrol server isolated from any earlier test registrations.
     peer = TailnetTestPeer.start!()
 
     # Before approval the Group has a login link and nothing to dial.
@@ -91,8 +100,11 @@ defmodule SalixAgent.TailnetTest do
              Tailnet.dial(group_id, "nas", 7, 5_000)
   end
 
-  test "web.http_request reaches a tailnet device with via_tailnet", %{group_id: group_id} do
-    peer = TailnetTestPeer.start!()
+  test "web.http_request reaches a tailnet device with via_tailnet", %{
+    group_id: group_id,
+    shared_peer: shared_peer
+  } do
+    peer = TailnetTestPeer.use_shared!(shared_peer)
     {:ok, pending} = Tailnet.connect(group_id, %{}, "salix_admin")
     TailnetTestPeer.approve!(peer, pending["login_url"])
     TailnetTestPeer.await_state!(group_id, "running")
@@ -133,9 +145,10 @@ defmodule SalixAgent.TailnetTest do
 
   test "only the Router manages the tailnet and sees the login link", %{
     agent_id: agent_id,
-    group_id: group_id
+    group_id: group_id,
+    shared_peer: shared_peer
   } do
-    TailnetTestPeer.start!()
+    TailnetTestPeer.use_shared!(shared_peer)
     tenant_id = Ids.tenant_id_from_group!(group_id)
     TestSupport.create_control_agent!(agent_id, %{"role" => "worker"})
     worker = %{agent_id: agent_id, group_id: group_id, tenant_id: tenant_id}

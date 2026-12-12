@@ -12,12 +12,17 @@ defmodule Comma.AppleAuthTest do
     if context[:analytics], do: Comma.AnalyticsTestSupport.setup_collector(), else: :ok
   end
 
-  setup do
-    Comma.AuthChallengeStore.Memory.reset!()
-    previous = SystemsRuntime.get_env(:comma_core, :apple_auth)
+  setup_all do
     key = JOSE.JWK.generate_key({:rsa, 2048})
     {_, public} = key |> JOSE.JWK.to_public() |> JOSE.JWK.to_map()
     public = Map.merge(public, %{"kid" => "apple-test", "alg" => "RS256", "use" => "sig"})
+    attacker = JOSE.JWK.generate_key({:rsa, 2048})
+    %{key: key, public: public, attacker: attacker}
+  end
+
+  setup %{key: key, public: public} do
+    Comma.AuthChallengeStore.Memory.reset!()
+    previous = SystemsRuntime.get_env(:comma_core, :apple_auth)
 
     SystemsRuntime.put_env(:comma_core, :apple_auth,
       client_id: "surf.comma.ios.test",
@@ -131,7 +136,7 @@ defmodule Comma.AppleAuthTest do
   end
 
   test "wrong issuer, audience, nonce, expiry, future issued-at, and signature cannot authenticate",
-       %{key: key} do
+       %{key: key, attacker: attacker} do
     {:ok, attempt} = AppleAuth.start_attempt()
 
     expected = %{
@@ -153,8 +158,6 @@ defmodule Comma.AppleAuthTest do
       assert {:error, :invalid_apple_credential} =
                AppleToken.verify(token(key, claims(attempt, override)), expected)
     end
-
-    attacker = JOSE.JWK.generate_key({:rsa, 2048})
 
     assert {:error, :invalid_apple_credential} =
              AppleToken.verify(token(attacker, claims(attempt)), expected)

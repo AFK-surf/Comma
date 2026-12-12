@@ -925,8 +925,12 @@ defmodule BridgeForTeams.TriageEngineAcceptanceTest do
     worker_id = result["worker_agent_id"]
     task_id = result["conversation_id"]
 
-    assert_receive {:worker_command, ^worker_id,
-                    %{trusted_origin: %{"conversation_id" => ^task_id}} = command}
+    command =
+      SystemsRuntime.Proc.receive do
+        {:worker_command, ^worker_id,
+         %{trusted_origin: %{"conversation_id" => ^task_id}} = command} ->
+          command
+      end
 
     tool_context = %{
       "session_id" => command.session_id,

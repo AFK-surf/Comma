@@ -17,6 +17,11 @@ defmodule BridgeForTeamsWeb.DashboardCase do
   """
   use ExUnit.CaseTemplate
 
+  import Phoenix.ConnTest, only: [get: 2, json_response: 2]
+  require SystemsRuntime.Proc
+
+  @endpoint BridgeForTeamsWeb.DashboardEndpoint
+
   using do
     quote do
       use Phoenix.VerifiedRoutes,
@@ -54,6 +59,38 @@ defmodule BridgeForTeamsWeb.DashboardCase do
     end)
 
     {:ok, conn: Phoenix.ConnTest.build_conn()}
+  end
+
+  @doc "Counts BridgeForTeams repo queries issued by a successful dashboard GET."
+  def query_count(conn, path) do
+    test_pid = SystemsRuntime.Proc.self()
+    handler = "dashboard-query-count-#{SystemsRuntime.Proc.unique_integer([:positive])}"
+
+    :ok =
+      SystemsRuntime.Telemetry.attach(
+        handler,
+        [:bridge_for_teams, :repo, :query],
+        fn _event, _measurements, _metadata, _config ->
+          if SystemsRuntime.Proc.self() == test_pid,
+            do: SystemsRuntime.Proc.send(test_pid, :repo_query)
+        end,
+        nil
+      )
+
+    try do
+      conn |> get(path) |> json_response(200)
+      count_repo_queries(0)
+    after
+      SystemsRuntime.Telemetry.detach(handler)
+    end
+  end
+
+  defp count_repo_queries(count) do
+    SystemsRuntime.Proc.receive do
+      :repo_query -> count_repo_queries(count + 1)
+    after
+      0 -> count
+    end
   end
 
   @doc """

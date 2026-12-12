@@ -333,12 +333,12 @@ defmodule Comma.Accounts.SessionsTest do
         interaction_budget_remaining: 1
       )
 
-    results =
-      ["request-a", "request-b"]
-      |> Enum.map(fn operation_id ->
+    tasks =
+      Enum.map(["request-a", "request-b"], fn operation_id ->
         SystemsRuntime.Task.async(fn -> Comma.Accounts.consume_budget(session, operation_id) end)
       end)
-      |> SystemsRuntime.Task.await_many(:infinity)
+
+    results = SystemsRuntime.Task.await_many(tasks, :infinity)
 
     assert Enum.count(results, &match?({:ok, _}, &1)) == 1
     assert Enum.count(results, &match?({:error, :budget_exhausted}, &1)) == 1

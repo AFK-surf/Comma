@@ -27,7 +27,7 @@ import "ooxml_zip"
 /// Which updater a build has: Invar's (its own feed), the Velopack install's, the Velopack install's without the
 /// Velopack library it needs (said, never taken for "no updates": a switched user would stay on one version unseen),
 /// or none.
-#derive(Eq, Show)
+#derive(Eq)
 pub enum UpdateKind {
   InvarUpdates
   VelopackUpdates
@@ -65,7 +65,7 @@ pub fn velo_bound_entries() -> Int {
 ///|
 /// The Velopack install a program runs in: its root (`Update.exe` there), `current\` (the program and `sq.version`),
 /// and what `sq.version` says (package id, version, channel).
-#derive(Eq, Show)
+#derive(Eq)
 pub struct VeloInstall {
   pub root : String
   pub current : String
@@ -135,7 +135,7 @@ pub fn velo_feed_url(feed_base : String, channel : String, sq_channel : String) 
 
 ///|
 /// A full package the feed offers.
-#derive(Eq, Show)
+#derive(Eq)
 pub struct VeloAsset {
   pub id : String
   pub version : String
@@ -222,7 +222,7 @@ fn hex64(s : String) -> Bool {
 ///|
 /// What a Velopack package says of itself: its nuspec's id, version and channel, and the SHA-256 of the updater it
 /// carries (`Squirrel.exe`, which the SDK puts in the install's root as `Update.exe`).
-#derive(Eq, Show)
+#derive(Eq)
 pub struct VeloManifest {
   pub id : String
   pub version : String
@@ -349,7 +349,7 @@ pub fn velo_partial_name(file : String) -> String {
 ///|
 /// Where a downloaded package stands (`velopack-candidate.json`): verified and ready, handed to Update.exe (`starting`,
 /// written before the hand-over), or failed (sticky for its SHA-256: a check that finds it again keeps it failed).
-#derive(Eq, Show)
+#derive(Eq)
 pub enum VeloState {
   VeloReady
   VeloStarting
@@ -359,7 +359,7 @@ pub enum VeloState {
 ///|
 /// One hand-over: how it was asked (`button`, `start`) and how it ended (`started`, `installed`, `failed`,
 /// `spawn-failed`).
-#derive(Eq, Show)
+#derive(Eq)
 pub struct VeloAttempt {
   pub how : String
   pub result : String
@@ -368,7 +368,7 @@ pub struct VeloAttempt {
 ///|
 /// The candidate: the package under `packages\` (`file`), what it is (id, version, channel, SHA-256, size), the feed it
 /// came from, where it stands and its hand-overs.
-#derive(Eq, Show)
+#derive(Eq)
 pub struct VeloLedger {
   pub file : String
   pub id : String
@@ -456,36 +456,65 @@ pub fn parse_velo_ledger(text : String) -> Option[VeloLedger] {
 }
 
 ///|
+/// Maximum bounded automatic retries on subsequent launches (`how == "start"`) for the same SHA-256 artefact after
+/// a transient apply failure, before stopping automatic retries while keeping the old version usable and preserving
+/// the user's manual button retry.
+pub let VELO_START_AUTO_RETRIES : Int = 2
+
+///|
 /// The ledger after a package was downloaded, verified and its updater found in the root (`fresh`, ready): the same
-/// artefact (same SHA-256) keeps where it stood and its hand-overs (failed stays failed); another one replaces it.
+/// artefact (same SHA-256) keeps where it stood and its hand-overs (failed stays failed, even if the feed renames the
+/// file); another artefact replaces it.
 pub fn velo_ledger_after_download(old : Option[VeloLedger], fresh : VeloLedger) -> VeloLedger {
   match old {
-    Some(o) if o.sha256 == fresh.sha256 && o.file == fresh.file => o
+    Some(o) if o.sha256 == fresh.sha256 => o
     _ => fresh
   }
 }
 
 ///|
-/// Whether a hand-over asked `how` (`button`, `start`) may hand this candidate to Update.exe: a ready one, either way;
-/// a failed one only by the button, once.
+/// Whether a hand-over asked `how` (`button`, `start`) may hand this candidate to Update.exe:
+/// - `VeloReady`: either way.
+/// - `VeloStarting`: never (a hand-over is already in flight).
+/// - `VeloFailed`: never if any attempt recorded `corrupt`; on `"start"`, up to `VELO_START_AUTO_RETRIES` automatic
+///   next-start retries (unless a manual `"retry"` already failed); on `"button"`, one manual retry (`how == "retry"`).
+///   `spawn-failed` attempts do not consume either retry budget.
 pub fn velo_may_apply(l : VeloLedger, how : String) -> Bool {
   match l.state {
     VeloState::VeloReady => true
     VeloState::VeloStarting => false
     VeloState::VeloFailed => {
-      if how != "button" {
-        return false
-      }
-      // (the one retry by hand is used once a retry was handed over and judged failed; one whose Update.exe never
-      // started (`spawn-failed`) is not)
+      let mut manual_failed = false
+      let mut auto_failed = 0
       for t in l.attempts {
-        if t.how == "retry" && t.result == "failed" {
+        if t.result == "corrupt" {
           return false
         }
+        if t.how == "retry" && t.result == "failed" {
+          manual_failed = true
+        }
+        if t.how == "start-retry" && t.result == "failed" {
+          auto_failed = auto_failed + 1
+        }
       }
-      true
+      if how == "button" {
+        !manual_failed
+      } else if how == "start" {
+        !manual_failed && auto_failed < VELO_START_AUTO_RETRIES
+      } else {
+        false
+      }
     }
   }
+}
+
+///|
+/// Marks a candidate permanently failed when pre-apply verification finds the package corrupt (`FileBad`), stopping
+/// both automatic and manual retries for this SHA-256 until a newer artefact replaces it.
+pub fn velo_corrupt(l : VeloLedger) -> VeloLedger {
+  let attempts = l.attempts.copy()
+  attempts.push(VeloAttempt::{ how: "verify", result: "corrupt" })
+  VeloLedger::{ ..l, state: VeloState::VeloFailed, attempts }
 }
 
 ///|
@@ -531,7 +560,7 @@ pub fn velo_spawn_failed(l : VeloLedger, was : VeloState) -> VeloLedger {
 
 ///|
 /// What a normal start makes of a hand-over that was under way (`starting`).
-#derive(Eq, Show)
+#derive(Eq)
 pub enum VeloReconcile {
   // (nothing was under way, or it is judged: the ledger as it now stands)
   VeloKeep(VeloLedger)

@@ -26,7 +26,7 @@ import "view"
 ///|
 /// A picture of a group: its source (the key the host keeps its bytes by: `mem:…` for bytes given to `ui::add_image`), its words, its natural size (0: not known
 /// yet), whether it is still uploading, whether it failed to load.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct GroupImage {
   src : String
   alt : String
@@ -682,7 +682,7 @@ pub fn lightbox_step(index : Int, step : Int, count : Int) -> Int {
 ///|
 /// A picture's place on the filmstrip (imageFilmstripGeometry.ts's ImageFilmstripFit): where it starts along the strip,
 /// where it lies in the stage (x, y) and its size.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct FilmFit {
   offset : Double
   x : Double
@@ -1363,7 +1363,7 @@ fn media_tip(layer : Layer, anchor : view::View, label : () -> String, keys~ : A
 
 ///|
 /// Whether a player plays video (its picture over the bar) or audio (the bar alone).
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum MediaKind {
   Video
   Audio

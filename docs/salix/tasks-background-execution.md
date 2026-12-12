@@ -10,6 +10,8 @@ Task status is Conversation-owned; cards only project it. Provider cards and cli
 
 One primary Worker and at most six Worker Sessions; Routers own delegation and status, Workers publish Messages. A Task and its first command commit together. `SalixIM.TaskWorkerWatch` reminds a silent Worker once (`task_worker_nudge`), then tells the initiator once (`task_worker_stopped`); clients hide these watch Messages.
 
+For a final text answer in Comma, the Worker sends the full answer in a separate Task Message. It keeps execution notes in `end_turn.reason`. The Router reviews the answer before it sends. It can use the `task_message_text` parameter in `im_api.internal.send_message` to include the full text from its current input. The send must go to the Task's original Comma chat and reply to the resolved parent Message.
+
 ### Multi-session Tasks
 
 `sessions` 1..6 with `initial_wake` `primary | all`, or `im_api.internal.task.add_session` (Router-only). Loop, Collaborative, Triage, Scheduled, and Task Graph Tasks return `:bad_request`. Secondary `target_key` matches `^[a-z0-9][a-z0-9_-]{0,31}$` excluding `all`, `router`, `delegator`, `lead`. Explicit `mentions` or a leading `@slot` wake only the addressed slots; otherwise (or `@all`) every other participant wakes. `TaskExecution` grants apply only to the primary.

@@ -30,7 +30,7 @@ const packageDir = (pkg) => {
 const files = [];
 const walk = (d) => {
   for (const e of readdirSync(d, { withFileTypes: true })) {
-    if (e.name === "node_modules" || e.name === "pion" || e.name.startsWith(".") && e.name !== ".storybook") continue;
+    if (e.name === "node_modules" || e.name === "pion" || e.name.startsWith(".")) continue;
     const p = join(d, e.name);
     if (e.isDirectory()) walk(p);
     else if (/\.(tsx?|mjs)$/.test(e.name)) files.push(p);

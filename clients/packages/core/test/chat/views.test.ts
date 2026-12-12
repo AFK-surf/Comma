@@ -96,6 +96,30 @@ const bodies = (host: FakeHost) =>
     .seen("POST", `${base}/messages`)
     .map((r) => (r.body as { message: { text: string } }).message.text);
 
+it("carries the authoritative assistant sources to a retained Home view", async () => {
+  const t = setup();
+  t.host.api.on(
+    "GET",
+    base,
+    conversation([
+      message("question", "What is this?"),
+      {
+        ...message("answer", "A chart"),
+        actor_type: "agent",
+        agent_id: "router",
+        metadata: { source_message_ids: ["question", "other"] },
+      },
+    ])
+  );
+  const chat = t.watch<ChatViewValue>(view);
+  await t.time.pass(100);
+  expect(
+    chat.value()?.state?.messages.find((m) => m.messageId === "answer")
+      ?.sourceMessageIds
+  ).toEqual(["question", "other"]);
+  chat.stop();
+});
+
 describe("a window's view of a conversation", () => {
   it("keeps an unsent draft of a team workspace's chat where it is when the workspace goes away, and sends it nowhere", async () => {
     const { host, client, time, watch } = setup();

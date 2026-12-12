@@ -22,7 +22,7 @@ pub let DICTATION_MAX_BYTES : Int = 268435456
 /// What a transcription answered: the words, or why there are none (recordings.ts `TranscriptionFailureKind`:
 /// `unexpected` an answer of another shape, `interrupted` a stream ended with no event, `server` the server's own error
 /// with its reason).
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum DictationAnswer {
   Transcript(String)
   TranscriptFailed(String, String)

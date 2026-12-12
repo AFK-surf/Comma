@@ -50,7 +50,7 @@ pub fn collab_everyone(c : CollabRow, self_id : String) -> Array[(String, String
 
 ///|
 /// A toast raised by a request/grant arrival transition.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct ArrivalToast {
   pub said : String
   pub said_args : Array[(String, String)]
@@ -67,7 +67,7 @@ pub let REQUEST_NOTICE : String = "request:"
 /// A task request that arrived, as its notification says it (message-notifications.ts `formatTaskRequestNotice`): its
 /// id, who sent it (their name, else email; "" neither: the host says an unknown person) and its words (the content
 /// trimmed, else the title, past 160 cut with "…").
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct RequestArrival {
   pub id : String
   pub name : String
@@ -113,7 +113,7 @@ pub fn request_arrival_of(r : IncomingRequestRow) -> RequestArrival {
 
 ///|
 /// Pure result of diffing two `SettingsFeed` snapshots for request/grant arrivals.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct ArrivalDiff {
   pub toasts : Array[ArrivalToast]
   pub suppressed : Array[String]

@@ -569,26 +569,6 @@ export type {
   SelectionActionBarReply,
 } from "./selection-action-bar";
 export {
-  SideChatCardsPanel,
-  SideChatComposer,
-  SideChatDiagnostics,
-  SideChatPanel,
-  SideChatStatus,
-  SideChatSurface,
-} from "./side-chat";
-export type {
-  SideChatCardsCapabilityState,
-  SideChatComposerProps,
-  SideChatDiagnosticsMetrics,
-  SideChatPanelProps,
-  SideChatSourceFrame,
-  SideChatStatusProps,
-  SideChatSurfaceProps,
-  SideChatTask,
-  SideChatTaskStatus,
-  SideChatTheme,
-} from "./side-chat";
-export {
   Dialog,
   DialogActions,
   DialogCloseButton,
@@ -768,24 +748,6 @@ export {
   WeChatProviderLogo,
 } from "./provider-brand-logos";
 export type { ProviderBrandLogoProps } from "./provider-brand-logos";
-export {
-  StatusIndicator,
-  statusIds,
-  indicatorIdToTaskStatus,
-  taskStatusToIndicatorId,
-} from "./status-indicator";
-export type {
-  StatusId,
-  StatusIndicatorElement,
-  StatusIndicatorProps,
-} from "./status-indicator";
-export { HomeTaskCard, HomeTasks, HOME_TASKS_GROUP_ORDER } from "./home-tasks";
-export type {
-  HomeTaskCardProps,
-  HomeTaskOpenOptions,
-  HomeTasksGroupId,
-  HomeTasksProps,
-} from "./home-tasks";
 
 export {
   TaskArchiveMenu,

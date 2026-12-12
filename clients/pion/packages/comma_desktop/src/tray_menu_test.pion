@@ -50,3 +50,34 @@ test "Cycle 15 parity: TrayMenuHost skips redundant set_frame on cold & unchange
   debug_assert(opens.length() == 1 && frames.length() == 1, "moved-anchor reopen calls set_frame once: frames=\{frames.length()}")
   debug_assert(vis.length() == 5, "visibility toggled cleanly: \{vis.length()}")
 }
+
+test "a right click on the tray icon opens and closes the panel as a left click does, on macOS and Windows" {
+  // (Linux keeps its tray host's own menu on a right click)
+  debug_assert(menus_json(false, true, windows=true).contains("\"right\":\"event\""), "Windows: right click is the app's")
+  debug_assert(menus_json(true, true).contains("\"right\":\"event\""), "macOS: right click is the app's")
+  debug_assert(!menus_json(false, true).contains("\"right\":"), "Linux: the host's menu")
+  let mut alive = false
+  let ports = TrayPanelPorts::{
+    open: fn(_spec : String) { alive = true; 42 },
+    set_frame: fn(_wid : Int, _x : Double, _y : Double, _w : Double, _h : Double) { () },
+    set_visible: fn(_wid : Int, _on : Bool) { () },
+    focus_no_activate: fn(_wid : Int) { () },
+    close: fn(_wid : Int) { alive = false },
+    is_open: fn(_wid : Int) { alive },
+  }
+  let host = TrayMenuHost::new(ports~)
+  let m = comma_app_state::AppModel::new()
+  let no_dispatch = fn(_cmd : comma_core::CoreCmd) { () }
+  // (what the Windows host says on WM_CONTEXTMENU with "right": "event")
+  let said = hostapi::system_tray_activate("{\"tray_activate\":{\"kind\":\"secondary\",\"x\":1800.0,\"y\":1040.0,\"w\":24.0,\"h\":24.0,\"work_x\":0.0,\"work_y\":0.0,\"work_w\":1920.0,\"work_h\":1032.0,\"scale\":1.0}}")
+  guard said is Some(ev) else { panic("tray_menu_test: a secondary click's tray_activate not read") }
+  let open = fn() { signals::untracked(fn() { host.open_sig.get() }) }
+  debug_assert(host.on_activate(ev, 1000L, m, comma_app::tray_menu_extras_default, no_dispatch) && open(), "a right click opens the panel")
+  // (the panel open, the right click again: it closes)
+  debug_assert(!host.on_activate(ev, 2000L, m, comma_app::tray_menu_extras_default, no_dispatch) && !open(), "a right click on the open panel closes it")
+  debug_assert(host.on_activate(ev, 3000L, m, comma_app::tray_menu_extras_default, no_dispatch) && open(), "and opens it again")
+  // (the panel had the keys: the click on the icon blurs it first; the click that follows is the same act, never a reopen)
+  debug_assert(host.on_blur(42, 4000L) && !open(), "the blur closes it")
+  debug_assert(!host.on_activate(ev, 4000L + TRAY_RECLICK_DEBOUNCE_MS - 1L, m, comma_app::tray_menu_extras_default, no_dispatch) && !open(), "the right click right behind the blur does not reopen it")
+  debug_assert(host.on_activate(ev, 4000L + TRAY_RECLICK_DEBOUNCE_MS, m, comma_app::tray_menu_extras_default, no_dispatch) && open(), "a later right click opens it")
+}

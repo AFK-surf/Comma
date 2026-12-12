@@ -96,7 +96,7 @@ pub enum VaultAnswer {
 ///|
 /// A part of a file on this device sent as a request's body (`Effect::HttpFile`): the host reads `length` bytes at
 /// `offset` of the file at `path` (refused when its size is no longer `size`), never the core.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct FileSlice {
   pub path : String
   pub offset : Int64
@@ -201,6 +201,8 @@ pub enum Effect {
   // there or it failed, then once the socket closed. `MeshUncarry` closes it, or gives up its opening: never said then.
   MeshCarry(Int, String, String)
   MeshUncarry(Int)
+  // The system's idle seconds read (activity.pion), off the render thread: answered by `IdleRead`.
+  ReadIdle(Int)
 }
 
 pub enum Input {
@@ -236,6 +238,8 @@ pub enum Input {
   // after it was (`MeshCarryEnded`).
   MeshCarried(Int, Result[Unit, String])
   MeshCarryEnded(Int)
+  // The system's idle seconds (`ReadIdle`): -1 where the host cannot tell (hostapi::system_idle_seconds).
+  IdleRead(Int, Double)
 }
 
 pub enum Theme {
@@ -264,6 +268,7 @@ pub enum CoreCmd {
   SignOut
   RetrySession
   SelectWorkspace(String)
+  SetDesktopFlag(String, Bool)
   OpenChat(String, String)
   CloseChat(String)
   LoadOlder(String)
@@ -509,6 +514,8 @@ pub enum CoreCmd {
   // --- Task cards' Worker steps (worker_steps.pion) ---
   // The running Tasks whose Workers a list of Task cards follows now (at most 2, the first first; none: none).
   FollowWorkers(ImmArray[WorkerAsk])
+  // Participant-only feeds for Home's activity focus (`useActivityFocus.ts`, at most 2 `(task, group)` pairs).
+  FollowFocus(ImmArray[(String, String)])
   WatchActiveTaskWorker(String)
   // --- Sharing, Team Workspaces, a Task's sandbox and System Files (team.pion) ---
   Team(TeamCmd)

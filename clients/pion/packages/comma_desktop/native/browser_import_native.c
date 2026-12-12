@@ -2625,7 +2625,7 @@ int comma_fs_kind(const char *path, int64_t *out_vol, int64_t *out_id) {
     return (e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND) ? 0 : -1;
   }
   if (fad.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) { free(wpath); return 3; }
-  if (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) { free(wpath); return 2; }
+  int is_dir = (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
   HANDLE h = CreateFileW(wpath, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
                          FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, NULL);
   free(wpath);
@@ -2636,14 +2636,73 @@ int comma_fs_kind(const char *path, int64_t *out_vol, int64_t *out_id) {
   if (!ok) return -1;
   if (out_vol) *out_vol = (int64_t)info.dwVolumeSerialNumber;
   if (out_id) *out_id = ((int64_t)info.nFileIndexHigh << 32) | (int64_t)info.nFileIndexLow;
-  return 1;
+  return is_dir ? 2 : 1;
 #else
   struct stat st;
   if (lstat(path, &st) != 0) return (errno == ENOENT || errno == ENOTDIR) ? 0 : -1;
-  if (S_ISDIR(st.st_mode)) return 2;
+  if (S_ISDIR(st.st_mode)) {
+    if (out_vol) *out_vol = (int64_t)st.st_dev;
+    if (out_id) *out_id = (int64_t)st.st_ino;
+    return 2;
+  }
   if (!S_ISREG(st.st_mode)) return 3;
   if (out_vol) *out_vol = (int64_t)st.st_dev;
   if (out_id) *out_id = (int64_t)st.st_ino;
+  return 1;
+#endif
+}
+
+// Opens `path` without following symlinks and stats the open handle (`snapshot-store.ts:317-340`):
+// 1 = opened regular file (*out_kind = 1, *out_size = byte size),
+// 2 = non-regular / symlink / reparse point (*out_kind = 2, *out_size = -1),
+// 0 = cannot open (*out_kind = 0, *out_size = -1).
+int comma_fs_open_check(const char *path, int *out_kind, int64_t *out_size) {
+  if (out_kind) *out_kind = 0;
+  if (out_size) *out_size = -1;
+  if (!path || !*path) return 0;
+#ifdef _WIN32
+  wchar_t *wpath = bi_wide(path);
+  if (!wpath) return 0;
+  HANDLE h = CreateFileW(
+      wpath,
+      GENERIC_READ,
+      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+      NULL,
+      OPEN_EXISTING,
+      FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+      NULL);
+  free(wpath);
+  if (h == INVALID_HANDLE_VALUE) return 0;
+  BY_HANDLE_FILE_INFORMATION info;
+  BOOL ok = GetFileInformationByHandle(h, &info);
+  CloseHandle(h);
+  if (!ok) return 0;
+  if ((info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0) {
+    if (out_kind) *out_kind = 2;
+    return 2;
+  }
+  if (out_kind) *out_kind = 1;
+  if (out_size) *out_size = ((int64_t)info.nFileSizeHigh << 32) | (int64_t)info.nFileSizeLow;
+  return 1;
+#else
+  int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+  if (fd < 0) {
+    if (errno == ELOOP) {
+      if (out_kind) *out_kind = 2;
+      return 2;
+    }
+    return 0;
+  }
+  struct stat st;
+  int rc = fstat(fd, &st);
+  close(fd);
+  if (rc != 0) return 0;
+  if (!S_ISREG(st.st_mode)) {
+    if (out_kind) *out_kind = 2;
+    return 2;
+  }
+  if (out_kind) *out_kind = 1;
+  if (out_size) *out_size = (int64_t)st.st_size;
   return 1;
 #endif
 }

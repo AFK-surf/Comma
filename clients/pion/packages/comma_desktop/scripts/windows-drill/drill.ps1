@@ -37,7 +37,7 @@ param(
   # fwfail: the first outbound block rule turned off before it is read back: the drill stops, nothing installed or run.
   # leakcheck / unreadable (red by design, the upload's gate): a log and a verdict carrying the canary, or a log held
   # open with no sharing while the logs are scanned: the run fails and nothing is uploaded.
-  [ValidateSet("plain", "locked", "conflict", "double", "realold", "stall", "slowwin", "selfupdate", "firewall", "firewall0", "frozen", "fwfail", "leakcheck", "unreadable")][string]$Scenario = "plain",
+  [ValidateSet("plain", "locked", "conflict", "double", "realold", "stall", "slowwin", "selfupdate", "firewall", "firewall0", "frozen", "fwfail", "leakcheck", "unreadable", "link", "drivelist")][string]$Scenario = "plain",
   [string]$OldSetup = "",
   [string]$OldVersion = ""
 )
@@ -1232,6 +1232,11 @@ try {
       Verdict "8" "firewall: the package's synch.exe listens beyond loopback, each at a path and protocol the person allowed" ($synchOut.Count -gt 0 -and @($synchOut | Where-Object { -not (& $Allowed $_) }).Count -eq 0) ($synchOut -join " ; ")
     }
   }
+
+  # ---- link. (drill only) an app link while the app is minimized, fresh, after its tray menu, after Quick Chat ------
+  if ($Scenario -ceq "link") { . (Join-Path $PSScriptRoot "link.ps1") }
+  # ---- drivelist. (drill only) Drive's node file listed while Task Files come in slow pages ---------------------------
+  if ($Scenario -ceq "drivelist") { . (Join-Path $PSScriptRoot "drivelist.ps1") }
 
   # ---- 7. The inheriting build's own updates (drill mode), and the drill file ignored outside it ----------------------
   if ($Scenario -cin @("plain", "selfupdate")) { & $SelfUpdate }

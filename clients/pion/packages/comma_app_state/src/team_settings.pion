@@ -9,7 +9,7 @@
 /// A model choice of the organization's policy (team-admin.ts `TeamAdminModelOption`): the server's key (\"\" none), its
 /// label (\"\" none), the catalog model it names (\"\" none: `choiceModel`), whether pay-per-use keys may serve it
 /// (`allowsPaid`), and the choice as the server gave it (JSON; \"\" a catalog choice made here).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct TeamModelOption {
   pub key : String
   pub label : String
@@ -28,7 +28,7 @@ pub struct TeamModelOption {
 /// (\"\" none); how Team › MCP's read went (\"\" not asked, `loading`, `ready`, else the server's code); and the writes
 /// asked from Settings, each (`general`, `icon`, `models`, `invite:<email>`; `busy`, `ok`, `ok:<notes>` or the server's
 /// code).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct TeamAdminView {
   pub workspace : String
   pub loaded : Bool
@@ -144,7 +144,7 @@ pub fn TeamModelOption::with_paid(self : TeamModelOption, paid : Bool) -> TeamMo
 /// The policy as an owner or admin edits it before it is saved (`ModelPolicyDraft`): every platform model allowed
 /// (`allowed_models: []`), the allowed choices while not (kept while `all` is on, for turning it off again), and the
 /// defaults (None: Comma's built-in).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct TeamPolicyDraft {
   pub all : Bool
   pub allowed : Array[TeamModelOption]

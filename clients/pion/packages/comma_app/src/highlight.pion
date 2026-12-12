@@ -8,7 +8,7 @@ import "signals"
 
 ///|
 /// A token's class.
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum Tok {
   Plain
   Keyword
@@ -49,7 +49,7 @@ pub fn tok_color(t : Tok, theme : CodeTheme) -> Int64 {
 
 ///|
 /// A language the highlighter knows.
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum Lang {
   Ts
   Rust

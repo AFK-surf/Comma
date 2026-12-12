@@ -63,19 +63,7 @@ defmodule CommaWeb.EmailDeliveryPostmarkTest do
   setup do
     start_supervised!(MockPostmark)
 
-    port =
-      Enum.find_value(1..10, fn _attempt ->
-        candidate = 40_000 + :erlang.phash2(SystemsRuntime.Proc.make_ref(), 20_000)
-
-        case start_supervised(
-               {Bandit,
-                plug: MockPostmark, port: candidate, thousand_island_options: [num_acceptors: 2]},
-               id: {:comma_postmark_bandit, candidate}
-             ) do
-          {:ok, _pid} -> candidate
-          {:error, _reason} -> nil
-        end
-      end)
+    port = SalixIM.TestSupport.BanditServer.start_plug!(MockPostmark)
 
     assert is_integer(port)
 

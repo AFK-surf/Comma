@@ -77,8 +77,9 @@ test("archiving a session compresses owned history and restores it before resumi
   await r.close();
 });
 
-test("archiving a session cleans what can be made again from its directory", async () => {
+test("archiving a session cleans what can be made again from its directory", async (t) => {
   const [r, cold] = coldRig();
+  t.after(() => r.close());
   const m = message();
   await r.accept(m);
   await settle();
@@ -96,14 +97,36 @@ test("archiving a session cleans what can be made again from its directory", asy
   r.claude.last().complete();
   await settle();
   await archive(r.hub, key, false);
-  await archive(r.hub, key, true);
-  // Cleaned once archived (in the background, on the file system: looked at every 10 ms, no deadline).
-  while (existsSync(join(workspace, "app/node_modules"))) await new Promise((res) => setTimeout(res, 10));
-  await finishArchive(r, key);
+  const realPack = cold.pack.bind(cold);
+  let resolvePacked!: () => void;
+  let rejectPacked!: (error: unknown) => void;
+  const packed = new Promise<void>((resolve, reject) => {
+    resolvePacked = resolve;
+    rejectPacked = reject;
+  });
+  const onAbort = () => rejectPacked(new assert.AssertionError({ message: "scheduled archive pack did not run" }));
+  t.signal.addEventListener("abort", onAbort, { once: true });
+  cold.pack = async (packedKey: string) => {
+    try {
+      await realPack(packedKey);
+      if (packedKey === key) resolvePacked();
+    } catch (error) {
+      if (packedKey === key) rejectPacked(error);
+      throw error;
+    }
+  };
+  try {
+    await archive(r.hub, key, true);
+    await packed;
+  } finally {
+    t.signal.removeEventListener("abort", onAbort);
+    cold.pack = realPack;
+  }
+  assert.ok(!existsSync(join(workspace, "app/node_modules")), "rebuildable files cleaned once archived");
   assert.deepEqual(await workspaceFile(dirname(workspace), "notes.md"), Buffer.from("kept"));
   await archive(r.hub, key, false);
   assert.equal(readFileSync(join(workspace, "notes.md"), "utf8"), "kept");
-  await r.close();
+  assert.ok(!existsSync(join(workspace, "app/node_modules")), "rebuildable files stay excluded after restore");
 });
 
 test("archive cleanup keeps running jobs and shared projects", async () => {

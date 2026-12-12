@@ -31,7 +31,7 @@ defmodule SalixAgent.PlatformModels do
   with a conditional put.
   """
 
-  alias SalixAgent.AccountPool
+  alias SalixAgent.{AccountPool, Models}
   alias SalixAgent.SubscriptionStore, as: Store
   alias SalixStore.{Keys, S3, StationRuntime}
 
@@ -226,6 +226,7 @@ defmodule SalixAgent.PlatformModels do
            }
            |> Map.merge(auth(record, protocol, credentials["api_key"]))
            |> put_headers(SalixAgent.ProviderAdapters.headers(record["source"]))
+           |> Models.put_anthropic_stream_efforts(entry["model"], record)
            |> Map.reject(fn {_key, value} -> is_nil(value) end),
          "max_tokens" => entry["max_tokens"] || 32_000,
          "context_tokens" => entry["context_tokens"] || 0,
@@ -274,6 +275,7 @@ defmodule SalixAgent.PlatformModels do
     platform = AccountPool.platform_tenant()
 
     with {:ok, info} <- model_info(platform, model),
+         effort = Models.stored_effort(info, effort),
          true <-
            (is_nil(effort) or effort in (info["efforts"] || [])) ||
              {:error, :invalid_model_configuration},
@@ -291,6 +293,7 @@ defmodule SalixAgent.PlatformModels do
            %{"base_url" => url, "protocol" => protocol, "reasoning_effort" => effort}
            |> Map.reject(fn {_, value} -> is_nil(value) end)
            |> Map.merge(auth(key, protocol, credentials["api_key"]))
+           |> Models.put_anthropic_stream_efforts(model, key)
            |> put_headers(SalixAgent.ProviderAdapters.headers(key["source"])),
          "max_tokens" => min(info["max_tokens"] || 32_000, 128_000),
          "context_tokens" => info["context_tokens"] || 0,

@@ -339,3 +339,126 @@ test "the tray's tip is the channel's product name, as the Electron app's setToo
     debug_assert(json.contains("\"tooltip\":\"" + product_name(c) + "\""), "the tray's tip: " + json)
   }
 }
+
+test "menus_json: disabled tray emits visible=false and close_without_tray=quit on Windows without affecting macOS or Linux" {
+  let win_off = menus_json(false, false, windows=true)
+  debug_assert(win_off == "[{\"title\":\"Comma\",\"role\":\"tray\",\"visible\":false,\"close_without_tray\":\"quit\"}]", "windows tray off: " + win_off)
+
+  let win_on = menus_json(false, true, windows=true)
+  debug_assert(win_on.contains("\"role\":\"tray\"") && win_on.contains("\"left\":\"event\"") && win_on.contains("\"right\":\"event\""), "windows tray on: " + win_on)
+  debug_assert(!win_on.contains("\"visible\":false") && !win_on.contains("close_without_tray"), "windows tray on must not suppress or quit: " + win_on)
+
+  let mac_off = menus_json(true, false, windows=false)
+  debug_assert(mac_off.contains("\"About Comma\"") && !mac_off.contains("\"role\":\"tray\"") && !mac_off.contains("close_without_tray") && !mac_off.contains("\"visible\":false"), "macOS tray off omits tray entry: " + mac_off)
+
+  let linux_off = menus_json(false, false, windows=false)
+  debug_assert(linux_off == "[]", "linux tray off: " + linux_off)
+}
+
+test "enter_quitting: sends quitting row when tray icon is enabled and preserves hidden-tray policy when disabled" {
+  let run_quit = fn(in_menu_bar : Bool, windows : Bool) -> String {
+    let channel = comma_protocol::CommaChannel::Staging
+    let app = comma_bridge::DemoApp::new(host_info(channel, 7L), fn(_settings) { () })
+    let bridge = comma_bridge::Bridge::new(app.ports(fn(_url : String) { () }, platform_now(), false))
+    app.on_step(fn() { bridge.sync() })
+    app.start()
+    let (updates, _update_ctx) : (ui::Worker[UpdateCmd, UpdateEv], ui::WorkerCtx[UpdateCmd, UpdateEv]) = ui::Worker::pair()
+    let sent : Array[String] = []
+    let shell_ref : Array[Shell] = []
+    let tester = ui::Tester::tree(fn(root : view::View) {
+      let native = hostapi::host()
+      native.menu_setup = fn(json : String) { sent.push(json) }
+      let mini = comma_host::install_mini_app_host(bridge, windows~)
+      let shell = install_shell(bridge, channel, "", updates, mini, prefs=DeskPrefs::{ ..default_desk_prefs(), in_menu_bar })
+      shell.follow(root)
+      shell_ref.push(shell)
+    })
+    tester.frame(ms=16.0)
+    sent.clear()
+    shell_ref[0].enter_quitting(windows~)
+    let got = if sent.length() > 0 { sent[sent.length() - 1] } else { "" }
+    comma_app::set_web_views(None)
+    comma_app::set_browser_view(None)
+    updates.close()
+    tester.dispose()
+    got
+  }
+
+  let win_enabled = run_quit(true, true)
+  debug_assert(win_enabled.contains("\"action\":\"quitting\"") && win_enabled.contains("\"left\":\"event\""), "enabled icon keeps quitting row: " + win_enabled)
+  debug_assert(!win_enabled.contains("\"visible\":false"), "enabled icon does not suppress tray: " + win_enabled)
+
+  let win_disabled = run_quit(false, true)
+  debug_assert(win_disabled == "[{\"title\":\"Comma\",\"role\":\"tray\",\"visible\":false,\"close_without_tray\":\"quit\"}]", "disabled Windows icon preserves hidden policy on quit: " + win_disabled)
+
+  let other_disabled = run_quit(false, false)
+  debug_assert(other_disabled == "[]", "disabled non-Windows icon omits tray on quit: " + other_disabled)
+}
+
+test "desktop shell: launch_at_login live-syncs from OS on Settings open and main-window focus without spurious set_auto_launch writes" {
+  let channel = comma_protocol::CommaChannel::Staging
+  let app = comma_bridge::DemoApp::new(host_info(channel, 7L), fn(_settings) { () })
+  let bridge = comma_bridge::Bridge::new(app.ports(fn(_url : String) { () }, platform_now(), false))
+  app.on_step(fn() { bridge.sync() })
+  app.start()
+  bridge.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  bridge.act(comma_app_state::AppAction::SubmitEmail)
+  bridge.act(comma_app_state::AppAction::TypeCode("424242"))
+
+  let os_auto : Array[Bool] = [true]
+  let read_calls : Array[Int] = [0]
+  let write_calls : Array[Bool] = []
+  let (updates, _update_ctx) : (ui::Worker[UpdateCmd, UpdateEv], ui::WorkerCtx[UpdateCmd, UpdateEv]) = ui::Worker::pair()
+
+  let tester = ui::Tester::tree(fn(root : view::View) {
+    let native = hostapi::host()
+    native.auto_launch = fn() {
+      read_calls[0] = read_calls[0] + 1
+      os_auto[0]
+    }
+    native.set_auto_launch = fn(on : Bool) {
+      write_calls.push(on)
+      os_auto[0] = on
+      true
+    }
+    let mini = comma_host::install_mini_app_host(bridge, windows=false)
+    let shell = install_shell(bridge, channel, "", updates, mini)
+    shell.follow(root)
+  })
+  tester.frame(ms=16.0)
+  debug_assert(signals::untracked(fn() { bridge.model.desktop.get().launch_at_login }) == true, "initial boot reads OS auto_launch=true")
+  debug_assert(write_calls.length() == 0, "boot must not call set_auto_launch")
+
+  // Simulate Windows Task Manager disabling startup behind Comma's back, then user opens Settings
+  os_auto[0] = false
+  let reads_before_settings = read_calls[0]
+  bridge.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::General))
+  tester.frame(ms=16.0)
+  debug_assert(read_calls[0] > reads_before_settings, "opening Settings re-reads hostapi::auto_launch")
+  debug_assert(signals::untracked(fn() { bridge.model.desktop.get().launch_at_login }) == false, "Settings open syncs launch_at_login to false")
+  debug_assert(write_calls.length() == 0, "Settings open sync must not trigger set_auto_launch write-back")
+
+  // Simulate Task Manager re-enabling startup while Settings is already open, then main window regains focus
+  os_auto[0] = true
+  tester.set_window_state(0, true, false)
+  tester.frame(ms=16.0)
+  let reads_before_focus = read_calls[0]
+  tester.set_window_state(0, true, true)
+  tester.frame(ms=16.0)
+  debug_assert(read_calls[0] > reads_before_focus, "regaining main-window focus re-reads hostapi::auto_launch")
+  debug_assert(signals::untracked(fn() { bridge.model.desktop.get().launch_at_login }) == true, "focus regain syncs launch_at_login to true")
+  debug_assert(write_calls.length() == 0, "focus regain sync must not trigger set_auto_launch write-back")
+
+  // Unchanged state on subsequent focus regain does not write back either
+  tester.set_window_state(0, true, false)
+  tester.frame(ms=16.0)
+  tester.set_window_state(0, true, true)
+  tester.frame(ms=16.0)
+  debug_assert(signals::untracked(fn() { bridge.model.desktop.get().launch_at_login }) == true, "unchanged state remains true")
+  debug_assert(write_calls.length() == 0, "unchanged focus regain must not trigger set_auto_launch")
+
+  comma_app::set_web_views(None)
+  comma_app::set_browser_view(None)
+  updates.close()
+  tester.dispose()
+}

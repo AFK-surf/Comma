@@ -11,7 +11,7 @@ import "json"
 
 ///|
 /// The workspace worked in that the account lost: its id, its name and its organization's ("" none).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct LostWorkspaceInfo {
   pub id : String
   pub name : String

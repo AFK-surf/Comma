@@ -21,7 +21,7 @@ extern "C" fn comma_velo_same_drill(install_root : Ptr, data_dir : Ptr) -> Int
 ///|
 /// Everything the updater needs to know of where it runs: the install, the feed it may read (the build's own, or a
 /// drill's), this app's data folder and the ledger's file name there.
-#derive(Eq, Show)
+#derive(Eq)
 pub struct VeloCtx {
   pub install : VeloInstall
   pub feed : String
@@ -212,7 +212,7 @@ fn asset_of(l : VeloLedger) -> VeloAsset {
 
 // (the ledger as it stands: certainly absent, read, or there but not readable or not one. The last stops every step that
 // relies on it and changes nothing on disk: it is never taken for "absent", never removed or written over)
-#derive(Eq, Show)
+#derive(Eq)
 enum LedgerRead {
   LedgerAbsent
   LedgerAt(VeloLedger)
@@ -358,7 +358,7 @@ fn quarantine(w : World, c : VeloCtx, path : String, name : String) -> Bool {
 
 ///|
 /// What a check came to.
-#derive(Eq, Show)
+#derive(Eq)
 pub enum VeloOutcome {
   // (nothing newer)
   VeloNothing
@@ -418,7 +418,8 @@ fn velo_check_once(w : World, c : VeloCtx, progress : (String, Int) -> Unit) -> 
     Err(e) => return VeloOutcome::VeloError(e)
   }
   match old {
-    Some(l) if l.sha256 == a.sha256 && l.state == VeloState::VeloFailed => return VeloOutcome::VeloFailedBefore(a.version, velo_may_apply(l, "button"))
+    Some(l) if l.sha256 == a.sha256 && l.state == VeloState::VeloFailed =>
+      return VeloOutcome::VeloFailedBefore(a.version, velo_may_apply(l, "button"))
     _ => ()
   }
   let packages = velo_packages(c)
@@ -588,11 +589,21 @@ pub fn velo_hand_over(w : World, c : VeloCtx, how : String) -> Result[Unit, Stri
   velo_gate(l, how, c.install, c.feed)?
   match full_check(w, c, l.file, asset_of(l)) {
     FileCheck::FileOk(_) => ()
+    FileCheck::FileBad(why) => {
+      let _ = write_ledger(c, velo_corrupt(l))
+      return Err("the update does not check out: " + why)
+    }
     f => return Err("the update does not check out: " + check_why(f))
   }
   let was = l.state
-  // (a hand-over of a candidate that failed before is the one retry by hand)
-  let st = velo_starting(l, if was == VeloState::VeloFailed { "retry" } else { how })
+  // (a hand-over of a candidate that failed before is tagged `"start-retry"` on automatic next-start retries and
+  // `"retry"` on manual button retries, keeping their bounded retry budgets independent)
+  let attempt_how = if was == VeloState::VeloFailed {
+    if how == "start" { "start-retry" } else { "retry" }
+  } else {
+    how
+  }
+  let st = velo_starting(l, attempt_how)
   if !write_ledger(c, st) {
     return Err("the update could not be recorded (is the disk full?)")
   }
@@ -608,7 +619,7 @@ pub fn velo_hand_over(w : World, c : VeloCtx, how : String) -> Result[Unit, Stri
 
 ///|
 /// What a start does about updates.
-#derive(Eq, Show)
+#derive(Eq)
 pub enum VeloStart {
   // (go on starting)
   VeloGoOn
@@ -621,28 +632,55 @@ pub enum VeloStart {
 /// to `wait_ms` for this root's Update.exe when it did not start this process), then a ready candidate handed over.
 /// `restarted`: VELOPACK_RESTART was set. `sleep_ms` waits.
 pub fn velo_start(w : World, c : VeloCtx, restarted : Bool, wait_ms : Int, sleep_ms : (Int) -> Unit) -> VeloStart {
-  let mut l = match read_ledger(w, c) {
+  velo_start_core(
+    c.install.version,
+    restarted,
+    wait_ms,
+    sleep_ms,
+    fn() { read_ledger(w, c) },
+    fn(l : VeloLedger) { write_ledger(c, l) },
+    fn() { let _ = fs_remove(w, velo_ledger_path(c)) },
+    fn() { comma_velo_helpers(c.install.root.as_cstr()) },
+    fn(how : String) { velo_hand_over(w, c, how) },
+    fn(msg : String) { io_eprintln(msg) },
+  )
+}
+
+fn velo_start_core(
+  installed : String,
+  restarted : Bool,
+  wait_ms : Int,
+  sleep_ms : (Int) -> Unit,
+  read_fn : () -> LedgerRead,
+  write_fn : (VeloLedger) -> Bool,
+  remove_fn : () -> Unit,
+  helpers_fn : () -> Int,
+  hand_over_fn : (String) -> Result[Unit, String],
+  log_fn : (String) -> Unit,
+) -> VeloStart {
+  let mut l = match read_fn() {
     LedgerRead::LedgerAt(l) => l
     LedgerRead::LedgerAbsent => return VeloStart::VeloGoOn
     // (could not tell: nothing judged or handed over; the app starts as the version it is)
     LedgerRead::LedgerUnknown(e) => {
-      io_eprintln("comma_desktop: velopack: " + e + "; nothing is judged or installed now")
+      log_fn("comma_desktop: velopack: " + e + "; nothing is judged or installed now")
       return VeloStart::VeloGoOn
     }
   }
+  let was_starting = l.state == VeloState::VeloStarting
   let mut waited = 0
   while true {
-    let n = if restarted { 0 } else { comma_velo_helpers(c.install.root.as_cstr()) }
+    let n = if restarted { 0 } else { helpers_fn() }
     // (whether an Update.exe still runs cannot be said, or it still runs when the wait is over: nothing is judged now,
     // the hand-over stays under way for the next start, and this one goes on as the version it is)
     if n < 0 || (n > 0 && waited >= wait_ms) {
-      io_eprintln("comma_desktop: velopack: " + (if n < 0 { "cannot tell whether Update.exe runs" } else { "Update.exe still runs" }) + "; the update is judged at the next start")
+      log_fn("comma_desktop: velopack: " + (if n < 0 { "cannot tell whether Update.exe runs" } else { "Update.exe still runs" }) + "; the update is judged at the next start")
       return VeloStart::VeloGoOn
     }
     let helpers = n > 0
-    match velo_reconcile(l, c.install.version, restarted, helpers) {
+    match velo_reconcile(l, installed, restarted, helpers) {
       VeloReconcile::VeloInstalled => {
-        let _ = fs_remove(w, velo_ledger_path(c))
+        remove_fn()
         return VeloStart::VeloGoOn
       }
       VeloReconcile::VeloWaitHelper => {
@@ -651,17 +689,19 @@ pub fn velo_start(w : World, c : VeloCtx, restarted : Bool, wait_ms : Int, sleep
       }
       VeloReconcile::VeloKeep(k) => {
         if k != l {
-          let _ = write_ledger(c, k)
+          let _ = write_fn(k)
         }
         l = k
         break
       }
     }
   }
-  if l.state == VeloState::VeloReady && !restarted {
-    match velo_hand_over(w, c, "start") {
+  // Apply a ready candidate, or auto-retry a previously failed one on a subsequent start (never on the same launch
+  // that just reconciled a `starting` hand-over to `failed`, so the old version stays usable without looping).
+  if !restarted && !was_starting && velo_may_apply(l, "start") {
+    match hand_over_fn("start") {
       Ok(_) => return VeloStart::VeloEndForUpdate
-      Err(e) => io_eprintln("comma_desktop: update at start: " + e)
+      Err(e) => log_fn("comma_desktop: update at start: " + e)
     }
   }
   VeloStart::VeloGoOn

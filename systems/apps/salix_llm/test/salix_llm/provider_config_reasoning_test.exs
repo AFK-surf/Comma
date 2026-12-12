@@ -31,4 +31,16 @@ defmodule SalixLlm.ProviderConfigReasoningTest do
     assert %{reasoning: nil} = ProviderConfig.resolve(%{"reasoning_effort" => ""})
     assert %{reasoning: nil} = ProviderConfig.resolve(%{"reasoning_effort" => 3})
   end
+
+  test "the catalog fills Anthropic streaming capability only for a request with effort" do
+    opts = %{"model" => "anthropic/claude-sonnet-5.5", "reasoning" => %{"effort" => "low"}}
+
+    assert %{anthropic_stream_efforts: ["low" | _]} = ProviderConfig.resolve(opts)
+
+    assert %{anthropic_stream_efforts: nil, reasoning: %{"effort" => "low"}} =
+             ProviderConfig.resolve(Map.put(opts, "protocol", "responses"))
+
+    assert %{anthropic_stream_efforts: nil} =
+             ProviderConfig.resolve(%{opts | "reasoning" => %{"summary" => "auto"}})
+  end
 end

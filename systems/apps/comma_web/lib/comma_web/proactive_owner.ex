@@ -125,14 +125,6 @@ defmodule CommaWeb.ProactiveOwner do
   def owner_station_rows_result(_group_id, _owner_user_id, _limit, _workspace),
     do: {:error, :invalid_args}
 
-  @doc "Lists up to `limit` station rows (Comma Tasks and personal `still.fail` chats) owned by `owner_user_id` in `group_id`."
-  def owner_station_rows(group_id, owner_user_id, limit \\ 50, workspace \\ nil) do
-    case owner_station_rows_result(group_id, owner_user_id, limit, workspace) do
-      {:ok, rows} -> rows
-      {:error, _reason} -> []
-    end
-  end
-
   @doc """
   Fail-closed check that `row` was created by the owner (matching `owner_email`,
   or the station's bound `device_emails[device_id]` when the caller has already

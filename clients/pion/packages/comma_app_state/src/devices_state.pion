@@ -12,7 +12,7 @@
 ///|
 /// An Agent runtime of a computer: its id, provider, status and issue ("" none), what it said of itself, its version,
 /// and whether its readiness still holds (`fresh`).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct DeviceRuntimeRow {
   pub id : String
   pub provider : String
@@ -29,7 +29,7 @@ pub struct DeviceRuntimeRow {
 /// screen, whether it takes Tasks (`tasks_readiness`), the models its station runs Tasks with, its system (`darwin`,
 /// `linux`, `windows`, …), source, host name, chip, memory (GB, 0 not said) and system version, when it went offline (ms,
 /// 0 not said), and its runtimes.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct DeviceRow {
   pub id : String
   pub name : String
@@ -55,7 +55,7 @@ pub struct DeviceRow {
 /// whether more pages follow, the reads' state (`loaded`: read once), each runtime check by device (`pending`,
 /// `failed`), the access changes under way, whether the last was refused, the rename or removal under way (its device,
 /// "" none), how many were done and the last refusal's code ("" none).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct DevicesFeed {
   pub workspace : String
   pub local : String

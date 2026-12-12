@@ -8,9 +8,9 @@
 {{- else }}
 *当前状态：* 已恢复（RESOLVED）
 {{- end }}
-*来源：* Grafana · staging business signal
 
 {{ range .Alerts -}}
+*来源：* Grafana {{ index .Labels "environment" }}
 *实例状态：* {{ if eq .Status "firing" }}FIRING{{ else }}RESOLVED{{ end }}
 {{ with index .Labels "workload" }}*Workload：* `{{ . }}`
 {{ end -}}

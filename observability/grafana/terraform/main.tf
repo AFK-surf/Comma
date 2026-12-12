@@ -9,11 +9,29 @@ variable "gcm_datasource_uid" {
   description = "UID of the installed Grafana Cloud Monitoring datasource."
 }
 
+variable "production" {
+  description = "Production acceptance alert only. Omit until the production data source is ready."
+  type        = object({ gcp_project_id = string, gcm_datasource_uid = string })
+  default     = null
+  validation {
+    condition = var.production == null ? true : (
+      trimspace(var.production.gcp_project_id) != "" &&
+      trimspace(var.production.gcm_datasource_uid) != "" &&
+      var.production.gcp_project_id != var.gcp_project_id &&
+      var.production.gcm_datasource_uid != var.gcm_datasource_uid
+    )
+    error_message = "Supply a separate production project and data source."
+  }
+}
+
 locals {
   alerting = jsondecode(templatefile("${path.module}/alerting-rules.json", {
-    GCP_PROJECT_ID     = var.gcp_project_id
-    GCM_DATASOURCE_UID = var.gcm_datasource_uid
+    GCP_PROJECT_ID          = var.gcp_project_id
+    GCM_DATASOURCE_UID      = var.gcm_datasource_uid
+    PROD_GCP_PROJECT_ID     = try(var.production.gcp_project_id, "")
+    PROD_GCM_DATASOURCE_UID = try(var.production.gcm_datasource_uid, "")
   }))
+  rules = concat(local.alerting.rules, [for rule in local.alerting.production_rules : rule if var.production != null])
 }
 
 resource "grafana_message_template" "comma_slack" {
@@ -33,7 +51,7 @@ resource "grafana_rule_group" "comma_business_slo" {
   disable_provenance = false
 
   dynamic "rule" {
-    for_each = local.alerting.rules
+    for_each = local.rules
     iterator = managed_rule
 
     content {
@@ -80,8 +98,8 @@ resource "grafana_rule_group" "comma_business_slo" {
     }
 
     precondition {
-      condition     = length(local.alerting.rules) == 6 && alltrue([for rule in local.alerting.rules : !rule.is_paused])
-      error_message = "The activated Terraform rollout must contain exactly six active staging rules."
+      condition     = length(local.alerting.rules) == 6 && length(local.rules) == (var.production == null ? 6 : 7) && alltrue([for rule in local.rules : !rule.is_paused])
+      error_message = "The activated Terraform rollout must contain six staging rules and the optional production acceptance rule."
     }
   }
 }

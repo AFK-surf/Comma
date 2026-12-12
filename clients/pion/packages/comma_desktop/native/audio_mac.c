@@ -1419,3 +1419,8 @@ char *comma_audio_out_devices(long long *len) {
   *len = (long long)used;
   return out;
 }
+
+int comma_audio_play_wav(const char *path) {
+  (void)path;
+  return 0;
+}

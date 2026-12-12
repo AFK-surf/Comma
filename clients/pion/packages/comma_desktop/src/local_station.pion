@@ -27,6 +27,7 @@ extern "C" fn comma_fs_write_journal(path : Ptr, data : Ptr, len : Int, mode_060
 extern "C" fn comma_fs_last_error_stage() -> Int
 extern "C" fn comma_fs_last_error_code() -> Int
 extern "C" fn comma_fs_kind(path : Ptr, out_vol : Ptr, out_id : Ptr) -> Int
+extern "C" fn comma_fs_open_check(path : Ptr, out_kind : Ptr, out_size : Ptr) -> Int
 extern "C" fn comma_fs_try_lock(path : Ptr) -> Int64
 extern "C" fn comma_fs_unlock(h : Int64) -> Unit
 extern "C" fn comma_fs_copy_mtime(from : Ptr, to : Ptr) -> Int
@@ -555,7 +556,7 @@ pub fn LocalStation::stop(self : LocalStation, grace_ms~ : Int64 = LOCAL_STATION
 
 // --- LocalStationAdmin (HTTP/1.1 over Unix Domain Socket / Windows Named Pipe) ---------------------------------------
 
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct LocalEndpoint {
   pub base_url : String
   pub has_api_key : Bool
@@ -565,7 +566,7 @@ pub struct LocalEndpoint {
   pub checked_at : String
 }
 
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct LocalAccountRuntime {
   pub runtime : String
   // "none" | "subscription" | "local"
@@ -573,13 +574,13 @@ pub struct LocalAccountRuntime {
   pub local : Option[LocalEndpoint]
 }
 
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct LocalWorkspaceAccounts {
   pub workspace_id : String
   pub runtimes : Array[LocalAccountRuntime]
 }
 
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct LocalSignInAttempt {
   pub attempt_id : String
   pub status : String
@@ -1077,6 +1078,40 @@ pub fn ls_fs_kind(path : String) -> String {
   ptr_free(vol)
   ptr_free(id)
   said
+}
+
+///| Like `ls_fs_kind`, but also carries directory identity as `dir:<volume>:<number>` so callers can detect
+/// a managed directory swapped for another directory or link between batches.
+pub fn ls_fs_kind_id(path : String) -> String {
+  let vol = ptr_alloc(8L)
+  let id = ptr_alloc(8L)
+  let k = comma_fs_kind(path.as_cstr(), vol, id)
+  let _ = path.length()
+  let said = match k {
+    1 => "file:" + ptr_read_i64(vol, 0L).to_string() + ":" + ptr_read_i64(id, 0L).to_string()
+    2 => "dir:" + ptr_read_i64(vol, 0L).to_string() + ":" + ptr_read_i64(id, 0L).to_string()
+    3 => "other"
+    0 => "none"
+    _ => "unknown"
+  }
+  ptr_free(vol)
+  ptr_free(id)
+  said
+}
+
+///| Opens `path` without following symlinks and fstats the handle (`comma_fs_open_check`):
+/// `(1, size)` = opened regular file and its byte size, `(2, -1L)` = non-regular/symlink, `(0, -1L)` = cannot open.
+pub fn ls_fs_open_check(path : String) -> (Int, Int64) {
+  let kind_p = ptr_alloc(4L)
+  let size_p = ptr_alloc(8L)
+  ptr_write_i32(kind_p, 0L, 0)
+  ptr_write_i64(size_p, 0L, -1L)
+  let rc = comma_fs_open_check(path.as_cstr(), kind_p, size_p)
+  let _ = path.length()
+  let sz = ptr_read_i64(size_p, 0L)
+  ptr_free(kind_p)
+  ptr_free(size_p)
+  (rc, if rc == 1 { sz } else { -1L })
 }
 
 extern "C" fn comma_user_home(out_len : Ptr) -> Ptr

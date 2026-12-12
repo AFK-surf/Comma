@@ -1,11 +1,9 @@
-// Comma's messages in Pion: a typed key per message (messages_made.pion, `m_<message id>`, made from
-// clients/packages/i18n/messages by scripts/gen-i18n.mjs), looked up in a locale, its `{name}` parameters filled in,
-// and its plural form chosen as the web's Paraglide runtime does (Intl.PluralRules: en `one` for 1, zh-CN always
-// `other`).
+// Comma's messages in Pion use the catalog data in messages_made.pion.
+// Look up messages by name, fill their parameters, and select plural forms as Paraglide does.
 
 ///|
 /// A locale Comma ships.
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum Locale {
   En
   ZhCn
@@ -13,7 +11,7 @@ pub enum Locale {
 
 ///|
 /// One message of the catalogs.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct Key {
   id : Int
 }
@@ -99,9 +97,35 @@ pub fn key_named(name : String) -> Option[Key] {
 }
 
 ///|
+/// Resolve a catalog key checked by check-i18n-usage.mjs. Use key_named for optional lookups.
+pub fn require_key(name : String) -> Key {
+  match key_named(name) {
+    Some(key) => key
+    None => abort("Unknown message key: " + name)
+  }
+}
+
+///|
 /// The parameters `key`'s message takes (`{name}` in any form, either locale), sorted.
 pub fn params(key : Key) -> Array[String] {
-  params_table[key.id]
+  let mut lo = 0
+  let mut hi = params_table.length()
+  while lo < hi {
+    let mid = (lo + hi) / 2
+    let (id, names) = params_table[mid]
+    if id == key.id {
+      return names.copy()
+    }
+    if id < key.id {
+      lo = mid + 1
+    } else {
+      hi = mid
+    }
+  }
+  if key.id < 0 || key.id >= message_count {
+    abort("message key out of bounds")
+  }
+  []
 }
 
 ///|

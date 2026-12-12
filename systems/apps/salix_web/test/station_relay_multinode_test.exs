@@ -102,10 +102,25 @@ defmodule SalixWeb.StationRelayMultinodeTest do
   end
 
   defp eventually(fun, retries \\ 500) do
+    do_eventually(fun, max(retries, 0) * 20, 4, 1)
+  end
+
+  defp do_eventually(fun, remaining_ms, yields_left, delay_ms) do
     cond do
-      fun.() -> true
-      retries == 0 -> false
-      true -> SystemsRuntime.Proc.sleep(20) && eventually(fun, retries - 1)
+      fun.() ->
+        true
+
+      yields_left > 0 ->
+        :erlang.yield()
+        do_eventually(fun, remaining_ms, yields_left - 1, delay_ms)
+
+      remaining_ms <= 0 ->
+        false
+
+      true ->
+        step_ms = min(delay_ms, remaining_ms)
+        SystemsRuntime.Proc.sleep(step_ms)
+        do_eventually(fun, remaining_ms - step_ms, 0, min(delay_ms * 2, 20))
     end
   end
 end

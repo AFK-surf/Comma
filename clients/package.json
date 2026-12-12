@@ -10,7 +10,6 @@
     "dev:bft": "pnpm --filter @comma/bft dev",
     "dev:web": "pnpm --filter @comma/web dev",
     "dev:electron": "pnpm --filter @comma/electron dev",
-    "dev:storybook": "pnpm --filter @comma/ui storybook",
     "build:admin": "pnpm --filter @comma/admin build",
     "build:admin:prod": "pnpm --filter @comma/admin build:prod",
     "build:bft": "pnpm --filter @comma/bft build",
@@ -21,9 +20,6 @@
     "deploy:web": "pnpm --filter @comma/web run deploy",
     "deploy:web:staging": "pnpm --filter @comma/web run deploy:staging",
     "build:electron": "pnpm --filter @comma/electron build",
-    "build:storybook": "pnpm --filter @comma/ui build-storybook",
-    "deploy:storybook:preview": "pnpm --filter @comma/ui run deploy:storybook:preview",
-    "test:storybook": "pnpm --filter @comma/ui test-storybook",
     "test:unit": "pnpm i18n:check && NODE_ENV=test vitest run --passWithNoTests",
     "ci:static": "pnpm typecheck && pnpm lint && pnpm format:check",
     "ci:unit": "pnpm test:unit",
@@ -63,7 +59,6 @@
     "@types/react-dom": "^19.2.3",
     "@typescript/native": "npm:typescript@7.0.2",
     "@vitest/browser-playwright": "^4.1.11",
-    "@vitest/coverage-v8": "^4.1.11",
     "jsdom": "^29.1.1",
     "jsqr": "^1.4.0",
     "lightningcss": "1.33.0",
@@ -71,7 +66,6 @@
     "postcss": "8.5.25",
     "prettier": "^3.8.4",
     "tailwindcss": "^4.3.1",
-    "tslib": "^2.8.1",
     "typescript": "^6.0.3",
     "vitest": "^4.1.11"
   }

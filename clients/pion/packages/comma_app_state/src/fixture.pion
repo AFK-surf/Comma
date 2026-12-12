@@ -6,7 +6,7 @@ import "signals"
 
 ///|
 /// A person (a member of the workspace).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct Person {
   id : String
   name : String
@@ -16,7 +16,7 @@ pub struct Person {
 ///|
 /// A task as the views show it: its title, status bucket, who it is for, its priority (0 none, 1 low … 4 urgent), its
 /// last change (ms since the epoch, UTC) and what it reports for review (Markdown; "" none).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct TaskItem {
   id : String
   title : String
@@ -31,7 +31,7 @@ pub struct TaskItem {
 /// Structured station turn failure (`ChatTurnFailure` in `@comma/chat-contract`):
 /// `reason` (`failed`, `exited`, `oom`, `auth`, `rate_limit`, `no_result`, `other`),
 /// human-readable `error`, and optional structured provider/runtime `code` ("" when absent).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct TurnFailure {
   pub reason : String
   pub error : String
@@ -40,7 +40,7 @@ pub struct TurnFailure {
 
 ///|
 /// A part of a chat message.
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum Part {
   // The person's own words (a bubble).
   Said(String)
@@ -62,7 +62,7 @@ pub enum Part {
 
 ///|
 /// A chat message: who wrote it ("" the person signed in; else an agent's or a person's name) and its parts.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct Message {
   id : String
   from : String
@@ -72,7 +72,7 @@ pub struct Message {
 
 ///|
 /// A model choice Settings › Model & API lists.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct ModelChoice {
   id : String
   name : String
@@ -81,7 +81,7 @@ pub struct ModelChoice {
 
 ///|
 /// The account signed in, and its workspace.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct Account {
   name : String
   email : String
@@ -515,7 +515,7 @@ pub fn deck_full_stamp(at : Int64, zh : Bool) -> String {
 ///|
 /// What wakes a Loop (core contract.ts TaskLoopCadence): every so many minutes, a cron (its five fields, its time
 /// zone) or the events it waits for; `NoCadence` none said, or one this client cannot read.
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum LoopCadence {
   NoCadence
   EveryMinutes(Int)
@@ -527,7 +527,7 @@ pub enum LoopCadence {
 /// A Loop Task's Loop as its card reads it (core contract.ts TaskLoop): its state (pending | active | paused |
 /// ended), why it is paused or ended where that is known ("" else), what wakes it, and when it runs next (Unix ms; 0
 /// not said).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct TaskLoop {
   state : String
   reason : String
@@ -538,7 +538,7 @@ pub struct TaskLoop {
 ///|
 /// A coding Task's pull request as its card shows it (taskChips.tsx TaskPullRequest): its number, its state (open |
 /// draft | merged | closed) and the page it opens.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct TaskPull {
   number : Int
   state : String
@@ -554,7 +554,7 @@ pub struct TaskPull {
 /// client it was asked from (`client_platform`: macos | windows | linux | ios | android | web | unknown; "" none);
 /// the media key of the sender's avatar (`requested_by_avatar`, a `sender-avatar` file; "" none: their initials); the
 /// station that hosts it (None: none does).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct TaskMeta {
   id : String
   activity : String
@@ -576,7 +576,7 @@ pub struct TaskMeta {
 ///|
 /// Where a Task a station hosts runs (useWorkspaceTasks.ts `toTaskHost`): the station (its machine's name and whether
 /// it is online are what this device knows of it) and the model that runs it ("" not said).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct TaskHost {
   station : String
   model : String
@@ -586,7 +586,7 @@ pub struct TaskHost {
 /// The Task list's read as the Tasks page shows it (TaskWorkspace.tsx `loading`, `loadError`, `loadMoreError`):
 /// `loading` while its first read has nothing to show yet; `error` why its last read failed ("" it did not);
 /// `more_failed` once its next page's read failed, until that is asked again.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct TasksLoad {
   loading : Bool
   error : String
@@ -630,7 +630,7 @@ pub fn loop_stopped_on_error(reason : String) -> Bool {
 /// How a cron repeats, folded into the plain pattern it is (core contract.ts TaskRecurrencePattern): an interval of
 /// minutes; each hour at a minute; each day, each weekday, the named days of the week (0 Sunday) or a day of the
 /// month at an hour and minute; `Custom` one no pattern names.
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum Recurrence {
   Interval(Int)
   Hourly(Int)

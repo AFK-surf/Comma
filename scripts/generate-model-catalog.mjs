@@ -139,12 +139,11 @@ function vendorOf(source, id) {
   return named ?? "other";
 }
 
-function efforts(entry) {
-  if (!entry.reasoning) return [];
+function efforts(entry, vendor) {
+  if (!entry.reasoning && vendor !== "anthropic") return [];
   const explicit = entry.reasoning_options?.find((option) => option.type === "effort")?.values;
-  return explicit
-    ? effortOrder.filter((level) => explicit.includes(level))
-    : ["low", "medium", "high"];
+  if (explicit) return effortOrder.filter((level) => explicit.includes(level));
+  return vendor === "anthropic" ? [] : ["low", "medium", "high"];
 }
 
 const display = (name) =>
@@ -227,7 +226,7 @@ export function buildCatalog(snapshot, extra = additions) {
           family: familyOf(display(entry.name ?? entry.id), familyLabels),
           vendor,
           ...(entry.release_date ? { release_date: entry.release_date } : {}),
-          efforts: efforts(entry),
+          efforts: efforts(entry, vendor),
           images: (entry.modalities?.input ?? []).some((type) => type === "image" || type.startsWith("image/")),
           context_tokens: entry.limit?.context ?? null,
           max_tokens: entry.limit?.output ?? null,
@@ -317,7 +316,7 @@ export function buildCatalog(snapshot, extra = additions) {
   const catalog = {
     generated_from: `models.dev snapshot ${snapshot.retrieved_at}`,
     sources: Object.fromEntries(
-      Object.entries(sources).map(([id, { name, kind }]) => {
+      Object.entries(sources).map(([id, { name, kind, vendor }]) => {
         const urls = sources[id].endpoints ?? {};
         const open = sources[id].endpoint_required === true;
         return [
@@ -325,6 +324,7 @@ export function buildCatalog(snapshot, extra = additions) {
           {
             name,
             kind,
+            ...(kind === "subscription" && vendor ? { vendor } : {}),
             ...(kind === "api_key" ? { endpoints: open ? {} : urls, protocols: sources[id].protocols ?? Object.keys(urls) } : {}),
             ...(open ? { endpoint_required: true } : {}),
           },

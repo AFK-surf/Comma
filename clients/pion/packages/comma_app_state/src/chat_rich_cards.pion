@@ -8,7 +8,7 @@ import "signals"
 
 ///|
 /// A quoted passage staged in a thread's composer (`ConversationView.tsx` `ChatDraftQuote`).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct DraftQuote {
   pub id : Int
   pub thread : String
@@ -17,7 +17,7 @@ pub struct DraftQuote {
 
 ///|
 /// A Mini App card rendered inside an assistant message (`MiniAppMessageCard.tsx`).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct MiniAppCard {
   pub id : String
   pub app_id : String
@@ -34,7 +34,7 @@ pub struct MiniAppCard {
 
 ///|
 /// In-progress Publish App Version dialog state (`MiniAppMessageCard.tsx` `PublishDialog`).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct MiniAppPublishDraft {
   pub app_id : String
   pub name : String
@@ -47,7 +47,7 @@ pub struct MiniAppPublishDraft {
 
 ///|
 /// A Mac app item rendered inside an assistant message (`MacAppItemCards.tsx`).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct MacAppItemCard {
   pub id : String
   pub app : String
@@ -72,7 +72,7 @@ pub struct MacAppItemCard {
 
 ///|
 /// Workspace credit warning surfaced as a toast (personal) or above-composer stop bar (Team Workspace).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct CreditWarningState {
   pub threshold : Int
   pub percent : Int
@@ -81,7 +81,7 @@ pub struct CreditWarningState {
 
 ///|
 /// Actions for chat rich cards, staged selection quotes, and quota reminders.
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum RichCardAct {
   // Stage a selected passage into `thread`'s composer.
   AddQuote(String, String)

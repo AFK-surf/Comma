@@ -1,23 +1,14 @@
-// The intent hot file pool (REQ-SENS-03): what this person just made, downloaded, copied or opened, as metadata only.
-// It lives in Main's memory, starts empty at launch (no disk scan), keeps an entry at most 14 days, and stays within
-// 2,000 entries and 2 MB, dropping the least recently seen first. It never reads a file's contents: a file's
-// identity is its `inodeKey` and `mtime`, taken off Main's thread (`file-probes.ts`).
+// In-memory metadata only. T0 requires evidence of user intent. T1 may also rank passive observations.
 import { basename, extname, isAbsolute, sep } from "node:path";
 
 import type { MainClock } from "../clock";
 
-/** Sources Main can trust as "this person just produced or picked this file"; only these may go out on T0. */
 export const T0_SOURCES = [
   "screenshot",
   "clipboard_file_url",
   "download_complete",
   "comma_attachment",
 ] as const;
-/**
- * Weaker sources: an autosave, a sync or a build writes the same way, and Spotlight's record of a file recently used
- * or changed (`spotlight_recent`, read in the background) says nothing of this moment, so they only ever reach the T1
- * ranker.
- */
 export const T1_SOURCES = [
   "ax_document",
   "user_dir_write",
@@ -37,10 +28,8 @@ export const HOT_POOL_MAX_PATH_BYTES = 512;
 export const HOT_POOL_MAX_NAME_BYTES = 160;
 export const HOT_POOL_MAX_EDGES = 5;
 export const HOT_POOL_MAX_EDGE_BYTES = 96;
-/** What an entry costs beyond its strings: the object, its numbers and the map slot. */
 const ENTRY_OVERHEAD_BYTES = 192;
 
-/** Directories whose files are build output, caches or tool state, never something a person means to send. */
 const EXCLUDED_SEGMENTS = new Set([
   "node_modules",
   ".git",
@@ -50,7 +39,6 @@ const EXCLUDED_SEGMENTS = new Set([
   "DerivedData",
   ".cache",
 ]);
-/** Download states that are not a finished file a person sends (partial downloads, installers, temporaries). */
 const EXCLUDED_DOWNLOAD_EXTENSIONS = new Set([
   ".crdownload",
   ".part",
@@ -61,34 +49,25 @@ const EXCLUDED_DOWNLOAD_EXTENSIONS = new Set([
 ]);
 
 export interface HotFileStat {
-  /** `dev:ino`: the file, whatever it is named. */
   inodeKey: string;
   mtimeMs: number;
 }
 
 export interface HotFile {
+  // True only when the observed path was already canonical.
+  directPath?: boolean;
   path: string;
   fileName: string;
-  /** Lowercase extension without the dot; empty when there is none. */
   ext: string;
-  /** The strongest source seen: T0 once any T0 source admitted it, and a T1 source never makes it T0. */
   tier: HotFileTier;
   sources: HotFileSource[];
   firstSeenMs: number;
   lastSeenMs: number;
-  /** When a T0 source last admitted it: what "just produced" (T0-A's 180 s) is measured from. */
   t0SeenMs: number | null;
-  /** Where it came from, as short labels (the app or chat it came through), at most 5 of 96 bytes. */
   sourceEdges: string[];
   stat: HotFileStat | null;
-  /** A card for it was accepted or dismissed: T0-A never offers it again. */
   recommended: boolean;
-  /**
-   * When it was last open, as far as Main knows: in front as a window's document, or Spotlight's last-used date.
-   * Null when unknown.
-   */
   openedAtMs: number | null;
-  /** Its `mtime` as last known (a probe, or Spotlight's record); null when unknown. */
   modifiedAtMs: number | null;
 }
 
@@ -103,9 +82,7 @@ export interface HotFileAdmission {
   path: string;
   source: HotFileSource;
   sourceEdge?: string | undefined;
-  /** When it was last open, if the source knows (Spotlight's last-used date); a window's document is open now. */
   openedAtMs?: number | undefined;
-  /** Its `mtime`, if the source knows it (Spotlight's record). */
   modifiedAtMs?: number | undefined;
 }
 
@@ -113,18 +90,18 @@ function utf8Bytes(value: string) {
   return Buffer.byteLength(value, "utf8");
 }
 
-/** Cuts `value` to at most `max` UTF-8 bytes without splitting a character. */
-function clipBytes(value: string, max: number) {
-  if (utf8Bytes(value) <= max) return value;
-  let out = "";
-  for (const char of value) {
-    if (utf8Bytes(out + char) > max) break;
-    out += char;
+export function clipBytes(text: string, bytes: number, jsonBytes = Infinity) {
+  if (jsonBytes === Infinity && utf8Bytes(text) <= bytes) return text;
+  let end = 0;
+  for (const ch of text) {
+    bytes -= Buffer.byteLength(ch);
+    if (jsonBytes !== Infinity) jsonBytes -= Buffer.byteLength(JSON.stringify(ch)) - 2;
+    if (bytes < 0 || jsonBytes < 0) break;
+    end += ch.length;
   }
-  return out;
+  return text.slice(0, end);
 }
 
-/** Why `path` never enters the pool, or null when it may. Pure: reads nothing from disk. */
 export function hotFileRejection(
   path: string,
   {
@@ -174,7 +151,7 @@ export class HotFilePool {
   readonly #tmpDirectories: readonly string[];
   readonly #maxEntries: number;
   readonly #maxBytes: number;
-  /** Least recently seen first (a seen entry moves to the end). */
+  // Insertion order is least recently seen first. Refresh by deleting before reinsertion.
   readonly #entries = new Map<string, HotFile>();
   #bytes = 0;
 
@@ -206,7 +183,6 @@ export class HotFilePool {
     return this.#bytes;
   }
 
-  /** Adds or refreshes `path`; returns the entry, or why it was refused. */
   admit({
     path,
     source,
@@ -232,47 +208,32 @@ export class HotFilePool {
         : openedAtMs === undefined
           ? null
           : Math.min(now, openedAtMs);
-    let entry: HotFile;
-    if (existing) {
-      this.#remove(path);
-      entry = {
-        ...existing,
-        tier: existing.tier === "T0" || tier === "T0" ? "T0" : "T1",
-        sources: existing.sources.includes(source)
-          ? existing.sources
-          : [...existing.sources, source],
-        lastSeenMs: now,
-        t0SeenMs: tier === "T0" ? now : existing.t0SeenMs,
-        sourceEdges:
-          edge && !existing.sourceEdges.includes(edge)
-            ? [...existing.sourceEdges, edge].slice(-HOT_POOL_MAX_EDGES)
-            : existing.sourceEdges,
-        // A new T0 event is a new file moment (the same path written again); its identity is probed afresh.
-        stat: tier === "T0" ? null : existing.stat,
-        openedAtMs:
-          opened === null
-            ? existing.openedAtMs
-            : Math.max(existing.openedAtMs ?? opened, opened),
-        modifiedAtMs: modifiedAtMs ?? existing.modifiedAtMs,
-      };
-    } else {
-      const fileName = basename(path);
-      entry = {
-        path,
-        fileName,
-        ext: extname(fileName).slice(1).toLowerCase(),
-        tier,
-        sources: [source],
-        firstSeenMs: now,
-        lastSeenMs: now,
-        t0SeenMs: tier === "T0" ? now : null,
-        sourceEdges: edge ? [edge] : [],
-        stat: null,
-        recommended: false,
-        openedAtMs: opened,
-        modifiedAtMs: modifiedAtMs ?? null,
-      };
-    }
+    if (existing) this.#remove(path);
+    const fileName = existing?.fileName ?? basename(path);
+    const sources = existing?.sources ?? [];
+    const edges = existing?.sourceEdges ?? [];
+    const previousOpen = existing?.openedAtMs ?? null;
+    const entry: HotFile = {
+      ...existing,
+      path,
+      fileName,
+      ext: existing?.ext ?? extname(fileName).slice(1).toLowerCase(),
+      tier: existing?.tier === "T0" ? "T0" : tier,
+      sources: sources.includes(source) ? sources : [...sources, source],
+      firstSeenMs: existing?.firstSeenMs ?? now,
+      lastSeenMs: now,
+      t0SeenMs: tier === "T0" ? now : (existing?.t0SeenMs ?? null),
+      sourceEdges:
+        edge && !edges.includes(edge)
+          ? [...edges, edge].slice(-HOT_POOL_MAX_EDGES)
+          : edges,
+      // A new T0 event may replace a file at the same path. Probe its identity again.
+      stat: tier === "T0" ? null : (existing?.stat ?? null),
+      recommended: existing?.recommended ?? false,
+      openedAtMs:
+        opened === null ? previousOpen : Math.max(previousOpen ?? opened, opened),
+      modifiedAtMs: modifiedAtMs ?? existing?.modifiedAtMs ?? null,
+    };
     this.#insert(entry);
     return entry;
   }
@@ -286,7 +247,6 @@ export class HotFilePool {
     return entry;
   }
 
-  /** Live entries, most recently seen first. */
   entries(): HotFile[] {
     this.#expire(this.#clock.now());
     return [...this.#entries.values()].toReversed();
@@ -299,7 +259,6 @@ export class HotFilePool {
     if (stat) entry.modifiedAtMs = stat.mtimeMs;
   }
 
-  /** The person accepted or dismissed a card for it. */
   markRecommended(path: string) {
     const entry = this.#entries.get(path);
     if (entry) entry.recommended = true;
@@ -309,7 +268,6 @@ export class HotFilePool {
     this.#remove(path);
   }
 
-  /** Forgets everything (a new authorization epoch, or the sensor turned off). */
   clear() {
     this.#entries.clear();
     this.#bytes = 0;

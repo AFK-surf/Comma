@@ -14,34 +14,7 @@ defmodule BridgeForTeamsWeb.DashboardPersonalLinks do
   """
   use Gettext, backend: BridgeForTeamsWeb.Gettext
 
-  import Ecto.Query
-
-  alias BridgeForTeams.{CxoGlobalRead, PersonalBridge, Repo}
-  alias BridgeForTeams.Schema.{OrgMembership, Organization}
-
-  @max_orgs 50
-
-  @doc "The signed-in user's organizations and whether each has a personal link."
-  def list(user) do
-    links =
-      from(m in OrgMembership,
-        join: o in Organization,
-        on: o.id == m.org_id,
-        where: m.user_id == ^user.id and o.status == "active",
-        order_by: [asc: o.name, asc: o.id],
-        limit: @max_orgs,
-        select: %{
-          "org_id" => o.id,
-          "org_name" => o.name,
-          "org_slug" => o.slug,
-          "linked" => not is_nil(m.personal_comma_user_id),
-          "linked_at" => m.personal_linked_at
-        }
-      )
-      |> Repo.all()
-
-    {:ok, %{"personal_links" => links}}
-  end
+  alias BridgeForTeams.{CxoGlobalRead, PersonalBridge}
 
   @doc "The Comma account a link request names, and the user's organizations."
   def describe(user, params) do
@@ -69,14 +42,6 @@ defmodule BridgeForTeamsWeb.DashboardPersonalLinks do
 
       {:error, reason} ->
         error(reason)
-    end
-  end
-
-  @doc "The signed-in member ends their own personal link in this organization."
-  def unlink(org, user) do
-    case PersonalBridge.unlink_member_personal_link(org, user, audit_opts(user)) do
-      {:ok, _link} -> {:ok, %{"linked" => false}}
-      {:error, reason} -> error(reason)
     end
   end
 
@@ -129,9 +94,6 @@ defmodule BridgeForTeamsWeb.DashboardPersonalLinks do
 
   defp error(:not_member),
     do: {:error, 404, "org_not_found", gettext("Organization not found."), %{}}
-
-  defp error(:not_found),
-    do: {:error, 404, "not_linked", gettext("No personal Comma account is linked here."), %{}}
 
   defp error(:comma_account_in_use),
     do:

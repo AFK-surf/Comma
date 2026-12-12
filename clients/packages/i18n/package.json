@@ -31,10 +31,6 @@
     "@inlang/plugin-message-format": "4.4.0",
     "react": "^19.2.7"
   },
-  "devDependencies": {
-    "@types/react": "^19.2.17",
-    "typescript": "^6.0.3"
-  },
   "imports": {
     "#messages": {
       "types": "./src/paraglide/messages.d.ts",

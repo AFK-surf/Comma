@@ -753,7 +753,7 @@ defmodule CommaWeb.ProactiveCheck.Pipeline do
       "edges" => edges
     }
 
-    bound_tr_state(state)
+    state |> bound_tr_state() |> CommaWeb.ProactiveLocalDocs.attach(read, 10_800)
   end
 
   defp bound_tr_state(state) do

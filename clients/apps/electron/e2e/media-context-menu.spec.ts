@@ -153,7 +153,7 @@ test(
       )
     );
     const poster = await readFile(
-      resolve("packages/ui/src/components/chat-panel/assets/generated-video-poster.png")
+      resolve("packages/ui/src/components/meeting-recorder/fixtures/zoom.png")
     );
     const images = [png, poster, png, poster];
     const svg = Buffer.from(

@@ -111,7 +111,7 @@ defmodule SalixIM.FeishuChecksTest do
   describe "callback_preflight/1" do
     setup do
       start_supervised!(MockWebhook)
-      port = BanditServer.start!(fn p -> {Bandit, plug: MockWebhook, port: p} end)
+      port = BanditServer.start_plug!(MockWebhook)
       {:ok, url: "http://127.0.0.1:#{port}/v1/im/feishu/events"}
     end
 
@@ -341,7 +341,7 @@ defmodule SalixIM.FeishuChecksTest do
 
   defp mock_webhook(_context) do
     start_supervised!(MockWebhook)
-    port = BanditServer.start!(fn p -> {Bandit, plug: MockWebhook, port: p} end)
+    port = BanditServer.start_plug!(MockWebhook)
     {:ok, url: "http://127.0.0.1:#{port}/v1/im/feishu/events"}
   end
 

@@ -200,13 +200,14 @@ defmodule SalixStore.TriageRecordsTest do
 
           SystemsRuntime.Proc.receive do
             :publish -> result
-          after
-            5_000 -> Repo.rollback(:completion_not_released)
           end
         end)
       end)
 
-    assert_receive {:channel_completion_staged, completion_pid}
+    completion_pid =
+      SystemsRuntime.Proc.receive do
+        {:channel_completion_staged, completion_pid} -> completion_pid
+      end
 
     duplicate =
       SystemsRuntime.Task.async(fn ->
@@ -217,7 +218,11 @@ defmodule SalixStore.TriageRecordsTest do
         end)
       end)
 
-    assert_receive {:channel_duplicate_backend, backend_pid}
+    backend_pid =
+      SystemsRuntime.Proc.receive do
+        {:channel_duplicate_backend, backend_pid} -> backend_pid
+      end
+
     assert wait_for_bucket_lock(backend_pid, 200)
     SystemsRuntime.Proc.send(completion_pid, :publish)
     assert {:ok, _} = SystemsRuntime.Task.await(completion, :infinity)

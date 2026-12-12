@@ -691,7 +691,7 @@ pub enum AudioProbeCmd {
 /// - `ConfirmedEmpty`: readable file with 0 bytes, <= 44 bytes, or 0 PCM bytes.
 /// - `ReadFailed(reason)`: stat or read failure (including inaccessible parent directory / unprovable absence);
 ///   keep the entry for a later retry rather than discarding it.
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum WavInspect {
   Valid(Int64, Int, Int, Int64)
   ConfirmedEmpty

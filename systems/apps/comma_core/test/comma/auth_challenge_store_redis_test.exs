@@ -101,14 +101,14 @@ defmodule Comma.AuthChallengeStore.RedisTest do
       |> Keyword.put(:ip_request_window_seconds, 60)
     )
 
-    results =
-      1..16
-      |> Enum.map(fn _index ->
+    tasks =
+      Enum.map(1..16, fn _index ->
         SystemsRuntime.Task.async(fn ->
           GoogleLoginAttempts.create("web", %{"remote_ip" => raw_ip})
         end)
       end)
-      |> SystemsRuntime.Task.await_many(:infinity)
+
+    results = SystemsRuntime.Task.await_many(tasks, :infinity)
 
     assert Enum.count(results, &match?({:ok, %{"attempt_id" => "gla_" <> _}}, &1)) == 5
 
@@ -162,14 +162,14 @@ defmodule Comma.AuthChallengeStore.RedisTest do
   test "concurrent verification consumes a challenge exactly once" do
     assert :ok = Redis.reserve(challenge("concurrent", "email-f"), 60, request_opts())
 
-    results =
-      1..16
-      |> Enum.map(fn _index ->
+    tasks =
+      Enum.map(1..16, fn _index ->
         SystemsRuntime.Task.async(fn ->
           Redis.verify("concurrent", "correct", 5, verification_opts())
         end)
       end)
-      |> SystemsRuntime.Task.await_many(:infinity)
+
+    results = SystemsRuntime.Task.await_many(tasks, :infinity)
 
     assert Enum.count(results, &match?({:ok, %{"id" => "concurrent"}}, &1)) == 1
     assert Enum.count(results, &match?({:error, :not_found}, &1)) == 15

@@ -1,8 +1,4 @@
-// Lanes T and R's calls to `/v1/comma/proactive/...` (pr2-contracts §3 and §5; the local CLI switches and
-// confirmations are this computer's station's alone, tr-orchestrator.ts), through Main's `/v1` proxy with the signed-in
-// session's credential and its presence fence, like lane F's one call. Bodies are built field by field from closed
-// types (the server refuses unknown keys); answers are read strictly. Every failure is a result, never a throw: the
-// network, an abort (a moved authorization epoch), a timeout and a refusal each have their code.
+// Validate wire data here. A lost response cannot prove that an Apply had no effect.
 import {
   sessionPresenceExpectationHeader,
   type SessionProductLease,
@@ -20,6 +16,7 @@ import {
 } from "@comma/native-bridge";
 import { z } from "zod";
 
+import type { FileDecidePort, FileDecideRequest } from "./lane-f-engine";
 import type { proxyCommaApiRequest } from "../protocol";
 import {
   ANCHOR_TYPES,
@@ -47,13 +44,6 @@ export function mergeClientCapabilities(
   return [...set].join(",");
 }
 
-/**
- * A call's answer. A failure says whether the call certainly had no effect (`noEffect`): only when it returned before
- * the request was handed to the transport (signed out, already aborted), or when the server itself refused it with a
- * 4xx naming its own error. Any other failure may have taken effect: the transport threw or was aborted after sending,
- * the answer could not be read, a 4xx or 5xx without the server's own error (a proxy's, such as Main's own 409 when its
- * credential is gone after the server answered), any 5xx.
- */
 export interface ExistingTaskCoordinates {
   taskId: string;
   groupId: string;
@@ -71,27 +61,23 @@ export type ApiResult<T> =
       existingTask?: ExistingTaskCoordinates;
     };
 
-const proposalWireSchema = z
-  .object({
-    key: z.string().min(1).max(256),
-    lane: z.enum(["R", "T"]),
-    root_key: z.string().min(1).max(160),
-    intent_epoch: z.string().min(1).max(128),
-    draft_id: z.string().min(1).max(256).nullable().optional(),
-    draft_rev: z.number().int().positive().nullable().optional(),
-    title: z.string().min(1).max(160),
-    /** Its root anchor's type: the row's own words are the client's (proposal-labels.ts). */
-    source_kind: z.enum(ANCHOR_TYPES).optional(),
-    source_url: z.string().max(2_048).nullable().optional(),
-    evidence_rev: z.string().max(128).optional(),
-    runs_on_default: z.enum(["sandbox", "station"]).optional(),
-    expires_at_ms: z.number().int().nonnegative(),
-    arrived_at_ms: z.number().int().nonnegative().optional(),
-    require_at_anchor: z.boolean().optional(),
-  })
-  .passthrough();
+const proposalWireSchema = z.looseObject({
+  key: z.string().min(1).max(256),
+  lane: z.enum(["R", "T"]),
+  root_key: z.string().min(1).max(160),
+  intent_epoch: z.string().min(1).max(128),
+  draft_id: z.string().min(1).max(256).nullable().optional(),
+  draft_rev: z.number().int().positive().nullable().optional(),
+  title: z.string().min(1).max(160),
+  source_kind: z.enum(ANCHOR_TYPES).optional(),
+  source_url: z.string().max(2_048).nullable().optional(),
+  evidence_rev: z.string().max(128).optional(),
+  runs_on_default: z.enum(["sandbox", "station"]).optional(),
+  expires_at_ms: z.number().int().nonnegative(),
+  arrived_at_ms: z.number().int().nonnegative().optional(),
+  require_at_anchor: z.boolean().optional(),
+});
 
-/** A proposal as the server sends it (pr2-contracts §3.1). */
 export interface ProposalWire {
   key: string;
   lane: ProactiveLane;
@@ -100,78 +86,69 @@ export interface ProposalWire {
   draftId: string | null;
   draftRev: number | null;
   title: string;
-  /** Its root anchor's type, when the server says it (else the anchor it came for). */
   sourceKind?: AnchorType;
   expiresAtMs: number;
-  /** An R draft that fell back to T: it too is shown only while its anchor is in front. */
   requireAtAnchor?: boolean;
 }
 
-const triggerResponseSchema = z
-  .object({
-    ok: z.boolean(),
-    skipped_reason: z.string().max(64).nullable().optional(),
-    proposal: proposalWireSchema.nullable().optional(),
-  })
-  .passthrough();
+const triggerResponseSchema = z.looseObject({
+  ok: z.boolean(),
+  skipped_reason: z.string().max(64).nullable().optional(),
+  root_key: z.string().min(1).max(160).nullable().optional(),
+  lane: z.enum(["R", "T"]).nullable().optional(),
+  proposal: proposalWireSchema.nullable().optional(),
+});
 
 export interface TriggerAnswer {
   ok: boolean;
   skippedReason: string | null;
+  lane?: ProactiveLane | null;
+  rootKey?: string | null;
   proposal: ProposalWire | null;
 }
 
-const previewWireSchema = z
-  .object({
-    draft_id: z.string().min(1).max(256),
-    draft_rev: z.number().int().positive(),
-    row_generation: z.number().int().positive(),
-    root_key: z.string().min(1).max(160),
-    mail_key: z.string().min(1).max(256),
-    intent_epoch: z.string().min(1).max(128),
-    title: z.string().max(160),
-    body_markdown: z.string(),
-    artifact_kind: z.enum(["prd", "image", "demo"]).optional(),
-    artifact_mime: z
-      .union([proactiveImageMimeSchema, z.literal("text/html")])
-      .optional(),
-    image_base64: z.string().optional(),
-    demo_html: z.string().optional(),
-    lease_only: z.boolean().optional(),
-    evidence_rev: z.string().max(128),
-    valid_until_ms: z.number().int().nonnegative(),
-    expires_at_ms: z.number().int().nonnegative(),
-    snapshot_at_ms: z.number().int().nonnegative(),
-    stale_unverified: z.boolean(),
-    discussion_updated: z.boolean(),
-    contributing_sources: z
-      .array(
-        z
-          .object({
-            source_id: z.string().max(256),
-            toolkit: z.string().max(128),
-            label: z.string().max(256),
-            url: z.string().max(2_048),
-            read_status: z.enum(["verified", "unread"]),
-          })
-          .passthrough()
-      )
-      .max(16),
-  })
-  .passthrough();
+const leaseFields = {
+  draft_id: z.string().min(1).max(256),
+  draft_rev: z.number().int().positive(),
+  row_generation: z.number().int().positive(),
+  valid_until_ms: z.number().int().nonnegative(),
+  expires_at_ms: z.number().int().nonnegative(),
+  stale_unverified: z.boolean(),
+  discussion_updated: z.boolean(),
+};
+
+const previewWireSchema = z.looseObject({
+  ...leaseFields,
+  root_key: z.string().min(1).max(160),
+  mail_key: z.string().min(1).max(256),
+  intent_epoch: z.string().min(1).max(128),
+  title: z.string().max(160),
+  body_markdown: z.string(),
+  artifact_kind: z.enum(["prd", "image", "demo"]).optional(),
+  artifact_mime: z.union([proactiveImageMimeSchema, z.literal("text/html")]).optional(),
+  image_base64: z.string().optional(),
+  demo_html: z.string().optional(),
+  lease_only: z.boolean().optional(),
+  evidence_rev: z.string().max(128),
+  snapshot_at_ms: z.number().int().nonnegative(),
+  contributing_sources: z
+    .array(
+      z.looseObject({
+        source_id: z.string().max(256),
+        toolkit: z.string().max(128),
+        label: z.string().max(256),
+        url: z.string().max(2_048),
+        read_status: z.enum(["verified", "unread"]),
+      })
+    )
+    .max(16),
+});
 
 export const previewLeaseWireSchema = z
-  .object({
+  .looseObject({
     lease_only: z.literal(true),
-    draft_id: z.string().min(1).max(256),
-    draft_rev: z.number().int().positive(),
-    row_generation: z.number().int().positive(),
-    valid_until_ms: z.number().int().nonnegative(),
-    expires_at_ms: z.number().int().nonnegative(),
-    stale_unverified: z.boolean(),
-    discussion_updated: z.boolean(),
+    ...leaseFields,
   })
-  .passthrough()
   .refine(
     (d) =>
       d.body_markdown === undefined &&
@@ -190,9 +167,10 @@ export const previewLeaseWireSchema = z
   }));
 export type ProactiveDraftPreviewLease = z.output<typeof previewLeaseWireSchema>;
 
-const errorSchema = z
-  .object({ error: z.string().max(64), retryable: z.boolean().optional() })
-  .passthrough();
+const errorSchema = z.looseObject({
+  error: z.string().max(64),
+  retryable: z.boolean().optional(),
+});
 
 const existingTaskIdSchema = z
   .string()
@@ -200,56 +178,42 @@ const existingTaskIdSchema = z
   .max(256)
   .regex(/^[A-Za-z0-9._:-]+$/u)
   .refine((value) => value !== "." && value !== "..");
-const alreadyAcceptedTaskSchema = z
-  .object({
-    error: z.literal("already_accepted"),
-    task_id: existingTaskIdSchema,
-    group_id: existingTaskIdSchema,
-    conversation_id: existingTaskIdSchema,
-  })
-  .passthrough();
+const alreadyAcceptedTaskSchema = z.looseObject({
+  error: z.literal("already_accepted"),
+  task_id: existingTaskIdSchema,
+  group_id: existingTaskIdSchema,
+  conversation_id: existingTaskIdSchema,
+});
 
-const discardSchema = z
-  .object({
-    ok: z.literal(true),
-    row_generation: z.number().int().positive(),
-    burn_at_ms: z.number().int().nonnegative(),
-    undo_window_ms: z.number().int().nonnegative(),
-  })
-  .passthrough();
-const undoSchema = z.object({ ok: z.literal(true) }).passthrough();
-const applyTaskSchema = z
-  .object({
-    ok: z.literal(true),
-    task_id: z.string().max(256),
-    conversation_id: z.string().max(256),
-    /** The Task's group, to open it in Comma (a server from before does not say). */
-    group_id: z.string().min(1).max(256).optional(),
-    recovered: z.boolean().optional(),
-  })
-  .passthrough();
-const applySaveSchema = z.object({ ok: z.literal(true) }).passthrough();
-const okSchema = z.object({ ok: z.literal(true) }).passthrough();
-const draftHandlesSchema = z
-  .object({
-    drafts: z
-      .array(
-        z
-          .object({
-            draft_id: z.string().min(1).max(256),
-            draft_rev: z.number().int().positive(),
-            root_key: z.string().min(1).max(160),
-            mail_key: z.string().min(1).max(256),
-            title: z.string().max(160),
-            expires_at_ms: z.number().int().nonnegative(),
-          })
-          .passthrough()
-      )
-      .max(64),
-  })
-  .passthrough();
+const discardSchema = z.looseObject({
+  ok: z.literal(true),
+  row_generation: z.number().int().positive(),
+  burn_at_ms: z.number().int().nonnegative(),
+  undo_window_ms: z.number().int().nonnegative(),
+});
+const applyTaskSchema = z.looseObject({
+  ok: z.literal(true),
+  task_id: z.string().max(256),
+  conversation_id: z.string().max(256),
+  group_id: z.string().min(1).max(256).optional(),
+  recovered: z.boolean().optional(),
+});
+const okSchema = z.looseObject({ ok: z.literal(true) });
+const draftHandlesSchema = z.looseObject({
+  drafts: z
+    .array(
+      z.looseObject({
+        draft_id: z.string().min(1).max(256),
+        draft_rev: z.number().int().positive(),
+        root_key: z.string().min(1).max(160),
+        mail_key: z.string().min(1).max(256),
+        title: z.string().max(160),
+        expires_at_ms: z.number().int().nonnegative(),
+      })
+    )
+    .max(64),
+});
 
-/** An active draft of the owner's, without its text (pr2-contracts §5.2.3). */
 export interface DraftHandle {
   draftId: string;
   draftRev: number;
@@ -420,7 +384,6 @@ export interface ProactiveApi {
     },
     signal: AbortSignal
   ): Promise<ApiResult<null>>;
-  /** The owner's active drafts, as handles (no text), to open one whose row is not up. */
   listActiveDrafts(
     workspaceId: string,
     signal: AbortSignal
@@ -462,22 +425,111 @@ const draftPath = (draftId: string, action: string) =>
 const proposalPath = (key: string, action: string) =>
   `${PROACTIVE_API_PREFIX}/proposals/${encodeURIComponent(key)}/${action}`;
 
-export function createProactiveApi({
-  lease,
-  send,
-  clientCapabilities,
-}: {
-  /** The signed-in session's lease, or undefined while signed out (no call is made). */
+export const FILE_DECIDE_PATH = `${PROACTIVE_API_PREFIX}/file-decide`;
+
+export const fileDecideResponseSchema = z.looseObject({
+  // A skipped ranking answers `ok: false` with a `skipped_reason`; it fails this schema and is dropped silently.
+  ok: z.literal(true),
+  need_bp: z.number().int().min(0).max(10_000),
+  pick: z.string().regex(/^(c[0-7]|none)$/),
+  top1_bp: z.number().int().min(0).max(10_000),
+  margin_bp: z.number().int().min(-10_000).max(10_000),
+});
+
+export function fileDecideBody(
+  request: FileDecideRequest,
+  workspaceId: string | undefined
+) {
+  return {
+    ...(workspaceId ? { workspace_id: workspaceId } : {}),
+    ...(request.anchor
+      ? { anchor: { type: request.anchor.type, key: request.anchor.key } }
+      : {}),
+    input_text: request.input_text,
+    app_category: request.app_category,
+    local_date: request.local_date,
+    candidates: request.candidates.map((candidate) => ({
+      id: candidate.id,
+      name: candidate.name,
+      ext: candidate.ext,
+      ...(candidate.age_sec === undefined ? {} : { age_sec: candidate.age_sec }),
+      modified_date: candidate.modified_date,
+      ...(candidate.opened_date === undefined
+        ? {}
+        : { opened_date: candidate.opened_date }),
+      ...(candidate.front_ago_sec === undefined
+        ? {}
+        : { front_ago_sec: candidate.front_ago_sec }),
+      intent: candidate.intent,
+      edge_match: candidate.edge_match,
+    })),
+    // The server takes 1..500 ms.
+    remaining_budget_ms: Math.min(
+      500,
+      Math.max(1, Math.floor(request.remaining_budget_ms))
+    ),
+  };
+}
+
+interface Transport {
   lease: () => SessionProductLease | undefined;
-  /** `proxyCommaApiRequest` bound to Main's credential authority. */
   send: (request: Request, url: URL) => ReturnType<typeof proxyCommaApiRequest>;
-  clientCapabilities?: string | readonly string[] | undefined;
-}): ProactiveApi {
-  const capabilityHeader = mergeClientCapabilities(
-    clientCapabilities,
-    PROACTIVE_CLIENT_CAPABILITIES
-  );
-  async function call<T>(
+}
+
+export function createSlackResolver(options: Transport) {
+  const call = createRequester(options);
+  const channel = z.object({ team: z.string(), host: z.string(), channel: z.string() });
+  return async (
+    workspace_id: string,
+    team: string,
+    id: string,
+    signal: AbortSignal
+  ) => {
+    const response = await call(
+      "POST",
+      `${PROACTIVE_API_PREFIX}/slack-channel`,
+      { workspace_id, team, channel: id },
+      signal,
+      (json) => channel.safeParse(json).data ?? null
+    );
+    if (response.ok) return response.value;
+    return response.status === 403 ? ("denied" as const) : null;
+  };
+}
+
+export function createFileDecideClient(
+  options: Transport & { workspaceId: () => string | undefined }
+): FileDecidePort {
+  const request = createRequester(options);
+  return async (input, signal) => {
+    try {
+      const result = await request(
+        "POST",
+        FILE_DECIDE_PATH,
+        () => fileDecideBody(input, options.workspaceId()),
+        signal,
+        (json) => fileDecideResponseSchema.safeParse(json).data ?? null
+      );
+      return result.ok ? result.value : null;
+    } catch {
+      return null;
+    }
+  };
+}
+
+function failure(errorCode: string, status = 0, noEffect = false) {
+  return {
+    ok: false as const,
+    status,
+    errorCode,
+    retryable: errorCode === "network",
+    noEffect,
+  };
+}
+
+// Callers own the deadline: F uses the remaining ranking budget, T/R use the auth epoch and request timeout.
+function createRequester({ lease, send }: Transport, capabilityHeader?: string) {
+  return async function requestJson<T>(
     method: "GET" | "POST" | "PUT",
     path: string,
     body: unknown,
@@ -487,30 +539,22 @@ export function createProactiveApi({
     readExistingTask = false
   ): Promise<ApiResult<T>> {
     const current = lease();
-    if (!current)
-      return {
-        ok: false,
-        status: 0,
-        errorCode: "signed_out",
-        retryable: false,
-        noEffect: true,
-      };
-    if (signal.aborted)
-      return {
-        ok: false,
-        status: 0,
-        errorCode: "aborted",
-        retryable: false,
-        noEffect: true,
-      };
-    let response: Response;
+    if (!current) return failure("signed_out", 0, true);
+    if (signal.aborted) return failure("aborted", 0, true);
+    const ranking = path === FILE_DECIDE_PATH;
+    let response: Response | undefined;
+    let json: unknown;
     try {
       response = await send(
         new Request(new URL(path, "https://core.invalid"), {
           method,
           headers: {
-            accept: "application/json",
-            [CLIENT_CAPABILITIES_HEADER]: capabilityHeader,
+            ...(capabilityHeader
+              ? {
+                  accept: "application/json",
+                  [CLIENT_CAPABILITIES_HEADER]: capabilityHeader,
+                }
+              : {}),
             ...(body === undefined ? {} : { "content-type": "application/json" }),
             [sessionPresenceExpectationHeader]: JSON.stringify({
               authorityInstanceId: current.authorityInstanceId,
@@ -519,50 +563,27 @@ export function createProactiveApi({
               generation: current.generation,
             }),
           },
-          ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+          ...(body === undefined
+            ? {}
+            : { body: JSON.stringify(typeof body === "function" ? body() : body) }),
           // Main's own fetch never caches a draft (the server says `no-store` too).
-          cache: "no-store",
+          ...(ranking ? {} : { cache: "no-store" as const }),
           signal,
         }),
         new URL(path, "assets://.")
       );
+      if (ranking && !response.ok) {
+        await response.body?.cancel();
+        return failure("network", response.status);
+      }
+      if (ranking) json = await response.json();
+      else {
+        const text = await readBoundedText(response, maxAnswerBytes);
+        json = text === "" ? null : JSON.parse(text);
+      }
     } catch {
-      return signal.aborted
-        ? {
-            ok: false,
-            status: 0,
-            errorCode: "aborted",
-            retryable: false,
-            noEffect: false,
-          }
-        : {
-            ok: false,
-            status: 0,
-            errorCode: "network",
-            retryable: true,
-            noEffect: false,
-          };
-    }
-    let json: unknown;
-    try {
-      const text = await readBoundedText(response, maxAnswerBytes);
-      json = text === "" ? null : JSON.parse(text);
-    } catch {
-      return signal.aborted
-        ? {
-            ok: false,
-            status: 0,
-            errorCode: "aborted",
-            retryable: false,
-            noEffect: false,
-          }
-        : {
-            ok: false,
-            status: response.status,
-            errorCode: response.ok ? "bad_answer" : "network",
-            retryable: !response.ok,
-            noEffect: false,
-          };
+      if (signal.aborted) return failure("aborted");
+      return failure(response?.ok ? "bad_answer" : "network", response?.status);
     }
     if (!response.ok) {
       const error = errorSchema.safeParse(json);
@@ -591,26 +612,28 @@ export function createProactiveApi({
     }
     const value = read(json);
     return value === null
-      ? {
-          ok: false,
-          status: response.status,
-          errorCode: "bad_answer",
-          retryable: false,
-          noEffect: false,
-        }
+      ? failure("bad_answer", response.status)
       : { ok: true, value };
-  }
+  };
+}
 
+export function createProactiveApi(
+  options: Transport & { clientCapabilities?: string | readonly string[] | undefined }
+): ProactiveApi {
+  const call = createRequester(
+    options,
+    mergeClientCapabilities(options.clientCapabilities, PROACTIVE_CLIENT_CAPABILITIES)
+  );
   const readTrigger = (json: unknown): TriggerAnswer | null => {
-    const parsed = triggerResponseSchema.safeParse(json);
-    if (!parsed.success) return null;
+    const { data } = triggerResponseSchema.safeParse(json);
+    if (!data) return null;
+    const { ok, skipped_reason, lane, root_key, proposal } = data;
     return {
-      ok: parsed.data.ok,
-      skippedReason: parsed.data.skipped_reason ?? null,
-      proposal:
-        parsed.data.ok && parsed.data.proposal
-          ? proposalOf(parsed.data.proposal)
-          : null,
+      ok,
+      skippedReason: skipped_reason ?? null,
+      ...(lane !== undefined ? { lane } : {}),
+      ...(root_key !== undefined ? { rootKey: root_key } : {}),
+      proposal: ok && proposal ? proposalOf(proposal) : null,
     };
   };
   const readPreview = (json: unknown) => {
@@ -680,7 +703,7 @@ export function createProactiveApi({
         draftPath(draftId, "undo-discard"),
         { workspace_id: workspaceId, row_generation: rowGeneration },
         signal,
-        (json) => (undoSchema.safeParse(json).success ? NONE : null)
+        readAck
       ).then(noneToNull),
     applyTask: (input, signal) =>
       call(
@@ -724,7 +747,7 @@ export function createProactiveApi({
           burn_after_save: input.burnAfterSave,
         },
         signal,
-        (json) => (applySaveSchema.safeParse(json).success ? NONE : null)
+        readAck
       ).then(noneToNull),
     dismiss: (input, signal) =>
       call(
@@ -736,7 +759,7 @@ export function createProactiveApi({
           ...(input.draftId === undefined ? {} : { draft_id: input.draftId }),
         },
         signal,
-        (json) => (okSchema.safeParse(json).success ? NONE : null)
+        readAck
       ).then(noneToNull),
     listActiveDrafts: (workspaceId, signal) =>
       call(
@@ -761,8 +784,9 @@ export function createProactiveApi({
   };
 }
 
-/** A successful answer with nothing to read (a `null` read would be taken for a malformed answer). */
 const NONE = Symbol("none");
+const readAck = (json: unknown): typeof NONE | null =>
+  okSchema.safeParse(json).success ? NONE : null;
 function noneToNull(result: ApiResult<typeof NONE>): ApiResult<null> {
   return result.ok ? { ok: true, value: null } : result;
 }

@@ -1,0 +1,168 @@
+// The #7078 review's probes of the local file snapshots' cleanup, as it gave them (its five counterexamples), kept as
+// regressions.
+
+import "comma_net"
+import "comma_protocol"
+test "review snapshots: malformed timestamp preserves bytes" {
+  let dir = lfc_dir()
+  let s = LocalFileSnapshotStore::new(dir)
+  let e = lfc_snap(s, dir, "note", 1000L)
+  let text = "{\"version\":2,\"local_file_ref\":\"" + e.local_file_ref + "\",\"object_id\":\"" + e.object_id + "\"}"
+  debug_assert(fs_write_atomic(s.root + "/entries/" + e.object_id + ".json", text, mode_0600=true), "wrote")
+  let n = s.cleanup_expired(2L * LOCAL_FILE_DRAFT_TTL_MS)
+  debug_assert(lfc_there(s,e) && n == 0, "malformed record removed count " + n.to_string())
+}
+test "review snapshots: inability to remove record preserves object" {
+  let dir = lfc_dir()
+  let s = LocalFileSnapshotStore::new(dir)
+  let e = lfc_snap(s, dir, "note", 1000L)
+  let entries = s.root + "/entries"
+  debug_assert(chmod(entries.as_cstr(), 365) == 0, "chmod")
+  let n = s.cleanup_expired(2L * LOCAL_FILE_DRAFT_TTL_MS)
+  let _ = chmod(entries.as_cstr(), 448)
+  debug_assert(lfc_there(s,e) && n == 0, "record retained but blob lost, count " + n.to_string())
+}
+test "review snapshots: unreadable index directory preserves indexed object" {
+  let dir = lfc_dir()
+  let s = LocalFileSnapshotStore::new(dir)
+  let e = lfc_snap(s, dir, "note", 1000L)
+  let entries = s.root + "/entries"
+  debug_assert(chmod(entries.as_cstr(), 0) == 0, "chmod")
+  let (n,done) = s.cleanup_startup(2L * LOCAL_FILE_ORPHAN_GRACE_MS, fn(_p : String) { 0L })
+  let _ = chmod(entries.as_cstr(), 448)
+  debug_assert(lfc_there(s,e) && !done, "removed " + n.to_string() + " done=" + done.to_string())
+}
+test "review snapshots: zero budget is a no-op" {
+  let dir = lfc_dir()
+  let s = LocalFileSnapshotStore::new(dir)
+  let e = lfc_snap(s, dir, "note", 1000L)
+  debug_assert(s.cleanup_expired(2L * LOCAL_FILE_DRAFT_TTL_MS,limit=0) == 0 && lfc_there(s,e), "zero")
+}
+test "review snapshots: unconfirmed send still retains registered window" {
+  let tmp = "/tmp/comma-lfi-test-" + comma_net::os_random_i64().abs().to_string()
+  let _ = fs_mkdir_private(tmp)
+  let src = tmp + "/secret-notes.txt"
+  let _ = fs_write_atomic(src, "hello local agent snapshot", mode_0600=true)
+
+  // Verify 64 MiB + 1 byte private write succeeds (no 64 MiB cap failure)
+  let big_path = tmp + "/big-65mb.bin"
+  let big_bytes = Bytes::new(64 * 1024 * 1024 + 1)
+  debug_assert(native_write_private(big_path, big_bytes), "64 MiB + 1 private write succeeds")
+  debug_assert(ls_fs_size(big_path) == (64 * 1024 * 1024 + 1).to_int64(), "64 MiB + 1 size verified")
+  let _ = ls_fs_remove(big_path)
+
+  let store = LocalFileSnapshotStore::new(tmp)
+  let entry = match store.snapshot_file(src, "secret-notes.txt", "text/plain", "u_1", 1000L) {
+    Ok(e) => e
+    Err(e) => {
+      debug_assert(false, "snapshot failed: " + e)
+      return
+    }
+  }
+  debug_assert(comma_protocol::is_valid_local_file_ref(entry.local_file_ref), "valid lfi1_ ref")
+  // Verify exact Station `local-file-index.ts` `parseRecord` invariants:
+  // object_id == 43-char ref suffix, entries/<object_id>.json (NO lfi1_ prefix), objects/<object_id>
+  let expected_obj_id = entry.local_file_ref.slice(5, entry.local_file_ref.length())
+  debug_assert(entry.object_id == expected_obj_id && entry.object_id.length() == 43, "object_id is 43-char ref suffix")
+  debug_assert(ls_fs_exists(store.root + "/entries/" + expected_obj_id + ".json"), "entry filename omits lfi1_ prefix")
+  debug_assert(!ls_fs_exists(store.root + "/entries/" + entry.local_file_ref + ".json"), "no lfi1_ prefixed entry file")
+  debug_assert(ls_fs_exists(store.root + "/objects/" + expected_obj_id), "object blob stored under 43-char object_id")
+  debug_assert(entry.version == 2 && entry.state == "draft" && entry.size == 26L && entry.sha256.length() == 64, "V2 entry valid")
+  let blk = entry.to_block()
+  debug_assert(!blk.local_file_ref.contains("/tmp/") && blk.display_name == "secret-notes.txt", "no host path leak")
+
+  // StationWorkerState::Start revokes crash-leftover ws-*.json credentials before removing files,
+  // and LocalFilesReadinessChanged only flips true when .status.json acks connected + local_file_index_version == 2.
+  let st = StationWorkerState::new(tmp, tmp, tmp, desktop_os())
+  let inst_dir = connector_instances_dir(tmp + "/station")
+  let _ = fs_mkdir_private(inst_dir)
+  let crash_cfg = inst_dir + "/ws-prev.json"
+  let _ = fs_write_atomic(crash_cfg, "{\"comma\":{\"workspace_id\":\"ws_prev\"},\"connector\":{\"connector_token\":\"ctok_prev\"}}", mode_0600=true)
+  let events : Array[StationEv] = []
+  let emit = fn(ev : StationEv) { events.push(ev) }
+  station_step_at(500L, "", st, StationCmd::Start, emit)
+  debug_assert(
+    events.length() == 1 && match events[0] { StationEv::NeedRevokeToken("ws_prev", "ctok_prev", _) => true; _ => false },
+    "Start emits NeedRevokeToken for crash-leftover ws-*.json before cleanup",
+  )
+  debug_assert(!ls_fs_exists(crash_cfg), "Start removes leftover ws-*.json")
+  events.clear()
+
+  let _ = st.connector.admit_workspace("ws_1", false, 1000L)
+  let status_p = connector_instance_status_path(tmp + "/station", "ws_1")
+  // Connecting or v1 status must NOT mark local files ready
+  let _ = fs_write_atomic(
+    status_p,
+    "{\"connector_run_id\":\"run_42\",\"device_id\":\"dev_42\",\"scope\":\"local_file_read\",\"state\":\"connecting\",\"local_file_index_version\":2,\"updated_at\":900}",
+    mode_0600=true,
+  )
+  station_step_at(900L, "", st, StationCmd::Tick, emit)
+  debug_assert(events.length() == 0, "connecting status does not emit LocalFilesReadinessChanged(true)")
+  let _ = fs_write_atomic(
+    status_p,
+    "{\"connector_run_id\":\"run_42\",\"device_id\":\"dev_42\",\"scope\":\"local_file_read\",\"state\":\"connected\",\"local_file_index_version\":1,\"updated_at\":950}",
+    mode_0600=true,
+  )
+  station_step_at(950L, "", st, StationCmd::Tick, emit)
+  debug_assert(events.length() == 0, "v1 index status does not emit LocalFilesReadinessChanged(true)")
+  let _ = fs_write_atomic(
+    status_p,
+    "{\"connector_run_id\":\"run_42\",\"device_id\":\"dev_42\",\"scope\":\"local_file_read\",\"state\":\"connected\",\"local_file_index_version\":2,\"updated_at\":1000}",
+    mode_0600=true,
+  )
+  station_step_at(1000L, "", st, StationCmd::Tick, emit)
+  debug_assert(
+    events.length() == 1 && match events[0] { StationEv::LocalFilesReadinessChanged("ws_1", true) => true; _ => false },
+    "connected + v2 status emits LocalFilesReadinessChanged(ws_1, true)",
+  )
+  events.clear()
+  station_step_at(1000L, "", st, StationCmd::SnapshotLocalFiles(7, "ws_1", "conv_1", "check this", "u_1", [(src, "secret-notes.txt", "text/plain")].to_imm()), emit)
+  debug_assert(events.length() == 1, "emitted NeedRegisterLocalFile")
+  let ref1 = match events[0] {
+    StationEv::NeedRegisterLocalFile(7, "ws_1", "run_42", r, "dev_42") => r
+    _ => {
+      debug_assert(false, "expected NeedRegisterLocalFile with connector_run_id run_42")
+      ""
+    }
+  }
+  events.clear()
+
+  // Simulate 409 connector_reconfiguration_required -> MUST emit ONLY NeedMintToken (NOT immediate retry with stale run_42!)
+  station_step_at(1000L, "", st, StationCmd::LocalFileRefResult(7, ref1, 409, "connector_reconfiguration_required"), emit)
+  debug_assert(events.length() == 1, "409 emits ONLY NeedMintToken and waits for new run_id ack")
+  match events[0] {
+    StationEv::NeedMintToken("ws_1", _, _, _) => ()
+    _ => debug_assert(false, "expected NeedMintToken on 409")
+  }
+  events.clear()
+
+  // Tick while .status.json still has stale run_42 -> MUST NOT retry yet
+  station_step_at(1500L, "", st, StationCmd::Tick, emit)
+  debug_assert(events.length() == 0, "waits while connector_run_id is still stale run_42")
+
+  // Station reconnects and writes new connector_run_id run_43 -> Tick dispatches NeedRegisterLocalFile with run_43
+  let _ = fs_write_atomic(
+    status_p,
+    "{\"connector_run_id\":\"run_43\",\"device_id\":\"dev_42\",\"scope\":\"local_file_read\",\"state\":\"connected\",\"local_file_index_version\":2,\"updated_at\":2000}",
+    mode_0600=true,
+  )
+  station_step_at(2000L, "", st, StationCmd::Tick, emit)
+  debug_assert(events.length() == 1, "resumed registration once run_43 acked")
+  match events[0] {
+    StationEv::NeedRegisterLocalFile(7, "ws_1", "run_43", r, "dev_42") if r == ref1 => ()
+    _ => debug_assert(false, "expected NeedRegisterLocalFile with new connector_run_id run_43")
+  }
+  events.clear()
+
+  // Retry succeeds -> transitions to bound and emits LocalFilesReadyToSend
+  station_step_at(2100L, "", st, StationCmd::LocalFileRefResult(7, ref1, 0, ""), emit)
+  debug_assert(events.length() == 1, "emitted LocalFilesReadyToSend")
+  match events[0] {
+    StationEv::LocalFilesReadyToSend(7, "conv_1", "check this", blks) => {
+      debug_assert(blks.length() == 1 && blks[0].0 == ref1 && blks[0].3 == 26L, "ready block matches snapshot")
+    }
+    _ => debug_assert(false, "expected LocalFilesReadyToSend with req_id 7")
+  }
+  let _ = st.snapshots.cleanup_expired(2100L + LOCAL_FILE_BOUND_TTL_MS + 1L)
+  debug_assert(st.snapshots.read_entry(ref1).is_some(), "an unconfirmed snapshot disappeared at seven days")
+}

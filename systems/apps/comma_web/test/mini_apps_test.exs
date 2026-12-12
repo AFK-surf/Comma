@@ -730,7 +730,7 @@ defmodule CommaWeb.MiniAppsTest do
     assert headers["x-comma-viewer"] == viewer
 
     assert headers["x-salix-signature"] ==
-             SalixEnv.VM.Providers.Cloudflare.Client.signature(
+             CommaWeb.MiniAppBackend.Signing.signature(
                "test-dispatch-secret",
                "POST",
                path <> "?day=1",
@@ -2179,43 +2179,21 @@ defmodule CommaWeb.MiniAppsTest do
       |> Plug.Conn.send_resp(status, Jason.encode!(response))
     end
 
-    server =
-      start_supervised!(
-        {Bandit,
-         plug: plug,
-         ip: {127, 0, 0, 1},
-         port: 0,
-         startup_log: false,
-         thousand_island_options: [num_acceptors: 2]},
-        id: :search_provider
-      )
-
-    {:ok, {_, port}} = ThousandIsland.listener_info(server)
+    base = SalixIM.TestSupport.BanditServer.serve_plug!(plug)
 
     put_envs!([
-      {:salix_agent, :exa_base_url, "http://127.0.0.1:#{port}"},
+      {:salix_agent, :exa_base_url, base},
       {:salix_agent, :exa_api_key, "test-exa-key"}
     ])
   end
 
   defp decision_provider! do
-    server =
-      start_supervised!(
-        {Bandit,
-         plug: {DecideFixture, self()},
-         ip: {127, 0, 0, 1},
-         port: 0,
-         startup_log: false,
-         thousand_island_options: [num_acceptors: 2]},
-        id: :decision_provider
-      )
-
-    {:ok, {_, port}} = ThousandIsland.listener_info(server)
+    base = SalixIM.TestSupport.BanditServer.serve_plug!(DecideFixture, self())
 
     put_envs!([
       {:salix_agent, :decide,
        [
-         endpoint: "http://127.0.0.1:#{port}/v1/systemone",
+         endpoint: base <> "/v1/systemone",
          api_key: "test-decide-secret",
          model: "jev-fixture"
        ]},

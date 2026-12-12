@@ -1688,19 +1688,26 @@ defmodule CommaWeb.TeamWorkspacesWebTest do
     Repo.update_all(from(w in Workspace, where: w.id == ^personal["id"]), set: [status: "active"])
     past = DateTime.add(SystemsClock.utc_now(), -3600, :second)
 
-    for i <- 1..100 do
-      Repo.insert!(%TaskRequestGrant{
-        id: unique("trg_exp_#{i}"),
-        workspace_id: personal["id"],
-        created_by: colleague["id"],
-        status: "invited",
-        mode: "review",
-        daily_limit: 10,
-        pending_limit: 5,
-        invite_token: unique("tok_exp_#{i}"),
-        invite_expires_at: past
-      })
-    end
+    now = SystemsClock.utc_now()
+
+    expired_rows =
+      for i <- 1..100 do
+        %{
+          id: unique("trg_exp_#{i}"),
+          workspace_id: personal["id"],
+          created_by: colleague["id"],
+          status: "invited",
+          mode: "review",
+          daily_limit: 10,
+          pending_limit: 5,
+          invite_token: unique("tok_exp_#{i}"),
+          invite_expires_at: past,
+          inserted_at: now,
+          updated_at: now
+        }
+      end
+
+    {100, nil} = Repo.insert_all(TaskRequestGrant, expired_rows)
 
     assert call_router(
              :post,

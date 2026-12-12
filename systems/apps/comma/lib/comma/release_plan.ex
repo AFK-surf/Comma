@@ -113,7 +113,7 @@ defmodule Comma.ReleasePlan do
     end
   end
 
-  def manifest_digest, do: Comma.ReleaseManifestV2.manifest_digest(@manifest)
+  def manifest_digest, do: Comma.ReleaseManifestV2.manifest_digest()
 
   defp facts do
     %{

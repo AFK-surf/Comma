@@ -343,9 +343,11 @@ defmodule SalixIM.LarkSuiteInboundGate do
     end
   end
 
-  # An AI colleague (`operator`) Group only participates in proven internal
-  # chats. Check both the signed actor tenant and the live conversation
-  # audience before mirror, triage, Router, bound Task threads, or welcome.
+  # An AI colleague (`operator`) Group admits group/channel participation once
+  # added, but never communicates directly with external users: verify the
+  # signed actor tenant matches the connect's tenant and the actor's `open_id`
+  # is an active directory employee before mirror, triage, Router, bound Task
+  # threads, or welcome.
   defp decide_operator_internal_only(connect, group, event) do
     cond do
       not SalixIM.OperatorAudience.operator_group_record?(group) ->
@@ -354,18 +356,15 @@ defmodule SalixIM.LarkSuiteInboundGate do
       event.category == :chat_presence ->
         :pass
 
-      actor_required?(event) and external_actor?(connect, event) ->
+      external_actor?(connect, event) ->
         {:deny, :external_chat}
 
-      event.chat_id != "" ->
-        case SalixIM.OperatorAudience.classify_conversation(connect, event.chat_id) do
-          :internal_only -> :pass
-          :external -> {:deny, :external_chat}
-          :unknown -> {:deny, :audience_unknown}
-        end
-
       event.actor_open_id != "" ->
-        case SalixIM.OperatorAudience.classify_conversation(connect, "@" <> event.actor_open_id) do
+        case SalixIM.OperatorAudience.classify_lark_person(
+               connect,
+               "open_id",
+               event.actor_open_id
+             ) do
           :internal_only -> :pass
           :external -> {:deny, :external_chat}
           :unknown -> {:deny, :audience_unknown}

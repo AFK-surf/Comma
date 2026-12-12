@@ -35,11 +35,7 @@ import {
   onTestFinished,
   vi,
 } from "vitest";
-import {
-  CommaAuthenticatedLayout,
-  CommaProductLayout,
-  settingsRouteComponentForBuildFlavor,
-} from "../components/AppLayout";
+import { CommaAuthenticatedLayout, CommaProductLayout } from "../components/AppLayout";
 import { useCommaAuth } from "../components/AuthGate";
 import {
   isHomePath,
@@ -61,7 +57,6 @@ import {
   CommaWebClientSettingsProvider,
   commaClientSettingsStorageKey,
 } from "../components/commaClientSettings";
-import { RecommendationMockDebugSettingsRoute } from "../devtools/recommendation-mock/RecommendationMockDebugSettingsRoute";
 import { CommaAppShortcutsProvider } from "../components/shortcuts/commaAppShortcuts";
 import { CommaSessionHostProvider } from "../session/react";
 import {
@@ -290,15 +285,6 @@ describe("authenticated session layout", () => {
     localStorage.removeItem(commaClientSettingsStorageKey);
     vi.unstubAllGlobals();
     initializeCommaI18n(["en"]);
-  });
-
-  it("selects the recommendation Debug wrapper only for dev builds", () => {
-    expect(settingsRouteComponentForBuildFlavor("dev")).toBe(
-      RecommendationMockDebugSettingsRoute
-    );
-    expect(settingsRouteComponentForBuildFlavor("staging")).toBe(AppSettingsRoute);
-    expect(settingsRouteComponentForBuildFlavor("prod")).toBe(AppSettingsRoute);
-    expect(settingsRouteComponentForBuildFlavor(undefined)).toBe(AppSettingsRoute);
   });
 
   it("leads with this computer in the desktop app, before its Connector reports", async () => {

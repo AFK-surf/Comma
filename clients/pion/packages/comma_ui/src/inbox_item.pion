@@ -10,7 +10,7 @@ import "view"
 
 ///|
 /// A badge's colour (InboxItemBadgeTone): its fill and its glyph's, from the utility scales.
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum InboxBadgeTone {
   InboxGray
   InboxBrand
@@ -109,9 +109,9 @@ pub fn inbox_item_node(
         Some(b) => {
           let (fill, glyph) = (fn() { inbox_badge_colors(b.tone).0 }, fn() { inbox_badge_colors(b.tone).1 })
           let _ = slot.box(fn(d : view::View) -> Unit {
-            // (the hole round it: 2 wider than the badge, in whatever is behind the row)
+            // (`-right-[5px] -bottom-[5px]`; the hole round it: 2 wider than the badge, in whatever is behind the row)
             let _ = d
-            .over(view::Live::Is(true), edges=(None, None, Some(-comma_tokens::space_xs), Some(-comma_tokens::space_xs)))
+            .over(view::Live::Is(true), edges=(None, None, Some(-5.0), Some(-5.0)))
             .width(view::Live::Is(Some(tw(4.0))))
             .height(view::Live::Is(Some(tw(4.0))))
             .radius(view::Live::Is(comma_tokens::radius_full))
@@ -120,7 +120,7 @@ pub fn inbox_item_node(
             .ground(view::Live::By(fill))
             .ring(view::Live::By(fn() { (comma_tokens::space_xxs, 0.0, over_ground(ground(), behind())) }))
             .points(view::Live::Is(false))
-            let g = icon_node(d, b.icon, tw(3.0), glyph)
+            let g = icon_node(d, b.icon, tw(3.5), glyph)
             if b.spins {
               task_status_spin(g)
             }
@@ -135,7 +135,7 @@ pub fn inbox_item_node(
           let glyph = fn() { match bf() { Some(b) => inbox_badge_colors(b.tone).1; None => 0L } }
           let _ = slot.box(fn(d : view::View) -> Unit {
             let _ = d
-            .over(view::Live::Is(true), edges=(None, None, Some(-comma_tokens::space_xs), Some(-comma_tokens::space_xs)))
+            .over(view::Live::Is(true), edges=(None, None, Some(-5.0), Some(-5.0)))
             .width(view::Live::Is(Some(tw(4.0))))
             .height(view::Live::Is(Some(tw(4.0))))
             .radius(view::Live::Is(comma_tokens::radius_full))
@@ -148,7 +148,7 @@ pub fn inbox_item_node(
             d.switch_by(fn() { match bf() { Some(b) => Some((b.icon.svg, b.spins)); None => None } }, fn(g : view::View, k : Option[(String, Bool)]) -> Unit {
               match (k, signals::untracked(bf)) {
                 (Some(_), Some(b)) => {
-                  let i = icon_node(g, b.icon, tw(3.0), glyph)
+                  let i = icon_node(g, b.icon, tw(3.5), glyph)
                   if b.spins {
                     task_status_spin(i)
                   }
@@ -263,8 +263,8 @@ pub fn inbox_origin_avatar(parent : view::View, origin : String) -> view::View {
       "imessage" => { let _ = brand_logo_node(d, "IMessageBubbleMark", mark, ink=white) }
       // (still.fail's mark is already white on dark: `size-5`)
       "monoid" => { let _ = brand_logo_node(d, "StillfailProviderLogo", tw(5.0)) }
-      // (Comma's mark, `size-4` over its `viewBox="2 2 16 16"`: the 20 mark drawn 20 across, centred)
-      _ => { let _ = product_mark_node(d, side=tw(5.0), ink=white, label="") }
+      // (Comma's mark, `size-[18px]` over its `viewBox="2 2 16 16"`: the 20 mark drawn 22.5 across, centred)
+      _ => { let _ = product_mark_node(d, side=22.5, ink=white, label="") }
     }
   })
 }

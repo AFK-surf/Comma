@@ -3917,6 +3917,10 @@ defmodule CommaWeb.SalixClient do
     end
   end
 
+  # Legacy Cloudflare Container VMs are retired; existing workspaces with
+  # `vm.provider = "cloudflare"` skip CF provider lookup and tenant VM writes.
+  defp workspace_tenant_config(%{"vm" => %{"provider" => "cloudflare"}}), do: {:ok, nil}
+
   defp workspace_tenant_config(%{"vm" => %{"provider" => provider}}) when is_binary(provider) do
     with {:ok, providers} <- configured_vm_providers(provider) do
       {:ok,
@@ -3934,32 +3938,12 @@ defmodule CommaWeb.SalixClient do
   defp configured_vm_providers(provider) do
     configured = comma_vm_config()
     providers = normalize_map(configured["providers"] || configured[:providers] || %{})
-
-    provider_section =
-      providers[provider] ||
-        case provider do
-          "cloudflare" -> default_cloudflare_provider()
-          _ -> nil
-        end
+    provider_section = providers[provider]
 
     if is_map(provider_section) do
       {:ok, Map.put(providers, provider, normalize_map(provider_section))}
     else
       {:error, {:bad_request, "vm provider #{provider} is not configured"}}
-    end
-  end
-
-  defp default_cloudflare_provider do
-    cfg =
-      :salix_env
-      |> SystemsRuntime.get_env(:cloudflare_vm_gateway, %{})
-      |> normalize_map()
-
-    base_url = cfg["base_url"]
-    secret = cfg["secret"]
-
-    if is_binary(base_url) and base_url != "" and is_binary(secret) and secret != "" do
-      %{"enabled" => true, "gateway_base_url" => base_url, "gateway_secret" => secret}
     end
   end
 

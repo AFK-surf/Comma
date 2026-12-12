@@ -1,133 +1,6 @@
-.comma-recommendation-text-item > .comma-recommendation-row-actions {
-  position: absolute;
-  z-index: 2;
-  top: var(--spacing-sm);
-  right: var(--spacing-sm);
-  display: flex;
-  align-items: center;
-  gap: var(--spacing-xxs);
-  pointer-events: none;
-}
-
-.comma-recommendation-text-item:has(> .comma-recommendation-row-actions)
-  .comma-recommendation-task-objective {
-  padding-inline-end: var(--spacing-5xl);
-}
-
-.comma-recommendations-greeting-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--spacing-md);
-}
-
-.comma-recommendations-review-btn {
-  display: inline-flex;
-  height: var(--spacing-3xl);
-  align-items: center;
-  justify-content: center;
-  padding: 0 var(--spacing-md);
-  border: var(--border-width-0-5) solid var(--color-border-primary);
-  border-radius: var(--radius-full);
-  background: var(--color-bg-primary);
-  box-shadow: var(--shadow-xs);
-  color: var(--color-text-secondary);
-  font-size: var(--text-xs);
-  font-weight: var(--font-weight-medium);
-  line-height: var(--text-xs--line-height);
-  cursor: pointer;
-  transition:
-    background-color var(--button-state-duration) var(--button-state-easing),
-    color var(--button-state-duration) var(--button-state-easing),
-    border-color var(--button-state-duration) var(--button-state-easing);
-}
-
-.comma-recommendations-review-btn:hover,
-.comma-recommendations-review-btn:focus-visible {
-  background: var(--color-bg-secondary-hover);
-  color: var(--color-text-primary);
-  outline: none;
-}
-
-.comma-recommendation-row-actions {
-  position: absolute;
-  z-index: 2;
-  top: var(--spacing-sm);
-  right: var(--spacing-sm);
-  display: flex;
-  align-items: center;
-  gap: var(--spacing-xxs);
-}
-
-.comma-recommendation-row-action-btn {
-  display: flex;
-  width: var(--spacing-3xl);
-  height: var(--spacing-3xl);
-  align-items: center;
-  justify-content: center;
-  border: 0;
-  border-radius: var(--radius-sm);
-  background: transparent;
-  color: var(--color-text-quaternary);
-  cursor: pointer;
-  pointer-events: auto;
-  --button-press-scale: 0.94;
-}
-
-.comma-recommendation-row-action-btn svg {
-  width: var(--spacing-xl);
-  height: var(--spacing-xl);
-}
-
-.comma-recommendation-row-action-btn:hover,
-.comma-recommendation-row-action-btn:focus-visible {
-  background: var(--color-bg-quaternary);
-  color: var(--color-text-primary);
-  outline: none;
-}
-
-@media (hover: hover) {
-  .comma-recommendation-row-action-btn {
-    opacity: 0;
-    pointer-events: none;
-    transition:
-      opacity var(--motion-duration-icon-swap) var(--motion-easing-smooth-out),
-      background-color var(--button-state-duration) var(--button-state-easing),
-      color var(--button-state-duration) var(--button-state-easing);
-  }
-
-  .comma-recommendation-text-item:hover .comma-recommendation-row-action-btn,
-  .comma-recommendation-text-item:focus-within .comma-recommendation-row-action-btn {
-    opacity: 1;
-    pointer-events: auto;
-  }
-}
-
 /* ==========================================================================
    Home Review Queue (Master-Detail synchronized review stream)
    ========================================================================== */
-
-.comma-review-queue {
-  display: flex;
-  min-height: 0;
-  min-width: 0;
-  flex: 1;
-  flex-direction: column;
-  background: var(--color-main-panel-bg);
-}
-
-.comma-review-queue-shell {
-  display: grid;
-  min-height: 0;
-  min-width: 0;
-  flex: 1;
-  width: 100%;
-  max-width: 1120px;
-  margin-inline: auto;
-  grid-template-columns: minmax(250px, 310px) minmax(0, 1fr);
-  gap: var(--spacing-4xl);
-  padding: var(--spacing-2xl) var(--spacing-3xl) 0;
-}
 
 @container comma-content (max-width: 860px) {
   .comma-review-queue-shell {
@@ -135,172 +8,6 @@
     gap: var(--spacing-xl);
     padding: var(--spacing-lg) var(--spacing-xl) 0;
   }
-}
-
-.comma-review-queue-index {
-  display: flex;
-  min-height: 0;
-  min-width: 0;
-  flex-direction: column;
-  gap: var(--spacing-lg);
-  padding-bottom: var(--spacing-2xl);
-}
-
-.comma-review-queue-index-top {
-  display: flex;
-  align-items: center;
-}
-
-.comma-review-back-button {
-  display: inline-flex;
-  height: var(--spacing-3xl);
-  align-items: center;
-  gap: var(--spacing-xs);
-  padding: 0 var(--spacing-md) 0 var(--spacing-sm);
-  border: var(--border-width-0-5) solid var(--color-border-primary);
-  border-radius: var(--radius-full);
-  background: var(--color-bg-primary);
-  box-shadow: var(--shadow-xs);
-  color: var(--color-text-secondary);
-  font-size: var(--text-xs);
-  font-weight: var(--font-weight-medium);
-  line-height: var(--text-xs--line-height);
-  cursor: pointer;
-  transition:
-    background-color var(--button-state-duration) var(--button-state-easing),
-    color var(--button-state-duration) var(--button-state-easing);
-}
-
-.comma-review-back-button:hover,
-.comma-review-back-button:focus-visible {
-  background: var(--color-bg-secondary-hover);
-  color: var(--color-text-primary);
-  outline: none;
-}
-
-.comma-review-queue-header {
-  display: flex;
-  flex-direction: column;
-  gap: var(--spacing-xs);
-}
-
-.comma-review-queue-greeting {
-  margin: 0;
-  color: var(--color-text-primary);
-  font-size: var(--text-2xl);
-  font-weight: var(--font-weight-semibold);
-  letter-spacing: var(--text-2xl--letter-spacing);
-  line-height: var(--text-2xl--line-height);
-}
-
-.comma-review-queue-subtitle {
-  margin: 0;
-  color: var(--color-text-tertiary);
-  font-size: var(--text-sm);
-  line-height: var(--text-sm--line-height);
-}
-
-.comma-review-filter-bar {
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--spacing-xs);
-}
-
-.comma-review-filter-pill {
-  display: inline-flex;
-  height: var(--spacing-3xl);
-  align-items: center;
-  gap: var(--spacing-xs);
-  padding: 0 var(--spacing-md);
-  border: var(--border-width-0-5) solid transparent;
-  border-radius: var(--radius-full);
-  background: transparent;
-  color: var(--color-text-tertiary);
-  font-size: var(--text-xs);
-  font-weight: var(--font-weight-medium);
-  line-height: var(--text-xs--line-height);
-  cursor: pointer;
-}
-
-.comma-review-filter-pill:hover {
-  background: var(--color-bg-secondary-hover);
-  color: var(--color-text-primary);
-}
-
-.comma-review-filter-pill[data-active="true"] {
-  border-color: var(--color-border-primary);
-  background: var(--color-bg-popup-secondary);
-  box-shadow: var(--shadow-xs);
-  color: var(--color-text-primary);
-}
-
-.comma-review-filter-count {
-  font-variant-numeric: tabular-nums;
-  color: var(--color-text-quaternary);
-}
-
-.comma-review-index-scroll {
-  min-height: 0;
-  flex: 1;
-}
-
-.comma-review-index-list {
-  display: flex;
-  flex-direction: column;
-  gap: var(--spacing-xs);
-  margin: 0;
-  padding: var(--spacing-xxs);
-  list-style: none;
-}
-
-.comma-review-index-row {
-  display: flex;
-  width: 100%;
-  align-items: flex-start;
-  gap: var(--spacing-md);
-  padding: var(--spacing-md) var(--spacing-lg);
-  border: var(--border-width-0-5) solid transparent;
-  border-radius: var(--radius-lg);
-  background: transparent;
-  color: var(--color-text-secondary);
-  font-size: var(--text-sm);
-  line-height: var(--text-sm--line-height);
-  text-align: left;
-  cursor: pointer;
-  transition:
-    background-color var(--button-state-duration) var(--button-state-easing),
-    border-color var(--button-state-duration) var(--button-state-easing),
-    color var(--button-state-duration) var(--button-state-easing);
-}
-
-.comma-review-index-row:hover {
-  background: var(--color-bg-secondary-hover);
-  color: var(--color-text-primary);
-}
-
-.comma-review-index-row[data-active="true"] {
-  border-color: var(--color-border-primary);
-  background: var(--color-bg-popup-secondary);
-  box-shadow: var(--shadow-xs);
-  color: var(--color-text-primary);
-}
-
-.comma-review-index-row[data-completed="true"] {
-  color: var(--color-text-quaternary);
-}
-
-.comma-review-index-row[data-completed="true"] .comma-review-index-row-title {
-  text-decoration: line-through;
-}
-
-.comma-review-index-row-title {
-  display: -webkit-box;
-  overflow: hidden;
-  min-width: 0;
-  flex: 1;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 2;
-  font-weight: var(--font-weight-regular);
 }
 
 .comma-review-glyph {
@@ -318,10 +25,6 @@
   height: var(--spacing-xl);
 }
 
-.comma-review-glyph-done {
-  color: var(--color-fg-success-primary);
-}
-
 .comma-review-glyph-task {
   color: var(--color-warning-500);
 }
@@ -330,111 +33,7 @@
   color: var(--color-brand-500);
 }
 
-.comma-review-index-footer {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--spacing-sm);
-  padding: var(--spacing-md) var(--spacing-sm) 0;
-}
-
-.comma-review-index-meta-button {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--spacing-xs);
-  padding: var(--spacing-xs) var(--spacing-md);
-  border: 0;
-  border-radius: var(--radius-md);
-  background: transparent;
-  color: var(--color-text-tertiary);
-  font-size: var(--text-xs);
-  font-weight: var(--font-weight-medium);
-  line-height: var(--text-xs--line-height);
-  cursor: pointer;
-}
-
-.comma-review-index-meta-button:hover,
-.comma-review-index-meta-button:focus-visible {
-  background: var(--color-bg-secondary-hover);
-  color: var(--color-text-primary);
-  outline: none;
-}
-
-.comma-review-restore-button {
-  flex: 0 0 auto;
-  padding: var(--spacing-xxs) var(--spacing-sm);
-  border: 0;
-  border-radius: var(--radius-sm);
-  background: transparent;
-  color: var(--color-text-brand-secondary);
-  font-size: var(--text-xs);
-  font-weight: var(--font-weight-medium);
-  cursor: pointer;
-}
-
-.comma-review-restore-button:hover {
-  background: var(--color-bg-secondary-hover);
-}
-
 /* Right synchronized stream */
-
-.comma-review-queue-stream-host {
-  display: flex;
-  min-height: 0;
-  min-width: 0;
-  flex: 1;
-}
-
-.comma-review-stream-scroll {
-  min-height: 0;
-  flex: 1;
-}
-
-.comma-review-stream-content {
-  display: flex;
-  flex-direction: column;
-  gap: var(--spacing-xl);
-  padding: var(--spacing-xxs) var(--spacing-xs) var(--spacing-6xl);
-}
-
-.comma-review-cleared-wrap {
-  display: flex;
-  min-height: 420px;
-  align-items: center;
-  justify-content: center;
-}
-
-.comma-review-card {
-  display: flex;
-  min-width: 0;
-  flex-direction: column;
-  gap: var(--spacing-lg);
-  padding: var(--spacing-xl);
-  border: var(--border-width-0-5) solid var(--color-border-primary);
-  border-radius: var(--radius-xl);
-  background: var(--color-bg-popup-secondary);
-  box-shadow: var(--shadow-xs);
-  transition:
-    border-color var(--button-state-duration) var(--button-state-easing),
-    box-shadow var(--button-state-duration) var(--button-state-easing);
-}
-
-.comma-review-card[data-active="true"]:not([data-completed="true"]) {
-  border-color: var(--color-border-secondary);
-}
-
-.comma-review-card-settled {
-  padding: var(--spacing-md) var(--spacing-lg);
-  background: var(--color-bg-secondary);
-  box-shadow: none;
-}
-
-.comma-review-settled-row {
-  display: flex;
-  min-width: 0;
-  align-items: center;
-  gap: var(--spacing-md);
-}
 
 .comma-review-settled-icon {
   width: var(--spacing-xl);
@@ -471,446 +70,17 @@
   color: var(--color-text-primary);
 }
 
-.comma-review-card-head {
-  display: flex;
-  min-width: 0;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: var(--spacing-md);
-}
-
-.comma-review-card-head-main {
-  display: flex;
-  min-width: 0;
-  flex: 1;
-  align-items: flex-start;
-  gap: var(--spacing-md);
-}
-
-.comma-review-card-title-stack {
-  display: flex;
-  min-width: 0;
-  flex: 1;
-  flex-direction: column;
-  gap: 2px;
-}
-
-.comma-review-card-title {
-  margin: 0;
-  color: var(--color-text-primary);
-  font-size: var(--text-sm);
-  font-weight: var(--font-weight-semibold);
-  line-height: var(--text-sm--line-height);
-}
-
-.comma-review-card-reason {
-  margin: 0;
-  color: var(--color-text-tertiary);
-  font-size: var(--text-xs);
-  line-height: var(--text-xs--line-height);
-}
-
-.comma-review-card-head-actions {
-  display: flex;
-  flex: 0 0 auto;
-  align-items: center;
-  gap: var(--spacing-xxs);
-}
-
-.comma-review-icon-btn {
-  display: inline-flex;
-  width: var(--spacing-3xl);
-  height: var(--spacing-3xl);
-  align-items: center;
-  justify-content: center;
-  border: 0;
-  border-radius: var(--radius-md);
-  background: transparent;
-  color: var(--color-text-tertiary);
-  cursor: pointer;
-  transition:
-    background-color var(--button-state-duration) var(--button-state-easing),
-    color var(--button-state-duration) var(--button-state-easing);
-}
-
-.comma-review-icon-btn:hover,
-.comma-review-icon-btn:focus-visible {
-  background: var(--color-bg-quaternary);
-  color: var(--color-text-primary);
-  outline: none;
-}
-
-.comma-review-footer-icon-btn {
-  width: 32px;
-  height: 32px;
-  border: var(--border-width-0-5) solid var(--color-border-primary);
-  background: var(--color-bg-primary);
-  box-shadow: var(--shadow-xs);
-}
-
-.comma-review-card-body {
-  display: flex;
-  min-width: 0;
-  flex-direction: column;
-  gap: var(--spacing-md);
-}
-
 /* Draft reply surface */
 
-.comma-review-draft-surface {
-  display: flex;
-  min-width: 0;
-  flex-direction: column;
-  gap: var(--spacing-md);
-  padding: var(--spacing-lg);
-  border: var(--border-width-0-5) solid var(--color-border-primary);
-  border-radius: var(--radius-lg);
-  background: var(--color-bg-primary);
-}
-
-.comma-review-mail-meta {
-  display: flex;
-  flex-direction: column;
-  gap: var(--spacing-xs);
-  padding-bottom: var(--spacing-md);
-  border-bottom: var(--border-width-0-5) solid var(--color-border-secondary);
-}
-
-.comma-review-mail-meta-top {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--spacing-md);
-}
-
-.comma-review-mail-kind {
-  color: var(--color-text-primary);
-  font-size: var(--text-xs);
-  font-weight: var(--font-weight-semibold);
-}
-
-.comma-review-inline-link {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-  padding: 0;
-  border: 0;
-  background: transparent;
-  color: var(--color-text-tertiary);
-  font-size: var(--text-xs);
-  cursor: pointer;
-}
-
-.comma-review-inline-link:hover {
-  color: var(--color-text-primary);
-}
-
-.comma-review-mail-field {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--spacing-sm);
-  font-size: var(--text-xs);
-}
-
-.comma-review-mail-field-label {
-  color: var(--color-text-quaternary);
-}
-
-.comma-review-mail-field-value {
-  color: var(--color-text-secondary);
-}
-
-.comma-review-mail-cc {
-  margin-inline-start: auto;
-  color: var(--color-text-quaternary);
-}
-
-.comma-review-mail-subject {
-  color: var(--color-text-primary);
-  font-size: var(--text-sm);
-  font-weight: var(--font-weight-medium);
-}
-
-.comma-review-thread-meta {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--spacing-sm);
-}
-
-.comma-review-channel-pill {
-  color: var(--color-text-secondary);
-  font-size: var(--text-xs);
-  font-weight: var(--font-weight-medium);
-}
-
-.comma-review-draft-badge {
-  display: inline-flex;
-  align-items: center;
-  padding: 2px var(--spacing-sm);
-  border-radius: var(--radius-full);
-  background: var(--color-bg-quaternary);
-  color: var(--color-text-tertiary);
-  font-size: var(--text-xs);
-}
-
 /* The same quote rail as the deck's cards (.comma-fp-quote): no box. */
-.comma-review-context-quote {
-  display: flex;
-  flex-direction: column;
-  gap: var(--spacing-xxs);
-  margin: 0;
-  padding-inline-start: var(--spacing-lg);
-  border-inline-start: 2px solid var(--color-border-primary);
-  color: var(--color-text-tertiary);
-  font-size: var(--text-xs);
-  line-height: var(--text-sm--line-height);
-}
-
-.comma-review-context-sender {
-  color: var(--color-text-secondary);
-  font-weight: var(--font-weight-medium);
-}
 
 /* Field diff surface */
 
-.comma-review-diff-surface {
-  display: flex;
-  flex-direction: column;
-  gap: var(--spacing-md);
-  padding: var(--spacing-lg);
-  border: var(--border-width-0-5) solid var(--color-border-primary);
-  border-radius: var(--radius-lg);
-  background: var(--color-bg-primary);
-}
-
-.comma-review-diff-ref {
-  display: flex;
-  align-items: center;
-  gap: var(--spacing-xs);
-  color: var(--color-text-primary);
-  font-size: var(--text-sm);
-  font-weight: var(--font-weight-medium);
-}
-
-.comma-review-diff-grid {
-  display: flex;
-  flex-direction: column;
-  gap: var(--spacing-sm);
-  margin: 0;
-}
-
-.comma-review-diff-row {
-  display: grid;
-  grid-template-columns: minmax(76px, 110px) minmax(0, 1fr);
-  align-items: baseline;
-  gap: var(--spacing-md);
-  font-size: var(--text-xs);
-  line-height: var(--text-sm--line-height);
-}
-
-.comma-review-diff-field {
-  color: var(--color-text-quaternary);
-  font-weight: var(--font-weight-medium);
-}
-
-.comma-review-diff-values {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--spacing-sm);
-  margin: 0;
-}
-
-.comma-review-diff-old {
-  color: var(--color-text-quaternary);
-  text-decoration: line-through;
-}
-
-.comma-review-diff-arrow {
-  width: 14px;
-  height: 14px;
-  flex: 0 0 auto;
-  color: var(--color-text-quaternary);
-}
-
-.comma-review-diff-new {
-  display: inline-flex;
-  align-items: center;
-  padding: 1px var(--spacing-sm);
-  border-radius: var(--radius-sm);
-  background: var(--comma-badge-success-bg);
-  color: var(--color-utility-success-700);
-  font-weight: var(--font-weight-medium);
-}
-
-.comma-review-diff-comment-wrap {
-  display: flex;
-  flex-direction: column;
-  gap: var(--spacing-xs);
-  padding-top: var(--spacing-sm);
-  border-top: var(--border-width-0-5) solid var(--color-border-secondary);
-}
-
-.comma-review-diff-comment-label {
-  color: var(--color-text-quaternary);
-  font-size: var(--text-xs);
-  font-weight: var(--font-weight-medium);
-}
-
 /* Automation proposal spec */
-
-.comma-review-spec-grid {
-  display: flex;
-  flex-direction: column;
-  gap: var(--spacing-md);
-  margin: 0;
-  padding: var(--spacing-lg);
-  border: var(--border-width-0-5) solid var(--color-border-primary);
-  border-radius: var(--radius-lg);
-  background: var(--color-bg-primary);
-}
-
-.comma-review-spec-row {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-
-.comma-review-spec-row dt {
-  color: var(--color-text-quaternary);
-  font-size: var(--text-xs);
-  font-weight: var(--font-weight-medium);
-}
-
-.comma-review-spec-row dd {
-  margin: 0;
-  color: var(--color-text-secondary);
-  font-size: var(--text-sm);
-  line-height: var(--text-sm--line-height);
-}
-
-.comma-review-spec-strong {
-  color: var(--color-text-primary);
-  font-weight: var(--font-weight-medium);
-}
-
-.comma-review-spec-prompt {
-  padding: var(--spacing-sm) var(--spacing-md);
-  border-radius: var(--radius-md);
-  background: var(--color-bg-secondary);
-  font-size: var(--text-xs);
-  line-height: 1.5;
-}
 
 /* Task action & message excerpts */
 
-.comma-review-task-body {
-  display: flex;
-  flex-direction: column;
-  gap: var(--spacing-md);
-}
-
-.comma-review-message-list {
-  display: flex;
-  flex-direction: column;
-  gap: var(--spacing-md);
-  margin: 0;
-  padding: var(--spacing-lg);
-  list-style: none;
-  border: var(--border-width-0-5) solid var(--color-border-primary);
-  border-radius: var(--radius-lg);
-  background: var(--color-bg-primary);
-}
-
-.comma-review-message-item {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-
-.comma-review-message-head {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: var(--spacing-sm);
-}
-
-.comma-review-message-author {
-  color: var(--color-text-primary);
-  font-size: var(--text-xs);
-  font-weight: var(--font-weight-semibold);
-}
-
-.comma-review-message-time {
-  color: var(--color-text-quaternary);
-  font-size: var(--text-xs);
-  font-variant-numeric: tabular-nums;
-}
-
-.comma-review-message-text {
-  margin: 0;
-  color: var(--color-text-secondary);
-  font-size: var(--text-xs);
-  line-height: 1.5;
-}
-
-.comma-review-summary-copy {
-  margin: 0;
-  color: var(--color-text-secondary);
-  font-size: var(--text-sm);
-  line-height: 1.55;
-}
-
 /* Unified card footer (reverse-wrap keeps primary CTA pinned bottom-left) */
-
-.comma-review-card-footer {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--spacing-sm);
-}
-
-.comma-review-primary-btn {
-  display: inline-flex;
-  height: 32px;
-  align-items: center;
-  justify-content: center;
-  padding: 0 var(--spacing-lg);
-  border: var(--border-width-0-5) solid var(--color-border-primary);
-  border-radius: var(--radius-md);
-  background: var(--color-bg-primary);
-  box-shadow: var(--shadow-xs);
-  color: var(--color-text-primary);
-  font-size: var(--text-xs);
-  font-weight: var(--font-weight-semibold);
-  line-height: var(--text-xs--line-height);
-  cursor: pointer;
-  transition:
-    background-color var(--button-state-duration) var(--button-state-easing),
-    border-color var(--button-state-duration) var(--button-state-easing),
-    scale var(--button-press-out-duration) var(--button-press-easing);
-}
-
-.comma-review-primary-btn:hover:not(:disabled),
-.comma-review-primary-btn:focus-visible {
-  border-color: var(--color-border-brand);
-  background: var(--color-bg-secondary-hover);
-  outline: none;
-}
-
-.comma-review-primary-btn:disabled {
-  opacity: 0.5;
-  cursor: not-allowed;
-}
-
-.comma-review-secondary-actions {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--spacing-xs);
-}
 
 /* ==========================================================================
    First-Principles Home Redesign (Two-Hemisphere Executive Desk:
@@ -1174,50 +344,10 @@
 
 /* Decision deck modal window (centered on desktop; bottom slide-up sheet on
    compact viewports). */
-.comma-fp-deck-sheet-overlay {
-  position: fixed;
-  inset: 0;
-  z-index: 50;
-  display: flex;
-  height: 100dvh;
-  box-sizing: border-box;
-  /* Visually centered in the viewport, with room above the card for the
-     floating settled toast even when a card reaches full height. */
-  align-items: center;
-  justify-content: center;
-  padding: max(var(--spacing-7xl), 6dvh, env(safe-area-inset-top))
-    max(var(--spacing-xl), env(safe-area-inset-right))
-    max(var(--spacing-5xl), 5dvh, env(safe-area-inset-bottom))
-    max(var(--spacing-xl), env(safe-area-inset-left));
-  outline: none;
-}
-
-.comma-fp-deck-sheet-overlay[data-entering] {
-  animation: comma-fp-deck-sheet-fade-in var(--motion-duration-dialog-enter)
-    var(--motion-easing-surface-smooth-out) both;
-}
-
-.comma-fp-deck-sheet-overlay[data-exiting] {
-  pointer-events: none;
-  animation: comma-fp-deck-sheet-fade-out var(--motion-duration-feedback-out)
-    var(--motion-easing-surface-smooth-out) both;
-}
 
 /* One card at a time gets the room a reader needs for its whole context:
    wide enough for a quoted mail and its drafted reply, as tall as the card
    asks up to most of the screen (past that, the card's middle scrolls). */
-.comma-fp-deck-sheet-modal {
-  /* Window enter/leave: grows from a touch small and a step low. */
-  --fp-window-scale: var(--motion-scale-picture-in-picture);
-  --fp-window-shift: var(--motion-distance-login-stage-shift);
-  display: flex;
-  width: min(620px, 100%);
-  max-width: 100%;
-  max-height: 100%;
-  flex-direction: column;
-  outline: none;
-  transform-origin: center center;
-}
 
 /* The window spans the scrim from the card's top line to its foot, but
    only the card, the later list, the empty note, the bar and the note
@@ -1256,16 +386,6 @@
 
 /* Opens fast and settles long (strong ease-out); closes faster than it
    opened, and lets clicks through from its first frame. */
-.comma-fp-deck-sheet-modal[data-entering] {
-  animation: comma-fp-deck-window-in var(--motion-duration-dialog-enter)
-    var(--motion-easing-surface-smooth-out) both;
-}
-
-.comma-fp-deck-sheet-modal[data-exiting] {
-  pointer-events: none;
-  animation: comma-fp-deck-window-out var(--motion-duration-feedback-out)
-    var(--motion-easing-surface-smooth-out) both;
-}
 
 /* No frame: the dialog holds the card stack and its bar and draws nothing
    itself, so the card is the window. */
@@ -1276,46 +396,6 @@
   width: 100%;
   flex-direction: column;
   outline: none;
-}
-
-@keyframes comma-fp-deck-sheet-fade-in {
-  from {
-    opacity: 0;
-  }
-  to {
-    opacity: 1;
-  }
-}
-
-@keyframes comma-fp-deck-sheet-fade-out {
-  from {
-    opacity: 1;
-  }
-  to {
-    opacity: 0;
-  }
-}
-
-@keyframes comma-fp-deck-window-in {
-  from {
-    opacity: 0;
-    transform: translateY(var(--fp-window-shift)) scale(var(--fp-window-scale));
-  }
-  to {
-    opacity: 1;
-    transform: translateY(0) scale(1);
-  }
-}
-
-@keyframes comma-fp-deck-window-out {
-  from {
-    opacity: 1;
-    transform: translateY(0) scale(1);
-  }
-  to {
-    opacity: 0;
-    transform: translateY(var(--fp-window-shift)) scale(var(--fp-window-scale));
-  }
 }
 
 @keyframes comma-fp-deck-sheet-slide-up {
@@ -1627,13 +707,6 @@
   height: 14px;
 }
 
-.comma-fp-daily-todo-dot {
-  width: var(--spacing-sm);
-  height: var(--spacing-sm);
-  border-radius: var(--radius-full);
-  background: var(--color-text-quaternary);
-}
-
 .comma-fp-daily-copy {
   display: flex;
   min-width: 0;
@@ -1937,41 +1010,6 @@
 }
 
 /* Prev, "2 / 5", Next: one quiet group beside the title. */
-.comma-fp-deck-pager {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--spacing-xxs);
-}
-
-.comma-fp-deck-nav-btn[aria-disabled="true"] {
-  cursor: default;
-  opacity: 0.35;
-  pointer-events: none;
-}
-
-.comma-fp-deck-title {
-  margin: 0;
-  padding-inline: var(--spacing-md) var(--spacing-xs);
-  color: var(--color-text-primary);
-  font-size: var(--text-sm);
-  font-weight: var(--font-weight-medium);
-  line-height: var(--text-sm--line-height);
-  white-space: nowrap;
-}
-
-.comma-fp-deck-count {
-  min-width: var(--spacing-4xl);
-  color: var(--color-text-secondary);
-  font-size: var(--text-xs);
-  font-weight: var(--font-weight-medium);
-  font-variant-numeric: tabular-nums;
-  line-height: var(--text-xs--line-height);
-  text-align: center;
-}
-
-.comma-fp-deck-count-total {
-  color: var(--color-text-quaternary);
-}
 
 /* Beside the title row, centred on it: a 24px hit area around a 14px glyph
    (5px each side), overhanging the 20px row by 2px top and bottom. */
@@ -2088,37 +1126,8 @@
 }
 
 /* Under the card, on the scrim: the floating bar. */
-.comma-fp-deck-foot {
-  display: flex;
-  flex: 0 0 auto;
-  flex-direction: column;
-  align-items: center;
-  padding-top: var(--spacing-lg);
-}
 
 /* A light pill: the deck's name, its place, the later list and a refresh. */
-.comma-fp-deck-bar {
-  display: inline-flex;
-  max-width: 100%;
-  height: var(--spacing-5xl);
-  align-items: center;
-  gap: var(--spacing-xxs);
-  padding: 0 var(--spacing-sm);
-  border-radius: var(--radius-full);
-  background: color-mix(in srgb, var(--fp-card-bg) 88%, transparent);
-  box-shadow:
-    var(--fp-card-sheen),
-    0 0 0 0.5px var(--fp-card-ring),
-    var(--shadow-lg);
-  backdrop-filter: blur(12px) saturate(1.4);
-}
-
-.comma-fp-deck-bar-rule {
-  width: var(--border-width-0-5);
-  height: var(--spacing-xl);
-  margin-inline: var(--spacing-xs);
-  background: var(--color-border-primary);
-}
 
 .comma-fp-deck-note-slot {
   position: absolute;
@@ -2435,19 +1444,10 @@
   padding: 0 var(--fp-card-pad-x);
 }
 
-.comma-fp-card-meta-section {
-  gap: 6px;
-  padding: 0 var(--fp-card-pad-x);
-}
-
 /* A reply's facts and the words it answers are one group; the draft below
    is Comma's, set apart by a little more space. */
-.comma-fp-card-meta-section + .comma-fp-card-context-section {
-  margin-top: calc(-1 * var(--spacing-xs));
-}
 
-.comma-fp-card-context-section + .comma-fp-card-body-section,
-.comma-fp-card-meta-section + .comma-fp-card-body-section {
+.comma-fp-card-context-section + .comma-fp-card-body-section {
   margin-top: var(--spacing-xs);
 }
 
@@ -2482,13 +1482,6 @@
   margin: 0;
   font-size: 13px;
   line-height: 20px;
-}
-
-.comma-fp-card-field-label {
-  color: var(--color-text-tertiary);
-  font-size: 11.5px;
-  font-weight: var(--font-weight-regular);
-  line-height: 16px;
 }
 
 .comma-fp-card-meta-strong {
@@ -2701,13 +1694,6 @@
   display: flex;
   flex-direction: column;
   gap: 2px;
-}
-
-.comma-fp-card-context-sender {
-  color: var(--color-text-secondary);
-  font-size: 11.5px;
-  font-weight: var(--font-weight-medium);
-  line-height: 16px;
 }
 
 .comma-fp-card-context-text {
@@ -3462,76 +2448,6 @@ ol.comma-fp-prose-list {
 
 /* Proactive Message Card Anchors inside Router Chat */
 
-.comma-proactive-bubble {
-  display: flex;
-  flex-direction: column;
-  gap: var(--spacing-sm);
-  padding: var(--spacing-md) var(--spacing-lg);
-  border: var(--border-width-0-5) solid var(--color-border-primary);
-  border-radius: var(--radius-2xl);
-  background: var(--color-bg-popup-secondary);
-  color: var(--color-text-primary);
-  font-size: var(--text-sm);
-  line-height: 1.55;
-}
-
-.comma-proactive-head {
-  display: flex;
-  align-items: center;
-  gap: var(--spacing-sm);
-}
-
-.comma-proactive-badge {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding: 2px var(--spacing-sm);
-  border-radius: var(--radius-full);
-  background: color-mix(in srgb, var(--color-brand-500) 14%, transparent);
-  color: var(--color-brand-500);
-  font-size: 11px;
-  font-weight: var(--font-weight-medium);
-  line-height: 16px;
-}
-
-.comma-proactive-time {
-  color: var(--color-text-quaternary);
-  font-size: var(--text-xs);
-}
-
-.comma-proactive-anchors {
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--spacing-xs);
-  padding-top: var(--spacing-xxs);
-}
-
-.comma-proactive-anchor-chip {
-  display: inline-flex;
-  height: 26px;
-  align-items: center;
-  gap: 4px;
-  padding: 0 var(--spacing-md);
-  border: var(--border-width-0-5) solid var(--color-border-primary);
-  border-radius: var(--radius-full);
-  background: var(--color-bg-primary);
-  color: var(--color-text-secondary);
-  font-size: var(--text-xs);
-  font-weight: var(--font-weight-medium);
-  cursor: pointer;
-  transition:
-    background-color var(--button-state-duration) var(--button-state-easing),
-    color var(--button-state-duration) var(--button-state-easing),
-    border-color var(--button-state-duration) var(--button-state-easing);
-}
-
-.comma-proactive-anchor-chip:hover,
-.comma-proactive-anchor-chip[data-active="true"] {
-  border-color: color-mix(in srgb, var(--color-brand-500) 48%, transparent);
-  background: color-mix(in srgb, var(--color-brand-500) 12%, transparent);
-  color: var(--color-text-primary);
-}
-
 /* Emil Design-Eng: tactile press feedback + reduced-motion accessibility */
 
 .comma-fp-brief-context {
@@ -3791,14 +2707,6 @@ ol.comma-fp-prose-list {
 
   .comma-fp-stack-layer {
     transition: opacity var(--motion-duration-state-change) ease;
-  }
-
-  .comma-fp-deck-sheet-modal[data-entering] {
-    animation-name: comma-fp-deck-sheet-fade-in;
-  }
-
-  .comma-fp-deck-sheet-modal[data-exiting] {
-    animation-name: comma-fp-deck-sheet-fade-out;
   }
 }
 

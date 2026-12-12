@@ -5,7 +5,6 @@ defmodule SalixEnv.ComputeProviderConformanceTest do
 
   alias SalixEnv.ComputeProvider
   alias SalixEnv.ComputeProviders.AgentVMM
-  alias SalixWeb.ComputeProviders.Cloudflare
   alias SalixStore.{Compute, Repo}
 
   setup do
@@ -129,24 +128,6 @@ defmodule SalixEnv.ComputeProviderConformanceTest do
 
     assert %{status: "unknown_outcome", outcome: "unknown"} =
              Repo.get!(Compute.Command, command_id)
-  end
-
-  test "Cloudflare rejects a credential scoped to another Workload" do
-    allocation = %{id: "allocation", provider_ref: "resource"}
-    workload = %{id: "workload", spec: %{}}
-    secret = String.duplicate("s", 40)
-
-    wrong = %{
-      "token" => secret,
-      "workload_id" => "other",
-      "expires_at" => DateTime.add(SystemsClock.utc_now(), 60)
-    }
-
-    assert {:error, :invalid_workload_credential} =
-             Cloudflare.bootstrap(allocation, workload, wrong,
-               client: :fake,
-               client_module: nil
-             )
   end
 
   defp assert_conformance(provider, allocation, workload, credential, opts, expectations) do

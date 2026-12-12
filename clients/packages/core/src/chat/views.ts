@@ -12,7 +12,6 @@
 import { lazySchema } from "@comma/chat-contract";
 import {
   chatConversationFileSchema,
-  chatDraftEntrySchema,
   chatLocalFileSchema,
   chatRetainInputSchema,
   chatTaskRunChoiceSchema,
@@ -525,15 +524,11 @@ export class ChatViews {
       questionMessageId: z.string().min(1).optional(),
     });
     return Object.fromEntries([
-      on(
-        "chatView.setDraft",
-        withDraft.extend({ entry: chatDraftEntrySchema.optional() }),
-        (v, i) =>
-          c(v).setDraft({
-            ...leased(v),
-            draft: i.draft,
-            ...(i.entry ? { entry: i.entry } : {}),
-          })
+      on("chatView.setDraft", withDraft, (v, i) =>
+        c(v).setDraft({
+          ...leased(v),
+          draft: i.draft,
+        })
       ),
       on("chatView.prefillDraft", withDraft, (v, i) =>
         c(v).prefillDraft({ ...leased(v), draft: i.draft })

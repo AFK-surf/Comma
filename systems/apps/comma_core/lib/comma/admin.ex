@@ -24,6 +24,7 @@ defmodule Comma.Admin do
   @max_audit_page 100
   @default_audit_lease_seconds 2 * 60
   @comma_transaction_actions ~w(
+    update_desktop_flags
     update_free_router_models
     change_user_email
     create_user
@@ -561,6 +562,21 @@ defmodule Comma.Admin do
   end
 
   def set_admin_access(_user_id, _decision, _actor, _reason), do: {:error, :invalid_admin_access}
+
+  def run_desktop_flags_ops(attrs, fun) do
+    with {:ok, contract} <- human_command_contract(attrs, "update-desktop-flags:comma"),
+         {:ok, event} <-
+           begin_audit_event(
+             :ops,
+             "update_desktop_flags",
+             "desktop_flags",
+             "comma",
+             contract,
+             attrs
+           ) do
+      execute_audited(event, fun)
+    end
+  end
 
   def run_human_command(
         actor_user,

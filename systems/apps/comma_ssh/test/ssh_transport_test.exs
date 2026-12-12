@@ -54,7 +54,12 @@ defmodule CommaSSH.TransportTest do
     assert read_until(ssh, channel, "Email:") =~ "Sign in"
     email = "ssh-transport-#{SystemsRuntime.Proc.unique_integer([:positive])}@example.com"
     :ok = :ssh_connection.send(ssh, channel, email <> "\r")
-    assert_receive {:comma_login_code, ^email, code}
+
+    code =
+      SystemsRuntime.Proc.receive do
+        {:comma_login_code, ^email, code} -> code
+      end
+
     read_until(ssh, channel, "six-digit")
     :ok = :ssh_connection.send(ssh, channel, code <> "\r")
     assert read_until(ssh, channel, "Workspace setup is in progress") =~ "Workspace"
@@ -147,7 +152,13 @@ defmodule CommaSSH.TransportTest do
     on_exit(fn -> SystemsRuntime.Proc.send(ring, {:nodedown, unready, %{}}) end)
     SystemsRuntime.Proc.send(ring, {:nodeup, unready, %{}})
     SystemsRuntime.Proc.send(ring, {:ring_ready, unready})
-    assert_receive {:DOWN, ^list_owner_ref, :process, ^list_owner, :normal}
+
+    reason =
+      SystemsRuntime.Proc.receive do
+        {:DOWN, ^list_owner_ref, :process, ^list_owner, reason} -> reason
+      end
+
+    assert reason == :normal
     read_until(ssh, channel, "Tasks unavailable")
     SystemsRuntime.Proc.send(ring, {:nodedown, unready, %{}})
     read_until(ssh, channel, "0 running")
@@ -217,7 +228,12 @@ defmodule CommaSSH.TransportTest do
     read_port(client, "Email:")
     email = "openssh-#{SystemsRuntime.Proc.unique_integer([:positive])}@example.com"
     Port.command(client, email <> "\r")
-    assert_receive {:comma_login_code, ^email, code}
+
+    code =
+      SystemsRuntime.Proc.receive do
+        {:comma_login_code, ^email, code} -> code
+      end
+
     read_port(client, "six-digit")
     Port.command(client, code <> "\r")
     read_port(client, "Workspace setup is in progress")
@@ -226,7 +242,13 @@ defmodule CommaSSH.TransportTest do
     Port.command(client, "/quit\r")
     restored = read_port(client, "\e[?1049l")
     assert restored =~ "\e[?2004l"
-    assert_receive {^client, {:exit_status, 0}}
+
+    status =
+      SystemsRuntime.Proc.receive do
+        {^client, {:exit_status, status}} -> status
+      end
+
+    assert status == 0
   end
 
   test "bad signatures and foreign usernames cannot reach the TUI", %{port: port, key: key} do
@@ -301,21 +323,13 @@ defmodule CommaSSH.TransportTest do
     )
   end
 
-  # A screen waits for the bytes it needs, under the suite's shared limit for a
-  # message that never comes (config/test.exs), not a shorter clock of its own.
-  defp wait_limit, do: ExUnit.configuration()[:assert_receive_timeout]
-
   defp read_port(port, text, acc \\ "") do
     if String.contains?(acc, text) do
       acc
     else
-      limit = wait_limit()
-
       SystemsRuntime.Proc.receive do
         {^port, {:data, bytes}} -> read_port(port, text, acc <> bytes)
         {^port, {:exit_status, status}} -> flunk("OpenSSH exited #{status}: #{acc}")
-      after
-        limit -> flunk("OpenSSH did not display #{text}: #{acc}")
       end
     end
   end
@@ -356,28 +370,20 @@ defmodule CommaSSH.TransportTest do
     if String.contains?(acc, text) do
       acc
     else
-      limit = wait_limit()
-
       SystemsRuntime.Proc.receive do
         {:ssh_cm, ^ssh, {:data, ^channel, _, bytes}} ->
           read_until(ssh, channel, text, acc <> bytes)
 
         {:ssh_cm, ^ssh, {:closed, ^channel}} ->
           flunk("channel closed before expected screen")
-      after
-        limit -> flunk("missing screen text #{inspect(text)}: #{inspect(acc)}")
       end
     end
   end
 
   defp assert_closed(ssh, channel) do
-    limit = wait_limit()
-
     SystemsRuntime.Proc.receive do
       {:ssh_cm, ^ssh, {:closed, ^channel}} -> :ok
       {:ssh_cm, ^ssh, _} -> assert_closed(ssh, channel)
-    after
-      limit -> flunk("revoked channel remained open")
     end
   end
 end

@@ -18,7 +18,7 @@ import "view"
 
 ///|
 /// What kind of diagram a source is.
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum MermaidKind {
   Flowchart
   Sequence
@@ -29,7 +29,7 @@ pub enum MermaidKind {
 ///|
 /// A box's shape: `[a]` Rect, `(a)` Round, `([a])` Stadium, `{a}` Diamond, `((a))` Circle; a state diagram's `[*]` a
 /// Start or an End.
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum MermaidShape {
   Rect
   Round
@@ -42,7 +42,7 @@ pub enum MermaidShape {
 
 ///|
 /// A box: its id, its words, its shape.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct MermaidNode {
   id : String
   label : String
@@ -52,7 +52,7 @@ pub struct MermaidNode {
 ///|
 /// A line from one box to another: its words, whether dotted, thick, whether it ends in an arrowhead. In a sequence
 /// diagram a message (`note`: a note over `from` .. `to`).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct MermaidEdge {
   from : String
   to : String
@@ -1062,9 +1062,9 @@ pub fn mermaid_node(parent : view::View, source : String, label~ : String = "Mer
         // (the mode switch (`fieldset flex gap-md`): two flat controls, `h-3xl rounded-xs px-md text-xs font-medium`,
         // the chosen one `bg-markdown-bg-inline-code text-markdown-text-primary` (markdown-stream-control-active), the
         // other bare `text-secondary`, lit as the chosen under the pointer; no frame, no shadow)
-        let _ = headless::radio_group(head, fn() { comma_i18n::format(loc, comma_i18n::m_markdown_mermaid_display_mode, []) }, fn() { if source_shown.get() { 1 } else { 0 } }, fn(i : Int) { modes.set(i) }, fn(g : view::View, rg : headless::RadioGroup[Int]) -> Unit {
+        let _ = headless::radio_group(head, fn() { comma_i18n::format(loc, comma_i18n::require_key("markdown_mermaid_display_mode"), []) }, fn() { if source_shown.get() { 1 } else { 0 } }, fn(i : Int) { modes.set(i) }, fn(g : view::View, rg : headless::RadioGroup[Int]) -> Unit {
           let _ = g.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md))
-          for m in [(0, comma_i18n::format(loc, comma_i18n::m_markdown_preview, [])), (1, comma_i18n::format(loc, comma_i18n::m_markdown_source, []))] {
+          for m in [(0, comma_i18n::format(loc, comma_i18n::require_key("markdown_preview"), [])), (1, comma_i18n::format(loc, comma_i18n::require_key("markdown_source"), []))] {
             let (k, name) = m
             let _ = rg.item(g, fn() { k }, fn() { name }, fn(b : view::View, it : headless::RadioItem) -> Unit {
               let on = fn() { it.chosen() || lit(b, fn() { true }) }
@@ -1079,7 +1079,7 @@ pub fn mermaid_node(parent : view::View, source : String, label~ : String = "Mer
           }
         })
       }
-      let copy = icon_button_node(head, comma_icons::outlined_square_behind_square_6, fn() { comma_i18n::format(loc, if copied.get() { comma_i18n::m_markdown_mermaid_copied } else { comma_i18n::m_markdown_copy_mermaid }, []) }, fn() {
+      let copy = icon_button_node(head, comma_icons::outlined_square_behind_square_6, fn() { comma_i18n::format(loc, if copied.get() { comma_i18n::require_key("markdown_mermaid_copied") } else { comma_i18n::require_key("markdown_copy_mermaid") }, []) }, fn() {
         ui::clipboard_set(source, label="Mermaid source")
         cause(fn() { copied.set(true); copies.set(signals::untracked(fn() { copies.get() }) + 1) })
       }, size=Size::Xs)

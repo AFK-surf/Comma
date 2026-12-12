@@ -3437,11 +3437,6 @@ msgstr ""
 
 #: lib/bridge_for_teams_web/controllers/dashboard_personal_links.ex
 #, elixir-autogen, elixir-format
-msgid "No personal Comma account is linked here."
-msgstr ""
-
-#: lib/bridge_for_teams_web/controllers/dashboard_personal_links.ex
-#, elixir-autogen, elixir-format
 msgid "This Comma account belongs to another member of the organization."
 msgstr ""
 

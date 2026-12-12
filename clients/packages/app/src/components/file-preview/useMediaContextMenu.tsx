@@ -16,6 +16,7 @@ import {
   type MouseEvent,
 } from "react";
 import type { ChatConversationFile } from "@comma/chat-contract";
+import { readBrowserMediaBlob } from "@comma/core/browser-media";
 import type { AttachmentUploadInput } from "@comma/core/chat";
 import {
   canCopyFile,
@@ -81,15 +82,12 @@ export function mediaElementSource(
   return {
     fileName,
     ...(video ? { video } : {}),
-    resolve: async (signal) => {
-      const response = await fetch(src, {
-        signal: signal
-          ? AbortSignal.any([signal, AbortSignal.timeout(30_000)])
-          : AbortSignal.timeout(30_000),
-      });
-      if (!response.ok) throw new Error("Image could not be read.");
-      return response.blob();
-    },
+    resolve: (signal) =>
+      readBrowserMediaBlob(src, {
+        signal,
+        timeoutMs: 30_000,
+        errorMessage: "Image could not be read.",
+      }),
   };
 }
 

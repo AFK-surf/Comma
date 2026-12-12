@@ -67,23 +67,20 @@ defmodule SalixStore.OAuthAdaptersTest do
     end
   end
 
-  # Bind Bandit on a random port, retrying on collisions across suites.
   defp start_bandit_retry! do
-    Enum.find_value(1..10, fn _ ->
-      p = 40_000 + :erlang.phash2(SystemsRuntime.Proc.make_ref(), 20_000)
+    server =
+      ExUnit.Callbacks.start_supervised!(
+        {Bandit,
+         plug: MockProvider,
+         port: 0,
+         ip: {127, 0, 0, 1},
+         startup_log: false,
+         thousand_island_options: [num_acceptors: 2]},
+        id: {:bandit_retry, SystemsRuntime.Proc.make_ref()}
+      )
 
-      case ExUnit.Callbacks.start_supervised(
-             {Bandit,
-              plug: MockProvider,
-              port: p,
-              ip: {127, 0, 0, 1},
-              thousand_island_options: [num_acceptors: 2]},
-             id: {:bandit_retry, p}
-           ) do
-        {:ok, _pid} -> p
-        {:error, _} -> nil
-      end
-    end) || raise "could not bind a test port after 10 attempts"
+    {:ok, {_ip, port}} = ThousandIsland.listener_info(server)
+    port
   end
 
   defp start_mock! do

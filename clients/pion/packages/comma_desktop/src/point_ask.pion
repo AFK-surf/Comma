@@ -1,0 +1,352 @@
+// Desktop Point-to-Ask host: macOS AX/CG FFI on ui::Worker, latest-only hover coalescing,
+// dedicated selection overlay (`ignoresMouseEvents: false`, zero backdrop capture), anchored MBPanel,
+// global shortcut + tray entry, and full Core quick_chat + Home stream/snapshot sync.
+import "base64"
+import "comma_app"
+import "comma_app_state"
+import "comma_bridge"
+import "comma_core"
+import "comma_host"
+import "comma_protocol"
+import "hostapi"
+import "json"
+import "signals"
+import "ui"
+import "view"
+
+extern "C" fn comma_point_is_screen_locked() -> Int
+extern "C" fn comma_point_cursor(out_x : Ptr, out_y : Ptr) -> Int
+extern "C" fn comma_point_revoked() -> Int
+extern "C" fn comma_point_drop_preview() -> Unit
+extern "C" fn comma_point_begin_session() -> Unit
+extern "C" fn comma_point_end_session() -> Unit
+extern "C" fn comma_point_generation(gen : Int) -> Unit
+extern "C" fn comma_point_read(gen : Int, x : Double, y : Double, mode : Int, pid : Int, wid : Int,
+  bx : Double, by : Double, bw : Double, bh : Double, len : Ptr) -> Ptr
+extern "C" fn comma_point_free(p : Ptr) -> Unit
+
+pub let point_ask_hotkey : String = "point-ask"
+pub let point_ask_overlay_what : String = "point-ask-overlay:main"
+pub let point_ask_panel_what : String = "point-ask-panel:main"
+
+pub fn read_screen_cursor() -> Option[(Double, Double)] {
+  let px = ptr_alloc(8L); let py = ptr_alloc(8L); let ok = comma_point_cursor(px, py)
+  let x = ptr_read_f64(px, 0L); let y = ptr_read_f64(py, 0L); ptr_free(px); ptr_free(py)
+  if ok != 0 { Some((x, y)) } else { None }
+}
+
+// mode 0 is a hover, 1 a local AX hit and 2 a window-only selection.
+pub struct PointCmd {
+  gen : Int; mode : Int; x : Double; y : Double; pid : Int; wid : Int
+  rect : (Double, Double, Double, Double)
+}
+pub struct PointEv { gen : Int; picking : Bool; raw : String }
+
+fn pa_win_spec(what : String, role : String, rect : (Double, Double, Double, Double), hidden~ : Bool = false) -> String {
+  let (x, y, w, h) = rect; let n = fn(d : Double) { d.to_string() }
+  (if hidden { "{\"visible\":false," } else { "{" }) + "\"what\":\"" + what + "\",\"role\":\"" + role + "\",\"title\":\"" + comma_app::en_zh("Point to Ask","点选问答") + "\",\"panel\":true,\"borderless\":true,\"clear\":true,\"noActivate\":true,\"level\":\"status\",\"ignoresMouseEvents\":false,\"excludeFromCapture\":true,\"x\":" + n(x) + ",\"y\":" + n(y) + ",\"w\":" + n(w) + ",\"h\":" + n(h) + "}"
+}
+pub fn point_ask_overlay_spec(full : (Double, Double, Double, Double)) -> String { pa_win_spec(point_ask_overlay_what, "point-ask-overlay", full) }
+pub fn point_ask_panel_spec(rect : (Double, Double, Double, Double)) -> String { pa_win_spec(point_ask_panel_what, "point-ask-panel", rect) }
+
+pub fn point_ask_panel_rect(target : (Double, Double, Double, Double), work : (Double, Double, Double, Double), height : Double) -> (Double, Double, Double, Double) {
+  let (tx, ty, tw, th) = target; let (wx, wy, ww, wh) = work
+  let width = comma_app_state::router_compact_size.0
+  let pw = if ww - 24.0 < width { ww - 24.0 } else { width }; let ph = if wh - 24.0 < height { wh - 24.0 } else { height }
+  let min_x = wx + 12.0; let max_x = wx + ww - pw - 12.0; let raw_x = tx + (tw - pw) * 0.5
+  let min_y = wy + 12.0; let max_y = wy + wh - ph - 12.0
+  let raw_y = if ty + th + 8.0 <= max_y { ty + th + 8.0 } else if ty - ph - 8.0 >= min_y { ty - ph - 8.0 } else { max_y }
+  (if raw_x < min_x { min_x } else if raw_x > max_x { max_x } else { raw_x }, if raw_y < min_y { min_y } else if raw_y > max_y { max_y } else { raw_y }, pw, ph)
+}
+
+fn point_bounds(j : json::Json) -> Option[comma_protocol::ScreenBounds] {
+  let b = j.get("bounds")?
+  let w = b.get_f64("w")?; let h = b.get_f64("h")?
+  if w <= 0.0 || h <= 0.0 { return None }
+  Some(comma_protocol::ScreenBounds::{ x: b.get_f64("x")?, y: b.get_f64("y")?, w, h })
+}
+
+fn point_context(v : json::Json) -> Option[comma_protocol::ScreenContext] {
+  let app = v.get("app")?; let win = v.get("window")?; let t = v.get("target")?
+  let siblings : Array[String] = []
+  for x in v.get_array("siblings")? { match x { json::Json::Str(s) => siblings.push(s); _ => return None } }
+  let sc = comma_protocol::ScreenContext::{
+    app_bundle_id: app.get_str("bundle_id")?, app_name: app.get_str("name")?,
+    window_title: win.get_str("title"), window_url: win.get_str("url"), siblings,
+    target_role: t.get_str("role"), target_title: t.get_str("title"), target_value: t.get_str("value"),
+    target_selected_text: t.get_str("selected_text"), target_bounds: Some(point_bounds(t)?),
+  }
+  if sc.validate() { Some(sc) } else { None }
+}
+
+pub fn run_point_worker(ctx : ui::WorkerCtx[PointCmd, PointEv], latest : AtomicInt) -> Unit {
+  ctx.run_loop(fn(cmd : PointCmd, emit : (PointEv) -> Unit) {
+    if latest.load() != cmd.gen { return }
+    let (x,y,w,h) = cmd.rect
+    let len = ptr_alloc(8L)
+    let p = comma_point_read(cmd.gen, cmd.x, cmd.y, cmd.mode, cmd.pid, cmd.wid, x, y, w, h, len)
+    let raw = if ptr_is_null(p) { "" } else { bytes_from_ptr(p, ptr_read_i64(len, 0L).to_int()).to_string() }
+    ptr_free(len); comma_point_free(p)
+    if latest.load() == cmd.gen { emit(PointEv::{ gen: cmd.gen, picking: cmd.mode != 0, raw }); ui::wake_now() }
+  })
+}
+
+pub struct PointAskHost {
+  bridge : comma_bridge::Bridge; core : comma_core::Core; dispatch : (comma_core::CoreCmd) -> Unit
+  worker : ui::Worker[PointCmd, PointEv]; latest : AtomicInt; mut hotkey : Bool
+  mut shortcut : String; mut active : Bool
+  mut revoked : () -> Bool; mut locked : () -> Bool; mut cursor : () -> Option[(Double, Double)]
+  mut full : () -> (Double, Double, Double, Double); mut work : (Double, Double, Double, Double)
+  state : signals::Signal[comma_app::PointAskUiState]
+  mut warm : Int; mut overlay : Int; mut panel : Int; mut picking : Bool; mut hit : (Int, Int)
+  mut context : Option[comma_protocol::ScreenContext]
+  mut account : String; mut ws : String; mut home : String; mut request : String
+  mut turn : Option[comma_core::PointTurn]; ids : Array[String]; mut parent : Option[String]
+  mut seen : (Int, Int, Int)
+}
+
+pub fn install_point_ask(bridge : comma_bridge::Bridge, core : comma_core::Core, dispatch : (comma_core::CoreCmd) -> Unit,
+  worker : ui::Worker[PointCmd, PointEv], latest : AtomicInt, shortcut : String) -> PointAskHost {
+  let host = PointAskHost::{ bridge, core, dispatch, worker, latest, hotkey: false, shortcut: shortcut.trim(), active: false,
+    revoked: fn() { comma_point_revoked() != 0 }, locked: fn() { comma_point_is_screen_locked() != 0 }, cursor: read_screen_cursor, full: fn() { ui::screen_full_bounds_at_cursor() },
+    work: (0.0,0.0,0.0,0.0), state: signals::signal(comma_app::point_ask_closed_ui), warm: 0, overlay: 0, panel: 0,
+    picking: false, hit: (0,0), context: None, account: "", ws: "", home: "", request: "", turn: None,
+    ids: [], parent: None, seen: (-1,-1,-1) }
+  comma_host::window_kind("point-ask-overlay", fn(root, _, _) {
+    comma_app::point_ask_overlay_node(root, host.state, fn() { host.read(false) }, fn() { host.read(true) }, fn() { host.cancel() })
+  })
+  comma_host::window_kind("point-ask-panel", fn(root, wid, _) {
+    comma_app::point_ask_panel_node(root, host.state, fn(text) { host.submit(text) }, fn() {
+      host.cancel(); window_to_front(); bridge.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+    }, fn() { host.cancel() }, fitted=fn(h) {
+      if host.panel == wid {
+        let (x,y,w,height) = host.frame(h)
+        hostapi::window_set_frame(wid,x,y,w,height)
+        let (side,top,bottom) = comma_app::point_shadow_insets
+        ui::window_set_hit_rects(wid,[(side,top,w-2.0*side,height-top-bottom)])
+      }
+    })
+  })
+  ui::when_window_closed(fn(wid) {
+    if wid == host.warm { host.warm = 0 }
+    if wid > 0 && (wid == host.panel || wid == host.overlay) {
+      if wid == host.panel { host.panel = 0 } else { host.overlay = 0 }
+      host.cancel()
+    }
+  })
+  host
+}
+
+fn PointAskHost::frame(self : PointAskHost, h : Double) -> (Double,Double,Double,Double) {
+  let st = self.state.untracked()
+  let (x,y,w,height) = point_ask_panel_rect((st.bx,st.by,st.bw,st.bh), self.work, h)
+  let (side,top,bottom) = comma_app::point_shadow_insets
+  (x-side,y-top,w+2.0*side,height+top+bottom)
+}
+
+fn PointAskHost::advance(self : PointAskHost) -> Int {
+  let gen = self.latest.load() + 1
+  self.latest.store(gen); comma_point_generation(gen); gen
+}
+
+fn PointAskHost::enabled(self : PointAskHost) -> Bool {
+  self.shortcut != "off" && self.shortcut != "" && self.bridge.model.platform == comma_app_state::Platform::MacOS &&
+    self.core.point_to_ask_enabled() && self.bridge.model.route.untracked() != comma_app_state::Route::Login
+}
+
+fn PointAskHost::valid(self : PointAskHost) -> Bool {
+  self.enabled() && self.account != "" && self.account == self.core.account_key() && self.core.current_workspace() == Some(self.ws) &&
+    (self.home == "" || self.core.point_home() == self.home)
+}
+
+pub fn PointAskHost::enter_selection(self : PointAskHost) -> Unit {
+  if !self.enabled() { return }
+  self.cancel()
+  self.account = self.core.account_key(); self.ws = self.core.current_workspace().unwrap_or("")
+  self.home = self.core.point_home()
+  comma_point_begin_session()
+  if !self.valid() || (self.revoked)() { self.cancel(); return }
+  let full = (self.full)()
+  self.state.set(comma_app::PointAskUiState::{ ..comma_app::point_ask_closed_ui, ox: full.0, oy: full.1 })
+  self.overlay = ui::window_open_here(point_ask_overlay_spec(full))
+  if self.overlay <= 0 { self.cancel(); return }
+  let _ = ui::window_front_here(self.overlay, activate=false)
+  self.read(false)
+}
+
+fn PointAskHost::read(self : PointAskHost, pick : Bool) -> Unit {
+  if self.panel > 0 || self.overlay <= 0 || self.picking { return }
+  if !self.valid() || (self.revoked)() { self.cancel(); return }
+  let st = self.state.untracked()
+  if pick && (self.hit.0 <= 0 || st.bw <= 0.0 || st.protected_target) { return }
+  let (x,y) = match (self.cursor)() { Some(p) => p; None => { self.cancel(); return } }
+  self.picking = pick
+  let mode = if !pick { 0 } else if st.window_only { 2 } else { 1 }
+  let cmd = PointCmd::{ gen: self.advance(), mode, x, y, pid: self.hit.0, wid: self.hit.1, rect: (st.bx,st.by,st.bw,st.bh) }
+  if !self.worker.send(cmd) { self.cancel(); return }
+  if !pick { return }
+  comma_point_drop_preview()
+  ui::window_set_ignores_mouse(self.overlay,true)
+  self.work = ui::screen_work_area_at_cursor()
+  let frame = self.frame(comma_app::point_input_height())
+  self.state.set(comma_app::PointAskUiState::{ ..st, input_top: Some(frame.1+comma_app::point_shadow_insets.1-st.oy) })
+  if self.warm > 0 {
+    self.panel = self.warm; self.warm = 0
+    hostapi::window_set_frame(self.panel,frame.0,frame.1,frame.2,frame.3)
+    let (side,top,bottom) = comma_app::point_shadow_insets
+    ui::window_set_hit_rects(self.panel,[(side,top,frame.2-2.0*side,frame.3-top-bottom)])
+    hostapi::window_set_visible(self.panel,true)
+  } else {
+    self.panel = ui::window_open_here(point_ask_panel_spec(frame))
+    if self.panel <= 0 { self.cancel(); return }
+  }
+  let _ = ui::window_front_here(self.panel, activate=false)
+  if !self.core.point_ready() { (self.dispatch)(comma_core::CoreCmd::OpenHomeChat) }
+  if self.home == "" { self.home = self.core.point_home() }
+}
+
+fn point_icon(v : json::Json, previous : Option[(String,Bytes)]) -> Option[(String,Bytes)] {
+  let key = comma_app::mac_icon_key("point/" + v.get_str("bundle_id").unwrap_or(""))
+  match previous { Some((old,_)) if old == key => return previous; _ => () }
+  match v.get_str("icon") {
+    Some(s) if s != "" => match base64::decode(s) {
+      Ok(png) => Some((key,png))
+      Err(_) => None
+    }
+    _ => None
+  }
+}
+
+fn PointAskHost::accept(self : PointAskHost, ev : PointEv) -> Unit {
+  if ev.gen != self.latest.load() || ev.picking != self.picking { return }
+  if ev.picking { if self.panel <= 0 { return } } else if self.overlay <= 0 || self.panel > 0 { return }
+  if !self.valid() || (self.revoked)() || (ev.picking && (self.locked)()) { self.cancel(); return }
+  self.picking = false
+  let st = self.state.untracked()
+  let v = json::parse(ev.raw).unwrap_or(json::Json::Null)
+  if ev.picking {
+    self.context = point_context(v)
+    if self.context.is_none() { self.cancel() }
+    return
+  }
+  self.hit = (v.get_i64("pid").unwrap_or(0L).to_int(), v.get_i64("window_id").unwrap_or(0L).to_int())
+  let next = match point_bounds(v) {
+    Some(b) if self.hit.0 > 0 && self.hit.1 != 0 => comma_app::PointAskUiState::{ ..st,
+      app_icon: point_icon(v,st.app_icon), app_name: v.get_str("app_name").unwrap_or(""), summary: v.get_str("summary").unwrap_or(""),
+      bx: b.x, by: b.y, bw: b.w, bh: b.h, window_only: v.get_bool("window_only").unwrap_or(true),
+      protected_target: v.get_bool("protected").unwrap_or(true) }
+    _ => comma_app::PointAskUiState::{ ..comma_app::point_ask_closed_ui, ox: st.ox, oy: st.oy }
+  }
+  if next != st { self.state.set(next) }
+  // One hidden panel per selection. Never retain a field or its text across sessions.
+  if self.warm == 0 && next.bw > 0.0 && !next.protected_target {
+    self.work = ui::screen_work_area_at_cursor()
+    self.warm = ui::window_open_here(pa_win_spec(point_ask_panel_what,"point-ask-panel",self.frame(comma_app::point_input_height()),hidden=true))
+  }
+}
+
+fn PointAskHost::clear_overlay(self : PointAskHost) -> Unit {
+  let old = self.overlay; self.overlay = 0
+  if old > 0 { ui::after_frame(fn() { ui::window_close_here(old) }) }
+}
+
+pub fn PointAskHost::cancel(self : PointAskHost) -> Unit {
+  let _ = self.advance()
+  self.clear_overlay()
+  comma_point_end_session()
+  let w = if self.panel > 0 { self.panel } else { self.warm }
+  self.warm = 0; self.panel = 0; self.hit = (0,0); self.picking = false
+  if w > 0 { ui::after_frame(fn() { ui::window_close_here(w) }) }
+  if self.request != "" { self.core.drop_point_request(self.request) }
+  self.context = None; self.account = ""; self.ws = ""; self.home = ""; self.request = ""
+  self.seen = (-1,-1,-1); self.turn = None; self.ids.clear(); self.parent = None; self.state.set(comma_app::point_ask_closed_ui)
+}
+
+pub fn PointAskHost::shutdown(self : PointAskHost) -> Unit {
+  self.shortcut = "off"
+  self.disable()
+  self.worker.close()
+}
+
+fn PointAskHost::disable(self : PointAskHost) -> Unit {
+  self.active = false
+  self.cancel()
+  if self.hotkey { hostapi::hotkey_clear(point_ask_hotkey); self.hotkey = false }
+}
+
+fn PointAskHost::fail(self : PointAskHost) -> Unit {
+  if self.request != "" { self.core.drop_point_request(self.request) }
+  self.request = ""; self.turn = None
+  self.state.set(comma_app::PointAskUiState::{ ..self.state.untracked(), awaiting: false, failed: true })
+}
+
+fn PointAskHost::submit(self : PointAskHost, text : String) -> Unit {
+  let st = self.state.untracked()
+  if st.awaiting || text.trim() == "" || self.panel <= 0 { return }
+  if !self.valid() || (self.locked)() { self.cancel(); return }
+  self.clear_overlay()
+  self.state.set(comma_app::PointAskUiState::{ ..st, question: text, awaiting: true, failed: false, answer: "", notice: None })
+  // The question in state is the single pending send. Only a validated pick can release it.
+  if self.picking { return }
+  match self.context { Some(sc) if sc.validate() => (); _ => { self.fail(); return } }
+  self.seen = (-1,-1,-1)
+  if !self.core.point_ready() && (st.failed || self.core.point_home_failed()) { (self.dispatch)(comma_core::CoreCmd::OpenHomeChat) }
+  self.sync_from_core()
+}
+
+pub fn PointAskHost::sync_from_core(self : PointAskHost) -> Unit {
+  if !self.enabled() {
+    if self.active || self.account != "" { self.disable() }
+  } else if !self.active {
+    self.active = true
+    self.hotkey = hostapi::hotkey_set(point_ask_hotkey, self.shortcut)
+  }
+  self.worker.drain(fn(ev) { self.accept(ev) })
+  if self.account == "" { return }
+  if !self.valid() || (self.revoked)() { self.cancel(); return }
+  let st = self.state.untracked()
+  if self.home == "" { self.home = self.core.point_home() }
+  if !st.awaiting || self.picking { return }
+  let c = self.core
+  let rev = (c.version_home(), c.version_chats(), c.version_quick_chat())
+  if self.seen == rev { return }
+  self.seen = rev
+  if (self.locked)() { self.cancel(); return }
+  let h = c.home_chat()
+  if c.point_home_failed() || h.status == "failed" || h.status == "idle" { self.fail(); return }
+  let cv = match h.chat { Some(chat) => chat; None => return }
+  if cv.error.is_some() && self.turn.is_none() { self.fail(); return }
+  let turn = match self.turn {
+    None => {
+      if !c.point_ready() { return }
+      let nonce = os_random_hex(16)
+      if nonce.length() != 32 { self.fail(); return }
+      let id = "point-ask-" + nonce
+      let sc = match self.context { Some(v) => v; None => { self.fail(); return } }
+      if !c.point_ask_bind(self.account, self.ws, self.home, id, st.question, sc, self.parent) { self.fail(); return }
+      self.request = id; self.turn = Some(comma_core::PointTurn::new(cv.rows))
+      (self.dispatch)(comma_core::CoreCmd::QuickChatSend(self.ws, id, st.question))
+      return
+    }
+    Some(t) => t
+  }
+  if self.request != "" {
+    match c.quick_chat_send_status(self.request) {
+      Some(comma_core::QuickChatSendStatus::QuickChatSent(ws, _, conv, id)) if ws == self.ws && conv == self.home => {
+        turn.current_turn_msg_id = id; self.ids.push(id); self.parent = Some(id)
+        c.drop_point_request(self.request); self.request = ""
+      }
+      Some(comma_core::QuickChatSendStatus::QuickChatSending(_, _)) => return
+      _ => { self.fail(); return }
+    }
+  }
+  let next = match turn.answer(cv.rows, self.ids) {
+    comma_core::PointAnswer::Waiting => comma_app::PointAskUiState::{ ..st, answer: "" }
+    comma_core::PointAnswer::Streaming(s) => comma_app::PointAskUiState::{ ..st, answer: s }
+    comma_core::PointAnswer::Answer(id, s) => { self.parent = Some(id); comma_app::PointAskUiState::{ ..st, awaiting: false, answer: s } }
+    comma_core::PointAnswer::Mixed => comma_app::PointAskUiState::{ ..st, awaiting: false, answer: "", notice: Some(true) }
+    comma_core::PointAnswer::Unknown => comma_app::PointAskUiState::{ ..st, awaiting: false, answer: "", notice: Some(false) }
+  }
+  if !next.awaiting { self.turn = None }
+  if next != st { self.state.set(next) }
+}

@@ -1,4 +1,3 @@
-import type { ChatDraftEntry } from "@comma/chat-contract";
 import type { ChatConversationRef } from "@comma/core/chat";
 import {
   createContext,
@@ -32,7 +31,7 @@ export interface RouterChatFloatingBridge {
     options?: { sourceId?: string | undefined }
   ) => void;
   sendPrompt: (text: string) => void;
-  setDraftText: (text: string, entry?: ChatDraftEntry) => void;
+  setDraftText: (text: string) => void;
   stagePrompt: (prompt: RecommendationComposerPrompt) => void;
   stagedPromptTexts: ReadonlySet<string>;
   workspaceId: string | undefined;
@@ -59,7 +58,7 @@ export interface RouterChatFloatingContextValue {
   toggleExpanded: () => void;
   sendPrompt: (text: string) => void;
   stagePrompt: (prompt: RecommendationComposerPrompt) => void;
-  setDraftText: (text: string, entry?: ChatDraftEntry) => void;
+  setDraftText: (text: string) => void;
   stagedPromptTexts: ReadonlySet<string>;
   openInCommaBrowser: (
     url: string,
@@ -85,7 +84,7 @@ export interface RouterChatFloatingActions {
   toggleExpanded: () => void;
   sendPrompt: (text: string) => void;
   stagePrompt: (prompt: RecommendationComposerPrompt) => void;
-  setDraftText: (text: string, entry?: ChatDraftEntry) => void;
+  setDraftText: (text: string) => void;
   openInCommaBrowser: (
     url: string,
     options?: { sourceId?: string | undefined }
@@ -112,7 +111,7 @@ export interface RouterChatFloatingBridgeMeta {
 type PendingRouterAction =
   | { kind: "sendPrompt"; text: string }
   | { kind: "stagePrompt"; prompt: RecommendationComposerPrompt }
-  | { kind: "setDraftText"; text: string; entry?: ChatDraftEntry | undefined }
+  | { kind: "setDraftText"; text: string }
   | {
       kind: "openInCommaBrowser";
       url: string;
@@ -240,7 +239,7 @@ export function RouterChatFloatingProvider({
       } else if (action.kind === "stagePrompt") {
         bridge.stagePrompt(action.prompt);
       } else if (action.kind === "setDraftText") {
-        bridge.setDraftText(action.text, action.entry);
+        bridge.setDraftText(action.text);
       } else if (action.kind === "openInCommaBrowser") {
         if (bridge.conversationTarget) {
           bridge.openInCommaBrowser(action.url, action.options);
@@ -360,14 +359,14 @@ export function RouterChatFloatingProvider({
   );
 
   const setDraftText = useCallback(
-    (text: string, entry?: ChatDraftEntry) => {
+    (text: string) => {
       setSessionMounted(true);
       setIsOpen(true);
       setFocusRequest((count) => count + 1);
       if (bridgeRef.current) {
-        bridgeRef.current.setDraftText(text, entry);
+        bridgeRef.current.setDraftText(text);
       } else {
-        pendingActionsRef.current.push({ entry, kind: "setDraftText", text });
+        pendingActionsRef.current.push({ kind: "setDraftText", text });
       }
     },
     [setIsOpen]

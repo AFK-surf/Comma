@@ -36,6 +36,7 @@
     "native/macos/NotificationAuthorization/index.ts",
     "native/macos/CableScanner/index.ts",
     "native/macos/FileApplications/index.ts",
+    "native/macos/ScreenPointer/index.ts",
     "native/macos/FontFamilies/index.ts",
     "native/macos/KeychainPassword/index.ts",
     "native/macos/SleepGuard/index.ts"

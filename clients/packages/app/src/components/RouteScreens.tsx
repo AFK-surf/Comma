@@ -48,7 +48,6 @@ import {
   isStillfailChatLink,
   parseSystemFileLink,
 } from "./links/useLinkPreview";
-import type { ChatDraftEntry } from "@comma/chat-contract";
 import {
   ConversationView,
   type ComposerDraftRequest,
@@ -97,7 +96,6 @@ export const HomeRoute = memo(function HomeRoute({
   onConnectApps,
   onRequestedDraftTaken,
   requestedDraft,
-  requestedDraftEntry,
   surfaceActive = true,
   workspaceId,
 }: {
@@ -106,8 +104,6 @@ export const HomeRoute = memo(function HomeRoute({
   onRequestedDraftTaken?: (() => void) | undefined;
   /** Text another page hands to the composer, such as a skill's "Try in Chat". */
   requestedDraft?: string | undefined;
-  /** Where `requestedDraft` was written when not in this app (a Raycast link). */
-  requestedDraftEntry?: ChatDraftEntry | undefined;
   surfaceActive?: boolean;
   workspaceId?: string | undefined;
 } = {}) {
@@ -128,8 +124,6 @@ export const HomeRoute = memo(function HomeRoute({
       ? rememberedTarget
       : undefined;
   const [pendingDraft, setPendingDraft] = useState("");
-  // Where the words waiting for the conversation were written when not here: kept until they are applied or emptied.
-  const [pendingDraftEntry, setPendingDraftEntry] = useState<ChatDraftEntry>();
   const [pendingError, setPendingError] = useState<string | undefined>();
   const [pendingSend, setPendingSend] = useState(false);
   const workspaceBusy = chat.state.status === "provisioning" || workspaceUndetermined;
@@ -157,9 +151,6 @@ export const HomeRoute = memo(function HomeRoute({
     setPendingSend(true);
     setPendingError(undefined);
     setPendingDraft("");
-    // The words leave Home with their source: the next words written here have none.
-    const draftEntry = pendingDraftEntry;
-    setPendingDraftEntry(undefined);
     const attempt = registry.beginAttempt();
     let sendAccepted = false;
     let observableSend = false;
@@ -197,9 +188,6 @@ export const HomeRoute = memo(function HomeRoute({
         );
         try {
           boundary = "dispatch";
-          // Words a Raycast link handed over go through the conversation's draft, which carries their source to
-          // the send.
-          if (draftEntry) await lease.channel.setDraft(text, draftEntry);
           const send = lease.channel.send(text);
           const admission = acceptedSendPromise(send);
           boundary = admission ? "runtime" : "server";
@@ -224,7 +212,6 @@ export const HomeRoute = memo(function HomeRoute({
         finishAnalytics("failed", boundary, error);
       if (attempt.isCurrent() && !sendAccepted && !isStaleChatSessionError(error)) {
         setPendingDraft(text);
-        setPendingDraftEntry(draftEntry);
         setPendingError(
           error instanceof Error && error.message === noWorkspaceMessage
             ? noWorkspaceMessage
@@ -246,14 +233,12 @@ export const HomeRoute = memo(function HomeRoute({
     (value: string) => sendPendingDraftRef.current(value),
     []
   );
-  const handleDraftChange = useCallback((draft: string, entry?: ChatDraftEntry) => {
+  const handleDraftChange = useCallback((draft: string) => {
     setPendingError(undefined);
     setPendingDraft(draft);
-    setPendingDraftEntry((before) => (draft.trim() ? (entry ?? before) : undefined));
   }, []);
   const handlePendingDraftApplied = useCallback(() => {
     setPendingDraft("");
-    setPendingDraftEntry(undefined);
   }, []);
   const handlePendingErrorClear = useCallback(() => setPendingError(undefined), []);
 
@@ -295,10 +280,8 @@ export const HomeRoute = memo(function HomeRoute({
       onRetry={chat.retry}
       onSend={handleSend}
       pendingDraft={pendingDraft}
-      pendingDraftEntry={pendingDraftEntry}
       pendingError={pendingError}
       requestedDraft={requestedDraft}
-      requestedDraftEntry={requestedDraftEntry}
       surfaceActive={surfaceActive}
       workspaceState={chat.state}
     />
@@ -407,10 +390,8 @@ function HomeConversation({
   onRetry,
   onSend,
   pendingDraft,
-  pendingDraftEntry,
   pendingError,
   requestedDraft,
-  requestedDraftEntry,
   surfaceActive,
   workspaceState,
 }: {
@@ -420,17 +401,15 @@ function HomeConversation({
     | { conversationId: string; groupId: string; workspaceId: string }
     | undefined;
   onConnectApps?: (() => void) | undefined;
-  onDraftChange: (draft: string, entry?: ChatDraftEntry) => void;
+  onDraftChange: (draft: string) => void;
   onPendingDraftApplied: () => void;
   onPendingErrorClear: () => void;
   onRequestedDraftTaken?: (() => void) | undefined;
   onRetry: () => unknown;
   onSend: (draft: string) => unknown;
   pendingDraft: string;
-  pendingDraftEntry?: ChatDraftEntry | undefined;
   pendingError: string | undefined;
   requestedDraft?: string | undefined;
-  requestedDraftEntry?: ChatDraftEntry | undefined;
   surfaceActive: boolean;
   workspaceState: WorkspaceChatState;
 }) {
@@ -487,12 +466,9 @@ function HomeConversation({
     useState<ComposerDraftRequest>();
   useEffect(() => {
     if (!requestedDraft) return;
-    setComposerDraftRequest({
-      text: requestedDraft,
-      ...(requestedDraftEntry ? { entry: requestedDraftEntry } : {}),
-    });
+    setComposerDraftRequest({ text: requestedDraft });
     onRequestedDraftTaken?.();
-  }, [onRequestedDraftTaken, requestedDraft, requestedDraftEntry]);
+  }, [onRequestedDraftTaken, requestedDraft]);
 
   useLayoutEffect(() => {
     if (!workspaceId || !groupId || !conversationId) return;
@@ -632,10 +608,7 @@ function HomeConversation({
     ) {
       return;
     }
-    // An ordinary draft is set as it always was, with the text alone.
-    if (pendingDraftEntry)
-      conversation.channel.setDraft(pendingDraft, pendingDraftEntry);
-    else conversation.channel.setDraft(pendingDraft);
+    conversation.channel.setDraft(pendingDraft);
     onPendingDraftApplied();
   }, [
     conversation.channel,
@@ -643,7 +616,6 @@ function HomeConversation({
     conversationTarget,
     onPendingDraftApplied,
     pendingDraft,
-    pendingDraftEntry,
   ]);
 
   // Everything handed down besides `state` keeps its identity while the
@@ -683,9 +655,9 @@ function HomeConversation({
               onPendingErrorClear();
               return send(text, options);
             },
-            setDraft: (draft, entry) => {
+            setDraft: (draft) => {
               onPendingErrorClear();
-              return entry ? setDraft(draft, entry) : setDraft(draft);
+              return setDraft(draft);
             },
           }
         : {

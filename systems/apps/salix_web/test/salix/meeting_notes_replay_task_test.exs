@@ -193,18 +193,8 @@ defmodule Mix.Tasks.Salix.MeetingNotes.ReplayTest do
     settle_refute_receive({:replay_provider_call, _kind})
   end
 
-  defp start_provider!(plug, name) do
-    start_supervised!(
-      {Bandit,
-       plug: plug,
-       port: 0,
-       startup_log: false,
-       thousand_island_options: [num_acceptors: 2, supervisor_options: [name: name]]}
-    )
-
-    {:ok, {_address, port}} = ThousandIsland.listener_info(name)
-    port
-  end
+  defp start_provider!(plug, _name),
+    do: SalixIM.TestSupport.BanditServer.start_plug!(plug)
 
   defp write_config!(port) do
     path =

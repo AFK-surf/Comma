@@ -1,6 +1,4 @@
 defmodule BridgeForTeamsWeb.DashboardAPISettingsTest do
-  require SystemsRuntime.Proc
-
   @moduledoc """
   The Settings API behind the React Settings pages (General, AI models,
   Single sign-on, Integrations): reads, every write and its audit, write-only
@@ -168,6 +166,63 @@ defmodule BridgeForTeamsWeb.DashboardAPISettingsTest do
   describe "AI models" do
     @opus %{"kind" => "catalog", "model" => "claude-opus-5-5", "allow_paid" => false}
     @haiku %{"kind" => "catalog", "model" => "claude-haiku-5-5", "allow_paid" => false}
+
+    test "offers newly listed subscription models as plain choices and omits old catalog models",
+         %{conn: conn, org: org} do
+      alias SalixAgent.SubscriptionStore, as: Store
+
+      tenant = org.salix_tenant_id
+      id = "gpt-7-preview"
+      [plan] = serve_models!(org, ["codex"])
+
+      assert {:ok, _} =
+               Store.update(
+                 tenant,
+                 Map.merge(plan, %{
+                   "models" => [id],
+                   "model_info" => %{id => %{"name" => "GPT-7 Preview", "efforts" => ["high"]}}
+                 }),
+                 plan["version"]
+               )
+
+      assert {:ok, _} =
+               SalixAgent.AccountPool.create(tenant, %{
+                 "credential_kind" => "provider_api_key",
+                 "source" => "custom",
+                 "base_url" => "https://api.example.test/v1",
+                 "protocol" => "chat_completions",
+                 "models" => ["gpt-4o"]
+               })
+
+      assert {:ok, %{"gpt-4o" => %{"in_catalog" => true}}} = BridgeForTeams.Models.servable(org)
+
+      data = conn |> get(settings_path(org, "models")) |> json_response(200) |> data()
+      choice = %{"kind" => "catalog", "model" => id, "allow_paid" => false}
+
+      assert [
+               %{
+                 "key" => "catalog:gpt-7-preview",
+                 "choice" => ^choice,
+                 "label" => "GPT-7 Preview",
+                 "vendor" => "openai",
+                 "served_by" => "subscription"
+               }
+             ] = Enum.filter(data["catalog"], &(&1["choice"]["model"] == id))
+
+      refute Enum.any?(data["catalog"], &(&1["choice"]["model"] == "gpt-4o"))
+      assert Enum.any?(data["default_options"]["task"], &(&1["choice"] == choice))
+
+      saved =
+        conn
+        |> put(settings_path(org, "models"), %{
+          "allowed_models" => [choice],
+          "default_task_model" => choice
+        })
+        |> json_response(200)
+        |> data()
+
+      assert saved["default_task_model"]["choice"] == choice
+    end
 
     test "saves the allowed models and defaults as model choices", %{
       conn: conn,
@@ -1083,37 +1138,6 @@ defmodule BridgeForTeamsWeb.DashboardAPISettingsTest do
     end)
 
     number
-  end
-
-  defp query_count(conn, path) do
-    test_pid = SystemsRuntime.Proc.self()
-    handler = "settings-query-count-#{SystemsRuntime.Proc.unique_integer([:positive])}"
-
-    :ok =
-      SystemsRuntime.Telemetry.attach(
-        handler,
-        [:bridge_for_teams, :repo, :query],
-        fn _event, _measurements, _metadata, _config ->
-          if SystemsRuntime.Proc.self() == test_pid,
-            do: SystemsRuntime.Proc.send(test_pid, :repo_query)
-        end,
-        nil
-      )
-
-    try do
-      conn |> get(path) |> json_response(200)
-      count_messages(0)
-    after
-      SystemsRuntime.Telemetry.detach(handler)
-    end
-  end
-
-  defp count_messages(count) do
-    SystemsRuntime.Proc.receive do
-      :repo_query -> count_messages(count + 1)
-    after
-      0 -> count
-    end
   end
 
   # Load the SPA page the way a browser does: it stores the CSRF secret in the

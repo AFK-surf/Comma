@@ -18,7 +18,7 @@ import "view"
 /// One piece a popper throws (RoutinesCleared.tsx `ConfettiPiece`): paper (0), a dot (1) or a ribbon (2), its colour,
 /// its popper's side (-1 the left edge, 1 the right), when it leaves (ms after the burst starts) and how long it flies,
 /// how far and how steeply it is thrown, how fast it falls once spent, its sway, its spin and its flip.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct ConfettiPiece {
   kind : Int
   tone : Int

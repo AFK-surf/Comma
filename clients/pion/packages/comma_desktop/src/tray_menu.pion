@@ -532,6 +532,8 @@ pub fn TrayMenuHost::sync(
     return
   }
   let prev = signals::untracked(fn() { self.extras_sig.get() })
+  // Open menus freeze their rows. Dismiss the old action on revocation.
+  if prev.point_to_ask_enabled && !base_extras.point_to_ask_enabled { self.hide(now_ms); return }
   let raw_display_ms = if base_extras.now_ms > 0L { base_extras.now_ms } else { now_ms }
   let display_now_ms = if prev.now_ms > 0L && raw_display_ms >= prev.now_ms && raw_display_ms - prev.now_ms < 15_000L {
     prev.now_ms

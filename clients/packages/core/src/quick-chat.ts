@@ -11,7 +11,8 @@
 //
 // Bounds: at most one Home request, then at most two message requests. A 5xx, timeout or network failure retries once after
 // one second. Each request has the API's 30-second deadline. No Task read follows an accepted message.
-import { lazySchema, type ChatTarget } from "@comma/chat-contract";
+import { lazySchema, screenContextSchema, type ChatTarget } from "@comma/chat-contract";
+import type { QuickChatSendExtra } from "./chat/api.ts";
 import { CoreError, Priority } from "@comma/core-kernel";
 import { Duration, Effect, Schedule } from "effect";
 import { z } from "zod";
@@ -27,6 +28,25 @@ import type {
 import type { Ctx } from "./ctx.ts";
 import type { Tasks } from "./tasks.ts";
 import type { Workspaces } from "./workspaces.ts";
+
+const selectionFiles = lazySchema(() =>
+  z
+    .array(
+      z
+        .object({
+          localFileRef: z.string().min(1),
+          displayName: z.string(),
+          mediaType: z.literal("image/png"),
+          size: z
+            .number()
+            .int()
+            .positive()
+            .max(4 * 1024 * 1024),
+        })
+        .strict()
+    )
+    .length(1)
+);
 
 const dictationTicketSchema = lazySchema(() =>
   z
@@ -70,12 +90,35 @@ export class QuickChat {
     ctx.kernel.calls({
       "quickChat.sendMessage": {
         doing: true,
-        run: (p) =>
-          this.#send(
+        run: (p) => {
+          const { screen_context, local_files, reply_to_message_id } = (p ??
+            {}) as Record<string, unknown>;
+          if (
+            !screen_context &&
+            (local_files !== undefined || reply_to_message_id !== undefined)
+          )
+            throw CoreError.invalid("A selection is required");
+          const extra =
+            screen_context === undefined
+              ? undefined
+              : {
+                  screenContext: screenContextSchema.parse(screen_context),
+                  ...(local_files !== undefined
+                    ? {
+                        localFiles: selectionFiles.parse(local_files),
+                      }
+                    : {}),
+                  ...(reply_to_message_id !== undefined
+                    ? { replyToMessageId: string(p, "reply_to_message_id") }
+                    : {}),
+                };
+          return this.#send(
             string(p, "client_request_id"),
             string(p, "text"),
-            optionalString(p, "workspace")
-          ),
+            optionalString(p, "workspace"),
+            extra
+          );
+        },
       },
       "quickChat.prepareMessage": {
         run: (p) => {
@@ -126,7 +169,8 @@ export class QuickChat {
   #send(
     request: string,
     text: string,
-    wanted: string | undefined
+    wanted: string | undefined,
+    extra?: QuickChatSendExtra
   ): Effect.Effect<QuickChatMessage, CoreError> {
     const ctx = this.#ctx;
     return Effect.gen({ self: this }, function* () {
@@ -158,7 +202,7 @@ export class QuickChat {
         )).id,
       };
       const messageId = yield* chat
-        .sendRequest(account, home, text, request, "quick_chat")
+        .sendRequest(account, home, text, request, "quick_chat", extra)
         .pipe(
           Effect.retry({
             schedule: Schedule.spaced(Duration.seconds(1)),

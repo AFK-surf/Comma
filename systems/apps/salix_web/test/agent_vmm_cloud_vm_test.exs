@@ -7,7 +7,6 @@ defmodule SalixWeb.AgentVMMCloudVMTest do
   alias SalixStore.{AgentVMM, Repo}
   alias SalixStore.Compute, as: GroupCompute
   alias SalixWeb.GroupStationLifecycle, as: RuntimeLifecycle
-  alias SalixWeb.ComputeProviders.Cloudflare
 
   # The Host's container, as SalixEnv.ComputeProviders.AgentVMM drives it.
   defmodule FakeVMM do
@@ -161,9 +160,9 @@ defmodule SalixWeb.AgentVMMCloudVMTest do
     refute_received {:vmm, _, _}
 
     # Work for the VM wakes it; callers retry while it starts.
-    assert {:error, :runtime_waking} = Cloudflare.begin_operation(ctx.group, "exec")
+    assert {:error, :runtime_waking} = RuntimeLifecycle.begin_operation(ctx.group, "exec")
     assert {:error, :runtime_waking} = RuntimeLifecycle.wake(ctx.group)
-    assert {:error, {:vm_waking, _}} = Cloudflare.wake_if_archived(ctx.group)
+    assert {:error, {:vm_waking, _}} = RuntimeLifecycle.wake_if_archived(ctx.group)
     assert is_integer(record(ctx)["wake_requested_at"])
 
     assert {:ok, %{outcome: :group_reconciled}} = reconcile(ctx, idle_archive_ms: 3_600_000)
@@ -178,9 +177,37 @@ defmodule SalixWeb.AgentVMMCloudVMTest do
     assert is_number(wake_seconds) and wake_seconds >= 0
 
     # Ready again, operations are admitted and counted toward its activity.
-    assert {:ok, operation} = Cloudflare.begin_operation(ctx.group, "exec")
+    assert {:ok, operation} = RuntimeLifecycle.begin_operation(ctx.group, "exec")
     assert record(ctx)["active_operation_count"] == 1
-    assert :ok = Cloudflare.finish_operation(ctx.group, operation, "succeeded", %{})
+    assert :ok = RuntimeLifecycle.finish_operation(ctx.group, operation, "succeeded", %{})
+  end
+
+  test "wake_if_archived on a ready Agent VMM Host returns vm_waking when connected and :no_environment when disconnected",
+       ctx do
+    assert {:ok, %{outcome: :group_reconciled}} = reconcile(ctx, idle_archive_ms: 3_600_000)
+
+    assert %{"status" => "ready", "env_id" => env_id, "device_id" => device_id} =
+             rec = record(ctx)
+
+    assert :no_environment = RuntimeLifecycle.wake_if_archived(ctx.group)
+
+    {:ok, _transport_id, _env} =
+      SalixEnv.Registry.connect(
+        "test-node",
+        %{
+          "tenant_id" => ctx.tenant,
+          "group_id" => ctx.group,
+          "device_id" => device_id,
+          "connector_id" => "cloud-vm-connector",
+          "name" => "Cloud Workspace",
+          "provider" => "agent_vmm",
+          "provider_resource_name" => rec["provider_resource_name"]
+        },
+        transport_id: "vmm-ready-wake-#{SystemsRuntime.Proc.unique_integer([:positive])}"
+      )
+
+    assert {:error, {:vm_waking, %{"retry_after_ms" => 1_000, "env_id" => ^env_id}}} =
+             RuntimeLifecycle.wake_if_archived(ctx.group)
   end
 
   test "a busy or unreachable station keeps its VM ready", ctx do
@@ -296,7 +323,7 @@ defmodule SalixWeb.AgentVMMCloudVMTest do
     # The station was given a Task Message (SalixWeb.StationTasks) long after
     # the VM became ready.
     device = SalixStore.RuntimeIds.cloud_vm_device_id(ctx.group)
-    assert :ok = Cloudflare.mark_station_activity(ctx.group, device)
+    assert :ok = RuntimeLifecycle.mark_station_activity(ctx.group, device)
     assert %{"last_station_activity_at" => activity} = record(ctx)
     assert activity >= ready_at
 
@@ -326,9 +353,6 @@ defmodule SalixWeb.AgentVMMCloudVMTest do
     assert_received {:vm_telemetry, [:salix, :vm, :fleet, :records], %{count: 0},
                      %{provider: "agent_vmm", state: "ready"}}
 
-    assert_received {:vm_telemetry, [:salix, :vm, :fleet, :records], %{count: 0},
-                     %{provider: "cloudflare", state: "creating"}}
-
     assert_received {:vm_telemetry, [:salix, :vm, :fleet, :oldest_age], %{age_seconds: age},
                      %{provider: "agent_vmm", state: "creating"}}
 
@@ -338,9 +362,6 @@ defmodule SalixWeb.AgentVMMCloudVMTest do
       assert_received {:vm_telemetry, [:salix, :vm, :fleet, :oldest_age], %{age_seconds: 0},
                        %{provider: "agent_vmm", state: ^state}}
     end
-
-    assert_received {:vm_telemetry, [:salix, :vm, :fleet, :oldest_age], %{age_seconds: 0},
-                     %{provider: "cloudflare", state: "creating"}}
 
     flush_vm_telemetry()
 

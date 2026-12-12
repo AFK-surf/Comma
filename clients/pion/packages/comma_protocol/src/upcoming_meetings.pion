@@ -5,7 +5,7 @@ import "json"
 
 ///|
 /// One calendar meeting returned by `GET /v1/comma/groups/:group_id/upcoming-meetings`.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct UpcomingMeeting {
   pub id : String
   pub occurrence_key : String
@@ -27,7 +27,7 @@ pub struct UpcomingMeeting {
 
 ///|
 /// Wire payload of `GET /v1/comma/groups/:group_id/upcoming-meetings`.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct UpcomingMeetingsPayload {
   pub calendar_connected : Bool
   pub meetings : Array[UpcomingMeeting]

@@ -11,7 +11,7 @@
 ///|
 /// A channel as Settings › Channels shows it: not read yet, not set up on the server, off, waiting for the person (a
 /// code, a sign-in), something for them to do (a failure, a connection that no longer works), or linked.
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum ChannelState {
   ChannelLoading
   ChannelUnavailable
@@ -24,7 +24,7 @@ pub enum ChannelState {
 ///|
 /// A Signal chat connected: its binding, name ("" none), a group's or a person's, when it was (Unix ms, 0 unknown), and
 /// the Signal number it talks with.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct SignalChat {
   pub id : String
   pub name : String
@@ -38,7 +38,7 @@ pub struct SignalChat {
 /// send while it waits (Signal: a new code's whole message), the page it opens (LINE's chat, Telegram's bot, what
 /// WeChat's QR code holds), and a line of detail (iMessage's line, LINE's account id, Telegram's bot, Linear's
 /// completion policy, WeChat's login status, Signal's number).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct ChannelRow {
   pub id : String
   pub state : ChannelState
@@ -101,7 +101,7 @@ pub fn channel_row_new(id : String) -> ChannelRow {
 
 ///|
 /// An Inbound API key: id, name, prefix, on, where a service posts with it, and Unix-ms timestamps (0 when absent).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct InboundKey {
   pub id : String
   pub name : String
@@ -115,7 +115,7 @@ pub struct InboundKey {
 
 ///|
 /// A key just made: its secret shown once.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct CreatedKey {
   pub id : String
   pub name : String
@@ -125,7 +125,7 @@ pub struct CreatedKey {
 
 ///|
 /// An organization's MCP server definition (Plugins' MCPs tab): bound to this workspace's Group or not.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct McpDefinition {
   pub id : String
   pub name : String
@@ -137,7 +137,7 @@ pub struct McpDefinition {
 
 ///|
 /// The channels, the Inbound API's keys and the MCP definitions as the core read them.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct ChannelsFeed {
   pub workspace : String
   pub channels : Array[ChannelRow]
@@ -157,7 +157,7 @@ pub let channels_none : ChannelsFeed = ChannelsFeed::{ workspace: "", channels: 
 
 ///|
 /// A Task's or a document's public link.
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum LinkState {
   LinkReading
   LinkNone
@@ -168,7 +168,7 @@ pub enum LinkState {
 
 ///|
 /// A link by its key: the task (`task`) or a document of it (`task` + `file`).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct ShareRow {
   pub task : String
   pub file : String
@@ -180,7 +180,7 @@ pub struct ShareRow {
 /// Workspace / Task always-on sandbox: target task, active lease task ids, on until (ISO), eligible to renew,
 /// optional seat quota `(limit, occupied)` (None absent vs Some((0, 0))), optional member credit cap & remaining
 /// credits, busy state, and renew_seq (incremented on each successful SetKeepalive so dialogs close only on success).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct Keepalive {
   pub task : String
   pub task_ids : Array[String]
@@ -199,7 +199,7 @@ pub struct Keepalive {
 /// server names it (`binding_status`; "" none: `team_binding_state`), whether it is still pending, their monthly cap
 /// (and whether it is their own, not the organization's default) and usage, when they joined (ISO 8601, "" unknown),
 /// and their avatar's media key ("" none: `MoreCmd::LoadMedia`).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct TeamMemberRow {
   pub id : String
   pub name : String
@@ -249,7 +249,7 @@ pub let team_member_page_size : Int = 20
 ///|
 /// The Team Workspace's directory, governance, and usage as read: name, slug, the person's role, whether they may
 /// manage it, its members and seats, team pool & personal usage, changes under way, slug check, and newly created org.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct TeamFeed {
   pub workspace : String
   pub name : String
@@ -351,7 +351,7 @@ pub let team_none : TeamFeed = TeamFeed::{
 ///|
 /// A System File (the workspace's Group's own files): a path under one of `system_file_roots`, a skill's under
 /// `system_skills_dir`, or `system_instructions_path` (system-files.ts:5-:9).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct SystemFileRow {
   pub path : String
   pub size : Int64
@@ -363,7 +363,7 @@ pub struct SystemFileRow {
 /// changed since (`conflict`); a write or delete under way. `loading` while they are read, `load_failed` why they could
 /// not be ("" they were: then `files` is all there is); `read_failed` why the open file could not be read; `existed`:
 /// the file asked to be made was already there, and is the one open.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct SystemFilesFeed {
   pub files : Array[SystemFileRow]
   pub open : Option[(String, String, String)]
@@ -463,7 +463,7 @@ pub fn system_file_writable(path : String) -> Bool {
 
 ///|
 /// A skill the composer's `/` offers.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct SkillRow {
   pub id : String
   pub name : String
@@ -473,7 +473,7 @@ pub struct SkillRow {
 ///|
 /// How the workspace's skills stand on Plugins' Skills tab (useWorkspaceSkills.ts `useWorkspaceSkillsState`, skills.ts
 /// `#value`): read (or kept from a read before), being read with none kept, or a read that failed with none kept.
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum SkillsStatus {
   SkillsLoading
   SkillsFailed
@@ -483,7 +483,7 @@ pub enum SkillsStatus {
 ///|
 /// A skill as the Skills tab lists it: every skill of the workspace (those activated on each message too), its source
 /// family (`custom`, `imported`, `system`: PluginsRoute.tsx:391) its category.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct SkillCatalogRow {
   pub id : String
   pub name : String
@@ -493,7 +493,7 @@ pub struct SkillCatalogRow {
 
 ///|
 /// The file a skill page shows, as it is read.
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum SkillFileState {
   SkillFileLoading
   SkillFileShown(String)
@@ -503,7 +503,7 @@ pub enum SkillFileState {
 ///|
 /// The skill page open (SkillDetailPage.tsx): its SKILL.md being read, failed or read (`content`, and its `files`, SKILL.md
 /// first), and the file shown.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct SkillPageFeed {
   pub skill : String
   pub status : SkillsStatus
@@ -516,7 +516,7 @@ pub struct SkillPageFeed {
 ///|
 /// A row of a skill's file tree (SkillFileBrowser.tsx `buildSkillFileTree`): a file (its path) or a folder, its name and
 /// how deep it is; the entry file first, then files, then folders, each by name.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct SkillTreeRow {
   pub path : String
   pub name : String
@@ -767,13 +767,13 @@ pub fn skills_listed(skills : Array[SkillCatalogRow], chosen : String, query : S
 
 ///|
 /// What the composer's `@` offers: a Task or a hosted Drive file.
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum MentionKind {
   MentionTask
   MentionFile
 }
 
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct MentionRow {
   pub kind : MentionKind
   pub id : String
@@ -784,7 +784,7 @@ pub struct MentionRow {
 ///|
 /// The open Task's search: its query, the matching messages, the one shown (-1 none), and searching | ready | invalid |
 /// error.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct SearchFeed {
   pub thread : String
   pub query : String
@@ -795,7 +795,7 @@ pub struct SearchFeed {
 
 ///|
 /// A file's bytes the chat asked for (an image, a video, audio): asked, here (bytes, media type), refused.
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum MediaState {
   MediaAsked
   MediaHere(Bytes, String)
@@ -805,7 +805,7 @@ pub enum MediaState {
 ///|
 /// A part of a file read for a player that streams it (`MoreCmd::ReadMediaSpan`): its bytes and the file's whole size
 /// (no bytes past its end), or why it could not be read.
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum SpanRead {
   SpanHere(Bytes, Int64)
   SpanRefused(String)
@@ -879,7 +879,7 @@ pub fn chat_file_plays_inline(f : ChatFile) -> Bool {
 /// A file a message of the open thread carries: the message, its index (-1 for workspace/local files parsed from
 /// user message text), name, media type, presentation kind (`image | video | audio | file`), optional workspace/local
 /// path, byte size (0 when unknown), and whether it is a local path on the sender's machine.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct ChatFile {
   pub message : String
   pub index : Int
@@ -896,7 +896,7 @@ pub struct ChatFile {
 
 ///|
 /// A reply relationship between two messages in the active chat thread (matching React `messageRelationships.ts`).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct ReplyLink {
   pub message : String
   pub reply_to : String
@@ -909,7 +909,7 @@ pub struct ReplyLink {
 /// own runtime), `member` (another person in a Task together) or `self` (the account's own); `actor` the agent's or the
 /// person's id; `participant` its participant ("" none said); `name` a guest's own name ("" none); `platform` whether it
 /// came from a chat platform; `root` its thread's root (messageRelationships.ts `messageThreadRoots`).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct ChatSender {
   pub message : String
   pub role : String
@@ -1012,7 +1012,7 @@ pub fn AppModel::send_failed(self : AppModel, id : String) -> Option[String] {
 ///|
 /// A Task a message can be sent to (Send to collaboration): group, task, workspace, title, the people in it (names),
 /// how many.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct CollabTarget {
   pub group : String
   pub task : String
@@ -1024,7 +1024,7 @@ pub struct CollabTarget {
 
 ///|
 /// A Task together's person: id, name, email, invited and not yet in.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct CollabMember {
   pub id : String
   pub name : String
@@ -1035,7 +1035,7 @@ pub struct CollabMember {
 ///|
 /// An IM guest claim's preview as the server reads it: the provider (Telegram, iMessage), the account's hint, and
 /// whether the workspace already has another account of that provider.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct ClaimPreview {
   pub provider : String
   pub peer : String
@@ -1046,7 +1046,7 @@ pub struct ClaimPreview {
 /// Where an IM guest claim's page is (ImClaimRoute.tsx's phases): its link being checked; no longer valid; Comma not
 /// reached (or this client cannot check claims); its preview; connecting; connected (or it already was); failed (the
 /// message's key: `im_claim_busy_error`, `im_claim_forbidden_error`, `im_claim_failed_error`).
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum ClaimState {
   ClaimLoading
   ClaimInvalid
@@ -1081,7 +1081,7 @@ pub fn AppModel::app_channel(self : AppModel) -> String {
 
 ///|
 /// A pending Team Workspace invitation for the signed-in account.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct TeamInvitationRow {
   pub binding_id : String
   pub binding_version : Int64
@@ -1095,7 +1095,7 @@ pub struct TeamInvitationRow {
 ///|
 /// A meeting recording waiting to upload, failed to upload, or with a post-upload archive outcome
 /// (`archive`: "" for upload/submission errors, else "missing" | "pending" | "error").
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct MeetingPendingSync {
   pub id : String
   pub title : String
@@ -1115,7 +1115,7 @@ pub struct MeetingPendingSync {
 
 ///|
 /// What the core read, each value whole.
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum MoreFeed {
   Channels(ChannelsFeed)
   Share(ShareRow)
@@ -1211,6 +1211,8 @@ pub enum MoreFeed {
   TaskMeta(Array[TaskMeta])
   // Each followed running Task's Worker's latest step, in words, by Task (TaskSteps, taskSteps.tsx).
   TaskSteps(Array[(String, String)])
+  // Task ids whose bound Worker is actively working now (`task_participant_statuses`: `bound_worker` active).
+  ActiveWorkers(Array[String])
   // The Task list's read: loading, failed, its next page failed.
   TasksLoad(TasksLoad)
   // The open Task's details beyond its listed self (None: no Task open).
@@ -1225,7 +1227,7 @@ pub enum MoreFeed {
 /// Where a Task runs and its model, as its details name them (core `TaskRunInfo`, chat-contract ChatTaskRun): its place
 /// (`salix`, `cloud_vm`, `station` with its device and name, `sandbox` with its state and repository), its model
 /// (`platform`, `catalog` by name, `runtime` by provider and name; "" none said) and the model's maker ("" not said).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct TaskRunView {
   pub place : String
   pub device_id : String
@@ -1241,7 +1243,7 @@ pub struct TaskRunView {
 ///|
 /// A Worker session of a Task several work on (WorkerSessionsRoster.tsx): its label, model and runtime ("" not said),
 /// whether it is the primary one, its state and what it does now.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct TaskWorkerRow {
   pub label : String
   pub model : String
@@ -1254,7 +1256,7 @@ pub struct TaskWorkerRow {
 ///|
 /// A group of a Task's Activity (TaskActivitySection.tsx): what it followed (`brief`, `follow_up` with its first
 /// line, "" none) and when (ms, 0 not said), and its milestones' titles with when each was reached.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct TaskActivityRow {
   pub request : String
   pub text : String
@@ -1269,7 +1271,7 @@ pub struct TaskActivityRow {
 /// said); its Worker sessions; a run switch under way, its last refusal's reason (`device_offline`, … `failed`; "" none)
 /// and the server's words, how many switches were taken; the `task_run_blocked` message that stands (its id and why);
 /// its Activity; its files and how their read went ("" not read, `ready`, `indexing`, `error`).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct TaskDetail {
   pub id : String
   pub status : String
@@ -1294,7 +1296,7 @@ pub struct TaskDetail {
 ///|
 /// What a Task runs on next (ChatTaskRunChoice): its place (`salix`, `cloud_vm`, `station` with its device, `sandbox`)
 /// and its model (`model_kind` "" the place's default, `catalog` a catalog model's id, `runtime` a provider's model).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct TaskRunPick {
   pub place : String
   pub device_id : String
@@ -1305,7 +1307,7 @@ pub struct TaskRunPick {
 
 ///|
 /// A connected still.fail station row inside an installed plugin's detail page (`PluginStations.tsx`).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct PluginStationRow {
   pub id : String
   pub workspace : String
@@ -1318,7 +1320,7 @@ pub struct PluginStationRow {
 
 ///|
 /// A toggleable MCP tool group row inside an installed plugin's detail page (`PluginToolGroups.tsx`).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct PluginToolGroupRow {
   pub id : String
   pub name : String
@@ -1328,7 +1330,7 @@ pub struct PluginToolGroupRow {
 
 ///|
 /// One connected account inside a multi-account personal connection source (`PluginSourceAccount`).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct PluginSourceAccountRow {
   pub id : String
   pub label : String
@@ -1337,7 +1339,7 @@ pub struct PluginSourceAccountRow {
 
 ///|
 /// A personal connection source row inside an installed plugin's detail page (`PluginPersonalSources.tsx`).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct PluginSourceRow {
   pub connection_id : String
   pub binding_id : String
@@ -1358,7 +1360,7 @@ pub struct PluginSourceRow {
 
 ///|
 /// An account of a source asked about, to be confirmed (`PluginAccountConfirmation`): its source's toolkit and who it is.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct PluginAccountCheck {
   pub toolkit : String
   pub identity : String
@@ -1370,7 +1372,7 @@ pub struct PluginAccountCheck {
 /// show a connect line to copy (`value`), oauth_code a code pasted back after a sign-in at `help_url`) with its `label`,
 /// whether the plugin is installed (Update, else Connect), whether it is being sent, why it was refused (`refused`, a
 /// `plugin_failure_reason`) or the server's own words (`said`). `attempt` changes when a new sign-in replaces the last.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct PluginInstallFeed {
   // The install's workspace and the one this dialog shows (the core's number for its scan or form): what the dialog
   // asks names both.
@@ -1395,7 +1397,7 @@ pub struct PluginInstallFeed {
 
 ///|
 /// How the MCP server added last went (AddMcpServerDialog): asked, added, or refused with the server's code.
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum McpAdding {
   McpAddIdle
   McpAddPending
@@ -1405,7 +1407,7 @@ pub enum McpAdding {
 
 ///|
 /// Live detail resources loaded for one plugin (`PluginStations`, `PluginToolGroups`, `PluginPersonalSources`).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct PluginDetailFeed {
   pub plugin_id : String
   pub stations : Array[PluginStationRow]
@@ -1427,7 +1429,7 @@ pub struct PluginDetailFeed {
 
 ///|
 /// Lightweight one-shot preview state for a review Task card on Home (`HomeTaskReviewPreview.tsx`).
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum TaskPreviewState {
   PreviewLoading
   PreviewReady(String)
@@ -1437,7 +1439,7 @@ pub enum TaskPreviewState {
 ///|
 /// A real participant known from `task_participant_statuses` SSE (never guessed): its conversation, its id, its name as
 /// it joined, its role (`router`, `worker`; "" not said) and its state (`active`, `error`, `stopped`).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct TaskParticipantRow {
   pub conversation : String
   pub participant_id : String
@@ -1448,7 +1450,7 @@ pub struct TaskParticipantRow {
 
 ///|
 /// One execution record in a Worker's Session History timeline.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct SessionHistoryRecord {
   pub id : String
   pub kind : String
@@ -1462,7 +1464,7 @@ pub struct SessionHistoryRecord {
 
 ///|
 /// Live Session History state for one conversation participant.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct SessionHistoryFeed {
   pub conversation : String
   pub participant : String
@@ -1476,7 +1478,7 @@ pub struct SessionHistoryFeed {
 
 ///|
 /// One artifact in a Public Task Share.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct PublicShareArtifactRow {
   pub seq : Int64
   pub index : Int
@@ -1487,7 +1489,7 @@ pub struct PublicShareArtifactRow {
 
 ///|
 /// One message in a Public Task Share.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct PublicShareMessageRow {
   pub seq : Int64
   pub role : String
@@ -1500,7 +1502,7 @@ pub struct PublicShareMessageRow {
 
 ///|
 /// State of the credential-free `/s/<token>` Public Share viewer.
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum PublicShareState {
   PublicShareLoading
   // (title, shared_ms, message_count, messages, next_after_seq, loading_more, artifacts, artifacts_truncated)
@@ -1513,7 +1515,7 @@ pub enum PublicShareState {
 
 ///|
 /// Canonical participant status for a conversation thread (`participantStatusLabel.ts` parity).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct ParticipantStatusFeed {
   pub thread : String
   pub participant_id : String
@@ -1540,7 +1542,7 @@ pub struct ParticipantStatusFeed {
 /// The round's live Activity frame as the thread words it (comma_protocol ChatActivity): `phase` thinking | messaging |
 /// execution, `status` running | failed; `public` its prose may be shown (`summary`, `goal`, `target`, the canonical
 /// `tool`).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct ActivityFeed {
   pub phase : String
   pub status : String
@@ -1555,7 +1557,7 @@ pub struct ActivityFeed {
 /// What a conversation's thread shows past its messages (ConversationView.tsx `ParticipantStatusSlot`, its history
 /// window): its participant's canonical status, the round's Activity frame, and whether older messages can be read now
 /// (the server has more and none is being read), and whether it waits on a reply (the core's `ReplyWait`).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct ChatLive {
   pub thread : String
   pub status : Option[ParticipantStatusFeed]
@@ -1567,7 +1569,7 @@ pub struct ChatLive {
 ///|
 /// Whether a conversation waits on a reply (conversationChannel.ts `reply`): not; on the conversation's own word; for a
 /// send begun on this device (its line thinks); or for 150 s and more, either way (its line says no reply came).
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum ReplyWait {
   NotAwaited
   Awaited
@@ -1577,7 +1579,7 @@ pub enum ReplyWait {
 
 ///|
 /// What a page asks the core (or the host) for.
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum MoreCmd {
   // --- Channels and MCP servers (ConnectorCmd) ---
   OpenChannel(String)
@@ -1843,7 +1845,7 @@ pub enum MoreCmd {
 
 ///|
 /// What changes the model's `more`.
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum MoreAct {
   Fed(MoreFeed)
   Do(MoreCmd)
@@ -2026,6 +2028,7 @@ pub struct MoreState {
   task_orders : signals::Signal[Array[(String, Array[String])]]
   task_meta : signals::Signal[Array[TaskMeta]]
   task_steps : signals::Signal[Array[(String, String)]]
+  active_workers : signals::Signal[Array[String]]
   tasks_load : signals::Signal[TasksLoad]
   task_detail : signals::Signal[Option[TaskDetail]]
   task_feed : signals::Signal[TaskFeedData]
@@ -2037,7 +2040,7 @@ pub struct MoreState {
 ///|
 /// The composer's pasted and dropped files, each thread's apart ("home" Home's Router chat, else the task's or the
 /// conversation's id): what one thread holds never shows in, nor goes with, another's message.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct ThreadAttachments {
   pub by : Array[(String, Attachments)]
 }
@@ -2103,7 +2106,7 @@ pub fn AppModel::pasted_for(self : AppModel, thread : String) -> Attachments {
 ///|
 /// A text staged for a thread's next message (draftSnippets.ts `ChatDraftSnippet`, kind `routine`): its id, thread,
 /// text, the app it comes from ("" none), that app's id and the link it came with ("" none).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct DraftSnippet {
   pub id : Int
   pub thread : String
@@ -2378,6 +2381,7 @@ pub fn MoreState::new() -> MoreState {
     task_orders: signals::signal([]),
     task_meta: signals::signal([]),
     task_steps: signals::signal([]),
+    active_workers: signals::signal([]),
     tasks_load: signals::signal(tasks_load_none),
     task_detail: signals::signal(None),
     task_feed: signals::signal(task_feed_none),
@@ -2444,6 +2448,7 @@ fn MoreState::forget(self : MoreState, all : Bool) -> Unit {
   self.task_orders.set([])
   self.task_meta.set([])
   self.task_steps.set([])
+  self.active_workers.set([])
   self.tasks_load.set(tasks_load_none)
   self.task_detail.set(None)
   self.task_feed.set(task_feed_none)
@@ -2962,6 +2967,7 @@ fn AppModel::more_fed(self : AppModel, f : MoreFeed) -> Array[Effect] {
     MoreFeed::TaskOrders(to) => s.task_orders.set(to)
     MoreFeed::TaskMeta(ms) => if signals::untracked(fn() { s.task_meta.get() }) != ms { s.task_meta.set(ms) }
     MoreFeed::TaskSteps(ss) => if signals::untracked(fn() { s.task_steps.get() }) != ss { s.task_steps.set(ss) }
+    MoreFeed::ActiveWorkers(ws) => if signals::untracked(fn() { s.active_workers.get() }) != ws { s.active_workers.set(ws) }
     MoreFeed::TasksLoad(l) => if signals::untracked(fn() { s.tasks_load.get() }) != l { s.tasks_load.set(l) }
     MoreFeed::TaskDetail(d) => if signals::untracked(fn() { s.task_detail.get() }) != d { s.task_detail.set(d) }
     MoreFeed::TaskFeed(d) => if signals::untracked(fn() { s.task_feed.get() }) != d { s.task_feed.set(d) }

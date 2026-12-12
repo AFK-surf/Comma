@@ -1,6 +1,4 @@
 defmodule BridgeForTeamsWeb.DashboardAPISwarmAgentsTest do
-  require SystemsRuntime.Proc
-
   @moduledoc """
   The Agents API behind the React Agents page: the paged list with its role
   badges, one agent's detail (model, binding, Triage use, Router session),
@@ -16,61 +14,9 @@ defmodule BridgeForTeamsWeb.DashboardAPISwarmAgentsTest do
 
   import Ecto.Query, only: [from: 2]
 
-  alias BridgeForTeams.{Agents, Environments, Memberships, Observability, Projects, Repo}
+  alias BridgeForTeams.{Agents, Memberships, Observability, Projects, Repo}
   alias BridgeForTeams.Salix.Reconciler
-  alias BridgeForTeams.Schema.{Agent, ProjectDeviceProjection, ReconcileOutbox}
-
-  # The list and the picker read projections, never the live device registry
-  # or an agent's runtime state.
-  defmodule ProjectionOnlyClient do
-    use BridgeForTeams.TestSupport.CanonicalAgentClient
-    @moduledoc false
-
-    defdelegate get_group(group_id), to: BridgeForTeams.Salix.Erpc
-
-    def list_group_envs(_group_id, _tenant_id), do: raise("the Agents API must not list envs")
-
-    def page_group_envs(_group_id, _tenant_id, _opts),
-      do: raise("the Agents API must not page envs")
-
-    def get_agent_projection(_agent_id, _tenant_id),
-      do: raise("the agent list must not read agent projections")
-  end
-
-  defmodule ProjectionTimeoutClient do
-    use BridgeForTeams.TestSupport.CanonicalAgentClient
-    @moduledoc false
-    defdelegate get_group(group_id), to: BridgeForTeams.Salix.Erpc
-    def get_agent_projection(_agent_id, _tenant_id), do: {:error, :timeout}
-  end
-
-  defmodule ModelProbeClient do
-    use BridgeForTeams.TestSupport.CanonicalAgentClient
-    @moduledoc false
-    defdelegate get_group(group_id), to: BridgeForTeams.Salix.Erpc
-
-    def public_model(choice, _tenant_id) do
-      SystemsRuntime.Proc.send(SystemsRuntime.Proc.self(), {:public_model, choice})
-      {:ok, %{"model" => choice["model"], "model_display_name" => "Direct read"}}
-    end
-
-    def list_sessions(agent_id),
-      do: SystemsRuntime.Proc.send(SystemsRuntime.Proc.self(), {:list_sessions, agent_id})
-  end
-
-  defmodule SalixDownClient do
-    use BridgeForTeams.TestSupport.CanonicalAgentClient
-    @moduledoc false
-    def page_group_agents(_tenant, _group, _opts), do: {:error, :unavailable}
-  end
-
-  defmodule EmptyCatalogClient do
-    use BridgeForTeams.TestSupport.CanonicalAgentClient
-    @moduledoc false
-    def model_catalog, do: {:ok, []}
-    def platform_model(_role), do: {:error, :platform_model_unconfigured}
-    def public_model(_choice, _tenant_id), do: {:error, :unavailable}
-  end
+  alias BridgeForTeams.Schema.{Agent, ReconcileOutbox}
 
   setup %{conn: conn} do
     SalixStore.S3.Fake.reset()
@@ -787,64 +733,10 @@ defmodule BridgeForTeamsWeb.DashboardAPISwarmAgentsTest do
     end
   end
 
-  defp refresh_device_projection(_project_id, _device_id, 0),
-    do: flunk("device projection did not converge")
-
-  defp refresh_device_projection(project_id, device_id, attempts) do
-    assert {:ok, _result} = Environments.reconcile_device_projection(projection_page_limit: 100)
-
-    unless Repo.get_by(ProjectDeviceProjection, project_id: project_id, device_id: device_id),
-      do: refresh_device_projection(project_id, device_id, attempts - 1)
-  end
-
-  defp put_env(key, value) do
-    previous = SystemsRuntime.get_env(:bridge_for_teams_core, key)
-    SystemsRuntime.put_env(:bridge_for_teams_core, key, value)
-
-    on_exit(fn ->
-      if is_nil(previous),
-        do: SystemsRuntime.delete_env(:bridge_for_teams_core, key),
-        else: SystemsRuntime.put_env(:bridge_for_teams_core, key, previous)
-    end)
-  end
-
-  defp with_client(client), do: put_env(:salix_client, client)
-
   defp drain_all do
     case Reconciler.drain_once() do
       {:ok, 0} -> :ok
       {:ok, _} -> drain_all()
-    end
-  end
-
-  defp query_count(conn, path) do
-    test_pid = SystemsRuntime.Proc.self()
-    handler = "agents-query-count-#{SystemsRuntime.Proc.unique_integer([:positive])}"
-
-    :ok =
-      SystemsRuntime.Telemetry.attach(
-        handler,
-        [:bridge_for_teams, :repo, :query],
-        fn _event, _measurements, _metadata, _config ->
-          if SystemsRuntime.Proc.self() == test_pid,
-            do: SystemsRuntime.Proc.send(test_pid, :repo_query)
-        end,
-        nil
-      )
-
-    try do
-      conn |> get(path) |> json_response(200)
-      count_messages(0)
-    after
-      SystemsRuntime.Telemetry.detach(handler)
-    end
-  end
-
-  defp count_messages(count) do
-    SystemsRuntime.Proc.receive do
-      :repo_query -> count_messages(count + 1)
-    after
-      0 -> count
     end
   end
 end

@@ -288,11 +288,70 @@ defmodule CommaWeb.RecommendationOAuthSource do
                 _ -> provider
               end
 
-            RecommendationMemberRead.request(deadline, fn ->
-              request(kind, token, {:get, url, []})
-            end)
+            fetch = fn -> request(kind, token, {:get, url, []}) end
+
+            if Keyword.get(opts, :retry, true),
+              do: RecommendationMemberRead.request(deadline, fetch),
+              else: RecommendationMemberRead.within(deadline, fetch)
           end
       end
+    end
+  end
+
+  @doc "Checks the member and reads one IM object with the same token and deadline."
+  def member_lark_get(workspace, user_id, %{"appId" => provider} = source, expected, path, params)
+      when provider in ~w(feishu lark) do
+    deadline = RecommendationMemberRead.deadline()
+    resolve = fn -> CommaWeb.RecommendationMemberIdentity.resolve(workspace, user_id, source) end
+
+    with {:ok, identity} <- resolve.(),
+         :ok <- verify_expected_subject(identity, {:ok, expected}),
+         {:ok, token} <- member_token(workspace, identity, provider) do
+      get = fn path, params ->
+        RecommendationMemberRead.request(deadline, fn ->
+          request(provider, token, {:get, lark_url(provider, path), [params: params]})
+        end)
+      end
+
+      me = identity["provider_user_id"]
+      tenant = identity["provider_workspace_id"]
+
+      with {:ok, %{"open_id" => ^me} = info} <- get.("/authen/v1/user_info", []),
+           true <- Map.get(info, "tenant_key", tenant) == tenant,
+           {:ok, data} <- get.(path, params),
+           {:ok, ^identity} <- resolve.() do
+        {:ok, data}
+      else
+        {:error, _} = error -> error
+        _ -> {:error, :member_source_identity_mismatch}
+      end
+    end
+  end
+
+  def member_graphql(
+        workspace,
+        user_id,
+        %{"appId" => "linear"} = source,
+        query,
+        variables,
+        deadline \\ RecommendationMemberRead.deadline(),
+        opts \\ []
+      )
+      when is_binary(query) and is_map(variables) do
+    expected_subject = Keyword.fetch(opts, :expected_subject)
+
+    with {:ok, identity} <-
+           CommaWeb.RecommendationMemberIdentity.resolve(workspace, user_id, source),
+         :ok <- verify_expected_subject(identity, expected_subject),
+         {:ok, token} <- member_token(workspace, identity, "linear") do
+      RecommendationMemberRead.request(deadline, fn ->
+        request(
+          "linear",
+          token,
+          {:post, "https://api.linear.app/graphql",
+           [json: %{"query" => query, "variables" => variables}]}
+        )
+      end)
     end
   end
 
@@ -1552,9 +1611,13 @@ defmodule CommaWeb.RecommendationOAuthSource do
     do: {:error, :oauth_provider_query_failed}
 
   defp normalize("linear", %{"errors" => [_ | _] = errors}) do
-    if Enum.any?(errors, &linear_auth_error?/1),
-      do: {:error, {:oauth_provider_http, 401}},
-      else: {:error, :oauth_provider_query_failed}
+    cond do
+      Enum.any?(errors, &linear_auth_error?/1) -> {:error, {:oauth_provider_http, 401}}
+      Enum.any?(errors, &linear_access_denied_error?/1) -> {:error, :linear_access_denied}
+      Enum.any?(errors, &linear_rate_limited_error?/1) -> {:error, {:oauth_provider_http, 429}}
+      Enum.any?(errors, &linear_server_error?/1) -> {:error, {:oauth_provider_http, 503}}
+      true -> {:error, :oauth_provider_query_failed}
+    end
   end
 
   defp normalize("linear", %{"data" => data}) when is_map(data), do: {:ok, data}
@@ -1576,14 +1639,49 @@ defmodule CommaWeb.RecommendationOAuthSource do
 
   defp normalize(_, _), do: {:error, :invalid_provider_response}
 
-  defp linear_auth_error?(%{"extensions" => %{"code" => "AUTHENTICATION_ERROR"}}), do: true
-
-  defp linear_auth_error?(%{"message" => msg}) when is_binary(msg) do
-    down = String.downcase(msg)
-    String.contains?(down, "authentication") or String.contains?(down, "unauthorized")
+  defp linear_error_fields(error) when is_map(error) do
+    ext = if is_map(error["extensions"]), do: error["extensions"], else: %{}
+    {down_str(ext["code"]), down_str(ext["type"]), down_str(error["message"])}
   end
 
-  defp linear_auth_error?(_), do: false
+  defp linear_error_fields(_), do: {"", "", ""}
+
+  defp down_str(v) when is_binary(v), do: String.downcase(v)
+  defp down_str(_), do: ""
+
+  defp linear_auth_error?(error) do
+    {code, type, msg} = linear_error_fields(error)
+
+    code in ["authentication_error", "unauthenticated"] or
+      type in [
+        "authentication error",
+        "authentication_error",
+        "authenticationerror",
+        "unauthenticated"
+      ] or
+      String.contains?(msg, "authentication") or String.contains?(msg, "unauthorized")
+  end
+
+  defp linear_access_denied_error?(error) do
+    {code, type, msg} = linear_error_fields(error)
+
+    code in ["forbidden", "entity_not_found"] or
+      type in ["forbidden", "entitynotfounderror", "entity_not_found", "entity not found"] or
+      String.contains?(msg, "entity not found") or String.contains?(msg, "forbidden")
+  end
+
+  defp linear_rate_limited_error?(error) do
+    {code, type, msg} = linear_error_fields(error)
+
+    code in ["ratelimited", "rate_limited"] or type in ["ratelimited", "rate_limited"] or
+      String.contains?(msg, "rate limit")
+  end
+
+  defp linear_server_error?(error) do
+    {code, type, _msg} = linear_error_fields(error)
+    servers = ["internal_server_error", "service_unavailable", "timeout"]
+    code in servers or type in servers
+  end
 
   defp rate_limited_headers?(headers) do
     remaining = header_values(headers, "x-ratelimit-remaining")

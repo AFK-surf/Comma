@@ -116,19 +116,9 @@ defmodule SystemsObservability.ApplicationTest do
 
   test "release telemetry applications can terminate without terminating the VM" do
     systems_root = Path.expand("../../..", __DIR__)
+    releases = Keyword.get(Mix.Project.config(), :releases, [])
 
-    script = ~S"""
-    release = Mix.Release.from_config!(:comma, Mix.Project.config(), [])
-
-    mode = fn application ->
-      release.applications
-      |> Map.fetch!(application)
-      |> Keyword.fetch!(:mode)
-    end
-
-    exporter_mode = mode.(:opentelemetry_exporter)
-    observability_mode = mode.(:systems_observability)
-
+    isolation_check = ~S"""
     Application.put_env(:comma, :enabled_subsystems, [])
     Application.put_env(:systems_observability, :port, 0)
 
@@ -155,11 +145,67 @@ defmodule SystemsObservability.ApplicationTest do
     """
 
     {output, status} =
-      System.cmd("mix", ["run", "--no-start", "--no-compile", "--no-deps-check", "-e", script],
-        cd: systems_root,
-        env: [{"ERL_CRASH_DUMP", "/dev/null"}, {"MIX_ENV", "test"}],
-        stderr_to_stdout: true
-      )
+      if Keyword.has_key?(releases, :comma) do
+        release = Mix.Release.from_config!(:comma, Mix.Project.config(), [])
+
+        mode = fn application ->
+          release.applications
+          |> Map.fetch!(application)
+          |> Keyword.fetch!(:mode)
+        end
+
+        exporter_mode = mode.(:opentelemetry_exporter)
+        observability_mode = mode.(:systems_observability)
+
+        paths =
+          :code.get_path()
+          |> Enum.map(&(&1 |> List.to_string() |> Path.expand()))
+          |> Enum.uniq()
+          |> Enum.reverse()
+          |> Enum.flat_map(&["-pa", &1])
+
+        script =
+          """
+          base = Config.Reader.read!("config/config.exs", env: :test, target: :host)
+          Enum.each(base, fn {app, _} -> _ = Application.load(app) end)
+          Application.put_all_env(base, persistent: false)
+
+          runtime = Config.Reader.read!("config/runtime.exs", env: :test, target: :host)
+          Enum.each(runtime, fn {app, _} -> _ = Application.load(app) end)
+          Application.put_all_env(Config.Reader.merge(base, runtime), persistent: false)
+
+          exporter_mode = #{inspect(exporter_mode)}
+          observability_mode = #{inspect(observability_mode)}
+          """ <> isolation_check
+
+        System.cmd(
+          System.find_executable("elixir"),
+          ["--erl", "+S 2:2"] ++ paths ++ ["-e", script],
+          cd: systems_root,
+          env: [{"ERL_CRASH_DUMP", "/dev/null"}, {"MIX_ENV", "test"}],
+          stderr_to_stdout: true
+        )
+      else
+        script =
+          ~S"""
+          release = Mix.Release.from_config!(:comma, Mix.Project.config(), [])
+
+          mode = fn application ->
+            release.applications
+            |> Map.fetch!(application)
+            |> Keyword.fetch!(:mode)
+          end
+
+          exporter_mode = mode.(:opentelemetry_exporter)
+          observability_mode = mode.(:systems_observability)
+          """ <> isolation_check
+
+        System.cmd("mix", ["run", "--no-start", "--no-compile", "--no-deps-check", "-e", script],
+          cd: systems_root,
+          env: [{"ERL_CRASH_DUMP", "/dev/null"}, {"MIX_ENV", "test"}],
+          stderr_to_stdout: true
+        )
+      end
 
     assert status == 0, output
     assert output =~ "telemetry-apps-isolated"

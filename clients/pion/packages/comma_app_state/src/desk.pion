@@ -13,7 +13,7 @@ import "url"
 
 ///|
 /// Drive's type filter (the toolbar's Filter menu).
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum DriveFilter {
   FilterAll
   FilterDocuments
@@ -56,7 +56,7 @@ pub fn drive_listing_filtered(files : Array[DriveFile], space : String, path : A
 
 ///|
 /// Which way a transfer goes.
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum TransferWay {
   Upload
   Download
@@ -64,7 +64,7 @@ pub enum TransferWay {
 
 ///|
 /// Where a transfer is: moving, done (where it landed, "" unsaid), or refused (why).
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum TransferStage {
   Moving
   Moved(String)
@@ -75,7 +75,7 @@ pub enum TransferStage {
 /// A row of the Transfers panel (DriveTransferPanel): its id, way, the file's name and size, the Drive file it is
 /// ("" an upload's), its stage, and the download of several files it is one of (`downloadDriveFiles`: one notice for
 /// all of them; 0 none).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct Transfer {
   id : Int
   way : TransferWay
@@ -89,7 +89,7 @@ pub struct Transfer {
 ///|
 /// Where Drive's listing is (the core's `drive`): being read, why it could not be ("" it was), and whether the server
 /// cut it short (`tree.truncated`).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct DriveLoad {
   loading : Bool
   error : String
@@ -98,7 +98,7 @@ pub struct DriveLoad {
 
 ///|
 /// A file the system's picker gave: its name and size (its bytes stay with the host).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct PickedFile {
   name : String
   size : Int64
@@ -107,7 +107,7 @@ pub struct PickedFile {
 ///|
 /// What the system's picker is asked for: files to upload into Drive, a folder's, the composer's attachments, or the
 /// images of question card `id`'s Other answer (QuestionCard.tsx's image button: `accept="image/*"`, several).
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum PickFor {
   PickUpload
   PickUploadFolder
@@ -124,7 +124,7 @@ pub enum PickFor {
 ///|
 /// Where an attachment is: uploading, uploaded (its path in the workspace's files, as the message names it), or
 /// refused (why).
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum AttachStage {
   Attaching
   Attached(String)
@@ -133,7 +133,7 @@ pub enum AttachStage {
 
 ///|
 /// A composer attachment (AiInput's attachment strip): its id, the thread it is for, name, size, and stage.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct Attachment {
   id : Int
   thread : String
@@ -144,7 +144,7 @@ pub struct Attachment {
 
 ///|
 /// The voice button: idle, listening, or not to be had on this device (why).
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum VoiceState {
   VoiceIdle
   VoiceListening
@@ -154,7 +154,7 @@ pub enum VoiceState {
 ///|
 /// A browser tab of the Chat Sidebar: its id, the address it shows ("" a new tab's blank page) and its page's title
 /// as the host's web view says it ("" none said yet: the tab is named by its address's host).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct BrowserTab {
   id : Int
   url : String
@@ -163,7 +163,7 @@ pub struct BrowserTab {
 
 ///|
 /// How a notice reads.
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum NoticeTone {
   NoticeInfo
   NoticeDone
@@ -175,7 +175,7 @@ pub enum NoticeTone {
 ///|
 /// A notice (a toast): one more `serial` for each, its title (and in Chinese, "" the same), its words under it, and
 /// its tone.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct Notice {
   serial : Int
   title : String
@@ -200,7 +200,7 @@ pub struct Notice {
 /// `team`, `guest`), its organization's name ("" none) and its org icon's revision (`org_icon_hash`, "" none): what
 /// its face shows (SidebarChrome.tsx `WorkspaceAvatar`, TeamWorkspaceAvatar.tsx); its status and its organization's
 /// (contract.ts `WorkspaceSummary.status`, `orgStatus`).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct WorkspaceRef {
   id : String
   name : String
@@ -224,7 +224,7 @@ pub fn is_active_team_workspace(w : WorkspaceRef) -> Bool {
 /// What the deck's settled note says was just done (HomeFirstPrinciples.tsx `SettledRecord`): a Task's review
 /// accepted, a reply sent, changes applied, an automation made, a task started (none of these undone), a row dismissed
 /// (Undo keeps it while its dismiss waits) or a card snoozed (Undo brings it back).
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum SettleKind {
   SettledApproved
   SettledSent
@@ -238,7 +238,7 @@ pub enum SettleKind {
 ///|
 /// The deck's settled note: one more `serial` each, the card it is about, what was done, the card's title, the snooze's
 /// time (as its menu said it) and its key ("" none).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct DeckSettled {
   serial : Int
   id : String
@@ -267,7 +267,7 @@ pub let deck_undo_window_ms : Double = 5000.0
 ///|
 /// A card snoozed (`ReviewSnoozeEntry`): its key (a Task's id, `routine:<its link>` a briefing row's), until when (ms),
 /// its title and the time its menu said ("Tomorrow 09:00").
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct ReviewSnooze {
   key : String
   until : Int64
@@ -289,7 +289,7 @@ pub let home_greet_collapsed_pref : String = "homeGreetCollapsed"
 
 ///|
 /// Everything that changes the surfaces' state (`AppAction::Surface`).
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum SurfaceAct {
   SetDriveFilter(DriveFilter)
   ToggleTransfers
@@ -404,7 +404,7 @@ pub enum SurfaceAct {
 
 ///|
 /// What the surfaces ask of the host (`Effect::Surface`).
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum SurfaceFx {
   // The system's file picker (the answer: `SurfaceAct::Picked`).
   PickFiles(PickFor)

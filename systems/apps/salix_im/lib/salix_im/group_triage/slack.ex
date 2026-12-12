@@ -21,8 +21,11 @@ defmodule SalixIM.GroupTriage.Slack do
   * Before evaluation, a still.fail session that already works on the same
     thread (`SalixStore.StationTaskIndex`) keeps the batch silent
     (`already_handled`) unless people ask about its progress or for help;
-    then the batch is evaluated with the session's state, and only in a chat
-    without outside members.
+    then the batch is evaluated with the session's state — for ordinary
+    `:triage`, only in a chat without outside members; for an AI colleague
+    (`:lead`/`:operator`), whenever all triggering human senders in the batch
+    prove `:internal_only` (internal evaluation and Router-handoff input
+    only, never posted directly to the chat).
   * Every read before a write is live (`conversations.*`), never the mirror:
     a reply or reaction goes out only while the target is unchanged and
     nobody, person or bot, wrote after it, in its thread included
@@ -656,15 +659,48 @@ defmodule SalixIM.GroupTriage.Slack do
 
   @doc false
   def operator_audience(batch, connect, opts) do
-    SalixIM.OperatorAudience.classify_slack_channel(
-      connect,
-      batch.chat_id,
-      [channels_only: true] ++ audience_reads(batch, connect, opts)
-    )
+    case extract_operator_human_senders(List.wrap(batch.messages_json)) do
+      {:ok, [_ | _] = human_ids} ->
+        SalixIM.OperatorAudience.classify_slack_users(
+          connect,
+          Enum.uniq(human_ids),
+          audience_reads(batch, connect, opts)
+        )
+
+      _invalid_or_bot_only ->
+        :unknown
+    end
   rescue
     _exception -> :unknown
   catch
     _kind, _reason -> :unknown
+  end
+
+  defp extract_operator_human_senders([]), do: :error
+
+  defp extract_operator_human_senders(messages) do
+    Enum.reduce_while(messages, {:ok, []}, fn
+      %{} = msg, {:ok, acc} ->
+        sender_id = text(msg["sender_id"])
+        sender_type = text(msg["sender_type"])
+
+        cond do
+          sender_type == "app" ->
+            {:cont, {:ok, acc}}
+
+          sender_type == "" and sender_id != "" and not Regex.match?(@user_id, sender_id) ->
+            {:cont, {:ok, acc}}
+
+          Regex.match?(@user_id, sender_id) ->
+            {:cont, {:ok, [sender_id | acc]}}
+
+          true ->
+            {:halt, :error}
+        end
+
+      _non_map, _acc ->
+        {:halt, :error}
+    end)
   end
 
   @doc """

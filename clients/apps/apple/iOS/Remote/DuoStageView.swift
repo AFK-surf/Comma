@@ -191,8 +191,7 @@ final class DuoSceneKitView: SCNView {
 
         scene.rootNode.addChildNode(tiltNode)
         tiltNode.addChildNode(holderNode)
-        let name = dark ? "iphone-duo-black" : "iphone-duo"
-        if let url = Bundle.main.url(forResource: name, withExtension: "usdz"),
+        if let url = Bundle.main.url(forResource: "iphone-duo", withExtension: "usdz"),
            let model = try? SCNScene(url: url, options: nil),
            let duo = model.rootNode.childNode(withName: "Duo", recursively: true) {
             duo.removeFromParentNode()
@@ -503,12 +502,34 @@ final class DuoSceneKitView: SCNView {
         }
     }
 
+    /// Linear-sRGB base colors for the black finish (matching `build-iphone-duo.py` `DUO_FINISH=black`).
+    private static let blackColors: [(prefix: String, rgb: (CGFloat, CGFloat, CGFloat))] = [
+        ("Frame", (0.05, 0.06, 0.07)),
+        ("Back", (0.07, 0.075, 0.085)),
+        ("CameraPlate", (0.06, 0.07, 0.08)),
+        ("LensRing", (0.05, 0.06, 0.07)),
+        ("AntennaBreak", (0.035, 0.04, 0.045)),
+        ("CameraKey", (0.05, 0.06, 0.07)),
+    ]
+
+    private static func linearColor(_ rgb: (CGFloat, CGFloat, CGFloat)) -> UIColor {
+        if let space = CGColorSpace(name: CGColorSpace.linearSRGB),
+           let cg = CGColor(colorSpace: space, components: [rgb.0, rgb.1, rgb.2, 1]) {
+            return UIColor(cgColor: cg)
+        }
+        return UIColor(red: rgb.0, green: rgb.1, blue: rgb.2, alpha: 1)
+    }
+
     /// The model's metal as polished metal, whatever the file's preview surface said: the frame, keys, lens rings,
-    /// camera plate and spine.
+    /// camera plate and spine. Applies the black finish's PBR base colors at runtime when `light` is false.
     private static func polish(_ root: SCNNode, light: Bool) {
         root.enumerateHierarchy { node, _ in
             for material in node.geometry?.materials ?? [] {
                 let name = material.name ?? ""
+                if !light, let match = blackColors.first(where: { name.hasPrefix($0.prefix) }) {
+                    material.lightingModel = .physicallyBased
+                    material.diffuse.contents = linearColor(match.rgb)
+                }
                 let roughness: CGFloat
                 switch name {
                 case let n where n.hasPrefix("Frame") || n.hasPrefix("LensRing") || n.hasPrefix("CameraKey"): roughness = 0.05

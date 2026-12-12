@@ -9,7 +9,7 @@
 import "json"
 
 // `commaChatSuggestionSchema`.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct ChatSuggestion {
   pub id : String
   pub label : String
@@ -17,7 +17,7 @@ pub struct ChatSuggestion {
 }
 
 // The answer's `status` (absent: `ready`).
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum SuggestionsStatus {
   // The list for the turn (an empty list is a real answer: it is kept).
   SuggestionsReady

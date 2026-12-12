@@ -1275,3 +1275,20 @@ char *comma_audio_out_devices(long long *len) {
   *len = (long long)used;
   return out;
 }
+
+int comma_audio_play_wav(const char *path) {
+  if (!path || !*path) return 0;
+  int wlen = MultiByteToWideChar(CP_UTF8, 0, path, -1, NULL, 0);
+  if (wlen <= 0) return 0;
+  wchar_t *wp = (wchar_t *)malloc((size_t)wlen * sizeof(wchar_t));
+  if (!wp) return 0;
+  int ok = 0;
+  if (MultiByteToWideChar(CP_UTF8, 0, path, -1, wp, wlen) > 0) {
+    for (int i = 0; wp[i]; i++) {
+      if (wp[i] == L'/') wp[i] = L'\\';
+    }
+    ok = PlaySoundW(wp, NULL, SND_FILENAME | SND_SYNC | SND_NODEFAULT) ? 1 : 0;
+  }
+  free(wp);
+  return ok;
+}

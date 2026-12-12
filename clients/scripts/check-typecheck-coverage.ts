@@ -7,12 +7,6 @@ const sourceFile = /\.(?:ts|tsx|mts|cts)$/;
 
 // Files that no project checks on purpose: a path prefix, or a pattern. Each entry needs a reason.
 const uncheckedByDesign: (string | RegExp)[] = [
-  // Storybook configuration was never type-checked and has known type errors.
-  "packages/ui/.storybook/",
-  // The Raycast extension's commands import @raycast/api, which only the extension's own npm project
-  // installs (it pins another React). `npm run build` there checks them. Its `src/lib` is not excepted:
-  // it must stay in the build graph (apps/raycast/tsconfig.lib.json).
-  /^apps\/raycast\/src\/(?!lib\/)/,
   // The Pion Windows drill helper is bundled on demand by windows-drill/drill.ps1 outside the pnpm workspace.
   "pion/packages/comma_desktop/scripts/windows-drill/",
 ];

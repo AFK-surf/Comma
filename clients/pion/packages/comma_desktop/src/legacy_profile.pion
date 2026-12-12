@@ -10,7 +10,7 @@ import "comma_protocol"
 /// import and usage analytics' consent both read. `ProfileNone` has one way only: a whole absolute path
 /// (`legacy_absolute`) with surely nothing at it. Anything else that is not a folder there (a path made from a missing
 /// variable, a link, a file, what cannot be read, any kind not known here) is `ProfileUnknown`.
-#[derive(Eq, Debug)]
+#[derive(Eq)]
 pub enum LegacyProfile {
   ProfileThere(String)
   ProfileNone

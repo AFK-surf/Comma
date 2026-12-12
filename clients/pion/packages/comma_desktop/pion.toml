@@ -37,30 +37,30 @@ uuid = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "uuid-v0.1
 # (synchronicity.pion; AFK-surf/pion#639).
 proc = { git = "https://github.com/AFK-surf/pion.git", rev = "5ce344985b67f6bfa312951ac6c9618674e11ed7", subdir = "std/proc" }
 # AFK-surf/invar at the workspace's pin (clients/pion/pion.toml): comma_ui is built on it, so one rev for both.
-signals = { git = "https://github.com/AFK-surf/invar.git", rev = "d5c9ce829ca76e03333222034ca7a26494df3343", subdir = "packages/signals" }
-view = { git = "https://github.com/AFK-surf/invar.git", rev = "d5c9ce829ca76e03333222034ca7a26494df3343", subdir = "packages/view" }
-ui = { git = "https://github.com/AFK-surf/invar.git", rev = "d5c9ce829ca76e03333222034ca7a26494df3343", subdir = "packages/ui" }
-hostapi = { git = "https://github.com/AFK-surf/invar.git", rev = "d5c9ce829ca76e03333222034ca7a26494df3343", subdir = "packages/hostapi" }
-host = { git = "https://github.com/AFK-surf/invar.git", rev = "d5c9ce829ca76e03333222034ca7a26494df3343", subdir = "packages/host" }
-film = { git = "https://github.com/AFK-surf/invar.git", rev = "d5c9ce829ca76e03333222034ca7a26494df3343", subdir = "packages/film" }
-updater = { git = "https://github.com/AFK-surf/invar.git", rev = "d5c9ce829ca76e03333222034ca7a26494df3343", subdir = "packages/updater" }
-utf16 = { git = "https://github.com/AFK-surf/invar.git", rev = "d5c9ce829ca76e03333222034ca7a26494df3343", subdir = "packages/utf16" }
+signals = { git = "https://github.com/AFK-surf/invar.git", rev = "ffde2117c2fecd58f44080fa75b7a1c052c05ef1", subdir = "packages/signals" }
+view = { git = "https://github.com/AFK-surf/invar.git", rev = "ffde2117c2fecd58f44080fa75b7a1c052c05ef1", subdir = "packages/view" }
+ui = { git = "https://github.com/AFK-surf/invar.git", rev = "ffde2117c2fecd58f44080fa75b7a1c052c05ef1", subdir = "packages/ui" }
+hostapi = { git = "https://github.com/AFK-surf/invar.git", rev = "ffde2117c2fecd58f44080fa75b7a1c052c05ef1", subdir = "packages/hostapi" }
+host = { git = "https://github.com/AFK-surf/invar.git", rev = "ffde2117c2fecd58f44080fa75b7a1c052c05ef1", subdir = "packages/host" }
+film = { git = "https://github.com/AFK-surf/invar.git", rev = "ffde2117c2fecd58f44080fa75b7a1c052c05ef1", subdir = "packages/film" }
+updater = { git = "https://github.com/AFK-surf/invar.git", rev = "ffde2117c2fecd58f44080fa75b7a1c052c05ef1", subdir = "packages/updater" }
+utf16 = { git = "https://github.com/AFK-surf/invar.git", rev = "ffde2117c2fecd58f44080fa75b7a1c052c05ef1", subdir = "packages/utf16" }
 
 # The microphone (native/audio_*.c, audio_host.pion): each system's own capture API, nothing of ours beside it; the
 # system's preferred languages (native/locale_*.c, os.pion); the applications that open a file (native/open_with.c,
 # open_with.pion: Launch Services, GIO loaded at run time, the shell's handlers).
 [link.macos]
-c_sources = ["native/audio_mac.c", "native/locale_mac.c", "native/browser_import_native.c", "native/user_home.c", "native/open_with.c", "native/velopack.c", "native/host_data.c"]
-frameworks = ["Foundation", "Cocoa", "Metal", "QuartzCore", "CoreText", "CoreGraphics", "ImageIO", "AVFoundation", "CoreMedia", "CoreVideo", "WebKit", "AudioToolbox", "CoreAudio", "CoreServices"]
+c_sources = ["native/audio_mac.c", "native/locale_mac.c", "native/browser_import_native.c", "native/user_home.c", "native/open_with.c", "native/velopack.c", "native/host_data.c", "native/point_mac.m"]
+frameworks = ["Foundation", "Cocoa", "Metal", "QuartzCore", "CoreText", "CoreGraphics", "ImageIO", "AVFoundation", "CoreMedia", "CoreVideo", "WebKit", "AudioToolbox", "CoreAudio", "CoreServices", "ApplicationServices"]
 
 # Linux: PulseAudio's simple API, loaded at run time (dlopen): the program needs no audio library to start.
 [link.linux]
-c_sources = ["native/audio_linux.c", "native/locale_linux.c", "native/browser_import_native.c", "native/user_home.c", "native/open_with.c", "native/velopack.c", "native/host_data.c"]
+c_sources = ["native/audio_linux.c", "native/locale_linux.c", "native/browser_import_native.c", "native/user_home.c", "native/open_with.c", "native/velopack.c", "native/host_data.c", "native/point_stub.c"]
 
 # Windows (pionc driving clang for x86_64-pc-windows-msvc, PION_WIN_ABI=msvc, as Invar's host needs): a windowed
 # program (no console) with the app icon and the host's settings as resources (assets/comma.rc).
 [link.windows]
 rc_sources = ["assets/comma.rc"]
-c_sources = ["native/audio_win.c", "native/locale_win.c", "native/browser_import_native.c", "native/user_home.c", "native/open_with.c", "native/velopack.c", "native/host_data.c"]
+c_sources = ["native/audio_win.c", "native/locale_win.c", "native/browser_import_native.c", "native/user_home.c", "native/open_with.c", "native/velopack.c", "native/host_data.c", "native/point_stub.c"]
 libs = ["winmm", "advapi32", "ole32", "shell32", "shlwapi", "uuid"]
 flags = ["-mwindows"]

@@ -175,10 +175,8 @@ The commands below assume that path is `systems/config.json` (gitignored):
 TOKEN=$(python3 -c "import json; print(json.load(open('config.json'))['web']['api_token'])")
 curl -s -H "Authorization: Bearer $TOKEN" http://localhost:4000/v1/admin/oauth/default-apps
 curl -s -H "Authorization: Bearer $TOKEN" http://localhost:4000/v1/admin/composio/default-settings
-curl -s -H "Authorization: Bearer $TOKEN" http://localhost:4000/v1/admin/vm/default-config
 ```
 
-The google entry must show `client_secret_configured: true`. The VM config must
-show `token_configured: true`. If a platform Composio key existed before the
+The google entry must show `client_secret_configured: true`. If a platform Composio key existed before the
 reset, the Composio default must show `api_key_configured: true`. Then clean up
 with `rm -rf $BK`.

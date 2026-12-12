@@ -398,8 +398,6 @@ defmodule CommaWeb.IMGuestIntegration do
 
   def detect_language_from_text(_text), do: nil
 
-  def detect_language(text), do: detect_language_from_text(text) || "en"
-
   def resolve_language(text, peer_locale \\ nil, fallback_locale \\ "en") do
     detect_language_from_text(text) ||
       normalize_lang(peer_locale) ||

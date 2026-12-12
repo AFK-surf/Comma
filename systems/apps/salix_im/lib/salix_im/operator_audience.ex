@@ -1,6 +1,11 @@
 defmodule SalixIM.OperatorAudience do
   @moduledoc """
-  Single-source internal-only audience gate for AI colleague (`operator`) Groups.
+  Single-source audience gate for AI colleague (`operator`) Groups.
+
+  Policy: once added to a group/channel, the AI colleague is allowed to
+  participate in that group/channel (even when guests or external members are
+  present), but external users are never allowed to communicate directly with
+  the AI colleague (inbound, group triage, or outbound DMs/invitations).
 
   Only Groups marked `"operator" => true` on their server-side Group record are
   subject to this gate; ordinary Swarms pass through with zero behavior change
@@ -11,24 +16,33 @@ defmodule SalixIM.OperatorAudience do
   audience classifier: `:internal_only | :external | :unknown`. Only
   `:internal_only` is admitted; `:external` and `:unknown` fail closed.
 
-  * **Slack (Operator path)**: `is_ext_shared == true` is `:external`;
-    `is_pending_ext_shared == true` or contradictory/unproven shared flags are
-    `:unknown`; same-Enterprise-Grid internal shared channels
-    (`is_org_shared == true`, `is_ext_shared == false`, non-empty
-    `connect["enterprise_id"]`) proceed to member verification. Unlike
-    `ConversationAudience` (which keeps its 20-member cap for ordinary Swarms
-    and `TeamWorkspaceBridge`), the Operator path reads the full bounded member
-    list (up to 1,000 members / 10 pages) and verifies every member live via
-    `users.info` without the 60-second positive placement cache, checking guest
-    flags (`is_restricted`, `is_ultra_restricted`, `is_stranger`) before
-    workspace/enterprise ownership. Direct messages (`is_im`) verify `user`
-    live; `@U...` targets verify `users.info` live before opening a DM.
-  * **Feishu / Lark**: known `chat_id` requires live `external: false`, with
-    `chat_mode: "p2p"` for private chats or a non-empty complete member list
-    for group chats. Direct person targets (`open_id`, `user_id`, `union_id`,
-    `email`) resolve the exact directory user and require an explicitly
-    activated, non-frozen/resigned/exited/unjoined status (an empty status map
-    is never accepted).
+  * **Slack (Operator path)**:
+    - Inbound (`admit_inbound` / `admit_connect_inbound`): verifies the sender
+      live via `users.info` without the 60-second positive placement cache
+      (`classify_slack_user/3`). Missing `user_id` (including external webhooks
+      with `app_authored == true` and no valid `user_id`), guests
+      (`is_restricted`, `is_ultra_restricted`, `is_stranger`), deleted, or
+      invited users fail closed.
+    - Outbound / delivery (`authorize_outbound` / `authorize_delivery`):
+      direct person targets (`slack.send_dm`, `slack.invite_users`,
+      `slack.set_canvas_access`) verify each user live via `users.info`.
+      Channel targets call `conversations.info`: 1:1 DMs (`is_im == true`)
+      verify `channel["user"]` live; multi-party DMs (`is_mpim == true`) verify
+      every member live; regular public/private channels (`is_channel == true`
+      or `is_group == true`, non-DM/non-MPIM) are admitted directly without
+      scanning members. API failures fail closed as `:unknown`.
+  * **Feishu / Lark**:
+    - Inbound (`admit_inbound` and `LarkSuiteInboundGate`): verifies the
+      sender's tenant matches the connect's tenant and verifies the sender's
+      `open_id` live against the tenant directory (`classify_lark_person/4`,
+      requiring an explicitly activated, non-frozen/resigned/exited/unjoined
+      status). `chat_presence` events pass.
+    - Outbound / delivery (`authorize_outbound`, `authorize_delivery`,
+      `LarkSuiteProgressCardClient`): direct person targets verify each user
+      live via `classify_lark_person/4`. Chat targets call
+      `GET /im/v1/chats/:chat_id`: 1:1 DMs (`chat_mode == "p2p"`) require
+      `external == false`; group chats (`chat_mode != "p2p"`) are admitted
+      directly regardless of `external`. API failures fail closed as `:unknown`.
   * **Other managed providers** (Telegram, WeCom, QQ, WeChat, LINE, Signal,
     iMessage, Voice): no enterprise audience proof exists in the shared
     classifier, so Operators always classify them as `:unknown` (fail-closed).
@@ -48,8 +62,6 @@ defmodule SalixIM.OperatorAudience do
 
   @member_limit 1000
   @slack_user_lookup_concurrency 8
-  @chat_member_page_size 100
-  @chat_member_page_limit div(@member_limit, @chat_member_page_size)
 
   @managed_im_providers ~w(slack feishu lark telegram wecom qq wechat line signal imessage voice discord)
 
@@ -251,9 +263,31 @@ defmodule SalixIM.OperatorAudience do
 
   def classify_slack_user(_connect, _user_id, _opts), do: :unknown
 
+  @doc "Classifies a list of Slack users live (never using the 60-second positive cache)."
+  @spec classify_slack_users(map(), [String.t()], keyword()) :: audience()
+  def classify_slack_users(connect, user_ids, opts \\ [])
+
+  def classify_slack_users(connect, user_ids, opts)
+      when is_map(connect) and is_list(user_ids) do
+    deadline_ms = Keyword.get(opts, :deadline_ms)
+
+    lookup_user =
+      Keyword.get(opts, :lookup_user, &live_slack_placement(connect, &1, deadline_ms))
+
+    classify_slack_people(user_ids, lookup_user, deadline_ms)
+  end
+
+  def classify_slack_users(_connect, _user_ids, _opts), do: :unknown
+
   @doc """
-  Classifies a Slack channel / MPIM / DM for an Operator Group without the
-  20-member hard cap and without the 60-second positive placement cache.
+  Classifies a Slack channel / MPIM / DM for an Operator Group outbound or
+  delivery target.
+
+  Regular public/private channels (`is_channel == true` or `is_group == true`,
+  non-DM/non-MPIM) are admitted directly without scanning members. 1:1 DMs
+  (`is_im == true`) verify `channel["user"]` live; MPIMs (`is_mpim == true`)
+  verify every member live. Unavailable `conversations.info` fails closed as
+  `:unknown`.
   """
   @spec classify_slack_channel(map(), String.t(), keyword()) :: audience()
   def classify_slack_channel(connect, channel_id, opts \\ []) do
@@ -266,96 +300,38 @@ defmodule SalixIM.OperatorAudience do
       Keyword.get(opts, :fetch_members, fn -> slack_members(connect, channel_id, deadline_ms) end)
 
     lookup_user = Keyword.get(opts, :lookup_user, &live_slack_placement(connect, &1, deadline_ms))
-    sender_user_id = trim(Keyword.get(opts, :sender_user_id))
 
-    with :ok <- check_optional_slack_sender(sender_user_id, lookup_user) do
-      case fetch_channel.() do
-        %{"id" => _} = channel ->
-          case slack_sharing_state(connect, channel) do
-            :external ->
-              :external
+    case fetch_channel.() do
+      %{"id" => _} = channel ->
+        cond do
+          Keyword.get(opts, :channels_only, false) and
+              (channel["is_im"] == true or channel["is_mpim"] == true) ->
+            :unknown
 
-            :unknown ->
-              :unknown
+          channel["is_im"] == true ->
+            case trim(channel["user"]) do
+              "" -> :unknown
+              peer_id -> classify_slack_people([peer_id], lookup_user, deadline_ms)
+            end
 
-            :ok ->
-              cond do
-                Keyword.get(opts, :channels_only, false) and
-                    (channel["is_im"] == true or channel["is_mpim"] == true) ->
-                  :unknown
+          channel["is_mpim"] == true ->
+            case fetch_members.() do
+              {:ok, [_ | _] = members} ->
+                classify_slack_people(members, lookup_user, deadline_ms)
 
-                channel["is_im"] == true ->
-                  case trim(channel["user"]) do
-                    "" ->
-                      :unknown
+              _incomplete_or_failed ->
+                :unknown
+            end
 
-                    peer_id when peer_id == sender_user_id ->
-                      :internal_only
+          channel["is_channel"] == true or channel["is_group"] == true ->
+            :internal_only
 
-                    peer_id ->
-                      classify_slack_people([peer_id], lookup_user, deadline_ms)
-                  end
-
-                true ->
-                  case fetch_members.() do
-                    {:ok, [_ | _] = members} ->
-                      members_to_check =
-                        if sender_user_id == "",
-                          do: members,
-                          else: Enum.reject(members, &(&1 == sender_user_id))
-
-                      if members_to_check == [] do
-                        :internal_only
-                      else
-                        classify_slack_people(members_to_check, lookup_user, deadline_ms)
-                      end
-
-                    _incomplete_or_failed ->
-                      :unknown
-                  end
-              end
-          end
-
-        _unavailable ->
-          :unknown
-      end
-    end
-  end
-
-  defp check_optional_slack_sender("", _lookup_user), do: :ok
-
-  defp check_optional_slack_sender(sender_user_id, lookup_user) do
-    case lookup_user.(sender_user_id) do
-      :internal -> :ok
-      :external -> :external
-      _other -> :unknown
-    end
-  end
-
-  # Slack Connect (`is_ext_shared == true`) is always `:external`.
-  # Pending external share (`is_pending_ext_shared == true`) is `:unknown`.
-  # Same-Enterprise-Grid internal shared channels (`is_org_shared == true`,
-  # `is_ext_shared == false`, non-empty `connect["enterprise_id"]`) proceed to
-  # full member verification. Any contradictory or unproven shared flag is
-  # `:unknown`.
-  defp slack_sharing_state(connect, channel) do
-    cond do
-      channel["is_ext_shared"] == true ->
-        :external
-
-      channel["is_pending_ext_shared"] == true ->
-        :unknown
-
-      channel["is_shared"] == true or channel["is_org_shared"] == true ->
-        if channel["is_org_shared"] == true and channel["is_ext_shared"] == false and
-             present?(connect["enterprise_id"]) do
-          :ok
-        else
-          :unknown
+          true ->
+            :unknown
         end
 
-      true ->
-        :ok
+      _unavailable ->
+        :unknown
     end
   end
 
@@ -454,8 +430,9 @@ defmodule SalixIM.OperatorAudience do
   Admits or rejects one inbound IM event for `group` before Router/Task routing
   or any visible provider side effect.
 
-  Returns `:ok` for non-operator Groups, or when the conversation (and trusted
-  sender, if present) is proven `:internal_only`. Returns
+  Returns `:ok` for non-operator Groups, or when the sender is proven
+  `:internal_only` (Slack live `users.info`; Feishu/Lark same tenant + live
+  active directory user). Returns
   `{:error, {:ignored, :external_chat | :audience_unknown}}` otherwise.
   """
   @spec admit_inbound(map(), map(), String.t(), keyword()) ::
@@ -468,22 +445,8 @@ defmodule SalixIM.OperatorAudience do
 
     if provider in @managed_im_providers do
       with {:ok, connect} <- resolve_inbound_connect(group, provider, metadata, opts),
-           :ok <- verify_inbound_sender(provider, connect, metadata, opts),
-           {:ok, chat_id} <- inbound_chat_id(metadata) do
-        audience_opts =
-          case provider do
-            "slack" ->
-              sender_id = slack_inbound_sender_id(metadata)
-              if sender_id == "", do: opts, else: Keyword.put(opts, :sender_user_id, sender_id)
-
-            _ ->
-              opts
-          end
-
-        case classify_conversation(connect, chat_id, audience_opts) do
-          :internal_only -> :ok
-          other -> {:error, {:ignored, ignore_reason(other)}}
-        end
+           :ok <- verify_inbound_sender(provider, connect, metadata, opts) do
+        admit_inbound_sender(provider, connect, metadata, opts)
       else
         {:error, {:ignored, _reason}} = ignored -> ignored
         _unavailable -> {:error, {:ignored, :audience_unknown}}
@@ -494,6 +457,54 @@ defmodule SalixIM.OperatorAudience do
   end
 
   def admit_inbound(_group, _metadata, _source_message_id, _opts), do: :ok
+
+  defp admit_inbound_sender("slack", connect, metadata, opts) do
+    sender_id = slack_inbound_sender_id(metadata)
+    event_type = trim(metadata["event_type"])
+
+    cond do
+      sender_id != "" ->
+        case classify_slack_user(connect, sender_id, opts) do
+          :internal_only -> :ok
+          other -> {:error, {:ignored, ignore_reason(other)}}
+        end
+
+      event_type in ["channel_created", "member_joined_channel"] ->
+        actor_id =
+          [metadata["inviter_user_id"], metadata["creator_user_id"]]
+          |> Enum.map(&trim/1)
+          |> Enum.find("", &(&1 != ""))
+
+        if actor_id == "" do
+          :ok
+        else
+          case classify_slack_user(connect, actor_id, opts) do
+            :internal_only -> :ok
+            other -> {:error, {:ignored, ignore_reason(other)}}
+          end
+        end
+
+      true ->
+        {:error, {:ignored, :audience_unknown}}
+    end
+  end
+
+  defp admit_inbound_sender(provider, connect, metadata, opts)
+       when provider in ["feishu", "lark"] do
+    sender_open_id = lark_inbound_sender_open_id(metadata)
+
+    if sender_open_id == "" do
+      {:error, {:ignored, :audience_unknown}}
+    else
+      case classify_lark_person(api(provider), connect, "open_id", sender_open_id, opts) do
+        :internal_only -> :ok
+        other -> {:error, {:ignored, ignore_reason(other)}}
+      end
+    end
+  end
+
+  defp admit_inbound_sender(_provider, _connect, _metadata, _opts),
+    do: {:error, {:ignored, :audience_unknown}}
 
   @doc """
   Convenience wrapper for channel entrypoints (e.g. WeCom before `open_stream`,
@@ -629,17 +640,14 @@ defmodule SalixIM.OperatorAudience do
 
   defp verify_inbound_sender(_provider, _connect, _metadata, _opts), do: :ok
 
-  defp inbound_chat_id(metadata) do
-    chat_id =
-      [metadata["channel_id"], metadata["chat_id"]]
-      |> Enum.map(&trim/1)
-      |> Enum.find("", &(&1 != ""))
-
-    if chat_id == "", do: {:error, {:ignored, :audience_unknown}}, else: {:ok, chat_id}
-  end
-
   defp slack_inbound_sender_id(metadata) do
     [metadata["user_id"], metadata["from_user_id"]]
+    |> Enum.map(&trim/1)
+    |> Enum.find("", &(&1 != ""))
+  end
+
+  defp lark_inbound_sender_open_id(metadata) do
+    [metadata["sender_open_id"], metadata["actor_open_id"]]
     |> Enum.map(&trim/1)
     |> Enum.find("", &(&1 != ""))
   end
@@ -998,6 +1006,35 @@ defmodule SalixIM.OperatorAudience do
   # Feishu / Lark live reads
   # ---------------------------------------------------------------------------
 
+  @doc "Classifies a Feishu or Lark person live against the connect's directory."
+  @spec classify_lark_person(map(), String.t(), String.t(), keyword()) :: audience()
+  def classify_lark_person(connect, id_type, id, opts \\ [])
+
+  def classify_lark_person(%{"provider" => provider} = connect, id_type, id, opts)
+      when provider in ["feishu", "lark"] and is_binary(id_type) and is_binary(id) do
+    classify_lark_person(api(provider), connect, id_type, id, opts)
+  end
+
+  def classify_lark_person(_connect, _id_type, _id, _opts), do: :unknown
+
+  @doc false
+  @spec classify_lark_user_record(map(), String.t(), String.t(), map() | nil) :: audience()
+  def classify_lark_user_record(%{} = user, id_type, id, connect \\ nil) do
+    connect_tenant = if is_map(connect), do: trim(connect["tenant_key"]), else: ""
+    user_tenant = trim(user["tenant_key"])
+
+    cond do
+      connect_tenant != "" and user_tenant != "" and user_tenant != connect_tenant ->
+        :external
+
+      trim(user[id_type]) == id and active_lark_status?(user["status"]) ->
+        :internal_only
+
+      true ->
+        :unknown
+    end
+  end
+
   defp api("feishu"), do: FeishuAPI
   defp api("lark"), do: LarkAPI
 
@@ -1007,23 +1044,18 @@ defmodule SalixIM.OperatorAudience do
         read_lark(api, connect, "/im/v1/chats/#{URI.encode(chat_id)}")
       end)
 
-    fetch_members =
-      Keyword.get(opts, :fetch_members, fn ->
-        lark_chat_members(api, connect, chat_id)
-      end)
-
     case fetch_chat.() do
-      {:ok, %{"external" => true}} ->
-        :external
-
-      {:ok, %{"external" => false, "chat_mode" => "p2p"}} ->
+      {:ok, %{"chat_mode" => "p2p", "external" => false}} ->
         :internal_only
 
-      {:ok, %{"external" => false}} ->
-        case fetch_members.() do
-          {:ok, [_ | _]} -> :internal_only
-          _incomplete_or_failed -> :unknown
-        end
+      {:ok, %{"chat_mode" => "p2p", "external" => true}} ->
+        :external
+
+      {:ok, %{"chat_mode" => "p2p"}} ->
+        :unknown
+
+      {:ok, %{"chat_mode" => mode}} when is_binary(mode) and mode != "" ->
+        :internal_only
 
       _other ->
         :unknown
@@ -1062,9 +1094,7 @@ defmodule SalixIM.OperatorAudience do
              user_id_type: id_type
            }) do
         {:ok, %{"user" => %{} = user}} ->
-          if trim(user[id_type]) == id and active_lark_status?(user["status"]),
-            do: :internal_only,
-            else: :unknown
+          classify_lark_user_record(user, id_type, id, connect)
 
         _other ->
           :unknown
@@ -1081,37 +1111,6 @@ defmodule SalixIM.OperatorAudience do
   end
 
   defp active_lark_status?(_status), do: false
-
-  defp lark_chat_members(api, connect, chat_id, page \\ 1, page_token \\ nil, seen \\ []) do
-    params = %{
-      member_id_type: "open_id",
-      page_size: @chat_member_page_size,
-      page_token: page_token
-    }
-
-    case read_lark(api, connect, "/im/v1/chats/#{URI.encode(chat_id)}/members", params) do
-      {:ok, %{"items" => items} = answer} when is_list(items) ->
-        ids = Enum.map(items, &(is_map(&1) && &1["member_id"]))
-
-        if Enum.all?(ids, &present?/1) do
-          members = seen ++ ids
-          next = answer["page_token"]
-
-          cond do
-            answer["has_more"] === false -> {:ok, Enum.uniq(members)}
-            answer["has_more"] !== true -> :incomplete
-            page >= @chat_member_page_limit -> :incomplete
-            not present?(next) -> :incomplete
-            true -> lark_chat_members(api, connect, chat_id, page + 1, next, members)
-          end
-        else
-          :incomplete
-        end
-
-      _other ->
-        :error
-    end
-  end
 
   defp read_lark(api, connect, path, params \\ %{}) do
     api.get(connect, path, params)

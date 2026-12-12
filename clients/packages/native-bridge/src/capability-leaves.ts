@@ -436,6 +436,8 @@ export const notchTaskItemSchema = z.object({
   conversationId: z.string().min(1).max(256),
   groupId: z.string().min(1).max(256),
   id: z.string().min(1).max(256),
+  /** Raw normalized live step or agent progress inside `subtitle`, when the row carries progress. */
+  progressText: z.string().max(2_048).optional(),
   /** Quick Chat uses `sent` after Home accepts its message; settled rows show no progress. */
   /** When the Task's latest run started (Unix milliseconds); a row dismissed in the Notch comes back at its next run. */
   runStartedAt: z.number().int().min(1).optional(),
@@ -888,6 +890,7 @@ export const nativeCorePortMessageSchema = z.discriminatedUnion("kind", [
 ]);
 
 export type NativeRendererWindowRole =
+  | "point-to-ask"
   | "site-permission-menu"
   | "meeting-recorder-window"
   | "main-window"
@@ -1354,6 +1357,10 @@ export const commaDefaultHomeViewSchema = z.enum([
 // the local file match runs only while it is on, and nothing goes to the cloud ranker. PR 1 reads native chat and
 // mail apps only; browsers stay off until real-device data can tell a web message box from an editor. Local CLI runtimes are not
 // a device setting: they are scoped to (user, workspace, device, runtime) on the server (REQ-GOV-05, PR 2).
+export const PROACTIVITY_MAX_AUTHORIZED_DOC_ROOTS = 16;
+const docRoots = z
+  .array(z.string().max(1024))
+  .max(PROACTIVITY_MAX_AUTHORIZED_DOC_ROOTS);
 /** The most exclusions a patch may save; the sensor refuses (and reads nothing) past them. */
 export const PROACTIVITY_MAX_BLOCKED_APPS = 256;
 export const PROACTIVITY_MAX_BLOCKED_WINDOW_PATTERNS = 128;
@@ -1362,6 +1369,7 @@ export const proactivitySettingsSchema = z
     sensorEnabled: z.boolean().default(false),
     fileLocalMatchEnabled: z.boolean().default(true),
     fileCloudRankEnabled: z.boolean().default(false),
+    authorizedDocRoots: docRoots.default([]),
     blockedAppBundleIds: z.array(z.string()).default([]),
     /**
      * Window titles, matched by containment, of the apps lane F reads. A saved list over the limits is kept as it
@@ -1380,6 +1388,7 @@ export const proactivitySettingsPatchSchema = z
     sensorEnabled: z.boolean().optional(),
     fileLocalMatchEnabled: z.boolean().optional(),
     fileCloudRankEnabled: z.boolean().optional(),
+    authorizedDocRoots: docRoots.optional(),
     blockedAppBundleIds: z
       .array(z.string().max(255))
       .max(PROACTIVITY_MAX_BLOCKED_APPS)
@@ -1941,6 +1950,7 @@ export const windowResizeSettledSchema = z
 
 export const nativeRendererIdentitySchema = z.object({
   role: z.enum([
+    "point-to-ask",
     "site-permission-menu",
     "meeting-recorder-window",
     "main-window",
@@ -4351,71 +4361,6 @@ export const filesOpenDownloadCapability = defineNativeCapability({
   webFallback: unavailableFilesOpenDownloadResult,
 });
 
-export const recommendationMediaLoadInputSchema = z
-  .object({
-    url: z
-      .string()
-      .min(1)
-      .max(8_192)
-      .url()
-      .refine(
-        (value) => /^https:\/\/(?![^/?#]*@)/i.test(value),
-        "Routine media URLs must use credential-free HTTPS."
-      ),
-  })
-  .strict();
-
-export type RecommendationMediaLoadInput = z.infer<
-  typeof recommendationMediaLoadInputSchema
->;
-
-const recommendationMediaPngSchema = z.custom<Uint8Array>(
-  (value) =>
-    value instanceof Uint8Array &&
-    value.byteLength > 0 &&
-    value.byteLength <= 1024 * 1024,
-  "Expected a PNG byte array no larger than 1 MiB."
-);
-
-export const recommendationMediaLoadResultSchema = z.discriminatedUnion("status", [
-  z
-    .object({
-      pngImage: recommendationMediaPngSchema,
-      status: z.literal("ready"),
-    })
-    .strict(),
-  z.object({ status: z.literal("unavailable") }).strict(),
-]);
-
-export type RecommendationMediaLoadResult = z.infer<
-  typeof recommendationMediaLoadResultSchema
->;
-
-const unavailableRecommendationMedia: RecommendationMediaLoadResult = {
-  status: "unavailable",
-};
-
-export const recommendationMediaLoadCapability = defineNativeCapability({
-  bridge: { method: "load", namespace: "recommendationMedia" },
-  channel: "comma:recommendation-media:load",
-  handler: {
-    exportName: "RecommendationMediaProvider",
-    member: "load",
-    module: "../../../apps/electron/src/main/modules/recommendation-media/index",
-    provider: "recommendationMedia",
-  },
-  id: "recommendationMedia.load",
-  input: recommendationMediaLoadInputSchema,
-  mock: unavailableRecommendationMedia,
-  output: recommendationMediaLoadResultSchema,
-  payloadClass: "binary",
-  permission: "recommendation-media.load",
-  sessionAdmission: "local_only",
-  sessionAdmissionRationale:
-    "Fetches bounded public HTTPS image bytes without Session state, credentials, or authenticated transport.",
-  webFallback: unavailableRecommendationMedia,
-});
-
 export const unavailableBrowserSidebarState = browserSidebarStateSchema.parse({
   active: false,
   available: false,
@@ -4625,6 +4570,93 @@ export type BrowserSitePermissionsInput = z.infer<
 /** Page actions in the browser page menu that the caller window performs. */
 export const browserPageMenuItemSchema = z.enum(["import-sign-ins", "open-external"]);
 export type BrowserPageMenuItem = z.infer<typeof browserPageMenuItemSchema>;
+// The window gets only what it draws. Main keeps the selection, file and Home identities.
+const pointToAskView = z.object({
+  selection: z.number(),
+  mode: z.enum(["picking", "panel"]),
+  originX: z.number(),
+  originY: z.number(),
+  anchor: z.object({ x: z.number(), y: z.number() }).optional(),
+  bounds: z
+    .object({ x: z.number(), y: z.number(), w: z.number(), h: z.number() })
+    .optional(),
+  bundleId: z.string().optional(),
+  appIcon: z.string().startsWith("data:image/png;base64,").optional(),
+  appName: z.string(),
+  summary: z.string(),
+  protectedTarget: z.boolean(),
+  status: z.enum([
+    "ready",
+    "sending",
+    "streaming",
+    "answered",
+    "mixed_pending",
+    "mixed_done",
+    "missing_source",
+    "error",
+  ]),
+  draftText: z.string(),
+  messages: z.array(
+    z.object({ role: z.enum(["assistant", "user"]), text: z.string(), id: z.string() })
+  ),
+});
+export type PointToAskView = z.infer<typeof pointToAskView>;
+const pointToAskAction = z.union([
+  z.object({ action: z.literal("interactive"), value: z.boolean() }).strict(),
+  z.object({ action: z.enum(["ready", "cancel", "retry", "openMain"]) }).strict(),
+  z
+    .object({ action: z.enum(["hover", "select"]), x: z.number(), y: z.number() })
+    .strict(),
+  z.object({ action: z.literal("submit"), text: z.string().min(1) }).strict(),
+  z
+    .object({
+      action: z.literal("paint"),
+      mode: z.enum(["picking", "panel"]),
+      height: z.number().positive(),
+    })
+    .strict(),
+]);
+export type PointToAskAction = z.infer<typeof pointToAskAction>;
+export const pointToAskActCapability = defineNativeCapability({
+  id: "pointToAsk.act",
+  bridge: { namespace: "pointToAsk", method: "act" },
+  channel: "comma:point-to-ask:act",
+  permission: "point-to-ask.control",
+  handler: {
+    exportName: "PointToAskProvider",
+    member: "act",
+    provider: "pointToAsk",
+    module: "../../../apps/electron/src/main/point-to-ask",
+  },
+  sessionAdmission: "local_only",
+  sessionAdmissionRationale:
+    "Only the selection window can act. Main checks the active workspace and admits Home calls under the current session.",
+  input: z.object({ selection: z.number(), command: pointToAskAction }).strict(),
+  output: z.void(),
+  mock: undefined,
+  webFallback: undefined,
+});
+export const pointToAskChangedEvent = defineNativeEvent({
+  id: "pointToAsk.changed",
+  bridge: { namespace: "pointToAsk", method: "onChanged" },
+  channel: "comma:point-to-ask:changed",
+  permission: "point-to-ask.control",
+  target: { type: "window", windowId: "point-to-ask" },
+  payload: pointToAskView.nullable(),
+  mock: {
+    selection: 0,
+    mode: "picking",
+    originX: 0,
+    originY: 0,
+    appName: "",
+    summary: "",
+    protectedTarget: false,
+    status: "ready",
+    draftText: "",
+    messages: [],
+  },
+});
+
 export const sitePermissionMenuSnapshotSchema = z
   .object({
     /** The website's permissions; null when the page is not an HTTPS site. */
@@ -6939,25 +6971,6 @@ export const proactivityUnmuteAppCapability = defineNativeCapability({
     "Lifts a local per-app mute Main keeps in memory; no Session state.",
   webFallback: { ok: false },
 });
-export const proactivityResetCooldownsCapability = defineNativeCapability({
-  bridge: { method: "resetCooldowns", namespace: "proactivity" },
-  channel: "comma:proactivity:reset-cooldowns",
-  handler: {
-    exportName: "ProactivityProvider",
-    member: "resetCooldowns",
-    module: "../../../apps/electron/src/main/proactivity/proactivity-service",
-    provider: "proactivity",
-  },
-  id: "proactivity.resetCooldowns",
-  input: z.object({}).strict(),
-  mock: { ok: false },
-  output: proactivityOkSchema,
-  permission: "proactivity.control",
-  sessionAdmission: "local_only",
-  sessionAdmissionRationale:
-    "Clears local dismissals, cooldowns and mutes Main keeps in memory; daily limits stay.",
-  webFallback: { ok: false },
-});
 export const proactivityOpenAccessibilityPermissionCapability = defineNativeCapability({
   bridge: { method: "openAccessibilityPermission", namespace: "proactivity" },
   channel: "comma:proactivity:open-accessibility-permission",
@@ -7031,6 +7044,28 @@ export const proactivityPickExcludedAppCapability = defineNativeCapability({
   sessionAdmission: "local_only",
   sessionAdmissionRationale:
     "Opens the macOS app chooser and reads the chosen app's bundle id and name from its Info.plist; no Session state.",
+  webFallback: null,
+});
+export const proactivityPickAuthorizedDocFolderCapability = defineNativeCapability({
+  bridge: { method: "pickAuthorizedDocFolder", namespace: "proactivity" },
+  channel: "comma:proactivity:pick-authorized-doc-folder",
+  handler: {
+    exportName: "ProactivityProvider",
+    member: "pickAuthorizedDocFolder",
+    module: "../../../apps/electron/src/main/proactivity/proactivity-service",
+    provider: "proactivity",
+  },
+  id: "proactivity.pickAuthorizedDocFolder",
+  input: z.object({}).strict(),
+  mock: null,
+  output: z
+    .object({ path: z.string().min(1).max(1024) })
+    .strict()
+    .nullable(),
+  permission: "proactivity.control",
+  sessionAdmission: "local_only",
+  sessionAdmissionRationale:
+    "The macOS folder picker returns a local path without using Session state.",
   webFallback: null,
 });
 export const proactivitySetPausedCapability = defineNativeCapability({
@@ -7350,33 +7385,6 @@ export const proactivityDiscardDraftCapability = defineNativeCapability({
     "Main calls /v1/comma/proactive with its own current-session credential under its authorization epoch; the renderer sends no credential and Main checks the workspace and device are its current ones.",
   webFallback: { ok: false },
 });
-export const proactivityUndoDiscardDraftCapability = defineNativeCapability({
-  bridge: { method: "undoDiscardDraft", namespace: "proactivity" },
-  channel: "comma:proactivity:undo-discard-draft",
-  handler: {
-    exportName: "ProactiveProposalsProvider",
-    member: "undoDiscardDraft",
-    module: "../../../apps/electron/src/main/proactivity/tr-orchestrator",
-    provider: "proactiveProposals",
-  },
-  id: "proactivity.undoDiscardDraft",
-  input: z
-    .object({
-      workspaceId: proactiveWorkspaceIdSchema,
-      draftId: proactiveIdSchema,
-      rowGeneration: z.number().int().positive(),
-    })
-    .strict(),
-  mock: { ok: false, errorCode: "unavailable" },
-  output: z
-    .object({ ok: z.boolean(), errorCode: proactiveErrorCodeSchema.optional() })
-    .strict(),
-  permission: "proactivity.proposals",
-  sessionAdmission: "local_only",
-  sessionAdmissionRationale:
-    "Main calls /v1/comma/proactive with its own current-session credential under its authorization epoch; the renderer sends no credential and Main checks the workspace and device are its current ones.",
-  webFallback: { ok: false, errorCode: "unavailable" },
-});
 export const proactivityApplyProposalCapability = defineNativeCapability({
   bridge: { method: "applyProposal", namespace: "proactivity" },
   channel: "comma:proactivity:apply-proposal",
@@ -7413,32 +7421,6 @@ export const proactivityApplyProposalCapability = defineNativeCapability({
   sessionAdmissionRationale:
     "Main calls /v1/comma/proactive with its own current-session credential under its authorization epoch; the renderer sends no credential and Main checks the workspace and device are its current ones.",
   webFallback: { ok: false, errorCode: "unavailable" },
-});
-export const proactivityDismissProposalCapability = defineNativeCapability({
-  bridge: { method: "dismissProposal", namespace: "proactivity" },
-  channel: "comma:proactivity:dismiss-proposal",
-  handler: {
-    exportName: "ProactiveProposalsProvider",
-    member: "dismissProposal",
-    module: "../../../apps/electron/src/main/proactivity/tr-orchestrator",
-    provider: "proactiveProposals",
-  },
-  id: "proactivity.dismissProposal",
-  input: z
-    .object({
-      workspaceId: proactiveWorkspaceIdSchema,
-      mailKey: proactiveIdSchema,
-      intentEpoch: z.string().min(1).max(128),
-      draftId: proactiveIdSchema.optional(),
-    })
-    .strict(),
-  mock: { ok: false },
-  output: proactivityOkSchema,
-  permission: "proactivity.proposals",
-  sessionAdmission: "local_only",
-  sessionAdmissionRationale:
-    "Main calls /v1/comma/proactive with its own current-session credential under its authorization epoch; the renderer sends no credential and Main checks the workspace and device are its current ones.",
-  webFallback: { ok: false },
 });
 export const proactivityOpenExternalSourceCapability = defineNativeCapability({
   bridge: { method: "openExternalSource", namespace: "proactivity" },
@@ -9380,7 +9362,6 @@ export const nativeCapabilityRegistry = [
   filesListOpenApplicationsCapability,
   filesRevealDownloadCapability,
   filesOpenDownloadCapability,
-  recommendationMediaLoadCapability,
   browserSidebarOpenCapability,
   browserSidebarUpdateCapability,
   browserSidebarCaptureCapability,
@@ -9392,6 +9373,7 @@ export const nativeCapabilityRegistry = [
   browserSidebarShowPermissionsCapability,
   browserSidebarListImportProfilesCapability,
   browserSidebarImportCookiesCapability,
+  pointToAskActCapability,
   sitePermissionMenuStateCapability,
   sitePermissionMenuActCapability,
   peersConnectCapability,
@@ -9435,17 +9417,15 @@ export const nativeCapabilityRegistry = [
   meetingPresenceIconCapability,
   proactivityStateCapability,
   proactivityUnmuteAppCapability,
-  proactivityResetCooldownsCapability,
   proactivityOpenAccessibilityPermissionCapability,
   proactivityPreviewFileCardCapability,
   proactivityPickExcludedAppCapability,
+  proactivityPickAuthorizedDocFolderCapability,
   proactivitySetPausedCapability,
   proactivityPreviewDraftCapability,
   proactivitySaveDraftLocalCapability,
   proactivityDiscardDraftCapability,
-  proactivityUndoDiscardDraftCapability,
   proactivityApplyProposalCapability,
-  proactivityDismissProposalCapability,
   proactivityOpenExternalSourceCapability,
   proactivityListDraftsCapability,
   proactivityRefreshLocalRunCapability,
@@ -9492,6 +9472,7 @@ export const nativeCapabilityRegistry = [
 
 export const nativeEventRegistry = [
   applicationMenuCommandEvent,
+  pointToAskChangedEvent,
   sitePermissionMenuChangedEvent,
   appPreferencesChangedEvent,
   connectorRuntimeStateChangedEvent,

@@ -16,6 +16,7 @@ export interface ProactivitySettingsValue {
   fileCloudRankEnabled: boolean;
   /** Apps whose message boxes the sensor never reads. */
   blockedAppBundleIds: string[];
+  authorizedDocRoots: string[];
   /** Text in window titles, matched by containment, whose windows the sensor never reads. */
   blockedWindowPatterns: string[];
 }
@@ -56,6 +57,7 @@ export const defaultProactivitySettings: ProactivitySettingsValue = {
   fileLocalMatchEnabled: false,
   fileCloudRankEnabled: false,
   blockedAppBundleIds: [],
+  authorizedDocRoots: [],
   blockedWindowPatterns: [],
 };
 

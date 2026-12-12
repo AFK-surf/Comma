@@ -1091,7 +1091,10 @@ describe("Electron main composition root", () => {
     }
   });
 
-  it("replays a cold-start ready empty workspaces list to pruneWorkspaces after connectorRuntime is constructed", async () => {
+  async function startWithEmptyWorkspaces(
+    overrides: Partial<ElectronMainRuntimeDeps> = {},
+    flags: { pointToAskEnabled?: true } = {}
+  ) {
     const rootDir = mkdtempSync(join(tmpdir(), "comma-main-empty-ws-"));
     tempDirs.push(rootDir);
     const connectorsRootDir = join(rootDir, "connectors");
@@ -1101,6 +1104,7 @@ describe("Electron main composition root", () => {
     let workspacesListener: ((value: unknown) => void) | undefined;
 
     const app = await createTestElectronMainContext({
+      ...overrides,
       connectorsRootDir,
       createCoreHost: ({ session }) =>
         ({
@@ -1147,7 +1151,7 @@ describe("Electron main composition root", () => {
                 if (topic.topic === "workspaces") {
                   workspacesListener = onValue;
                   // Emit synchronously during startup BEFORE connectorRuntime is constructed.
-                  onValue({ status: "ready", workspaces: [] });
+                  onValue({ status: "ready", workspaces: [], ...flags });
                 }
                 return () => {};
               },
@@ -1190,16 +1194,78 @@ describe("Electron main composition root", () => {
       },
     });
 
+    return {
+      app,
+      restoredMint,
+      mintCount: () => connectorMintCount,
+      update: (value: unknown) => workspacesListener?.(value),
+    };
+  }
+
+  it("replays Point to Ask on startup and retires the shortcut, tray row and window on sign-out", async () => {
+    const shortcut = { set: vi.fn(), dispose: vi.fn() };
+    const destroyWindow = vi.fn();
+    const tray = vi.fn<NonNullable<ElectronMainRuntimeDeps["onStatusTrayChanged"]>>();
+    const { app, update } = await startWithEmptyWorkspaces(
+      {
+        pointToAsk: {
+          shortcut,
+          destroyWindow,
+          prewarm: vi.fn(),
+          pointer: vi.fn(),
+          openWindow: vi.fn(),
+          openMain: vi.fn(),
+        },
+        onStatusTrayChanged: tray,
+      },
+      { pointToAskEnabled: true }
+    );
+    const on = { status: "ready", workspaces: [], pointToAskEnabled: true };
+    try {
+      expect(shortcut.set).toHaveBeenCalledOnce();
+      expect(tray.mock.lastCall?.[0].pointToAskEnabled).toBe(true);
+      update({ ...on, status: "loading" });
+      expect(shortcut.dispose).toHaveBeenCalledOnce();
+      update({ ...on, pointToAskEnabled: false, proactivityEnabled: true });
+      expect(app.pointToAsk?.enabled).toBe(false);
+      update(on);
+      expect(shortcut.set).toHaveBeenCalledTimes(2);
+      const state = app.session.state();
+      app.session.gate(
+        {
+          ...state,
+          phase: "signed_out",
+          principal: null,
+          session: null,
+          generation: state.generation + 1,
+          revision: state.revision + 1,
+          reason: "user_signed_out",
+        },
+        null
+      );
+      expect(shortcut.dispose).toHaveBeenCalledTimes(2);
+      expect(destroyWindow).toHaveBeenCalledTimes(2);
+      expect(tray.mock.lastCall?.[0].pointToAskEnabled).toBe(false);
+      update(on);
+      expect(app.pointToAsk?.enabled).toBe(false);
+      expect(shortcut.set).toHaveBeenCalledTimes(2);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("replays a cold-start ready empty workspaces list to pruneWorkspaces after connectorRuntime is constructed", async () => {
+    const { app, update, mintCount, restoredMint } = await startWithEmptyWorkspaces();
     try {
       expect(app.session.state().phase).toBe("signed_in");
       app.connectorRuntime.prewarm("wsp_stale_cached");
       expect(
         await app.connectorRuntime.registrationTarget("wsp_stale_cached")
       ).toBeNull();
-      expect(connectorMintCount).toBe(0);
+      expect(mintCount()).toBe(0);
 
       // Positive control: once a confirmed workspace arrives, the same runtime mints normally.
-      workspacesListener?.({
+      update({
         status: "ready",
         workspaces: [
           {
@@ -1211,7 +1277,7 @@ describe("Electron main composition root", () => {
       });
       app.connectorRuntime.prewarm("wsp_restored");
       await expect(restoredMint.promise).resolves.toBe("wsp_restored");
-      expect(connectorMintCount).toBe(1);
+      expect(mintCount()).toBe(1);
     } finally {
       await app.close();
     }

@@ -35,7 +35,9 @@ defmodule AlertRouter.SourceContractTest do
         |> replace_environment(environment)
 
       project =
-        if environment == "production", do: "example-prod-project", else: "example-staging-project"
+        if environment == "production",
+          do: "example-prod-project",
+          else: "example-staging-project"
 
       payload =
         gcp_payload()
@@ -66,12 +68,17 @@ defmodule AlertRouter.SourceContractTest do
       "comma_grafana:stg_llm_ttft" => "llm",
       "comma_grafana:stg_meeting_runtime_lost" => "meetings",
       "comma_grafana:stg_meeting_stuck_nonterminal" => "meetings",
-      "comma_grafana:stg_meeting_delivery_error" => "meetings"
+      "comma_grafana:stg_meeting_delivery_error" => "meetings",
+      "comma_grafana:stg_proactive_tr_accept_rate" => "proactivity",
+      "comma_grafana:prod_proactive_tr_accept_rate" => "proactivity"
     }
 
-    assert length(projection["rules"]) == map_size(expected_services)
+    rules = projection["rules"] ++ projection["production_rules"]
+    assert length(rules) == map_size(expected_services)
 
-    for rule <- projection["rules"] do
+    for rule <- rules do
+      dashboard = rule["annotations"]["__dashboardUid__"]
+
       alert =
         grafana_payload()["alerts"]
         |> hd()
@@ -79,7 +86,7 @@ defmodule AlertRouter.SourceContractTest do
         |> Map.put("annotations", rule["annotations"])
         |> Map.put(
           "dashboardURL",
-          "https://afksurf.grafana.net/d/#{rule["annotations"]["__dashboardUid__"]}/owned"
+          dashboard && "https://afksurf.grafana.net/d/#{dashboard}/owned"
         )
         |> Map.put(
           "generatorURL",
@@ -93,7 +100,13 @@ defmodule AlertRouter.SourceContractTest do
       assert {:ok, [event]} = Grafana.normalize(payload, ~U[2026-04-25 14:13:20Z])
       assert event.policy_identity == ["grafana", policy]
       assert event.service == Map.fetch!(expected_services, policy)
-      assert event.environment == "staging"
+
+      expected =
+        if policy == "comma_grafana:prod_proactive_tr_accept_rate",
+          do: "production",
+          else: "staging"
+
+      assert event.environment == expected
     end
   end
 

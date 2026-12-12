@@ -76,7 +76,7 @@ pub fn prepare_default_root(w : World, root : String, legacy_roots : Array[Strin
 ///|
 /// Classified result of `synch source ls` for a single space:
 /// distinguishes missing, filesystem source (with non-empty path), and non-filesystem source (e.g. `api`).
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum PublishedSource {
   Missing
   Filesystem(String)
@@ -313,7 +313,7 @@ fn validate_ls_rel_path(rest : String) -> Option[String] {
 
 ///|
 /// One parsed version row from `synch status <space>/<path>` (`parseSynchVersions`).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct SynchParsedVersion {
   pub root : String
   pub kind : String
@@ -474,7 +474,7 @@ fn extract_count_after(text : String, label : String) -> Int {
 
 ///|
 /// Counts parsed from `synch adopt-tree` (`index.ts` `parseSynchAdoptTree`).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct SynchAdoptCounts {
   pub adopt : Int
   pub current : Int
@@ -495,7 +495,7 @@ pub fn parse_synch_adopt_tree(text : String) -> SynchAdoptCounts {
 
 ///|
 /// Counts parsed from `synch replica sync` (`index.ts` `parseSynchReplicaSync`).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct SynchReplicaCounts {
   pub written : Int
   pub current : Int
@@ -553,7 +553,7 @@ pub fn parse_synch_id(text : String) -> (String, String, String) {
 
 ///|
 /// Opaque staged file entry kept by the desktop host (`staged-imports.ts`).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct StagedImport {
   pub ref_id : String
   pub name : String
@@ -656,7 +656,7 @@ pub fn safe_drive_rel_path(folder : Array[String], name : String) -> Option[Stri
 
 ///|
 /// Per-space local settings persisted in `<dataDir>/comma-drive-settings.json`.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct SpaceLocalSetting {
   pub space_id : String
   pub auto_adopt : Option[Bool]
@@ -666,7 +666,7 @@ pub struct SpaceLocalSetting {
 
 ///|
 /// Full settings document persisted in `<dataDir>/comma-drive-settings.json`.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct DriveSettingsData {
   pub next_space_seq : Int
   pub spaces : Array[SpaceLocalSetting]

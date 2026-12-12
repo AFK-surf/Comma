@@ -8,7 +8,7 @@ apple="${COMMA_APPLE_DIR:?}"
 packages="$apple/../../packages"
 out="$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/core.hbc"
 sources=("$packages"/{core,core-kernel,chat-contract,session-contract,recommendation-contract,mesh,i18n}/src
-  "$packages/core/scripts" "$packages/i18n/messages" "$apple/../android/gradle/libs.versions.toml")
+  "$packages/core/scripts" "$apple/../../shared/i18n/messages" "$apple/../android/gradle/libs.versions.toml")
 mini_app_out="$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/mini-app-host.js"
 mkdir -p "$(dirname "$mini_app_out")"
 cd "$packages/core"

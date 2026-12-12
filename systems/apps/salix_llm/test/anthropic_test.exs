@@ -1,11 +1,11 @@
 defmodule SalixLlm.AnthropicTest do
   @moduledoc """
   The Anthropic client: message conversion, response parsing,
-  SSE-stream decoding, and `complete/2` against a mock Messages API server.
+  SSE-stream decoding, and requests to mock Messages API servers.
   """
   use SystemsClock.Case, async: false
 
-  alias SalixLlm.{Convert, Stream, Anthropic}
+  alias SalixLlm.{Anthropic, Convert, MockSSEServer, Stream}
 
   describe "Convert.to_anthropic/1" do
     test "maps user, assistant+tool_calls, tool, and summary messages" do
@@ -189,6 +189,48 @@ defmodule SalixLlm.AnthropicTest do
                )
 
       assert SalixLlm.MockAnthropic.last_request()["output_config"] == %{"effort" => "low"}
+    end
+  end
+
+  test "streams Anthropic requests with the configured effort and omits unset effort" do
+    start_supervised!(MockSSEServer)
+
+    port =
+      start_bandit_retry!(fn p ->
+        {Bandit, plug: MockSSEServer, port: p, thousand_island_options: [num_acceptors: 2]}
+      end)
+
+    llm_opts = %{
+      "protocol" => "anthropic",
+      "model" => "claude-sonnet-5-5",
+      "base_url" => "http://127.0.0.1:#{port}",
+      "api_key" => "test-key"
+    }
+
+    messages = [%{role: "user", content: "classify"}]
+    tools = [echo_tool_spec()]
+    on_delta = fn _ -> :ok end
+
+    assert {:assistant, "Hello there", [_]} =
+             Anthropic.complete_stream(messages, tools, on_delta, llm_opts)
+
+    request = MockSSEServer.last_request()
+    assert request["stream"] == true
+    refute Map.has_key?(request, "output_config")
+
+    for model <- [
+          "claude-sonnet-5-5",
+          "anthropic/claude-sonnet-5.5",
+          "claude-opus-4.6",
+          "claude-sonnet-5-5-20261201"
+        ] do
+      opts = Map.merge(llm_opts, %{"model" => model, "reasoning_effort" => "low"})
+
+      assert {:assistant, "Hello there", [_]} =
+               Anthropic.complete_stream(messages, tools, on_delta, opts)
+
+      assert %{"model" => ^model, "stream" => true, "output_config" => %{"effort" => "low"}} =
+               MockSSEServer.last_request()
     end
   end
 

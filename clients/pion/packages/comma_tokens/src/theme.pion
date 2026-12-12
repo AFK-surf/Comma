@@ -6,7 +6,7 @@
 
 ///|
 /// A theme sample: hue in degrees, peak chroma gain, sample lightness (0.5: every token's own).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct Theme {
   h : Double
   c : Double

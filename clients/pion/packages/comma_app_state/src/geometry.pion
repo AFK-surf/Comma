@@ -77,7 +77,7 @@ pub let drive_space_rail_width : Double = 320.0
 
 ///|
 /// Which of Home's rails are out of the layout (true: folded).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct RailFolds {
   greet : Bool
   tasks : Bool
@@ -190,7 +190,7 @@ pub fn route_width_for(window_width : Double, rail : Bool, trailing_inset : Doub
 
 ///|
 /// A spring's stiffness and damping per unit mass (@comma/ui/motion SpringConfig, mass 1).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct SpringConfig {
   stiffness : Double
   damping : Double
@@ -202,7 +202,7 @@ pub let rail_fold_spring : SpringConfig = SpringConfig::{ stiffness: 275.0, damp
 
 ///|
 /// A spring's position and velocity.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct SpringState {
   position : Double
   velocity : Double

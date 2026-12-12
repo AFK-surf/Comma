@@ -71,7 +71,6 @@ import { PersonalMeetings } from "./meeting/personal-meetings.ts";
 import { UpcomingMeetings } from "./meeting/upcoming-meetings.ts";
 import { registerNoVoiceCall, VoiceCall } from "./voice-call.ts";
 import { Recommendations } from "./recommendations.ts";
-import { RecommendationMock } from "./recommendation-mock.ts";
 import { Recordings } from "./recordings.ts";
 import { registerScreenDebug } from "./screen-debug.ts";
 import { registerScreenLogs } from "./screen-logs.ts";
@@ -193,7 +192,6 @@ export class Core {
   readonly linkPreviews: LinkPreviews;
   readonly taskPreviews: TaskPreviews;
   readonly groupTasks: GroupTasks;
-  readonly recommendationMock: RecommendationMock;
   readonly mentionTasks: MentionTasks;
   readonly chatSuggestions: ChatSuggestions;
   readonly slackDirectories: SlackDirectories;
@@ -411,11 +409,6 @@ export class Core {
     this.search = new Search(ctx, this.workspaces);
     this.skills = new Skills(ctx);
     this.recommendations = new Recommendations(ctx, this.workspaces);
-    this.recommendationMock = new RecommendationMock(
-      ctx,
-      this.workspaces,
-      this.recommendations
-    );
     this.linkPreviews = new LinkPreviews(ctx);
     this.taskPreviews = new TaskPreviews(ctx);
     this.groupTasks = new GroupTasks(ctx);

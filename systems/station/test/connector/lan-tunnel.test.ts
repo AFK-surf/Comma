@@ -14,11 +14,11 @@ const b64 = (s: string | Buffer) => Buffer.from(s).toString("base64");
 /** Dials a listener through lan_tcp_dial; returns the session, the frames it sent, and the accepted server end. */
 function openTunnel(net: ReturnType<typeof memoryNet>) {
   return Effect.gen(function* () {
-    const accepted = yield* net.listen("127.0.0.1", 4022);
+    const { accepted, port } = yield* net.listen("127.0.0.1");
     const frames = yield* Queue.unbounded<Message>();
     const c = makeConnector({}, net.layer);
     const session = c.claimConnection((m) => Queue.offer(frames, m).pipe(Effect.asVoid));
-    const result = yield* c.lanTcpDial(session, "t1", { host: "127.0.0.1", port: 4022 });
+    const result = yield* c.lanTcpDial(session, "t1", { host: "127.0.0.1", port });
     const server = yield* Queue.take(accepted);
     const next = Effect.gen(function* () {
       const m = yield* Queue.take(frames);
@@ -107,7 +107,7 @@ test("TestLANTCPDialEndsWithTheSocketAndRefusesBadPorts", () =>
       for (const port of [0, 70000]) {
         assert.ok(Exit.isFailure(yield* Effect.exit(c.lanTcpDial(session, "bad", { host: "127.0.0.1", port }))), `port ${port} accepted`);
       }
-      assert.ok(Exit.isFailure(yield* Effect.exit(c.lanTcpDial(session, "refused", { host: "127.0.0.1", port: 4999 }))), "closed port accepted");
+      assert.ok(Exit.isFailure(yield* Effect.exit(c.lanTcpDial(session, "refused", { host: "127.0.0.1", port: net.unusedPort() }))), "closed port accepted");
       assert.equal(session.tunnelCount(), 0, "failed dials left tunnels");
       session.close("canceled");
     }),

@@ -1,0 +1,46 @@
+{
+  "v": 1,
+  "id": "sidebar.reverse",
+  "surface": "app",
+  "env": {
+    "viewport": [1440, 900],
+    "dpr": 2,
+    "theme": "light",
+    "locale": "en",
+    "motion": "normal",
+    "epochMs": 1700000000000,
+    "seed": 7
+  },
+  "fixture": { "mode": "home_empty" },
+  "reducedMotionCheck": true,
+  "steps": [
+    {
+      "op": "check",
+      "id": "rest",
+      "nodes": ["home.headline"],
+      "expect": { "sidebarOpen": false }
+    },
+    { "op": "act", "kind": "toggle_sidebar", "target": "shell.sidebar_toggle" },
+    { "op": "step_frames", "count": 2 },
+    {
+      "op": "check",
+      "id": "mid_open",
+      "nodes": ["home.headline", "sidebar.panel"],
+      "expect": { "sidebarOpen": true }
+    },
+    { "op": "act", "kind": "toggle_sidebar", "target": "shell.sidebar_toggle" },
+    {
+      "op": "check",
+      "id": "reversed",
+      "nodes": ["home.headline", "sidebar.panel"],
+      "expect": { "sidebarOpen": false, "headlineRestored": true }
+    },
+    { "op": "settle", "maxFrames": 32 },
+    {
+      "op": "check",
+      "id": "settled",
+      "nodes": ["home.headline"],
+      "expect": { "sidebarOpen": false, "headlineRestored": true }
+    }
+  ]
+}

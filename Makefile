@@ -1,4 +1,4 @@
-.PHONY: storybook dev dev-backend dev-web dev-electron dev-real-llm dev-backend-real-llm dev-electron-real-llm dev-container-rebuild dev-container-restart dev-container-status dev-container-shell dev-systems-up dev-systems-up-recommendation-mock dev-systems-up-real-llm dev-systems-seed dev-systems-logs dev-systems-down salix-dev-up salix-dev-rebuild salix-dev-status salix-dev-logs salix-dev-down salix-dev-reset salix-dev-psql salix-dev-shell salix-dev-config salix-dev-info test-clients test-clients-smoke test-comma-telegram-ui-local test-systems test-comma-release-kubernetes-e2e test-comma-release-database-e2e test-bft-cli
+.PHONY: dev dev-backend dev-web dev-electron dev-real-llm dev-backend-real-llm dev-electron-real-llm dev-container-rebuild dev-container-restart dev-container-status dev-container-shell dev-systems-up dev-systems-up-real-llm dev-systems-seed dev-systems-logs dev-systems-down salix-dev-up salix-dev-rebuild salix-dev-status salix-dev-logs salix-dev-down salix-dev-reset salix-dev-psql salix-dev-shell salix-dev-config salix-dev-info test-clients test-clients-smoke test-comma-telegram-ui-local test-systems test-comma-release-kubernetes-e2e test-comma-release-database-e2e test-bft-cli
 .PHONY: test-resources test-systems-static test-all-local
 
 # Every make run installs the git hooks in scripts/git-hooks.
@@ -6,9 +6,6 @@ _ := $(shell sh scripts/git-hooks/install.sh)
 
 DEV_COMPOSE = docker compose -f systems/docker-compose.dev.yml -f systems/docker-compose.devcontainer.yml
 DEV_COMPOSE_REAL = $(DEV_COMPOSE) -f systems/docker-compose.devcontainer.real-llm.yml
-
-storybook:
-	pnpm --dir clients/packages/ui storybook
 
 dev: dev-web
 
@@ -30,10 +27,6 @@ dev-electron-real-llm: dev-systems-up-real-llm
 
 dev-systems-up:
 	$(DEV_COMPOSE) up -d --wait --wait-timeout 600 devcontainer
-
-dev-systems-up-recommendation-mock:
-	@echo "Recommendation mock is now toggled at runtime in Settings > Debug."
-	$(MAKE) dev-systems-up
 
 dev-systems-up-real-llm:
 	@test -f .local/comma-real-llm.env || (echo "Missing .local/comma-real-llm.env; see systems/README.md" >&2; exit 1)
@@ -102,11 +95,6 @@ test-clients-smoke:
 test-comma-telegram-ui-local:
 	cd clients && pnpm smoke:telegram:local
 
-.PHONY: prototype-proactive-chat
-PROACTIVE_PROTOTYPE_ARGS ?= --serve
-prototype-proactive-chat:
-	bash systems/scripts/proactive-chat-prototype/run.sh $(PROACTIVE_PROTOTYPE_ARGS)
-
 test-systems:
 	cd systems && mix test --seed 0
 	systems/account-proxy/bootstrap.sh
@@ -159,8 +147,3 @@ tla-billing:
 
 tla-oauth-idp-key-rotation:
 	tla/oauth_idp_key_rotation/check.sh
-
-# Throwaway UI with fictional data. No backend or provider writes.
-.PHONY: prototype-proactive-ui
-prototype-proactive-ui:
-	node node_modules/vite/bin/vite.js --config clients/packages/app/vite.proactive-prototype.config.ts

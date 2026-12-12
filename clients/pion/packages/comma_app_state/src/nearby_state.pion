@@ -8,7 +8,7 @@
 ///|
 /// Someone nearby with Comma open: the receiver's id, the name it shows (“Ada’s Comma”), and how it was found
 /// (`airdrop`: right beside this Mac; `wifi`: on the same local network).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct NearbyPeer {
   pub id : String
   pub name : String
@@ -18,7 +18,7 @@ pub struct NearbyPeer {
 ///|
 /// An invite sent to a peer: `asking` until they answer, then `accepted` or `unanswered` (declined, or no answer in
 /// time); `unreachable` when it could not reach their computer at all.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct NearbyAsk {
   pub peer_id : String
   pub status : String
@@ -27,7 +27,7 @@ pub struct NearbyAsk {
 ///|
 /// An invite someone nearby sent this computer, held until the person answers the connect card or the sender gives up:
 /// its token, the host's request id, and the name the sender's computer gave ("" none).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct NearbyOffer {
   pub invite : String
   pub request_id : String
@@ -37,7 +37,7 @@ pub struct NearbyOffer {
 ///|
 /// What the host says of nearby (`NearbyState`): whether this computer can look, the scan (`idle`, `scanning`,
 /// `done`, `failed`), the receivers found, the asks sent and the offers held.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct NearbySnapshot {
   pub revision : Int
   pub available : Bool
@@ -56,7 +56,7 @@ pub fn nearby_empty() -> NearbySnapshot {
 ///|
 /// A file of an AirDrop transfer: its kind (image, video, document, archive, folder, file), its name, its size (-1
 /// unknown) and its preview where the host rendered one (an image source, its width and height; "" none).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct AirDropFile {
   pub kind : String
   pub name : String
@@ -71,7 +71,7 @@ pub struct AirDropFile {
 /// (`receiving`, `progress` once a size is known), and its result (`completed`, or `failed` with why: `no_chat`,
 /// `directory`, `transfer`, `attach`, `workspace`). `can_reveal` while received files stay on this Mac outside the
 /// draft (`unattached` of them).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct AirDropTransfer {
   pub request_id : String
   pub phase : String
@@ -88,7 +88,7 @@ pub struct AirDropTransfer {
 
 ///|
 /// What the host says of AirDrop reception (`AirDropState`): at most four transfers.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct AirDropSnapshot {
   pub revision : Int
   pub transfers : Array[AirDropTransfer]
@@ -117,7 +117,7 @@ pub fn NearbyModel::available(self : NearbyModel) -> Bool {
 
 ///|
 /// What changes nearby and AirDrop: the host's states, and what the pages ask.
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum NearbyAct {
   Said(NearbySnapshot)
   AirDropSaid(AirDropSnapshot)
@@ -136,7 +136,7 @@ pub enum NearbyAct {
 
 ///|
 /// What nearby and AirDrop ask of the host.
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum NearbyFx {
   NearbyFind
   NearbyAsk(String, String)

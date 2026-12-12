@@ -12,7 +12,7 @@ import {
   parseReplayJsonl,
   replayLaneF,
   REPLAY_NOW,
-} from "../offline-eval";
+} from "./offline-eval";
 
 const jsonl = (lines: unknown[]) =>
   lines.map((line) => JSON.stringify(line)).join("\n");

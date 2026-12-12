@@ -16,9 +16,5 @@
   },
   "dependencies": {
     "zod": "^4.4.3"
-  },
-  "devDependencies": {
-    "prettier": "^3.8.4",
-    "typescript": "^6.0.3"
   }
 }

@@ -176,23 +176,117 @@ test "velopack: the candidate ledger round-trips and refuses what is not one" {
   debug_assert(parse_velo_ledger(velo_ledger_json(VeloLedger::{ ..l, sha256: "aa" })) == None, "no digest")
 }
 
-test "velopack: failed is sticky per artefact; one manual retry" {
+test "velopack: failed is sticky per artefact; bounded next-start auto-retries, independent manual retry, and corrupt stop" {
   let failed = VeloLedger::{ ..ledger(VeloState::VeloFailed), attempts: [VeloAttempt::{ how: "start", result: "failed" }] }
-  // (a check that finds the same artefact again keeps it failed; another artefact replaces it)
+  // (a check that finds the same artefact again keeps it failed, even if renamed; another artefact replaces it)
   debug_assert(velo_ledger_after_download(Some(failed), ledger(VeloState::VeloReady)) == failed, "same SHA-256 stays failed")
+  let same_sha_renamed = VeloLedger::{ ..ledger(VeloState::VeloReady), file: "p2-renamed-full.nupkg" }
+  debug_assert(velo_ledger_after_download(Some(failed), same_sha_renamed) == failed, "same SHA-256 with renamed file keeps failed budget")
   let other = VeloLedger::{ ..ledger(VeloState::VeloReady), version: "2.0.0-pion.3", file: "p3-full.nupkg", sha256: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" }
   debug_assert(velo_ledger_after_download(Some(failed), other) == other, "a higher fix replaces it")
-  debug_assert(!velo_may_apply(failed, "start"), "a start never applies a failed one")
+
+  // Transient failure allows bounded automatic next-start retries (up to VELO_START_AUTO_RETRIES = 2) AND manual button retry.
+  debug_assert(velo_may_apply(failed, "start"), "first transient failure allows next-start auto-retry")
   debug_assert(velo_may_apply(failed, "button"), "the button may retry it once")
-  // (the first hand-over was by the button and failed: the one retry by hand is still left)
   let first_by_button = VeloLedger::{ ..failed, attempts: [VeloAttempt::{ how: "button", result: "failed" }] }
-  debug_assert(velo_may_apply(first_by_button, "button") && !velo_may_apply(first_by_button, "start"), "a first failure by the button still leaves the retry")
-  let retried = match velo_reconcile(velo_starting(failed, "retry"), "2.0.0-pion.1", true, false) {
+  debug_assert(velo_may_apply(first_by_button, "button") && velo_may_apply(first_by_button, "start"), "first button failure allows both next-start auto-retry and manual retry")
+
+  // Auto-retry #1 fails -> auto-retry #2 still allowed; spawn-failed does not consume budget.
+  let auto1 = match velo_reconcile(velo_starting(failed, "start-retry"), "2.0.0-pion.1", true, false) {
     VeloReconcile::VeloKeep(l) => l
     _ => failed
   }
-  debug_assert(retried.state == VeloState::VeloFailed && !velo_may_apply(retried, "button"), "a failed manual retry is failed for good")
+  debug_assert(auto1.state == VeloState::VeloFailed && velo_may_apply(auto1, "start") && velo_may_apply(auto1, "button"), "after 1st failed start-retry, 2nd auto-retry and button retry remain")
+  let auto1_spawn_fail = velo_spawn_failed(velo_starting(auto1, "start-retry"), VeloState::VeloFailed)
+  debug_assert(auto1_spawn_fail.state == VeloState::VeloFailed && velo_may_apply(auto1_spawn_fail, "start"), "spawn-failed start-retry does not consume auto-retry budget")
+
+  // Auto-retry #2 fails -> auto-retry budget exhausted (stops looping), manual button retry still available.
+  let auto2 = match velo_reconcile(velo_starting(auto1_spawn_fail, "start-retry"), "2.0.0-pion.1", false, false) {
+    VeloReconcile::VeloKeep(l) => l
+    _ => auto1_spawn_fail
+  }
+  debug_assert(auto2.state == VeloState::VeloFailed && !velo_may_apply(auto2, "start"), "after 2 failed start-retries, automatic start retries stop")
+  debug_assert(velo_may_apply(auto2, "button"), "manual button retry remains available after auto-retries are exhausted")
+  debug_assert(parse_velo_ledger(velo_ledger_json(auto2)) == Some(auto2), "start-retry attempts round-trip through ledger JSON")
+
+  // Manual retry fails -> both button and start stop for this artefact.
+  let retried = match velo_reconcile(velo_starting(auto2, "retry"), "2.0.0-pion.1", true, false) {
+    VeloReconcile::VeloKeep(l) => l
+    _ => auto2
+  }
+  debug_assert(retried.state == VeloState::VeloFailed && !velo_may_apply(retried, "button") && !velo_may_apply(retried, "start"), "a failed manual retry stops both button and start")
+
+  // Pre-apply corruption (`FileBad`): terminal failure for this SHA-256 (stops both start and button; replaced only by a new SHA-256).
+  let corrupt = velo_corrupt(failed)
+  debug_assert(corrupt.state == VeloState::VeloFailed && !velo_may_apply(corrupt, "start") && !velo_may_apply(corrupt, "button"), "corrupt stops both start and button")
+  debug_assert(parse_velo_ledger(velo_ledger_json(corrupt)) == Some(corrupt), "corrupt ledger round-trips through JSON")
+  debug_assert(velo_ledger_after_download(Some(corrupt), ledger(VeloState::VeloReady)) == corrupt, "corrupt stays terminal failed for same SHA-256")
+  debug_assert(velo_ledger_after_download(Some(corrupt), same_sha_renamed) == corrupt, "corrupt stays terminal failed for same SHA-256 even if renamed")
+  debug_assert(velo_ledger_after_download(Some(corrupt), other) == other, "new SHA-256 replaces corrupt ledger")
+
   debug_assert(velo_may_apply(ledger(VeloState::VeloReady), "start") && !velo_may_apply(ledger(VeloState::VeloStarting), "button"), "ready either way, starting never")
+}
+
+test "velopack: velo_start reconciles failed without same-launch loop, auto-retries up to 2 next starts, then stops while keeping button retry" {
+  let slot : Array[Option[VeloLedger]] = [Some(velo_starting(ledger(VeloState::VeloReady), "start"))]
+  let read_fn = fn() -> LedgerRead {
+    match slot[0] {
+      Some(l) => LedgerRead::LedgerAt(l)
+      None => LedgerRead::LedgerAbsent
+    }
+  }
+  let write_fn = fn(l : VeloLedger) -> Bool {
+    slot[0] = Some(l)
+    true
+  }
+  let remove_fn = fn() -> Unit { slot[0] = None }
+  let handovers : Array[String] = []
+  let fake_hand_over = fn(how : String) -> Result[Unit, String] {
+    handovers.push(how)
+    match slot[0] {
+      Some(cur) => {
+        let tag = if cur.state == VeloState::VeloFailed { if how == "start" { "start-retry" } else { "retry" } } else { how }
+        slot[0] = Some(velo_starting(cur, tag))
+        Ok(())
+      }
+      None => Err("missing")
+    }
+  }
+  let run_start = fn(installed : String, restarted : Bool) -> VeloStart {
+    velo_start_core(installed, restarted, 0, fn(_) { () }, read_fn, write_fn, remove_fn, fn() { 0 }, fake_hand_over, fn(_) { () })
+  }
+
+  // Launch 1: reconciles VeloStarting -> VeloFailed; MUST return VeloGoOn with 0 hand-overs (no same-launch loop).
+  debug_assert(run_start("2.0.0-pion.1", false) == VeloStart::VeloGoOn, "launch 1 reconciles to failed and runs old version")
+  debug_assert(handovers.length() == 0, "no immediate re-apply on same launch that reconciled failure")
+
+  // Launch 2: VeloFailed on disk -> auto-retries (#1) with start-retry and returns VeloEndForUpdate.
+  debug_assert(run_start("2.0.0-pion.1", false) == VeloStart::VeloEndForUpdate, "launch 2 auto-retries (#1)")
+  debug_assert(handovers.length() == 1 && handovers[0] == "start", "hand_over called with start")
+
+  // Launch 3: 1st auto-retry failed -> reconciles to VeloFailed and runs old version.
+  debug_assert(run_start("2.0.0-pion.1", false) == VeloStart::VeloGoOn, "launch 3 reconciles auto-retry #1 failure")
+  debug_assert(handovers.length() == 1, "no same-launch retry on launch 3")
+
+  // Launch 4: auto-retries (#2) with start-retry and returns VeloEndForUpdate.
+  debug_assert(run_start("2.0.0-pion.1", false) == VeloStart::VeloEndForUpdate, "launch 4 auto-retries (#2)")
+  debug_assert(handovers.length() == 2, "hand_over called twice")
+
+  // Launch 5: 2nd auto-retry failed -> reconciles to VeloFailed (cap reached) and runs old version.
+  debug_assert(run_start("2.0.0-pion.1", false) == VeloStart::VeloGoOn, "launch 5 reconciles auto-retry #2 failure")
+  debug_assert(handovers.length() == 2, "no same-launch retry on launch 5")
+
+  // Launch 6: cap (2) exhausted -> MUST return VeloGoOn with 0 additional hand-overs, while button retry stays available.
+  debug_assert(run_start("2.0.0-pion.1", false) == VeloStart::VeloGoOn, "launch 6 stops auto-retrying after cap")
+  debug_assert(handovers.length() == 2, "auto-retry cap enforced")
+  match slot[0] {
+    Some(fin) => debug_assert(fin.state == VeloState::VeloFailed && !velo_may_apply(fin, "start") && velo_may_apply(fin, "button"), "button retry still preserved")
+    None => debug_assert(false, "ledger still present")
+  }
+
+  // Bonus: if an auto-retry succeeds (installed == 2.0.0-pion.2), velo_start removes the ledger and goes on.
+  slot[0] = Some(velo_starting(ledger(VeloState::VeloFailed), "start-retry"))
+  debug_assert(run_start("2.0.0-pion.2", true) == VeloStart::VeloGoOn && slot[0] is None, "successful auto-retry removes ledger")
 }
 
 test "velopack: a start judges only a hand-over under way, and never trusts a helper to start it" {

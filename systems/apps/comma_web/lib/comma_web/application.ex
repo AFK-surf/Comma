@@ -126,8 +126,13 @@ defmodule CommaWeb.Application do
     SystemsRuntime.put_env(:salix_meet, :comma_chat_mod, CommaWeb.PersonalMeetingPort)
 
     children =
-      maybe_pubsub_child(pubsub_server()) ++
+      CommaWeb.ProactiveLocalDocs.child_specs() ++
+        maybe_pubsub_child(pubsub_server()) ++
         [CommaWeb.StationPresence, CommaWeb.StationReleases, CommaWeb.DictationSocket] ++
+        [
+          CommaWeb.ProactiveFileThread,
+          {SystemsRuntime.TaskSupervisor, name: CommaWeb.ProactiveFileThread.Tasks}
+        ] ++
         [{SystemsRuntime.TaskSupervisor, name: CommaWeb.LinearAgent.TaskSupervisor}] ++
         [{SystemsRuntime.DynamicSupervisor, name: CommaWeb.ChannelLinkWatches}] ++
         CommaWeb.TelegramOIDC.child_specs() ++

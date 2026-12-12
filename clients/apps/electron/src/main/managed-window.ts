@@ -1,5 +1,6 @@
 type ManagedWindowId = string;
 type ManagedWindowRole =
+  | "point-to-ask"
   | "site-permission-menu"
   | "meeting-recorder-window"
   | "main-window"

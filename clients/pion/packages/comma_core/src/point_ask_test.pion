@@ -1,0 +1,181 @@
+// Focused unit tests for Point-to-Ask unified encoding, immutable retry binding, and strict 4-way source filtering.
+
+import "comma_protocol"
+import "json"
+
+fn sample_sc() -> comma_protocol::ScreenContext {
+  comma_protocol::ScreenContext::{
+    app_bundle_id: "com.apple.Safari",
+    app_name: "Safari",
+    window_title: Some("Q4 Metrics"),
+    window_url: Some("https://example.com/metrics"),
+    target_role: Some("AXGroup"),
+    target_title: Some("Revenue Chart"),
+    target_value: Some("128.4k"),
+    target_selected_text: None,
+    target_bounds: Some(comma_protocol::ScreenBounds::{ x: 120.0, y: 200.0, w: 320.0, h: 180.0 }),
+    siblings: ["Q3: 110k", "Q4: 128.4k"],
+  }
+}
+
+fn make_assistant_msg(id : String, text : String, src_ids : Option[Array[String]]) -> comma_protocol::SalixMessage {
+  let meta_str = match src_ids {
+    Some(ids) => {
+      let parts : Array[String] = []
+      for s in ids { parts.push("\"" + s + "\"") }
+      ",\"metadata\":{\"source_message_ids\":[" + parts.join(",") + "]}"
+    }
+    None => ""
+  }
+  let raw_str = "{\"message_id\":\"" + id + "\",\"kind\":\"message\",\"actor_type\":\"agent\",\"content\":[{\"type\":\"text\",\"text\":\"" + text + "\"}]" + meta_str + "}"
+  let j = match json::parse(raw_str) { Ok(v) => v; Err(_) => panic("bad json") }
+  match comma_protocol::decode_message(j, "$") { Ok(m) => m; Err(_) => panic("bad msg") }
+}
+
+test "point_ask: unified quick_chat encoding preserves message_type, screen_context and parent" {
+  let body = comma_protocol::quick_chat_send_body(
+    "Explain this chart",
+    "crid-1",
+    Some("Asia/Tokyo"),
+    screen_context=Some(sample_sc()),
+    reply_to_message_id=Some("msg-prev"),
+  )
+  debug_assert(body.get_str("message_type") == Some("quick_chat"), "must keep quick_chat message_type on point questions")
+  debug_assert(body.get_str("client_request_id") == Some("crid-1"), "client_request_id")
+  debug_assert(body.get_str("reply_to_message_id") == Some("msg-prev"), "reply_to_message_id")
+  debug_assert(body.get("screen_context").is_some(), "screen_context present")
+  let msg = body.get("message").unwrap_or(json::Json::Null)
+  debug_assert(msg.get_str("text") == Some("Explain this chart"),"question")
+
+}
+
+test "point_ask: screen_context validation rejects NUL, >20 siblings, >512B sibling, and >16KiB payload" {
+  debug_assert(sample_sc().validate(), "valid screen context")
+  let bad_app = comma_protocol::ScreenContext::{ ..sample_sc(), app_bundle_id: "" }
+  debug_assert(!bad_app.validate(), "empty bundle_id rejected")
+  let bad_nul = comma_protocol::ScreenContext::{ ..sample_sc(), target_title: Some("a\u{0000}b") }
+  debug_assert(!bad_nul.validate(), "NUL rejected")
+  let many : Array[String] = []
+  for i in 0..<21 { many.push("s" + i.to_string()) }
+  debug_assert(!comma_protocol::ScreenContext::{ ..sample_sc(), siblings: many }.validate(), ">20 siblings rejected")
+  let sb = StringBuilder::new()
+  for _ in 0..<600 { sb.write_string("x") }
+  debug_assert(!comma_protocol::ScreenContext::{ ..sample_sc(), siblings: [sb.to_string()] }.validate(), ">512B sibling rejected")
+}
+
+test "point_ask: only this turn may finish, including pre-ack messages, mixed batches and malformed sources" {
+  let old = ChatRow::Message(make_assistant_msg("old", "old", None))
+  let turn = PointTurn::new([old])
+  let late = ChatRow::Message(make_assistant_msg("late", "first", Some(["A"])))
+  let reply = ChatRow::Message(make_assistant_msg("reply", "second", Some(["B"])))
+  let session = ["A","B"]
+  debug_assert(turn.answer([reply],session) == PointAnswer::Waiting, "before ack")
+  turn.current_turn_msg_id = "B"
+  debug_assert(turn.answer([old,late],session) == PointAnswer::Waiting, "old or late response")
+  debug_assert(turn.answer([old,late,reply],session) == PointAnswer::Answer("reply","second"), "current answer")
+  let draft = comma_protocol::AssistantDraft::{conversation_id: "c", draft_id: "d", response_key: "r", revision: None,
+    source_message_ids: ["B"], status: .Streaming, text: "live" }
+  let stream = ChatRow::Draft(draft)
+  for _ in 0..<50 { debug_assert(turn.answer([late,stream],session) == PointAnswer::Streaming("live"), "stable projection") }
+  let changed = ChatRow::Draft(comma_protocol::AssistantDraft::{ ..draft,source_message_ids: ["B","external"] })
+  debug_assert(turn.answer([changed],session) == PointAnswer::Waiting, "same text no longer attributable")
+  let mixed = ChatRow::Message(make_assistant_msg("mix","private",Some(["B","outside"])))
+  debug_assert(turn.answer([mixed],session) == PointAnswer::Mixed, "suppress mixed text")
+  let missing = ChatRow::Message(make_assistant_msg("unknown","private",None))
+  debug_assert(turn.answer([missing],session) == PointAnswer::Unknown, "missing")
+  debug_assert(turn.answer([missing,reply],session) == PointAnswer::Answer("reply","second"), "prefer known")
+  for bad in ["null", "4", "false"] {
+    let raw = json::parse("{\"metadata\":{\"source_message_ids\":[\"B\"," + bad + "]}}").unwrap_or(json::Json::Null)
+    let m = comma_protocol::SalixMessage::{ ..make_assistant_msg("bad","bad",None), raw }
+    debug_assert(m.source_message_ids().length() == 0, "one bad item invalidates all sources")
+  }
+}
+
+fn point_list(flag : String) -> json::Json {
+  let data = "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Mine\",\"status\":\"ready\"}]"
+  json::parse(data + flag + "}").unwrap_or(json::Json::Null)
+}
+
+test "point_ask: only a fresh, explicit boolean grant for this account enables selection" {
+  let h = qc_host(); let c = h.core
+  debug_assert(!c.point_to_ask_enabled(),"missing flag")
+  let yes = point_list(",\"proactivity_enabled\":false,\"point_to_ask_enabled\":true")
+  c.on_workspaces(yes, request=c.fresh_id())
+  debug_assert(c.point_to_ask_enabled(),"independent grant")
+  let stale = c.fresh_id()
+  c.on_workspaces(point_list(",\"proactivity_enabled\":true,\"point_to_ask_enabled\":false"), request=c.fresh_id())
+  c.on_workspaces(yes, request=stale)
+  debug_assert(!c.point_to_ask_enabled(),"late response cannot restore access")
+  c.open_account_from_cache()
+  debug_assert(!c.point_to_ask_enabled(),"cached grant ignored")
+  for field in ["",",\"proactivity_enabled\":true",",\"point_to_ask_enabled\":\"true\"",",\"point_to_ask_enabled\":null"] {
+    c.on_workspaces(yes, request=c.fresh_id())
+    c.on_workspaces(point_list(field), request=c.fresh_id())
+    debug_assert(!c.point_to_ask_enabled(),"default off")
+  }
+  c.on_workspaces(yes, request=c.fresh_id())
+  c.on_workspaces(json::Json::Null, request=c.fresh_id())
+  debug_assert(!c.point_to_ask_enabled(),"bad response")
+  c.on_workspaces(yes, request=c.fresh_id())
+  h.cmd(.SignOut)
+  debug_assert(!c.point_to_ask_enabled(),"signed out")
+  let _ = h.respond("POST", "/v1/comma/auth/logout", 200, "{\"signed_out\":true}")
+  h.cmd(.RequestEmailCode("other@example.com"))
+  let _ = h.respond("POST","/v1/comma/auth/email/login",200,"{\"challenge_id\":\"ch_2\"}")
+  h.cmd(.VerifyEmailCode("654321"))
+  let _ = h.respond("POST","/v1/comma/auth/email/verify",200,sa_session_json("s_2","bearer-2","u_2","other@example.com"))
+  debug_assert(c.account_key() == "u_2" && !c.point_to_ask_enabled(),"account switch")
+}
+
+test "point_ask: validation failure and absent binding never post, retry freezes body and never persists" {
+  let h = qc_host(); let c = h.core; let ws = "ws_1"; let home = "c_home_1"; let id = "point-ask-123456789"
+  let path = "/v1/comma/groups/g_1/conversations/c_home_1/messages"
+  h.cmd(CoreCmd::OpenHomeChat)
+  let _ = h.respond("POST", "/v1/comma/groups/g_1/assistant-chat", 200, "{\"id\":\"c_home_1\",\"group_id\":\"g_1\",\"title\":\"Home\",\"status\":\"active\",\"kind\":\"user_chat\",\"messages\":[]}")
+  let yes = point_list(",\"point_to_ask_enabled\":true")
+  c.on_workspaces(yes, request=c.fresh_id())
+  let ask = CoreCmd::QuickChatSend(ws,id,"why")
+  let bind = fn(sc : comma_protocol::ScreenContext) { c.point_ask_bind(c.account_key(),ws,home,id,"why",sc,None) }
+  debug_assert(!bind(comma_protocol::ScreenContext::{ ..sample_sc(), app_name: " \t " }), "blank")
+  debug_assert(!bind(comma_protocol::ScreenContext::{ ..sample_sc(), app_bundle_id: " " }), "blank id")
+  debug_assert(!bind(comma_protocol::ScreenContext::{ ..sample_sc(), target_bounds: Some(comma_protocol::ScreenBounds::{ x: 1.0,y: 2.0,w: -1.0,h: 1.0 }) }), "negative bounds")
+  debug_assert(!bind(sample_sc()), "no initial snapshot")
+  let events = "/v1/comma/groups/g_1/conversations/c_home_1/events"
+  let _ = h.stream_accept(events,200,"")
+  debug_assert(h.stream_push(events,"data: {\"type\":\"snapshot\",\"messages\":[]}\n\n"),"Home baseline")
+  let chat = c.chat("g_1",home)
+  let legacy = "point-ask-legacy"
+  let row = encode_send_row(legacy,"why",1L,None,None,message_type=Some("quick_chat"))
+  let _ = c.decode_kept_sends_into(chat,[row],false)
+  let n = h.sent.length()
+  c.retry_send(home,legacy)
+  debug_assert(chat.sends[0].status is SendStatus::Failed("context_lost") && h.sent.length() == n, "no retry from detached disk row")
+  debug_assert(c.encode_kept_sends_rows(chat).length() == 0,"lost context never requeued")
+  h.cmd(ask)
+  debug_assert(h.sent.length() == n && c.quick_chat_send_status(id) is Some(QuickChatSendStatus::QuickChatFailed(_,_,_)), "no context after restart")
+  c.drop_point_request(id)
+  c.on_workspaces(point_list(""), request=c.fresh_id())
+  debug_assert(!bind(sample_sc()), "no grant, even with a valid Home")
+  c.on_workspaces(yes, request=c.fresh_id())
+  debug_assert(bind(sample_sc()) && !bind(sample_sc()), "only one binding")
+  h.cmd(ask)
+  for key in h.store.keys() { debug_assert(!h.store.get(key).unwrap_or("").contains(id), "not queued") }
+  let body = h.sent[h.sent.length()-1].req.body
+  debug_assert(body.unwrap_or("").contains("screen_context") && h.respond("POST",path,503,"{}"), "bound post")
+  h.advance(1000L)
+  debug_assert(h.sent.length() == n+2 && h.sent[n+1].req.body == body, "identical retry")
+  let _ = h.respond("POST",path,200,"{\"id\":\"c_home_1\",\"group_id\":\"g_1\",\"title\":\"Home\",\"status\":\"active\",\"kind\":\"user_chat\",\"accepted_message_id\":\"m1\",\"messages\":[]}")
+  debug_assert(c.live.qc_point_bindings.length() == 0 && c.quick_chat_send_status(id) is Some(QuickChatSendStatus::QuickChatSent(_,_,_,_)), "release on ack")
+  c.drop_point_request(id)
+  debug_assert(bind(sample_sc()), "second bind")
+  h.cmd(ask); let _ = h.respond("POST",path,503,"{}")
+  c.on_workspaces(point_list(""), request=c.fresh_id())
+  h.advance(1000L)
+  debug_assert(h.find("POST",path).is_none(), "no retry after revocation")
+  c.drop_point_request(id)
+  c.on_workspaces(yes, request=c.fresh_id())
+  debug_assert(bind(sample_sc()), "bind after re-enable")
+  h.cmd(ask); let _ = h.respond("POST",path,503,"{}")
+  h.cmd(CoreCmd::SelectWorkspace("ws_2")); h.advance(1000L)
+  debug_assert(h.find("POST",path).is_none(), "no retry across workspaces")
+}

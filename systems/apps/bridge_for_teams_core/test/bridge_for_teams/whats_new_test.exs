@@ -39,7 +39,7 @@ defmodule BridgeForTeams.WhatsNewTest do
     refute Process.delete(:changes)
     assert WhatsNew.list("en") == []
 
-    assert :ok = deploy(dir, %{"messages.ts" => "a: 1,\nexportUsage: 3,\n", "mockApi.ts" => "x"})
+    assert :ok = deploy(dir, %{"messages.ts" => "a: 1,\nexportUsage: 3,\n"})
     assert Process.delete(:changes) == "=== messages.ts\n- old: 2,\n+ exportUsage: 3,\n\n"
 
     assert [%{"id" => id, "title" => "Export usage", "items" => ["You can export usage."]}] =

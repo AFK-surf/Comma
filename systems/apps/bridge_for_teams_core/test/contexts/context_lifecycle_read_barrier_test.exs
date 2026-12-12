@@ -50,6 +50,13 @@ defmodule BridgeForTeams.ContextLifecycleReadBarrierTest do
       })
       |> Repo.insert!()
 
+    on_exit(fn ->
+      Ecto.Adapters.SQL.Sandbox.unboxed_run(Repo, fn ->
+        Repo.delete_all(from(row in ContextBundle, where: row.org_id == ^org.id))
+        Repo.delete_all(from(row in Organization, where: row.id == ^org.id))
+      end)
+    end)
+
     bundle =
       %ContextBundle{}
       |> ContextBundle.registration_changeset(%{
@@ -86,8 +93,19 @@ defmodule BridgeForTeams.ContextLifecycleReadBarrierTest do
         end
       end)
 
+    on_exit(fn ->
+      SystemsRuntime.Proc.send(reader.pid, :release_context_read)
+
+      if SystemsRuntime.Proc.alive?(reader.pid) do
+        SystemsRuntime.Proc.exit(reader.pid, :kill)
+      end
+    end)
+
     try do
-      assert_receive {:context_read_locked, reader_pid}
+      reader_pid =
+        SystemsRuntime.Proc.receive do
+          {:context_read_locked, reader_pid} -> reader_pid
+        end
 
       updater =
         SystemsRuntime.Task.async(fn ->
@@ -121,7 +139,11 @@ defmodule BridgeForTeams.ContextLifecycleReadBarrierTest do
           end
         end)
 
-      assert_receive {:lifecycle_update_started, updater_pid}
+      updater_pid =
+        SystemsRuntime.Proc.receive do
+          {:lifecycle_update_started, updater_pid} -> updater_pid
+        end
+
       refute_receive {:lifecycle_update_completed, ^updater_pid}, 100
 
       SystemsRuntime.Proc.send(reader_pid, :release_context_read)
@@ -130,14 +152,14 @@ defmodule BridgeForTeams.ContextLifecycleReadBarrierTest do
       assert {:ok, %ContextBundle{lifecycle_state: "erasure_pending"}} =
                SystemsRuntime.Task.await(updater, :infinity)
 
-      assert_receive {:lifecycle_update_completed, ^updater_pid}
+      assert_received {:lifecycle_update_completed, ^updater_pid}
 
       assert ReadBarrier.run([bundle.id], fn -> :must_not_run end) ==
                {:error, :context_lifecycle_not_ready}
     after
       SystemsRuntime.Proc.send(reader.pid, :release_context_read)
       Repo.delete_all(from(row in ContextBundle, where: row.id == ^bundle.id))
-      Repo.delete!(org)
+      Repo.delete_all(from(row in Organization, where: row.id == ^org.id))
       Ecto.Adapters.SQL.Sandbox.checkin(Repo)
     end
   end

@@ -2,8 +2,7 @@ defmodule Comma.Proactivity.Availability do
   @moduledoc """
   The Proactivity feature flag: whether a User has Proactivity, the desktop
   suggestions that act on what the person is doing (lane F proactive files,
-  lanes T and R proposals). It is off for every User unless the deployment
-  turns it on:
+  lanes T and R proposals). It is off by default.
 
   - `comma.proactivity_enabled` (`:comma_core, :proactivity_enabled`) turns
     it on for every User.
@@ -23,8 +22,9 @@ defmodule Comma.Proactivity.Availability do
     publish may finish, but cannot launch a next stage; already-created Tasks remain
     recoverable and cleanup (`discard`/`dismiss`) stays available.
 
-  Both are absent by default in every environment, and a Comma admin has no
-  exception. The configuration JSON owns the flag; no API changes it.
+  Admin overrides take precedence over configuration JSON. Registered Users
+  can opt in through Debug unless an admin explicitly disables Proactivity.
+  The allowlist still grants access. Lane and artifact switches still apply.
 
   The server is the authority. `GET /v1/comma/workspaces` tells the clients
   (`proactivity_enabled`), and each `/v1/comma/proactive/*` endpoint of the
@@ -33,11 +33,14 @@ defmodule Comma.Proactivity.Availability do
   record, and the same state shows again when it turns on.
   """
 
+  alias Comma.DesktopFeatureFlags, as: Flags
+
   @doc "Whether `user` (a public User map, or its id) has Proactivity."
   @spec enabled_for?(map() | String.t() | nil) :: boolean()
-  def enabled_for?(user) do
-    SystemsRuntime.get_env(:comma_core, :proactivity_enabled, false) == true or
-      listed?(user_id(user))
+  def enabled_for?(user), do: enabled?(Flags.overrides(), user_id(user))
+
+  defp enabled?(flags, id) do
+    Flags.enabled_for?(flags, id, :proactivity_enabled, :proactivity_user_ids)
   end
 
   @doc """
@@ -47,49 +50,40 @@ defmodule Comma.Proactivity.Availability do
   T0-A exact filename matching remains gated by the master `proactivity_enabled` flag.
   """
   def lane_f_enabled_for?(user) do
-    enabled_for?(user) and
-      SystemsRuntime.get_env(:comma_core, :proactivity_lane_f_enabled) != false
+    flags = Flags.overrides()
+    enabled?(flags, user_id(user)) and Flags.value(flags, :proactivity_lane_f_enabled) != false
   end
 
   @spec check_lane_f(map() | String.t() | nil) :: :ok | {:error, :proactivity_unavailable}
   def check_lane_f(user),
     do: if(lane_f_enabled_for?(user), do: :ok, else: {:error, :proactivity_unavailable})
 
-  def lane_tr_enabled_for?(user) do
-    enabled_for?(user) and
-      SystemsRuntime.get_env(:comma_core, :proactivity_lane_tr_enabled) != false
+  def lane_tr_enabled_for?(user), do: tr?(Flags.overrides(), user_id(user))
+
+  defp tr?(flags, id) do
+    enabled?(flags, id) and Flags.value(flags, :proactivity_lane_tr_enabled) != false
   end
 
   @spec check_lane_tr(map() | String.t() | nil) :: :ok | {:error, :proactivity_unavailable}
   def check_lane_tr(user),
     do: if(lane_tr_enabled_for?(user), do: :ok, else: {:error, :proactivity_unavailable})
 
-  def image_enabled_for?(user) do
-    lane_tr_enabled_for?(user) and
-      case SystemsRuntime.get_env(:comma_core, :proactive_image_enabled) do
-        bool when is_boolean(bool) ->
-          bool
-
-        _ ->
-          user_id(user) in List.wrap(
-            SystemsRuntime.get_env(:comma_core, :proactive_image_user_ids, [])
-          )
-      end
-  end
+  def image_enabled_for?(user),
+    do: artifact?(user_id(user), :proactive_image_enabled, :proactive_image_user_ids)
 
   def image_tenant_pool_allowed?,
-    do: SystemsRuntime.get_env(:comma_core, :proactive_image_allow_tenant_pool, false) == true
+    do: Flags.value(Flags.overrides(), :proactive_image_allow_tenant_pool) == true
 
-  def demo_enabled_for?(user) do
-    lane_tr_enabled_for?(user) and
-      case SystemsRuntime.get_env(:comma_core, :proactive_demo_enabled) do
-        bool when is_boolean(bool) ->
-          bool
+  def demo_enabled_for?(user),
+    do: artifact?(user_id(user), :proactive_demo_enabled, :proactive_demo_user_ids)
 
-        _ ->
-          user_id(user) in List.wrap(
-            SystemsRuntime.get_env(:comma_core, :proactive_demo_user_ids, [])
-          )
+  defp artifact?(id, switch, users) do
+    flags = Flags.overrides()
+
+    tr?(flags, id) and
+      case Flags.value(flags, switch) do
+        bool when is_boolean(bool) -> bool
+        _ -> id in Flags.value(flags, users)
       end
   end
 
@@ -100,11 +94,6 @@ defmodule Comma.Proactivity.Availability do
   @spec check(map() | String.t() | nil) :: :ok | {:error, :proactivity_unavailable}
   def check(user),
     do: if(enabled_for?(user), do: :ok, else: {:error, :proactivity_unavailable})
-
-  defp listed?(id) when is_binary(id) and id != "",
-    do: id in List.wrap(SystemsRuntime.get_env(:comma_core, :proactivity_user_ids, []))
-
-  defp listed?(_id), do: false
 
   defp user_id(%{"id" => id}), do: id
   defp user_id(id) when is_binary(id), do: id

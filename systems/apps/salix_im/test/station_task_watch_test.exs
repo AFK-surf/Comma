@@ -1256,9 +1256,10 @@ defmodule SalixIM.StationTaskWatchTest do
   test "a delegation older than the Message window is still waited for", ctx do
     {conversation_id, watch, worker_pid} = start_task(ctx, "window-task")
 
-    # Fifty Messages given to nobody push the delegation out of the window.
-    for n <- 1..50 do
-      assert {:ok, _} =
+    # Keep the first and last notes on the full append path and bulk-seed the
+    # 48 interior notes so the delegation (seq 1) still lands outside the 50-message window.
+    append_note = fn n ->
+      assert {:ok, msg} =
                ConversationServer.append_group_conversation_agent_message(
                  ctx.group_id,
                  conversation_id,
@@ -1269,7 +1270,52 @@ defmodule SalixIM.StationTaskWatchTest do
                    "delivery_filter" => %{"participant_ids" => []}
                  }
                )
+
+      msg
     end
+
+    first_note = append_note.(1)
+
+    %{rows: [[raw_note_payload]]} =
+      Repo.query!(
+        "SELECT payload FROM salix_conversation_messages WHERE group_id = $1 AND conversation_id = $2 AND message_id = $3",
+        [ctx.group_id, conversation_id, first_note["message_id"]]
+      )
+
+    note_template = :erlang.binary_to_term(raw_note_payload, [:safe])
+    note_scope = SalixIM.ConversationPGStore.new(ctx.group_id, conversation_id)
+
+    interior_notes =
+      for n <- 2..49 do
+        message_id = Ids.new_message_id()
+        client_request_id = "window-task-note-#{n}"
+
+        record =
+          note_template
+          |> Map.put("message_id", message_id)
+          |> Map.put("seq", first_note["seq"] + (n - 1))
+          |> Map.put("content", [%{"type" => "text", "text" => "note #{n}"}])
+          |> Map.put("client_request_id", client_request_id)
+          |> Map.put(
+            "request_identity",
+            ConversationMessage.request_identity(%{"client_request_id" => client_request_id})
+          )
+          |> Map.put("thread_root_message_id", message_id)
+
+        record =
+          Map.put(record, "request_fingerprint", ConversationMessage.request_fingerprint(record))
+
+        %{record: record, revision: 1, tombstone: false, archive_first_seq: nil}
+      end
+
+    :ok = SalixIM.ConversationPGStore.import_messages!(note_scope, interior_notes)
+
+    Repo.query!(
+      "UPDATE salix_conversations SET message_tail_seq = $3, revision = revision + 1 WHERE group_id = $1 AND conversation_id = $2",
+      [ctx.group_id, conversation_id, first_note["seq"] + 48]
+    )
+
+    assert %{"seq" => 51} = append_note.(50)
 
     settle()
     assert %{pending: %{epoch: 1}} = :sys.get_state(watch, :infinity)

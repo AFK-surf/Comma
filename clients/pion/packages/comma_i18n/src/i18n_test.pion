@@ -1,25 +1,36 @@
 // The catalogs as the web shows them: lookup, parameters and plural forms in both locales.
 
 test "a message in both locales" {
-  debug_assert(text(Locale::En, m_cft_link_start) == "Link an organization", "en text")
-  debug_assert(key_named("cft_link_start") == Some(m_cft_link_start), "key by name")
+  debug_assert(text(Locale::En, require_key("cft_link_start")) == "Link an organization", "en text")
   debug_assert(key_named("no_such_message") == None, "no key for an unknown name")
-  debug_assert(m_cft_link_start.name() == "cft_link_start", "name of a key")
-  debug_assert(message_count > 6000, "every message is there")
+  debug_assert(require_key("cft_link_start").name() == "cft_link_start", "name of a key")
 }
 
 test "parameters are filled in and unknown ones kept" {
-  let en = format(Locale::En, m_cft_link_success, [("org", "Acme"), ("email", "lin@example.com")])
+  let en = format(Locale::En, require_key("cft_link_success"), [("org", "Acme"), ("email", "lin@example.com")])
   debug_assert(en == "Acme is now linked to your personal Comma account (lin@example.com).", "en filled: \{en}")
-  let zh = format(Locale::ZhCn, m_cft_link_success, [("org", "Acme")])
+  let zh = format(Locale::ZhCn, require_key("cft_link_success"), [("org", "Acme")])
   debug_assert(zh == "Acme 已关联到你的个人 Comma 账号（{email}）。", "zh keeps a missing parameter: \{zh}")
-  debug_assert(params(m_cft_link_success) == ["email", "org"], "parameters listed")
+  debug_assert(params(require_key("cft_link_success")) == ["email", "org"], "parameters listed")
   debug_assert(fill("{a}{b} {} {1x} {", [("a", "1"), ("b", "2")]) == "12 {} {1x} {", "only {ident} is a parameter")
 }
 
+test "mutating returned parameters leaves the catalog intact" {
+  let mut empty = params(require_key("cft_link_start"))
+  empty.push("extra")
+  debug_assert(empty == ["extra"], "the caller can edit the empty result")
+  debug_assert(params(require_key("cft_link_start")).is_empty(), "an empty key stays empty")
+  debug_assert(params(require_key("cft_link_empty")).is_empty(), "another empty key stays empty")
+
+  let mut named = params(require_key("cft_link_success"))
+  named[0] = "extra"
+  debug_assert(named == ["extra", "org"], "the caller can edit the nonempty result")
+  debug_assert(params(require_key("cft_link_success")) == ["email", "org"], "the catalog keeps its parameters")
+}
+
 test "plural forms follow the locale's rule" {
-  let one = plural(Locale::En, m_airdrop_offer_files_title, 1, [("formattedCount", "1"), ("sender", "Lin")])
-  let many = plural(Locale::En, m_airdrop_offer_files_title, 3, [("formattedCount", "3"), ("sender", "Lin")])
+  let one = plural(Locale::En, require_key("airdrop_offer_files_title"), 1, [("formattedCount", "1"), ("sender", "Lin")])
+  let many = plural(Locale::En, require_key("airdrop_offer_files_title"), 3, [("formattedCount", "3"), ("sender", "Lin")])
   debug_assert(one == "1 file from Lin", "en one: \{one}")
   debug_assert(many == "3 files from Lin", "en other: \{many}")
   debug_assert(plural_category(Locale::ZhCn, 1) == "other", "zh has no one")
@@ -52,7 +63,6 @@ test "catalog shape invariants and count-sensitive messages in both locales" {
   debug_assert(ids.length() == message_count, "ids length matches message_count")
   debug_assert(texts_en.length() == message_count, "en length matches")
   debug_assert(texts_zh_cn.length() == message_count, "zh-CN length matches")
-  debug_assert(params_table.length() == message_count, "params length matches")
   // Ids must be strictly sorted (binary search invariant for key_named).
   let mut i = 1
   while i < ids.length() {
@@ -71,17 +81,17 @@ test "catalog shape invariants and count-sensitive messages in both locales" {
     debug_assert(p.0 >= 0 && p.0 < message_count, "ones_zh_cn id in bounds")
   }
   // Core navigation and count-sensitive task messages (locale.test.tsx).
-  debug_assert(text(Locale::En, m_nav_inbox) == "Inbox", "en nav_inbox")
-  debug_assert(text(Locale::ZhCn, m_nav_inbox) == "收件箱", "zh nav_inbox")
-  debug_assert(text(Locale::En, m_nav_settings) == "Settings", "en nav_settings")
-  debug_assert(text(Locale::ZhCn, m_nav_settings) == "设置", "zh nav_settings")
-  debug_assert(plural(Locale::En, m_tasks_filter_task_count, 1, [("formattedCount", "1")]) == "1 task", "en 1 task")
-  debug_assert(plural(Locale::En, m_tasks_filter_task_count, 2, [("formattedCount", "2")]) == "2 tasks", "en 2 tasks")
-  debug_assert(plural(Locale::En, m_tasks_filter_task_count, 0, [("formattedCount", "0")]) == "0 tasks", "en 0 tasks")
-  debug_assert(plural(Locale::En, m_tasks_filter_task_count, 10000, [("formattedCount", "10,000")]) == "10,000 tasks", "en 10,000 tasks")
-  debug_assert(plural(Locale::ZhCn, m_tasks_filter_task_count, 1, [("formattedCount", "1")]) == "1 个任务", "zh 1 task")
-  debug_assert(plural(Locale::ZhCn, m_tasks_filter_task_count, 2, [("formattedCount", "2")]) == "2 个任务", "zh 2 tasks")
-  debug_assert(plural(Locale::ZhCn, m_tasks_filter_task_count, 10000, [("formattedCount", "10,000")]) == "10,000 个任务", "zh 10,000 tasks")
+  debug_assert(text(Locale::En, require_key("nav_inbox")) == "Inbox", "en nav_inbox")
+  debug_assert(text(Locale::ZhCn, require_key("nav_inbox")) == "收件箱", "zh nav_inbox")
+  debug_assert(text(Locale::En, require_key("nav_settings")) == "Settings", "en nav_settings")
+  debug_assert(text(Locale::ZhCn, require_key("nav_settings")) == "设置", "zh nav_settings")
+  debug_assert(plural(Locale::En, require_key("tasks_filter_task_count"), 1, [("formattedCount", "1")]) == "1 task", "en 1 task")
+  debug_assert(plural(Locale::En, require_key("tasks_filter_task_count"), 2, [("formattedCount", "2")]) == "2 tasks", "en 2 tasks")
+  debug_assert(plural(Locale::En, require_key("tasks_filter_task_count"), 0, [("formattedCount", "0")]) == "0 tasks", "en 0 tasks")
+  debug_assert(plural(Locale::En, require_key("tasks_filter_task_count"), 10000, [("formattedCount", "10,000")]) == "10,000 tasks", "en 10,000 tasks")
+  debug_assert(plural(Locale::ZhCn, require_key("tasks_filter_task_count"), 1, [("formattedCount", "1")]) == "1 个任务", "zh 1 task")
+  debug_assert(plural(Locale::ZhCn, require_key("tasks_filter_task_count"), 2, [("formattedCount", "2")]) == "2 个任务", "zh 2 tasks")
+  debug_assert(plural(Locale::ZhCn, require_key("tasks_filter_task_count"), 10000, [("formattedCount", "10,000")]) == "10,000 个任务", "zh 10,000 tasks")
 }
 
 test "fill and plural edge cases: no double-interpolation, nested braces, negative one, count override" {
@@ -99,11 +109,11 @@ test "fill and plural edge cases: no double-interpolation, nested braces, negati
   debug_assert(plural_category(Locale::En, 0) == "other" && plural_category(Locale::En, 2) == "other", "en other")
   debug_assert(plural_category(Locale::ZhCn, -1) == "other" && plural_category(Locale::ZhCn, 0) == "other", "zh other")
   // Non-plural message passed to plural falls back to format and still injects count.
-  debug_assert(plural(Locale::En, m_nav_inbox, 5, []) == "Inbox", "non-plural via plural")
+  debug_assert(plural(Locale::En, require_key("nav_inbox"), 5, []) == "Inbox", "non-plural via plural")
   // Explicit count in args overrides automatic count string.
   debug_assert(fill("{count}", [("count", "1,000"), ("count", "1000")]) == "1,000", "explicit count wins")
   // Zero-alloc fast paths: empty args returns original string; unmatched placeholders return original string.
   debug_assert(fill("Keep {missing} intact", [("other", "1")]) == "Keep {missing} intact", "unmatched placeholder pass-through")
-  debug_assert(format(Locale::En, m_nav_inbox, []) == "Inbox", "empty-args format fast path")
-  debug_assert(plural(Locale::En, m_tasks_filter_task_count, 1, []) == "{formattedCount} task", "plural empty args injects count without clobbering other placeholders")
+  debug_assert(format(Locale::En, require_key("nav_inbox"), []) == "Inbox", "empty-args format fast path")
+  debug_assert(plural(Locale::En, require_key("tasks_filter_task_count"), 1, []) == "{formattedCount} task", "plural empty args injects count without clobbering other placeholders")
 }

@@ -110,11 +110,11 @@ defmodule BridgeForTeams.WhatsNew do
 
   defp source_dir, do: Application.app_dir(:bridge_for_teams_core, "priv/dashboard_source")
 
-  # Styles, mock data and tests show people nothing new.
+  # Styles and tests show people nothing new.
   defp read_source(dir) do
     for path <- Path.wildcard(Path.join(dir, "**/*.{ts,tsx}")),
         name = Path.relative_to(path, dir),
-        name != "mockApi.ts" and not String.contains?(name, ".test."),
+        not String.contains?(name, ".test."),
         into: %{},
         do: {name, File.read!(path)}
   end

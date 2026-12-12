@@ -4,6 +4,8 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   defaultAppPreferences,
+  proactivitySettingsSchema,
+  proactivitySettingsPatchSchema,
   defaultCommaClientSettings,
   retiredCommaClientSettings,
   type KeepAwakeWhenLidClosedStatus,
@@ -21,6 +23,22 @@ afterEach(async () => {
 });
 
 describe("AppPreferencesService", () => {
+  it("bounds draft folders on load and update without resetting omitted fields", () => {
+    expect(proactivitySettingsSchema.parse({}).authorizedDocRoots).toEqual([]);
+    expect(proactivitySettingsPatchSchema.parse({})).not.toHaveProperty(
+      "authorizedDocRoots"
+    );
+    for (const schema of [proactivitySettingsSchema, proactivitySettingsPatchSchema]) {
+      expect(
+        schema.safeParse({ authorizedDocRoots: Array(17).fill("/Users/lin/Notes") })
+          .success
+      ).toBe(false);
+      expect(schema.safeParse({ authorizedDocRoots: ["x".repeat(1025)] }).success).toBe(
+        false
+      );
+    }
+  });
+
   it("defaults older settings to Home and retains the chosen home view across restarts", async () => {
     const filePath = await temporaryPreferencesPath();
     const { defaultHomeView: _home, ...legacy } = defaultCommaClientSettings;
@@ -438,6 +456,7 @@ describe("AppPreferencesService", () => {
       fileCloudRankEnabled: false,
       blockedAppBundleIds: [],
       blockedWindowPatterns: [],
+      authorizedDocRoots: [],
     });
     await service.update({ clientSettings: { proactivity: { sensorEnabled: true } } });
     await service.update({
@@ -451,6 +470,7 @@ describe("AppPreferencesService", () => {
       fileCloudRankEnabled: false,
       blockedAppBundleIds: [],
       blockedWindowPatterns: ["https://payroll.example"],
+      authorizedDocRoots: [],
     };
     expect(service.state().clientSettings?.proactivity).toEqual(expected);
     const reopened = await AppPreferencesService.open({
@@ -458,6 +478,32 @@ describe("AppPreferencesService", () => {
       platform: createPlatform(),
     });
     expect(reopened.state().clientSettings?.proactivity).toEqual(expected);
+  });
+
+  it("only adds a folder selected in Main and never replays a revoked pick", async () => {
+    const filePath = await temporaryPreferencesPath();
+    const service = await AppPreferencesService.open({
+      filePath,
+      platform: createPlatform(),
+    });
+    const path = "/Users/lin/Notes";
+    const save = (authorizedDocRoots: string[]) =>
+      service.update({ clientSettings: { proactivity: { authorizedDocRoots } } });
+    await expect(save([path])).rejects.toThrow();
+    await service.initializeClientSettings(structuredClone(defaultCommaClientSettings));
+    service.confirmDocFolder(path);
+    await save([path]);
+    await service.update({ clientSettings: { proactivity: { sensorEnabled: true } } });
+    const reopened = await AppPreferencesService.open({
+      filePath,
+      platform: createPlatform(),
+    });
+    expect(reopened.state().clientSettings?.proactivity.authorizedDocRoots).toEqual([
+      path,
+    ]);
+    await save([]);
+    await expect(save([path])).rejects.toThrow();
+    expect(service.state().clientSettings?.proactivity.authorizedDocRoots).toEqual([]);
   });
 
   it("loads persisted shell visibility and uses the OS login-item truth", async () => {

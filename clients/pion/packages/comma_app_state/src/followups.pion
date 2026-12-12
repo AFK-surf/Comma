@@ -16,7 +16,7 @@
 
 ///|
 /// One direct calendar meeting from `GET /v1/comma/groups/:group_id/upcoming-meetings` (#6856 / #6908).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct UpcomingMeetingItem {
   pub id : String
   pub occurrence_key : String
@@ -34,7 +34,7 @@ pub struct UpcomingMeetingItem {
 
 ///|
 /// Home's direct calendar meetings projection (`UpcomingMeetingsValue`, #6856 / #6908).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct UpcomingMeetingsFeed {
   pub calendar_connected : Bool
   pub meetings : Array[UpcomingMeetingItem]
@@ -44,7 +44,7 @@ pub struct UpcomingMeetingsFeed {
 
 ///|
 /// Active personal meeting bot session projected from Core.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct PersonalMeetingBot {
   pub meeting_id : String
   pub status : String
@@ -67,7 +67,7 @@ pub let upcoming_meetings_none : UpcomingMeetingsFeed = UpcomingMeetingsFeed::{
 
 ///|
 /// A follow-up for the turn shown (`ChatSuggestion`, contract.ts).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct ChatSuggestion {
   id : String
   label : String
@@ -76,7 +76,7 @@ pub struct ChatSuggestion {
 
 ///|
 /// A thread's settled turn ("" none) and the follow-ups shown under it.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct ThreadSuggestions {
   thread : String
   turn : String
@@ -96,7 +96,7 @@ pub fn AppModel::suggestions_of(self : AppModel, thread : String) -> Array[ChatS
 
 ///|
 /// The message a reply quotes: its id, the thread it is in, who wrote it and the words shown above the composer.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct ReplyTarget {
   message_id : String
   thread : String
@@ -106,7 +106,7 @@ pub struct ReplyTarget {
 
 ///|
 /// What a Routines row does: `open_url` (`href`), `open_task_form` or `send_to_comma` (`prompt`).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct RoutineAction {
   kind : String
   label : String
@@ -116,7 +116,7 @@ pub struct RoutineAction {
 
 ///|
 /// Where a row's words came from (`recommendationOriginSchema`); "" (and `occurred_at` -1) what is not said.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct RoutineOrigin {
   author : String
   avatar_ref : String
@@ -133,7 +133,7 @@ pub let routine_origin_none : RoutineOrigin = RoutineOrigin::{ author: "", avata
 
 ///|
 /// One way to decide a briefed row: its words, the reply or note it proposes ("" none) and its effect (reply | task).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct RoutineBriefOption {
   label : String
   draft : String
@@ -143,7 +143,7 @@ pub struct RoutineBriefOption {
 ///|
 /// A row's decision brief (`recommendationBriefSchema`): how a reply goes out (send | send_as_bot | draft | prepare),
 /// what Comma understood, and its options (1 to 3).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct RoutineBrief {
   delivery_mode : String
   understanding : String
@@ -154,7 +154,7 @@ pub struct RoutineBrief {
 /// What a row's first link says beyond its words: the app it comes from (`appId`: its brand colour and mark; "" none)
 /// and that app's name ("" none: the card's title names it), the exact connection it names ("" none), its address and
 /// label, the words it quotes as plain text (the quote's lines), where those words came from, and its brief.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct RoutineDetail {
   app_id : String
   source_name : String
@@ -181,7 +181,7 @@ pub let routine_detail_none : RoutineDetail = RoutineDetail::{
 
 ///|
 /// One row of a Routines card; `source_id` and `source_url` ("" none) are what it is marked handled or dismissed by.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct RoutineItem {
   id : String
   title : String
@@ -195,7 +195,7 @@ pub struct RoutineItem {
 
 ///|
 /// A Routines card (`text-list@1`, `media-list@1`; another template shows its `fallback_text` only).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct RoutineCard {
   id : String
   title : String
@@ -211,7 +211,7 @@ pub struct RoutineCard {
 /// still being found or a refresh is under way, and the sources the briefing reads (the envelope's
 /// `settings.sources` turned on, by their app's name, in the settings' order: HomeDailyReminders.tsx
 /// `connectedSources`).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct RoutinesFeed {
   workspace : String
   state : String
@@ -227,7 +227,7 @@ pub struct RoutinesFeed {
 
 ///|
 /// A source the briefing reads, turned on (`RecommendationSource`: its connection, its app's id and name).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct RoutineSource {
   connection_id : String
   app_id : String
@@ -260,7 +260,7 @@ pub let routines_none : RoutinesFeed = RoutinesFeed::{
 /// that narrows (`task_by_status` … `task_by_client_platform`, task_filter.pion), the choices it lets through; and for
 /// each date (`created`, `updated`) the window it must lie in (useTaskDateFilter.tsx TaskDateSelection). A section not
 /// listed, and a date not listed, lets every Task through.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct TaskFacetChoice {
   narrowed : Array[(String, Array[String])]
   dates : Array[(String, String)]
@@ -273,7 +273,7 @@ pub let task_facets_none : TaskFacetChoice = TaskFacetChoice::{ narrowed: [], da
 ///|
 /// What the Tasks filter offers (comma_core `task_facet_options`): each label, origin and client platform of the
 /// workspace's Tasks once, the chosen ones included.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct TaskFacetOptions {
   labels : Array[String]
   origins : Array[String]
@@ -293,7 +293,7 @@ pub fn TaskFacetOptions::is_empty(self : TaskFacetOptions) -> Bool {
 ///|
 /// A workspace's MCP server (`McpServer`, comma/schemas.ts): its id, name, address ("" none), status (`connected`,
 /// `needs_authorization`, `failed`) and how many tools it gives.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct McpServerItem {
   id : String
   name : String
@@ -304,7 +304,7 @@ pub struct McpServerItem {
 
 ///|
 /// Tasks' paging: a next page there, and one being read.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct TaskPaging {
   has_more : Bool
   loading_more : Bool
@@ -315,7 +315,7 @@ pub struct TaskPaging {
 /// repository checked out in a coding sandbox (owner, name, base ref: "" the default branch); or one of the account's
 /// own Comma Stations by its id (an enrolled station or a computer's, under Your devices), reached over the device mesh
 /// where the app has it (`stations.newTask`), on one of the station's profiles (`NewTaskComputerRuns`).
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum NewTaskTarget {
   TargetCloud
   TargetStation(String, String)
@@ -326,7 +326,7 @@ pub enum NewTaskTarget {
 ///|
 /// What the New task window puts back as it opens, while it waits on the lists it depends on: the place kept for the
 /// workspace, or nothing kept (the place then the first station reached, `firstReached`).
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum NewTaskKept {
   KeptPlace(NewTaskTarget)
   KeptNothing
@@ -335,7 +335,7 @@ pub enum NewTaskKept {
 ///|
 /// The New task window's place now (`AppModel::new_task_place_now`): waiting on what it depends on; ready, where the
 /// Task goes; or chosen but no longer listed.
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum NewTaskPlaceNow {
   PlaceWaiting
   PlaceReady(NewTaskTarget)
@@ -344,7 +344,7 @@ pub enum NewTaskPlaceNow {
 
 ///|
 /// A still.fail device a new Task can be sent to, with its workspace's own station and its stations (id, name).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct NewTaskDevice {
   id : String
   name : String
@@ -356,7 +356,7 @@ pub struct NewTaskDevice {
 ///|
 /// What can run a new Task on one of the account's own computers (`runsOf`, NewStationTaskDialog.tsx): each of its
 /// station's profiles with each model it offers (its own default when it lists none), keyed `<profile>\t<model>`.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct NewTaskComputerRun {
   key : String
   profile : String
@@ -368,7 +368,7 @@ pub struct NewTaskComputerRun {
 ///|
 /// A computer's runs as its station said them (`stations.profiles`): the station, whether they are being read, the
 /// failure's code ("" none: `machine_offline`, `unavailable`, …), and the runs.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct NewTaskComputerRuns {
   station : String
   loading : Bool
@@ -1521,7 +1521,7 @@ pub fn is_drafted_reply_prompt(prompt : String, title : String) -> Bool {
 
 ///|
 /// One proposed change: its field, its value now, the value proposed.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct FieldDiff {
   field : String
   from : String
@@ -1656,7 +1656,7 @@ fn chat_app(app : String) -> Bool {
 
 ///|
 /// A reply Comma drafted (`HomeReviewDraftReply`): its words, and where it goes and what it answers ("" unsaid).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct DraftReply {
   body : String
   recipient : String
@@ -1671,7 +1671,7 @@ pub struct DraftReply {
 
 ///|
 /// An automation Comma proposes (`HomeReviewAutomationSpec`).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct AutomationSpec {
   name : String
   // Where it acts ("" unsaid).
@@ -1683,7 +1683,7 @@ pub struct AutomationSpec {
 ///|
 /// What a decision card shows (`HomeReviewBody`): a drafted reply, proposed field changes (with a comment to send,
 /// None: none offered), a proposed automation, or the card's words (its source's, or the summary).
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum ReviewBody {
   BodyDraftReply(DraftReply)
   BodyFieldDiff(Array[FieldDiff], Option[String])
@@ -1693,7 +1693,7 @@ pub enum ReviewBody {
 
 ///|
 /// A decision card's main action (`HomeReviewPrimaryAction`).
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum ReviewPrimary {
   // (a send's label: true Post reply (a chat), false Send reply (mail))
   PrimarySendReply(Bool)
@@ -1706,7 +1706,7 @@ pub enum ReviewPrimary {
 
 ///|
 /// A briefing row as Home's deck decides it (`HomeReviewItem` of kind `routine`, buildHomeReviewItems).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct RoutineReview {
   id : String
   title : String
@@ -2017,7 +2017,7 @@ pub fn review_execute_prompt(r : RoutineReview, edited : String, option : Int, z
 ///|
 /// A block of a card's plain-text excerpt (`HomeProseBlock`): a subject, short `Key: value` facts, a paragraph (with
 /// its lead-in label, "" none), a list, or a rule.
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum ProseBlock {
   ProseHeading(String)
   ProseMeta(Array[(String, String)])
@@ -2028,7 +2028,7 @@ pub enum ProseBlock {
 
 ///|
 /// An excerpt read (`HomeProse`): its blocks, and what follows its divider (a signature, a footer).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct Prose {
   blocks : Array[ProseBlock]
   footnote : Array[ProseBlock]

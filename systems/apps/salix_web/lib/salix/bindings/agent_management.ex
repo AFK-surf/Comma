@@ -57,7 +57,10 @@ defmodule Salix.Bindings.AgentManagement do
     with true <- choice["kind"] in kinds,
          {:ok, choice} <- session_choice(scope, choice) do
       # The Tenant's own Profiles run a Task Session's catalog choice.
-      SalixAgent.ModelChoice.choose(choice, scope.tenant_id, served: true)
+      SalixAgent.ModelChoice.choose(choice, scope.tenant_id,
+        served: true,
+        account_id: scope[:account_id]
+      )
     else
       false -> {:error, :invalid_model_configuration}
       error -> error

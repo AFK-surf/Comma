@@ -112,6 +112,7 @@ interface NativeBridgePreloadOptions {
 }
 
 const knownWindowRoles = new Set<NativeRendererWindowRole>([
+  "point-to-ask",
   "site-permission-menu",
   "meeting-recorder-window",
   "main-window",

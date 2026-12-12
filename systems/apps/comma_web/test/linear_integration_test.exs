@@ -336,7 +336,7 @@ defmodule CommaWeb.LinearIntegrationTest do
 
     start_supervised!(CommaWeb.LinearTestActivities)
 
-    base = BanditServer.serve_shared!(LinearAPI)
+    base = BanditServer.serve_shared_plug!(LinearAPI)
 
     SystemsRuntime.put_env(:salix_store, :oauth_endpoint_overrides, %{
       "linear" => %{
@@ -1245,6 +1245,18 @@ defmodule CommaWeb.LinearIntegrationTest do
     end
 
     test "a response lost in transit is verified missing and sent again", c do
+      # `:drop_once` intentionally kills the handler process to drop the TCP
+      # connection mid-request, so this test uses a real Bandit listener.
+      tcp_base = BanditServer.serve!(LinearAPI)
+
+      SystemsRuntime.put_env(:salix_store, :oauth_endpoint_overrides, %{
+        "linear" => %{
+          "token_url" => tcp_base <> "/oauth/token",
+          "revoke_url" => tcp_base <> "/oauth/revoke",
+          "api_url" => tcp_base <> "/graphql"
+        }
+      })
+
       start_session!("sess-lost")
       task_id = start_task!(c.workspace, "sess-lost")
 

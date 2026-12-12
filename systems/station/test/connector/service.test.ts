@@ -57,7 +57,7 @@ test("the station's databases travel as snapshots, whole, made while the live on
   snapshots.done();
 });
 
-test("the desktop app's connections run as instances: started, changed or renewed in place, started again and stopped with their files", async () => {
+test("the desktop app's connections run as instances: started, changed or renewed in place, started again and stopped with their files", async (t) => {
   const { writeFileSync, rmSync } = await import("node:fs");
   const { join } = await import("node:path");
   const { Scope, Exit } = await import("effect");
@@ -66,6 +66,11 @@ test("the desktop app's connections run as instances: started, changed or renewe
   const root = tempDir();
   const index = tempDir();
   const events: string[] = [];
+  let notifyEvents: (() => void) | null = null;
+  const recordEvent = (event: string) => {
+    events.push(event);
+    notifyEvents?.();
+  };
   const instanceFile = (scope: string, token = "tok", name = "laptop", proxy?: string) =>
     JSON.stringify({ connector: { server: "https://salix.test", connector_token: token, name, root, scope, proxy }, electron: { local_file_index_root: index } });
   const scope = await Effect.runPromise(Scope.make());
@@ -77,13 +82,13 @@ test("the desktop app's connections run as instances: started, changed or renewe
           Effect.gen(function* () {
             const n = ++started;
             let current = cfg.scope;
-            events.push(`start ${n} ${cfg.token} ${cfg.scope || "full"}`);
-            yield* Effect.addFinalizer(() => Effect.sync(() => void events.push(`stop ${n}`)));
+            recordEvent(`start ${n} ${cfg.token} ${cfg.scope || "full"}`);
+            yield* Effect.addFinalizer(() => Effect.sync(() => void recordEvent(`stop ${n}`)));
             return {
               currentScope: () => current,
-              setCurrentScope: (next: string) => Effect.sync(() => void ((current = next), events.push(`scope ${n} ${next || "full"}`))),
-              renewCredential: (token: string) => Effect.sync(() => void events.push(`renew ${n} ${token}`)),
-              setProxy: (proxy: string) => Effect.sync(() => void events.push(`proxy ${n} ${proxy || "none"}`)),
+              setCurrentScope: (next: string) => Effect.sync(() => void ((current = next), recordEvent(`scope ${n} ${next || "full"}`))),
+              renewCredential: (token: string) => Effect.sync(() => void recordEvent(`renew ${n} ${token}`)),
+              setProxy: (proxy: string) => Effect.sync(() => void recordEvent(`proxy ${n} ${proxy || "none"}`)),
               publishCachedMetadata: () => Effect.void,
               writeStatusMetadataSent: () => {},
             } as never;
@@ -92,8 +97,25 @@ test("the desktop app's connections run as instances: started, changed or renewe
       ),
     );
     const settled = async (count: number) => {
-      for (let i = 0; i < 2000 && events.length < count; i++) await new Promise((r) => setImmediate(r));
-      for (let i = 0; i < 2000 && events.length < count; i++) await new Promise((r) => setTimeout(r, 5));
+      while (events.length < count) {
+        if (t.signal.aborted) {
+          assert.fail(`expected ${count} events, got ${events.length}: ${events.join(", ")}`);
+        }
+        await new Promise<void>((resolve, reject) => {
+          const onAbort = () => {
+            notifyEvents = null;
+            const detail = `expected ${count} events, got ${events.length}: ${events.join(", ")}`;
+            t.diagnostic(detail);
+            reject(new assert.AssertionError({ message: detail }));
+          };
+          notifyEvents = () => {
+            t.signal.removeEventListener("abort", onAbort);
+            notifyEvents = null;
+            resolve();
+          };
+          t.signal.addEventListener("abort", onAbort, { once: true });
+        });
+      }
       assert.equal(events.length, count, events.join(", "));
     };
     writeFileSync(join(dir, "wsp_1.json"), instanceFile(""));

@@ -66,18 +66,9 @@ defmodule SalixWeb.TwilioVoiceTest do
     # across repeated runs.
     SystemsRuntime.put_env(:salix_web, :voice_verify_rate_limits, number_per_hour: 1_000_000)
 
-    stub =
-      start_supervised!(
-        {Bandit,
-         plug: TwilioStub,
-         port: 0,
-         ip: {127, 0, 0, 1},
-         thousand_island_options: [num_acceptors: 2]}
-      )
-
-    {:ok, {_, port}} = ThousandIsland.listener_info(stub)
-    SystemsRuntime.put_env(:salix_web, :twilio_api_base_url, "http://127.0.0.1:#{port}")
-    SystemsRuntime.put_env(:salix_web, :twilio_verify_base_url, "http://127.0.0.1:#{port}")
+    base = SalixIM.TestSupport.BanditServer.serve_plug!(TwilioStub)
+    SystemsRuntime.put_env(:salix_web, :twilio_api_base_url, base)
+    SystemsRuntime.put_env(:salix_web, :twilio_verify_base_url, base)
 
     SalixStore.S3.Fake.reset()
     Comma.PodLifecycle.reset_for_test()

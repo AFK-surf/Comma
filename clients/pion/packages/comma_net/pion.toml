@@ -37,3 +37,6 @@ c_sources = ["native/secret_android.c"]
 [link.windows]
 c_sources = ["native/secret_win.c"]
 libs = ["crypt32", "bcrypt"]
+
+[link.test]
+c_sources = ["native/test/scratch_dir.c"]

@@ -10,15 +10,21 @@ defmodule SalixAgent.HistoricalTelegramReplyFixture do
 
   @impl true
   def complete(_messages, _tools) do
+    capture_pid = SystemsRuntime.fetch_env!(:salix_agent, :live_llm_test_capture_pid)
+    owner_ref = SystemsRuntime.Proc.monitor(capture_pid)
+
     SystemsRuntime.Proc.send(
-      SystemsRuntime.fetch_env!(:salix_agent, :live_llm_test_capture_pid),
+      capture_pid,
       {:historical_reply_request, SystemsRuntime.Proc.self()}
     )
 
     SystemsRuntime.Proc.receive do
-      {:historical_reply, response} -> response
-    after
-      5_000 -> raise "timed out replaying the earlier Telegram response"
+      {:historical_reply, response} ->
+        SystemsRuntime.Proc.demonitor(owner_ref, [:flush])
+        response
+
+      {:DOWN, ^owner_ref, :process, ^capture_pid, _reason} ->
+        raise "test process exited before replaying the earlier Telegram response"
     end
   end
 

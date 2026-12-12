@@ -470,26 +470,16 @@ defmodule SalixAgent.Tools.Peers do
   defp write_stream_result_size(_result), do: nil
 
   defp counted_stream(stream) do
-    {:ok, counter} = Agent.start_link(fn -> 0 end)
+    counter = :atomics.new(1, signed: false)
 
     counted =
       Stream.map(stream, fn chunk ->
         chunk = IO.iodata_to_binary(chunk)
-
-        Agent.get_and_update(counter, fn size ->
-          next = size + byte_size(chunk)
-          {next, next}
-        end)
-
+        :atomics.add(counter, 1, byte_size(chunk))
         chunk
       end)
 
-    {counted,
-     fn ->
-       size = Agent.get(counter, & &1)
-       Agent.stop(counter)
-       size
-     end}
+    {counted, fn -> :atomics.get(counter, 1) end}
   end
 
   defp list_agents_group_id(agent_id) do

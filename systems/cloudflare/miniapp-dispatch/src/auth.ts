@@ -1,5 +1,5 @@
-// Request signing shared with the Comma server. The canonical string is the
-// salix-vm-gateway scheme (systems/cloudflare/salix-vm-gateway/src/auth.ts):
+// Request signing shared with the Comma server
+// (`CommaWeb.MiniAppBackend.Signing.signature/6`):
 // [METHOD, pathname+search, timestamp, nonce, sha256hex(body)].join("\n"),
 // HMAC-SHA256 with the shared secret, sent as `sha256=<hex>`.
 

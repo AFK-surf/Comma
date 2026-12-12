@@ -208,7 +208,7 @@ pub fn chromium_browser_by_source(source : String) -> Option[ChromiumBrowserSpec
 
 ///|
 /// Outcome of reading a browser's keychain / secret service password.
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum KeychainRead {
   KeyFound(String)
   KeyDenied
@@ -1301,7 +1301,7 @@ fn read_cookie_rows_isolated(
 
 ///|
 /// One validated, decrypted cookie ready for render-thread injection via `ui::browser_set_cookies_async`.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct PreparedCookie {
   pub cookie : ui::BrowserCookie
   pub site : String
@@ -1942,7 +1942,7 @@ pub fn prepare_browser_cookie_import(
 
 ///|
 /// Per-cookie outcome returned by the target cookie store (`ui::browser_set_cookies_async`).
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum CookieItemOutcome {
   ItemWritten
   ItemSkippedExisting

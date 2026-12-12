@@ -1,6 +1,4 @@
 defmodule BridgeForTeamsWeb.DashboardAPISwarmTaskTest do
-  require SystemsRuntime.Proc
-
   @moduledoc """
   The task detail API behind the React task page: the thread read from Salix
   (sanitized Markdown, attachments, authors), polling newer and paging older
@@ -220,6 +218,34 @@ defmodule BridgeForTeamsWeb.DashboardAPISwarmTaskTest do
     drain_all()
     on_exit(fn -> Enum.each(@task_env, &SystemsRuntime.delete_env(:bridge_for_teams_web, &1)) end)
     %{conn: conn, user: user, org: org, project: project}
+  end
+
+  test "new Task targets include discovered subscription models with their name and vendor",
+       %{org: org, project: project} do
+    alias SalixAgent.SubscriptionStore, as: Store
+
+    id = "gpt-7-preview"
+    [plan] = serve_models!(org, ["codex"])
+
+    assert {:ok, _} =
+             Store.update(
+               org.salix_tenant_id,
+               Map.merge(plan, %{
+                 "models" => [id],
+                 "model_info" => %{id => %{"name" => "GPT-7 Preview"}}
+               }),
+               plan["version"]
+             )
+
+    assert {:ok, %{"models" => models}} = DashboardSwarmTasks.targets(org, project, "admin")
+
+    assert %{
+             "choice" => %{"model" => ^id, "allow_paid" => false},
+             "label" => "GPT-7 Preview",
+             "vendor" => "openai"
+           } = Enum.find(models, &(&1["key"] == "catalog:gpt-7-preview"))
+
+    refute Enum.any?(models, &(&1["key"] == "catalog:gpt-4o"))
   end
 
   defmodule PersonalOriginsAdapter do
@@ -846,37 +872,6 @@ defmodule BridgeForTeamsWeb.DashboardAPISwarmTaskTest do
     case Reconciler.drain_once() do
       {:ok, 0} -> :ok
       {:ok, _} -> drain_all()
-    end
-  end
-
-  defp query_count(conn, path) do
-    test_pid = SystemsRuntime.Proc.self()
-    handler = "task-query-count-#{SystemsRuntime.Proc.unique_integer([:positive])}"
-
-    :ok =
-      SystemsRuntime.Telemetry.attach(
-        handler,
-        [:bridge_for_teams, :repo, :query],
-        fn _event, _measurements, _metadata, _config ->
-          if SystemsRuntime.Proc.self() == test_pid,
-            do: SystemsRuntime.Proc.send(test_pid, :repo_query)
-        end,
-        nil
-      )
-
-    try do
-      conn |> get(path) |> json_response(200)
-      count_messages(0)
-    after
-      SystemsRuntime.Telemetry.detach(handler)
-    end
-  end
-
-  defp count_messages(count) do
-    SystemsRuntime.Proc.receive do
-      :repo_query -> count_messages(count + 1)
-    after
-      0 -> count
     end
   end
 end

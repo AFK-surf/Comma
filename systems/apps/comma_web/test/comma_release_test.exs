@@ -3,10 +3,12 @@ defmodule CommaWeb.CommaReleaseTest do
   import ExUnit.CaptureIO
   import ExUnit.CaptureLog
 
-  # The `mix run` probes below boot a fresh VM from the build `mix test` just
-  # compiled, so they skip Mix's compile and deps checks, which took more than
-  # half of each probe's time. Pure `config/runtime.exs` validation probes run
-  # in-process with isolated OS env save/restore to avoid unnecessary VM boots.
+  # The isolated probes below boot a fresh Elixir VM directly from the compiled
+  # test code paths (`elixir --erl "+S 2:2" -pa ...`) with no started apps and
+  # evaluate `config/config.exs` + `config/runtime.exs` via `Config.Reader`,
+  # avoiding Mix umbrella startup overhead on every probe. Pure
+  # `config/runtime.exs` validation probes run in-process with isolated OS env
+  # save/restore to avoid unnecessary VM boots.
 
   setup do
     previous_secret = SystemsRuntime.get_env(:billing_stripe, :secret_key)
@@ -362,9 +364,28 @@ defmodule CommaWeb.CommaReleaseTest do
   end
 
   defp run_mix_probe(code, env) do
+    paths =
+      :code.get_path()
+      |> Enum.map(&(&1 |> List.to_string() |> Path.expand()))
+      |> Enum.uniq()
+      |> Enum.reverse()
+      |> Enum.flat_map(&["-pa", &1])
+
+    script = """
+    base = Config.Reader.read!("config/config.exs", env: :test, target: :host)
+    Enum.each(base, fn {app, _} -> _ = Application.load(app) end)
+    Application.put_all_env(base, persistent: false)
+
+    runtime = Config.Reader.read!("config/runtime.exs", env: :test, target: :host)
+    Enum.each(runtime, fn {app, _} -> _ = Application.load(app) end)
+    Application.put_all_env(Config.Reader.merge(base, runtime), persistent: false)
+
+    #{code}
+    """
+
     System.cmd(
-      "mix",
-      ["run", "--no-start", "--no-compile", "--no-deps-check", "-e", code],
+      System.find_executable("elixir"),
+      ["--erl", "+S 2:2"] ++ paths ++ ["-e", script],
       cd: umbrella_root(),
       env: env,
       stderr_to_stdout: true

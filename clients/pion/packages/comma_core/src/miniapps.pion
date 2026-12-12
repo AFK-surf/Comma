@@ -85,7 +85,7 @@ enum MiniReq {
 
 ///|
 /// Where an opened app is.
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum MiniAppSessionStatus {
   SessionOpening
   SessionOpen
@@ -95,7 +95,7 @@ pub enum MiniAppSessionStatus {
 
 ///|
 /// Where its bundle is.
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum MiniAppBundleStatus {
   BundleIdle
   BundleLoading
@@ -139,7 +139,7 @@ pub struct MiniAppDetail {
 ///|
 /// An app's icon or cover as read (`miniAppImage`): read now, its bytes and their type, or none to show (no image
 /// there, or it could not be read).
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum MiniAppImage {
   ImageLoading
   ImageReady(Bytes, String)

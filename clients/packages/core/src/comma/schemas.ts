@@ -1835,6 +1835,7 @@ export const modelCatalogSchema = lazySchema(() =>
       z.object({
         name: z.string(),
         kind: z.enum(["api_key", "subscription"]),
+        vendor: z.string().optional(),
         base_url: z.string().nullable().optional(),
         endpoint_required: z.boolean().optional(),
         protocols: z.array(modelProtocolSchema).max(3).optional(),
@@ -1989,6 +1990,20 @@ export const modelProfileSchema = lazySchema(() =>
     status: z.string(),
     version: z.string(),
     models: z.array(z.string()).max(500).nullable().optional(),
+    model_info: z
+      .record(
+        z.string(),
+        z.object({
+          name: z.string().optional(),
+          listed: z.boolean().optional(),
+          efforts: z.array(z.string()).max(16).optional(),
+          images: z.boolean().optional(),
+          context_tokens: z.number().int().positive().max(10_000_000).optional(),
+          max_tokens: z.number().int().positive().max(10_000_000).optional(),
+        })
+      )
+      .optional()
+      .catch(undefined),
     disabled_models: z.array(z.string()).max(500).optional(),
     use_credits: z.boolean().optional(),
     connection: z

@@ -2135,6 +2135,7 @@ fn tray_menu_shot_page(root : view::View, which : Int, w : Double, h : Double) -
   }
   let extras = comma_app::TrayMenuExtras::{
     open_keys: "Alt+,",
+    point_to_ask_enabled: false,
     quick_chat_enabled: true,
     quick_chat_hint: comma_app::tray_shortcut_display("tap:meta", comma_app_state::Platform::MacOS),
     usage_refreshing: which == 203,

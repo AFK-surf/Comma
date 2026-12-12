@@ -1,9 +1,2 @@
-export * from "./colors";
-export * from "./typography";
-export * from "./spacing";
-export * from "./radius";
-export * from "./borders";
-export * from "./layout";
-export * from "./effects";
-export * from "./icons";
-export * from "./motion";
+export * from "../../../../shared/tokens/index";
+export { afterAnimations } from "./motion";

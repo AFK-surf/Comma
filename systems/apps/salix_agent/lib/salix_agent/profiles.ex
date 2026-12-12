@@ -46,13 +46,23 @@ defmodule SalixAgent.Profiles do
   # them (`listed_only`): an account that has listed none does not serve them.
   # Baseline `routes` models stay servable (additive-only for clients not yet
   # reading per-account listings).
-  defp listed_route?(record, model) do
-    if listed_only?(record, model), do: match?([_ | _], record["models"]), else: true
+  defp listed_route?(%{"credential" => "subscription", "source" => source} = record, model)
+       when is_binary(model) do
+    case SalixAgent.Models.route(model, source) do
+      {:ok, %{"listed_only" => true}} -> match?([_ | _], record["models"])
+      {:ok, _} -> true
+      :error -> SalixAgent.Models.get(model) != :error or model in List.wrap(record["models"])
+    end
   end
+
+  defp listed_route?(_record, _model), do: true
 
   defp listed_only?(%{"credential" => "subscription", "source" => source}, model)
        when is_binary(model) do
-    match?({:ok, %{"listed_only" => true}}, SalixAgent.Models.route(model, source))
+    case SalixAgent.Models.route(model, source) do
+      {:ok, route} -> route["listed_only"] == true
+      :error -> SalixAgent.Models.get(model) == :error
+    end
   end
 
   defp listed_only?(_record, _model), do: false

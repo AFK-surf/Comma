@@ -1,6 +1,5 @@
 package surf.comma.android.chat.live
 
-import android.os.SystemClock
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.ViewGroup
@@ -76,9 +75,12 @@ class ScrollToLatestTest {
         settle()
     }
 
+    private var nextTouchTimeMs = 1_000L
+
     /** A finger drag down the list by [distancePx], i.e. back into history. */
     private fun drag(distancePx: Int) {
-        val start = SystemClock.uptimeMillis()
+        val start = nextTouchTimeMs
+        nextTouchTimeMs += 10_000L
         val x = timeline.width / 2f
         val y = timeline.height / 3f
         fun event(action: Int, dy: Float, at: Long) = MotionEvent.obtain(start, start + at, action, x, y + dy, 0).also {

@@ -382,6 +382,9 @@ body[data-comma-window-role="meeting-recorder"] #root {
   height: 100%;
 }
 
+html[data-comma-window-role="point-to-ask"],
+body[data-comma-window-role="point-to-ask"],
+body[data-comma-window-role="point-to-ask"] #root,
 html[data-comma-window-role="site-permission-menu"],
 body[data-comma-window-role="site-permission-menu"],
 body[data-comma-window-role="site-permission-menu"] #root {

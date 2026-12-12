@@ -1,0 +1,285 @@
+// The local file snapshots' cleanup (src/local_file_snapshot.pion `cleanup_expired`, `cleanup_startup`, and the
+// station worker's `keep_local_files`), against the Electron app's snapshot-store.ts retention and startup repair:
+// each state's retention from the time it starts, a revoked or unreadable record never aged out, bounded passes that
+// go on where the last stopped, and an object whose record is not written yet never taken.
+
+import "comma_net"
+
+fn lfc_dir() -> String {
+  let tmp = "/tmp/comma-lfc-" + comma_net::os_random_i64().abs().to_string()
+  let _ = fs_mkdir_private(tmp)
+  tmp
+}
+
+fn lfc_snap(store : LocalFileSnapshotStore, dir : String, name : String, at : Int64) -> LocalFileSnapshotEntry {
+  let src = dir + "/" + name
+  let _ = native_write_private(src, ("bytes of " + name).to_bytes())
+  match store.snapshot_file(src, name, "text/plain", "u_1", at) {
+    Ok(e) => e
+    Err(e) => abort("snapshot " + name + ": " + e)
+  }
+}
+
+fn lfc_at(store : LocalFileSnapshotStore, e : LocalFileSnapshotEntry) -> Int64 {
+  match store.read_entry(e.local_file_ref) {
+    Some(x) => x.created_at_ms
+    None => -1L
+  }
+}
+
+fn lfc_state(store : LocalFileSnapshotStore, e : LocalFileSnapshotEntry) -> String {
+  match store.read_entry(e.local_file_ref) {
+    Some(x) => x.state
+    None => ""
+  }
+}
+
+fn lfc_there(store : LocalFileSnapshotStore, e : LocalFileSnapshotEntry) -> Bool {
+  ls_fs_exists(store.root + "/entries/" + e.object_id + ".json") && ls_fs_exists(store.root + "/objects/" + e.object_id)
+}
+
+fn lfc_gone(store : LocalFileSnapshotStore, e : LocalFileSnapshotEntry) -> Bool {
+  !ls_fs_exists(store.root + "/entries/" + e.object_id + ".json") && !ls_fs_exists(store.root + "/objects/" + e.object_id)
+}
+
+test "local files: each state kept for its own time, from when it starts (snapshot-store.ts:28-34, 300-376, 436-474)" {
+  let dir = lfc_dir()
+  let store = LocalFileSnapshotStore::new(dir)
+  let t0 = 1000000L
+  let draft = lfc_snap(store, dir, "draft.txt", t0)
+  let reg = lfc_snap(store, dir, "registered.txt", t0)
+  let bound = lfc_snap(store, dir, "bound.txt", t0)
+  let revoked = lfc_snap(store, dir, "revoked.txt", t0)
+  // (registered an hour on: its eight days from then; bound two days on: its time from a day after it was
+  // registered, the earlier)
+  let _ = store.mark_state(reg.local_file_ref, "registered", now_ms=t0 + 3600000L)
+  let _ = store.mark_state(bound.local_file_ref, "registered", now_ms=t0)
+  let _ = store.mark_state(bound.local_file_ref, "bound", now_ms=t0 + 2L * LOCAL_FILE_DRAFT_TTL_MS)
+  let _ = store.mark_state(revoked.local_file_ref, "revoked", now_ms=t0)
+  debug_assert(lfc_at(store, reg) == t0 + 3600000L, "registered: from the registering")
+  debug_assert(lfc_at(store, bound) == t0 + LOCAL_FILE_DRAFT_TTL_MS, "bound: from the draft's end at the latest")
+  let _ = store.cleanup_expired(t0 + LOCAL_FILE_DRAFT_TTL_MS - 1L)
+  debug_assert(lfc_there(store, draft), "a draft a moment before its day")
+  let _ = store.cleanup_expired(t0 + LOCAL_FILE_DRAFT_TTL_MS)
+  debug_assert(lfc_gone(store, draft) && lfc_there(store, reg) && lfc_there(store, bound), "a draft at its day")
+  let reg_end = t0 + 3600000L + LOCAL_FILE_REGISTERED_TTL_MS
+  let bound_end = t0 + LOCAL_FILE_DRAFT_TTL_MS + LOCAL_FILE_REGISTERED_TTL_MS
+  debug_assert(reg_end < bound_end, "registered an hour in: its end before the bound one's")
+  let _ = store.cleanup_expired(reg_end - 1L)
+  debug_assert(lfc_there(store, reg), "registered a moment before its eight days")
+  let _ = store.cleanup_expired(reg_end)
+  debug_assert(lfc_gone(store, reg), "registered at its eight days")
+  // (bound kept eight days from its binding: a record bound by an earlier build cannot be told from one bound now)
+  let _ = store.cleanup_expired(bound_end - 1L)
+  debug_assert(lfc_there(store, bound), "bound a moment before its eight days")
+  let _ = store.cleanup_expired(bound_end)
+  debug_assert(lfc_gone(store, bound), "bound at its eight days")
+  let _ = store.cleanup_expired(t0 + 1000L * LOCAL_FILE_REGISTERED_TTL_MS)
+  debug_assert(lfc_there(store, revoked), "revoked never aged out")
+}
+
+test "local files: a record that does not read stays, and its object with it (snapshot-store.ts:410, 470)" {
+  let dir = lfc_dir()
+  let store = LocalFileSnapshotStore::new(dir)
+  let e = lfc_snap(store, dir, "a.txt", 1000L)
+  let _ = fs_write_atomic(store.root + "/entries/" + e.object_id + ".json", "{not json", mode_0600=true)
+  let _ = store.cleanup_expired(1000L + 1000L * LOCAL_FILE_DRAFT_TTL_MS)
+  debug_assert(ls_fs_exists(store.root + "/entries/" + e.object_id + ".json") && ls_fs_exists(store.root + "/objects/" + e.object_id), "an unreadable record and its object kept")
+}
+
+test "local files: a pass takes at most its limit, the next goes on from where it stopped (#nextCleanupWindow)" {
+  let dir = lfc_dir()
+  let store = LocalFileSnapshotStore::new(dir)
+  let es = [lfc_snap(store, dir, "a.txt", 1000L), lfc_snap(store, dir, "b.txt", 1000L), lfc_snap(store, dir, "c.txt", 1000L)]
+  let late = 1000L + LOCAL_FILE_DRAFT_TTL_MS
+  debug_assert(store.cleanup_expired(late, limit=2) == 2, "two in the first window")
+  debug_assert(store.cleanup_expired(late, limit=2) == 1, "the third in the next")
+  for e in es {
+    debug_assert(lfc_gone(store, e), "all three gone")
+  }
+}
+
+test "local files: an object whose record is not written yet is never taken by the hourly pass, only by the startup repair an hour on" {
+  let dir = lfc_dir()
+  let store = LocalFileSnapshotStore::new(dir)
+  // (a snapshot half made: its object committed, its record not yet: snapshot_file between its rename and its record)
+  let kept = lfc_snap(store, dir, "kept.txt", 1000L)
+  let half = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+  let _ = native_write_private(store.root + "/objects/" + half, "half made".to_bytes())
+  let _ = store.cleanup_expired(1000L + LOCAL_FILE_DRAFT_TTL_MS - 1L)
+  debug_assert(ls_fs_exists(store.root + "/objects/" + half), "the hourly pass leaves an object without its record")
+  debug_assert(lfc_there(store, kept), "and a live snapshot")
+  // (the startup repair: a fresh one stays; one an hour old goes; one with its record stays however old)
+  let now = 10000000L
+  let (_, _) = store.cleanup_startup(now, fn(_p : String) { now - 1000L })
+  debug_assert(ls_fs_exists(store.root + "/objects/" + half), "an orphan younger than the hour stays")
+  // (the next launch's repair, the orphan an hour old by then: a repair that has passed over its directories does
+  // not look again in the same launch)
+  let next_launch = LocalFileSnapshotStore::new(dir)
+  let (_, done) = next_launch.cleanup_startup(now, fn(_p : String) { now - LOCAL_FILE_ORPHAN_GRACE_MS })
+  debug_assert(done && !ls_fs_exists(store.root + "/objects/" + half), "an orphan an hour old goes")
+  debug_assert(lfc_there(store, kept), "an object with its record stays however old")
+}
+
+test "local files: the startup repair takes the staged copies by their strict names alone" {
+  let dir = lfc_dir()
+  let store = LocalFileSnapshotStore::new(dir)
+  let _ = lfc_snap(store, dir, "a.txt", 1000L)
+  let id = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
+  let staged = [store.root + "/tmp/" + id + ".-4242", store.root + "/tmp/" + id + ".17", store.root + "/entries/" + id + ".json.tmp.311.2"]
+  let foreign = [store.root + "/tmp/notes.txt", store.root + "/tmp/" + id + ".x", store.root + "/entries/" + id + ".json.tmp.a.2", store.root + "/objects/short"]
+  for p in staged {
+    let _ = native_write_private(p, "x".to_bytes())
+  }
+  for p in foreign {
+    let _ = native_write_private(p, "x".to_bytes())
+  }
+  let now = 10000000L
+  let (_, done) = store.cleanup_startup(now, fn(_p : String) { 1L })
+  debug_assert(done, "passed over")
+  for p in staged {
+    debug_assert(!ls_fs_exists(p), "staged copy gone: " + p)
+  }
+  for p in foreign {
+    debug_assert(ls_fs_exists(p), "a name it does not own kept: " + p)
+  }
+}
+
+test "local files: the station worker cleans at its start and each hour after (electron-main.module.ts:1311, 2112-2118)" {
+  let dir = lfc_dir()
+  let st = StationWorkerState::new(dir, dir, dir, desktop_os())
+  let a = lfc_snap(st.snapshots, dir, "a.txt", 1000L)
+  let start = 1000L + LOCAL_FILE_DRAFT_TTL_MS
+  let emit = fn(_ev : StationEv) { () }
+  station_step_at(start, "", st, StationCmd::Start, emit)
+  debug_assert(lfc_gone(st.snapshots, a), "an expired draft gone at the start")
+  let b = lfc_snap(st.snapshots, dir, "b.txt", 1000L)
+  station_step_at(start + LOCAL_FILE_CLEANUP_INTERVAL_MS - 1L, "", st, StationCmd::Tick, emit)
+  debug_assert(lfc_there(st.snapshots, b), "not before the hour")
+  station_step_at(start + LOCAL_FILE_CLEANUP_INTERVAL_MS, "", st, StationCmd::Tick, emit)
+  debug_assert(lfc_gone(st.snapshots, b), "at the hour")
+}
+
+// ---- not sure: kept (the cleanup's one rule: only what is shown to be removable goes)
+
+test "local files: a record that reads but is not exactly a record of its file stays, with its object" {
+  let dir = lfc_dir()
+  let store = LocalFileSnapshotStore::new(dir)
+  let e = lfc_snap(store, dir, "a.txt", 1000L)
+  let other = lfc_snap(store, dir, "b.txt", 1000L)
+  // (the other file's own snapshot never aged out, so whatever goes is this one)
+  let _ = store.mark_state(other.local_file_ref, "revoked", now_ms=1000L)
+  let path = store.root + "/entries/" + e.object_id + ".json"
+  let good = encode_snapshot_entry(e)
+  let late = 1000L + 1000L * LOCAL_FILE_DRAFT_TTL_MS
+  for bad in [
+    // (another file's record in this file's name)
+    encode_snapshot_entry(LocalFileSnapshotEntry::{ ..e, object_id: other.object_id, local_file_ref: other.local_file_ref }),
+    // (a key more)
+    good.slice(0, good.length() - 1).to_string() + ",\"extra\":1}",
+    // (a state not known)
+    encode_snapshot_entry(LocalFileSnapshotEntry::{ ..e, state: "gone" }),
+    // (a time that is not whole)
+    good.replace("\"created_at_ms\":1000", "\"created_at_ms\":1000.5"),
+    // (a digest not of 64 lower-case hex)
+    encode_snapshot_entry(LocalFileSnapshotEntry::{ ..e, sha256: "ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789" }),
+    // (a display name with a path in it)
+    encode_snapshot_entry(LocalFileSnapshotEntry::{ ..e, display_name: "../a.txt" }),
+  ] {
+    let _ = fs_write_atomic(path, bad, mode_0600=true)
+    debug_assert(store.cleanup_expired(late) == 0, "nothing counted for: " + bad)
+    debug_assert(ls_fs_exists(path) && ls_fs_exists(store.root + "/objects/" + e.object_id), "kept: " + bad)
+  }
+  debug_assert(lfc_there(store, other), "the other file's own snapshot untouched")
+}
+
+test "local files: an object whose record path cannot be told apart from nothing stays at startup" {
+  let dir = lfc_dir()
+  let store = LocalFileSnapshotStore::new(dir)
+  let _ = lfc_snap(store, dir, "a.txt", 1000L)
+  let id = "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC"
+  let _ = native_write_private(store.root + "/objects/" + id, "x".to_bytes())
+  // (its record's path a directory: something is there, not nothing)
+  let _ = fs_mkdir_private(store.root + "/entries/" + id + ".json")
+  let now = 10000000L
+  let (n, _) = store.cleanup_startup(now, fn(_p : String) { 1L })
+  debug_assert(n == 0 && ls_fs_exists(store.root + "/objects/" + id), "an object with something at its record's path kept")
+  // (its modification time not known: kept)
+  let id2 = "DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD"
+  let _ = native_write_private(store.root + "/objects/" + id2, "x".to_bytes())
+  let (n2, _) = store.cleanup_startup(now, fn(_p : String) { -1L })
+  debug_assert(n2 == 0 && ls_fs_exists(store.root + "/objects/" + id2), "an orphan of unknown age kept")
+}
+
+test "local files: a directory that does not list removes nothing and does not end its pass" {
+  let dir = lfc_dir()
+  let store = LocalFileSnapshotStore::new(dir)
+  let _ = lfc_snap(store, dir, "a.txt", 1000L)
+  let id = "EEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE"
+  let _ = native_write_private(store.root + "/objects/" + id, "x".to_bytes())
+  let objects = store.root + "/objects"
+  debug_assert(chmod(objects.as_cstr(), 0) == 0, "chmod")
+  let (n, done) = store.cleanup_startup(10000000L, fn(_p : String) { 1L })
+  let _ = chmod(objects.as_cstr(), 448)
+  debug_assert(n == 0 && !done, "nothing removed, not done: " + n.to_string() + " " + done.to_string())
+  // (read again a minute on, snapshot-store.ts `LOCAL_FILE_STARTUP_CLEANUP_RETRY_MS`, the orphan then taken)
+  let (n2, done2) = store.cleanup_startup(10000000L + LOCAL_FILE_STARTUP_RETRY_MS, fn(_p : String) { 1L })
+  debug_assert(n2 == 1 && done2 && !ls_fs_exists(objects + "/" + id), "read again the next time, the orphan then taken")
+}
+
+test "local files: passes of different sizes, each batch within its budget and going on where it stopped" {
+  let dir = lfc_dir()
+  let store = LocalFileSnapshotStore::new(dir)
+  let es : Array[LocalFileSnapshotEntry] = []
+  for i in 0..<5 {
+    es.push(lfc_snap(store, dir, "f" + i.to_string() + ".txt", 1000L))
+  }
+  // (three orphans and no staged copy: the objects' pass takes two batches of two, the others end at once)
+  for id in ["FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF", "GGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGG", "HHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHH"] {
+    let _ = native_write_private(store.root + "/objects/" + id, "x".to_bytes())
+  }
+  let mut startup_batches = 0
+  let mut done = false
+  let mut taken = 0
+  while !done && startup_batches < 10 {
+    let (n, d) = store.cleanup_startup(10000000L, fn(_p : String) { 1L }, limit=2)
+    taken = taken + n
+    done = d
+    startup_batches = startup_batches + 1
+  }
+  debug_assert(done && taken == 3 && startup_batches == 4, "8 objects in batches of two: " + startup_batches.to_string() + " batches, " + taken.to_string() + " taken")
+  for e in es {
+    debug_assert(lfc_there(store, e), "every live snapshot kept")
+  }
+  // (five expired drafts, budget two: three batches)
+  let late = 1000L + LOCAL_FILE_DRAFT_TTL_MS
+  let counts = [store.cleanup_expired(late, limit=2), store.cleanup_expired(late, limit=2), store.cleanup_expired(late, limit=2)]
+  debug_assert(counts[0] == 2 && counts[1] == 2 && counts[2] == 1, "two, two, one: " + counts[0].to_string() + "," + counts[1].to_string() + "," + counts[2].to_string())
+}
+
+test "local files: a send's commit binds its snapshots, late, never, twice, or before they are registered" {
+  let dir = lfc_dir()
+  let st = StationWorkerState::new(dir, dir, dir, desktop_os())
+  let emit = fn(_ev : StationEv) { () }
+  let reg = 5000000L
+  let late = lfc_snap(st.snapshots, dir, "late.txt", 1000L)
+  let never = lfc_snap(st.snapshots, dir, "never.txt", 1000L)
+  let early = lfc_snap(st.snapshots, dir, "early.txt", 1000L)
+  let _ = st.snapshots.mark_state(late.local_file_ref, "registered", now_ms=reg)
+  let _ = st.snapshots.mark_state(never.local_file_ref, "registered", now_ms=reg)
+  // (committed before its own registering came back: the draft stays a draft, then registered as usual)
+  station_step_at(reg, "", st, StationCmd::LocalFilesCommitted([early.local_file_ref].to_imm()), emit)
+  debug_assert(lfc_state(st.snapshots, early) == "draft", "a draft not bound")
+  // (committed two days late: bound, its time from a day after its registering)
+  let at = reg + 2L * LOCAL_FILE_DRAFT_TTL_MS
+  station_step_at(at, "", st, StationCmd::LocalFilesCommitted([late.local_file_ref].to_imm()), emit)
+  debug_assert(lfc_at(st.snapshots, late) == reg + LOCAL_FILE_DRAFT_TTL_MS, "bound, from a day after registering")
+  // (committed again: as it was)
+  station_step_at(at + 1000L, "", st, StationCmd::LocalFilesCommitted([late.local_file_ref].to_imm()), emit)
+  debug_assert(lfc_at(st.snapshots, late) == reg + LOCAL_FILE_DRAFT_TTL_MS && lfc_state(st.snapshots, late) == "bound", "a second commit changes nothing")
+  // (never committed: registered for its eight days)
+  let _ = st.snapshots.cleanup_expired(reg + LOCAL_FILE_REGISTERED_TTL_MS - 1L)
+  debug_assert(lfc_there(st.snapshots, never), "kept until its eight days")
+  let _ = st.snapshots.cleanup_expired(reg + LOCAL_FILE_REGISTERED_TTL_MS)
+  debug_assert(lfc_gone(st.snapshots, never), "gone at its eight days")
+}

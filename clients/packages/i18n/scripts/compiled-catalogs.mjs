@@ -76,16 +76,25 @@ function workspaceLockfile(directory) {
   }
 }
 
+/** Resolves the shared message catalog directory relative to the i18n package. */
+function resolveMessagesDirectory(directory) {
+  const shared = join(directory, "../../shared/i18n/messages");
+  return fs.existsSync(shared) ? shared : join(directory, "messages");
+}
+
 /** Names what the output is a function of: the catalogs, the project, the options and the compiler. */
 function inputsKey({ directory, lockfile, options }) {
-  const inputs = [
-    ...files(join(directory, "messages")).map((file) => `messages/${file}`),
-    "project.inlang/settings.json",
-  ];
+  const messagesDir = resolveMessagesDirectory(directory);
+  const messageFiles = files(messagesDir);
   return sha256([
     JSON.stringify(options),
     fs.readFileSync(lockfile),
-    ...inputs.flatMap((file) => [file, fs.readFileSync(join(directory, file))]),
+    ...messageFiles.flatMap((file) => [
+      `messages/${file}`,
+      fs.readFileSync(join(messagesDir, file)),
+    ]),
+    "project.inlang/settings.json",
+    fs.readFileSync(join(directory, "project.inlang/settings.json")),
   ]);
 }
 

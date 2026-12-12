@@ -9,7 +9,7 @@ import "crypto"
 
 ///|
 /// One event received from an open WebSocket connection.
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum WsFrame {
   Text(String)
   Binary(Bytes)
@@ -149,7 +149,7 @@ pub let WS_DEFAULT_MAX_MESSAGE_BYTES : Int = 16777216
 /// Result of one incremental step of `WsParser`.
 /// `ConsumedContinue` means a valid non-final frame was consumed from `buf` and callers MUST keep calling
 /// `step()` without blocking on a network read; `NeedMoreBytes` means `buf` lacks bytes to complete the next frame.
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum WsParseStep {
   NeedMoreBytes
   ConsumedContinue

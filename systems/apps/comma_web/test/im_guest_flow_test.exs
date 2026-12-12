@@ -137,38 +137,18 @@ defmodule CommaWeb.IMGuestFlowTest do
       do: SalixStore.S3.Fake.reset(),
       else: start_supervised!(SalixStore.S3.Fake)
 
-    photon_port = free_port()
-    tg_port = free_port()
-
-    start_supervised!(
-      {Bandit,
-       plug: PhotonStub,
-       ip: {127, 0, 0, 1},
-       port: photon_port,
-       startup_log: false,
-       thousand_island_options: [num_acceptors: 2]},
-      id: :im_guest_photon_stub
-    )
-
-    start_supervised!(
-      {Bandit,
-       plug: TelegramStub,
-       ip: {127, 0, 0, 1},
-       port: tg_port,
-       startup_log: false,
-       thousand_island_options: [num_acceptors: 2]},
-      id: :im_guest_telegram_stub
-    )
+    photon_base = SalixIM.TestSupport.BanditServer.serve_plug!(PhotonStub)
+    tg_base = SalixIM.TestSupport.BanditServer.serve_plug!(TelegramStub)
 
     SystemsRuntime.put_env(:comma_web, :im_guest_test_pid, self())
     SystemsRuntime.put_env(:comma_web, :im_guest_photon_mode, "dedicated")
     SystemsRuntime.put_env(:comma_web, :web_cookie_origin, "https://app.comma.test")
     SystemsRuntime.put_env(:salix_im, :agent_delivery_mod, Delivery)
-    SystemsRuntime.put_env(:salix_im, :telegram_api_base_url, "http://127.0.0.1:#{tg_port}")
+    SystemsRuntime.put_env(:salix_im, :telegram_api_base_url, tg_base)
 
     SystemsRuntime.put_env(:salix_im, :imessage_photon,
       enabled: true,
-      base_url: "http://127.0.0.1:#{photon_port}",
+      base_url: photon_base,
       project_id: @project,
       api_key: "pho_sk_test",
       webhook_secret: "whsec_" <> Base.encode64("test secret"),
@@ -179,7 +159,7 @@ defmodule CommaWeb.IMGuestFlowTest do
       enabled: true,
       bot_token: "tg-test-token",
       bot_username: "CommaTestBot",
-      api_base_url: "http://127.0.0.1:#{tg_port}",
+      api_base_url: tg_base,
       public_base_url: "https://salix.comma.test",
       webhook_secret: "tg-test-webhook-secret"
     )
@@ -791,13 +771,6 @@ defmodule CommaWeb.IMGuestFlowTest do
 
   defp restore_env(app, key, nil), do: SystemsRuntime.delete_env(app, key)
   defp restore_env(app, key, val), do: SystemsRuntime.put_env(app, key, val)
-
-  defp free_port do
-    {:ok, sock} = :gen_tcp.listen(0, [:binary, {:ip, {127, 0, 0, 1}}, {:reuseaddr, true}])
-    {:ok, port} = :inet.port(sock)
-    :gen_tcp.close(sock)
-    port
-  end
 
   defp unique, do: SystemsRuntime.Proc.unique_integer([:positive])
 end

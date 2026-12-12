@@ -1,0 +1,27 @@
+{
+  "v": 1,
+  "id": "archive-menu.no-open",
+  "surface": "app",
+  "env": {
+    "viewport": [1440, 900],
+    "dpr": 2,
+    "theme": "light",
+    "locale": "en",
+    "motion": "normal",
+    "epochMs": 1700000000000,
+    "seed": 7
+  },
+  "fixture": { "mode": "home_settled_task", "taskId": "t-smoke" },
+  "reducedMotionCheck": false,
+  "steps": [
+    { "op": "act", "kind": "hover", "target": "task.row" },
+    { "op": "act", "kind": "click", "target": "task.archive_trigger" },
+    { "op": "step_frames", "count": 6 },
+    {
+      "op": "check",
+      "id": "menu_open",
+      "nodes": ["task.row", "task.archive_menu"],
+      "expect": { "menuOpen": true, "sidebarConversationOpen": false }
+    }
+  ]
+}

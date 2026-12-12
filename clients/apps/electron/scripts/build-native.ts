@@ -438,6 +438,15 @@ function buildFileApplicationsAddon() {
   });
 }
 
+function buildScreenPointerAddon() {
+  buildNodeAddon({
+    addonDir: resolve(appDir, "native/macos/ScreenPointer"),
+    label: "Native screen pointer addon",
+    output: resolve(appDir, "dist/native/macos/comma-screen-pointer.node"),
+    targetName: "comma_screen_pointer",
+  });
+}
+
 function buildFontFamiliesAddon() {
   buildNodeAddon({
     addonDir: fontFamiliesAddonDir,
@@ -823,6 +832,12 @@ async function buildNative() {
     return;
   }
 
+  if (process.argv.includes("--screen-pointer-only")) {
+    if (platform !== "darwin") throw new Error("macOS only.");
+    buildScreenPointerAddon();
+    return;
+  }
+
   if (fontFamiliesOnly) {
     if (platform !== "darwin") {
       throw new Error("The font families addon can only be built on macOS.");
@@ -902,6 +917,7 @@ async function buildNative() {
   await buildAirDrop();
   buildNotificationAuthorizationAddon();
   buildFileApplicationsAddon();
+  buildScreenPointerAddon();
   buildFontFamiliesAddon();
   buildKeychainPasswordAddon();
   buildCableScannerAddon();

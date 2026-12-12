@@ -1,6 +1,4 @@
 defmodule BridgeForTeamsWeb.DashboardAPISwarmDevicesTest do
-  require SystemsRuntime.Proc
-
   @moduledoc """
   The Devices API behind the React Devices page: the swarm's Cloud VM with
   the org Runner it uses, the projected devices, Android setup, disconnect
@@ -958,37 +956,6 @@ defmodule BridgeForTeamsWeb.DashboardAPISwarmDevicesTest do
     case Reconciler.drain_once() do
       {:ok, 0} -> :ok
       {:ok, _} -> drain_all()
-    end
-  end
-
-  defp query_count(conn, path) do
-    test_pid = SystemsRuntime.Proc.self()
-    handler = "devices-query-count-#{SystemsRuntime.Proc.unique_integer([:positive])}"
-
-    :ok =
-      SystemsRuntime.Telemetry.attach(
-        handler,
-        [:bridge_for_teams, :repo, :query],
-        fn _event, _measurements, _metadata, _config ->
-          if SystemsRuntime.Proc.self() == test_pid,
-            do: SystemsRuntime.Proc.send(test_pid, :repo_query)
-        end,
-        nil
-      )
-
-    try do
-      conn |> get(path) |> json_response(200)
-      count_messages(0)
-    after
-      SystemsRuntime.Telemetry.detach(handler)
-    end
-  end
-
-  defp count_messages(count) do
-    SystemsRuntime.Proc.receive do
-      :repo_query -> count_messages(count + 1)
-    after
-      0 -> count
     end
   end
 end

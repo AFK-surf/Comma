@@ -112,6 +112,9 @@ defmodule CommaWeb.AccountDeletionTest do
   end
 
   test "a user deletes their account with the code mailed to them", ctx do
+    flags = %{"point_to_ask_enabled" => true}
+    assert :ok = Comma.DesktopFeatureFlags.update_personal(ctx.user, flags)
+
     {:ok, _identity} =
       Repository.ensure_identity(ctx.user["id"], %{
         provider: "apple",
@@ -190,6 +193,8 @@ defmodule CommaWeb.AccountDeletionTest do
 
     stored = Repo.get!(User, ctx.user["id"])
     assert stored.status == "deleted"
+    refute Repo.exists?(from(f in "comma_user_desktop_flags", where: f.user_id == ^stored.id))
+    assert {:error, :forbidden} = Comma.DesktopFeatureFlags.update_personal(ctx.user, flags)
     assert stored.email =~ ~r/^d-[0-9a-f]{24}@deleted\.comma\.invalid$/
     assert is_nil(stored.name)
     assert %DateTime{} = stored.deleted_at
@@ -1802,18 +1807,12 @@ defmodule CommaWeb.AccountDeletionTest do
       end
     end
 
-    bandit =
-      start_supervised!(
-        {Bandit,
-         plug: {FailingPostHogDeletePlug, test_pid: test_pid},
-         ip: {127, 0, 0, 1},
-         port: 0,
-         startup_log: false,
-         thousand_island_options: [num_acceptors: 2]},
-        id: {__MODULE__, :posthog_fallback_bandit}
+    port =
+      SalixIM.TestSupport.BanditServer.start_plug!(
+        FailingPostHogDeletePlug,
+        test_pid: test_pid
       )
 
-    {:ok, {_ip, port}} = ThousandIsland.listener_info(bandit)
     prev_analytics = SystemsRuntime.get_env(:comma_core, :analytics)
     prev_client = SystemsRuntime.get_env(:comma_core, :salix_client)
 

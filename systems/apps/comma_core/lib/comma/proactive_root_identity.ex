@@ -20,9 +20,13 @@ defmodule Comma.ProactiveRootIdentity do
   | type         | authorized parse | body read          | revision          |
   | ------------ | ---------------- | ------------------ | ----------------- |
   | `slack`      | host + team      | thread replies     | `edited.ts`       |
+  | `feishu`     | IM object ID     | chat/thread/message| `update_time`     |
+  | `lark`       | IM object ID     | chat/thread/message| `update_time`     |
+  | `gmail`      | mailbox          | mail thread        | sent time + body  |
+  | `outlook`    | Graph user ID    | mail conversation  | sent time + body  |
   | `github`     | yes              | issue/PR + comments| `updated_at`      |
   | `github_run` | yes              | run status         | `updated_at`      |
-  | `linear`     | slug kept        | not read (unread)  | none              |
+  | `linear`     | slug + org       | issue + comments   | `updatedAt`       |
   | `notion`     | edge only        | not read (unread)  | none              |
   | `drive`      | edge only        | not read (unread)  | none              |
 
@@ -55,6 +59,10 @@ defmodule Comma.ProactiveRootIdentity do
   (`CommaWeb.RecommendationMemberIdentity.resolve/3`): the toolkit, provider
   workspace and provider user. A token for another account never matches.
   """
+  def subject("gmail", %{"provider_mailbox" => mailbox})
+      when is_binary(mailbox) and mailbox != "",
+      do: "gmail::" <> mailbox
+
   def subject(toolkit, %{"provider_user_id" => user} = identity)
       when is_binary(toolkit) and is_binary(user) and user != "" do
     Enum.join([toolkit, identity["provider_workspace_id"] || "", user], ":")
@@ -77,9 +85,9 @@ defmodule Comma.ProactiveRootIdentity do
   end
 
   @doc "The evidence edges the root's message `texts` name (depth 1, at most 4)."
-  def edges(root_anchor_key, texts) when is_list(texts) do
+  def edges(root_anchor_key, texts, companions \\ []) when is_list(texts) do
     urls = Enum.flat_map(texts, &Comma.ProactiveText.scan_https_urls/1)
-    ProactiveKernel.evidence_edges(root_anchor_key, urls)
+    ProactiveKernel.evidence_edges(root_anchor_key, urls, companions)
   end
 
   @doc """

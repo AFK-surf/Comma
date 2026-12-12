@@ -81,9 +81,9 @@ pub fn page_response(page : LoopbackPage, locale : String) -> String {
   let loc = comma_i18n::locale_of(locale)
   let say = fn(k : comma_i18n::Key) { comma_i18n::text(loc, k) }
   let (status, title, words) = match page {
-    LoopbackPage::Received => ("200 OK", say(comma_i18n::m_auth_callback_complete_title), say(comma_i18n::m_auth_callback_complete))
+    LoopbackPage::Received => ("200 OK", say(comma_i18n::require_key("auth_callback_complete_title")), say(comma_i18n::require_key("auth_callback_complete")))
     LoopbackPage::Denied | LoopbackPage::Invalid =>
-    ("400 Bad Request", say(comma_i18n::m_auth_callback_failed_title), say(comma_i18n::m_auth_callback_failed))
+    ("400 Bad Request", say(comma_i18n::require_key("auth_callback_failed_title")), say(comma_i18n::require_key("auth_callback_failed")))
   }
   let mark = match page {
     LoopbackPage::Received => ARROW_SVG
@@ -95,7 +95,7 @@ pub fn page_response(page : LoopbackPage, locale : String) -> String {
 // A request that is not the browser's return: the plain page, answered 404.
 pub fn not_found_response(locale : String) -> String {
   let loc = comma_i18n::locale_of(locale)
-  respond("404 Not Found", page_html(loc, tile(COMMA_SVG), comma_i18n::text(loc, comma_i18n::m_auth_callback_not_found), None))
+  respond("404 Not Found", page_html(loc, tile(COMMA_SVG), comma_i18n::text(loc, comma_i18n::require_key("auth_callback_not_found")), None))
 }
 
 fn respond(status : String, body : String) -> String {

@@ -46,7 +46,7 @@ pub let MEETING_PHASES : FixedArray[String] = [
 
 ///|
 /// The Task the server keeps for a meeting (`meetingTaskReceiptSchema`).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct MeetingReceipt {
   pub group_id : String
   pub task_id : String
@@ -62,7 +62,7 @@ pub struct MeetingReceipt {
 ///|
 /// The saved recording (`MeetingRecording`): its place in Drive (`space`, `path` under `recording/`), its file and
 /// format.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct MeetingRecording {
   pub channels : Int
   pub duration_ms : Int64
@@ -76,7 +76,7 @@ pub struct MeetingRecording {
 
 ///|
 /// The file a finalize sends (`MeetingLocalFile`): the desktop's reference is the recording's own path.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct MeetingFile {
   pub local_file_ref : String
   pub media_type : String
@@ -86,7 +86,7 @@ pub struct MeetingFile {
 
 ///|
 /// An upload under way: the parts sent so far (their etags, in order).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct MeetingUploadProgress {
   pub group_id : String
   pub local_file_ref : String
@@ -97,7 +97,7 @@ pub struct MeetingUploadProgress {
 
 ///|
 /// An upload completed: where the server keeps the file.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct MeetingUploaded {
   pub group_id : String
   pub local_file_ref : String
@@ -108,7 +108,7 @@ pub struct MeetingUploaded {
 
 ///|
 /// What the meeting saved when it was finalized.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct MeetingFinal {
   pub recording : MeetingRecording
   pub source_path : String
@@ -118,7 +118,6 @@ pub struct MeetingFinal {
 
 ///|
 /// One meeting in the journal (tasks.ts `entrySchema`).
-#derive(Debug)
 pub struct MeetingEntry {
   pub account : String
   pub mut key : String
@@ -656,7 +655,7 @@ pub fn meeting_recording_stem(file_name : String) -> String {
 
 ///|
 /// An attachment the Task's Agent published that is one of the meeting's outputs not saved yet.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct MeetingOutputFound {
   pub message_id : String
   pub index : Int

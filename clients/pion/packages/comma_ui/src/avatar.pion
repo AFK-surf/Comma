@@ -14,7 +14,7 @@ import "view"
 /// `size-14 text-xl`, `size-16 text-xl`; `AvatarCompact` is AvatarStack's `compact` face (`size-5`, its initials
 /// `text-[9px]`) beside a line of small text; `AvatarMenu` a face in a menu or dropdown row (TeamWorkspaceAvatar.tsx
 /// `menuFaceClasses`: `xs` drawn `size-5`, its initials `text-xs`).
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum AvatarSize {
   Avatar2xs
   AvatarCompact

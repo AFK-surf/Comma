@@ -50,17 +50,7 @@ defmodule Salix.Bindings.TriageNativeEvaluatorTest do
         id: SystemsRuntime.Proc.make_ref()
       )
 
-    bandit =
-      start_supervised!(
-        {Bandit,
-         plug: {LoopbackServer, server},
-         port: 0,
-         startup_log: false,
-         thousand_island_options: [num_acceptors: 2]},
-        id: SystemsRuntime.Proc.make_ref()
-      )
-
-    {:ok, {_ip, port}} = ThousandIsland.listener_info(bandit)
+    port = SalixIM.TestSupport.BanditServer.start_plug!(LoopbackServer, server)
 
     snapshot = %{
       "schema" => "comma.triage-context-snapshot.v1",

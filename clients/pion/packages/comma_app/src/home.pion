@@ -1749,7 +1749,7 @@ pub fn settled_summary(r : comma_app_state::DeckSettled) -> String {
 
 ///|
 /// The decision deck in `parent` (`.comma-fp-deck-hemisphere`): its header and the feed.
-pub fn deck_node(parent : view::View, f : Frame, width : () -> Double, open_task~ : (String) -> Unit, resize? : (Double) -> Unit, resize_commit? : (Double) -> Unit, collapse? : () -> Unit, close? : () -> Unit, drafts? : () -> DeckLocal, desk~ : Bool = false, sheet~ : Bool = false, scrolls~ : Bool = true, interactive? : () -> Bool) -> view::View {
+pub fn deck_node(parent : view::View, f : Frame, width : () -> Double, open_task~ : (String) -> Unit, resize? : (Double) -> Unit, resize_commit? : (Double) -> Unit, collapse? : () -> Unit, close? : () -> Unit, drafts? : () -> DeckLocal, desk~ : Bool = false, sheet~ : Bool = false, scrolls~ : Bool = true, gutter~ : Bool = true, interactive? : () -> Bool) -> view::View {
   let m = f.model
   // (the deck's own width is `.comma-fp-deck-hemisphere`'s, the container the query reads; read once for all the cards:
   // a change of width reaches one reader, not each card's every part)
@@ -1760,7 +1760,7 @@ pub fn deck_node(parent : view::View, f : Frame, width : () -> Double, open_task
     // (as the Decision Desk's right column (`desk`): no seam, its eyebrow on the greeting's date line; in the deck's
     // sheet (`sheet`, `.comma-fp-deck-sheet`), the sheet's own `xl` round it, its feed `xl` above its foot)
     let bare = desk || sheet
-    let _ = outer.row(view::Live::Is(true)).shrink(view::Live::Is(0.0)).padding(view::Live::Is((if bare { 0.0 } else { comma_tokens::space_xl }, 0.0, 0.0, 0.0)))
+    let _ = outer.row(view::Live::Is(true)).shrink(view::Live::Is(0.0)).padding(view::Live::Is((if bare || !gutter { 0.0 } else { comma_tokens::space_xl }, 0.0, 0.0, 0.0)))
     if bare && scrolls {
       let _ = outer.fill()
     }
@@ -2558,67 +2558,6 @@ pub fn home_page(parent : view::View, f : Frame, chat : Array[comma_app_state::M
       m.more.reset.get() == comma_app_state::AppReset::Idle &&
       (match m.more.lost.get() { comma_app_state::LostWorkspace::Lost(_, _, _) => false; _ => true })
     }, fn(a, b) { a == b })
-    // (Left rail collapsed by the reader: expand handle at the leading edge)
-    desk.show(fn() { !m.folds.get().greet && greet_folded() }, fn(slot : view::View) -> Unit {
-      let _ = slot.row(view::Live::Is(true)).shrink(view::Live::Is(0.0))
-      let _ = home_rail_handle_node(
-        slot,
-        f,
-        fn() { msg("home_expand_panel", args=[("panel", msg("home_greet_panel"))]) },
-        false,
-        view::Side::Right,
-        fn() { set_greet_folded(false) },
-        pointer_scope=desk,
-        interactive=home_interactive,
-      )
-    })
-    // (Left rail open: Greeting + Daily Reminders + trailing drag/collapse seam handle)
-    desk.show(greet_open, fn(g : view::View) -> Unit {
-      let _ = g.row(view::Live::Is(true)).shrink(view::Live::Is(0.0))
-      let rail = g.box(fn(rail : view::View) -> Unit {
-        let _ = rail
-        .width(view::Live::By(fn() { Some(clamped_greet()) }))
-        .shrink(view::Live::Is(0.0))
-        .min_height(view::Live::Is(Some(0.0)))
-        .padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_xl, comma_tokens::space_lg, comma_tokens::space_xl)))
-        .clips(view::Live::Is(true))
-        .says(view::Live::Is(Some(view::said(view::Role::Group, label=msg("home_greet_panel")))))
-        greeting_node(
-          rail,
-          f,
-          false,
-          route_w,
-          deck_folded=fn() { (folded() || m.folds.get().tasks) },
-          deck_shown=fn() { m.folds.get().tasks && sheet_open.get() },
-          expand_deck~,
-        )
-      })
-      let _ = home_rail_handle_node(
-        g,
-        f,
-        fn() { msg("home_collapse_panel", args=[("panel", msg("home_greet_panel"))]) },
-        true,
-        view::Side::Right,
-        fn() { set_greet_folded(true) },
-        rail_content=rail,
-        width=clamped_greet,
-        drag_sign=1.0,
-        on_resize=fn(want : Double) {
-          let rw = signals::untracked(inner_w)
-          let deck_is_open = signals::untracked(deck_open)
-          let deck_w = if deck_is_open { signals::untracked(bounded_deck_pref) } else { 0.0 }
-          let tasks_clearance = if !deck_is_open && signals::untracked(fn() { !m.folds.get().tasks }) { comma_tokens::space_xl } else { 0.0 }
-          let hi = comma_app_state::greet_max_width(rw, comma_app_state::home_rail_min_width, !deck_is_open, deck_w, tasks_clearance)
-          let c = if want < comma_app_state::home_rail_min_width { comma_app_state::home_rail_min_width } else if want > hi { hi } else { want }
-          greet_pref.set(c)
-        },
-        on_resize_commit=fn(actual : Double) {
-          m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("homeGreetWidth", "\{actual.to_int()}"))))
-        },
-        interactive=home_interactive,
-      )
-    })
-    let chat_col = desk.box(fn(chat_col : view::View) -> Unit { let _ = chat_col.fill() })
     let last_bw = signals::ref_new(-1.0)
     let beside_width = desk.memo_by(fn() -> Double {
       if !active() && last_bw.v >= 0.0 {
@@ -2630,50 +2569,244 @@ pub fn home_page(parent : view::View, f : Frame, chat : Array[comma_app_state::M
       last_bw.v = bw
       bw
     }, fn(a, b) { a == b })
-    let _ = chat_col.lays_anew(view::Live::By(fn() {
-      route_w() - beside_width()
+    let chat_target_w = fn() -> Double { route_w() - 2.0 * comma_tokens::space_xl - beside_width() }
+    let chat_held_w : signals::Signal[Option[Double]] = signals::signal(None)
+    let last_chat_w : signals::Ref[Double] = signals::ref_new(signals::untracked(chat_target_w))
+    // (Left and right rail fold springs matching HomeRailFolds.tsx / railFoldSpring.ts / shell-layout.css:
+    // reader toggles play motionRailFold (stiffness 275, damping 30) and preserve velocity on mid-fold reversal;
+    // route-width auto-folds and reduced motion snap in one step. While a rail folds, the chat column holds the
+    // narrower of its before/after widths centered in the track so text wraps once instead of per frame.)
+    let greet_fold = motion::NodeWay::new(if signals::untracked(greet_open) { 0.0 } else { 1.0 })
+    let deck_fold = motion::NodeWay::new(if signals::untracked(deck_open) { 0.0 } else { 1.0 })
+    let hold_chat_for_fold = fn() -> Unit {
+      let before_w = last_chat_w.v
+      let after_w = signals::untracked(chat_target_w)
+      last_chat_w.v = after_w
+      let hold_w = if before_w < after_w { before_w } else { after_w }
+      if hold_w > 0.0 {
+        chat_held_w.set(Some(hold_w))
+      }
+    }
+    let prev_greet_reader : signals::Ref[Bool] = signals::ref_new(signals::untracked(greet_folded))
+    let prev_greet_auto : signals::Ref[Bool] = signals::ref_new(signals::untracked(fn() { m.folds.get().greet }))
+    desk.reacts(fn() { (m.folds.get().greet, greet_folded()) }, fn(st : (Bool, Bool)) -> Unit {
+      let (auto, reader) = st
+      let reader_moved = prev_greet_reader.v != reader
+      let auto_changed = prev_greet_auto.v != auto
+      prev_greet_reader.v = reader
+      prev_greet_auto.v = auto
+      let target = if auto || reader { 1.0 } else { 0.0 }
+      if ui::reduced_motion() || auto_changed || !reader_moved {
+        greet_fold.put(target)
+        last_chat_w.v = signals::untracked(chat_target_w)
+        chat_held_w.set(None)
+      } else {
+        hold_chat_for_fold()
+        let span = signals::untracked(clamped_greet) + comma_tokens::space_xl
+        greet_fold.go(desk, target, home_rail_fold_spec(span), marks_turn=true)
+      }
+    }, at_start=false)
+    let prev_deck_reader : signals::Ref[Bool] = signals::ref_new(signals::untracked(folded))
+    let prev_deck_auto : signals::Ref[Bool] = signals::ref_new(signals::untracked(fn() { m.folds.get().tasks }))
+    desk.reacts(fn() { (m.folds.get().tasks, folded()) }, fn(st : (Bool, Bool)) -> Unit {
+      let (auto, reader) = st
+      let reader_moved = prev_deck_reader.v != reader
+      let auto_changed = prev_deck_auto.v != auto
+      prev_deck_reader.v = reader
+      prev_deck_auto.v = auto
+      let target = if auto || reader { 1.0 } else { 0.0 }
+      if ui::reduced_motion() || auto_changed || !reader_moved {
+        deck_fold.put(target)
+        last_chat_w.v = signals::untracked(chat_target_w)
+        chat_held_w.set(None)
+      } else {
+        hold_chat_for_fold()
+        let span = signals::untracked(clamped_deck) + comma_tokens::space_xl
+        deck_fold.go(desk, target, home_rail_fold_spec(span), marks_turn=true)
+      }
+    }, at_start=false)
+    desk.reacts(fn() { (greet_fold.goes(desk), deck_fold.goes(desk), chat_target_w()) }, fn(st : (Bool, Bool, Double)) -> Unit {
+      let (gm, dm, cw) = st
+      if !gm && !dm {
+        last_chat_w.v = cw
+        if signals::untracked(fn() { chat_held_w.get() }) is Some(_) {
+          chat_held_w.set(None)
+        }
+      }
+    })
+    // (Left rail slot: clipping track driven by `greet_fold` + trailing handle riding the seam)
+    desk.show(fn() { !m.folds.get().greet }, at_once=true, fn(left_slot : view::View) -> Unit {
+      let _ = left_slot.row(view::Live::Is(true)).shrink(view::Live::Is(0.0))
+      let greet_track = left_slot.box(fn(track : view::View) -> Unit {
+        let _ = track
+        .row(view::Live::Is(true))
+        .width(view::Live::By(fn() { Some(clamped_greet() * (1.0 - home_rail_fold_clamp(greet_fold.shown(track)))) }))
+        .shrink(view::Live::Is(0.0))
+        .min_height(view::Live::Is(Some(0.0)))
+        .clips(view::Live::Is(true))
+        track.show(fn() { greet_open() || greet_fold.goes(desk) || (!ui::reduced_motion() && greet_fold.target() < 0.999) }, at_once=true, fn(rail : view::View) -> Unit {
+          let _ = rail
+          .width(view::Live::By(fn() { Some(clamped_greet()) }))
+          .shrink(view::Live::Is(0.0))
+          .min_height(view::Live::Is(Some(0.0)))
+          .padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_xl, comma_tokens::space_lg, comma_tokens::space_xl)))
+          .clips(view::Live::Is(true))
+          .points(view::Live::By(greet_open))
+          .alpha(view::Live::By(fn() { home_rail_fold_alpha(greet_fold.shown(rail)) }))
+          .offset(view::Live::By(fn() { (-comma_tokens::space_md * home_rail_fold_clamp(greet_fold.shown(rail)), 0.0) }))
+          .scale(view::Live::By(fn() { 1.0 - (1.0 - home_rail_fold_scale) * home_rail_fold_clamp(greet_fold.shown(rail)) }))
+          .says(view::Live::By(fn() { if greet_open() { Some(view::said(view::Role::Group, label=msg("home_greet_panel"))) } else { None } }))
+          greeting_node(
+            rail,
+            f,
+            false,
+            route_w,
+            deck_folded=fn() { (folded() || m.folds.get().tasks) },
+            deck_shown=fn() { m.folds.get().tasks && sheet_open.get() },
+            expand_deck~,
+          )
+        })
+      })
+      left_slot.switch_by(greet_open, fn(hs : view::View, is_open : Bool) -> Unit {
+        let _ = hs.row(view::Live::Is(true)).shrink(view::Live::Is(0.0))
+        if is_open {
+          let _ = home_rail_handle_node(
+            hs,
+            f,
+            fn() { msg("home_collapse_panel", args=[("panel", msg("home_greet_panel"))]) },
+            true,
+            view::Side::Right,
+            fn() { set_greet_folded(true) },
+            rail_content=greet_track,
+            width=clamped_greet,
+            drag_sign=1.0,
+            on_resize=fn(want : Double) {
+              let rw = signals::untracked(inner_w)
+              let deck_is_open = signals::untracked(deck_open)
+              let deck_w = if deck_is_open { signals::untracked(bounded_deck_pref) } else { 0.0 }
+              let tasks_clearance = if !deck_is_open && signals::untracked(fn() { !m.folds.get().tasks }) { comma_tokens::space_xl } else { 0.0 }
+              let hi = comma_app_state::greet_max_width(rw, comma_app_state::home_rail_min_width, !deck_is_open, deck_w, tasks_clearance)
+              let c = if want < comma_app_state::home_rail_min_width { comma_app_state::home_rail_min_width } else if want > hi { hi } else { want }
+              greet_pref.set(c)
+            },
+            on_resize_commit=fn(actual : Double) {
+              m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("homeGreetWidth", "\{actual.to_int()}"))))
+            },
+            interactive=home_interactive,
+          )
+        } else {
+          let _ = home_rail_handle_node(
+            hs,
+            f,
+            fn() { msg("home_expand_panel", args=[("panel", msg("home_greet_panel"))]) },
+            false,
+            view::Side::Right,
+            fn() { set_greet_folded(false) },
+            pointer_scope=desk,
+            interactive=home_interactive,
+          )
+        }
+      })
+    })
+    let chat_col = desk.box(fn(chat_col : view::View) -> Unit {
+      let _ = chat_col
+      .fill()
+      .clips(view::Live::Is(true))
+      .lines_up(view::Live::By(fn() {
+        match chat_held_w.get() {
+          Some(_) => Some(view::Along::Middle)
+          None => None
+        }
+      }))
+    })
+    let chat_inner = chat_col.box(fn(inner : view::View) -> Unit {
+      let _ = inner
+      .grow(view::Live::Is(1.0))
+      .min_height(view::Live::Is(Some(0.0)))
+      .width(view::Live::By(fn() { chat_held_w.get() }))
+    })
+    let _ = chat_inner.lays_anew(view::Live::By(fn() {
+      match chat_held_w.get() {
+        Some(w) => w
+        None => chat_target_w()
+      }
     }))
     // (Router Chat's own width: the desk's less its `xl` sides and both rails beside it)
-    home_chat_column(chat_col, f, chat, live, narrow=fn() {
-      route_w() - 2.0 * comma_tokens::space_xl - beside_width() < home_chat_narrow_width
+    home_chat_column(chat_inner, f, chat, live, narrow=fn() {
+      chat_target_w() < home_chat_narrow_width
     }, refocus_when=active)
-    desk.show(deck_open, fn(d : view::View) -> Unit {
-      let _ = d.row(view::Live::Is(true)).shrink(view::Live::Is(0.0))
-      let _ = deck_node(
-        d,
-        f,
-        clamped_deck,
-        open_task=fn(id : String) {
-          m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(signals::untracked(fn() { m.tasks_view.get() }), None, Some(id))))
-        },
-        resize=fn(want : Double) {
-          let greet_taken = if signals::untracked(greet_open) { signals::untracked(clamped_greet) + comma_tokens::space_xl } else if !signals::untracked(fn() { m.folds.get().greet }) && signals::untracked(greet_folded) { comma_tokens::space_xl } else { 0.0 }
-          let room = signals::untracked(inner_w) - comma_app_state::home_content_min_width - comma_tokens::space_xl - greet_taken
-          let hi = if room < home_deck_max_width { room } else { home_deck_max_width }
-          let c = if want < comma_app_state::home_rail_min_width { comma_app_state::home_rail_min_width } else if want > hi { if hi < comma_app_state::home_rail_min_width { comma_app_state::home_rail_min_width } else { hi } } else { want }
-          deck_pref.set(c)
-        },
-        resize_commit=fn(actual : Double) {
-          m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("homeDeckWidth", "\{actual.to_int()}"))))
-        },
-        collapse=fn() { set_folded(true) },
-        interactive=home_interactive,
-        drafts~,
-      )
-    })
-    // (Right rail folded by the reader: expand handle at the trailing edge)
-    desk.show(fn() { !m.folds.get().tasks && folded() }, fn(slot : view::View) -> Unit {
-      let _ = slot.row(view::Live::Is(true)).shrink(view::Live::Is(0.0))
-      let _ = home_rail_handle_node(
-        slot,
-        f,
-        fn() { msg("home_expand_panel", args=[("panel", en_zh("Decisions", "待拍板"))]) },
-        false,
-        view::Side::Left,
-        fn() { set_folded(false) },
-        pointer_scope=desk,
-        interactive=home_interactive,
-      )
+    // (Right rail slot: leading handle riding the seam + clipping track driven by `deck_fold`)
+    desk.show(fn() { !m.folds.get().tasks }, at_once=true, fn(right_slot : view::View) -> Unit {
+      let _ = right_slot.row(view::Live::Is(true)).shrink(view::Live::Is(0.0))
+      let handle_host = right_slot.box(fn(s : view::View) -> Unit {
+        let _ = s.row(view::Live::Is(true)).shrink(view::Live::Is(0.0))
+      })
+      let deck_track = right_slot.box(fn(track : view::View) -> Unit {
+        let _ = track
+        .row(view::Live::Is(true))
+        .width(view::Live::By(fn() { Some(clamped_deck() * (1.0 - home_rail_fold_clamp(deck_fold.shown(track)))) }))
+        .shrink(view::Live::Is(0.0))
+        .min_height(view::Live::Is(Some(0.0)))
+        .clips(view::Live::Is(true))
+        track.show(fn() { deck_open() || deck_fold.goes(desk) || (!ui::reduced_motion() && deck_fold.target() < 0.999) }, at_once=true, fn(surface : view::View) -> Unit {
+          let _ = surface
+          .row(view::Live::Is(true))
+          .shrink(view::Live::Is(0.0))
+          .points(view::Live::By(deck_open))
+          .alpha(view::Live::By(fn() { home_rail_fold_alpha(deck_fold.shown(surface)) }))
+          .offset(view::Live::By(fn() { (comma_tokens::space_md * home_rail_fold_clamp(deck_fold.shown(surface)), 0.0) }))
+          .scale(view::Live::By(fn() { 1.0 - (1.0 - home_rail_fold_scale) * home_rail_fold_clamp(deck_fold.shown(surface)) }))
+          let _ = deck_node(
+            surface,
+            f,
+            clamped_deck,
+            open_task=fn(id : String) {
+              m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(signals::untracked(fn() { m.tasks_view.get() }), None, Some(id))))
+            },
+            gutter=false,
+            interactive=home_interactive,
+            drafts~,
+          )
+        })
+      })
+      handle_host.switch_by(deck_open, fn(hs : view::View, is_open : Bool) -> Unit {
+        let _ = hs.row(view::Live::Is(true)).shrink(view::Live::Is(0.0))
+        if is_open {
+          let _ = home_rail_handle_node(
+            hs,
+            f,
+            fn() { msg("home_collapse_panel", args=[("panel", en_zh("Decisions", "待拍板"))]) },
+            true,
+            view::Side::Left,
+            fn() { set_folded(true) },
+            rail_content=deck_track,
+            width=clamped_deck,
+            drag_sign=-1.0,
+            on_resize=fn(want : Double) {
+              let greet_taken = if signals::untracked(greet_open) { signals::untracked(clamped_greet) + comma_tokens::space_xl } else if !signals::untracked(fn() { m.folds.get().greet }) && signals::untracked(greet_folded) { comma_tokens::space_xl } else { 0.0 }
+              let room = signals::untracked(inner_w) - comma_app_state::home_content_min_width - comma_tokens::space_xl - greet_taken
+              let hi = if room < home_deck_max_width { room } else { home_deck_max_width }
+              let c = if want < comma_app_state::home_rail_min_width { comma_app_state::home_rail_min_width } else if want > hi { if hi < comma_app_state::home_rail_min_width { comma_app_state::home_rail_min_width } else { hi } } else { want }
+              deck_pref.set(c)
+            },
+            on_resize_commit=fn(actual : Double) {
+              m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("homeDeckWidth", "\{actual.to_int()}"))))
+            },
+            interactive=home_interactive,
+          )
+        } else {
+          let _ = home_rail_handle_node(
+            hs,
+            f,
+            fn() { msg("home_expand_panel", args=[("panel", en_zh("Decisions", "待拍板"))]) },
+            false,
+            view::Side::Left,
+            fn() { set_folded(false) },
+            pointer_scope=desk,
+            interactive=home_interactive,
+          )
+        }
+      })
     })
     deck_sheet_node(f, fn() { sheet_open.get() && m.folds.get().tasks }, fn() { sheet_open.set(false) }, drafts)
     })
@@ -2772,6 +2905,25 @@ fn draft_field(m : comma_app_state::AppModel) -> ui::Field {
 }
 
 // (HomeRailHandle.tsx + shell-layout.css `.comma-home-rail-handle` + home-rail-handles.css)
+let home_rail_fold_scale : Double = 0.98
+let home_rail_fold_fade_end : Double = 0.4
+let home_rail_fold_rest_px : Double = 0.5
+
+fn home_rail_fold_clamp(v : Double) -> Double {
+  if v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v }
+}
+
+fn home_rail_fold_alpha(progress : Double) -> Double {
+  home_rail_fold_clamp(1.0 - home_rail_fold_clamp(progress) / home_rail_fold_fade_end)
+}
+
+fn home_rail_fold_spec(span : Double) -> motion::Spec {
+  let k = comma_tokens::motion_rail_fold_stiffness
+  let ratio = comma_tokens::motion_rail_fold_damping / (2.0 * k.sqrt())
+  let travel = if span > 1.0 { span } else { 1.0 }
+  motion::spring(ratio=ratio, stiffness=k, threshold=home_rail_fold_rest_px / travel)
+}
+
 let rail_handle_hairline_ease : comma_tokens::Bezier = comma_tokens::Bezier::{ x1: 0.25, y1: 0.1, x2: 0.25, y2: 1.0 }
 let rail_handle_region_hint_ms : Double = 3000.0
 let rail_handle_mouse_idle_ms : Double = 1000.0

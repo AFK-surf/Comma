@@ -222,6 +222,8 @@ config :comma_core,
   # `comma.team_workspaces_org_ids`).
   team_workspaces_enabled: false,
   team_workspaces_org_ids: [],
+  point_to_ask_enabled: false,
+  point_to_ask_user_ids: [],
   # Proactivity (`Comma.Proactivity.Availability`): off in every environment
   # unless `comma.proactivity_enabled` or `comma.proactivity_user_ids` turns
   # it on.

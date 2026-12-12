@@ -929,3 +929,33 @@ test "Settings › Devices P1-2: offline local computer rejects Off and routes R
   debug_assert(remote_puts == 0 && scopes == ["", "local_file_read"], "0 remote PUT; local scopes routed")
   t.dispose()
 }
+
+test "desktop flags: Debug shows the account switches to members and hides them for guests" {
+  let (m, t, fx) = opened(.Debug)
+  debug_assert(!shows(t, msg("settings_debug_proactivity")), "no account")
+  m.act(.AccountSwitched("u_lin"))
+  t.run_for(500.0)
+  t.wheel(760.0, 480.0, 1200.0)
+  t.run_for(600.0)
+  let pro = msg("settings_debug_proactivity")
+  let point = msg("settings_debug_point_to_ask")
+  debug_assert(t.get(view::Role::Switch, label=pro).disabled && t.get(view::Role::Switch, label=point).disabled, "wait for list")
+  let feed = comma_app_state::SettingsFeed::{ ..m.settings_feed.get(), desktop_flags_ready: true, point_to_ask_enabled: true }
+  m.act(.Settings(.Loaded(feed)))
+  t.run_for(300.0)
+  t.click(view::Role::Switch, label=pro)
+  debug_assert(sent(fx, .SetDesktopFlag("proactivity_enabled", true)), "only ask for proactivity")
+  m.act(.Settings(.Loaded(comma_app_state::SettingsFeed::{ ..feed, busy: ["proactivity_enabled"] })))
+  t.run_for(300.0)
+  debug_assert(t.get(view::Role::Switch, label=pro).disabled && !t.get(view::Role::Switch, label=point).disabled, "only one busy")
+  t.click(view::Role::Switch, label=point)
+  debug_assert(sent(fx, .SetDesktopFlag("point_to_ask_enabled", false)), "independent opt-out")
+  m.act(.Settings(.Loaded(comma_app_state::SettingsFeed::{ ..feed, desktop_failures: ["proactivity_enabled"] })))
+  t.run_for(300.0)
+  debug_assert(shows(t, msg("settings_label_changes_failed")), "failed change explained")
+  debug_assert(t.get(view::Role::Switch, label=pro).check == Some(view::Check::Off) && t.get(view::Role::Switch, label=point).check == Some(view::Check::On), "only confirmed values")
+  m.act(.More(.Fed(.GuestState(true, true, false))))
+  t.run_for(500.0)
+  debug_assert(!shows(t, msg("settings_debug_proactivity")) && !shows(t, msg("settings_debug_point_to_ask")), "guest")
+  t.dispose()
+}

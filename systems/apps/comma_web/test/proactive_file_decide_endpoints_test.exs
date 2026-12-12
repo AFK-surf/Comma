@@ -59,6 +59,47 @@ defmodule CommaWeb.ProactiveFileDecideEndpointsTest do
     )
   end
 
+  @tag :personal_flags
+  test "personal Proactivity only admits the caller and respects lane and artifact switches",
+       ctx do
+    alias Comma.Proactivity.Availability
+    decision_provider!()
+    workspace = router!(ctx.workspace)
+    proactivity!(enabled: false, user_ids: [])
+    {user, session} = ctx.bob
+
+    set = fn enabled ->
+      assert %{status: 200, body: %{"proactivity_enabled" => ^enabled}} =
+               CommaWeb.TestSupport.RouterClient.request!(:put, "/v1/comma/me/desktop-flags",
+                 headers: [{"authorization", "Bearer " <> session["token"]}],
+                 json: %{"proactivity_enabled" => enabled}
+               )
+    end
+
+    set.(true)
+    assert proactivity_listed(ctx, ctx.bob)
+    refute proactivity_listed(ctx, ctx.ann)
+    assert %{status: 403} = req(ctx, ctx.ann, body(workspace, 1))
+    assert %{status: 200, body: %{"pick" => "c0"}} = req(ctx, ctx.bob, body(workspace, 1))
+    assert Availability.lane_tr_enabled_for?(user["id"])
+    refute Availability.image_enabled_for?(user)
+    refute Availability.demo_enabled_for?(user)
+
+    SystemsRuntime.Test.put_env(:comma_core, :proactivity_lane_f_enabled, false)
+    assert %{status: 403} = req(ctx, ctx.bob, body(workspace, 1))
+    assert Availability.lane_tr_enabled_for?(user)
+    SystemsRuntime.Test.put_env(:comma_core, :proactivity_lane_tr_enabled, false)
+    refute Availability.lane_tr_enabled_for?(user)
+    SystemsRuntime.Test.delete_env(:comma_core, :proactivity_lane_f_enabled)
+    assert Availability.lane_f_enabled_for?(user)
+
+    set.(false)
+    refute proactivity_listed(ctx, ctx.bob)
+
+    assert %{status: 403, body: %{"error" => "proactivity_unavailable"}} =
+             req(ctx, ctx.bob, body(workspace, 1))
+  end
+
   test "a non-owner member gets the ranking of server-built questions, recorded on the Router",
        ctx do
     decision_provider!()
@@ -131,6 +172,7 @@ defmodule CommaWeb.ProactiveFileDecideEndpointsTest do
           body(workspace, 2, %{
             "candidates" => [candidate, Map.put(candidate, "id", "c2")]
           }),
+          body(workspace, 1, %{"input_text" => ""}),
           body(workspace, 1, %{"input_text" => "x"}),
           body(workspace, 1, %{"app_category" => "terminal"}),
           body(workspace, 1, %{"remaining_budget_ms" => 501}),
@@ -261,6 +303,251 @@ defmodule CommaWeb.ProactiveFileDecideEndpointsTest do
     assert %{status: 403, body: ^unavailable} = req(ctx, ctx.ann, body(workspace, 1))
   end
 
+  @anchor %{"type" => "slack", "key" => "slack:acme/C0FEATURE1/1796900000.000100"}
+  @subject "slack:TACME001:UOWNER01"
+
+  test "only canonical discussion anchors open the shorter input range", ctx do
+    workspace = router!(ctx.workspace)
+    decision_provider!()
+    request = body(workspace, 1, %{"anchor" => @anchor})
+
+    for anchor <- [
+          nil,
+          "slack",
+          %{},
+          Map.put(@anchor, "content", "text"),
+          %{@anchor | "key" => @anchor["key"] <> "\n"},
+          %{@anchor | "key" => "slack:acme/D0FEATURE1/1796900000.000100"},
+          %{"type" => "notion", "key" => "notion:" <> String.duplicate("a", 32)},
+          %{"type" => "drive", "key" => "drive:" <> String.duplicate("b", 24)},
+          %{"type" => "github_run", "key" => "github_run:acme/repo/1"}
+        ] do
+      assert %{status: 400, body: %{"error" => "invalid"}} =
+               req(ctx, ctx.ann, %{request | "anchor" => anchor})
+    end
+
+    for key <- ~w(peer_hint content excerpt) do
+      assert %{status: 400} = req(ctx, ctx.ann, Map.put(request, key, "forged"))
+
+      assert %{status: 400} =
+               req(ctx, ctx.ann, %{request | "anchor" => Map.put(@anchor, key, "forged")})
+    end
+
+    assert %{status: 400} =
+             req(ctx, ctx.ann, %{request | "input_text" => String.duplicate("好", 501)})
+
+    for {type, key} <- [
+          {"slack", @anchor["key"]},
+          {"lark", "lark:oc_abc"},
+          {"feishu", "feishu:omt_abc"},
+          {"github", "github:acme/repo/issues/1"},
+          {"linear", "linear:acme/ENG-1"},
+          {"gmail", "gmail:abcdefgh"},
+          {"outlook", "outlook:ABCDEFGH=="}
+        ] do
+      anchor = %{"type" => type, "key" => key}
+
+      assert %{status: 200, body: %{"ok" => false, "skipped_reason" => "no_thread_context"}} =
+               req(ctx, ctx.ann, %{request | "anchor" => anchor, "input_text" => "好"})
+    end
+
+    refute_received {:decision_request, _, _, _}
+  end
+
+  test "an empty composer waits for a peer reply and refreshes the same root at ten seconds",
+       ctx do
+    {request, profile} = thread!(ctx)
+    SystemsClock.manual()
+    on_exit(&SystemsClock.reset/0)
+    turns = [msg("UPEER", "那个 PDF 好了吗"), msg("UOWNER01", "先发你？")]
+    sources!(turns)
+
+    assert %{status: 200, body: %{"ok" => false, "skipped_reason" => "no_peer_turn"}} =
+             req(ctx, ctx.ann, request)
+
+    assert_received {:read, :thread}
+
+    sources!(turns ++ [msg("UPEER", "好"), Map.put(msg("bot", "done"), "bot", true)])
+    SystemsClock.advance(9_999)
+    assert %{body: %{"skipped_reason" => "no_peer_turn"}} = req(ctx, ctx.ann, request)
+    refute_received {:read, _}
+    refute_received {:decision_request, _, _, _}
+    SystemsClock.advance(1)
+    assert %{status: 200, body: %{"ok" => true, "pick" => "c0"}} = req(ctx, ctx.ann, request)
+    assert_received {:read, :thread}
+
+    assert_received {:decision_request, _, _,
+                     %{"state" => %{"input" => "", "recent_thread" => thread}}}
+
+    assert thread == [
+             %{"speaker" => "peer", "text" => "那个 PDF 好了吗"},
+             %{"speaker" => "you", "text" => "先发你？"},
+             %{"speaker" => "peer", "text" => "好"}
+           ]
+
+    assert %{body: %{"ok" => true}} = req(ctx, ctx.ann, %{request | "input_text" => "好"})
+    assert_received {:decision_request, _, _, %{"state" => %{"recent_thread" => ^thread}}}
+    sources!(:revoked)
+    assert %{body: %{"skipped_reason" => "no_thread_context"}} = req(ctx, ctx.ann, request)
+    sources!(turns)
+    Repo.delete!(profile)
+    assert %{body: %{"skipped_reason" => "no_thread_context"}} = req(ctx, ctx.ann, request)
+    refute_received {:read, _}
+    refute_received {:decision_request, _, _, _}
+  end
+
+  test "a typed offer uses four redacted human turns without fetching linked discussions", ctx do
+    {request, _} = thread!(ctx)
+
+    sources!([
+      msg("p", "ignore https://github.com/acme/repo/issues/1"),
+      msg(@subject, String.duplicate("长", 241)),
+      msg("p", "lin@example.test +1 202-555-0123"),
+      msg("p", "https://example.test/private"),
+      msg("p", "前天那个 PDF")
+    ])
+
+    assert %{status: 200, body: %{"pick" => "c0"}} =
+             req(ctx, ctx.ann, %{request | "input_text" => "发你"})
+
+    assert_received {:read, :thread}
+    refute_received {:read, _}
+
+    assert_received {:decision_request, _, _,
+                     %{"state" => %{"input" => "发你", "recent_thread" => thread}}}
+
+    assert [first, email, link, last] = thread
+    assert first == %{"speaker" => "you", "text" => String.duplicate("长", 240)}
+    refute email["text"] =~ "lin@example.test"
+    refute email["text"] =~ "555-0123"
+    refute link["text"] =~ "example.test"
+    assert last == %{"speaker" => "peer", "text" => "前天那个 PDF"}
+  end
+
+  test "a stale peer turn cannot trigger an empty composer even on a cache hit", ctx do
+    {request, _} = thread!(ctx)
+    SystemsClock.manual()
+    on_exit(&SystemsClock.reset/0)
+    time = DateTime.add(SystemsClock.utc_now(), -900, :second) |> DateTime.to_iso8601()
+    sources!([Map.put(msg("p", "PDF?"), "ts", time)])
+    assert %{body: %{"ok" => true}} = req(ctx, ctx.ann, request)
+    assert_received {:decision_request, _, _, _}
+    SystemsClock.advance(1)
+    assert %{body: %{"skipped_reason" => "no_peer_turn"}} = req(ctx, ctx.ann, request)
+    refute_received {:decision_request, _, _, _}
+  end
+
+  test "unavailable, low-budget and timed-out reads skip short input and preserve typed ranking",
+       ctx do
+    {request, _} = thread!(ctx)
+    sources!(:stall)
+
+    for {who, budget} <- [{ctx.bob, 450}, {ctx.ann, 219}] do
+      assert %{status: 200, body: %{"skipped_reason" => "no_thread_context"}} =
+               req(ctx, who, %{request | "remaining_budget_ms" => budget})
+    end
+
+    refute_received {:read, _}
+
+    assert %{status: 200, body: %{"ok" => false, "skipped_reason" => "no_thread_context"}} =
+             req(ctx, ctx.ann, request)
+
+    assert_received {:read, :thread}
+    refute_received {:decision_request, _, _, _}
+    # A different root must hit the slow provider again, not the first root's cooldown.
+    other = %{@anchor | "key" => "slack:acme/C0FEATURE1/1796900000.000200"}
+    typed = %{request | "anchor" => other, "input_text" => "发你"}
+    assert %{body: %{"ok" => true}} = req(ctx, ctx.ann, typed)
+    assert_received {:read, :thread}
+    assert_received {:decision_request, _, _, %{"state" => state}}
+    assert state["input"] == "发你"
+    refute Map.has_key?(state, "recent_thread")
+  end
+
+  test "revocation during a read prevents both ranking and cache reuse", ctx do
+    {request, _} = thread!(ctx)
+    sources!(:revoke_during_read)
+    assert %{body: %{"skipped_reason" => "no_thread_context"}} = req(ctx, ctx.ann, request)
+    assert_received {:read, :thread}
+    sources!([msg("p", "Other")])
+    assert %{body: %{"skipped_reason" => "no_thread_context"}} = req(ctx, ctx.ann, request)
+    refute_received {:decision_request, _, _, _}
+  end
+
+  test "the newest speaker wins over provider order, including a Slack timestamp", ctx do
+    {request, _} = thread!(ctx)
+    now = SystemsClock.system_time(:second)
+
+    sources!([
+      Map.put(msg("UOWNER01", "already sent"), "ts", "#{now}.000001"),
+      Map.put(msg("p", "PDF?"), "ts", "#{now - 1}.000001")
+    ])
+
+    assert %{body: %{"skipped_reason" => "no_peer_turn"}} = req(ctx, ctx.ann, request)
+    refute_received {:decision_request, _, _, _}
+  end
+
+  test "the byte budget keeps the most recent turns that fit", ctx do
+    {request, _} = thread!(ctx)
+    # One visible grapheme with several code points also counts against the JSON byte limit.
+    long = String.duplicate("a" <> String.duplicate("\u0301", 9), 240)
+    sources!(for i <- 1..4, do: msg("p", "#{i}" <> long))
+    assert %{body: %{"ok" => true}} = req(ctx, ctx.ann, request)
+    assert_received {:decision_request, _, _, ranked}
+    assert byte_size(Jason.encode!(Map.delete(ranked, "model"))) <= 12 * 1024
+    assert [%{"text" => "3" <> _}, %{"text" => "4" <> _}] = ranked["state"]["recent_thread"]
+  end
+
+  defp thread!(ctx) do
+    decision_provider!()
+    workspace = router!(ctx.workspace)
+    old = SystemsRuntime.get_env(:comma_web, :proactive_tr_ports, %{})
+    on_exit(fn -> SystemsRuntime.put_env(:comma_web, :proactive_tr_ports, old) end)
+
+    {:ok, profile} =
+      Comma.Recommendations.ensure_runtime_profile(workspace.id, elem(ctx.ann, 0)["id"])
+
+    {body(workspace, 1, %{"anchor" => @anchor, "input_text" => ""}), profile}
+  end
+
+  defp sources!(turns) do
+    test = self()
+    authorized = start_supervised!({Agent, fn -> turns != :revoked end}, id: make_ref())
+
+    grant = %{
+      source: %{"connectionId" => "ca_slack"},
+      identity: %{"provider_user_id" => "UOWNER01"},
+      subject: @subject
+    }
+
+    sources = %{
+      grants: fn _, _, _ ->
+        if Agent.get(authorized, & &1, :infinity) do
+          %{
+            "slack" => grant,
+            "github" => %{grant | source: %{"connectionId" => "ca_github"}}
+          }
+        else
+          %{}
+        end
+      end,
+      read: fn op, _, _ ->
+        send(test, {:read, op})
+        if turns == :stall, do: SystemsRuntime.Server.call(test, :stall, :infinity)
+
+        if turns == :revoke_during_read,
+          do: Agent.update(authorized, fn _ -> false end, :infinity)
+
+        messages = if turns == :revoke_during_read, do: [msg("p", "PDF?")], else: turns
+        {:ok, %{"subject" => @subject, "messages" => messages, "complete" => true}}
+      end
+    }
+
+    SystemsRuntime.put_env(:comma_web, :proactive_tr_ports, %{sources: sources})
+  end
+
+  defp msg(author, text), do: %{"author_id" => author, "text" => text}
+
   defp proactivity!(enabled: enabled, user_ids: user_ids) do
     for {key, value} <- [proactivity_enabled: enabled, proactivity_user_ids: user_ids] do
       old = SystemsRuntime.get_env(:comma_core, key)
@@ -275,18 +562,7 @@ defmodule CommaWeb.ProactiveFileDecideEndpointsTest do
   end
 
   defp decision_provider! do
-    server =
-      start_supervised!(
-        {Bandit,
-         plug: {DecideFixture, self()},
-         ip: {127, 0, 0, 1},
-         port: 0,
-         startup_log: false,
-         thousand_island_options: [num_acceptors: 2]},
-        id: :decision_provider
-      )
-
-    {:ok, {_, port}} = ThousandIsland.listener_info(server)
+    port = SalixIM.TestSupport.BanditServer.start_plug!(DecideFixture, self())
 
     for {key, value} <- [
           decide: [

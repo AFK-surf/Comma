@@ -1,5 +1,6 @@
 import { useTopic } from "@comma/core-client";
 import {
+  selectNotchProgress,
   workspaceLabel,
   type ProductInboxListResult,
   type WorkspacesValue,
@@ -35,8 +36,8 @@ import { useWorkspaceTasks, type TaskViewModel } from "./useWorkspaceTasks";
 /**
  * The Notch and the Task cards follow the Workers of at most this many running
  * Tasks, the most recently updated first. Each costs one Participant feed and
- * one Session history stream, as in the chat's activity card; other Tasks say
- * "In progress".
+ * one Session history stream, as in the chat's activity card; other Tasks fall
+ * back to their latest agent text or leave the subtitle empty.
  */
 const MAX_NOTCH_STEP_FEEDS = MAX_FOCUS_TASK_FEEDS;
 
@@ -46,8 +47,7 @@ const MAX_NOTCH_STEP_FEEDS = MAX_FOCUS_TASK_FEEDS;
  */
 export const MAX_NOTCH_TASKS = 20;
 
-// The native contract allows 2048 characters; one truncated line shows far fewer.
-const MAX_STEP_LENGTH = 200;
+export { selectNotchProgress };
 
 const NO_STEPS: ReadonlyMap<string, string> = new Map();
 const noSubscription = () => () => undefined;
@@ -71,44 +71,20 @@ export function NotchTaskSync() {
   // This authenticated-session owner retains the same projection for Web and
   // Electron. Only the native Notch side effect remains Electron-specific.
   const { tasks } = useWorkspaceTasks({ enabled: true });
-  const runningTasks = useMemo(
-    () => toNotchTaskItems(tasks, messages.tasks_in_progress()),
-    [messages, tasks]
-  );
+  const runningTasks = useMemo(() => toNotchTaskItems(tasks), [tasks]);
   // Active Collaborative Tasks and Loops stay active between Worker turns: the
   // Notch never lists them, but their Workers are followed so Task cards show
   // a run while it executes.
   const collaborativeTasks = useMemo(
-    () => toNotchCollaborativeTaskItems(tasks, messages.tasks_in_progress()),
-    [messages, tasks]
+    () => toNotchCollaborativeTaskItems(tasks),
+    [tasks]
   );
-  const loopTasks = useMemo(
-    () => toNotchLoopTaskItems(tasks, messages.tasks_in_progress()),
-    [messages, tasks]
-  );
+  const loopTasks = useMemo(() => toNotchLoopTaskItems(tasks), [tasks]);
   const taskSteps = useContext(TaskStepsContext);
   const watched = useSyncExternalStore(
     taskSteps?.subscribe ?? noSubscription,
     () => taskSteps?.watched() ?? false
   );
-  const followed = useMemo(
-    () =>
-      isDesktop || watched
-        ? notchStepFeedTasks(runningTasks, [...collaborativeTasks, ...loopTasks])
-        : [],
-    [collaborativeTasks, isDesktop, loopTasks, runningTasks, watched]
-  );
-  const [steps, setSteps] = useState(NO_STEPS);
-  const reportStep = useCallback((taskId: string, words: string | undefined) => {
-    setSteps((current) => {
-      if (current.get(taskId) === words) return current;
-      const next = new Map(current);
-      if (words) next.set(taskId, words);
-      else next.delete(taskId);
-      return next;
-    });
-  }, []);
-  useEffect(() => taskSteps?.publish(steps), [steps, taskSteps]);
   // With several workspaces the Notch lists the running Tasks of the others too, each named by its workspace.
   const workspaces = useWorkspaces(isDesktop);
   const activeWorkspaceId = useActiveWorkspaceId(isDesktop);
@@ -130,27 +106,44 @@ export function NotchTaskSync() {
     },
     []
   );
-  const personalLabel = messages.workspace_personal_label();
+  const others = useMemo(
+    () => (isDesktop ? otherWorkspaces.flatMap((w) => background.get(w) ?? []) : []),
+    [background, isDesktop, otherWorkspaces]
+  );
+  const followed = useMemo(
+    () =>
+      isDesktop || watched
+        ? notchStepFeedTasks(
+            runningTasks,
+            [...collaborativeTasks, ...loopTasks],
+            others,
+            { preferPrimary: watched }
+          )
+        : [],
+    [collaborativeTasks, isDesktop, loopTasks, others, runningTasks, watched]
+  );
+  const [steps, setSteps] = useState(NO_STEPS);
+  const reportStep = useCallback((taskId: string, words: string | undefined) => {
+    setSteps((current) => {
+      if (current.get(taskId) === words) return current;
+      const next = new Map(current);
+      if (words) next.set(taskId, words);
+      else next.delete(taskId);
+      return next;
+    });
+  }, []);
+  useEffect(() => taskSteps?.publish(steps), [steps, taskSteps]);
   const notchTasks = useMemo(() => {
-    const own = withWorkerSteps(runningTasks, steps);
-    const others = otherWorkspaces.flatMap((w) => background.get(w) ?? []);
-    return withWorkspaceLabels(
+    const merged =
       others.length > 0
-        ? [...own, ...others].toSorted(newestFirst).slice(0, MAX_NOTCH_TASKS)
-        : own,
+        ? [...runningTasks, ...others].toSorted(newestFirst).slice(0, MAX_NOTCH_TASKS)
+        : runningTasks;
+    return withWorkspaceLabels(
+      withWorkerSteps(merged, steps),
       workspaces,
-      personalLabel,
       (workspace, text) => messages.workspace_labeled({ text, workspace })
     );
-  }, [
-    background,
-    messages,
-    otherWorkspaces,
-    personalLabel,
-    runningTasks,
-    steps,
-    workspaces,
-  ]);
+  }, [messages, others, runningTasks, steps, workspaces]);
   const tasksRef = useRef(notchTasks);
   tasksRef.current = notchTasks;
   // A Notch that takes no scene is said once, not at every change of the list.
@@ -214,7 +207,6 @@ export function NotchTaskSync() {
             <BackgroundWorkspaceTasks
               key={workspace}
               workspace={workspace}
-              inProgressLabel={messages.tasks_in_progress()}
               onItems={reportBackground}
             />
           ))
@@ -251,31 +243,23 @@ export function backgroundWorkspaces(
 /** Follows another workspace's Task list and reports its running Tasks. */
 function BackgroundWorkspaceTasks({
   workspace,
-  inProgressLabel,
   onItems,
 }: {
   workspace: string;
-  inProgressLabel: string;
   onItems: (workspace: string, items: NotchTaskItem[] | undefined) => void;
 }) {
   const list = useTopic({ topic: "tasks", workspace }).value as
     | ProductInboxListResult
     | null
     | undefined;
-  const items = useMemo(
-    () => (list ? runningListItems(list, inProgressLabel) : undefined),
-    [inProgressLabel, list]
-  );
+  const items = useMemo(() => (list ? runningListItems(list) : undefined), [list]);
   useEffect(() => onItems(workspace, items), [items, onItems, workspace]);
   useEffect(() => () => onItems(workspace, undefined), [onItems, workspace]);
   return null;
 }
 
 /** A Task list's running one-shot Tasks, the newest MAX_NOTCH_TASKS. */
-export function runningListItems(
-  list: ProductInboxListResult,
-  inProgressLabel: string
-): NotchTaskItem[] {
+export function runningListItems(list: ProductInboxListResult): NotchTaskItem[] {
   return list.items
     .filter(
       (item) =>
@@ -285,32 +269,48 @@ export function runningListItems(
     )
     .toSorted((left, right) => right.updatedAt - left.updatedAt)
     .slice(0, MAX_NOTCH_TASKS)
-    .map((item) => ({
-      conversationId: item.conversationId,
-      groupId: item.groupId,
-      id: item.id,
-      ...(item.runStartedAt === undefined ? {} : { runStartedAt: item.runStartedAt }),
-      status: "in_progress",
-      subtitle: inProgressLabel,
-      title: item.title,
-      updatedAt: item.updatedAt,
-      workspaceId: item.workspaceId,
-    }));
+    .map((item) => {
+      const subtitle = selectNotchProgress({
+        latestAgentText: item.latestAgentText,
+        title: item.title,
+      });
+      return {
+        conversationId: item.conversationId,
+        groupId: item.groupId,
+        id: item.id,
+        ...(subtitle ? { progressText: subtitle } : {}),
+        ...(item.runStartedAt === undefined ? {} : { runStartedAt: item.runStartedAt }),
+        status: "in_progress",
+        subtitle,
+        title: item.title,
+        updatedAt: item.updatedAt,
+        workspaceId: item.workspaceId,
+      };
+    });
 }
 
-/** With several workspaces, each row's line under its title starts with its workspace's name. */
+/**
+ * With several workspaces, non-personal rows keep their workspace name on the
+ * subtitle line so team tasks stay distinct; personal rows show only progress.
+ */
 export function withWorkspaceLabels(
   tasks: NotchTaskItem[],
   value: WorkspacesValue | undefined,
-  personal: string,
   label: (workspace: string, text: string) => string
 ): NotchTaskItem[] {
   if (value?.status !== "ready" || value.workspaces.length < 2) return tasks;
   return tasks.map((task) => {
     const workspace = value.workspaces.find((w) => w.id === task.workspaceId);
-    return workspace
-      ? { ...task, subtitle: label(workspaceLabel(workspace, personal), task.subtitle) }
-      : task;
+    const name = workspace ? workspaceLabel(workspace, "").trim() : "";
+    if (!name) return task;
+    if (!task.subtitle) {
+      return { ...task, subtitle: name };
+    }
+    if (task.subtitle === name) {
+      const { progressText: _prev, ...rest } = task;
+      return { ...rest, subtitle: name };
+    }
+    return { ...task, subtitle: label(name, task.subtitle) };
   });
 }
 
@@ -379,18 +379,28 @@ const newestFirst = (left: NotchTaskItem, right: NotchTaskItem) =>
   right.updatedAt - left.updatedAt;
 
 /**
- * The Tasks whose Workers the Notch follows: running one-shot Tasks first,
- * then long-lived active Tasks waiting between runs (Collaborative Tasks and
- * active Loops), each the newest first.
+ * The Tasks whose Workers the Notch follows: when a Task list in the active
+ * workspace is watched (`preferPrimary`), keep the active workspace's feeds
+ * first and fill any remaining slots with background running Tasks; otherwise
+ * order all running one-shot Tasks by recency before long-lived active Tasks.
  */
 export function notchStepFeedTasks(
   tasks: readonly NotchTaskItem[],
-  idleBetweenRuns: readonly FollowedNotchTaskItem[] = []
+  idleBetweenRuns: readonly FollowedNotchTaskItem[] = [],
+  backgroundTasks: readonly NotchTaskItem[] = [],
+  options: { preferPrimary?: boolean } = {}
 ): FollowedNotchTaskItem[] {
-  return [
-    ...tasks.toSorted(newestFirst),
-    ...idleBetweenRuns.toSorted(newestFirst),
-  ].slice(0, MAX_NOTCH_STEP_FEEDS);
+  const ordered = options.preferPrimary
+    ? [
+        ...tasks.toSorted(newestFirst),
+        ...idleBetweenRuns.toSorted(newestFirst),
+        ...backgroundTasks.toSorted(newestFirst),
+      ]
+    : [
+        ...[...tasks, ...backgroundTasks].toSorted(newestFirst),
+        ...idleBetweenRuns.toSorted(newestFirst),
+      ];
+  return ordered.slice(0, MAX_NOTCH_STEP_FEEDS);
 }
 
 /**
@@ -409,8 +419,15 @@ export function withWorkerSteps(
 ): NotchTaskItem[] {
   if (steps.size === 0) return tasks;
   return tasks.map((task) => {
-    const words = steps.get(task.id);
-    return words ? { ...task, subtitle: words.slice(0, MAX_STEP_LENGTH) } : task;
+    const subtitle = selectNotchProgress({
+      latestAgentText: task.subtitle,
+      step: steps.get(task.id),
+      title: task.title,
+    });
+    const progressText = subtitle || undefined;
+    if (subtitle === task.subtitle && progressText === task.progressText) return task;
+    const { progressText: _prev, ...rest } = task;
+    return progressText ? { ...rest, progressText, subtitle } : { ...rest, subtitle };
   });
 }
 
@@ -446,35 +463,28 @@ function isCollaborativeTask(task: Pick<TaskViewModel, "together">): boolean {
 }
 
 /** The running one-shot Tasks the Notch lists: the newest MAX_NOTCH_TASKS, newest first. */
-export function toNotchTaskItems(
-  tasks: readonly TaskViewModel[],
-  inProgressLabel: string
-): NotchTaskItem[] {
+export function toNotchTaskItems(tasks: readonly TaskViewModel[]): NotchTaskItem[] {
   return notchItems(
     tasks.filter(
       (task) => task.statusBucket === "in_progress" && !isCollaborativeTask(task)
-    ),
-    inProgressLabel
+    )
   );
 }
 
 /** Active Collaborative Tasks: never listed in the Notch, followed for Task card steps while running. */
 export function toNotchCollaborativeTaskItems(
-  tasks: readonly TaskViewModel[],
-  inProgressLabel: string
+  tasks: readonly TaskViewModel[]
 ): FollowedNotchTaskItem[] {
   return notchItems(
     tasks.filter(
       (task) => task.statusBucket === "in_progress" && isCollaborativeTask(task)
-    ),
-    inProgressLabel
+    )
   ).map((task) => ({ ...task, collaborative: true as const }));
 }
 
 /** The active Loops (not paused and not setting up), which run from time to time: the newest MAX_NOTCH_TASKS. */
 export function toNotchLoopTaskItems(
-  tasks: readonly TaskViewModel[],
-  inProgressLabel: string
+  tasks: readonly TaskViewModel[]
 ): FollowedNotchTaskItem[] {
   return notchItems(
     tasks.filter(
@@ -482,27 +492,30 @@ export function toNotchLoopTaskItems(
         task.statusBucket === "loops" &&
         task.loopStop === undefined &&
         task.loop?.state === "active"
-    ),
-    inProgressLabel
+    )
   ).map((task) => ({ ...task, loop: true as const }));
 }
 
-function notchItems(
-  tasks: readonly TaskViewModel[],
-  inProgressLabel: string
-): NotchTaskItem[] {
+function notchItems(tasks: readonly TaskViewModel[]): NotchTaskItem[] {
   return tasks
     .toSorted((left, right) => right.updatedAt - left.updatedAt)
     .slice(0, MAX_NOTCH_TASKS)
-    .map((task) => ({
-      conversationId: task.conversationId,
-      groupId: task.groupId,
-      id: task.id,
-      ...(task.runStartedAt === undefined ? {} : { runStartedAt: task.runStartedAt }),
-      status: "in_progress",
-      subtitle: inProgressLabel,
-      title: task.title,
-      updatedAt: task.updatedAt,
-      workspaceId: task.workspaceId,
-    }));
+    .map((task) => {
+      const subtitle = selectNotchProgress({
+        latestAgentText: task.latestAgentText,
+        title: task.title,
+      });
+      return {
+        conversationId: task.conversationId,
+        groupId: task.groupId,
+        id: task.id,
+        ...(subtitle ? { progressText: subtitle } : {}),
+        ...(task.runStartedAt === undefined ? {} : { runStartedAt: task.runStartedAt }),
+        status: "in_progress",
+        subtitle,
+        title: task.title,
+        updatedAt: task.updatedAt,
+        workspaceId: task.workspaceId,
+      };
+    });
 }

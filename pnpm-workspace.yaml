@@ -2,8 +2,6 @@ packages:
   - clients
   - website
   - clients/apps/*
-  # The Raycast extension is its own npm project: @raycast/api pins a React the workspace must not take.
-  - "!clients/apps/raycast"
   - clients/packages/*
   - observability/grafana
   - systems/station

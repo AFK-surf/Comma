@@ -26,7 +26,6 @@ clients/apps/electron/src/main/test/microphone-process.test.ts
 clients/apps/electron/src/main/test/native-audio-loader.test.ts
 clients/apps/electron/src/main/test/notch.test.ts
 clients/apps/electron/src/main/test/onboarding-window-surface.test.ts
-clients/apps/electron/src/main/test/recommendation-media.test.ts
 clients/apps/electron/src/main/test/session-host.test.ts
 clients/apps/electron/src/main/test/synchronicity-control.test.ts
 clients/apps/electron/src/main/test/synchronicity.test.ts

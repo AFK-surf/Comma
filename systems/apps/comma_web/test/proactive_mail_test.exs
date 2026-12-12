@@ -71,6 +71,14 @@ defmodule CommaWeb.ProactiveMailTest do
       called(url)
       s = state()
 
+      if match?({:anchor, _}, s.mode) do
+        anchor_reply(s, URI.parse(url))
+      else
+        mail_reply(s, url)
+      end
+    end
+
+    defp mail_reply(s, url) do
       if String.starts_with?(url, "https://graph.microsoft.com/v1.0/me") do
         if s.mode == :revoke_outlook and String.contains?(url, "/messages?") do
           Comma.MemberSourceConsents.forget_connection(s.workspace, "ca_outlook")
@@ -97,6 +105,103 @@ defmodule CommaWeb.ProactiveMailTest do
       else
         gmail_proxy_execute(s, url)
       end
+    end
+
+    defp anchor_reply(%{mode: {:anchor, mode}} = s, uri) do
+      gmail = uri.host == "gmail.googleapis.com"
+      user = if mode == :wrong, do: "other", else: "owner"
+      email = user <> "@example.test"
+
+      body =
+        if mode == :long,
+          do: String.duplicate("x", 8100),
+          else: "Please review " <> Atom.to_string(mode)
+
+      body = if mode == :inbound, do: "Hello <@owner> and <@owner@example.test>", else: body
+      subject = "New release"
+
+      message =
+        if gmail do
+          %{
+            "id" => "mail1234",
+            "threadId" => "thread12",
+            "labelIds" => if(mode == :inbound, do: ["INBOX"], else: ["SENT"]),
+            "internalDate" => "1800000000000",
+            "payload" => %{
+              "mimeType" => "text/plain",
+              "headers" => [
+                %{"name" => "From", "value" => "Owner <owner@example.test>"},
+                %{"name" => "Subject", "value" => subject}
+              ],
+              "body" => %{"data" => Base.url_encode64(body, padding: false)}
+            }
+          }
+        else
+          %{
+            "id" => "AAMk123=",
+            "conversationId" => "thread12",
+            "subject" => subject,
+            "webLink" => "https://outlook.office.com/mail/id/AAMk123%3D",
+            "from" => %{
+              "emailAddress" => %{
+                "address" =>
+                  if(mode == :inbound, do: "peer@example.test", else: "owner@example.test")
+              }
+            },
+            "body" => %{"contentType" => "text", "content" => body},
+            "sentDateTime" => "2027-01-15T08:00:00Z"
+          }
+        end
+
+      {field, time} =
+        if gmail,
+          do: {"internalDate", "1799999999000"},
+          else: {"sentDateTime", "2027-01-15T07:59:59Z"}
+
+      earlier = message |> Map.put("id", "earlier1") |> Map.put(field, time)
+      rows = [earlier, message]
+      path = uri.path
+
+      {status, data} =
+        cond do
+          String.ends_with?(path, "/profile") ->
+            {200, %{"emailAddress" => email}}
+
+          String.ends_with?(path, "/me") ->
+            {200, %{"id" => user, "mail" => email}}
+
+          mode == :denied ->
+            {403, %{}}
+
+          String.ends_with?(path, "/messages/thread12") ->
+            {404, %{}}
+
+          String.ends_with?(path, "/threads/thread12") or String.ends_with?(path, "/messages") ->
+            if mode == :revoked,
+              do:
+                Comma.MemberSourceConsents.forget_connection(
+                  s.workspace,
+                  if(gmail, do: "ca_owner", else: "ca_outlook")
+                )
+
+            thread =
+              if gmail, do: %{"id" => "thread12", "messages" => rows}, else: %{"value" => rows}
+
+            if mode == :paged,
+              do:
+                {200,
+                 Map.put(thread, if(gmail, do: "nextPageToken", else: "@odata.nextLink"), "more")},
+              else: {200, thread}
+
+          String.ends_with?(path, "/messages/mail1234") or
+              String.ends_with?(path, "/messages/AAMk123%3D") ->
+            {200, message}
+
+          true ->
+            {404, %{}}
+        end
+
+      {:ok, %{"status" => status, "data" => data}}
     end
 
     defp gmail_proxy_execute(s, url) do
@@ -293,6 +398,137 @@ defmodule CommaWeb.ProactiveMailTest do
     %{ctx: ctx, user: user, workspace: workspace, membership: membership, row: row}
   end
 
+  for {type, account, id, identity} <- [
+        {"gmail", "ca_owner", "mail1234", %{"provider_mailbox" => "owner@example.test"}},
+        {"outlook", "ca_outlook", "AAMk123=", %{"provider_user_id" => "owner"}}
+      ] do
+    describe "#{type} desktop anchors" do
+      setup f do
+        type = unquote(type)
+        account = unquote(account)
+        identity = unquote(Macro.escape(identity))
+
+        {:ok, :ok} =
+          Comma.MemberSourceConsents.record(
+            f.user,
+            %{},
+            f.workspace.id,
+            type,
+            account,
+            Map.put(identity, "display", "Work")
+          )
+
+        {:ok, ws, _, _} = CommaWeb.HomeMail.context(f.user, %{}, f.ctx.group_id)
+
+        source = %{
+          "kind" => "composio",
+          "connectionId" => account,
+          "appId" => type,
+          "toolkit" => type,
+          "enabled" => true
+        }
+
+        grants = CommaWeb.ProactiveTr.default_grants(ws, f.user["id"], %{sources: [source]})
+        scope = %{workspace: ws, workspace_id: ws["id"], owner_id: f.user["id"], grants: grants}
+
+        {:ok, anchor} =
+          SalixStore.ProactiveKernel.anchor_from_key(type, type <> ":" <> unquote(id))
+
+        Provider.mode({:anchor, :normal})
+        %{scope: scope, source: source, anchor: anchor, type: type}
+      end
+
+      test "reads a complete discussion and verifies access and edges", %{
+        scope: scope,
+        anchor: a,
+        type: type
+      } do
+        alias CommaWeb.ProactiveAnchorRead, as: Reader
+        grant = Map.fetch!(scope.grants, type)
+
+        root =
+          Comma.ProactiveRootIdentity.root(scope.owner_id, scope.workspace_id, grant.subject, a)
+
+        assert {:ok, %{"complete" => true, "title" => "New release", "messages" => [_, m]} = read} =
+                 Reader.read(scope, root, :none, %{})
+
+        assert m["id"] == a["mail_id"]
+        assert m["updated_at"] == "2027-01-15T08:00:00.000Z"
+        assert CommaWeb.ProactiveTr.owner_responsible?(read)
+        assert {:ok, %{"subject" => subject}} = Reader.Provider.read(:access, a, scope)
+        assert subject == grant.subject
+
+        assert {:ok, %{"content" => text, "complete" => true}} =
+                 Reader.Provider.read(:edge, a, scope)
+
+        assert text =~ "Please review"
+
+        if type == "gmail" do
+          assert {:ok, thread} =
+                   SalixStore.ProactiveKernel.anchor_from_key("gmail", "gmail:thread12")
+
+          assert {:ok, %{"messages" => [_, _]}} = Reader.Provider.read(:thread, thread, scope)
+        end
+
+        Provider.mode({:anchor, :edit})
+        assert {:ok, changed} = Reader.read(scope, root, :none, %{})
+        refute changed["evidence_rev"] == read["evidence_rev"]
+
+        Provider.mode({:anchor, :inbound})
+        assert {:ok, incoming} = Reader.read(scope, root, :none, %{})
+        refute CommaWeb.ProactiveTr.owner_responsible?(incoming)
+      end
+
+      test "requires a single enabled source and a current consent", %{
+        scope: scope,
+        source: src,
+        anchor: a
+      } do
+        alias CommaWeb.ProactiveAnchorRead.Provider, as: Read
+
+        for sources <- [
+              [Map.put(src, "enabled", false)],
+              [src, Map.put(src, "connectionId", "second")]
+            ] do
+          assert %{} ==
+                   CommaWeb.ProactiveTr.default_grants(scope.workspace, scope.owner_id, %{
+                     sources: sources
+                   })
+        end
+
+        assert {:error, :unsupported} = Read.read(:thread, a, %{scope | grants: %{}})
+        Provider.mode({:anchor, :wrong})
+
+        for op <- [:thread, :access, :edge],
+            do: assert({:error, :stale_subject} == Read.read(op, a, scope))
+
+        refute Enum.any?(
+                 Provider.calls(),
+                 &(is_binary(&1) and String.contains?(&1, "/messages/"))
+               )
+
+        Provider.mode({:anchor, :denied})
+        assert {:error, :denied} = Read.read(:access, a, scope)
+        Provider.mode({:anchor, :revoked})
+        assert {:error, :stale_subject} = Read.read(:thread, a, scope)
+        assert {:error, :stale_subject} = Read.read(:access, a, scope)
+
+        assert %{} ==
+                 CommaWeb.ProactiveTr.default_grants(scope.workspace, scope.owner_id, %{
+                   sources: [src]
+                 })
+      end
+
+      test "never presents a cut thread as complete", %{scope: scope, anchor: a} do
+        for mode <- [:long, :paged], op <- [:thread, :edge] do
+          Provider.mode({:anchor, mode})
+          result = CommaWeb.ProactiveAnchorRead.Provider.read(op, a, scope)
+          assert match?({:error, _}, result) or match?({:ok, %{"complete" => false}}, result)
+        end
+      end
+    end
+  end
+
   test "selected non-mail work shares handled state across refreshes and rejects revocation", f do
     profile = routine_profile!(f)
     assert {:ok, %{"attention_items" => [item]}} = CommaWeb.RecommendationRuntime.read(f.ctx)
@@ -425,11 +661,25 @@ defmodule CommaWeb.ProactiveMailTest do
   end
 
   # The Loop runs in its spinfoam child: wait for what it records.
-  defp await(fun, attempts \\ 1500)
-  defp await(_fun, 0), do: flunk("the watch Loop did not converge")
+  defp await(fun, attempts \\ 1500), do: do_await(fun, attempts * 20, 8, 1)
 
-  defp await(fun, attempts) do
-    if fun.(), do: :ok, else: SystemsRuntime.Proc.sleep(20) && await(fun, attempts - 1)
+  defp do_await(fun, remaining_ms, yields_left, sleep_ms) do
+    cond do
+      fun.() ->
+        :ok
+
+      remaining_ms <= 0 ->
+        flunk("the watch Loop did not converge")
+
+      yields_left > 0 ->
+        :erlang.yield()
+        do_await(fun, remaining_ms, yields_left - 1, sleep_ms)
+
+      true ->
+        step = min(sleep_ms, remaining_ms)
+        SystemsRuntime.Proc.sleep(step)
+        do_await(fun, remaining_ms - step, 0, min(sleep_ms * 2, 10))
+    end
   end
 
   defp routine_profile!(f, toolkit \\ "slack", account \\ "ca_slack") do
@@ -1013,20 +1263,14 @@ defmodule CommaWeb.ProactiveMailTest do
   end
 
   defp decision!(mode \\ :notify) do
-    server =
-      start_supervised!(
-        {Bandit,
-         plug: {MailDecision, {SystemsRuntime.Proc.self(), mode}},
-         ip: {127, 0, 0, 1},
-         port: 0,
-         startup_log: false,
-         thousand_island_options: [num_acceptors: 2]}
+    base =
+      SalixIM.TestSupport.BanditServer.serve_plug!(
+        MailDecision,
+        {SystemsRuntime.Proc.self(), mode}
       )
 
-    {:ok, {_, port}} = ThousandIsland.listener_info(server)
-
     SystemsRuntime.put_env(:salix_agent, :decide,
-      endpoint: "http://127.0.0.1:#{port}/decide",
+      endpoint: base <> "/decide",
       api_key: "fixture",
       model: "fixture"
     )
@@ -5194,11 +5438,22 @@ defmodule CommaWeb.ProactiveMailTest do
   defp wait_until!(_fun, 0), do: flunk("timed out waiting for condition")
 
   defp wait_until!(fun, attempts) do
-    if fun.() do
+    if wait_until_yield?(fun, 4) do
       :ok
     else
       SystemsClock.advance(5)
       wait_until!(fun, attempts - 1)
+    end
+  end
+
+  defp wait_until_yield?(fun, 0), do: fun.()
+
+  defp wait_until_yield?(fun, yields) do
+    if fun.() do
+      true
+    else
+      :erlang.yield()
+      wait_until_yield?(fun, yields - 1)
     end
   end
 

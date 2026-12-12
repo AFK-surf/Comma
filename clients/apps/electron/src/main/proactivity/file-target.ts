@@ -82,10 +82,7 @@ interface TextScan {
 }
 
 function hasMask(mask: Uint8Array, start: number, end: number): boolean {
-  for (let i = start; i < end; i += 1) {
-    if (mask[i]) return true;
-  }
-  return false;
+  return mask.subarray(start, end).includes(1);
 }
 
 function isWholeExcluded(raw: string): boolean {
@@ -109,7 +106,7 @@ function scanText(text: string): TextScan {
     const closeIdx = openIdx + match[0].length - 1;
     const innerStart = openIdx + 1;
     const innerEnd = closeIdx;
-    for (let i = openIdx; i <= closeIdx; i += 1) quoted[i] = 1;
+    quoted.fill(1, openIdx, closeIdx + 1);
     quoteSpans.push({
       openIdx,
       closeIdx,
@@ -143,7 +140,7 @@ function scanText(text: string): TextScan {
       }
       break;
     }
-    for (let i = start; i < end; i += 1) excluded[i] = 1;
+    excluded.fill(1, start, end);
   }
 
   for (const match of nfc.matchAll(EMAIL_ENTITY)) {
@@ -154,7 +151,7 @@ function scanText(text: string): TextScan {
     if (!WEB_DOMAIN.test(domain)) continue;
     let trimmedEnd = end;
     while (trimmedEnd > start && nfc[trimmedEnd - 1] === ".") trimmedEnd -= 1;
-    for (let i = start; i < trimmedEnd; i += 1) excluded[i] = 1;
+    excluded.fill(1, start, trimmedEnd);
   }
 
   for (let i = 0; i < nfc.length; ) {

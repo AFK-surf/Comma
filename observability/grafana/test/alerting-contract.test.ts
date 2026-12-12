@@ -1,4 +1,3 @@
-
 import { describe, expect, it } from "vitest";
 
 import {
@@ -8,7 +7,7 @@ import {
 } from "../src/alerting/resources.js";
 import { businessAlertShadowContracts } from "../src/shadow-contracts.js";
 
-describe("Grafana staging alerting contract", () => {
+describe("Grafana alerting contract", () => {
   it("keeps the Terraform projection and its active rules locally valid", () => {
     expect(validateTerraformAlertingProjection()).toEqual([]);
     expect(terraformAlertingProjection).toMatchObject({
@@ -16,6 +15,23 @@ describe("Grafana staging alerting contract", () => {
       folder_uid: "fcvt5g",
       rule_group_name: "comma-business-slo-1m",
       interval_seconds: 60,
+    });
+  });
+
+  it("uses the reviewed seven-day threshold with independent production inputs", () => {
+    const [prod] = terraformAlertingProjection.production_rules;
+    expect(queryExpression(prod)).toEqual(
+      businessAlertShadowContracts.proactiveTrAcceptance.breachExpression,
+    );
+    expect(prod.annotations.logs_url).toContain("${PROD_GCP_PROJECT_ID}");
+    expect(prod.annotations).not.toHaveProperty("__dashboardUid__");
+    expect(prod.data[0]).toMatchObject({
+      datasource_uid: "${PROD_GCM_DATASOURCE_UID}",
+      model: {
+        datasource: { uid: "${PROD_GCM_DATASOURCE_UID}" },
+        promQLQuery: { projectName: "${PROD_GCP_PROJECT_ID}" },
+        timeSeriesList: { projectName: "${PROD_GCP_PROJECT_ID}" },
+      },
     });
   });
 
@@ -46,9 +62,9 @@ describe("Grafana staging alerting contract", () => {
     expect(queryExpression(byUid.get("comma-stg-meeting-delivery-error"))).toBe(
       businessAlertShadowContracts.meetingDeliveryError.breachExpression,
     );
-    expect(queryExpression(byUid.get("comma-stg-proactive-tr-accept-rate"))).toBe(
-      businessAlertShadowContracts.proactiveTrAcceptance.breachExpression,
-    );
+    expect(
+      queryExpression(byUid.get("comma-stg-proactive-tr-accept-rate")),
+    ).toBe(businessAlertShadowContracts.proactiveTrAcceptance.breachExpression);
 
     for (const rule of businessAlertRules) {
       expect(rule.is_paused).toBe(false);
@@ -61,7 +77,6 @@ describe("Grafana staging alerting contract", () => {
       expect(JSON.stringify(rule)).not.toContain("production");
     }
   });
-
 });
 
 function queryExpression(rule: unknown): unknown {

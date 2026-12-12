@@ -1,0 +1,96 @@
+// The person's presence at this computer (comma_core's activity.pion, the Electron core's `reportActivity`), the
+// desktop's part: the system's idle seconds read on the net worker's thread (`hostapi::system_idle_seconds`, never on
+// the render thread), and whether a Router reply in Home reaches the person (electron-main.module.ts:1136-1149
+// `presence().homeRepliesShown`), told the core before each batch of the worker's results.
+
+import "comma_app_state"
+import "comma_core"
+import "hostapi"
+import "ui"
+
+///|
+/// How often the reading is said on the log at most while it stays on one side of the two minutes (ms).
+pub let PRESENCE_LOG_EVERY_MS : Int64 = 600000L
+
+///|
+/// Which side of the presence threshold a reading is on, as the core judges it (comma_core activity.pion): 0 present
+/// (seconds under two minutes), 1 away (two minutes or more), 2 not told (-1, a NaN or anything negative).
+pub fn presence_side(idle : Double) -> Int {
+  if !(idle >= 0.0) {
+    2
+  } else if idle < comma_core::ACTIVITY_IDLE_LIMIT_SECONDS {
+    0
+  } else {
+    1
+  }
+}
+
+///|
+/// Whether a reading on `side` at `now_ms` is said on the log, the last said on `last_side` at `last_ms` (`last_side`
+/// -1: none yet): whenever it crosses to another side, else at most once each `PRESENCE_LOG_EVERY_MS`.
+pub fn presence_log_due(last_side : Int, last_ms : Int64, side : Int, now_ms : Int64) -> Bool {
+  last_side != side || now_ms - last_ms >= PRESENCE_LOG_EVERY_MS
+}
+
+///|
+/// The system's idle seconds for the core, read on the net worker's thread (-1 where the host cannot tell: nothing is
+/// told then), said on the log as a read-only diagnostic of the reading alone (`presence: idle <s> s`, never anything
+/// of the person's) as `presence_log_due` lets it.
+pub fn presence_idle_reader() -> () -> Double {
+  let mut last_side = -1
+  let mut last_ms = 0L
+  fn() {
+    let s = hostapi::system_idle_seconds()
+    let side = presence_side(s)
+    let now = clock_monotonic_us() / 1000L
+    if presence_log_due(last_side, last_ms, side, now) {
+      hostapi::log("presence: idle " + s.to_string() + " s")
+      last_side = side
+      last_ms = now
+    }
+    s
+  }
+}
+
+///|
+/// Whether a system notification posted by Comma may reach the person (`systemNotificationsMayPost`,
+/// `clients/apps/electron/src/main/system-notification-settings.ts:66-70`): refuses pending readbacks (`pending`),
+/// empty values, `"denied"`, and `"unsupported"`; allows settled `"granted"`, `"authorized"`, `"ask"`, `"default"`,
+/// `"undetermined"`, and `"unknown"`.
+pub fn notice_perm_may_post(permission : (Bool, String)) -> Bool {
+  let (pending, value) = permission
+  !pending && value != "" && value != "denied" && value != "unsupported"
+}
+
+///|
+/// Whether a Router reply in Home reaches the person now, as the Electron app's Main says it
+/// (`electron-main.module.ts:1195-1201`): Router notifications enabled on `os`, app not quitting, its first window not
+/// closed and put away by its person (`put_away`: `ui::window_put_away_of(0)` — minimized, covered, or app-hidden
+/// including the onboarding sheet stays false, matching Electron `index.ts:572,986,1399`), System notifications and
+/// Router messages on (`notices_allowed`), and `hostapi::notice_permission_state()` able to post.
+pub fn home_replies_shown(
+  os~ : DesktopOs = DesktopOs::MacOS,
+  quitting~ : Bool = false,
+  put_away~ : Bool,
+  notices_allowed~ : Bool,
+  permission~ : (Bool, String),
+) -> Bool {
+  router_notices_on(os) && !quitting && !put_away && notices_allowed && notice_perm_may_post(permission)
+}
+
+///|
+/// `home_replies_shown` as the desktop app stands now: OS, quit state, its first window, the model's settings and the
+/// host's reading.
+pub fn desktop_home_replies_shown(
+  m : comma_app_state::AppModel,
+  os~ : DesktopOs = desktop_os(),
+  quitting~ : Bool = false,
+) -> Bool {
+  home_replies_shown(
+    os~,
+    quitting~,
+    put_away=ui::window_put_away_of(0),
+    notices_allowed=m.notices_allowed(true),
+    permission=hostapi::notice_permission_state(),
+  )
+}

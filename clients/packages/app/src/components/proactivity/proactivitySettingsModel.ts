@@ -1,3 +1,4 @@
+import { PROACTIVITY_MAX_AUTHORIZED_DOC_ROOTS } from "@comma/native-bridge";
 import type {
   ProactivityRuntimeSnapshot,
   ProactivitySettingsValue,
@@ -72,4 +73,13 @@ export function verifiedPasteApps(runtime: ProactivityRuntimeSnapshot | undefine
   return (runtime?.allowlistedPasteApps ?? [])
     .filter((app) => app.verified)
     .map((app) => app.appName);
+}
+
+export function withDocFolder(value: ProactivitySettingsValue, path: string) {
+  const roots = value.authorizedDocRoots;
+  return !path ||
+    roots.includes(path) ||
+    roots.length >= PROACTIVITY_MAX_AUTHORIZED_DOC_ROOTS
+    ? value
+    : { ...value, authorizedDocRoots: [...roots, path] };
 }

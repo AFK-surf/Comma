@@ -529,7 +529,7 @@ pub fn app_frame(root : view::View, m : comma_app_state::AppModel, page : (view:
   let dragging : signals::Signal[Option[(Int, Int)]] = signals::signal(None)
   // (what floats is closed by a press outside it, read out "Close" and its name in the app's language)
   root.reacts(fn() { locale() }, fn(l : comma_i18n::Locale) {
-    let close = comma_i18n::format(l, comma_i18n::m_common_close, [])
+    let close = comma_i18n::format(l, comma_i18n::require_key("common_close"), [])
     comma_ui::set_close_label(fn(label : String) {
       match l {
         comma_i18n::Locale::ZhCn => close + label

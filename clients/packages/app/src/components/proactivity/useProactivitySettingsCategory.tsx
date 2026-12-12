@@ -1,5 +1,6 @@
 import { formatDate, formatList, formatNumber } from "@comma/i18n";
 import { useCommaLocale, useCommaMessages } from "@comma/i18n/react";
+import { PROACTIVITY_MAX_AUTHORIZED_DOC_ROOTS } from "@comma/native-bridge";
 import { Dialog } from "@comma/ui/components/dialog";
 import { HelpCircleIcon } from "@comma/ui/components/icons";
 import {
@@ -22,6 +23,7 @@ import { useCallback, useInsertionEffect, useRef, useState } from "react";
 import {
   mutedAppsByReturn,
   verifiedPasteApps,
+  withDocFolder,
   withExcludedApp,
   withExcludedWindow,
   withoutExcludedApp,
@@ -50,12 +52,14 @@ export interface ProactivitySettingsCategoryParams {
   onChange: (next: ProactivitySettingsValue) => void | Promise<void>;
   /** Names of the apps this Mac knows, by bundle id, for the excluded apps. */
   appNames?: Readonly<Record<string, string>>;
+  onPickDocFolder?: () => Promise<{ path: string } | null>;
   /** Opens the macOS app picker: the chosen app, or null when cancelled. Without it there is no Add app. */
   onPickApp?: () => Promise<{ bundleId: string; appName: string } | null>;
   /** Ends an app's mute now. Without it, a muted app waits out its mute. */
   onUnmuteApp?: (bundleId: string) => void | Promise<void>;
   /** Asks macOS for Accessibility, as Comma Computer Use does. */
   onRequestAccessibility?: () => void;
+  onOpenFilesSettings?: () => void;
   /**
    * Shows the sample suggestion once on the desktop, over the preview's own
    * message box (`anchor`, in screen points). Without it the preview has no such button.
@@ -378,6 +382,13 @@ export function useProactivitySettingsCategory(
         id: "proactivity.permissions.files",
         title: m.settings_proactivity_files_folders(),
         description: m.settings_proactivity_files_folders_description(),
+        ...(params.onOpenFilesSettings && {
+          control: {
+            type: "button" as const,
+            label: m.settings_permission_open_settings(),
+            onPress: () => latest.current.onOpenFilesSettings?.(),
+          },
+        }),
       },
       {
         id: "proactivity.permissions.recent-files",
@@ -411,6 +422,55 @@ export function useProactivitySettingsCategory(
       onPress: () => change(remove),
     },
   });
+
+  const folders = unique(value?.authorizedDocRoots ?? [], (path) => path);
+  const docFolders: SettingsPanelSection = {
+    id: "proactivity.doc-folders",
+    title: m.settings_proactivity_doc_folders(),
+    description: m.settings_proactivity_doc_folders_description(),
+    titleAction: (
+      <SettingsAddButton
+        disabled={
+          locked ||
+          picking ||
+          !params.onPickDocFolder ||
+          folders.length >= PROACTIVITY_MAX_AUTHORIZED_DOC_ROOTS
+        }
+        label={m.settings_proactivity_add_doc_folder()}
+        onPress={() => {
+          setPicking(true);
+          void latest.current
+            .onPickDocFolder?.()
+            .then((folder) => {
+              if (folder && latest.current.supported && !latest.current.pending)
+                change((current) => withDocFolder(current, folder.path));
+            })
+            .catch(() => undefined)
+            .finally(() => setPicking(false));
+        }}
+      />
+    ),
+    items: folders.length
+      ? folders.map((folder, index) =>
+          removable(
+            `proactivity.doc-folders.${index}`,
+            shortFolder(folder),
+            (current) => ({
+              ...current,
+              authorizedDocRoots: current.authorizedDocRoots.filter(
+                (root) => root !== folder
+              ),
+            })
+          )
+        )
+      : [
+          {
+            id: "proactivity.doc-folders.none",
+            density: "compact",
+            title: m.settings_proactivity_doc_folders_none(),
+          },
+        ],
+  };
 
   const excludedApps = unique(value?.blockedAppBundleIds ?? [], (id) => id);
   const appsSection: SettingsPanelSection = {
@@ -745,6 +805,7 @@ export function useProactivitySettingsCategory(
       filesSection,
       ...localCliSection,
       permissionsSection,
+      ...(supported ? [docFolders] : []),
       appsSection,
       windowsSection,
       mutedSection,

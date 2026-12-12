@@ -138,21 +138,19 @@ defmodule SalixStore.ComposioTest do
   end
 
   defp start_bandit_retry! do
-    Enum.find_value(1..10, fn _ ->
-      p = 40_000 + :erlang.phash2(SystemsRuntime.Proc.make_ref(), 20_000)
+    server =
+      ExUnit.Callbacks.start_supervised!(
+        {Bandit,
+         plug: MockComposio,
+         port: 0,
+         ip: {127, 0, 0, 1},
+         startup_log: false,
+         thousand_island_options: [num_acceptors: 2]},
+        id: {:bandit_retry, SystemsRuntime.Proc.make_ref()}
+      )
 
-      case ExUnit.Callbacks.start_supervised(
-             {Bandit,
-              plug: MockComposio,
-              port: p,
-              ip: {127, 0, 0, 1},
-              thousand_island_options: [num_acceptors: 2]},
-             id: {:bandit_retry, p}
-           ) do
-        {:ok, _pid} -> p
-        {:error, _} -> nil
-      end
-    end) || raise "could not bind mock composio server"
+    {:ok, {_ip, port}} = ThousandIsland.listener_info(server)
+    port
   end
 
   setup do

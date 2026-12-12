@@ -2,7 +2,6 @@ package surf.comma.android.chat.live
 
 import android.graphics.Bitmap
 import android.graphics.Canvas
-import android.os.SystemClock
 import android.view.MotionEvent
 import android.view.View
 import androidx.activity.ComponentActivity
@@ -53,8 +52,11 @@ class FailedSendTest {
         draw(Canvas(Bitmap.createBitmap(width, measuredHeight.coerceAtLeast(1), Bitmap.Config.ARGB_8888)))
     }
 
+    private var nextTouchTimeMs = 1_000L
+
     private fun tap(view: View, x: Float, y: Float) {
-        val time = SystemClock.uptimeMillis()
+        val time = nextTouchTimeMs
+        nextTouchTimeMs += 1_000L
         view.dispatchTouchEvent(MotionEvent.obtain(time, time, MotionEvent.ACTION_DOWN, x, y, 0))
         view.dispatchTouchEvent(MotionEvent.obtain(time, time + 50, MotionEvent.ACTION_UP, x, y, 0))
     }

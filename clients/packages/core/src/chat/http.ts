@@ -588,7 +588,7 @@ export function createChatApi(
             : {}),
           ...(attrs.clientDeviceId ? { client_device_id: attrs.clientDeviceId } : {}),
           ...(attrs.messageType ? { message_type: attrs.messageType } : {}),
-          ...(attrs.clientEntry ? { client_entry: attrs.clientEntry } : {}),
+          ...(attrs.screenContext ? { screen_context: attrs.screenContext } : {}),
           ...clientTimezone(),
           ...withClientLocation(clientLocation(task.groupId)),
           ...(attrs.skills?.length ? { skills: attrs.skills } : {}),

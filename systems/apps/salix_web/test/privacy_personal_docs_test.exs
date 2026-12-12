@@ -99,17 +99,7 @@ defmodule Salix.PrivacyPersonalDocsTest do
 
     start_supervised!(OpenApi)
 
-    bandit =
-      start_supervised!(
-        {Bandit,
-         plug: OpenApi,
-         ip: {127, 0, 0, 1},
-         port: 0,
-         startup_log: false,
-         thousand_island_options: [num_acceptors: 2]}
-      )
-
-    {:ok, {_ip, port}} = ThousandIsland.listener_info(bandit)
+    port = SalixIM.TestSupport.BanditServer.start_plug!(OpenApi)
     base = "http://127.0.0.1:#{port}"
 
     for {app, key, value} <- [

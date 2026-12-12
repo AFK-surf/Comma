@@ -92,18 +92,7 @@ defmodule CommaWeb.TeamWorkspaceSharedTenantTest do
       end)
     end)
 
-    bandit =
-      start_supervised!(
-        {Bandit,
-         plug: Remote,
-         port: 0,
-         ip: {127, 0, 0, 1},
-         startup_log: false,
-         thousand_island_options: [num_acceptors: 2]}
-      )
-
-    {:ok, {_, port}} = ThousandIsland.listener_info(bandit)
-    base = "http://127.0.0.1:#{port}"
+    base = SalixIM.TestSupport.BanditServer.serve_plug!(Remote)
     org_mcp = base <> "/v1/local-oauth/mcp/resource"
     own_mcp = base <> "/v1/local-oauth/mcp/resource?member=1"
     oauth_mcp = org_mcp <> "?oauth=1"

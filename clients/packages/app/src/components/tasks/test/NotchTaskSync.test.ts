@@ -16,22 +16,19 @@ import type { TaskViewModel } from "../useWorkspaceTasks";
 describe("toNotchTaskItems", () => {
   it("projects only in-progress one-shot tasks into the native Notch contract", () => {
     expect(
-      toNotchTaskItems(
-        [
-          task("running", "in_progress", 20),
-          { ...task("collab", "in_progress", 25), together: ["u1", "u2"] },
-          task("review", "needs_review", 10),
-          task("done", "done", 5),
-        ],
-        "In progress"
-      )
+      toNotchTaskItems([
+        task("running", "in_progress", 20),
+        { ...task("collab", "in_progress", 25), together: ["u1", "u2"] },
+        task("review", "needs_review", 10),
+        task("done", "done", 5),
+      ])
     ).toEqual([
       {
         conversationId: "conversation-running",
         groupId: "group-1",
         id: "running",
         status: "in_progress",
-        subtitle: "In progress",
+        subtitle: "",
         title: "Task running",
         updatedAt: 20,
         workspaceId: "workspace-1",
@@ -39,19 +36,51 @@ describe("toNotchTaskItems", () => {
     ]);
   });
 
+  it("uses normalized latestAgentText when no live step is available, and hides empty or title-duplicate text", () => {
+    const longProgress = `  ${"a".repeat(199)}🚀tail  `;
+    expect(
+      toNotchTaskItems([
+        {
+          ...task("with-text", "in_progress", 40),
+          latestAgentText: "  Checking\n\tbuild   logs  ",
+        },
+        {
+          ...task("dup-title", "in_progress", 30),
+          latestAgentText: "  task   dup-title \n",
+        },
+        {
+          ...task("blank", "in_progress", 20),
+          latestAgentText: "   \n\t  ",
+        },
+        {
+          ...task("long", "in_progress", 10),
+          latestAgentText: longProgress,
+        },
+      ]).map(({ id, subtitle, progressText }) => ({ id, subtitle, progressText }))
+    ).toEqual([
+      {
+        id: "with-text",
+        subtitle: "Checking build logs",
+        progressText: "Checking build logs",
+      },
+      { id: "dup-title", subtitle: "", progressText: undefined },
+      { id: "blank", subtitle: "", progressText: undefined },
+      {
+        id: "long",
+        subtitle: `${"a".repeat(199)}🚀`,
+        progressText: `${"a".repeat(199)}🚀`,
+      },
+    ]);
+  });
+
   it("carries when each Task's run started, so a dismissed row comes back at the next run", () => {
     expect(
-      toNotchTaskItems(
-        [{ ...task("running", "in_progress", 20), runStartedAt: 15 }],
-        "In progress"
-      )
+      toNotchTaskItems([{ ...task("running", "in_progress", 20), runStartedAt: 15 }])
     ).toMatchObject([{ id: "running", runStartedAt: 15 }]);
   });
 
   it("returns an empty projection when no task is in progress", () => {
-    expect(
-      toNotchTaskItems([task("review", "needs_review", 10)], "In progress")
-    ).toEqual([]);
+    expect(toNotchTaskItems([task("review", "needs_review", 10)])).toEqual([]);
   });
 
   it("lists at most twenty running Tasks, the most recently updated first", () => {
@@ -59,38 +88,89 @@ describe("toNotchTaskItems", () => {
       task(`t${n + 1}`, "in_progress", n + 1)
     );
 
-    const ids = toNotchTaskItems(many, "In progress").map((item) => item.id);
+    const ids = toNotchTaskItems(many).map((item) => item.id);
     expect(ids).toHaveLength(20);
     expect(ids[0]).toBe("t25");
     expect(ids.at(-1)).toBe("t6");
   });
 
-  it("shows a followed Worker's latest step in place of the status", () => {
-    const tasks = toNotchTaskItems(
-      [task("old", "in_progress", 10), task("new", "in_progress", 20)],
-      "In progress"
-    );
-    const steps = new Map([["new", "Read SKILL.md"]]);
+  it("prefers a valid live Worker step over latestAgentText and falls back when the step is blank or duplicates the title", () => {
+    const tasks = toNotchTaskItems([
+      {
+        ...task("live", "in_progress", 40),
+        latestAgentText: "Drafting summary",
+      },
+      {
+        ...task("blank-step", "in_progress", 30),
+        latestAgentText: "Checking logs",
+      },
+      {
+        ...task("dup-step", "in_progress", 20),
+        latestAgentText: "Running suite",
+      },
+      task("empty", "in_progress", 10),
+    ]);
+    const steps = new Map([
+      ["live", "  Read\nSKILL.md  "],
+      ["blank-step", "  \n\t "],
+      ["dup-step", "Task dup-step"],
+    ]);
 
     expect(
-      withWorkerSteps(tasks, steps).map(({ id, subtitle }) => ({ id, subtitle }))
+      withWorkerSteps(tasks, steps).map(({ id, subtitle, progressText }) => ({
+        id,
+        subtitle,
+        progressText,
+      }))
     ).toEqual([
-      { id: "new", subtitle: "Read SKILL.md" },
-      { id: "old", subtitle: "In progress" },
+      { id: "live", subtitle: "Read SKILL.md", progressText: "Read SKILL.md" },
+      { id: "blank-step", subtitle: "Checking logs", progressText: "Checking logs" },
+      { id: "dup-step", subtitle: "Running suite", progressText: "Running suite" },
+      { id: "empty", subtitle: "", progressText: undefined },
     ]);
   });
 
   it("follows at most two running Tasks, the most recently updated first", () => {
-    const tasks = toNotchTaskItems(
-      [
-        task("a", "in_progress", 10),
-        task("b", "in_progress", 30),
-        task("c", "in_progress", 20),
-      ],
-      "In progress"
-    );
+    const tasks = toNotchTaskItems([
+      task("a", "in_progress", 10),
+      task("b", "in_progress", 30),
+      task("c", "in_progress", 20),
+    ]);
 
     expect(notchStepFeedTasks(tasks).map((item) => item.id)).toEqual(["b", "c"]);
+  });
+
+  it("includes background running Tasks in step feeds without stealing watched primary feeds", () => {
+    const primaryRunning = toNotchTaskItems([task("primary-1", "in_progress", 10)]);
+    const primaryCollab = toNotchCollaborativeTaskItems([
+      { ...task("primary-collab", "in_progress", 20), together: ["u1", "u2"] },
+    ]);
+    const background = runningListItems({
+      source: "live-sync",
+      items: [
+        inboxItem("bg-newest", "in_progress", 100),
+        inboxItem("bg-older", "in_progress", 50),
+      ],
+    });
+
+    // When a Task list in the active workspace is watched, keep its feeds first and fill remaining slots.
+    expect(
+      notchStepFeedTasks(primaryRunning, primaryCollab, background, {
+        preferPrimary: true,
+      }).map((item) => item.id)
+    ).toEqual(["primary-1", "primary-collab"]);
+    expect(
+      notchStepFeedTasks(primaryRunning, [], background, {
+        preferPrimary: true,
+      }).map((item) => item.id)
+    ).toEqual(["primary-1", "bg-newest"]);
+
+    // When not watched (Notch only), rank all one-shot running Tasks globally newest-first.
+    expect(
+      notchStepFeedTasks(primaryRunning, primaryCollab, background, {
+        preferPrimary: false,
+      }).map((item) => item.id)
+    ).toEqual(["bg-newest", "bg-older"]);
   });
 
   it("never lists a Loop, and follows an active Loop's Worker after the running Tasks for the Task cards", () => {
@@ -100,8 +180,8 @@ describe("toNotchTaskItems", () => {
       { ...task("loop-paused", "loops", 40), loop: loop("paused") },
       { ...task("loop-pending", "loops", 50), loop: loop("pending") },
     ];
-    const running = toNotchTaskItems(all, "In progress");
-    const loops = toNotchLoopTaskItems(all, "In progress");
+    const running = toNotchTaskItems(all);
+    const loops = toNotchLoopTaskItems(all);
 
     expect(running.map((item) => item.id)).toEqual(["one-shot"]);
     expect(loops.map((item) => item.id)).toEqual(["loop-active"]);
@@ -119,9 +199,9 @@ describe("toNotchTaskItems", () => {
       { ...task("collab-new", "in_progress", 50), together: ["u1", "u3"] },
       { ...task("collab-done", "done", 60), together: ["u1", "u4"] },
     ];
-    const running = toNotchTaskItems(all, "In progress");
-    const collaborative = toNotchCollaborativeTaskItems(all, "In progress");
-    const loops = toNotchLoopTaskItems(all, "In progress");
+    const running = toNotchTaskItems(all);
+    const collaborative = toNotchCollaborativeTaskItems(all);
+    const loops = toNotchLoopTaskItems(all);
 
     expect(running.map((item) => item.id)).toEqual(["one-shot"]);
     expect(collaborative.map((item) => item.id)).toEqual(["collab-new", "collab-old"]);
@@ -138,7 +218,7 @@ describe("toNotchTaskItems", () => {
       done.push(`select ${workspace}`)
     );
     const navigate = vi.fn(() => done.push("navigate"));
-    const tasks = toNotchTaskItems([task("running", "in_progress", 20)], "In progress");
+    const tasks = toNotchTaskItems([task("running", "in_progress", 20)]);
 
     expect(
       handleNotchTaskOpen(
@@ -209,33 +289,62 @@ describe("the Notch with several workspaces", () => {
     expect(backgroundWorkspaces(value, undefined)).toEqual([]);
   });
 
-  it("lists another workspace's running one-shot Tasks under its name", () => {
-    const others = runningListItems(
+  it("omits the personal prefix, keeps team workspace names, and shares progress selection for background lists", () => {
+    const others = runningListItems({
+      source: "live-sync",
+      items: [
+        {
+          ...inboxItem("team-progress", "in_progress", 35),
+          latestAgentText: "  Syncing\nrelease notes ",
+        },
+        {
+          ...inboxItem("team-same-name", "in_progress", 32),
+          latestAgentText: "Acme",
+        },
+        inboxItem("team-empty", "in_progress", 30),
+        inboxItem("team-done", "done", 40),
+        {
+          ...inboxItem("team-collaborative", "in_progress", 50),
+          together: ["u1", "u2"],
+        },
+      ],
+    });
+    expect(others.map(({ id, subtitle }) => ({ id, subtitle }))).toEqual([
+      { id: "team-progress", subtitle: "Syncing release notes" },
+      { id: "team-same-name", subtitle: "Acme" },
+      { id: "team-empty", subtitle: "" },
+    ]);
+
+    const own = toNotchTaskItems([
       {
-        source: "live-sync",
-        items: [
-          inboxItem("team-running", "in_progress", 30),
-          inboxItem("team-done", "done", 40),
-          {
-            ...inboxItem("team-collaborative", "in_progress", 50),
-            together: ["u1", "u2"],
-          },
-        ],
+        ...task("personal-progress", "in_progress", 25),
+        latestAgentText: "Reviewing diff",
       },
-      "In progress"
-    );
-    expect(others.map((item) => item.id)).toEqual(["team-running"]);
-    const own = toNotchTaskItems([task("running", "in_progress", 20)], "In progress");
+      task("personal-empty", "in_progress", 20),
+    ]);
     expect(
-      withWorkspaceLabels([...own, ...others], value, "Personal", label).map(
-        (item) => item.subtitle
+      withWorkspaceLabels([...own, ...others], value, label).map(
+        ({ id, subtitle, progressText }) => ({ id, subtitle, progressText })
       )
-    ).toEqual(["Personal · In progress", "Acme · In progress"]);
+    ).toEqual([
+      {
+        id: "personal-progress",
+        subtitle: "Reviewing diff",
+        progressText: "Reviewing diff",
+      },
+      { id: "personal-empty", subtitle: "", progressText: undefined },
+      {
+        id: "team-progress",
+        subtitle: "Acme · Syncing release notes",
+        progressText: "Syncing release notes",
+      },
+      { id: "team-same-name", subtitle: "Acme", progressText: undefined },
+      { id: "team-empty", subtitle: "Acme", progressText: undefined },
+    ]);
     expect(
       withWorkspaceLabels(
         own,
         { ...value, workspaces: value.workspaces.slice(0, 1) },
-        "Personal",
         label
       )
     ).toBe(own);

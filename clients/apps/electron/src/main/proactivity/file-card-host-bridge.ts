@@ -1,18 +1,8 @@
-// Main's end of `ProactiveFileCardHost`, the native non-activating panel that shows lane F's card beside the focused
-// input box. One JSON object per line on the host's stdin and stdout:
-//   Main → Host: show (`preview` for Settings' sample), reposition (the box moved or grew: move, no replay),
-//                updateMode, hide (`immediate` with no exit animation), quit;
-//                showProposals / hideProposals: lanes R and T's floating rows (1–3, and a discard's undo), beside the
-//                focused window, apart from the file card; repositionProposals: their window moved (geometry only)
-//   Host → Main: ready, shown (the card is on screen), skipped (it never showed), closed (it left on its own),
-//                action (attach | copy | drag_started | dismiss), proposalAction (preview | apply | dismiss |
-//                undo_discard | open_task on a proposal row), proposalClosed (a row's `autoDismissMs` ran out and
-//                it left the screen), proposalsHeld (the pointer holds rows: their time left once let go)
-// The host starts on the first card and stays until the sensor stops; a host that exits is started again on the next
-// card. Nothing here ever activates a window or takes focus: that is the panel's own contract.
+// The macOS host renders cards and proposal rows. Only its receipt can charge a display.
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { dirname } from "node:path";
 import { z } from "zod";
+import type { AnchorType } from "./anchor-trigger";
 
 export interface FileCardRect {
   x: number;
@@ -23,18 +13,12 @@ export interface FileCardRect {
 
 export type FileCardActionMode = "attach" | "copy_or_drag";
 
-/**
- * Where the card sits against `anchorRect`. Absent: on its top-right outer corner (a chat composer, whose outside is
- * the conversation). `inside`: inside its bottom-right corner, or its top-right one, clear of `avoidRect` (a mail
- * body, whose outside is the format bar and the header fields).
- */
 export type FileCardPlacement = { kind: "inside"; avoidRect: FileCardRect | null };
 
 export interface FileCardShow {
   type: "show";
   cardId: string;
   fileName: string;
-  /** Upper-case extension label, such as `PDF`. */
   fileExtension: string;
   fileKind: "file" | "image";
   filePath: string;
@@ -48,14 +32,10 @@ export interface FileCardShow {
   placement?: FileCardPlacement;
   targetWindowNumber: number;
   appearance: "system" | "light" | "dark";
-  /** Settings' sample card: no file behind it (`filePath` is empty), so it can be neither dragged nor dropped. */
   preview?: boolean;
-  /** The close button's label, in the app's language. */
   dismissLabel?: string;
-  /** The card leaves by itself after this long without the pointer on it, and says `closed` with `timeout`. */
   autoDismissMs?: number;
 }
-/** One of lanes R and T's rows (tr-orchestrator.ts): a proposal, never its draft's text. */
 export interface ProactiveProposalFloatItem {
   id: string;
   mailKey: string;
@@ -67,22 +47,12 @@ export interface ProactiveProposalFloatItem {
   draftId?: string;
   draftRev?: number;
   intentEpoch: string;
-  sourceKind: "slack" | "github" | "github_run" | "linear" | "notion" | "drive";
-  /**
-   * Its Apply is on its way, failed (`statusText` says why, briefly), or made its Task (`created`: its primary action
-   * opens it, `open_task`).
-   */
+  sourceKind: AnchorType;
   state?: "applying" | "failed" | "created";
   statusText?: string;
-  /**
-   * How long the row stays while no one holds it: the card host counts it (paused while the pointer is on a row's
-   * control or presses it; a later show of the same `id` keeps counting, another `state` or `autoDismissMs` starts
-   * again), then takes the row down and says `proposalClosed` (`timeout`). Absent: it stays until Main takes it.
-   */
   autoDismissMs?: number;
 }
 
-/** The 10-second, non-blocking undo of a discarded draft. */
 export interface ProactiveProposalUndoBanner {
   draftId: string;
   draftRev: number;
@@ -94,12 +64,9 @@ export interface ProactiveProposalUndoBanner {
 
 export interface ProactiveProposalsShow {
   type: "showProposals";
-  /** 0..3 rows; none only while an undo is up. */
   items: ProactiveProposalFloatItem[];
   undoBanner?: ProactiveProposalUndoBanner;
-  /** The focused window's frame (the main display's visible area when unknown). */
   anchorRect: FileCardRect;
-  /** The focused window's CGWindowID; 0 when unknown. */
   targetWindowNumber: number;
   appearance: "system" | "light" | "dark";
 }
@@ -108,7 +75,6 @@ export type MainToFileCardHost =
   | FileCardShow
   | ProactiveProposalsShow
   | { type: "hideProposals"; immediate?: boolean }
-  /** The rows' window moved or was resized: only the geometry (the rows follow it at once, nothing replayed). */
   | {
       type: "repositionProposals";
       anchorRect: FileCardRect;
@@ -131,58 +97,46 @@ export type MainToFileCardHost =
   | { type: "quit" };
 
 export const fileCardHostMessageSchema = z.union([
-  z.object({ type: z.literal("ready") }).strict(),
-  z
-    .object({
-      type: z.literal("action"),
-      cardId: z.string().min(1).max(128),
-      action: z.enum(["attach", "copy", "drag_started", "dismiss"]),
-    })
-    .strict(),
-  z.object({ type: z.literal("shown"), cardId: z.string().min(1).max(128) }).strict(),
-  z
-    .object({
-      type: z.literal("proposalAction"),
-      action: z.enum(["preview", "apply", "dismiss", "undo_discard", "open_task"]),
-      itemId: z.string().min(1).max(128).optional(),
-      mailKey: z.string().min(1).max(256).optional(),
-      draftId: z.string().min(1).max(128).optional(),
-      draftRev: z.number().int().positive().optional(),
-      rowGeneration: z.number().int().nonnegative().optional(),
-    })
-    .strict(),
-  z
-    .object({
-      type: z.literal("proposalsHeld"),
-      items: z
-        .array(
-          z
-            .object({
-              itemId: z.string().min(1).max(128),
-              mailKey: z.string().min(1).max(256).optional(),
-              remainingMs: z.number().int().nonnegative(),
-            })
-            .strict()
-        )
-        .min(1)
-        .max(8),
-    })
-    .strict(),
-  z
-    .object({
-      type: z.literal("proposalClosed"),
-      itemId: z.string().min(1).max(128),
-      mailKey: z.string().min(1).max(256).optional(),
-      reason: z.string().max(64),
-    })
-    .strict(),
-  z
-    .object({
-      type: z.enum(["skipped", "closed"]),
-      cardId: z.string().min(1).max(128),
-      reason: z.string().max(64),
-    })
-    .strict(),
+  z.strictObject({ type: z.literal("ready") }),
+  z.strictObject({
+    type: z.literal("action"),
+    cardId: z.string().min(1).max(128),
+    action: z.enum(["attach", "copy", "drag_started", "dismiss"]),
+  }),
+  z.strictObject({ type: z.literal("shown"), cardId: z.string().min(1).max(128) }),
+  z.strictObject({
+    type: z.literal("proposalAction"),
+    action: z.enum(["preview", "apply", "dismiss", "undo_discard", "open_task"]),
+    itemId: z.string().min(1).max(128).optional(),
+    mailKey: z.string().min(1).max(256).optional(),
+    draftId: z.string().min(1).max(128).optional(),
+    draftRev: z.number().int().positive().optional(),
+    rowGeneration: z.number().int().nonnegative().optional(),
+  }),
+  z.strictObject({
+    type: z.literal("proposalsHeld"),
+    items: z
+      .array(
+        z.strictObject({
+          itemId: z.string().min(1).max(128),
+          mailKey: z.string().min(1).max(256).optional(),
+          remainingMs: z.number().int().nonnegative(),
+        })
+      )
+      .min(1)
+      .max(8),
+  }),
+  z.strictObject({
+    type: z.literal("proposalClosed"),
+    itemId: z.string().min(1).max(128),
+    mailKey: z.string().min(1).max(256).optional(),
+    reason: z.string().max(64),
+  }),
+  z.strictObject({
+    type: z.enum(["skipped", "closed"]),
+    cardId: z.string().min(1).max(128),
+    reason: z.string().max(64),
+  }),
 ]);
 export type FileCardHostMessage = z.infer<typeof fileCardHostMessageSchema>;
 export type FileCardAction = Extract<FileCardHostMessage, { type: "action" }>["action"];
@@ -190,22 +144,18 @@ export type ProposalActionEvent = Extract<
   FileCardHostMessage,
   { type: "proposalAction" }
 >;
-/** The pointer holds rows on the card host: each one's time left once let go. */
 export type ProposalsHeldEvent = Extract<
   FileCardHostMessage,
   { type: "proposalsHeld" }
 >;
-/** A row's time ran out and the card host took it down (`autoDismissMs`). */
 export type ProposalClosedEvent = Extract<
   FileCardHostMessage,
   { type: "proposalClosed" }
 >;
-/** What the host tells Main about a card, and `exited` when the host process is gone with whatever it showed. */
 export type FileCardHostEvent =
   | Exclude<FileCardHostMessage, { type: "ready" }>
   | { type: "exited" };
 
-/** A running host process, or a test's stand-in. */
 export interface FileCardHostProcess {
   write(line: string): void;
   onLine(listener: (line: string) => void): void;
@@ -264,9 +214,7 @@ export class FileCardHostBridge {
   readonly #nowMono: () => number;
   #process: FileCardHostProcess | undefined;
   #ready = false;
-  /** Lines written before the host said ready (only the latest card matters). */
   #queue: { line: string; cardId?: string; deadlineMonoMs?: number }[] = [];
-  /** The latest proposal rows written before the host said ready, kept apart from the card's. */
   #queuedProposals: string | undefined;
 
   constructor({
@@ -304,7 +252,6 @@ export class FileCardHostBridge {
     });
   }
 
-  /** Moves a shown card to the box's new frame, with no entrance replayed; never starts the host for it. */
   reposition(cardId: string, anchorRect: FileCardRect, placement?: FileCardPlacement) {
     if (!this.#process) return;
     this.#send({
@@ -315,13 +262,11 @@ export class FileCardHostBridge {
     });
   }
 
-  /** Hides a card (`immediate`: no exit animation); never starts the host for it. */
   hide(cardId: string, { immediate = false }: { immediate?: boolean } = {}) {
     if (!this.#process) return;
     this.#send({ type: "hide", cardId, ...(immediate ? { immediate: true } : {}) });
   }
 
-  /** Shows (or replaces) lanes R and T's rows; starts the host when it is not running. */
   showProposals(proposals: Omit<ProactiveProposalsShow, "type">) {
     const line = `${JSON.stringify({ type: "showProposals", ...proposals } satisfies MainToFileCardHost)}\n`;
     const process = this.#ensure();
@@ -330,7 +275,6 @@ export class FileCardHostBridge {
     else this.#queuedProposals = line;
   }
 
-  /** Moves the rows with their window; never starts the host, and before it is ready the next show places them. */
   repositionProposals(anchorRect: FileCardRect, targetWindowNumber: number) {
     if (!this.#process || !this.#ready) return;
     this.#process.write(
@@ -338,7 +282,6 @@ export class FileCardHostBridge {
     );
   }
 
-  /** Takes the rows away (`immediate`: no exit animation); never starts the host for it. */
   hideProposals({ immediate = false }: { immediate?: boolean } = {}) {
     if (!this.#process) return;
     if (!this.#ready) {
@@ -350,7 +293,6 @@ export class FileCardHostBridge {
     );
   }
 
-  /** Asks the host to quit and forgets it. */
   quit() {
     const process = this.#process;
     if (!process) return;

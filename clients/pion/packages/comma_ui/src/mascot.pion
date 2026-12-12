@@ -15,7 +15,7 @@ import "view"
 
 ///|
 /// The mascot's expressions (CommaMascotExpression).
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum Mascot {
   Neutral
   Happy

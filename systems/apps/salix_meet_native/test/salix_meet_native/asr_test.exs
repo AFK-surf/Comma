@@ -150,21 +150,29 @@ defmodule SalixMeetNative.ASRTest do
     end)
   end
 
-  defp tone(seconds) do
-    for i <- 0..(round(seconds * 16_000) - 1), into: <<>> do
-      <<round(:math.sin(2 * :math.pi() * 440 * i / 16_000) * 8_000)::signed-little-16>>
-    end
-  end
+  defp tone(seconds), do: periodic_tone(440, 16_000, round(seconds * 16_000))
 
   defp silence(seconds), do: :binary.copy(<<0, 0>>, round(seconds * 16_000))
 
-  defp tone48(seconds) do
-    for i <- 0..(round(seconds * 48_000) - 1), into: <<>> do
-      <<round(:math.sin(2 * :math.pi() * 440 * i / 48_000) * 8_000)::signed-little-16>>
-    end
-  end
+  defp tone48(seconds), do: periodic_tone(440, 48_000, round(seconds * 48_000))
 
   defp silence48(seconds), do: :binary.copy(<<0, 0>>, round(seconds * 48_000))
+
+  defp periodic_tone(_freq, _rate, count) when count <= 0, do: <<>>
+
+  defp periodic_tone(freq, rate, count) do
+    period = div(rate, Integer.gcd(freq, rate))
+    cycle_samples = min(count, period)
+
+    cycle =
+      for i <- 0..(cycle_samples - 1), into: <<>> do
+        <<round(:math.sin(2 * :math.pi() * freq * i / rate) * 8_000)::signed-little-16>>
+      end
+
+    full = :binary.copy(cycle, div(count, cycle_samples))
+    tail_samples = rem(count, cycle_samples)
+    full <> binary_part(cycle, 0, tail_samples * 2)
+  end
 
   defp opus_packets(pcm) do
     format = %RawAudio{sample_format: :s16le, sample_rate: 48_000, channels: 1}

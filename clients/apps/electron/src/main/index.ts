@@ -6,6 +6,8 @@ import { installMiniAppDeviceChoosers } from "./mini-app-devices";
 import { applicationMenuProvider } from "./application-menu-provider";
 import { applicationMenuCommandEvent } from "@comma/native-bridge";
 import { OpenCommaShortcut } from "./open-comma-shortcut";
+import { loadScreenPointerAddon } from "../../native/macos/ScreenPointer";
+import { computeAnchoredBounds, type PointToAskWindow } from "./point-to-ask";
 import { sitePermissionMenuChangedEvent } from "@comma/native-bridge";
 import { SitePermissionMenuWindow } from "./site-permission-menu-window";
 import { createSitePermissionPlatform } from "./modules/browser-sidebar/site-permissions-platform";
@@ -35,13 +37,11 @@ import {
   session,
   shell,
   systemPreferences,
-  type MessageBoxOptions,
   type Rectangle,
 } from "electron";
 import log from "electron-log/main";
 import type { ConnectorConfig, SystemNotificationsStatus } from "@comma/native-bridge";
 import { baseLocale, messages, type CommaLocale } from "@comma/i18n";
-import { sessionPrincipalKind } from "@comma/session-contract";
 import {
   notchHostEvent,
   onboardingHandoffEvent,
@@ -170,6 +170,7 @@ import {
 } from "./status-tray";
 import { coreAppUpdates, velopackUpdateFeed } from "./updates";
 import {
+  createRendererWindowIdentityArguments,
   createMainWindowOptions,
   createOnboardingWindowOptions,
   createProactivePreviewWindowOptions,
@@ -201,8 +202,7 @@ import {
   parseBillingReturnUrl,
 } from "./billing-return";
 import { channelSettingsRoute, isChannelReturnUrl } from "./channel-return";
-import { parseLauncherLink, type LauncherLink } from "./launcher-link";
-import { RaycastConnector } from "./raycast-connect";
+import { launcherLinkRoute } from "./launcher-link";
 import { dispatchMiniAppRunLink, miniAppLinkRoute } from "./mini-app-link";
 import { taskLinkRoute } from "./task-link";
 
@@ -312,7 +312,7 @@ let pendingBillingReturn: BillingReturn | undefined;
 let pendingChannelReturn: string | undefined;
 let pendingMiniAppLink: string | undefined;
 let pendingTaskLink: string | undefined;
-let pendingLauncherLink: LauncherLink | undefined;
+let pendingLauncherLink: string | undefined;
 let quitAuthorizedAfterClose = false;
 // Under test, Main reports on stdout that its own quit sequence ran to its end.
 // The E2E harness takes that as a finished close and does not wait for
@@ -541,6 +541,7 @@ function installStatusTray() {
     onOpenTasks: () => requestOpenMainAppRoute("/tasks"),
     onOpenUsageSettings: () => requestOpenMainAppRoute(billingSettingsRouteFromMenuBar),
     onMenuOpened: () => appContext?.statusTrayUsageOpened(),
+    onPointToAsk: startPointToAsk,
     onQuickChat: () => appContext?.startQuickChat(),
     onRefreshUsage: () => appContext?.refreshStatusTrayUsage(),
     productName: releaseConfig.productName,
@@ -637,92 +638,13 @@ function requestOpenTaskLink(value: string) {
   return true;
 }
 
-// A link the Raycast extension opens (launcher-link.ts). It shows a window, hands Home words to put in its draft,
-// or asks the person to confirm a connection; it sends nothing and grants nothing on its own.
 function requestOpenLauncherLink(value: string) {
-  const link = parseLauncherLink(value, releaseConfig.urlScheme);
-  if (!link) return false;
-  if (mainWindowInteractionsEnabled) void openLauncherLink(link);
-  else pendingLauncherLink = link;
+  const route = launcherLinkRoute(value, releaseConfig.urlScheme);
+  if (!route) return false;
+  if (mainWindowInteractionsEnabled) requestOpenMainAppRoute(route);
+  else pendingLauncherLink = route;
   return true;
 }
-
-async function openLauncherLink(link: LauncherLink) {
-  if (link.kind === "route") {
-    requestOpenMainAppRoute(link.route);
-    return;
-  }
-  // The window opens first, so the confirmation is attached to it even when it was closed before the link came.
-  // While the first-launch onboarding holds the main window, the onboarding comes forward instead.
-  if (!mainWindowOnboardingHold.openRequested()) {
-    await openMainApp().catch((error: unknown) => {
-      log.error(`main window open failed: ${errorMessage(error)}`);
-    });
-  }
-  const outcome = await raycastConnector.connect(link.challenge);
-  log.info(`Raycast connection: ${outcome}`);
-}
-
-/** Main's own message box, attached to the main window while it is open. */
-function showMainMessageBox(options: MessageBoxOptions) {
-  const window = primaryWindow;
-  return window && !window.isDestroyed()
-    ? dialog.showMessageBox(window, options)
-    : dialog.showMessageBox(options);
-}
-
-const raycastConnector = new RaycastConnector({
-  account: () => {
-    const principal = appContext?.session.state().principal;
-    return principal && sessionPrincipalKind(principal) === "registered"
-      ? principal.email
-      : undefined;
-  },
-  confirm: async (account) => {
-    const locale = { locale: electronMainLocale };
-    const options = {
-      type: "question" as const,
-      title: messages.raycast_connect_title({}, locale),
-      message: messages.raycast_connect_message({}, locale),
-      detail: messages.raycast_connect_detail({ account }, locale),
-      buttons: [
-        messages.settings_profile_cancel({}, locale),
-        messages.raycast_connect_action({}, locale),
-      ],
-      defaultId: 0,
-      cancelId: 0,
-      noLink: true,
-    };
-    const result = await showMainMessageBox(options);
-    return result.response === 1;
-  },
-  signedOut: () => {
-    const locale = { locale: electronMainLocale };
-    void showMainMessageBox({
-      type: "info",
-      title: messages.raycast_connect_title({}, locale),
-      message: messages.raycast_connect_signed_out({}, locale),
-    });
-  },
-  pair: async (challenge) => {
-    const core = appContext?.coreHost;
-    if (!core) throw new Error("The Comma core is not running.");
-    return (await core.client().call("accountSessions.pairRaycast", { challenge })) as {
-      pairingId: string;
-      pairingSecret: string;
-      expiresAt: number;
-    };
-  },
-  open: (url) => shell.openExternal(url),
-  failed: (error) => {
-    // The cause is for the log only: the dialog says what to do next.
-    log.warn(`Raycast connection failed: ${errorMessage(error)}`);
-    void dialog.showMessageBox({
-      type: "warning",
-      message: messages.raycast_connect_failed({}, { locale: electronMainLocale }),
-    });
-  },
-});
 
 function requestOpenChannelSettings(value: string) {
   if (!isChannelReturnUrl(value, releaseConfig.urlScheme)) return false;
@@ -1408,9 +1330,135 @@ const openCommaShortcut = new OpenCommaShortcut(globalShortcut, requestOpenMainA
 const quickChatShortcut = new OpenCommaShortcut(globalShortcut, () => {
   appContext?.startQuickChat();
 });
+function startPointToAsk() {
+  if (closingMainServices || !appContext?.pointToAsk?.enabled) return;
+  appContext.pointToAsk.startPicking();
+}
+let pickerWindow: BrowserWindow | undefined;
+let cancelPicker: (() => void) | undefined;
+function ensurePickerWindow() {
+  if (pickerWindow) return pickerWindow;
+  const { surfaces, webContentsRegistry } = appContext!;
+  const display = screen.getDisplayNearestPoint(screen.getCursorScreenPoint());
+  const id = "point-to-ask";
+  const win = new BrowserWindow({
+    ...display.bounds,
+    type: "panel",
+    show: false,
+    frame: false,
+    transparent: true,
+    skipTaskbar: true,
+    resizable: false,
+    hasShadow: false,
+    enableLargerThanScreen: true,
+    webPreferences: {
+      preload: join(__dirname, "preload.js"),
+      sandbox: true,
+      contextIsolation: true,
+      nodeIntegration: false,
+      additionalArguments: createRendererWindowIdentityArguments({
+        windowId: id,
+        windowRole: id,
+      }),
+    },
+  });
+  win.setAlwaysOnTop(true, "floating");
+  win.setVisibleOnAllWorkspaces(true, {
+    skipTransformProcessType: true,
+    visibleOnFullScreen: true,
+  });
+  pickerWindow = win;
+  const lock = () => cancelPicker?.();
+  powerMonitor.on("lock-screen", lock);
+  const dispose = () => {
+    if (pickerWindow !== win) return;
+    powerMonitor.removeListener("lock-screen", lock);
+    pickerWindow = undefined;
+    cancelPicker?.();
+    if (!win.isDestroyed()) win.destroy();
+  };
+  win.once("closed", dispose);
+  win.webContents.once("render-process-gone", dispose);
+  win.once("unresponsive", dispose);
+  win.webContents.on("before-input-event", (_, key) => {
+    if (key.key === "Escape") cancelPicker?.();
+  });
+  void configureManagedWindow({
+    browserWindow: win,
+    id,
+    role: id,
+    route: "/" + id,
+    showOnReady: false,
+    surfaces,
+    webContentsRegistry,
+    failureLabel: id,
+    logger: log,
+    loadUrl: withHashRoute(e2eHooks.rendererUrl ?? appRendererUrl(), "/" + id),
+    installWindowSecurity: () =>
+      installWindowSecurity({
+        handleAppLink: handleMiniAppRunUrl,
+        allowedNavigationOrigins: allowedRendererOrigins(forgeRendererURL()),
+        logger: log,
+        webContents: win.webContents,
+      }),
+  }).catch(dispose);
+  return win;
+}
+
+function openPointToAskWindow(cancel: () => void): PointToAskWindow {
+  const win = ensurePickerWindow();
+  const display = screen.getDisplayNearestPoint(screen.getCursorScreenPoint());
+  cancelPicker = cancel;
+  win.setBounds(display.bounds);
+  win.setIgnoreMouseEvents(false);
+  const origin = win.getBounds();
+  const stop = mainClock.setTimer(15000, cancel);
+  let escape = false;
+  const releaseEscape = () => {
+    if (escape) globalShortcut.unregister("Escape");
+    escape = false;
+  };
+  return {
+    originX: origin.x,
+    originY: origin.y,
+    anchor(target) {
+      // Reserve space for four lines plus the same shadow as the expanded panel.
+      const yOffset = target.y - origin.y < 40 ? 0 : 38;
+      const region = { ...target, y: target.y - yOffset, h: target.h + 38 };
+      const { x, y } = computeAnchoredBounds(region, display.workArea, 64 + 98 + 128);
+      return { x: x - origin.x, y: y - origin.y };
+    },
+    show() {
+      win.showInactive();
+      // An inactive selection panel receives no key events until the first click.
+      escape = globalShortcut.register("Escape", cancel);
+      if (!escape) win.focus();
+    },
+    setInteractive(value) {
+      stop();
+      if (escape) win.focus();
+      releaseEscape();
+      win.setIgnoreMouseEvents(!value, { forward: true });
+    },
+    paint(height, target) {
+      stop();
+      if (target)
+        win.setBounds(computeAnchoredBounds(target, display.workArea, height));
+      if (!win.isVisible()) win.show();
+    },
+    close() {
+      cancelPicker = undefined;
+      releaseEscape();
+      stop();
+      if (!win.isDestroyed()) win.hide();
+    },
+  };
+}
+const pointToAskShortcut = new OpenCommaShortcut(globalShortcut, startPointToAsk);
 app.on("will-quit", () => {
   openCommaShortcut.dispose();
   quickChatShortcut.dispose();
+  pointToAskShortcut.dispose();
   statusMenu.dispose();
 });
 // Quitting needs no cleanup: the daemon restores sleep when this process's
@@ -1482,6 +1530,33 @@ async function createElectronMainContext() {
     },
     decorateAppPreferencesProvider: (provider) =>
       decorateElectronE2eAppPreferencesProvider(e2eHooks, provider),
+    pointToAsk:
+      process.platform === "darwin" && process.env.NODE_ENV !== "test"
+        ? {
+            shortcut: pointToAskShortcut,
+            prewarm: () => {
+              if (appContext?.pointToAsk?.enabled && !closingMainServices)
+                ensurePickerWindow();
+            },
+            destroyWindow: () => pickerWindow?.destroy(),
+            pointer: () =>
+              loadScreenPointerAddon(
+                join(
+                  app.isPackaged
+                    ? process.resourcesPath
+                    : join(app.getAppPath(), "dist"),
+                  "native/macos/comma-screen-pointer.node"
+                )
+              ),
+            openWindow: openPointToAskWindow,
+            openMain: (workspace) =>
+              workspace
+                ? requestOpenMainAppRoute(
+                    "/?workspace=" + encodeURIComponent(workspace)
+                  )
+                : requestOpenMainApp(),
+          }
+        : undefined,
     onMeetingRecorderStateChanged: (state) => {
       meetingRecorderState = state;
       if (appContext && !closingMainServices)
@@ -1940,6 +2015,12 @@ async function createElectronMainContext() {
                 ),
             createThumbnail: (path: string, size: { width: number; height: number }) =>
               nativeImage.createThumbnailFromPath(path, size),
+            pickDocFolder: async () => {
+              const result = await dialog.showOpenDialog({
+                properties: ["openDirectory"],
+              });
+              return result.canceled ? null : (result.filePaths[0] ?? null);
+            },
             chooseApp: async () => {
               const result = await dialog.showOpenDialog({
                 defaultPath: "/Applications",
@@ -2273,10 +2354,8 @@ async function startMainServices(kept?: NonNullable<typeof primaryWindowLaunch>)
     await openMainAppRoute(pendingTaskLink);
     pendingTaskLink = undefined;
   } else if (pendingLauncherLink) {
-    const link = pendingLauncherLink;
+    await openMainAppRoute(pendingLauncherLink);
     pendingLauncherLink = undefined;
-    if (link.kind === "route") await openMainAppRoute(link.route);
-    else void openLauncherLink(link);
   } else {
     if (await onboardingPendingAtLaunch(appContext)) {
       log.info("first launch: the main window waits for the onboarding");
@@ -2311,7 +2390,7 @@ function registerBillingReturnProtocol() {
   for (const value of process.argv) {
     pendingMiniAppLink ??= miniAppLinkRoute(value, releaseConfig.urlScheme);
     pendingTaskLink ??= taskLinkRoute(value, releaseConfig.urlScheme);
-    pendingLauncherLink ??= parseLauncherLink(value, releaseConfig.urlScheme);
+    pendingLauncherLink ??= launcherLinkRoute(value, releaseConfig.urlScheme);
   }
 
   app.on("open-url", (event, value) => {
@@ -2464,6 +2543,7 @@ async function stopMainServices({
     throw error;
   }
   resetStatusTrayInteractions();
+  pickerWindow?.destroy();
   mainWindowOnboardingHold.cancel();
   meetingRecorderWindow?.close();
   meetingRecorderWindow = undefined;

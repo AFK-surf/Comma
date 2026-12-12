@@ -248,7 +248,6 @@ defmodule SalixIM.ProviderTest do
           fn ->
             %{
               telegram_updates: [],
-              telegram_delays: %{},
               wechat_body: %{"ret" => 0, "msgs" => []},
               wechat_cdn_status: 200,
               feishu_reply_response:
@@ -285,46 +284,6 @@ defmodule SalixIM.ProviderTest do
 
     def telegram_updates(updates),
       do: Agent.update(__MODULE__, &%{&1 | telegram_updates: updates})
-
-    def telegram_delay(token, ms),
-      do: Agent.update(__MODULE__, &put_in(&1.telegram_delays[to_string(token)], ms))
-
-    # Holds `token`'s reply until a request from `other` arrives after this
-    # call; requests from earlier passes do not count.
-    def telegram_hold_until_seen(token, other),
-      do:
-        Agent.update(
-          __MODULE__,
-          &put_in(
-            &1.telegram_delays[to_string(token)],
-            {:until_seen, to_string(other), length(&1.requests)}
-          )
-        )
-
-    defp await_telegram_request(token, since) do
-      # The handler waits, not the Agent that runs the update function.
-      waiter = SystemsRuntime.Proc.self()
-
-      seen? =
-        Agent.get_and_update(__MODULE__, fn state ->
-          # Requests are newest first; only those after `since` count.
-          newer = Enum.take(state.requests, length(state.requests) - since)
-
-          if Enum.any?(newer, &(&1[:kind] == :telegram and &1[:token] == token)),
-            do: {true, state},
-            else:
-              {false,
-               Map.update(state, :request_waiters, [{token, waiter}], &[{token, waiter} | &1])}
-        end)
-
-      # No real-time fallback: a poll that serializes connects never sends
-      # the other request, and the test fails on its ExUnit timeout.
-      unless seen? do
-        SystemsRuntime.Proc.receive do
-          {__MODULE__, :request_seen} -> :ok
-        end
-      end
-    end
 
     def wechat_body(body),
       do: Agent.update(__MODULE__, &%{&1 | wechat_body: body})
@@ -374,13 +333,6 @@ defmodule SalixIM.ProviderTest do
 
     def feishu_resource_response(status, headers, body) when is_list(headers),
       do: Agent.update(__MODULE__, &%{&1 | feishu_resource: {status, headers, body}})
-
-    def feishu_resource_disconnect(headers, first_chunk) when is_list(headers),
-      do:
-        Agent.update(
-          __MODULE__,
-          &%{&1 | feishu_resource: {:disconnect, headers, first_chunk}}
-        )
 
     def feishu_reply_responder(fun) when is_function(fun, 1),
       do: Agent.update(__MODULE__, &%{&1 | feishu_reply_responder: fun})
@@ -447,20 +399,6 @@ defmodule SalixIM.ProviderTest do
             params: conn.query_params,
             auth: conn |> get_req_header("authorization") |> List.first()
           })
-
-          case Agent.get(__MODULE__, &Map.get(&1.telegram_delays, token, 0)) do
-            # Answer only once another connect's request is in flight: a poll
-            # that serialized connects would never send that request.
-            {:until_seen, other, since} ->
-              await_telegram_request(other, since)
-              record(%{kind: :telegram_answered, token: token})
-
-            delay when delay > 0 ->
-              SystemsRuntime.Proc.sleep(delay)
-
-            _ ->
-              :ok
-          end
 
           body = %{"ok" => true, "result" => Agent.get(__MODULE__, & &1.telegram_updates)}
           json(conn, 200, body)
@@ -805,28 +743,14 @@ defmodule SalixIM.ProviderTest do
 
             json(conn, 401, %{"code" => code, "msg" => "tenant access token expired"})
           else
-            case Agent.get(__MODULE__, & &1.feishu_resource) do
-              {:disconnect, headers, first_chunk} ->
-                conn =
-                  Enum.reduce(headers, conn, fn {name, value}, conn ->
-                    put_resp_header(conn, name, value)
-                  end)
+            {status, headers, body} = Agent.get(__MODULE__, & &1.feishu_resource)
 
-                {:ok, conn} = conn |> send_chunked(200) |> chunk(first_chunk)
+            conn =
+              Enum.reduce(headers, conn, fn {name, value}, conn ->
+                put_resp_header(conn, name, value)
+              end)
 
-                raise Plug.Conn.WrapperError,
-                  conn: conn,
-                  kind: :error,
-                  reason: :injected_disconnect
-
-              {status, headers, body} ->
-                conn =
-                  Enum.reduce(headers, conn, fn {name, value}, conn ->
-                    put_resp_header(conn, name, value)
-                  end)
-
-                send_resp(conn, status, body)
-            end
+            send_resp(conn, status, body)
           end
 
         {"PUT", ["open-apis", "im", "v1", "messages", message_id]} ->
@@ -1060,19 +984,7 @@ defmodule SalixIM.ProviderTest do
     end
 
     defp record(req) do
-      waiters =
-        Agent.get_and_update(__MODULE__, fn s ->
-          {ready, waiting} =
-            Enum.split_with(Map.get(s, :request_waiters, []), fn {token, _pid} ->
-              req[:kind] == :telegram and req[:token] == token
-            end)
-
-          {ready, %{s | requests: [req | s.requests]} |> Map.put(:request_waiters, waiting)}
-        end)
-
-      Enum.each(waiters, fn {_token, pid} ->
-        SystemsRuntime.Proc.send(pid, {__MODULE__, :request_seen})
-      end)
+      Agent.update(__MODULE__, fn s -> %{s | requests: [req | s.requests]} end)
     end
 
     defp read_full_body(conn, chunks \\ []) do
@@ -2957,7 +2869,7 @@ defmodule SalixIM.ProviderTest do
              })
 
     start_supervised!(MockProviderRuntime)
-    base_url = BanditServer.serve_shared!(MockProviderRuntime)
+    base_url = BanditServer.serve_shared_plug!(MockProviderRuntime)
     prev = SystemsRuntime.get_env(:salix_im, :feishu_api_base_url)
     SystemsRuntime.put_env(:salix_im, :feishu_api_base_url, "#{base_url}/open-apis")
     on_exit(fn -> restore(:salix_im, :feishu_api_base_url, prev) end)
@@ -7681,7 +7593,7 @@ defmodule SalixIM.ProviderTest do
     setup %{tenant: tenant, group_id: group_id} do
       SalixIM.Provider.Feishu.API.reset_token_cache()
       start_supervised!(MockProviderRuntime)
-      base_url = BanditServer.serve_shared!(MockProviderRuntime)
+      base_url = BanditServer.serve_shared_plug!(MockProviderRuntime)
       prev = SystemsRuntime.get_env(:salix_im, :telegram_api_base_url)
       SystemsRuntime.put_env(:salix_im, :telegram_api_base_url, "#{base_url}")
       on_exit(fn -> restore(:salix_im, :telegram_api_base_url, prev) end)
@@ -7850,7 +7762,7 @@ defmodule SalixIM.ProviderTest do
     setup %{tenant: tenant, group_id: group_id} do
       SalixIM.Provider.Feishu.API.reset_token_cache()
       start_supervised!(MockProviderRuntime)
-      base_url = BanditServer.serve_shared!(MockProviderRuntime)
+      base_url = BanditServer.serve_shared_plug!(MockProviderRuntime)
       prev = SystemsRuntime.get_env(:salix_im, :telegram_api_base_url)
       SystemsRuntime.put_env(:salix_im, :telegram_api_base_url, "#{base_url}")
       on_exit(fn -> restore(:salix_im, :telegram_api_base_url, prev) end)
@@ -7974,7 +7886,7 @@ defmodule SalixIM.ProviderTest do
   describe "call_api/4 feishu media" do
     setup %{tenant: tenant, group_id: group_id} do
       start_supervised!(MockProviderRuntime)
-      base_url = BanditServer.serve_shared!(MockProviderRuntime)
+      base_url = BanditServer.serve_shared_plug!(MockProviderRuntime)
       prev = SystemsRuntime.get_env(:salix_im, :feishu_api_base_url)
 
       SystemsRuntime.put_env(
@@ -9051,7 +8963,7 @@ defmodule SalixIM.ProviderTest do
       }
 
       assert {:error,
-              "im_api.internal.send_message accepts only conversation_id, content, request_id, delivery_filter, mentions, reply_to_message_id, source_message_id"} =
+              "im_api.internal.send_message accepts only conversation_id, content, request_id, delivery_filter, mentions, reply_to_message_id, source_message_id, task_message_text"} =
                call(
                  activation_worker["agent_id"],
                  "internal",
@@ -9392,23 +9304,149 @@ defmodule SalixIM.ProviderTest do
 
       assert missing_ref_error =~ "meeting activation is not authorized"
 
-      ordinary_sources =
-        for index <- 1..64 do
+      enqueue_ordinary = fn index ->
+        source_id = "ordinary-router-input-#{index}"
+
+        assert {:ok, :queued} =
+                 SalixIM.ProviderConnects.enqueue_group_router_im_provider_message(
+                   group_id,
+                   "ordinary #{index}",
+                   Map.merge(target, %{
+                     "provider" => "feishu",
+                     "connect_id" => connect_id
+                   }),
+                   source_id
+                 )
+
+        source_id
+      end
+
+      # Keep the first and 64th ordinary router inputs on the full enqueue path and bulk-seed
+      # the 62 interior rows into the router conversation so all 64 ordinary sources exist in PG
+      # while testing the 65-source budget rejection.
+      first_ordinary_source = enqueue_ordinary.(1)
+
+      assert {:ok, %{"conversation_id" => router_cid}} =
+               SalixIM.RouterConversationProjection.get_group_router_conversation(group_id)
+
+      %{rows: [[raw_ordinary_payload]]} =
+        Repo.query!(
+          "SELECT payload FROM salix_conversation_messages WHERE group_id = $1 AND conversation_id = $2 ORDER BY seq DESC LIMIT 1",
+          [group_id, router_cid]
+        )
+
+      ordinary_template = :erlang.binary_to_term(raw_ordinary_payload, [:safe])
+      assert ordinary_template["source_message_id"] == first_ordinary_source
+      router_scope = SalixIM.ConversationPGStore.new(group_id, router_cid)
+
+      interior_ordinary_facts =
+        for index <- 2..63 do
           source_id = "ordinary-router-input-#{index}"
+          message_id = Ids.new_message_id()
 
-          assert {:ok, :queued} =
-                   SalixIM.ProviderConnects.enqueue_group_router_im_provider_message(
-                     group_id,
-                     "ordinary #{index}",
-                     Map.merge(target, %{
-                       "provider" => "feishu",
-                       "connect_id" => connect_id
-                     }),
-                     source_id
-                   )
+          updated_content =
+            case ordinary_template["content"] do
+              blocks when is_list(blocks) ->
+                Enum.map(blocks, fn
+                  %{"type" => "text", "text" => text} = block when is_binary(text) ->
+                    Map.put(
+                      block,
+                      "text",
+                      String.replace(text, "ordinary 1", "ordinary #{index}")
+                    )
 
-          source_id
+                  block ->
+                    block
+                end)
+
+              other ->
+                other
+            end
+
+          updated_agent_input =
+            case ordinary_template["agent_input"] do
+              %{} = input ->
+                input
+                |> Map.update(:content, nil, fn
+                  text when is_binary(text) ->
+                    String.replace(text, "ordinary 1", "ordinary #{index}")
+
+                  other ->
+                    other
+                end)
+                |> Map.update(:trusted_origin, nil, fn
+                  %{} = origin -> Map.put(origin, "source_message_id", source_id)
+                  other -> other
+                end)
+                |> Enum.reject(fn {_k, v} -> is_nil(v) end)
+                |> Map.new()
+
+              other ->
+                other
+            end
+
+          updated_idempotency_key =
+            case ordinary_template["idempotency_key"] do
+              key when is_binary(key) ->
+                String.replace(key, first_ordinary_source, source_id)
+
+              other ->
+                other
+            end
+
+          updated_request_identity =
+            case ordinary_template["request_identity"] do
+              identity when is_binary(identity) ->
+                String.replace(identity, first_ordinary_source, source_id)
+
+              other ->
+                other
+            end
+
+          record =
+            ordinary_template
+            |> Map.put("message_id", message_id)
+            |> Map.put("seq", ordinary_template["seq"] + (index - 1))
+            |> Map.put("source_message_id", source_id)
+            |> Map.put("content", updated_content)
+            |> Map.put("agent_input", updated_agent_input)
+            |> Map.put("idempotency_key", updated_idempotency_key)
+            |> Map.put("request_identity", updated_request_identity)
+
+          record =
+            Map.put(
+              record,
+              "request_fingerprint",
+              SalixIM.ConversationMessage.request_fingerprint(record)
+            )
+
+          %{record: record, revision: 1, tombstone: false, archive_first_seq: nil}
         end
+
+      :ok = SalixIM.ConversationPGStore.import_messages!(router_scope, interior_ordinary_facts)
+
+      Repo.query!(
+        "UPDATE salix_conversations SET message_tail_seq = $3, revision = revision + 1 WHERE group_id = $1 AND conversation_id = $2",
+        [group_id, router_cid, ordinary_template["seq"] + 62]
+      )
+
+      last_ordinary_source = enqueue_ordinary.(64)
+
+      %{rows: [[raw_last_ordinary_payload]]} =
+        Repo.query!(
+          "SELECT payload FROM salix_conversation_messages WHERE group_id = $1 AND conversation_id = $2 ORDER BY seq DESC LIMIT 1",
+          [group_id, router_cid]
+        )
+
+      last_ordinary = :erlang.binary_to_term(raw_last_ordinary_payload, [:safe])
+      assert last_ordinary["source_message_id"] == last_ordinary_source
+
+      assert last_ordinary["thread_root_message_id"] ==
+               ordinary_template["thread_root_message_id"]
+
+      ordinary_sources =
+        [first_ordinary_source] ++
+          Enum.map(2..63, &"ordinary-router-input-#{&1}") ++ [last_ordinary_source]
 
       overflow_sources =
         ordinary_sources ++
@@ -9711,7 +9749,7 @@ defmodule SalixIM.ProviderTest do
         })
 
       assert {:error,
-              "im_api.internal.send_message accepts only conversation_id, content, request_id, delivery_filter, mentions, reply_to_message_id, source_message_id"} =
+              "im_api.internal.send_message accepts only conversation_id, content, request_id, delivery_filter, mentions, reply_to_message_id, source_message_id, task_message_text"} =
                call(agent_id, "internal", "internal.send_message", "internal", %{
                  "conversation_id" => protected_conversation["conversation_id"],
                  "request_id" => "ordinary-clear-protected-refs",
@@ -13242,19 +13280,40 @@ defmodule SalixIM.ProviderTest do
 
       worker_id = worker["agent_id"]
 
-      home_id = seed_group_conversation(group_id, router_id, %{})["conversation_id"]
+      home_participants =
+        for user_id <- ["current", "other"] do
+          %{
+            "actor_type" => "user",
+            "user_id" => user_id,
+            "state" => "active",
+            "notification_filter" => %{"messages" => "all", "statuses" => "none"}
+          }
+        end
+
+      router_participant = %{
+        "actor_type" => "agent",
+        "agent_id" => router_id,
+        "role_label" => "agent",
+        "state" => "active",
+        "notification_filter" => %{"messages" => "all", "statuses" => "none"}
+      }
+
+      home_id =
+        seed_group_conversation(group_id, router_id, %{
+          "participants" => [router_participant | home_participants]
+        })["conversation_id"]
 
       {:ok, %{"participants" => home_participants}} =
         Conversations.list_group_conversation_participants(group_id, home_id, limit: 20)
 
-      home_router_ptp =
-        Enum.find(home_participants, &(&1["agent_id"] == router_id))["participant_id"]
+      home_router = Enum.find(home_participants, &(&1["agent_id"] == router_id))
+      home_router_ptp = home_router["participant_id"]
 
-      append_home_user = fn text ->
+      append_home_message = fn user_id, text ->
         {:ok, %{"message_id" => msg_id}} =
           SalixIM.ConversationServer.append_group_conversation_message(group_id, home_id, %{
             "actor_type" => "user",
-            "user_id" => "current",
+            "user_id" => user_id,
             "content" => text,
             "delivery_filter" => %{"participant_ids" => []}
           })
@@ -13263,8 +13322,9 @@ defmodule SalixIM.ProviderTest do
         msg
       end
 
+      append_home_user = fn text -> append_home_message.("current", text) end
       home_origin = append_home_user.("Generate two light-mode screenshots.")
-      home_other = append_home_user.("Does the private extension need review?")
+      home_other = append_home_message.("other", "Does the private extension need review?")
 
       task_participants = [
         %{
@@ -13617,6 +13677,212 @@ defmodule SalixIM.ProviderTest do
         )
 
       assert explicit["reply_to_message_id"] == home_other["message_id"]
+
+      worker_ptp =
+        Enum.find(seeded_participants, &(&1["role_label"] == "worker"))["participant_id"]
+
+      {:ok, worker_source} =
+        SalixIM.ConversationSourceIdentity.encode(task_id, handed_in["message_id"], worker_ptp)
+
+      body =
+        "The report includes the revised figures and next steps. "
+        |> String.duplicate(48)
+        |> String.trim_trailing()
+
+      assert {:ok, %{"message_id" => draft_id}} =
+               call(
+                 worker_id,
+                 "internal",
+                 "internal.send_message",
+                 "internal",
+                 %{
+                   "conversation_id" => task_id,
+                   "content" => [%{"type" => "text", "text" => body <> "\n"}]
+                 },
+                 %{"tool_context" => %{"source_message_ids" => [worker_source]}}
+               )
+
+      note =
+        append_worker_msg.(%{
+          "content" => "Internal note.",
+          "metadata" => %{"answered_through_seq" => 0}
+        })
+
+      assert {:ok, draft} =
+               Conversations.get_group_conversation_message(group_id, task_id, draft_id)
+
+      session_id = Ids.new_session_id()
+      assert {:ok, task} = Conversations.get_group_conversation(group_id, task_id)
+
+      delegator = Enum.find(seeded_participants, &(&1["participant_id"] == delegator_ptp))
+      assert {:ok, home} = Conversations.get_group_conversation(group_id, home_id)
+
+      agent_input = fn conversation, message, receiver, input_id ->
+        receiver = Map.put(receiver, "payload", %{"session_id" => session_id})
+
+        record =
+          conversation
+          |> SalixIM.ConversationMessage.delivery_record(message, receiver, message["created_at"])
+          |> Map.put("participant_agent_id", router_id)
+
+        assert {:ok, ^router_id, payload, opts} =
+                 SalixIM.ConversationDelivery.materialize_agent(record)
+
+        %{
+          id: input_id,
+          role: payload.role,
+          content: payload.content,
+          source_message_id: opts[:source_message_id],
+          trusted_origin: payload.trusted_origin
+        }
+      end
+
+      new_question = append_home_user.("Can you also prepare a dark-mode version?")
+      other_question = append_home_message.("other", "When will the extension be ready?")
+
+      acked_input = agent_input.(home, home_followup, home_router, 1)
+      draft_input = agent_input.(task, draft, delegator, 2)
+      note_input = agent_input.(task, note, delegator, 3)
+      new_question_input = agent_input.(home, new_question, home_router, 4)
+      other_input = agent_input.(home, other_question, home_router, 5)
+      mixed_inputs = [draft_input, note_input, new_question_input, other_input]
+
+      previous_provider = SystemsRuntime.get_env(:salix_agent, :im_provider_mod)
+      SystemsRuntime.put_env(:salix_agent, :im_provider_mod, SalixIM.Provider)
+      on_exit(fn -> restore(:salix_agent, :im_provider_mod, previous_provider) end)
+
+      runtime =
+        router_id
+        |> internal_send_context(group_id, "deliver-task-text")
+        |> Map.merge(%{
+          session_id: session_id,
+          tenant_id: tenant,
+          llm_tool_envelope: true
+        })
+        |> SalixAgent.TestSupport.with_plugin_projection()
+
+      disclosure = SalixAgent.ToolDisclosure.materialize("router", :internal, runtime)
+
+      reply_params = %{
+        "connect_id" => "internal",
+        "conversation_id" => home_id,
+        "content" => [],
+        "task_message_text" => %{"message_id" => draft_id, "insert_at" => 0},
+        "request_id" => "deliver-report"
+      }
+
+      send_draft = fn params, inputs, compacted_through ->
+        snapshot =
+          SalixAgent.InternalSession.open(%{
+            messages: [acked_input | inputs],
+            last_ack_message_id: acked_input.id,
+            compacted_through: compacted_through
+          })
+
+        sources = Enum.map(inputs, & &1.source_message_id)
+
+        ctx =
+          Map.merge(runtime, %{
+            tool_disclosure: disclosure,
+            source_message_ids: sources,
+            trusted_origins:
+              SalixAgent.InternalSession.current_turn_trusted_origins(snapshot, sources)
+          })
+
+        envelope = %{
+          id: params["request_id"],
+          name: "call",
+          args: %{"tool" => "im_api.internal.send_message", "params" => params}
+        }
+
+        case SalixAgent.SessionToolDispatch.execute_with_async_window([envelope], ctx, snapshot) do
+          {[result], []} ->
+            result
+
+          {[_running], [pending]} ->
+            assert {:ok, result} =
+                     SalixAgent.DependencyJob.yield(
+                       pending.dependency_job,
+                       ExUnit.configuration()[:assert_receive_timeout]
+                     )
+
+            result
+        end
+      end
+
+      delivered_result = send_draft.(reply_params, mixed_inputs, 0)
+
+      refute delivered_result.error
+
+      assert %{"message_id" => delivered_id, "inserted" => true} =
+               Jason.decode!(delivered_result.content)
+
+      assert {:ok, delivered} =
+               Conversations.get_group_conversation_message(group_id, home_id, delivered_id)
+
+      assert delivered["reply_to_message_id"] == home_followup["message_id"]
+
+      assert delivered["content"] == [%{"type" => "text", "text" => body}]
+
+      retry = send_draft.(reply_params, mixed_inputs, 0)
+      refute retry.error
+
+      assert %{"message_id" => ^delivered_id, "inserted" => false} =
+               Jason.decode!(retry.content)
+
+      single_user_result =
+        send_draft.(
+          %{reply_params | "request_id" => "deliver-report-with-followup"},
+          [draft_input, note_input, new_question_input],
+          0
+        )
+
+      refute single_user_result.error
+
+      assert %{"message_id" => single_user_message_id, "inserted" => true} =
+               Jason.decode!(single_user_result.content)
+
+      assert {:ok, single_user_message} =
+               Conversations.get_group_conversation_message(
+                 group_id,
+                 home_id,
+                 single_user_message_id
+               )
+
+      assert single_user_message["reply_to_message_id"] == home_followup["message_id"]
+      assert single_user_message["content"] == [%{"type" => "text", "text" => body}]
+
+      reject = fn params, inputs, compacted_through ->
+        result = send_draft.(params, inputs, compacted_through)
+        assert result.error
+        assert result.content =~ "Use task_message_text only for a complete Worker message"
+      end
+
+      reject.(%{reply_params | "request_id" => "unseen-report"}, [note_input], 0)
+
+      reject.(
+        %{reply_params | "request_id" => "compacted-report"},
+        [draft_input, note_input],
+        draft_input.id
+      )
+
+      shortened = %{draft_input | content: String.slice(body, 0, 60)}
+      reject.(%{reply_params | "request_id" => "partial-report"}, [shortened], 0)
+
+      unrelated_home = seed_group_conversation(group_id, router_id, %{})["conversation_id"]
+
+      reject.(
+        %{reply_params | "conversation_id" => unrelated_home, "request_id" => "wrong-chat"},
+        [draft_input],
+        0
+      )
+
+      wrong_parent =
+        reply_params
+        |> Map.put("request_id", "wrong-parent")
+        |> Map.put("reply_to_message_id", home_other["message_id"])
+
+      reject.(wrong_parent, [draft_input], 0)
     end
 
     @tag :message_replies
@@ -13970,7 +14236,53 @@ defmodule SalixIM.ProviderTest do
 
       assert {:ok, %{"message_id" => root_id}} = send_message.(nil, "old-root")
       assert {:ok, %{"message_id" => parent_id}} = send_message.(root_id, "old-parent")
-      for n <- 1..36, do: assert({:ok, _} = send_message.(parent_id, "old-child-#{n}"))
+
+      assert {:ok, %{"message_id" => first_child_id, "seq" => first_child_seq}} =
+               send_message.(parent_id, "old-child-1")
+
+      %{rows: [[raw_child_payload]]} =
+        Repo.query!(
+          "SELECT payload FROM salix_conversation_messages WHERE group_id = $1 AND conversation_id = $2 AND message_id = $3",
+          [group_id, cid, first_child_id]
+        )
+
+      child_template = :erlang.binary_to_term(raw_child_payload, [:safe])
+      backfill_scope = SalixIM.ConversationPGStore.new(group_id, cid)
+
+      interior_children =
+        for n <- 2..35 do
+          key = "old-child-#{n}"
+          message_id = Ids.new_message_id()
+
+          record =
+            child_template
+            |> Map.put("message_id", message_id)
+            |> Map.put("seq", first_child_seq + (n - 1))
+            |> Map.put("content", [%{"type" => "text", "text" => key}])
+            |> Map.put("idempotency_key", key)
+            |> Map.put(
+              "request_identity",
+              SalixIM.ConversationMessage.request_identity(%{"idempotency_key" => key})
+            )
+
+          record =
+            Map.put(
+              record,
+              "request_fingerprint",
+              SalixIM.ConversationMessage.request_fingerprint(record)
+            )
+
+          %{record: record, revision: 1, tombstone: false, archive_first_seq: nil}
+        end
+
+      :ok = SalixIM.ConversationPGStore.import_messages!(backfill_scope, interior_children)
+
+      Repo.query!(
+        "UPDATE salix_conversations SET message_tail_seq = $3, revision = revision + 1 WHERE group_id = $1 AND conversation_id = $2",
+        [group_id, cid, first_child_seq + 34]
+      )
+
+      assert {:ok, %{"seq" => 38}} = send_message.(parent_id, "old-child-36")
       {:ok, before} = Conversations.list_group_conversation_messages(group_id, cid, limit: 100)
       legacy = Enum.map(before, &Map.delete(&1, "thread_root_message_id"))
       SalixIM.TestSupport.Fleet.stop_all!()
@@ -15055,7 +15367,7 @@ defmodule SalixIM.ProviderTest do
     test "sends adapted Markdown through the selected WeChat connect and stored context",
          %{tenant: tenant, group_id: group_id, agent_id: agent_id} do
       start_supervised!(MockProviderRuntime)
-      base_url = BanditServer.serve_shared!(MockProviderRuntime)
+      base_url = BanditServer.serve_shared_plug!(MockProviderRuntime)
 
       seed_connect(group_id, "wx1", "wechat", %{
         "tenant_id" => tenant,
@@ -15110,7 +15422,7 @@ defmodule SalixIM.ProviderTest do
     test "reply media only reads agent VFS paths and sends through ClawBot media upload",
          %{tenant: tenant, group_id: group_id, agent_id: agent_id} do
       start_supervised!(MockProviderRuntime)
-      base_url = BanditServer.serve_shared!(MockProviderRuntime)
+      base_url = BanditServer.serve_shared_plug!(MockProviderRuntime)
 
       seed_connect(group_id, "wx-media", "wechat", %{
         "tenant_id" => tenant,
@@ -15975,7 +16287,7 @@ defmodule SalixIM.ProviderTest do
     end)
 
     start_supervised!(MockProviderRuntime)
-    base_url = BanditServer.serve_shared!(MockProviderRuntime)
+    base_url = BanditServer.serve_shared_plug!(MockProviderRuntime)
     SystemsRuntime.put_env(:salix_im, :feishu_api_base_url, "#{base_url}/open-apis")
 
     {:ok, worker} =
@@ -19113,7 +19425,7 @@ defmodule SalixIM.ProviderTest do
     SalixAgent.LLM.Mock.script([{:final, "ack"}])
 
     start_supervised!(MockProviderRuntime)
-    base_url = BanditServer.serve_shared!(MockProviderRuntime)
+    base_url = BanditServer.serve_shared_plug!(MockProviderRuntime)
     previous_base = SystemsRuntime.get_env(:salix_im, :feishu_api_base_url)
     SystemsRuntime.put_env(:salix_im, :feishu_api_base_url, "#{base_url}/open-apis")
     on_exit(fn -> restore(:salix_im, :feishu_api_base_url, previous_base) end)
@@ -19254,7 +19566,7 @@ defmodule SalixIM.ProviderTest do
 
     start_supervised!(MockProviderRuntime)
     enable_lark_suite_progress_card()
-    base_url = BanditServer.serve_shared!(MockProviderRuntime)
+    base_url = BanditServer.serve_shared_plug!(MockProviderRuntime)
     previous_base = SystemsRuntime.get_env(:salix_im, :feishu_api_base_url)
     SystemsRuntime.put_env(:salix_im, :feishu_api_base_url, "#{base_url}/open-apis")
     on_exit(fn -> restore(:salix_im, :feishu_api_base_url, previous_base) end)
@@ -19353,7 +19665,7 @@ defmodule SalixIM.ProviderTest do
     SalixAgent.LLM.Mock.script([{:final, "ack"}])
 
     start_supervised!(MockProviderRuntime)
-    base_url = BanditServer.serve_shared!(MockProviderRuntime)
+    base_url = BanditServer.serve_shared_plug!(MockProviderRuntime)
     previous_base = SystemsRuntime.get_env(:salix_im, :feishu_api_base_url)
     SystemsRuntime.put_env(:salix_im, :feishu_api_base_url, "#{base_url}/open-apis")
     on_exit(fn -> restore(:salix_im, :feishu_api_base_url, previous_base) end)
@@ -19532,7 +19844,7 @@ defmodule SalixIM.ProviderTest do
          agent_id: agent_id
        } do
     start_supervised!(MockProviderRuntime)
-    base_url = BanditServer.serve_shared!(MockProviderRuntime)
+    base_url = BanditServer.serve_shared_plug!(MockProviderRuntime)
     previous_base = SystemsRuntime.get_env(:salix_im, :feishu_api_base_url)
     SystemsRuntime.put_env(:salix_im, :feishu_api_base_url, "#{base_url}/open-apis")
     on_exit(fn -> restore(:salix_im, :feishu_api_base_url, previous_base) end)
@@ -19630,7 +19942,7 @@ defmodule SalixIM.ProviderTest do
     agent_id: old_router_id
   } do
     start_supervised!(MockProviderRuntime)
-    base_url = BanditServer.serve_shared!(MockProviderRuntime)
+    base_url = BanditServer.serve_shared_plug!(MockProviderRuntime)
     previous_base = SystemsRuntime.get_env(:salix_im, :feishu_api_base_url)
     SystemsRuntime.put_env(:salix_im, :feishu_api_base_url, "#{base_url}/open-apis")
     on_exit(fn -> restore(:salix_im, :feishu_api_base_url, previous_base) end)
@@ -19715,7 +20027,7 @@ defmodule SalixIM.ProviderTest do
     agent_id: agent_id
   } do
     start_supervised!(MockProviderRuntime)
-    base_url = BanditServer.serve_shared!(MockProviderRuntime)
+    base_url = BanditServer.serve_shared_plug!(MockProviderRuntime)
     previous_base = SystemsRuntime.get_env(:salix_im, :feishu_api_base_url)
     SystemsRuntime.put_env(:salix_im, :feishu_api_base_url, "#{base_url}/open-apis")
     on_exit(fn -> restore(:salix_im, :feishu_api_base_url, previous_base) end)
@@ -19857,7 +20169,7 @@ defmodule SalixIM.ProviderTest do
     start_supervised!(MockProviderRuntime)
     start_supervised!(MockComposioClient)
 
-    base_url = BanditServer.serve_shared!(MockProviderRuntime)
+    base_url = BanditServer.serve_shared_plug!(MockProviderRuntime)
     previous_base = SystemsRuntime.get_env(:salix_im, :feishu_api_base_url)
     previous_store = SystemsRuntime.get_env(:salix_agent, :composio_store_mod)
     previous_client = SystemsRuntime.get_env(:salix_agent, :composio_client_mod)
@@ -20030,7 +20342,7 @@ defmodule SalixIM.ProviderTest do
        } do
     SalixAgent.LLM.Mock.script([{:final, "ack"}])
     start_supervised!(MockProviderRuntime)
-    base_url = BanditServer.serve_shared!(MockProviderRuntime)
+    base_url = BanditServer.serve_shared_plug!(MockProviderRuntime)
     previous_base = SystemsRuntime.get_env(:salix_im, :feishu_api_base_url)
     SystemsRuntime.put_env(:salix_im, :feishu_api_base_url, "#{base_url}/open-apis")
     on_exit(fn -> restore(:salix_im, :feishu_api_base_url, previous_base) end)
@@ -20102,7 +20414,7 @@ defmodule SalixIM.ProviderTest do
     SalixAgent.LLM.Mock.script([{:final, "ack"}])
 
     start_supervised!(MockProviderRuntime)
-    base_url = BanditServer.serve_shared!(MockProviderRuntime)
+    base_url = BanditServer.serve_shared_plug!(MockProviderRuntime)
     previous_base = SystemsRuntime.get_env(:salix_im, :feishu_api_base_url)
     SystemsRuntime.put_env(:salix_im, :feishu_api_base_url, "#{base_url}/open-apis")
     on_exit(fn -> restore(:salix_im, :feishu_api_base_url, previous_base) end)
@@ -20212,7 +20524,7 @@ defmodule SalixIM.ProviderTest do
 
     start_supervised!(MockProviderRuntime)
     enable_lark_suite_progress_card()
-    base_url = BanditServer.serve_shared!(MockProviderRuntime)
+    base_url = BanditServer.serve_shared_plug!(MockProviderRuntime)
     previous_base = SystemsRuntime.get_env(:salix_im, :feishu_api_base_url)
     SystemsRuntime.put_env(:salix_im, :feishu_api_base_url, "#{base_url}/open-apis")
     on_exit(fn -> restore(:salix_im, :feishu_api_base_url, previous_base) end)
@@ -20544,7 +20856,7 @@ defmodule SalixIM.ProviderTest do
   describe "Telegram allowed chats" do
     setup do
       start_supervised!(MockProviderRuntime)
-      base_url = BanditServer.serve_shared!(MockProviderRuntime)
+      base_url = BanditServer.serve_shared_plug!(MockProviderRuntime)
       prev = SystemsRuntime.get_env(:salix_im, :telegram_api_base_url)
       SystemsRuntime.put_env(:salix_im, :telegram_api_base_url, "#{base_url}")
       on_exit(fn -> restore(:salix_im, :telegram_api_base_url, prev) end)
@@ -21010,7 +21322,7 @@ defmodule SalixIM.ProviderTest do
        %{tenant: tenant, group_id: group_id, agent_id: agent_id} do
     SalixAgent.LLM.Mock.script([{:final, "ack"}])
     start_supervised!(MockProviderRuntime)
-    base_url = BanditServer.serve_shared!(MockProviderRuntime)
+    base_url = BanditServer.serve_shared_plug!(MockProviderRuntime)
     prev = SystemsRuntime.get_env(:salix_im, :telegram_api_base_url)
     SystemsRuntime.put_env(:salix_im, :telegram_api_base_url, "#{base_url}")
     on_exit(fn -> restore(:salix_im, :telegram_api_base_url, prev) end)
@@ -21096,7 +21408,7 @@ defmodule SalixIM.ProviderTest do
 
   test "Telegram runtime leaves a bot to the Pod already polling it", %{group_id: group_id} do
     start_supervised!(MockProviderRuntime)
-    base_url = BanditServer.serve_shared!(MockProviderRuntime)
+    base_url = BanditServer.serve_shared_plug!(MockProviderRuntime)
     prev = SystemsRuntime.get_env(:salix_im, :telegram_api_base_url)
     SystemsRuntime.put_env(:salix_im, :telegram_api_base_url, "#{base_url}")
     on_exit(fn -> restore(:salix_im, :telegram_api_base_url, prev) end)
@@ -21215,7 +21527,7 @@ defmodule SalixIM.ProviderTest do
 
   test "WeChat runtime does not advance cursor when message handling fails", %{tenant: tenant} do
     start_supervised!(MockProviderRuntime)
-    base_url = BanditServer.serve_shared!(MockProviderRuntime)
+    base_url = BanditServer.serve_shared_plug!(MockProviderRuntime)
 
     group_id = SalixStore.Ids.new_group_id(tenant)
     SalixAgent.TestSupport.create_control_group!(group_id, %{"name" => "No Router"})

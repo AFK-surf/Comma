@@ -2,7 +2,7 @@ defmodule SalixAgent.AccountPool do
   @moduledoc "Salix-owned subscription accounts and SDK dispatch."
   alias SalixAgent.SubscriptionStore, as: Store
   alias SalixAgent.SubscriptionLog, as: Log
-  alias SalixAgent.Profiles
+  alias SalixAgent.{Models, Profiles}
 
   # The Claude Code version Salix's runtimes run. Claude's usage endpoint lists
   # an account's limit resets only to Claude Code of a version that has them,
@@ -698,13 +698,13 @@ defmodule SalixAgent.AccountPool do
 
   defp custom_models(_), do: %{}
 
-  # What a Custom endpoint says of its listed models: context and output
-  # limits, image input and reasoning efforts. A field of the wrong kind, or a
-  # model it does not list, is dropped, not the endpoint.
+  # Keep the model metadata that Profiles can expose to clients.
   defp model_info(info, models) when is_map(info) do
     for {model, fields} <- info, model in models, is_map(fields), into: %{} do
       {model,
        %{
+         "name" => model_name(fields["name"]),
+         "release_date" => SalixAgent.Models.discovery_date(fields["release_date"]),
          "context_tokens" => positive(fields["context_tokens"]),
          "max_tokens" => positive(fields["max_tokens"]),
          "images" => if(is_boolean(fields["images"]), do: fields["images"]),
@@ -716,6 +716,13 @@ defmodule SalixAgent.AccountPool do
   end
 
   defp model_info(_info, _models), do: %{}
+
+  defp model_name(name) when is_binary(name) do
+    name = String.trim(name)
+    if byte_size(name) in 1..120, do: name
+  end
+
+  defp model_name(_name), do: nil
 
   defp positive(value) when is_integer(value) and value > 0 and value <= 10_000_000, do: value
   defp positive(_), do: nil
@@ -1276,6 +1283,10 @@ defmodule SalixAgent.AccountPool do
           is_binary(id) and id != "" and byte_size(id) <= 200 do
         %{
           "id" => id,
+          "name" => model["name"],
+          "release_date" => model["release_date"],
+          "context_tokens" => model["context_tokens"],
+          "max_tokens" => model["max_tokens"],
           "images" => model["supports_images"],
           "efforts" => model["reasoning_efforts"]
         }
@@ -1294,7 +1305,7 @@ defmodule SalixAgent.AccountPool do
 
     info =
       model_info(
-        Map.new(listing, &{&1["id"], Map.take(&1, ~w(images efforts))}),
+        Map.new(listing, &{&1["id"], Map.drop(&1, ["id"])}),
         models
       )
 
@@ -1615,6 +1626,7 @@ defmodule SalixAgent.AccountPool do
       |> Map.drop(
         ~w(catalog_tenant catalog_model allow_paid profile_id protocol base_url platform platform_admit)
       )
+      |> Map.put("model", model)
       |> put_route_session(identity)
 
     Log.context([tenant_id: tenant] ++ Log.sanitize(identity), fn ->
@@ -1871,7 +1883,7 @@ defmodule SalixAgent.AccountPool do
   enabled API key, or an enabled, signed-in subscription. The server form of
   the client's `servingProfiles`/`canServeAgents`. It reads at most 100
   Profiles and returns at most `limit` models, those a subscription serves
-  first. Custom endpoints add the model ids they listed. `filter` (a function
+  first. Profiles can add model ids they list outside the catalog. `filter` (a function
   of the model list) narrows the models before `limit` applies.
   An optional `profile_id` scopes the local catalog to that tenant-owned, enabled Profile. No provider discovery is required.
   """
@@ -1887,6 +1899,7 @@ defmodule SalixAgent.AccountPool do
         Enum.split_with(profiles, &(&1["credential"] == "subscription"))
 
       plans = Enum.filter(plans, &(&1["source"] in @pool_sources))
+      keys = Enum.map(keys, &with_endpoints/1)
 
       catalog_source =
         if Keyword.get(opts, :recent_only, false),
@@ -1898,16 +1911,33 @@ defmodule SalixAgent.AccountPool do
             {_, _, _} = served <- [served_by(model["id"], plans, keys)],
             do: servable_entry(model, served)
 
-      custom =
+      custom_listings =
         for %{"source" => "custom"} = key <- keys,
             id <- List.wrap(key["models"]),
             is_binary(id),
             SalixAgent.Models.get(id) == :error,
             not excluded?(key, id),
+            do: {id, key}
+
+      custom_by_id = Enum.group_by(custom_listings, &elem(&1, 0), &elem(&1, 1))
+
+      custom =
+        for {id, key} <- Enum.uniq_by(custom_listings, &elem(&1, 0)),
             do: custom_entry(id, get_in(key, ["model_info", id]) || %{})
 
+      own_listings = for plan <- plans, id <- plan_own_models(plan), do: {id, plan}
+      plans_by_id = Enum.group_by(own_listings, &elem(&1, 0), &elem(&1, 1))
+
+      own =
+        for {id, first} <- Enum.uniq_by(own_listings, &elem(&1, 0)) do
+          plans = Map.fetch!(plans_by_id, id)
+          plan = Enum.find(plans, first, &get_in(&1, ["model_info", id]))
+          plan_entry(id, plan, served_by(id, plans, Map.get(custom_by_id, id, [])))
+        end
+
       matching =
-        (catalog ++ Enum.uniq_by(custom, & &1["id"]))
+        (catalog ++ own ++ custom)
+        |> Enum.uniq_by(& &1["id"])
         |> Enum.filter(&servable_match?(&1, query))
         |> filter.()
         |> Enum.sort_by(&if(&1["served_by"] == "subscription", do: 0, else: 1))
@@ -1946,17 +1976,7 @@ defmodule SalixAgent.AccountPool do
       plans = Enum.filter(plans, &(&1["source"] in @pool_sources))
       keys = Enum.map(keys, &with_endpoints/1)
 
-      served =
-        case SalixAgent.Models.get(model) do
-          {:ok, _} ->
-            served_by(model, plans, keys)
-
-          _ ->
-            if Enum.any?(keys, &match?({:ok, _, _}, key_route(&1, model))),
-              do: {"api_key", [], []}
-        end
-
-      case served do
+      case served_by(model, plans, keys) do
         {"subscription", _, _} -> :ok
         {"api_key", _, _} when allow_paid -> :ok
         {"api_key", _, _} -> {:error, :pay_per_use_required}
@@ -1991,9 +2011,8 @@ defmodule SalixAgent.AccountPool do
   end
 
   @doc """
-  The models one Profile serves: the catalog models its plan or key serves,
-  less those it disabled, and a Custom endpoint's own models. What a station
-  that borrows it may run.
+  The catalog and Profile-listed models a station can run with this Profile.
+  Excludes models the Profile turned off.
   """
   @spec profile_models(map()) :: [String.t()]
   def profile_models(record) when is_map(record) do
@@ -2009,8 +2028,6 @@ defmodule SalixAgent.AccountPool do
           served_by(model["id"], plans, keys) != nil,
           do: model["id"]
 
-    # Only a Custom endpoint's own ids: a subscription lists its source's
-    # spellings, which the catalog models above already stand for.
     custom =
       for %{"source" => "custom"} <- [record],
           id <- List.wrap(record["models"]),
@@ -2018,7 +2035,7 @@ defmodule SalixAgent.AccountPool do
           not excluded?(record, id),
           do: id
 
-    Enum.uniq(catalog ++ custom)
+    Enum.uniq(catalog ++ plan_own_models(record) ++ custom)
   end
 
   # A key stored before endpoints by protocol names its one endpoint.
@@ -2261,15 +2278,34 @@ defmodule SalixAgent.AccountPool do
     end
   end
 
-  defp servable_entry(model, {served_by, plans, key_sources}) do
+  defp servable_entry(model, served) do
     model
     |> Map.take(~w(id name family vendor efforts))
-    |> Map.merge(%{
+    |> Map.put("in_catalog", true)
+    |> Map.merge(serving_info(served))
+  end
+
+  defp plan_entry(id, plan, served) do
+    info = get_in(plan, ["model_info", id]) || %{}
+
+    %{
+      "id" => id,
+      "name" => info["name"] || id,
+      "family" => nil,
+      "vendor" => source_vendor(plan["source"]),
+      "efforts" => info["efforts"] || [],
+      "in_catalog" => false
+    }
+    |> Map.merge(serving_info(served))
+  end
+
+  defp serving_info({served_by, plans, key_sources}) do
+    %{
       "served_by" => served_by,
       "subscription_plans" => plans,
       "api_key_sources" => Enum.map(key_sources, &key_source/1),
       "requires_allow_paid" => served_by != "subscription"
-    })
+    }
   end
 
   defp custom_entry(id, info) do
@@ -2279,11 +2315,19 @@ defmodule SalixAgent.AccountPool do
       "family" => nil,
       "vendor" => nil,
       "efforts" => info["efforts"] || [],
+      "in_catalog" => false,
       "served_by" => "api_key",
       "subscription_plans" => [],
       "api_key_sources" => [key_source("custom")],
       "requires_allow_paid" => true
     }
+  end
+
+  defp source_vendor(provider) do
+    case SalixAgent.Models.source(provider) do
+      {:ok, source} -> source["vendor"] || provider
+      :error -> nil
+    end
   end
 
   # A key source with its display name (`SalixAgent.Models.sources/0`).
@@ -2310,12 +2354,80 @@ defmodule SalixAgent.AccountPool do
   # and the plan's pool does not send it upstream: Copilot sends Chat
   # Completions for every model, which also carries its Claude models.
   defp plan_route(model, provider) do
-    with {:ok, route} <- SalixAgent.Models.route(model, provider),
+    with {:ok, route} <- plan_catalog_route(model, provider),
          true <- route["protocol"] != "responses" or @providers[provider].protocol == "responses" do
       {:ok, route}
     else
       _ -> :error
     end
+  end
+
+  defp plan_catalog_route(model, provider) do
+    case SalixAgent.Models.route(model, provider) do
+      {:ok, route} ->
+        {:ok, route}
+
+      :error when is_binary(model) and is_map_key(@providers, provider) ->
+        if SalixAgent.Models.get(model) == :error do
+          {:ok,
+           %{"model" => model, "protocol" => @providers[provider].protocol, "listed_only" => true}}
+        else
+          :error
+        end
+
+      :error ->
+        :error
+    end
+  end
+
+  defp plan_own_models(
+         %{"credential" => "subscription", "source" => source, "models" => [_ | _] = models} =
+           record
+       )
+       when is_map_key(@providers, source) do
+    known = catalog_keys(source)
+    as_of = SystemsClock.utc_now()
+
+    for id <- models,
+        is_binary(id),
+        not MapSet.member?(known, Profiles.model_key(id)),
+        not excluded?(record, id),
+        SalixAgent.Models.discovery_listed?(get_in(record, ["model_info", id]), as_of),
+        do: id
+  end
+
+  defp plan_own_models(_record), do: []
+
+  defp catalog_keys(source) do
+    key = {__MODULE__, :catalog_keys, source}
+    revision = SalixAgent.Models.module_info(:md5)
+
+    case :persistent_term.get(key, nil) do
+      {^revision, keys} ->
+        keys
+
+      _ ->
+        keys =
+          Enum.reduce(SalixAgent.Models.list(), MapSet.new(), fn model, keys ->
+            keys = put_catalog_key(keys, model["id"])
+
+            Enum.reduce(~w(routes listed_routes), keys, fn kind, keys ->
+              case get_in(model, [kind, source, "model"]) do
+                id when is_binary(id) -> put_catalog_key(keys, id)
+                _ -> keys
+              end
+            end)
+          end)
+
+        :persistent_term.put(key, {revision, keys})
+        keys
+    end
+  end
+
+  defp put_catalog_key(keys, id) do
+    key = Profiles.model_key(id)
+    alias_key = Regex.replace(~r/(?<=\d)\.(?=\d)/, key, "-")
+    keys |> MapSet.put(key) |> MapSet.put(alias_key)
   end
 
   # Whether one plan account serves a catalog model: its plan routes it and the
@@ -2327,11 +2439,17 @@ defmodule SalixAgent.AccountPool do
       {:ok, %{"model" => request} = route} ->
         not excluded?(record, model) and
           (route["listed_only"] != true or
-             (match?([_ | _], record["models"]) and listed?(record, request)))
+             plan_lists?(record, model, request))
 
       _ ->
         false
     end
+  end
+
+  defp plan_lists?(record, model, request) do
+    if SalixAgent.Models.get(model) == :error,
+      do: request in List.wrap(record["models"]),
+      else: listed?(record, request)
   end
 
   defp listed?(%{"models" => [_ | _] = models}, request) do
@@ -2720,6 +2838,7 @@ defmodule SalixAgent.AccountPool do
         "model" => request,
         "credential_scope" => scope
       })
+      |> Models.put_anthropic_stream_efforts(base["model"], record)
       |> put_source_headers(record, session)
     end
   end
@@ -3290,7 +3409,14 @@ defmodule SalixAgent.AccountPool do
             )
           end
 
-          resolved = Map.put(config, "transport", transport)
+          resolved =
+            config
+            |> Map.put("transport", transport)
+            |> Models.put_anthropic_stream_efforts(
+              attempts.catalog_model || config["model"],
+              record
+            )
+
           result = Log.span("subscription_account_attempt", [], fn -> call.(resolved) end)
 
           case result do
@@ -3496,26 +3622,46 @@ defmodule SalixAgent.AccountPool do
     end
   end
 
-  @doc "A model a Custom endpoint serves, shaped like a catalog entry."
-  # A model the catalog does not know takes what its Custom Profile says of it
-  # (`model_info`), else the defaults.
-  def custom_model(tenant, model) do
-    case Store.custom_model_info(tenant, model) do
-      :error ->
-        {:error, :invalid_model_configuration}
-
-      {:ok, info} ->
-        {:ok,
-         %{
-           "id" => model,
-           "name" => model,
-           "vendor" => nil,
-           "efforts" => info["efforts"] || [],
-           "max_tokens" => info["max_tokens"] || 32_000,
-           "context_tokens" => info["context_tokens"] || 0,
-           "images" => info["images"] == true
-         }}
+  @doc "A model outside the catalog that a Custom endpoint or subscription lists."
+  def custom_model(tenant, model, profile_id \\ nil) do
+    case Store.unlisted_model_info(tenant, model, nil, profile_id) do
+      {:ok, listing} -> {:ok, unlisted_model(model, listing)}
+      :error -> {:error, :invalid_model_configuration}
     end
+  end
+
+  @doc "A model an enabled, signed-in subscription of this source lists."
+  def plan_listed_model(tenant, provider, model, profile_id \\ nil)
+
+  def plan_listed_model(tenant, provider, model, profile_id) when provider in @pool_sources do
+    with {:ok, listing} <- Store.unlisted_model_info(tenant, model, provider, profile_id) do
+      {:ok, unlisted_model(model, listing)}
+    end
+  end
+
+  def plan_listed_model(_, _, _, _), do: :error
+
+  defp unlisted_model(model, %{info: info, credential: credential, source: source}) do
+    subscription? = credential == "subscription"
+
+    max_tokens =
+      cond do
+        subscription? and source == "codex" -> 128_000
+        subscription? -> 64_000
+        true -> 32_000
+      end
+
+    %{
+      "id" => model,
+      "name" => info["name"] || model,
+      "vendor" => if(subscription?, do: source_vendor(source)),
+      "efforts" => info["efforts"] || [],
+      "max_tokens" => positive(info["max_tokens"]) || max_tokens,
+      "context_tokens" =>
+        positive(info["context_tokens"]) || if(subscription?, do: 200_000, else: 0),
+      "images" => info["images"] == true,
+      "custom_only" => not subscription?
+    }
   end
 
   def resolve_config(%{"catalog_model" => model} = config, tenant) do

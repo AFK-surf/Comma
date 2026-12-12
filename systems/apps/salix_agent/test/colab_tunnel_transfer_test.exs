@@ -1,6 +1,8 @@
 defmodule SalixAgent.Colab.TunnelTransferTest do
   use SystemsClock.Case, async: false
-  use SalixAgent.TestSupport.Settle
+  # The OTP :ssh daemon runs ExecShell in an :ssh_client_channel process
+  # under :ssh_connection_handler, so the clock counts both as code under test.
+  use SalixAgent.TestSupport.Settle, scope: ["ssh_client_channel", "ssh_connection_handler"]
 
   alias SalixAgent.AgentWorkspace
   alias SalixAgent.Colab.{Leases, Transfer, Tunnels}
@@ -69,7 +71,25 @@ defmodule SalixAgent.Colab.TunnelTransferTest do
 
     def handle_ssh_msg({:ssh_cm, conn, {:eof, channel}}, %{command: cmd} = state)
         when is_binary(cmd) do
-      stdin_bin = IO.iodata_to_binary(state.stdin)
+      # The command runs in an OS process outside the VM. Hold the manual
+      # clock from the stdin file until the reply is sent, also on error.
+      key = {__MODULE__, :exec, SystemsRuntime.Proc.make_ref()}
+      SystemsClock.awaiting(key)
+
+      try do
+        run_command(conn, channel, cmd, state.stdin)
+      after
+        SystemsClock.replied(key)
+      end
+
+      {:stop, channel, state}
+    end
+
+    def handle_ssh_msg({:ssh_cm, _conn, {:closed, channel}}, state), do: {:stop, channel, state}
+    def handle_ssh_msg(_msg, state), do: {:ok, state}
+
+    defp run_command(conn, channel, cmd, stdin) do
+      stdin_bin = IO.iodata_to_binary(stdin)
 
       tmp_in =
         Path.join(
@@ -98,12 +118,7 @@ defmodule SalixAgent.Colab.TunnelTransferTest do
         File.rm(tmp_in)
         File.rm(tmp_err)
       end
-
-      {:stop, channel, state}
     end
-
-    def handle_ssh_msg({:ssh_cm, _conn, {:closed, channel}}, state), do: {:stop, channel, state}
-    def handle_ssh_msg(_msg, state), do: {:ok, state}
 
     @impl true
     def terminate(_reason, _state), do: :ok

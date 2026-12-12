@@ -8,7 +8,7 @@
 import "comma_protocol"
 import "json"
 
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct AgentBrowserFrame {
   pub seq : Int
   pub data : String
@@ -16,7 +16,7 @@ pub struct AgentBrowserFrame {
   pub height : Double
 }
 
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct AgentBrowserView {
   pub workspace : String
   pub agent : String

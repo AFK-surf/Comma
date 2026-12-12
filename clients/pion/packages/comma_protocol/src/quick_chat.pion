@@ -17,7 +17,7 @@ pub let DICTATION_TICKET_PATH : String = "/v1/comma/me/dictation/tickets"
 
 ///|
 /// A ticket for opening `CommaWeb.DictationSocket` (`url` with `?ticket=<ticket>` before `expires_at`).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct DictationTicket {
   pub url : String
   pub ticket : String
@@ -51,22 +51,65 @@ pub fn quick_chat_assistant_chat_path(group : String) -> String {
   assistant_chat_path(group) + "?message_limit=1"
 }
 
-///|
-/// Request body for a Quick Chat message (`message_type: "quick_chat"`, `chat/http.ts:590`).
-pub fn quick_chat_send_body(
-  text : String,
-  client_request_id : String,
-  client_timezone : Option[String],
-) -> json::Json {
-  let pairs : Array[(String, json::Json)] = [
-    ("message", jobj([("type", jstr("text")), ("text", jstr(text))])),
-    ("client_request_id", jstr(client_request_id)),
-    ("message_type", jstr("quick_chat")),
-  ]
-  match client_timezone {
-    Some(tz) => if tz != "" { pairs.push(("client_timezone", jstr(tz))) }
+pub let SCREEN_CONTEXT_MAX_BYTES : Int = 16384
+pub let SCREEN_CONTEXT_MAX_SIBLINGS : Int = 20
+pub let SCREEN_CONTEXT_MAX_SIBLING_BYTES : Int = 512
+
+#derive(Eq)
+pub struct ScreenBounds { pub x : Double; pub y : Double; pub w : Double; pub h : Double }
+
+#derive(Eq)
+pub struct ScreenContext {
+  pub app_bundle_id : String; pub app_name : String
+  pub window_title : Option[String]; pub window_url : Option[String]
+  pub target_role : Option[String]; pub target_title : Option[String]
+  pub target_value : Option[String]; pub target_selected_text : Option[String]
+  pub target_bounds : Option[ScreenBounds]; pub siblings : Array[String]
+}
+
+fn sc_has_nul(s : String) -> Bool {
+  for i in 0..<s.length() { if s.code_unit_at(i) == 0 { return true } }
+  false
+}
+
+pub fn ScreenContext::to_json(self : ScreenContext) -> json::Json {
+  let wp : Array[(String, json::Json)] = []
+  match self.window_title { Some(s) if s != "" => wp.push(("title", jstr(s))); _ => () }
+  match self.window_url { Some(s) if s != "" => wp.push(("url", jstr(s))); _ => () }
+  let tp : Array[(String, json::Json)] = []
+  match self.target_role { Some(s) if s != "" => tp.push(("role", jstr(s))); _ => () }
+  match self.target_title { Some(s) if s != "" => tp.push(("title", jstr(s))); _ => () }
+  match self.target_value { Some(s) if s != "" => tp.push(("value", jstr(s))); _ => () }
+  match self.target_selected_text { Some(s) if s != "" => tp.push(("selected_text", jstr(s))); _ => () }
+  match self.target_bounds { Some(b) => tp.push(("bounds", jobj([("x", json::Json::Float(b.x)), ("y", json::Json::Float(b.y)), ("w", json::Json::Float(b.w)), ("h", json::Json::Float(b.h))]))); None => () }
+  let sibs : Array[json::Json] = []; for s in self.siblings { sibs.push(jstr(s)) }
+  jobj([("app", jobj([("bundle_id", jstr(self.app_bundle_id)), ("name", jstr(self.app_name))])), ("window", jobj(wp)), ("target", jobj(tp)), ("siblings", json::Json::Array(sibs))])
+}
+
+pub fn ScreenContext::validate(self : ScreenContext) -> Bool {
+  if self.app_bundle_id.trim() == "" || self.app_name.trim() == "" || sc_has_nul(self.app_bundle_id) || sc_has_nul(self.app_name) { return false }
+  for opt in [self.window_title, self.window_url, self.target_role, self.target_title, self.target_value, self.target_selected_text] {
+    match opt { Some(s) if sc_has_nul(s) => return false; _ => () }
+  }
+  match self.target_bounds {
+    Some(b) if b.w < 0.0 || b.h < 0.0 => return false
+    Some(b) => { for d in [b.x, b.y, b.w, b.h] { if !(d == d && d > -1.0e30 && d < 1.0e30) { return false } } }
     None => ()
   }
+  if self.siblings.length() > SCREEN_CONTEXT_MAX_SIBLINGS { return false }
+  for s in self.siblings { if sc_has_nul(s) || s.to_bytes().length() > SCREEN_CONTEXT_MAX_SIBLING_BYTES { return false } }
+  match json::stringify(self.to_json()) { Ok(s) => s.to_bytes().length() <= SCREEN_CONTEXT_MAX_BYTES; Err(_) => false }
+}
+
+pub fn quick_chat_send_body(
+  text : String, client_request_id : String, client_timezone : Option[String],
+  screen_context~ : Option[ScreenContext] = None, reply_to_message_id~ : Option[String] = None,
+) -> json::Json {
+  let msg = jobj([("type", jstr("text")), ("text", jstr(text))])
+  let pairs : Array[(String, json::Json)] = [("message", msg), ("client_request_id", jstr(client_request_id)), ("message_type", jstr("quick_chat"))]
+  match screen_context { Some(sc) => pairs.push(("screen_context", sc.to_json())); None => () }
+  match reply_to_message_id { Some(r) if r != "" => pairs.push(("reply_to_message_id", jstr(r))); _ => () }
+  match client_timezone { Some(tz) if tz != "" => pairs.push(("client_timezone", jstr(tz))); _ => () }
   jobj(pairs)
 }
 
@@ -125,7 +168,7 @@ pub fn m4a_of_pcm16(pcm : Bytes, rate : Int, channels : Int) -> Option[Bytes] {
 
 ///|
 /// What `CommaWeb.DictationSocket` sends over the WebSocket (`DictationEvent.swift`).
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum DictationSocketEvent {
   Partial(Int, String)
   Final(Int, String)
@@ -456,7 +499,7 @@ pub fn speech_normalize(text : String) -> String {
 
 ///|
 /// Result of fitting transcript text into its target box height (`TranscriptFit.Result`).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct TranscriptFitResult {
   pub font_size : Double
   pub overflow : Double

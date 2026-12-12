@@ -180,6 +180,41 @@ it("excludes an app the picker returns, keeps the list on a cancel, and removes 
   expect(row("proactivity.excluded-apps.none")).toBeInTheDocument();
 });
 
+it("adds a draft folder once, honors cancellation and removes it", async () => {
+  const path = "/Users/lin/Notes";
+  const onPickDocFolder = vi
+    .fn()
+    .mockResolvedValueOnce(null)
+    .mockResolvedValue({ path });
+  const t = await open({ runtime: runtime(), supported: true, onPickDocFolder });
+  const add = screen.getByRole("button", { name: "Add folder" });
+  expect(screen.getByText("No folders added")).toBeInTheDocument();
+  await t.user.click(add);
+  await waitFor(() => expect(add).toBeEnabled());
+  expect(t.saves).toHaveLength(0);
+  await t.user.click(add);
+  await waitFor(() => expect(add).toBeEnabled());
+  await t.user.click(add);
+  await waitFor(() => expect(add).toBeEnabled());
+  expect(t.saves.map((v) => v.authorizedDocRoots)).toEqual([[path]]);
+  await t.user.click(screen.getByRole("button", { name: "Remove ~/Notes" }));
+  expect(t.saves.at(-1)?.authorizedDocRoots).toEqual([]);
+});
+
+it("stops adding draft folders at sixteen but still allows removal", async () => {
+  const roots = Array.from({ length: 16 }, (_, i) => "/Users/lin/Notes" + i);
+  const t = await open({
+    runtime: runtime(),
+    supported: true,
+    initial: { ...defaultProactivitySettings, authorizedDocRoots: roots },
+    onPickDocFolder: async () => null,
+  });
+  const add = screen.getByRole("button", { name: "Add folder" });
+  expect(add).toBeDisabled();
+  await t.user.click(screen.getByRole("button", { name: "Remove ~/Notes0" }));
+  expect(add).toBeEnabled();
+});
+
 it("excludes a window by what its title contains, once", async () => {
   const t = await open();
   expect(

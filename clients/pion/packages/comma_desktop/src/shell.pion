@@ -332,6 +332,7 @@ pub struct Shell {
   // What the desktop adds once it is up (attach): its desk, Quick Chat, its microphone.
   mut desk : Option[DeskHost]
   mut quick : Option[QuickChat]
+  pub mut point_ask : Option[PointAskHost]
   mut audio : Option[AudioHost]
   // Desktop Router voice call audio host (voice_call_host.pion).
   voice_call : VoiceCallHost
@@ -422,7 +423,15 @@ pub fn menus_json(mac : Bool, icon : Bool, tasks~ : Array[TrayTask] = [], quick_
     rows.push(item(comma_app::msg("electron_tray_check_updates"), "check_updates"))
     rows.push(sep)
     rows.push(role(comma_app::msg("electron_tray_quit", args=name), "quit"))
-    menus.push("{\"title\":\"Comma\",\"role\":\"tray\",\"left\":\"event\",\"macos\":true,\"tooltip\":" + quoted(product) + ",\"items\":[" + rows.join(",") + "]}")
+    // (either click opens the panel on macOS and Windows, as status-tray.ts's "Either click opens the menu"; Linux's
+    // tray host shows `items` on a right click itself, as Electron's did)
+    let right = if mac || windows { "\"right\":\"event\"," } else { "" }
+    menus.push("{\"title\":\"Comma\",\"role\":\"tray\",\"left\":\"event\"," + right + "\"macos\":true,\"tooltip\":" + quoted(product) + ",\"items\":[" + rows.join(",") + "]}")
+  } else if windows {
+    // (Windows has no menu bar: when the tray icon is disabled, tell the host to suppress it even across Explorer
+    // restarts and let closing the main window quit cleanly instead of minimizing to the taskbar; macOS omits the
+    // tray entry so its NSStatusItem is removed without altering macOS window-close behavior)
+    menus.push("{\"title\":\"Comma\",\"role\":\"tray\",\"visible\":false,\"close_without_tray\":\"quit\"}")
   }
   "[" + menus.join(",") + "]"
 }
@@ -451,7 +460,7 @@ fn window_to_front() -> Unit {
 pub fn install_shell(bridge : comma_bridge::Bridge, channel : comma_protocol::CommaChannel, feed : String, updates : ui::Worker[UpdateCmd, UpdateEv], mini : comma_host::MiniAppHost, prefs~ : DeskPrefs = default_desk_prefs(), mono_ms~ : () -> Int64 = fn() { clock_monotonic_us() / 1000L }, wall_ms~ : Option[() -> Int64] = None, update_clock~ : UpdateClock = UpdateClock::new()) -> Shell {
   let voice_call = VoiceCallHost::new(bridge)
   let tray = TrayMenuHost::new()
-  let sh = Shell::{ bridge, scheme: comma_protocol::config_for(channel).url_scheme, product: product_name(channel), feed, updates, fetching: "", menus_said: "", docs_waiting: [], picks: [], mini, docs_native: [], desk: None, quick: None, audio: None, voice_call, mac: None, nearby: None, downloads: "", sounds: "", hotkeys: ("", ""), quick_chat_enabled: true, focused_seen: ui::window_focused_of(0), front_seen: ui::app_focused(), delivered: comma_app_state::DeliveredNotices::new(), update_sched: UpdateSchedule::new(), update_clock, tray, tray_mono_ms: mono_ms, wall_now_ms: wall_ms, on_quit: None, on_update_quit: None, quitting: false, velo: None, velo_missing: false }
+  let sh = Shell::{ bridge, scheme: comma_protocol::config_for(channel).url_scheme, product: product_name(channel), feed, updates, fetching: "", menus_said: "", docs_waiting: [], picks: [], mini, docs_native: [], desk: None, quick: None, point_ask: None, audio: None, voice_call, mac: None, nearby: None, downloads: "", sounds: "", hotkeys: ("", ""), quick_chat_enabled: true, focused_seen: ui::window_focused_of(0), front_seen: ui::app_focused(), delivered: comma_app_state::DeliveredNotices::new(), update_sched: UpdateSchedule::new(), update_clock, tray, tray_mono_ms: mono_ms, wall_now_ms: wall_ms, on_quit: None, on_update_quit: None, quitting: false, velo: None, velo_missing: false }
   let m = bridge.model
   let _ = m.dispatch(comma_app_state::AppAction::DesktopLoaded(comma_app_state::DesktopPrefs::{ launch_at_login: hostapi::auto_launch(), in_menu_bar: prefs.in_menu_bar, launch_at_login_requires_approval: false }))
   let _ = m.dispatch(comma_app_state::AppAction::UpdateState(if feed == "" { comma_app_state::UpdateView::NoFeed } else { comma_app_state::UpdateView::UpdateIdle }))
@@ -461,6 +470,12 @@ pub fn install_shell(bridge : comma_bridge::Bridge, channel : comma_protocol::Co
     // (quitting: nothing the system says brings the app back: a link, the tray, a menu)
     if sh.quitting {
       return
+    }
+    if json.contains("\"display_capture_stream\"") {
+      match (sh.quick, hostapi::system_display_capture_stream(json)) {
+        (Some(q), Some(ev)) => { q.on_display_stream(ev); return }
+        _ => ()
+      }
     }
     match hostapi::system_tray_activate(json) {
       Some(ev) => sh.tray_activate(ev)
@@ -500,6 +515,8 @@ pub fn install_shell(bridge : comma_bridge::Bridge, channel : comma_protocol::Co
           bridge.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingShortcut))
         _ => ()
       }
+    } else if json.contains("\"" + point_ask_hotkey + "\"") {
+      match sh.point_ask { Some(pa) => pa.enter_selection(); None => () }
     } else {
       // (the channel has one listener: Quick Chat's chord is handed on from here)
       match sh.quick {
@@ -524,6 +541,7 @@ pub fn install_shell(bridge : comma_bridge::Bridge, channel : comma_protocol::Co
     let woke_fg = now_focused && !sh.focused_seen
     if woke_fg {
       sh.notice_permission_said()
+      sh.auto_launch_said()
       // (macOS permissions change in System Settings, behind the app's back: MacApps.tsx's focus listener)
       match sh.mac {
         Some(x) => x.focused()
@@ -585,14 +603,31 @@ pub fn Shell::set_on_update_quit(self : Shell, f : (String) -> Unit) -> Unit {
 }
 
 ///|
-/// The quit entered: the tray's panel closed, its menu one row saying the app is quitting (the tooltip too),
-/// and nothing after this brings a window back (the tray, its menu, the global shortcuts, a link).
-pub fn Shell::enter_quitting(self : Shell) -> Unit {
-  self.quitting = true
-  self.tray.close_panel((self.tray_mono_ms)())
+/// The tray menu JSON sent once shutdown starts (`enter_quitting`): keeps the single "Comma is quitting…" row when
+/// the tray icon is enabled, and preserves the disabled-tray policy (`visible: false`, `close_without_tray: "quit"` on
+/// Windows; empty on macOS/Linux) when the user turned the icon off so shutdown never resurrects a hidden icon.
+pub fn quitting_menus_json(icon : Bool, windows~ : Bool = false) -> String {
+  if !icon {
+    return if windows {
+      "[{\"title\":\"Comma\",\"role\":\"tray\",\"visible\":false,\"close_without_tray\":\"quit\"}]"
+    } else {
+      "[]"
+    }
+  }
   let words = comma_app::en_zh("Comma is quitting…", "Comma 正在退出…")
   // (one row, its action answered by nothing while quitting: `Shell::menu`)
-  let json = "[{\"title\":\"Comma\",\"role\":\"tray\",\"left\":\"event\",\"macos\":true,\"tooltip\":" + quoted(words) + ",\"items\":[{\"title\":" + quoted(words) + ",\"action\":\"quitting\"}]}]"
+  "[{\"title\":\"Comma\",\"role\":\"tray\",\"left\":\"event\",\"macos\":true,\"tooltip\":" + quoted(words) + ",\"items\":[{\"title\":" + quoted(words) + ",\"action\":\"quitting\"}]}]"
+}
+
+///|
+/// The quit entered: the tray's panel closed, its menu one row saying the app is quitting (the tooltip too) when the
+/// tray icon is enabled or the hidden-tray policy preserved when disabled, and nothing after this brings a window back
+/// (the tray, its menu, the global shortcuts, a link).
+pub fn Shell::enter_quitting(self : Shell, windows~ : Bool = desktop_os() == DesktopOs::Windows) -> Unit {
+  self.quitting = true
+  self.tray.close_panel((self.tray_mono_ms)())
+  let icon = signals::untracked(fn() { self.bridge.model.desktop.get().in_menu_bar })
+  let json = quitting_menus_json(icon, windows~)
   self.menus_said = json
   hostapi::menu_setup(json)
 }
@@ -613,6 +648,7 @@ fn Shell::tray_extras_now(self : Shell) -> comma_app::TrayMenuExtras {
   let quick_hint = if !quick_on || quick_refused { "" } else { comma_app::tray_shortcut_display(quick_raw, m.platform) }
   comma_app::TrayMenuExtras::{
     open_keys,
+    point_to_ask_enabled: match self.point_ask { Some(pa) => pa.enabled(); None => false },
     quick_chat_enabled: quick_on,
     quick_chat_hint: quick_hint,
     usage_refreshing: self.tray.usage.refreshing,
@@ -674,6 +710,12 @@ fn Shell::tray_action(self : Shell, act : comma_app::TrayMenuAction) -> Unit {
     comma_app::TrayMenuAction::OpenComma => {
       self.tray.hide(mono_ms)
       window_to_front()
+    }
+    comma_app::TrayMenuAction::PointAsk => {
+      match self.point_ask {
+        Some(pa) if pa.enabled() => { self.tray.hide(mono_ms); pa.enter_selection() }
+        _ => ()
+      }
     }
     comma_app::TrayMenuAction::QuickChat => {
       self.tray.hide(mono_ms)
@@ -857,6 +899,11 @@ pub fn router_banner_plan(ns : Array[comma_app_state::RouterNotice], allowed~ : 
 pub fn Shell::follow(self : Shell, root : view::View) -> Unit {
   let m = self.bridge.model
   root.reacts(fn() { (m.desktop.get().in_menu_bar, comma_app::locale(), m.pref_on("quickChatEnabled", true)) }, fn(_x : (Bool, comma_i18n::Locale, Bool)) { self.say_menus() }, at_start=false)
+  root.reacts(fn() { m.settings.get() is Some(_) }, fn(open : Bool) {
+    if open {
+      self.auto_launch_said()
+    }
+  }, at_start=false)
   root.reacts(fn() { (m.route.get() == comma_app_state::Route::Login, m.ui.workspace_id.get()) }, fn(_x : (Bool, String)) { self.tray.usage.reset() }, at_start=false)
   // (none on Windows: Electron's `app.setBadgeCount` there does nothing, index.ts:1723-1729, so the old app showed none)
   if hostapi::platform() != 3 {
@@ -1085,6 +1132,18 @@ pub fn Shell::notice_permission_said(self : Shell) -> Unit {
     notifications: notif_st,
   }
   let _ = m.dispatch(comma_app_state::AppAction::HostPermissionsLoaded(next_hp))
+}
+
+///|
+/// Re-reads the OS login auto-launch state (e.g. Windows Task Manager's StartupApproved\Run toggle) and syncs the
+/// model's desktop prefs only when it differs, without emitting `Effect::LaunchAtLogin`.
+pub fn Shell::auto_launch_said(self : Shell) -> Unit {
+  let m = self.bridge.model
+  let actual = hostapi::auto_launch()
+  let now = signals::untracked(fn() { m.desktop.get() })
+  if now.launch_at_login != actual {
+    let _ = m.dispatch(comma_app_state::AppAction::DesktopLoaded(comma_app_state::DesktopPrefs::{ ..now, launch_at_login: actual }))
+  }
 }
 
 ///|

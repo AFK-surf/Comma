@@ -1,7 +1,7 @@
 import type { SessionProductLease } from "@comma/session-contract";
 import { describe, expect, it } from "vitest";
 
-import { createFileDecideClient, FILE_DECIDE_PATH } from "../file-decide-client";
+import { createFileDecideClient, FILE_DECIDE_PATH } from "../proactive-api";
 import type { FileDecideRequest } from "../lane-f-engine";
 
 const lease: SessionProductLease = {
@@ -51,6 +51,23 @@ function client(answer: unknown, status = 200) {
 }
 
 describe("createFileDecideClient", () => {
+  it("sends only the canonical type and key with an empty reply", async () => {
+    const { decide, sent } = client(null);
+    const anchor = {
+      type: "github" as const,
+      key: "github:acme/api/issues/7",
+      url: "https://example.test/private",
+    };
+    await decide({ ...request, anchor, input_text: "" }, new AbortController().signal);
+    expect(sent[0]!.body).toEqual({
+      ...request,
+      input_text: "",
+      workspace_id: "w1",
+      remaining_budget_ms: 1,
+      anchor: { type: "github", key: anchor.key },
+    });
+  });
+
   it("posts exactly the server's whitelisted fields, with the budget kept in 1..500", async () => {
     const { decide, sent } = client({
       ok: true,
@@ -97,6 +114,35 @@ describe("createFileDecideClient", () => {
         },
       },
     ]);
+  });
+
+  it("keeps ranking independent from draft capabilities and cancels refusals", async () => {
+    const aborted = new AbortController();
+    let calls = 0;
+    let canceled = false;
+    let outgoing: Request | undefined;
+    const decide = createFileDecideClient({
+      lease: () => lease,
+      workspaceId: () => "w1",
+      send: async (message) => {
+        calls++;
+        outgoing = message;
+        return new Response(
+          new ReadableStream({
+            cancel() {
+              canceled = true;
+            },
+          }),
+          { status: 403 }
+        );
+      },
+    });
+    aborted.abort();
+    expect(await decide(request, aborted.signal)).toBeNull();
+    expect(calls).toBe(0);
+    expect(await decide(request, new AbortController().signal)).toBeNull();
+    expect(canceled).toBe(true);
+    expect(outgoing!.headers.has("x-comma-client-capabilities")).toBe(false);
   });
 
   it("answers null for a skipped ranking or a refusal", async () => {

@@ -1,0 +1,93 @@
+// A point question lives only in the panel. Freeze the wire value once, including its reply parent.
+import "comma_protocol"
+import "json"
+
+// This namespace also covers requests from earlier versions whose disk rows have lost the context.
+fn is_point_request(id : String) -> Bool { id.starts_with("point-ask-") }
+
+struct PointAskBinding {
+  account : String; workspace : String; home : String; text : String; body : json::Json; mut http : Option[Int]
+}
+
+pub fn Core::point_home(self : Core) -> String {
+  let h = self.live.home
+  if h.kept || !h.open || self.lost_ws.is_some() { return "" }
+  self.home_conversation().unwrap_or("")
+}
+
+pub fn Core::point_home_failed(self : Core) -> Bool {
+  self.live.home.kept && !self.live.home.resolving
+}
+
+pub fn Core::point_ready(self : Core) -> Bool {
+  match self.chats.get(self.point_home()) {
+    Some(c) => c.live && c.stream_id.is_some() && c.history_known && !c.loading
+    None => false
+  }
+}
+
+pub fn Core::point_ask_bind(self : Core, account : String, ws : String, home : String, id : String,
+  text : String, sc : comma_protocol::ScreenContext, parent : Option[String]) -> Bool {
+  if !self.point_to_ask_enabled() || account == "" || account != self.account_key() || self.current_workspace != Some(ws) ||
+    !self.point_ready() || home != self.point_home() || !is_point_request(id) || !sc.validate() ||
+    self.live.qc_point_bindings.length() != 0 || self.live.qc_sends.get(id).is_some() { return false }
+  let body = comma_protocol::quick_chat_send_body(text, id, self.info.timezone, screen_context=Some(sc), reply_to_message_id=parent)
+  self.live.qc_point_bindings.set(id, PointAskBinding::{ account, workspace: ws, home, text, body, http: None })
+  true
+}
+
+pub fn Core::drop_point_request(self : Core, id : String) -> Unit {
+  match self.live.qc_point_bindings.get(id) {
+    Some(b) => match b.http { Some(req) => self.cancel_request(req); None => () }
+    None => ()
+  }
+  self.live.qc_point_bindings.remove(id)
+  self.live.qc_sends.remove(id)
+}
+
+fn Core::point_body(self : Core, id : String, ws : String, home : String, text : String) -> Option[json::Json] {
+  match self.live.qc_point_bindings.get(id) {
+    Some(b) if self.point_to_ask_enabled() && b.account == self.account_key() && b.workspace == ws && self.current_workspace == Some(ws) &&
+      home == b.home && home == self.point_home() && b.text == text => Some(b.body)
+    _ => None
+  }
+}
+
+#derive(Eq)
+pub enum PointAnswer { Waiting; Streaming(String); Answer(String, String); Mixed; Unknown }
+
+// Home already retains the active draft and messages across the HTTP acknowledgement.
+// Read it on revision changes. A previous turn cannot finish this one.
+pub struct PointTurn {
+  before : Map[String, Bool]
+  pub mut current_turn_msg_id : String
+}
+
+pub fn PointTurn::new(rows : Array[ChatRow]) -> PointTurn {
+  let before : Map[String, Bool] = Map::new()
+  for row in rows { match row { ChatRow::Message(m) => before.set(m.message_id, true); _ => () } }
+  PointTurn::{ before, current_turn_msg_id: "" }
+}
+
+pub fn PointTurn::answer(self : PointTurn, rows : Array[ChatRow], session : Array[String]) -> PointAnswer {
+  let id = self.current_turn_msg_id
+  if id == "" { return PointAnswer::Waiting }
+  let mut result = PointAnswer::Waiting
+  for row in rows {
+    match row {
+      ChatRow::Message(m) if !m.is_user() && m.shown_in_transcript() && self.before.get(m.message_id).is_none() => {
+        let ids = m.source_message_ids()
+        if ids.length() == 0 { result = PointAnswer::Unknown; continue }
+        if !ids.contains(id) { continue }
+        for src in ids { if !session.contains(src) { return PointAnswer::Mixed } }
+        return PointAnswer::Answer(m.message_id, m.visible_text())
+      }
+      ChatRow::Draft(d) if d.source_message_ids.contains(id) && result == PointAnswer::Waiting => {
+        for src in d.source_message_ids { if !session.contains(src) { return PointAnswer::Waiting } }
+        result = PointAnswer::Streaming(d.text)
+      }
+      _ => ()
+    }
+  }
+  result
+}

@@ -1,6 +1,5 @@
 package surf.comma.android.chat.live
 
-import android.os.SystemClock
 import android.view.MotionEvent
 import android.view.View
 import androidx.activity.ComponentActivity
@@ -112,9 +111,12 @@ class ChatTaskSheetTest {
         assertTrue(body.gripHeightPx > 0)
     }
 
+    private var nextTouchTimeMs = 1_000L
+
     private fun drag(h: Home, fromY: Float, toY: Float) {
         val x = h.layout.width / 2f
-        val start = SystemClock.uptimeMillis()
+        val start = nextTouchTimeMs
+        nextTouchTimeMs += 1_000L
         val steps = 10
         h.layout.dispatchTouchEvent(MotionEvent.obtain(start, start, MotionEvent.ACTION_DOWN, x, fromY, 0))
         for (step in 1..steps) {

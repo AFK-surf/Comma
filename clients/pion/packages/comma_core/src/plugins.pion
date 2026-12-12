@@ -30,7 +30,7 @@ pub struct PluginRow {
 // PluginToolGroups.tsx:42); `reason` why an install was refused (`plugin_failure_reason`), `message` the error's words
 // for an uninstall, the station's workspace or the tool group's name. An install's or a reconnect's names its workspace
 // and where it was asked from (plugins | onboarding: its words, PluginNotices).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct PluginNotice {
   pub kind : String
   pub plugin : String
@@ -44,7 +44,7 @@ pub struct PluginNotice {
 // typed); its refusal (`plugin_failure_reason`) shown in the form. A reconnect's (`operation: "reauthorize"`,
 // plugins.ts:1040) names its connection and binding, and is sent back to `reauthorize` (pluginInstall.tsx:369); `number`
 // is the send waited on (0 none). Its workspace and origin are the install's, whatever page shows.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct PluginCredentialsAsk {
   // This form's own number (its dialog acts on this one alone)
   pub id : Int
@@ -747,7 +747,7 @@ fn Core::legacy_done(self : Core, ws : String, id : String, number : Int, kind :
 ///|
 /// The sign-in or the scan waited on (`Authorization`, plugins.ts:95): its workspace and plugin, where it was asked from,
 /// an install's or a reconnect's (of `connection`), the server's attempt (`state`) and its page ("" none to open).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct PluginAttempt {
   // This wait's own number: a new press, or a new state a check found, is another (its page opened once each).
   pub number : Int
@@ -1611,7 +1611,7 @@ fn Core::ask_credentials(self : Core, at : PluginAttempt, answer : comma_protoco
 
 ///|
 /// What an install waits on from the person (one at a time): its scan's code, or the credential it asks for.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct PluginInstallView {
   // The workspace the install is for, and the one this dialog is of (the scan's wait, or the form's number): its acts
   // name both, and act on that one alone.

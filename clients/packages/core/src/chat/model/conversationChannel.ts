@@ -5,7 +5,6 @@ import {
   type ChatCodingFacts,
   type ChatConversationFile,
   type ChatDeviceSetupOffer,
-  type ChatDraftEntry,
   type ChatMacAppItem,
   type ChatMessage as ContractChatMessage,
   type ChatMessagePart,
@@ -295,11 +294,10 @@ export type PendingSend = {
   failureAction?: "billing" | undefined;
   /** How the words came (`quick_chat`), sent with them. */
   messageType?: "quick_chat" | undefined;
-  /** Where the words were written when not in this app, sent with them and shown on the message at once. */
-  clientEntry?: ChatDraftEntry | undefined;
   skills: { location: string }[] | undefined;
   replyToMessageId?: string | undefined;
   localFiles?: CommaLocalFileRef[] | undefined;
+  screenContext?: import("@comma/chat-contract").ScreenContext | undefined;
   /** The question card this message answers. */
   questionAnswer?: QuestionAnswer | undefined;
   status: PendingSendStatus;
@@ -1372,7 +1370,8 @@ export class ConversationChannel {
       /** Files for this message alone, apart from the draft: they upload now and the message waits for them. */
       files?: AttachmentUploadInput[];
       messageType?: "quick_chat";
-      clientEntry?: ChatDraftEntry;
+      localFiles?: CommaLocalFileRef[];
+      screenContext?: import("@comma/chat-contract").ScreenContext;
       skills?: { location: string }[];
       replyToMessageId?: string;
     } = {}
@@ -1421,13 +1420,15 @@ export class ConversationChannel {
     ];
     const uploading = uploads.some((attachment) => attachment.status === "uploading");
     // A local file the host could not upload goes as its ref.
-    const localFiles = consumeDraft
-      ? this.state.draftAttachments.flatMap((attachment) =>
-          attachment.status === "uploaded" && attachment.localFile && !attachment.path
-            ? [{ ...attachment.localFile }]
-            : []
-        )
-      : [];
+    const localFiles = options.localFiles?.length
+      ? options.localFiles.map((f) => ({ ...f }))
+      : consumeDraft
+        ? this.state.draftAttachments.flatMap((attachment) =>
+            attachment.status === "uploaded" && attachment.localFile && !attachment.path
+              ? [{ ...attachment.localFile }]
+              : []
+          )
+        : [];
     // A file named by its path is listed now: the files still uploading are listed after it once they are up.
     const localPaths = consumeDraft
       ? this.state.draftAttachments.flatMap((attachment) =>
@@ -1460,8 +1461,8 @@ export class ConversationChannel {
       createdAt: this.env.now(),
       error: undefined,
       localFiles: localFiles.length > 0 ? localFiles : undefined,
+      screenContext: options.screenContext,
       messageType: options.messageType,
-      ...(options.clientEntry ? { clientEntry: options.clientEntry } : {}),
       skills: options.skills?.length ? options.skills : undefined,
       replyToMessageId: options.replyToMessageId,
       status: "sending",
@@ -1520,6 +1521,8 @@ export class ConversationChannel {
       clientRequestId?: string;
       files?: AttachmentUploadInput[];
       messageType?: "quick_chat";
+      localFiles?: CommaLocalFileRef[];
+      screenContext?: import("@comma/chat-contract").ScreenContext;
       skills?: { location: string }[];
       replyToMessageId?: string;
     } = {}
@@ -1756,8 +1759,8 @@ export class ConversationChannel {
       clientRequestId: string;
       clientDeviceId?: string;
       localFiles?: CommaLocalFileRef[];
+      screenContext?: import("@comma/chat-contract").ScreenContext;
       messageType?: "quick_chat";
-      clientEntry?: ChatDraftEntry;
       skills?: { location: string }[];
       replyToMessageId?: string;
       questionAnswer?: QuestionAnswer;
@@ -1770,12 +1773,14 @@ export class ConversationChannel {
     if (pending.questionAnswer) attrs.questionAnswer = pending.questionAnswer;
     if (pending.clientDeviceId) attrs.clientDeviceId = pending.clientDeviceId;
     if (pending.messageType) attrs.messageType = pending.messageType;
-    if (pending.clientEntry) attrs.clientEntry = pending.clientEntry;
     if (pending.skills?.length) {
       attrs.skills = pending.skills;
     }
     if (pending.localFiles?.length) {
       attrs.localFiles = pending.localFiles;
+    }
+    if (pending.screenContext) {
+      attrs.screenContext = pending.screenContext;
     }
     return this.api.sendMessage(this, attrs).pipe(
       Effect.tap((conversation) =>
@@ -3848,6 +3853,9 @@ export function normalizeServerMessages(
         ? milestonesOfBlocks(content)
         : undefined;
     const current = previousById.get(message.message_id);
+    const sourceMessageIds = exactOrderedStringArrayValue(
+      message.metadata?.source_message_ids
+    );
     const next: ChatMessage = {
       actorId: message.actor_type === "agent" ? message.agent_id : undefined,
       actorRole: messageActorRole(message, conversationKind),
@@ -3868,6 +3876,7 @@ export function normalizeServerMessages(
       ...(display ? { display } : {}),
       error: undefined,
       messageId: message.message_id,
+      ...(sourceMessageIds.length ? { sourceMessageIds } : {}),
       messageType,
       ...runBlockedOf(messageType, message.metadata),
       ...(turnFailed ? { turnFailed } : {}),
@@ -4099,13 +4108,8 @@ function canonicalMessageCreatedAtMs(message: SalixMessage) {
 
 // The server stamps the sending session's client kind and platform on user
 // messages. It is a display hint only: it names the Comma app the user typed in.
-// Words written in Raycast say so whichever session sent them: the extension's
-// own (`client_kind`), or the desktop app's after a link filled its draft
-// (`client_entry`).
 function messageClientSource(message: SalixMessage): ChatMessage["clientSource"] {
   const kind = message.metadata?.client_kind;
-  if (kind === "raycast" || message.metadata?.client_entry === "raycast")
-    return "raycast";
   if (kind === "ios") return "iphone";
   if (kind === "watch" || kind === "android" || kind === "web") return kind;
   if (kind !== "electron") return undefined;
@@ -4138,6 +4142,8 @@ function sameMessage(a: ChatMessage, b: ChatMessage) {
     a.delivery === b.delivery &&
     a.error === b.error &&
     a.messageId === b.messageId &&
+    a.sourceMessageIds?.length === b.sourceMessageIds?.length &&
+    (a.sourceMessageIds?.every((id, i) => id === b.sourceMessageIds?.[i]) ?? true) &&
     a.replyToMessageId === b.replyToMessageId &&
     a.threadRootMessageId === b.threadRootMessageId &&
     sameReplyPreview(a.replyPreview, b.replyPreview) &&
@@ -4621,7 +4627,6 @@ function combineMessages(
         })) ?? []),
       ],
       blocksKey: undefined,
-      ...(item.clientEntry ? { clientSource: item.clientEntry } : {}),
       createdAt: item.createdAt,
       createdBy: undefined,
       delivery: item.status === "failed" ? "failed" : "sending",

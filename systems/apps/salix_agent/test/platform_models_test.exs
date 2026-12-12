@@ -325,6 +325,32 @@ defmodule SalixAgent.PlatformModelsTest do
     end
   end
 
+  test "a platform-routed Claude choice still resolves after losing its inferred effort", c do
+    assert {:ok, _} =
+             AccountPool.create(AccountPool.platform_tenant(), %{
+               "credential_kind" => "provider_api_key",
+               "source" => "anthropic",
+               "api_key" => "sk-platform-anthropic-test"
+             })
+
+    for model <- ["claude-haiku-4-5", "claude-sonnet-4-5", "claude-sonnet-5-5"] do
+      choice = %{
+        "kind" => "platform",
+        "tier" => "worker",
+        "model" => model,
+        "reasoning_effort" => "low"
+      }
+
+      assert {:ok, llm} = ModelChoice.resolve_llm(choice, c.tenant)
+      assert llm["model"] == model
+      assert llm["protocol"] == "anthropic"
+      assert llm["reasoning_effort"] == if(model == "claude-sonnet-5-5", do: "low")
+    end
+
+    assert {:error, :invalid_model_configuration} =
+             PlatformModels.routed_record("claude-haiku-4-5", "turbo")
+  end
+
   test "the platform route table names models of the worker tier only", c do
     entry_model = fn model ->
       %{"key" => "hard", "description" => "Hard tasks", "model" => model}

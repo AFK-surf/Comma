@@ -370,6 +370,51 @@ describe("a Quick Chat message", () => {
         ?.state?.messages.map(({ text }) => text);
   };
 
+  it("sends a selection with one registered crop and a reply through an open Home", async () => {
+    const t = setup();
+    await openHome(t);
+    const screen_context = {
+      app: { name: "Notes", bundle_id: "example.notes" },
+      target: { value: "Chart" },
+    };
+    const result = t.client.call("quickChat.sendMessage", {
+      client_request_id: request,
+      workspace: "wsp",
+      text: words,
+      screen_context,
+      reply_to_message_id: "previous",
+      local_files: [
+        {
+          localFileRef: "image",
+          displayName: "Selection.png",
+          mediaType: "image/png",
+          size: 48,
+        },
+      ],
+    });
+    await t.time.pass(100);
+    expect(await result).toMatchObject({ message_id: "m-new" });
+    expect(t.api.seen("POST", messages).map((r) => r.body)).toEqual([
+      {
+        ...body,
+        screen_context,
+        reply_to_message_id: "previous",
+        message: {
+          content: [
+            body.message,
+            {
+              type: "local_file",
+              local_file_ref: "image",
+              display_name: "Selection.png",
+              media_type: "image/png",
+              size: 48,
+            },
+          ],
+        },
+      },
+    ]);
+  });
+
   it("shows the words in an open Home at once, before the server answers, without asking for Home again", async () => {
     const t = setup();
     const shown = await openHome(t);

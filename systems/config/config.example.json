@@ -157,16 +157,6 @@
     "feishu_action_activation_enabled": false,
     "lark_action_activation_enabled": false
   },
-  "vm": {
-    "default_provider": "cloudflare",
-    "providers": {
-      "cloudflare": {
-        "enabled": true,
-        "gateway_base_url": "https://salix-vm-gateway-staging.afk.surf",
-        "gateway_secret": "replace-with-salix-vm-gateway-secret"
-      }
-    }
-  },
   "cloud_vm_archives": {
     "r2": {
       "endpoint": "https://<account>.r2.cloudflarestorage.com",

@@ -20,7 +20,7 @@ pub let parity_clock_ms : Int64 = fixture_now_ms + 561L * day_ms
 
 ///|
 /// The day an Inbox group holds (groupInboxItems): today, yesterday, or an earlier day by its short date.
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum InboxDay {
   Today
   Yesterday
@@ -31,7 +31,7 @@ pub enum InboxDay {
 /// The host's live Inbox (comma_core's): its rows newest first, the ids of the unread ones, whether the server has
 /// more, whether its next page is being read, and why that page's last read failed ("" it did not), until it is asked
 /// again.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct InboxFeed {
   rows : Array[TaskItem]
   unread : Array[String]
@@ -79,7 +79,7 @@ pub let task_loop_filter_keys : Array[String] = ["scheduled", "event_triggered",
 ///|
 /// What the Inbox's filter lets through (inboxFilters.ts InboxFilters): for each section that narrows, the choices it
 /// lets through. A section not listed lets every row through (`undefined`; for the status, every bucket).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct InboxFilters {
   narrowed : Array[(String, Array[String])]
 }
@@ -319,7 +319,7 @@ pub fn inbox_position(rows : Array[TaskItem], id : String) -> (Int, Int) {
 /// What a palette row opens: a task, an app command, an application menu command, or a file in Drive; what the
 /// server found for the words typed: a Task (its conversation) or a file a Task's Agents attached (its Task, Message
 /// and index in it).
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum PaletteEntry {
   PaletteTask(String)
   PaletteAction(Shortcut)
@@ -332,7 +332,7 @@ pub enum PaletteEntry {
 ///|
 /// A command of the desktop app's application menu the palette offers after the shortcuts' (AppCommandPalette
 /// `menuPaletteActions`), each while what owns it has it enabled.
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum MenuCommand {
   CheckUpdates
   RecordStart
@@ -419,7 +419,7 @@ pub fn MenuCommand::moves(self : MenuCommand) -> Bool {
 /// A Task the server found for the words typed (`taskSearchResultSchema` as AppCommandPalette shows it): its
 /// conversation, its title and the spans of it marked, the excerpt of the Message that matched and its spans ("" none),
 /// that Message ("" none), and when it changed (0 unknown).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct TaskHit {
   id : String
   title : String
@@ -433,7 +433,7 @@ pub struct TaskHit {
 ///|
 /// A file a Task's Agents attached whose name holds the words (`taskFileSchema`): its Task and that Task's title, the
 /// Message and its index in it, its name, whether it is an image, its media type and size, and when it came.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct TaskFileHit {
   task : String
   task_title : String
@@ -449,7 +449,7 @@ pub struct TaskFileHit {
 ///|
 /// What the server found for `query` (useTaskSearch, useTaskFileSearch): searching | ready | invalid | error, the
 /// Tasks, and the files (shown once their search answered).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct PaletteFound {
   query : String
   status : String
@@ -460,7 +460,7 @@ pub struct PaletteFound {
 ///|
 /// What the palette's list shows (CommandPalette): its rows, the Comma mark while it waits for Tasks with nothing else
 /// to show (`waitsForTasks`), or, with nothing, why (the i18n key: none found, an invalid search, the search failed).
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum PaletteShows {
   PaletteRows
   PaletteWaits
@@ -475,7 +475,7 @@ pub fn task_file_key(message : String, index : Int) -> String {
 
 ///|
 /// A palette group: its heading's i18n key and its rows.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct PaletteGroup {
   heading : String
   entries : Array[PaletteEntry]
@@ -483,7 +483,7 @@ pub struct PaletteGroup {
 
 ///|
 /// The palette while open: the words typed and the row lit (an index into its rows in order).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct Palette {
   query : String
   active : Int
@@ -931,7 +931,7 @@ pub fn palette_move(active : Int, delta : Int, count : Int) -> Int {
 /// What the Chat Sidebar has chosen to show (sidebar.pion has its tabs): the Task's context, a file previewed (its files
 /// where none is), the workers running, a participant's session history, a browser page, or another of its tabs
 /// (`SideTab`: a Task, an app, a screen, a branch's changes, a link).
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum SidebarTab {
   Context
   Files
@@ -977,7 +977,7 @@ pub fn sidebar_drawn_width(width : Double, frame : Double, rail : Bool, content_
 
 ///|
 /// A choice of a question card (ChatQuestionChoice): its id, label, what it means, and whether the agent recommends it.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct Choice {
   id : String
   label : String
@@ -988,7 +988,7 @@ pub struct Choice {
 ///|
 /// One option of a dynamic UI `options` card (pick layout): its id, primary words, meta line, price, tags, reason and
 /// whether it is recommended.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct CardOption {
   id : String
   primary : String
@@ -1001,7 +1001,7 @@ pub struct CardOption {
 
 ///|
 /// A stage of a `schedule` card's stages layout: done, current or upcoming.
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum StageState {
   StageDone
   StageCurrent
@@ -1010,7 +1010,7 @@ pub enum StageState {
 
 ///|
 /// A stage: its label, state and detail ("" none).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct Stage {
   label : String
   state : StageState
@@ -1020,7 +1020,7 @@ pub struct Stage {
 ///|
 /// A field an agent request asks for (AgentRequestCard secret fields): its name, label, whether it is a secret and
 /// whether it may be left empty.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct RequestField {
   name : String
   label : String
@@ -1032,7 +1032,7 @@ pub struct RequestField {
 /// How a question card is answered (ChatQuestionPart): `multi` its choices are checkboxes, several picked
 /// (`multi_select`); `allow_other` it has the Other row, the person's own words (`allow_other`); `dismiss` its skip
 /// dismisses it (`skip_behavior: "dismiss"`: Dismiss, not Skip).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct QuestionMeta {
   multi : Bool
   allow_other : Bool
@@ -1046,7 +1046,7 @@ pub let question_plain : QuestionMeta = QuestionMeta::{ multi: false, allow_othe
 ///|
 /// A card in a chat: a question to answer (its choices, its Other words, or skip), a dynamic UI options card, a
 /// dynamic UI stages card, or an agent's request for values to fill in.
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum Card {
   Question(String, String, Array[Choice], QuestionMeta)
   Options(String, String, Array[CardOption])
@@ -1062,7 +1062,7 @@ pub enum Card {
 
 ///|
 /// A card's state as the host knows it (`AppAction::CardsLoaded`).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct CardMark {
   id : String
   state : CardState
@@ -1070,7 +1070,7 @@ pub struct CardMark {
 
 ///|
 /// What became of a card: still open, answered with a choice (or an option, or values sent), or skipped.
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum CardAnswer {
   Open
   Picked(String)
@@ -1088,7 +1088,7 @@ pub enum CardAnswer {
 /// fields, its answer; a question's picks where it takes several (in its choices' order), and its Other words and
 /// whether they are chosen; whether its answer was refused (`failed`: QuestionCard.tsx `part.state.status === "failed"`,
 /// the card open again with what was sent, its error and Retry shown until it is sent again).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct CardState {
   pick : String
   values : Array[(String, String)]
@@ -1337,7 +1337,7 @@ pub fn request_ready(fields : Array[RequestField], s : CardState) -> Bool {
 
 ///|
 /// What a Drive file is for its preview: Markdown, code, an image, a PDF, an Office document, or other.
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum FileKind {
   KindMarkdown
   KindCode
@@ -1351,7 +1351,7 @@ pub enum FileKind {
 /// A Drive space (DriveSpaceRail): its id, name, whether Comma serves it (remote), whether it syncs to this device and
 /// whether a client may change what is in it (`writable`: Add files, a new folder, Delete; the hosted Drive and Task
 /// Files are read-only, drive/index.ts `writable: false`).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct DriveSpace {
   id : String
   name : String
@@ -1363,7 +1363,7 @@ pub struct DriveSpace {
 ///|
 /// A Drive entry: its id, space, folder path (segments), name, whether it is a folder, size in bytes, last change (ms,
 /// UTC), versions, kind and what it holds (text kinds; "" else).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct DriveFile {
   id : String
   space : String
@@ -1379,7 +1379,7 @@ pub struct DriveFile {
 
 ///|
 /// How Drive lists a folder: rows or tiles.
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum DriveView {
   DriveList
   DriveGrid
@@ -1387,7 +1387,7 @@ pub enum DriveView {
 
 ///|
 /// Where Drive is: the space open, the folder path in it, the view, and the file previewed beside the list.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct DriveAt {
   space : String
   path : Array[String]
@@ -1442,7 +1442,7 @@ pub fn kind_of_name(name : String) -> FileKind {
 /// Markdown and code drawn from their text, plain text as it is (`.txt`, `.log`), a table (`.csv`, `.tsv`), a web
 /// page's source (`.html`), a vector picture (`.svg`), a picture, audio or video in the player, a PDF in the host's
 /// document view, an Office document read natively; None has no preview.
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum PreviewAs {
   AsMarkdown
   AsCode
@@ -1548,7 +1548,7 @@ pub fn drive_listing(files : Array[DriveFile], space : String, path : Array[Stri
 
 ///|
 /// A column Drive's list sorts by (driveStore.ts `DriveSortColumn`).
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum DriveSortColumn {
   SortName
   SortVersions
@@ -1558,7 +1558,7 @@ pub enum DriveSortColumn {
 
 ///|
 /// How Drive's list is sorted (driveStore.ts `DriveSort`): a column, and whether from the largest down.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct DriveSort {
   column : DriveSortColumn
   desc : Bool
@@ -1582,7 +1582,7 @@ pub fn DriveSort::pressed(self : DriveSort, col : DriveSortColumn) -> DriveSort 
 ///|
 /// A folder row of a listing: the folder's entry and the ids of every file under it (its subfolders' too), gathered in
 /// the one pass the listing makes (DriveFileList.tsx `subfoldersOf`'s descendants).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct DriveFolderRow {
   file : DriveFile
   under : Array[String]
@@ -1592,7 +1592,7 @@ pub struct DriveFolderRow {
 /// What a folder of a space lists, made in one pass over the files (no folder's files counted by going over all of
 /// them again): its folders by name, its files in `sort`'s order, and every file the folder holds at any depth (what
 /// select all stands for, DriveFileList.tsx `visibleFiles`).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct DriveRows {
   folders : Array[DriveFolderRow]
   files : Array[DriveFile]
@@ -1978,7 +1978,7 @@ pub fn drive_size_label(bytes : Int64) -> String {
 ///|
 /// What a plugin is: an IM channel (a bot in a chat app), an integration with an MCP server, or one connected through
 /// an account.
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum PluginKind {
   Channel
   Mcp
@@ -1987,7 +1987,7 @@ pub enum PluginKind {
 
 ///|
 /// Where a plugin is: not added, connected, or added and waiting for a sign-in.
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum PluginStatus {
   Available
   Connected
@@ -1997,7 +1997,7 @@ pub enum PluginStatus {
 ///|
 /// A plugin (PluginDefinition): its id, name, summary, description, its brand's icon export name, kind, category's
 /// i18n key or name, status, MCP tools, skills, and capability flags (`stations`, `tool_groups`, `locked`).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct Plugin {
   id : String
   name : String
@@ -2035,7 +2035,7 @@ pub fn fixture_plugins() -> Array[Plugin] {
 
 ///|
 /// Where the catalog's read is (PluginsValue `status`): not read yet, listed, or it could not be read.
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum PluginsLoad {
   PluginsLoading
   PluginsReady
@@ -2045,7 +2045,7 @@ pub enum PluginsLoad {
 ///|
 /// What a plugin is at (PluginActivity): its install or its uninstall asked of the server, or its install waiting on the
 /// person in the browser.
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum PluginActivity {
   PluginInstalling
   PluginUninstalling
@@ -2054,7 +2054,7 @@ pub enum PluginActivity {
 
 ///|
 /// The catalog as it is worked on: its read, and each plugin at something (the rest rest).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct PluginsFeed {
   load : PluginsLoad
   acting : Array[(String, PluginActivity)]
@@ -2148,7 +2148,7 @@ pub fn find_plugin(ps : Array[Plugin], id : String) -> Option[Plugin] {
 
 ///|
 /// A Mini App (MiniAppEntry): its id, name, state words, what it is about, and whether it can run.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct MiniApp {
   id : String
   name : String
@@ -2159,7 +2159,7 @@ pub struct MiniApp {
 
 ///|
 /// How the Apps page shows its apps (AppsView): a gallery of cards or a list.
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum AppsView {
   Gallery
   AppsList
@@ -2203,7 +2203,7 @@ pub fn find_app(apps : Array[MiniApp], id : String) -> Option[MiniApp] {
 
 ///|
 /// What a person may do in the workspace's shared tasks: host them, edit, or only read.
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum Role {
   Host
   Editor
@@ -2235,7 +2235,7 @@ pub fn role_of_person(id : String) -> Role {
 ///|
 /// Where a row of a person's Tasks goes when pressed: its Task, the Inbox (an invite to a Task together), or a
 /// request's own page in the Inbox (its Inbox row id).
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum PersonOpen {
   PersonTask(String)
   PersonInbox
@@ -2248,7 +2248,7 @@ pub enum PersonOpen {
 /// waits for the account, it waits for the other person, when it last moved (ms), the word said instead of the time
 /// (`declined` | `expired` | `withdrawn` | `pending`, "" none), the action its menu offers (`decline` | `withdraw` |
 /// `delete`, "" none) and the request it acts on, and where it goes.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct PersonTaskRow {
   pub key : String
   pub together : Bool
@@ -2589,7 +2589,7 @@ pub fn card_image_files(s : CardState, images : Attachments) -> Array[(String, S
 /// a code pasted back from the page; `FillApp` an app's id and secret), an account connected on the provider's page
 /// (`form`: a secret filled in on Comma's own form; `code`: the device code entered there, "" none), this device's
 /// position, a phone (`simulator`: a computer's iOS Simulator), or a plugin (its id and workspace).
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum AskKind {
   AskFill(Array[RequestField], AskFill)
   AskPage(Bool, String)
@@ -2599,7 +2599,7 @@ pub enum AskKind {
 }
 
 ///|
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum AskFill {
   FillSecret
   FillPaste
@@ -2609,7 +2609,7 @@ pub enum AskFill {
 ///|
 /// Whose account a request is for, which words its title and receipt take (`requestTitle`, AgentRequestCard.tsx:87):
 /// a secret Comma keeps, a command-line tool's login, or a provider's account.
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum AskAccount {
   AccountSecret
   AccountCli
@@ -2624,7 +2624,7 @@ pub enum AskAccount {
 /// cancelled | failed) with its `outcome` ("" none); `expires_at` Unix ms. `busy` an answer of the person's is on its
 /// way; `failure` why the last one was refused ("" none, `forbidden`, else another code). A plugin's `activity` is the
 /// Plugins page's (idle | installing | authorizing) and `scan` the code a scan shows (step, link).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct AgentAsk {
   id : String
   kind : AskKind
@@ -2704,7 +2704,7 @@ pub fn ask_clock(seconds : Int) -> String {
 ///|
 /// How a request stands at `now_ms`: still asked, or ended. A deadline that passed ends it, though the server settles
 /// it only when it is next read (AgentRequestCard.tsx:714 `expired`).
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum AskEnd {
   // (still asked)
   AskOpen
@@ -2758,7 +2758,7 @@ pub fn AgentAsk::end(self : AgentAsk, now_ms : Int64) -> AskEnd {
 /// unavailable), the answer last given (decline | share | fill | decide), which a refusal's words are chosen by, and
 /// the values last sent while their answer is awaited or was refused (`kept`: given back to the fields; let go once the
 /// server took them).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct AskLocal {
   opened : Bool
   sent : Bool
@@ -2776,7 +2776,7 @@ pub fn ask_local_blank() -> AskLocal {
 ///|
 /// Where this device is, as its host answers a location request (`authorizeSystemLocation`, `devicePosition`): refused
 /// by the person or the system, not to be had, or the position (latitude, longitude, the accuracy in metres if known).
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum AskPosition {
   PositionDenied
   PositionUnavailable
@@ -2785,7 +2785,7 @@ pub enum AskPosition {
 
 ///|
 /// What a person does on a request's card. `AskSend` carries the fields' values as typed (name, value).
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum AskAct {
   AskDecline(AgentAsk)
   AskDecide(AgentAsk, Bool)
@@ -2805,7 +2805,7 @@ pub enum AskAct {
 
 ///|
 /// What the host carries out for a request's card (`Effect::Ask`), each by the card's id.
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum AskFx {
   Decline(String)
   Decide(String, Bool)

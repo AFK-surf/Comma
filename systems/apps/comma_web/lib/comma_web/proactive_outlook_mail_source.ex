@@ -36,18 +36,7 @@ defmodule CommaWeb.ProactiveOutlookMailSource do
                true <- is_binary(me["id"]) and me["id"] != "",
                mailbox when is_binary(mailbox) and mailbox != "" <-
                  Enum.find([me["mail"], me["userPrincipalName"]], &(is_binary(&1) and &1 != "")),
-               {:ok, message} <-
-                 get(
-                   settings,
-                   session,
-                   @graph <>
-                     "/messages/" <>
-                     URI.encode(message_id, &URI.char_unreserved?/1) <> "?$select=" <> @fields
-                 ),
-               true <- message["id"] == message_id and valid_id?(message["conversationId"]),
-               {:ok, thread} <-
-                 get(settings, session, conversation_url(message["conversationId"])),
-               {:ok, result} <- normalize(message, thread, mailbox) do
+               {:ok, message, result} <- thread(&get(settings, session, &1), message_id, mailbox) do
             {:ok, Map.merge(result, attachments(settings, session, message))}
           else
             {:error, _} = error -> error
@@ -59,6 +48,26 @@ defmodule CommaWeb.ProactiveOutlookMailSource do
       end
     else
       {:error, :invalid_message_id}
+    end
+  end
+
+  def anchored_thread(request, id, mailbox) do
+    get = &request.("GET", &1, parameters: [@text_body])
+    with {:ok, _, mail} <- thread(get, id, mailbox), do: {:ok, mail}
+  end
+
+  defp thread(get, id, mailbox) do
+    url =
+      @graph <> "/messages/" <> URI.encode(id, &URI.char_unreserved?/1) <> "?$select=" <> @fields
+
+    with {:ok, %{"id" => ^id} = message} <- get.(url),
+         true <- valid_id?(message["conversationId"]),
+         {:ok, rows} <- get.(conversation_url(message["conversationId"])),
+         {:ok, result} <- normalize(message, rows, mailbox) do
+      {:ok, message, result}
+    else
+      {:error, _} = error -> error
+      _ -> {:error, :invalid_mail_response}
     end
   end
 

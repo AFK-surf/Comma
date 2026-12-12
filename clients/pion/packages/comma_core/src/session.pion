@@ -61,6 +61,8 @@ fn Core::publish(self : Core, phase : comma_protocol::SessionPhase) -> Unit {
     comma_protocol::SessionPhase::SignedOut(_) => if self.account_key != "" { self.forget_account() }
     _ => ()
   }
+  // (the presence's loop follows the account: activity.pion)
+  self.activity_follow()
 }
 
 fn Core::publish_signed_in(self : Core, p : comma_protocol::SessionProjection) -> Unit {

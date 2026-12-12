@@ -392,18 +392,6 @@ defmodule CommaWeb.MemberPortrait do
     |> Enum.join("\n")
   end
 
-  @doc """
-  Recent calendar meetings already in the pool (Google Calendar, Outlook, or
-  Feishu/Lark calendar events), prioritizing collaborative meetings with other
-  attendees and deduplicating recurring titles, with zero extra provider reads.
-  """
-  def calendar_signals(%RecommendationProfile{id: id}) do
-    id
-    |> Comma.MemberSourceItems.current()
-    |> Enum.flat_map(&(&1.items || []))
-    |> calendar_signals_from_items()
-  end
-
   @doc false
   def calendar_signals_from_items(items) when is_list(items) do
     for item <- items,

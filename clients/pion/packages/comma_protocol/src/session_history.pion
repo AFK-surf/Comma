@@ -31,7 +31,7 @@ pub fn session_history_events_path(
   }
 }
 
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct HistoryExecution {
   pub id : String
   pub lane : String
@@ -43,7 +43,7 @@ pub struct HistoryExecution {
   pub live : Bool
 }
 
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct HistoryInputSource {
   pub provider : String
   pub actor_type : String
@@ -54,7 +54,7 @@ pub struct HistoryInputSource {
 // What a Worker's step reads of a tool's arguments (workerProgress.ts `stepDetail`, `entryArguments`): whether the
 // arguments are an object with any key (an echo replaces the one before only then), and each key the step reads that
 // they have, with its words on one line (`words`), or None where it is null. `file_ref` holds the words of its `path`.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct HistoryStepArgs {
   pub any : Bool
   pub fields : Array[(String, Option[String])]
@@ -132,7 +132,7 @@ pub fn history_step_args(args : json::Json) -> HistoryStepArgs {
   HistoryStepArgs::{ any, fields }
 }
 
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct HistoryToolCall {
   pub id : String
   pub name : String
@@ -144,7 +144,7 @@ pub struct HistoryToolCall {
   pub step_args : HistoryStepArgs
 }
 
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct HistoryModelMetrics {
   pub model : String
   pub input_tokens : Option[Int64]
@@ -154,7 +154,7 @@ pub struct HistoryModelMetrics {
   pub ttft_ms : Option[Int64]
 }
 
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct HistoryRecord {
   pub id : String
   pub kind : String
@@ -184,7 +184,7 @@ pub struct HistoryRecord {
   pub step_args : HistoryStepArgs
 }
 
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct HistoryPage {
   pub conversation_id : String
   pub participant_id : String
@@ -193,7 +193,7 @@ pub struct HistoryPage {
   pub next_before : Option[String]
 }
 
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct HistoryFrame {
   pub conversation_id : String
   pub participant_id : String

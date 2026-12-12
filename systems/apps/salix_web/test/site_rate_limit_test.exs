@@ -20,14 +20,14 @@ defmodule SalixWeb.SiteRateLimitTest do
     start_supervised!({PodB, url: url})
     key = "two-pods-" <> unique()
 
-    results =
-      [PodA, PodB, PodA, PodB]
-      |> Enum.map(fn pod ->
+    tasks =
+      Enum.map([PodA, PodB, PodA, PodB], fn pod ->
         SystemsRuntime.Task.async(fn ->
           RedisLimit.sliding_window(pod, @prefix, key, 60_000, 3, 2_000)
         end)
       end)
-      |> SystemsRuntime.Task.await_many(:infinity)
+
+    results = SystemsRuntime.Task.await_many(tasks, :infinity)
 
     assert Enum.count(results, &match?({:allow, _}, &1)) == 3
     assert Enum.count(results, &match?({:deny, _}, &1)) == 1

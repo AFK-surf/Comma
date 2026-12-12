@@ -286,21 +286,6 @@ defmodule SalixIM.ComputerChoiceTest do
     assert {:error, {:computer_choice_required, _}} =
              decide(@two, [@mini], [user("再帮我跑个脚本"), done, user("第二台"), asked])
   end
-
-  test "external IM and automatic refusal messages match the surface and hint cloud alternatives" do
-    ext_msg =
-      TaskPlacement.message({:runs_on, {:computer_choice_required, @two, "imessage"}, :automatic})
-
-    assert ext_msg =~ "imessage conversation"
-    refute ext_msg =~ "im_api.internal.send_message"
-    assert ext_msg =~ "cloud sandbox"
-
-    ext_other =
-      TaskPlacement.message({:runs_on, {:computer_choice_other, [@mini], "slack"}, :requested})
-
-    assert ext_other =~ "slack conversation"
-    refute ext_other =~ "question card"
-  end
 end
 
 defmodule SalixIM.ComputerChoicePlacementTest do

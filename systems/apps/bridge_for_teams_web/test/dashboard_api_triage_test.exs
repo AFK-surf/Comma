@@ -1,6 +1,4 @@
 defmodule BridgeForTeamsWeb.DashboardAPITriageTest do
-  require SystemsRuntime.Proc
-
   @moduledoc """
   The Slack triage API behind the React pages at `/orgs/:org/triage`,
   `/triage/timeline` and `/triage/knowledge`: the Agent roster and its Slack
@@ -973,37 +971,6 @@ defmodule BridgeForTeamsWeb.DashboardAPITriageTest do
 
   defp restore(app, key, nil), do: SystemsRuntime.delete_env(app, key)
   defp restore(app, key, value), do: SystemsRuntime.put_env(app, key, value)
-
-  defp query_count(conn, path) do
-    test_pid = SystemsRuntime.Proc.self()
-    handler = "triage-query-count-#{unique()}"
-
-    :ok =
-      SystemsRuntime.Telemetry.attach(
-        handler,
-        [:bridge_for_teams, :repo, :query],
-        fn _event, _measurements, _metadata, _config ->
-          if SystemsRuntime.Proc.self() == test_pid,
-            do: SystemsRuntime.Proc.send(test_pid, :repo_query)
-        end,
-        nil
-      )
-
-    try do
-      conn |> get(path) |> json_response(200)
-      count_messages(0)
-    after
-      SystemsRuntime.Telemetry.detach(handler)
-    end
-  end
-
-  defp count_messages(count) do
-    SystemsRuntime.Proc.receive do
-      :repo_query -> count_messages(count + 1)
-    after
-      0 -> count
-    end
-  end
 
   # The router Agent of a project in another org.
   defp foreign_router_agent do

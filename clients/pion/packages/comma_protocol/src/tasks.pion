@@ -137,7 +137,7 @@ pub let TASK_CLIENT_PLATFORMS : Array[String] = ["macos", "windows", "linux", "i
 // What Tasks narrows its list to besides the status: labels (a Task with any of them), where it came from (`origin`,
 // the filter menu's "platform": any of them) and the client it was asked from (any of them). An empty set narrows
 // nothing.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct TaskFacets {
   pub labels : Array[String]
   pub origins : Array[String]
@@ -207,7 +207,7 @@ pub fn task_matches_facets(t : TaskConversation, f : TaskFacets) -> Bool {
 // branch); or such a sandbox with what runs it (`SandboxPlace`: owner, name, base, the runtime `codex` or `claude`
 // (`model.provider`), its model ("" the runtime's default) and the subscription it runs on (`account_id`, "" none),
 // as NewStationTaskDialog's Create sends them).
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum TaskPlace {
   CloudPlace
   // A cloud catalog model (`id`, `effort`: "" = default; `id == ""`: `{kind: platform}`).
@@ -318,14 +318,14 @@ pub fn plugin_station_disconnect_path(workspace : String, plugin : String, stati
 }
 
 // One station of a still.fail workspace (#6533).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct WorkspaceStation {
   pub id : String
   pub name : String
 }
 
 // A still.fail device a plugin connected, with its workspace's stations as it last said them.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct TaskDevice {
   pub id : String
   pub name : Option[String]
@@ -484,7 +484,7 @@ pub fn decode_task_order(v : json::Json, path : String) -> Result[Array[(String,
 // `station` with its device and name, `sandbox` with its state, why, and repository `owner/name`); its model (`platform`
 // Comma's own, `catalog` by name, `runtime` by provider and name; "" none said); the model's maker (`vendor`, `comma`
 // for Comma's own; "" not said).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct TaskRunInfo {
   pub place : String
   pub device_id : String
@@ -551,7 +551,7 @@ pub fn read_task_run(v : json::Json) -> Option[TaskRunInfo] {
 // A Worker session of a Task several sessions work on (`commaWorkerSessionSchema`, api-schemas.ts:513): its
 // participant, its label, its model and runtime ("" not said), whether it is the primary one, its state (`active`,
 // `waiting`, `error`, `stopped`) and what it does now.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct WorkerSessionInfo {
   pub participant_id : String
   pub label : String
@@ -637,7 +637,7 @@ pub fn task_labels_body(labels : Array[String]) -> json::Json {
 // What a Task runs on next (`ChatTaskRunChoice`): its place (`salix`, `cloud_vm`, `station` with its device,
 // `sandbox`), and its model (`model_kind` "" the place's own default, `catalog` a catalog model with its reasoning
 // effort ("" none), `runtime` a runtime's provider and model ("" its default)).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct TaskRunChoice {
   pub place : String
   pub device_id : String
@@ -705,7 +705,7 @@ pub let TASK_TURN_FAILED : String = "task_turn_failed"
 /// Structured station turn failure (`ChatTurnFailure` in `@comma/chat-contract` / `turnFailure.ts`):
 /// `reason` (`failed`, `exited`, `oom`, `auth`, `rate_limit`, `no_result`, `other`), human-readable `error`,
 /// and optional structured provider/runtime `code` ("" when absent, e.g. `claude_code_version_too_old`).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct TurnFailure {
   pub reason : String
   pub error : String
@@ -1016,7 +1016,7 @@ pub fn message_milestones(m : SalixMessage) -> (Array[String], Bool) {
 // task-feed`, Comma.TaskFeed.list: `limit` 1..50, `cursor`, `attention`) ---------------------------------------------
 
 // A step of a feed entry (`taskFeedMilestoneSchema`): its words, when (epoch ms; 0 not said) and its message ("" none).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct TaskFeedMilestone {
   pub title : String
   pub at_ms : Int64
@@ -1024,7 +1024,7 @@ pub struct TaskFeedMilestone {
 }
 
 // A picture or video an entry shows (`taskFeedMediaSchema`).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct TaskFeedMedia {
   pub attachment_id : String
   pub mime_type : String
@@ -1034,7 +1034,7 @@ pub struct TaskFeedMedia {
 }
 
 // A file an entry names (`taskFeedFileSchema`).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct TaskFeedFile {
   pub name : String
   pub mime_type : String
@@ -1042,7 +1042,7 @@ pub struct TaskFeedFile {
 
 // A Task Feed entry (`taskFeedEntrySchema` and task-feed.ts `feedEntry`): times in epoch ms (a value under 10^10 read
 // as seconds), the Task's status bucket worked out as `taskStatusBucket` does, `review_version` 0 where none was said.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct TaskFeedEntry {
   pub id : String
   pub conversation_id : String
@@ -1070,7 +1070,7 @@ pub struct TaskFeedEntry {
 }
 
 // A page of the feed: its entries newest first as the server sends them, whether more follow and the cursor to them.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct TaskFeedPage {
   pub entries : Array[TaskFeedEntry]
   pub has_more : Bool

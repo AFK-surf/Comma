@@ -1,5 +1,4 @@
 import type {
-  ChatDraftEntry,
   ChatConversationFile,
   ChatTaskRunChoice,
   ManualTaskStatus,
@@ -193,14 +192,13 @@ export class CoreConversationChannel implements ChatChannel {
     return this.#state;
   }
 
-  setDraft(draft: string, entry?: ChatDraftEntry) {
+  setDraft(draft: string) {
     const optimistic = this.#draft;
     optimistic.beginEdit();
     this.#state = { ...this.#state, draft };
     this.#emit();
     const edit = this.#call<Receipt>("chatView.setDraft", {
       draft,
-      ...(entry ? { entry } : {}),
     });
     void edit.then(
       (receipt) => {

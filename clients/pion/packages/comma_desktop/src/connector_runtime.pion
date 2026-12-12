@@ -56,7 +56,7 @@ pub fn connector_proxy(settings : comma_net::ProxySettings, server : String) -> 
 
 // --- Connector status & device/scope state files ---------------------------------------------------------------------
 
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct ConnectorStatus {
   pub connector_run_id : String
   pub device_id : String
@@ -185,7 +185,12 @@ pub fn read_stable_device_id(data_dir : String, workspace_id : String) -> Option
 pub fn write_stable_device_id(data_dir : String, workspace_id : String, device_id : String) -> Bool {
   let dir = connector_workspace_state_dir(data_dir, workspace_id)
   let _ = fs_mkdir_private(dir)
-  let body = comma_protocol::encode(comma_protocol::jobj([("stable_device_id", comma_protocol::jstr(device_id))]))
+  let body = comma_protocol::encode(
+    comma_protocol::jobj([
+      ("deviceId", comma_protocol::jstr(device_id)),
+      ("stable_device_id", comma_protocol::jstr(device_id)),
+    ]),
+  )
   fs_write_atomic(dir + "/device.json", body, mode_0600=true)
 }
 

@@ -17,15 +17,16 @@ import { ensureCompiled, viteIsServer } from "../../scripts/compiled-catalogs.mj
 function checkout() {
   const root = mkdtempSync(join(tmpdir(), "comma-i18n-"));
   const directory = join(root, "clients/packages/i18n");
-  mkdirSync(join(directory, "messages"), { recursive: true });
+  const messagesDirectory = join(root, "clients/shared/i18n/messages");
+  mkdirSync(messagesDirectory, { recursive: true });
   mkdirSync(join(directory, "project.inlang"), { recursive: true });
   writeFileSync(join(root, "pnpm-lock.yaml"), "lockfileVersion: 1");
-  writeFileSync(join(directory, "messages/en.json"), '{"greeting":"Hello"}');
+  writeFileSync(join(messagesDirectory, "en.json"), '{"greeting":"Hello"}');
   writeFileSync(join(directory, "project.inlang/settings.json"), "{}");
   const output = join(directory, "src/paraglide");
   const compilations: string[] = [];
   const compile = async (job: { outdir: string; isServer?: string }) => {
-    const catalog = readFileSync(join(directory, "messages/en.json"), "utf8");
+    const catalog = readFileSync(join(messagesDirectory, "en.json"), "utf8");
     compilations.push(catalog);
     rmSync(job.outdir, { recursive: true, force: true });
     mkdirSync(join(job.outdir, "messages"), { recursive: true });
@@ -35,6 +36,7 @@ function checkout() {
   return {
     root,
     directory,
+    messagesDirectory,
     output,
     compilations,
     ensure: (given: { isServer?: string; cache?: string } = {}) =>
@@ -44,19 +46,19 @@ function checkout() {
 
 describe("compiled message catalogs", () => {
   it("compiles once for the same catalogs and again when one changes", async () => {
-    const { directory, output, compilations, ensure } = checkout();
+    const { messagesDirectory, output, compilations, ensure } = checkout();
 
     expect(await ensure()).toBe("compiled");
     expect(await ensure()).toBe("current");
     expect(compilations).toHaveLength(1);
 
-    writeFileSync(join(directory, "messages/en.json"), '{"greeting":"Hi"}');
+    writeFileSync(join(messagesDirectory, "en.json"), '{"greeting":"Hi"}');
     expect(await ensure()).toBe("compiled");
     expect(readFileSync(join(output, "messages/en.js"), "utf8")).toBe(
       '{"greeting":"Hi"}'
     );
 
-    writeFileSync(join(directory, "messages/zh-CN.json"), '{"greeting":"你好"}');
+    writeFileSync(join(messagesDirectory, "zh-CN.json"), '{"greeting":"你好"}');
     expect(await ensure()).toBe("compiled");
     expect(compilations).toHaveLength(3);
   });
@@ -89,9 +91,9 @@ describe("compiled message catalogs", () => {
   });
 
   it("does not take a failed compilation for an output", async () => {
-    const { directory, compilations, ensure } = checkout();
+    const { directory, messagesDirectory, compilations, ensure } = checkout();
     await ensure();
-    writeFileSync(join(directory, "messages/en.json"), '{"greeting":"Hi"}');
+    writeFileSync(join(messagesDirectory, "en.json"), '{"greeting":"Hi"}');
 
     const failing = ensureCompiled({
       directory,
@@ -100,11 +102,7 @@ describe("compiled message catalogs", () => {
       },
     });
     await expect(failing).rejects.toThrow("invalid catalog");
-    expect(readdirSync(directory).toSorted()).toEqual([
-      "messages",
-      "project.inlang",
-      "src",
-    ]);
+    expect(readdirSync(directory).toSorted()).toEqual(["project.inlang", "src"]);
 
     expect(await ensure()).toBe("compiled");
     expect(compilations).toHaveLength(2);
@@ -143,11 +141,7 @@ describe("compiled message catalogs", () => {
       `isServer = ${viteIsServer}`
     );
     // Nothing is left beside the output.
-    expect(readdirSync(second.directory).toSorted()).toEqual([
-      "messages",
-      "project.inlang",
-      "src",
-    ]);
+    expect(readdirSync(second.directory).toSorted()).toEqual(["project.inlang", "src"]);
   });
 
   it("gives a host's next checkout the output from the cache, each variant its own", async () => {

@@ -76,22 +76,18 @@ test "quick chat desktop: dual-window display capture, exit cleanup, external cl
       true
     },
     keyboard: fn(_wid : Int) { true },
-    capture_display: fn(_wid : Int, _target : ui::ShaderTarget, _max_dim : Int) {
+    start_stream: fn(_wid : Int, _target : ui::ShaderTarget) {
       captures = captures + 1
       captures
     },
-    capture_at_cursor: fn(_target : ui::ShaderTarget, _max_dim : Int) {
-      captures = captures + 1
-      captures
-    },
+    stop_stream: fn(_) { () },
     supports_fx: true,
     fx_needs_gpu: true,
-    drop_left: fn(_wid : Int) { false },
   })
 
   // Open Quick Chat -> captures display into live ShaderTarget & opens both fx and panel windows.
   q.open()
-  debug_assert(captures == 1 && q.capture_req_id == 1, "display capture started once")
+  debug_assert(captures == 1 && q.stream_id == 1, "display capture started once")
   debug_assert(specs.length() == 2 && specs[0].contains("quick-chat-fx:main") && specs[1].contains("quick-chat:main"), "dual overlay windows opened")
   debug_assert(q.fx_wid == 101 && q.panel_wid == 102, "window ids tracked")
   debug_assert(moved_wids.contains(101) && moved_wids.contains(102), "both overlay windows moved onto cursor screen before DPI frame")
@@ -487,17 +483,13 @@ test "quick chat desktop R7 P1-1, P1-2, P2-4 & R5 P2-3: O(1) chunked PCM queue, 
       ignores_mouse: fn(_wid : Int, _on : Bool) { () },
       focus_no_activate: fn(_wid : Int) { true },
       keyboard: fn(_wid : Int) { true },
-      capture_display: fn(_wid : Int, _t : ui::ShaderTarget, _m : Int) {
+      start_stream: fn(_wid : Int, _t : ui::ShaderTarget) {
         captures = captures + 1
         captures
       },
-      capture_at_cursor: fn(_t : ui::ShaderTarget, _m : Int) {
-        captures = captures + 1
-        captures
-      },
+      stop_stream: fn(_) { () },
       supports_fx: true,
       fx_needs_gpu: true,
-      drop_left: fn(_wid : Int) { false },
     })
     q.open()
     let fx = q.fx_wid
@@ -675,17 +667,13 @@ test "quick chat desktop P1-2, P1-5, P1-6, P1-8, P2-5: Enter prepare->final->sen
     ignores_mouse: fn(_wid : Int, _on : Bool) { () },
     focus_no_activate: fn(_wid : Int) { true },
     keyboard: fn(_wid : Int) { true },
-    capture_display: fn(_wid : Int, _target : ui::ShaderTarget, _max_dim : Int) {
+    start_stream: fn(_wid : Int, _target : ui::ShaderTarget) {
       linux_captures = linux_captures + 1
       linux_captures
     },
-    capture_at_cursor: fn(_target : ui::ShaderTarget, _max_dim : Int) {
-      linux_captures = linux_captures + 1
-      linux_captures
-    },
+    stop_stream: fn(_) { () },
     supports_fx: false,
     fx_needs_gpu: true,
-    drop_left: fn(_wid : Int) { false },
   })
 
   // P1-8: Disabling quickChatEnabled hides tray menu item AND blocks tray action from opening window or starting mic.
@@ -838,23 +826,20 @@ test "quick chat desktop P1-3, P1-4, P2-6: multi-monitor cursor display bounds/m
       true
     },
     keyboard: fn(_wid : Int) { true },
-    capture_display: fn(wid : Int, _target : ui::ShaderTarget, _max_dim : Int) {
+    start_stream: fn(wid : Int, _target : ui::ShaderTarget) {
       cap_wids.push(wid)
       cap_wids.length()
     },
-    capture_at_cursor: fn(_target : ui::ShaderTarget, _max_dim : Int) {
-      cap_wids.push(-1)
-      cap_wids.length()
-    },
+    stop_stream: fn(_) { () },
     supports_fx: true,
     fx_needs_gpu: true,
-    drop_left: fn(_wid : Int) { false },
   })
 
   // Open on Monitor B while main window 0 stays on Monitor A.
   // Also simulate mixed-DPI cursor jump to Monitor C *between* `move_to_cursor(fx_wid)` and `move_to_cursor(panel_wid)`:
   // QuickChat detects `fx_work != panel_work` and re-aligns `fx_wid` onto Monitor C BEFORE framing or display capture,
   // so FX, display capture, and panel ALL land consistently on Monitor C with Monitor C's exact DPI!
+  let stopped : Array[Int] = []
   let shift_after_fx = signals::ref_new(true)
   q.set_ports(QuickChatOverlayPorts::{
     open: fn(spec : String) {
@@ -887,17 +872,13 @@ test "quick chat desktop P1-3, P1-4, P2-6: multi-monitor cursor display bounds/m
       true
     },
     keyboard: fn(_wid : Int) { true },
-    capture_display: fn(wid : Int, _target : ui::ShaderTarget, _max_dim : Int) {
+    start_stream: fn(wid : Int, _target : ui::ShaderTarget) {
       cap_wids.push(wid)
       cap_wids.length()
     },
-    capture_at_cursor: fn(_target : ui::ShaderTarget, _max_dim : Int) {
-      cap_wids.push(-1)
-      cap_wids.length()
-    },
+    stop_stream: fn(handle) { stopped.push(handle) },
     supports_fx: true,
     fx_needs_gpu: true,
-    drop_left: fn(_wid : Int) { false },
   })
   q.open()
   debug_assert(q.fx_wid == 301 && q.panel_wid == 302, "fx and panel opened")
@@ -929,6 +910,7 @@ test "quick chat desktop P1-3, P1-4, P2-6: multi-monitor cursor display bounds/m
   let (cpx, cpy, cpw, cph) = quick_chat_panel_rect(mon_b_work)
   debug_assert(frames.contains((q.panel_wid, cpx, cpy, cpw, cph)) && win_mon.get(q.panel_wid) == Some(1), "reopened panel moved to Monitor B before framing")
   debug_assert(cap_wids.length() == 2 && cap_wids[1] == 301 && win_mon.get(301) == Some(1), "second capture targeted Monitor B")
+  debug_assert(stopped == [1], "old display stream stopped on migration")
   debug_assert(!target_b.is_alive(), "hanging Monitor B capture target destroyed before capturing Monitor C")
   match q.current_screen_target() {
     Some(target_c) =>
@@ -938,6 +920,7 @@ test "quick chat desktop P1-3, P1-4, P2-6: multi-monitor cursor display bounds/m
   debug_assert(ui::shader_target_live_count() == 1, "still exactly one live ShaderTarget after cross-monitor reopen")
 
   q.shutdown()
+  debug_assert(stopped == [1, 2], "shutdown stops the new display stream once")
   debug_assert(ui::shader_target_live_count() == 0, "zero leaked GPU targets on shutdown")
 }
 
@@ -1312,17 +1295,13 @@ test "quick chat desktop R9 P1-1, P1-2 & P2-3: pending-ACK text separated from k
       true
     },
     keyboard: fn(_wid : Int) { true },
-    capture_display: fn(_wid : Int, _target : ui::ShaderTarget, _max_dim : Int) {
+    start_stream: fn(_wid : Int, _target : ui::ShaderTarget) {
       captures = captures + 1
       captures
     },
-    capture_at_cursor: fn(_target : ui::ShaderTarget, _max_dim : Int) {
-      captures = captures + 1
-      captures
-    },
+    stop_stream: fn(_) { () },
     supports_fx: true,
     fx_needs_gpu: true,
-    drop_left: fn(_wid : Int) { false },
   })
   let (worker, _ctx) : (ui::Worker[QcDictCmd, QcDictEv], ui::WorkerCtx[QcDictCmd, QcDictEv]) = ui::Worker::pair()
   let dict = QuickChatDictation::new(b, worker, api_base="https://api.example.com", scripted=0)
@@ -1874,11 +1853,10 @@ fn qc_gate(open_ok : Bool, keyboard : Bool, book_ok~ : Bool = true, supports_fx~
     // (the host's answer to the panel's ask for the keyboard, read back as it asked: Invar since b2b6e41c; true before)
     focus_no_activate: fn(_wid : Int) { answer.v },
     keyboard: fn(_wid : Int) { held.v },
-    capture_display: fn(_wid : Int, _target : ui::ShaderTarget, _max_dim : Int) { 1 },
-    capture_at_cursor: fn(_target : ui::ShaderTarget, _max_dim : Int) { 1 },
+    start_stream: fn(_wid : Int, _target : ui::ShaderTarget) { 0 },
+    stop_stream: fn(_) { () },
     supports_fx,
     fx_needs_gpu,
-    drop_left: fn(_wid : Int) { false },
   })
   QcGate::{ b, q, dict, keyboard: held, answer, closed }
 }
@@ -2086,11 +2064,10 @@ fn qc_seen_ports(keyboard~ : (Int) -> Bool = fn(_wid : Int) { true }) -> QuickCh
     ignores_mouse: fn(_wid : Int, _on : Bool) { () },
     focus_no_activate: fn(_wid : Int) { true },
     keyboard,
-    capture_display: fn(_wid : Int, _target : ui::ShaderTarget, _max_dim : Int) { 1 },
-    capture_at_cursor: fn(_target : ui::ShaderTarget, _max_dim : Int) { 1 },
+    start_stream: fn(_wid : Int, _target : ui::ShaderTarget) { 0 },
+    stop_stream: fn(_) { () },
     supports_fx: true,
     fx_needs_gpu: true,
-    drop_left: fn(_wid : Int) { false },
   }
 }
 
@@ -2117,10 +2094,10 @@ test "quick chat mic: its own window in the book closed from outside ends the se
 // macOS and Linux (no effect window there, the panel still): the panel holds the keyboard as it opens, so it listens at
 // once, as the desktop app did on all three.
 test "quick chat mic (macOS, Linux): a panel that holds the keyboard listens at once" {
-  let mac = qc_gate(true, true)
+  let mac = qc_gate(true, true, platform=comma_app_state::Platform::MacOS)
   mac.q.open()
   debug_assert(mac.dict.starts == 1 && mac.q.fx_wid != 0, "macOS: at once")
-  let linux = qc_gate(true, true, supports_fx=false)
+  let linux = qc_gate(true, true, supports_fx=false, platform=comma_app_state::Platform::Linux)
   linux.q.open()
   debug_assert(linux.dict.starts == 1 && linux.q.fx_wid == 0 && linux.q.panel_wid != 0, "Linux: at once, in the panel")
 }
@@ -2417,59 +2394,6 @@ test "quick chat: on Windows, summoned again as its words leave, it stays on its
   debug_assert(qc_phase(g) == comma_app_state::QuickChatOverlayPhase::QcListening && g.dict.active_sid != 0, "listening again")
 }
 
-// A close told late, of a window gone before, reaching Invar after its id was given to Quick Chat's effect window
-// (Windows: summoned again as its words leave, the last summons' window destroyed meanwhile): Invar lets the effect
-// window's tree go, the host still holds it. It is closed at the host too, never left shown over the screen.
-test "quick chat: a window of its own told closed while the host still holds it is closed at the host" {
-  let g = qc_gate(true, true)
-  let held : Array[Int] = []
-  let dropped : Array[Int] = []
-  g.q.set_ports(QuickChatOverlayPorts::{
-    ..g.q.ports,
-    drop_left: fn(wid : Int) {
-      if held.contains(wid) {
-        dropped.push(wid)
-        true
-      } else {
-        false
-      }
-    },
-  })
-  g.q.open()
-  let fx = g.q.fx_wid
-  let panel = g.q.panel_wid
-  debug_assert(fx != 0 && panel != 0, "both windows open")
-  g.b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Close))
-  g.q.open()
-  debug_assert(g.q.fx_wid == fx && g.q.panel_wid == panel, "summoned again as it left: the same windows")
-  // (the effect window's id told closed by Invar while the host still holds that window)
-  held.push(fx)
-  quick_chat_window_closed(fx)
-  debug_assert(dropped.length() == 1 && dropped[0] == fx, "the host's effect window closed there")
-  debug_assert(g.q.fx_wid == 0 && g.q.panel_wid == 0 && g.closed.contains(panel), "the session ended, its panel closed")
-  debug_assert(qc_phase(g) == comma_app_state::QuickChatOverlayPhase::QcClosed, "closed")
-  // (a window the host really closed: nothing more to close there)
-  g.q.open()
-  let panel2 = g.q.panel_wid
-  quick_chat_window_closed(panel2)
-  debug_assert(dropped.length() == 1 && g.q.panel_wid == 0, "a real close: the host asked nothing more")
-}
-
-// Only a window Invar has let go of and the host still holds is closed at the host: one Invar still shows at that id
-// (taken again since, by Quick Chat or another of the app's windows, and live) and one the host closed already are
-// left alone.
-test "quick chat: only an orphaned host window is closed, never one Invar still shows" {
-  let closed : Array[Int] = []
-  let close = fn(w : Int) { closed.push(w) }
-  // (the late close of a reused id: Invar let the new window's tree go, the host holds it)
-  debug_assert(quick_chat_drop_orphan(7, fn(_w : Int) { false }, fn(_w : Int) { true }, close) && closed.length() == 1 && closed[0] == 7, "orphan closed")
-  // (the id taken again after Invar's close, by a window Invar shows: a meeting window, a new Quick Chat window)
-  debug_assert(!quick_chat_drop_orphan(8, fn(_w : Int) { true }, fn(_w : Int) { true }, close) && closed.length() == 1, "a live window left alone")
-  // (a window the host closed already)
-  debug_assert(!quick_chat_drop_orphan(9, fn(_w : Int) { false }, fn(_w : Int) { false }, close) && closed.length() == 1, "nothing to close")
-  debug_assert(!quick_chat_drop_orphan(0, fn(_w : Int) { false }, fn(_w : Int) { true }, close) && closed.length() == 1, "never the first window")
-}
-
 // Windows, as the native host (main.rs:1148-1166): a send that fails while its words leave keeps its windows
 // FAILED_SECONDS from then, its message in the box, whatever the effect window's wave does; a failure of another send
 // does not.
@@ -2489,4 +2413,569 @@ test "quick chat: on Windows a send failed as its words leave holds the windows 
   g.q.hold_for_failure(comma_app_state::QuickChatState::{ ..leaving, active_request_id: "", error_banner: "quick_chat_send_failed", restored_from_id: "r1" })
   debug_assert(g.q.leaving_crid == "" && g.q.leave_due >= t0 + 3000L && g.q.panel_wid != 0, "held 3 s from the failure, the panel kept")
   debug_assert(!g.q.poll_leave(t0 + 2900L) && g.q.panel_wid != 0, "not gone before the 3 s")
+}
+
+test "quick chat: replace_prefix merges spoken tail while preserving user suffix and never clobbering edits inside prefix" {
+  // 1. Suffix typed after spoken prefix gets tail merged cleanly
+  let (m1, ok1) = comma_app_state::quick_chat_replace_prefix("Hello please", "Hello", "Hello world")
+  debug_assert(ok1 && m1 == "Hello world please", "suffix preserved: \{m1}")
+  // 2. User edited inside spoken prefix -> NOT clobbered
+  let (m2, ok2) = comma_app_state::quick_chat_replace_prefix("Hi please", "Hello", "Hello world")
+  debug_assert(!ok2 && m2 == "Hi please", "edit inside prefix preserved: \{m2}")
+  // 3. Identical prefix -> no-op
+  let (m3, ok3) = comma_app_state::quick_chat_replace_prefix("Hello please", "Hello", "Hello")
+  debug_assert(!ok3 && m3 == "Hello please", "identical prefix no-op: \{m3}")
+  // 4. CJK + Latin boundary
+  let (m4, ok4) = comma_app_state::quick_chat_replace_prefix("帮我查 tomorrow", "帮我查", "帮我查一下天气")
+  debug_assert(ok4 && m4 == "帮我查一下天气 tomorrow", "CJK + Latin boundary: \{m4}")
+  // 5. Empty opened prefix prepends spoken words before typed text
+  let (m5, ok5) = comma_app_state::quick_chat_replace_prefix(" please", "", "Deploy now")
+  debug_assert(ok5 && m5 == "Deploy now please", "empty prefix prepends: \{m5}")
+}
+
+test "quick chat: edit-finishing preserves dictation tail, defers send until settled, handles deadline, resume, and cancel" {
+  let app = comma_bridge::DemoApp::new(host_info(comma_protocol::CommaChannel::Staging, 7L), fn(_s) { () })
+  let ports = comma_bridge::BridgePorts::{
+    core: app.host.core,
+    signals: app.signals,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      match c {
+        comma_core::CoreCmd::QuickChatDictationTicket(_)
+        | comma_core::CoreCmd::TranscribeQuickChatClip(_, _, _)
+        | comma_core::CoreCmd::QuickChatSend(_, _, _) => {
+          app.host.cmd(c)
+          let _ = app.signals.apply(app.host.core)
+        }
+        _ => app.dispatch(c)
+      }
+    },
+    open_url: fn(_u : String) { () },
+    platform: comma_app_state::Platform::Windows,
+    traffic_lights: false,
+  }
+  let b = comma_bridge::Bridge::new(ports)
+  app.on_step(fn() { b.sync() })
+  app.start()
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  b.act(comma_app_state::AppAction::TypeCode("424242"))
+
+  let (worker, _ctx) : (ui::Worker[QcDictCmd, QcDictEv], ui::WorkerCtx[QcDictCmd, QcDictEv]) = ui::Worker::pair()
+  let (ws_w, _ws_ctx) : (ui::Worker[QcWsCmd, QcDictEv], ui::WorkerCtx[QcWsCmd, QcDictEv]) = ui::Worker::pair()
+  let dict = QuickChatDictation::new(b, worker, ws_worker=Some(ws_w), api_base="https://api.example.com", scripted=0)
+  let opened_book : Array[String] = []
+  let closed_book : Array[Int] = []
+  let q = install_quick_chat(b, script_book(opened_book, closed_book), Some(default_quick_chat_shortcut(false)))
+  q.attach_dictation(dict)
+  q.set_ports(qc_seen_ports())
+  b.on_shell(fn(e : comma_app_state::Effect) {
+    match e {
+      comma_app_state::Effect::QuickChat(fx) => q.effect(fx)
+      _ => ()
+    }
+  })
+  let cur_ctl = fn() -> AtomicInt {
+    match dict.active_ctl {
+      Some(c) => c
+      None => AtomicInt::new(-1)
+    }
+  }
+
+  // --- Scenario A: Listening -> Edit while WS tail in flight -> tail arrives -> merged into edited text ---
+  q.open()
+  let sid1 = signals::untracked(fn() { b.model.quick_chat.state.get().session_id })
+  let gen1 = dict.active_gen
+  let ctl1 = cur_ctl()
+  dict.handle_ev(QcDictEv::ModeLive(sid1, gen1))
+  dict.handle_ev(QcDictEv::LivePartial(sid1, gen1, 0, "Deploy staging"))
+  // User enters edit mode and appends suffix
+  b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::SetText("Deploy staging asap")))
+  debug_assert(ctl1.load() == 2, "entering edit uses finish ctl=2 (not abort 3), got \{ctl1.load()}")
+  debug_assert(dict.edit_finishing && dict.finishing_sid == sid1 && dict.editor_words == "Deploy staging", "edit-finishing armed with opened prefix")
+  debug_assert(signals::untracked(fn() { b.model.quick_chat.state.get().edit_finishing }), "model tracks edit_finishing=true")
+  // Tail arrives while editing -> merged before user's suffix
+  dict.handle_ev(QcDictEv::LiveFinal(sid1, gen1, 0, "Deploy staging build 42"))
+  debug_assert(signals::untracked(fn() { b.model.quick_chat.state.get().text }) == "Deploy staging build 42 asap", "tail merged into edited text: \{signals::untracked(fn() { b.model.quick_chat.state.get().text })}")
+  dict.handle_ev(QcDictEv::LiveDone(sid1, gen1))
+  debug_assert(!dict.edit_finishing && !signals::untracked(fn() { b.model.quick_chat.state.get().edit_finishing }), "settled cleanly in edit mode")
+  debug_assert(signals::untracked(fn() { b.model.quick_chat.state.get().phase }) == comma_app_state::QuickChatOverlayPhase::QcEditing, "remains in editing until user sends")
+  b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Close))
+  b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::FinishClose))
+
+  // --- Scenario B: Listening -> Edit -> append suffix -> Send BEFORE tail settles -> waits & sends merged ---
+  q.open()
+  let sid2 = signals::untracked(fn() { b.model.quick_chat.state.get().session_id })
+  let gen2 = dict.active_gen
+  dict.handle_ev(QcDictEv::ModeLive(sid2, gen2))
+  dict.handle_ev(QcDictEv::LivePartial(sid2, gen2, 0, "Check prod"))
+  b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::SetText("Check prod today")))
+  // User presses Send BEFORE tail settles
+  b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Submit))
+  debug_assert(signals::untracked(fn() { b.model.quick_chat.state.get().phase }) == comma_app_state::QuickChatOverlayPhase::QcSending, "deferred into QcSending")
+  debug_assert(dict.edit_finishing && dict.edit_send_when_settled, "edit_send_when_settled armed")
+  debug_assert(app.host.find("POST", "/v1/comma/groups/g_demo/conversations/") is None, "nothing posted before tail settles")
+  // Final tail arrives + LiveDone -> sends merged_tail + user_suffix
+  dict.handle_ev(QcDictEv::LiveFinal(sid2, gen2, 0, "Check prod metrics"))
+  dict.handle_ev(QcDictEv::LiveDone(sid2, gen2))
+  match app.host.find("POST", "/v1/comma/groups/g_demo/conversations/") {
+    Some(req) => {
+      let body = req.req.body.unwrap_or("")
+      debug_assert(body.contains("Check prod metrics today"), "sent merged tail + user suffix: \{body}")
+      let _ = app.host.respond("POST", req.req.path, 200, "{\"id\":\"conv_home\",\"group_id\":\"g_demo\",\"title\":\"Home\",\"status\":\"active\",\"kind\":\"user_chat\",\"accepted_message_id\":\"m_edit_tail\"}")
+      let _ = app.signals.apply(app.host.core)
+      b.sync()
+    }
+    None => debug_assert(false, "expected POST /messages after edit tail settled")
+  }
+  b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::FinishClose))
+
+  // --- Scenario C: Send while edit-finishing hits 12s deadline -> sends best available without hanging ---
+  q.open()
+  let sid3 = signals::untracked(fn() { b.model.quick_chat.state.get().session_id })
+  let gen3 = dict.active_gen
+  dict.handle_ev(QcDictEv::ModeLive(sid3, gen3))
+  dict.handle_ev(QcDictEv::LivePartial(sid3, gen3, 0, "Ship patch"))
+  b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::SetText("Ship patch now")))
+  dict.finish_deadline_ms = 5000.0
+  b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Submit))
+  dict.poll_deadline(5001.0)
+  debug_assert(!dict.edit_finishing && dict.last_finish_timed_out, "deadline settled edit-finishing send")
+  match app.host.find("POST", "/v1/comma/groups/g_demo/conversations/") {
+    Some(req) => {
+      let body = req.req.body.unwrap_or("")
+      debug_assert(body.contains("Ship patch now"), "deadline fallback sent best available text: \{body}")
+      let _ = app.host.respond("POST", req.req.path, 200, "{\"id\":\"conv_home\",\"group_id\":\"g_demo\",\"title\":\"Home\",\"status\":\"active\",\"kind\":\"user_chat\",\"accepted_message_id\":\"m_edit_dl\"}")
+      let _ = app.signals.apply(app.host.core)
+      b.sync()
+    }
+    None => debug_assert(false, "expected POST /messages on edit-finishing deadline")
+  }
+  b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::FinishClose))
+
+  // --- Scenario D: Listening -> Edit -> Resume before tail settles -> old aborted, fresh gen with edited prefix ---
+  q.open()
+  let sid4 = signals::untracked(fn() { b.model.quick_chat.state.get().session_id })
+  let gen4 = dict.active_gen
+  let ctl4 = cur_ctl()
+  dict.handle_ev(QcDictEv::ModeLive(sid4, gen4))
+  dict.handle_ev(QcDictEv::LivePartial(sid4, gen4, 0, "First part"))
+  b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::SetText("First part edited")))
+  debug_assert(dict.edit_finishing && ctl4.load() == 2, "edit-finishing active before resume")
+  // Resume listening
+  q.open()
+  debug_assert(ctl4.load() == 3, "old edit-finishing source aborted on resume")
+  debug_assert(!dict.edit_finishing && dict.active_gen > gen4, "fresh capture_gen started on resume")
+  debug_assert(dict.typed_prefix == "First part edited", "resume preserves current editor text as typed_prefix: \{dict.typed_prefix}")
+  // Stale event from old gen4 is ignored
+  dict.handle_ev(QcDictEv::LiveFinal(sid4, gen4, 0, "STALE GEN4 TAIL"))
+  debug_assert(signals::untracked(fn() { b.model.quick_chat.state.get().text }) == "First part edited", "stale gen4 tail ignored after resume")
+  b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Close))
+  b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::FinishClose))
+
+  // --- Scenario E: Listening -> Edit -> Esc/Cancel before tail settles -> aborted, late frames dropped, zero phantom send ---
+  q.open()
+  let sid5 = signals::untracked(fn() { b.model.quick_chat.state.get().session_id })
+  let gen5 = dict.active_gen
+  let ctl5 = cur_ctl()
+  dict.handle_ev(QcDictEv::ModeLive(sid5, gen5))
+  dict.handle_ev(QcDictEv::LivePartial(sid5, gen5, 0, "Cancel me"))
+  b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::SetText("Cancel me please")))
+  b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Close))
+  debug_assert(ctl5.load() == 3 && !dict.edit_finishing && dict.finishing_sid == 0, "Close aborts edit-finishing immediately")
+  dict.handle_ev(QcDictEv::LiveFinal(sid5, gen5, 0, "Cancel me zombie tail"))
+  dict.handle_ev(QcDictEv::LiveDone(sid5, gen5))
+  debug_assert(app.host.find("POST", "/v1/comma/groups/g_demo/conversations/") is None, "zero phantom send after Close")
+  b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::FinishClose))
+  // Next session opens completely clean
+  q.open()
+  debug_assert(signals::untracked(fn() { b.model.quick_chat.state.get().text }) == "" && !dict.edit_finishing, "next session clean after cancelled edit-finishing")
+  q.close_now()
+}
+
+fn qc_connecting_audio_tail_case(edit : Bool) -> Unit {
+  let g = qc_gate(true, true)
+  g.q.open()
+  let d = g.dict
+  let sid = d.active_sid
+  let gen = d.active_gen
+  let m = QcFakeMic::{ opens: 0, closes: 0, reads: 0, on_read: fn() { () } }
+  let io = QcMicIo::{ ..qc_fake_io(m), sleep: fn(_ms : Int) {
+    m.reads = m.reads + 1
+    if m.reads == 30 {
+      if edit {
+        g.b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::SetText(" suffix")))
+      } else {
+        d.finish_for_send(sid)
+      }
+    }
+    if m.reads > 50 { abort("worker did not stop") }
+  } }
+  match (d.active_ctl, d.active_has_audio, d.active_ticket_q, d.active_ws_out_q, d.active_ws_queued, d.active_ws_connected, d.active_ws_done, d.active_ws_dead, d.active_intr) {
+    (Some(ctl), Some(has_audio), Some(tq), Some(wsq), Some(queued), Some(connected), Some(done), Some(dead), Some(intr)) => {
+      let evs : Array[QcDictEv] = []
+      qc_run_dictation(io, sid, gen, "", 48000, ctl, tq, wsq, queued, connected, done, dead, intr, fn(e : QcDictEv) { evs.push(e) }, has_audio=Some(has_audio))
+      let mut clips = 0
+      for e in evs {
+        if e is QcDictEv::ClipReady(_, _, _, _, true) { clips = clips + 1 }
+      }
+      debug_assert(ctl.load() == 2 && has_audio.load() == 1 && clips == 1, "reads=\{m.reads} ctl=\{ctl.load()} has_audio=\{has_audio.load()} final clips=\{clips}")
+    }
+    _ => abort("no mic")
+  }
+}
+
+test "quick chat edit-finishing: connecting-phase audio hands off final clip on send and switch to edit" {
+  qc_connecting_audio_tail_case(false)
+  qc_connecting_audio_tail_case(true)
+}
+
+test "quick chat: Windows open starts pass-through via sentinel hit rect, updates on layout, and clears on close" {
+  let g = qc_gate(true, true)
+  let calls : Array[(Int, Array[(Double, Double, Double, Double)])] = []
+  hostapi::set_window_overlay_hit_rects_hook(fn(wid : Int, rs : Array[(Double, Double, Double, Double)]) {
+    calls.push((wid, rs))
+  })
+  g.q.open()
+  let pwid = g.q.panel_wid
+  debug_assert(pwid != 0 && calls.length() >= 1, "open installs initial pass-through hit rect on Windows")
+  let first = calls[calls.length() - 1]
+  debug_assert(first.0 == pwid && first.1 == [(0.0, 0.0, 0.0, 0.0)], "initial reveal uses zero-sized sentinel rect for full pass-through")
+
+  let active_rects = [(24.0, 48.0, 432.0, 140.0), (202.0, 200.0, 32.0, 32.0), (246.0, 200.0, 32.0, 32.0)]
+  qc_apply_hit_rects(pwid, active_rects)
+  let mid = calls[calls.length() - 1]
+  debug_assert(mid.0 == pwid && mid.1 == active_rects, "non-empty hit rects forwarded verbatim")
+
+  qc_apply_hit_rects(pwid, [])
+  let empty_pass = calls[calls.length() - 1]
+  debug_assert(empty_pass.0 == pwid && empty_pass.1 == [(0.0, 0.0, 0.0, 0.0)], "empty rects map to sentinel pass-through rect")
+
+  g.q.close_now()
+  let closed = calls[calls.length() - 1]
+  debug_assert(closed.0 == pwid && closed.1.length() == 0, "close_now clears region mode on closed panel")
+  hostapi::set_window_overlay_hit_rects_hook(fn(_wid : Int, _rs : Array[(Double, Double, Double, Double)]) { () })
+}
+
+test "quick chat: reveal holds overlay click-through after layout until 2 captured frames, timeout, no capture, and resets on reopen" {
+  // 1. Capture pending -> laid-out panel stays pass-through; panel-only ticks without FX never unlock;
+  //    2 FX frames with captured screen target (`screen_target.rev() > 0`) end reveal and publish clickable regions.
+  let g = qc_gate(true, true, fx_needs_gpu=false)
+  g.q.set_ports(QuickChatOverlayPorts::{
+    ..g.q.ports,
+    start_stream: quick_chat_overlay_ports().start_stream,
+    stop_stream: quick_chat_overlay_ports().stop_stream,
+  })
+  let reports : Array[Array[(Double, Double, Double, Double)]] = []
+  let mount_fx = signals::signal(false)
+  let can_draw = [false]
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let ext = hostapi::host_ext()
+    let supported = ext.layer_supported
+    ext.layer_supported = fn() { true }
+    root.owns(fn() { ext.layer_supported = supported })
+    hostapi::set_shader_hooks(
+      fn(_, _, _, _) { true },
+      fn(_) { () },
+      fn(_, _, _, _, _, _, _, count, _) { can_draw[0] && count == 1 },
+    )
+    hostapi::set_display_capture_stream_hooks(fn(_, _, _, _, _) { 1 }, fn(_) { () })
+    hostapi::set_window_overlay_hit_rects_hook(fn(id, rs) { if id == g.q.panel_wid { reports.push(rs) } })
+    g.q.open()
+    g.q.panel_window_tree(root, wid=g.q.panel_wid)
+    root.show(fn() { mount_fx.get() }, fn(fx_root : view::View) { g.q.fx_window_tree(fx_root) })
+  }, w=480.0, h=240.0, platform=3)
+  let wid = g.q.panel_wid
+  let cap_lid = match g.q.current_screen_target() {
+    Some(st) => st.layer_id()
+    None => 0
+  }
+  debug_assert(wid != 0 && g.q.stream_id == 1 && cap_lid > 0 && signals::untracked(fn() { g.q.revealing.get() }), "capture pending sets revealing=true")
+  t.frame(ms=16.0)
+  debug_assert(reports.length() > 0 && reports[reports.length() - 1] == [(0.0, 0.0, 0.0, 0.0)], "laid-out panel stays click-through while capture is pending")
+
+  // 1a. Deliver real system_display_capture_stream so target.rev() bumps, then run 2 panel-only ticks with ZERO FX tree -> must NOT unlock
+  t.post(hostapi::system_channel, "{\"display_capture_stream\":{\"id\":1,\"layer\":" + cap_lid.to_string() + ",\"ok\":true,\"w\":1920,\"h\":1080}}")
+  t.frame(ms=16.0)
+  t.frame(ms=16.0)
+  let cap_rev = match g.q.current_screen_target() {
+    Some(st) => st.rev()
+    None => 0
+  }
+  debug_assert(cap_rev > 0, "system_display_capture_stream bumped screen_target.rev()")
+  debug_assert(signals::untracked(fn() { g.q.revealing.get() }) && reports[reports.length() - 1] == [(0.0, 0.0, 0.0, 0.0)], "panel ticks alone without FX presentation must keep click-through")
+
+  // 1b. Real FX window drawing with captured target: 1st FX frame still holds click-through;
+  //     same-timestamp reactive SetText recomputations must NOT count as a 2nd FX frame;
+  //     next distinct 17 ms FX frame unlocks.
+  mount_fx.set(true)
+  t.frame(ms=17.0)
+  t.frame(ms=17.0)
+  debug_assert(g.q.revealing.untracked(), "a texture without successful GPU draws cannot unlock the panel")
+  can_draw[0] = true
+  t.frame(ms=17.0)
+  debug_assert(signals::untracked(fn() { g.q.revealing.get() }) && reports[reports.length() - 1] == [(0.0, 0.0, 0.0, 0.0)], "1st captured FX frame still holds click-through")
+  g.b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::SetText("one")))
+  g.b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::SetText("two")))
+  debug_assert(signals::untracked(fn() { g.q.revealing.get() }) && reports[reports.length() - 1] == [(0.0, 0.0, 0.0, 0.0)], "same-timestamp SetText updates must not unlock reveal before the next FX frame")
+  t.frame(ms=17.0)
+  debug_assert(!signals::untracked(fn() { g.q.revealing.get() }), "2nd distinct captured FX frame ends reveal")
+  let ready_rects = reports[reports.length() - 1]
+  debug_assert(ready_rects != [(0.0, 0.0, 0.0, 0.0)] && ready_rects.length() > 2, "ready panel publishes merged circular button hit rects")
+  g.q.close_now()
+  t.dispose()
+  hostapi::reset_display_capture_hook()
+
+  // 2. Timeout (no capture arrives within 1500 ms) ends reveal and publishes clickable regions
+  let g2 = qc_gate(true, true, fx_needs_gpu=false)
+  g2.q.set_ports(QuickChatOverlayPorts::{ ..g2.q.ports, start_stream: fn(_, _) { 1 } })
+  g2.q.open()
+  let wid2 = g2.q.panel_wid
+  let rep2 : Array[Array[(Double, Double, Double, Double)]] = []
+  let t2 = ui::Tester::tree(fn(root : view::View) {
+    hostapi::set_window_overlay_hit_rects_hook(fn(id, rs) { if id == wid2 { rep2.push(rs) } })
+    g2.q.panel_window_tree(root, wid=wid2)
+  }, w=480.0, h=240.0, platform=3)
+  t2.frame(ms=16.0)
+  debug_assert(rep2[rep2.length() - 1] == [(0.0, 0.0, 0.0, 0.0)], "timeout case starts click-through")
+  t2.run_for(1550.0)
+  debug_assert(!signals::untracked(fn() { g2.q.revealing.get() }) && rep2[rep2.length() - 1] != [(0.0, 0.0, 0.0, 0.0)], "1500 ms reveal timeout publishes clickable regions")
+  g2.q.close_now()
+  t2.dispose()
+
+  // 3. No capture (start_stream returns 0) publishes clickable regions immediately on first layout, and reopen with capture re-arms reveal
+  let g3 = qc_gate(true, true, fx_needs_gpu=false)
+  let next_cap = [0]
+  g3.q.set_ports(QuickChatOverlayPorts::{
+    ..g3.q.ports,
+    start_stream: fn(_w : Int, _t : ui::ShaderTarget) { next_cap[0] },
+  })
+  g3.q.open()
+  let wid3 = g3.q.panel_wid
+  debug_assert(!signals::untracked(fn() { g3.q.revealing.get() }), "no capture does not enter reveal wait")
+  let rep3 : Array[Array[(Double, Double, Double, Double)]] = []
+  let t3 = ui::Tester::tree(fn(root : view::View) {
+    hostapi::set_window_overlay_hit_rects_hook(fn(id, rs) { if id == wid3 { rep3.push(rs) } })
+    g3.q.panel_window_tree(root, wid=wid3)
+  }, w=480.0, h=240.0, platform=3)
+  t3.frame(ms=16.0)
+  debug_assert(rep3.length() > 0 && rep3[rep3.length() - 1] != [(0.0, 0.0, 0.0, 0.0)], "no-capture panel publishes clickable regions immediately on layout")
+  g3.b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Close))
+  t3.frame(ms=16.0)
+  debug_assert(rep3[rep3.length() - 1] == [(0.0, 0.0, 0.0, 0.0)], "leaving passes clicks through")
+  g3.q.open()
+  t3.run_for(80.0)
+  debug_assert(g3.q.panel_wid == wid3 && rep3[rep3.length() - 1].length() > 2, "summoning the retained window restores its buttons")
+  t3.dispose()
+
+  // Reopen with active capture re-arms reveal to click-through
+  g3.q.close_now()
+  next_cap[0] = 2
+  g3.q.open()
+  let wid3b = g3.q.panel_wid
+  debug_assert(wid3b != 0 && g3.q.stream_id == 2 && signals::untracked(fn() { g3.q.revealing.get() }), "reopen with capture re-arms revealing=true")
+  let rep3b : Array[Array[(Double, Double, Double, Double)]] = []
+  let t3b = ui::Tester::tree(fn(root : view::View) {
+    hostapi::set_window_overlay_hit_rects_hook(fn(id, rs) { if id == wid3b { rep3b.push(rs) } })
+    g3.q.panel_window_tree(root, wid=wid3b)
+  }, w=480.0, h=240.0, platform=3)
+  t3b.frame(ms=16.0)
+  debug_assert(rep3b.length() > 0 && rep3b[rep3b.length() - 1] == [(0.0, 0.0, 0.0, 0.0)], "reopened panel with pending capture stays click-through after layout")
+  g3.q.close_now()
+  t3b.dispose()
+  hostapi::set_window_overlay_hit_rects_hook(fn(_wid : Int, _rs : Array[(Double, Double, Double, Double)]) { () })
+}
+
+test "quick chat stream: live mip frames, failure after reveal, stale events and external close" {
+  let g = qc_gate(true, true, fx_needs_gpu=false)
+  let real = quick_chat_overlay_ports()
+  let starts : Array[(Int, Int, Int, Int, Int)] = []
+  let stops : Array[Int] = []
+  let frames : Array[(Int, Double, Double, Double, Double)] = []
+  g.q.set_ports(QuickChatOverlayPorts::{
+    ..g.q.ports,
+    start_stream: real.start_stream,
+    stop_stream: real.stop_stream,
+    set_frame: fn(id, x, y, w, h) { frames.push((id, x, y, w, h)) },
+  })
+  let t = ui::Tester::tree(fn(root : view::View) {
+    hostapi::set_display_capture_stream_hooks(
+      fn(wid, layer, fps, dim, mips) {
+        starts.push((wid, layer, fps, dim, mips))
+        starts.length()
+      },
+      fn(id) { stops.push(id) },
+    )
+    ui::on_message(hostapi::system_channel, fn(json, _) {
+      match hostapi::system_display_capture_stream(json) {
+        Some(ev) => g.q.on_display_stream(ev)
+        None => ()
+      }
+    })
+    g.q.open()
+    let _ = root.fill()
+  }, platform=3)
+  guard g.q.current_screen_target() is Some(target) else { panic("stream has no texture") }
+  let lid = target.layer_id()
+  debug_assert(starts == [(g.q.fx_wid, lid, 60, 0, 1)], "one full-resolution mip stream for the FX window")
+  debug_assert(frames.contains((g.q.fx_wid, 0.0, 2.0, 1920.0, 1078.0)), "Windows leaves two DIPs at the top")
+  let post = fn(id : Int, layer : Int, ok : Bool) {
+    let result = if ok { "true" } else { "false" }
+    t.post(hostapi::system_channel, "{\"display_capture_stream\":{\"id\":\{id},\"layer\":\{layer},\"ok\":\{result},\"w\":3840,\"h\":2160}}")
+    t.frame(ms=16.0)
+  }
+  post(1, lid, true)
+  g.q.on_fx_frame(true, 1)
+  post(1, lid, true)
+  g.q.on_fx_frame(true, 2)
+  debug_assert(target.rev() == 2 && target.width() == 3840 && target.height() == 2160, "two 4K frames on the same texture")
+  debug_assert(!g.q.revealing.untracked(), "revealed")
+  post(1, lid, false)
+  debug_assert(stops == [1] && !target.is_alive() && g.q.current_screen_target() is None, "no frozen frame after stream failure")
+  debug_assert(g.q.panel_wid != 0 && !g.q.revealing.untracked(), "no capture still allows editing")
+  g.q.close_now()
+  g.q.open()
+  post(1, lid, false)
+  debug_assert(g.q.stream_id == 2 && g.q.revealing.untracked(), "late failure cannot affect a new summon")
+  g.q.handle_external_close(g.q.fx_wid)
+  g.q.shutdown()
+  debug_assert(stops == [1, 2] && g.q.current_screen_target() is None, "close and shutdown stop once")
+  t.dispose()
+  hostapi::reset_display_capture_hook()
+}
+
+test "quick chat: only the main window keeps the compiled effect across summons" {
+  for with_owner in [true, false] {
+    let g = qc_gate(true, true, fx_needs_gpu=false)
+    let main_mounted = signals::signal(with_owner)
+    let mounted = signals::signal(false)
+    let created : Array[Int] = []
+    let destroyed : Array[Int] = []
+    let draws : Array[Int] = []
+    let t = ui::Tester::tree(fn(root : view::View) {
+      let ext = hostapi::host_ext()
+      let supported = ext.layer_supported
+      ext.layer_supported = fn() { true }
+      root.owns(fn() { ext.layer_supported = supported })
+      hostapi::set_shader_hooks(
+        fn(id, _, _, _) { created.push(id); true },
+        fn(id) { destroyed.push(id) },
+        fn(id, _, _, _, _, _, _, _, _) { draws.push(id); true },
+      )
+      root.show(fn() { main_mounted.get() }, fn(main : view::View) { g.q.follow(main) })
+      root.show(fn() { mounted.get() }, fn(fx : view::View) { g.q.fx_window_tree(fx) })
+    }, w=480.0, h=240.0, platform=3)
+    t.frame()
+    debug_assert(created.is_empty(), "no shader compilation at startup")
+    for i in 0..<2 {
+      draws.clear()
+      g.q.open()
+      mounted.set(true)
+      t.frame()
+      let expected = if with_owner { 1 } else { i + 1 }
+      debug_assert(created.length() == expected && draws.contains(created[expected - 1]), "each FX window draws with the expected shader")
+      g.q.close_now()
+      mounted.set(false)
+      t.frame()
+      debug_assert(ui::shader_target_live_count() == 0, "FX textures go with the window")
+      if with_owner {
+        debug_assert(destroyed.is_empty() && ui::shader_live_count() == 1, "the main window keeps just the program")
+      } else {
+        debug_assert(destroyed == created && ui::shader_live_count() == 0, "without a main window the FX view releases its program")
+      }
+    }
+    g.q.shutdown()
+    main_mounted.set(false)
+    t.frame()
+    debug_assert(destroyed == created && ui::shader_live_count() == 0, "each program is destroyed exactly once")
+    t.dispose()
+  }
+}
+
+test "quick chat mic: a refused keyboard request at reveal stops dictation" {
+  let g = qc_gate(true, false, fx_needs_gpu=false, focus=false)
+  g.q.set_ports(QuickChatOverlayPorts::{ ..g.q.ports, start_stream: fn(_, _) { 1 } })
+  g.q.open()
+  debug_assert(g.q.revealing.untracked() && g.dict.starts == 1 && g.dict.active_sid != 0, "listen immediately while capture is pending")
+  g.q.on_fx_frame(true, 1)
+  g.q.on_fx_frame(true, 2)
+  debug_assert(!g.q.revealing.untracked() && g.q.focus_given == 0, "the keyboard was refused at reveal")
+  debug_assert(g.dict.stops == 1 && g.dict.active_sid == 0, "refusal releases the microphone")
+  g.keyboard.v = true
+  g.q.panel_keyboard(g.q.panel_wid, true)
+  debug_assert(g.dict.starts == 1 && g.dict.active_sid == 0, "a later keyboard read cannot override refusal")
+  g.q.close_now()
+}
+
+test "quick chat: both Windows layers wait for two draws, then start at zero and take focus once" {
+  let g = qc_gate(true, false, fx_needs_gpu=false)
+  let real = quick_chat_overlay_ports()
+  let focus : Array[Int] = []
+  let lift : Array[Double] = []
+  let sizes : Array[(Double, Double)] = []
+  g.q.set_ports(QuickChatOverlayPorts::{
+    ..g.q.ports,
+    start_stream: real.start_stream,
+    stop_stream: real.stop_stream,
+    focus_no_activate: fn(wid) { focus.push(wid); g.keyboard.v = true; true },
+  })
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let ext = hostapi::host_ext()
+    let supported = ext.layer_supported
+    ext.layer_supported = fn() { true }
+    root.owns(fn() { ext.layer_supported = supported })
+    hostapi::set_shader_hooks(
+      fn(_, _, _, _) { true },
+      fn(_) { () },
+      fn(_, _, _, _, u, _, _, count, _) {
+        if count == 1 {
+          lift.push(u[7])
+          sizes.push((u[46], u[47]))
+        }
+        true
+      },
+    )
+    hostapi::set_display_capture_stream_hooks(fn(_, _, _, _, _) { 1 }, fn(_) { () })
+    g.q.open()
+    g.q.fx_window_tree(root)
+    g.q.panel_window_tree(root, wid=g.q.panel_wid)
+  }, w=480.0, h=240.0, scale=2.0, platform=3)
+  guard g.q.current_screen_target() is Some(target) else { panic("no stream") }
+  let frame = "{\"display_capture_stream\":{\"id\":1,\"layer\":\{target.layer_id()},\"ok\":true,\"w\":960,\"h\":484}}"
+  let visible = fn() {
+    let mut fx = false
+    let mut panel = false
+    for node in t.drawn() {
+      if node.alpha > 0.0 {
+        if node.image is Some(_) { fx = true }
+        if node.words != "" || node.runs.length() > 0 || node.ground != 0L { panel = true }
+      }
+    }
+    (fx, panel)
+  }
+  t.run_for(240.0)
+  debug_assert(visible() == (false, false) && focus.is_empty() && g.q.focus_given == 0, "no unblurred entrance or keyboard before capture")
+  debug_assert(g.dict.starts == 1 && g.dict.active_sid != 0, "dictation starts before capture and keyboard focus")
+  t.post(hostapi::system_channel, frame)
+  t.frame(ms=1.0)
+  debug_assert(!lift.is_empty() && lift[0] > 0.0 && sizes[0] == (960.0, 484.0), "first hidden draw uses full physical texture")
+  debug_assert(g.q.revealing.untracked() && visible() == (false, false) && focus.is_empty(), "first draw still hidden")
+  t.frame(ms=17.0)
+  debug_assert(!g.q.revealing.untracked() && focus == [g.q.panel_wid] && g.q.focus_given == g.q.panel_wid, "take focus once at reveal")
+  debug_assert(g.dict.starts == 1 && g.dict.stops == 0 && g.dict.active_sid != 0, "dictation continues without interruption")
+  debug_assert(lift.contains(0.0), "restart the effect at zero after the hidden draws")
+  t.run_for(100.0)
+  debug_assert(visible() == (true, true) && lift[lift.length() - 1] > 0.0, "effect and panel appear together")
+  let draws = lift.length()
+  let rev = target.rev()
+  // Deliver three frames at one clock instant so the timer cannot also become due.
+  for _ in 0..<3 {
+    t.post(hostapi::system_channel, frame)
+    t.frame_at(t.time())
+  }
+  debug_assert(target.rev() == rev + 3 && lift.length() == draws, "capture updates do not trigger extra steady-state draws: rev \{rev} -> \{target.rev()}, draws \{draws} -> \{lift.length()}")
+  t.frame(ms=17.0)
+  debug_assert(lift.length() == draws + 1 && focus.length() == 1, "one clock tick draws once")
+  g.q.close_now()
+  t.dispose()
+  hostapi::reset_display_capture_hook()
 }

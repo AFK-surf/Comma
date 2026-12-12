@@ -72,6 +72,7 @@ import { type DropdownItem } from "@comma/ui/components/dropdown";
 import {
   type SettingsControl,
   type SettingsPanelItem,
+  type SettingsPanelSection,
 } from "@comma/ui/components/settings-panel";
 import {
   type CommaRecommendationEnvelope,
@@ -260,9 +261,6 @@ type AppSettingsRouteProps = {
   additionalSystemCategories?: readonly SettingsCategoryDefinition[];
 };
 
-const normalizeSettingsCategoryId = (categoryId: string | undefined) =>
-  categoryId === "proactivity" ? "recommendations" : categoryId;
-
 // Back and forward step through the categories and second-level pages this
 // Settings has shown (settingsPageTrail.tsx). The trail sits above the page,
 // whose category hooks own the second-level pages.
@@ -271,10 +269,7 @@ export function AppSettingsRoute(props: AppSettingsRouteProps) {
   const { category: requestedCategoryId } = useCommaSettingsOverlay();
   return (
     <SettingsPageTrailProvider
-      initialCategory={
-        normalizeSettingsCategoryId(linkedCategoryId ?? requestedCategoryId) ??
-        "general"
-      }
+      initialCategory={linkedCategoryId ?? requestedCategoryId ?? "general"}
     >
       <AppSettingsPage {...props} />
     </SettingsPageTrailProvider>
@@ -289,9 +284,7 @@ function AppSettingsPage({ additionalSystemCategories = [] }: AppSettingsRoutePr
   // The modal raised on a category (`openSettings(category)`: the account
   // menu's team Members) opens there the same way, without leaving the route.
   const { category: requestedCategoryId, closeSettings } = useCommaSettingsOverlay();
-  const openedCategoryId = normalizeSettingsCategoryId(
-    linkedCategoryId ?? requestedCategoryId
-  );
+  const openedCategoryId = linkedCategoryId ?? requestedCategoryId;
   // `&profile=<id>` with the models category opens that Profile, as a funding
   // stop's fix does for the key that ran out.
   const linkedProfileId = useLinkedSettingsParam("profile");
@@ -351,8 +344,10 @@ function AppSettingsPage({ additionalSystemCategories = [] }: AppSettingsRoutePr
     selectedCategoryId,
     workspaceGrants
   );
+  const proactivityOffered = workspacesList?.proactivityEnabled === true;
   const activeCategoryId =
-    guest && !guestSettingsCategoryIds.has(selectedCategoryId)
+    (guest && !guestSettingsCategoryIds.has(selectedCategoryId)) ||
+    (selectedCategoryId === "proactivity" && !proactivityOffered)
       ? "general"
       : (unavailableSetting ??
         (!workspaceGrants.has("orgSettings") &&
@@ -608,8 +603,50 @@ function AppSettingsPage({ additionalSystemCategories = [] }: AppSettingsRoutePr
   // unless the person chose another modifier or a global shortcut.
   const quickChatOnWindows = detectAppKeybindingPlatform() === "windows";
   const proactivitySupported = electronRuntime && !quickChatOnWindows;
-  // The server's Proactivity flag: without it there is no Proactivity page at all.
-  const proactivityOffered = workspacesList?.proactivityEnabled === true;
+  const [savingFlags, setSavingFlags] = useState({
+    proactivity: false,
+    "point-to-ask": false,
+  });
+  function desktopFlagSection(
+    id: keyof typeof savingFlags,
+    title: string,
+    label: string,
+    description: string
+  ): SettingsPanelSection {
+    return {
+      id: `debug.${id}`,
+      title,
+      items: [
+        {
+          id: `debug.${id}.enabled`,
+          title: label,
+          description,
+          control: {
+            type: "toggle",
+            checked:
+              id === "proactivity"
+                ? proactivityOffered
+                : workspacesList?.pointToAskEnabled === true,
+            disabled: savingFlags[id] || workspacesList?.status !== "ready",
+            onChange: (event) => {
+              const next = event.target.checked;
+              setSavingFlags((current) => ({ ...current, [id]: true }));
+              void call(
+                "workspace.updateDesktopFlags",
+                id === "proactivity"
+                  ? { proactivity_enabled: next }
+                  : { point_to_ask_enabled: next }
+              )
+                .catch(() => toast.error(m.settings_label_changes_failed()))
+                .finally(() =>
+                  setSavingFlags((current) => ({ ...current, [id]: false }))
+                );
+            },
+          },
+        },
+      ],
+    };
+  }
   const [proactivityRuntime, setProactivityRuntime] = useState<
     ProactivityState | undefined
   >();
@@ -618,7 +655,7 @@ function AppSettingsPage({ additionalSystemCategories = [] }: AppSettingsRoutePr
     if (
       !proactivityOffered ||
       !proactivitySupported ||
-      activeCategoryId !== "recommendations"
+      activeCategoryId !== "proactivity"
     )
       return;
     let active = true;
@@ -633,12 +670,12 @@ function AppSettingsPage({ additionalSystemCategories = [] }: AppSettingsRoutePr
     };
   }, [activeCategoryId, proactivityOffered, proactivitySupported]);
   // Coding tools on this Mac, the remembered tool and folder, and drafts still in memory: Main's, read while
-  // Recommendations or Devices is open, and only while the server's flag offers Proactivity.
+  // Proactive suggestions or Devices is open, and only while the server's flag offers Proactivity.
   const nativeProactivity = useProactivityNativeSettings({
     enabled:
       proactivityOffered &&
       proactivitySupported &&
-      (activeCategoryId === "recommendations" || activeCategoryId === "devices"),
+      (activeCategoryId === "proactivity" || activeCategoryId === "devices"),
     workspaceId: activeWorkspaceId,
   });
   const devicesCategory = useDeviceSettingsCategory(activeCategoryId === "devices", {
@@ -669,6 +706,8 @@ function AppSettingsPage({ additionalSystemCategories = [] }: AppSettingsRoutePr
     },
     ...(proactivitySupported
       ? {
+          onPickDocFolder: () =>
+            getNativeBridge().proactivity.pickAuthorizedDocFolder({}),
           onPickApp: () => getNativeBridge().proactivity.pickExcludedApp({}),
           onSetPaused: (paused) =>
             getNativeBridge()
@@ -678,6 +717,13 @@ function AppSettingsPage({ additionalSystemCategories = [] }: AppSettingsRoutePr
             getNativeBridge()
               .proactivity.unmuteApp({ bundleId })
               .then(() => undefined),
+          ...(getNativeBridge().os === "macos" && {
+            onOpenFilesSettings: () => {
+              void getNativeBridge()
+                .macApps.openPrivacySettings({ requirement: "files_and_folders" })
+                .catch(() => undefined);
+            },
+          }),
           onRequestAccessibility: () => {
             void getNativeBridge().proactivity.openAccessibilityPermission({});
           },
@@ -2534,12 +2580,6 @@ function AppSettingsPage({ additionalSystemCategories = [] }: AppSettingsRoutePr
             id: "recommendations",
             icon: "recommendations",
             label: m.settings_recommendations(),
-            ...(proactivityOffered && proactivityCategory.keywords
-              ? { keywords: proactivityCategory.keywords }
-              : {}),
-            ...(proactivityOffered && proactivityCategory.overlay
-              ? { overlay: proactivityCategory.overlay }
-              : {}),
             sections: [
               {
                 id: "recommendations.personal",
@@ -2727,9 +2767,9 @@ function AppSettingsPage({ additionalSystemCategories = [] }: AppSettingsRoutePr
                       ]),
                 ],
               },
-              ...(proactivityOffered ? proactivityCategory.sections : []),
             ],
           },
+          ...(proactivityOffered ? [proactivityCategory] : []),
           {
             id: "channels",
             icon: "channels" as const,
@@ -2948,6 +2988,22 @@ function AppSettingsPage({ additionalSystemCategories = [] }: AppSettingsRoutePr
                   },
                 ],
               },
+              ...(auth.authenticated && !guest
+                ? [
+                    desktopFlagSection(
+                      "proactivity",
+                      m.settings_debug_proactivity_title(),
+                      m.settings_debug_proactivity(),
+                      m.settings_debug_proactivity_description()
+                    ),
+                    desktopFlagSection(
+                      "point-to-ask",
+                      m.settings_debug_point_to_ask_title(),
+                      m.settings_debug_point_to_ask(),
+                      m.settings_debug_point_to_ask_description()
+                    ),
+                  ]
+                : []),
               // The desktop app carries the station and the addon this reads.
               ...(electronRuntime
                 ? [
@@ -3022,6 +3078,7 @@ function AppSettingsPage({ additionalSystemCategories = [] }: AppSettingsRoutePr
     "models",
     "channels",
     "recommendations",
+    "proactivity",
     "meeting",
     "browser",
     "labels",
@@ -3225,7 +3282,7 @@ function AppSettingsPage({ additionalSystemCategories = [] }: AppSettingsRoutePr
       >
         {commandPalette?.paletteElement}
       </SettingsDialog>
-      {activeCategoryId === "recommendations" ? nativeProactivity.choiceDialog : null}
+      {activeCategoryId === "proactivity" ? nativeProactivity.choiceDialog : null}
       {telegramReconnectOpen && activeCategoryId === "channels" ? (
         <Dialog
           isOpen

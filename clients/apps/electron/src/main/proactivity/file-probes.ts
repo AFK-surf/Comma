@@ -1,6 +1,4 @@
-// What the engine asks of the file system, each off Main's thread and under a hard deadline on Main's clock, so a
-// slow volume (SMB, iCloud, a sleeping disk) never stalls typing or Main: a probe that misses its deadline answers
-// "unknown" and the engine abstains. None of them reads a file's contents.
+// Bound filesystem work on Main's clock so a slow volume cannot block a decision.
 import { execFile } from "node:child_process";
 import { constants } from "node:fs";
 import { access, realpath, stat } from "node:fs/promises";
@@ -8,12 +6,9 @@ import { access, realpath, stat } from "node:fs/promises";
 import type { MainClock } from "../clock";
 import type { HotFileStat } from "./hot-file-pool";
 
-/** REQ-SENS-03: liveness and identity of one candidate. */
 export const STAT_PROBE_TIMEOUT_MS = 30;
-/** REQ-SENS-03: the cold Spotlight lookup. */
 export const SPOTLIGHT_TIMEOUT_MS = 80;
 export const SPOTLIGHT_MAX_RESULTS = 4;
-/** The card's thumbnail: one image, in memory, never written. */
 export const THUMBNAIL_TIMEOUT_MS = 30;
 export const THUMBNAIL_SIZE = 144;
 export const THUMBNAIL_EXTENSIONS = new Set([
@@ -25,7 +20,6 @@ export const THUMBNAIL_EXTENSIONS = new Set([
   "gif",
 ]);
 
-/** Resolves `work`, or `fallback` once `ms` passed on `clock`, whichever comes first. */
 export function withDeadline<T>(
   clock: MainClock,
   ms: number,
@@ -41,20 +35,13 @@ export function withDeadline<T>(
       onLate?.();
       resolve(fallback);
     });
-    work.then(
-      (value) => {
-        if (settled) return;
-        settled = true;
-        cancel();
-        resolve(value);
-      },
-      () => {
-        if (settled) return;
-        settled = true;
-        cancel();
-        resolve(fallback);
-      }
-    );
+    const finish = (value: T) => {
+      if (settled) return;
+      settled = true;
+      cancel();
+      resolve(value);
+    };
+    work.then(finish, () => finish(fallback));
   });
 }
 
@@ -66,7 +53,6 @@ export interface SpotlightResult {
 export type SpotlightProbe = (query: string) => Promise<SpotlightResult>;
 export type ThumbnailProbe = (path: string) => Promise<string | null>;
 
-/** `access(R_OK)` and `stat` on libuv's pool; null when the file is gone, unreadable or the volume is slow. */
 export function createStatProbe(
   clock: MainClock,
   {
@@ -81,10 +67,6 @@ export function createStatProbe(
   return (path) => withDeadline(clock, STAT_PROBE_TIMEOUT_MS, readStat(path), null);
 }
 
-/**
- * One bounded `mdfind -name` in the home directory, killed at the deadline; at most four paths. Spotlight answers
- * from its index, so this reads no file either.
- */
 export function createSpotlightProbe(
   clock: MainClock,
   {
@@ -128,20 +110,10 @@ export function isThumbnailCandidate(ext: string) {
   return THUMBNAIL_EXTENSIONS.has(ext.toLowerCase());
 }
 
-/**
- * A 144-pixel PNG of one image about to be shown, made by Main (which holds Files & Folders) in memory with
- * `nativeImage.createThumbnailFromPath`; null when it is not an image, fails or misses 30 ms. The caller drops the
- * string when the card hides.
- */
-/** At most this many thumbnails are made at once; another one answers null at once. */
 export const THUMBNAIL_MAX_CONCURRENT = 2;
-/** Images larger than this get the plain file icon: decoding them is not worth a frame. */
 export const THUMBNAIL_MAX_SOURCE_BYTES = 20 * 1024 * 1024;
 
-/**
- * What a thumbnail would read: the file's size, or infinity for a dataless file (an iCloud file whose content is not
- * on this Mac: no disk blocks behind a non-empty size). Decoding one would download it, so it gets the file icon.
- */
+// Avoid materializing cloud placeholders or reading oversized originals.
 export function thumbnailSourceBytes(stats: {
   size: number | bigint;
   blocks: number | bigint;
@@ -190,7 +162,6 @@ export function createThumbnailProbe(
   };
 }
 
-/** The path with every link resolved, or null when it is gone or the volume is slow (30 ms). */
 export function createRealpathProbe(
   clock: MainClock,
   resolve: (path: string) => Promise<string> = (path) => realpath(path)

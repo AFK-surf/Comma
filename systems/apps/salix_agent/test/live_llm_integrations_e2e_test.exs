@@ -786,8 +786,10 @@ defmodule SalixAgent.LiveLlmIntegrationsE2eTest do
                source_message_id: "im_provider:feishu:feishu-live:#{message_id}"
              )
 
-    assert_receive {:integration_im_call, ^agent_id, "feishu", "feishu.reply_text", api_args},
-                   180_000
+    api_args =
+      SystemsRuntime.Proc.receive do
+        {:integration_im_call, ^agent_id, "feishu", "feishu.reply_text", api_args} -> api_args
+      end
 
     assert api_args["connect_id"] == "feishu-live"
     assert get_in(api_args, ["params", "message_id"]) == message_id
@@ -835,7 +837,10 @@ defmodule SalixAgent.LiveLlmIntegrationsE2eTest do
       "backorder_policy_code" => "BX-INCLUDE-17"
     }
 
-    assert_receive {:integration_mcp_call, ^agent_id, ^expected_params}, 180_000
+    SystemsRuntime.Proc.receive do
+      {:integration_mcp_call, ^agent_id, ^expected_params} -> :ok
+    end
+
     _session = Live.await_session_settled!(agent_id, session_id)
     refute_received {:integration_mcp_call, ^agent_id, _}
   end
@@ -866,21 +871,27 @@ defmodule SalixAgent.LiveLlmIntegrationsE2eTest do
                source_message_id: "live-integrations-3:#{agent_id}"
              )
 
-    assert_receive {:integration_im_call, ^agent_id, "slack", "slack.list_users", first_args},
-                   180_000
+    first_args =
+      SystemsRuntime.Proc.receive do
+        {:integration_im_call, ^agent_id, "slack", "slack.list_users", first_args} -> first_args
+      end
 
     assert first_args["connect_id"] == "slack-live"
     assert get_in(first_args, ["params", "cursor"]) in [nil, ""]
     assert String.downcase(get_in(first_args, ["params", "query"])) =~ "ada"
 
-    assert_receive {:integration_im_call, ^agent_id, "slack", "slack.list_users", second_args},
-                   180_000
+    second_args =
+      SystemsRuntime.Proc.receive do
+        {:integration_im_call, ^agent_id, "slack", "slack.list_users", second_args} -> second_args
+      end
 
     assert second_args["connect_id"] == "slack-live"
     assert get_in(second_args, ["params", "cursor"]) == "page-2"
 
-    assert_receive {:integration_im_call, ^agent_id, "slack", "slack.send_dm", dm_args},
-                   180_000
+    dm_args =
+      SystemsRuntime.Proc.receive do
+        {:integration_im_call, ^agent_id, "slack", "slack.send_dm", dm_args} -> dm_args
+      end
 
     assert dm_args["connect_id"] == "slack-live"
     assert get_in(dm_args, ["params", "user_id"]) == "U_ADA_LIVE"
@@ -968,15 +979,21 @@ defmodule SalixAgent.LiveLlmIntegrationsE2eTest do
                source_message_id: "live-integrations-4:#{agent_id}"
              )
 
-    assert_receive {:integration_im_call, ^agent_id, "slack", "slack.list_channels", first_args},
-                   180_000
+    first_args =
+      SystemsRuntime.Proc.receive do
+        {:integration_im_call, ^agent_id, "slack", "slack.list_channels", first_args} ->
+          first_args
+      end
 
     assert first_args["connect_id"] == "slack-live"
     assert get_in(first_args, ["params", "cursor"]) in [nil, ""]
     assert get_in(first_args, ["params", "limit"]) == 200
 
-    assert_receive {:integration_im_call, ^agent_id, "slack", "slack.list_channels", second_args},
-                   180_000
+    second_args =
+      SystemsRuntime.Proc.receive do
+        {:integration_im_call, ^agent_id, "slack", "slack.list_channels", second_args} ->
+          second_args
+      end
 
     assert second_args["connect_id"] == "slack-live"
     assert get_in(second_args, ["params", "cursor"]) == "channel-page-2"
@@ -985,8 +1002,10 @@ defmodule SalixAgent.LiveLlmIntegrationsE2eTest do
     assert Map.drop(first_args["params"], ["cursor"]) ==
              Map.drop(second_args["params"], ["cursor"])
 
-    assert_receive {:integration_im_call, ^agent_id, "slack", "slack.post_message", post_args},
-                   180_000
+    post_args =
+      SystemsRuntime.Proc.receive do
+        {:integration_im_call, ^agent_id, "slack", "slack.post_message", post_args} -> post_args
+      end
 
     assert post_args["connect_id"] == "slack-live"
     assert get_in(post_args, ["params", "channel"]) == "C_HIPPO_LIVE"
@@ -1267,12 +1286,16 @@ defmodule SalixAgent.LiveLlmIntegrationsE2eTest do
                source_message_id: "live-integrations-meeting:#{agent_id}"
              )
 
-    assert_receive {:integration_meeting_call, :open_trigger, _, ^plan_id, ^revision, ^agent_id},
-                   180_000
+    SystemsRuntime.Proc.receive do
+      {:integration_meeting_call, :open_trigger, _, ^plan_id, ^revision, ^agent_id} -> :ok
+    end
 
-    assert_receive {:integration_meeting_call, :record_decision, _, ^plan_id, ^revision,
-                    "not_required", baseline, ^agent_id},
-                   180_000
+    baseline =
+      SystemsRuntime.Proc.receive do
+        {:integration_meeting_call, :record_decision, _, ^plan_id, ^revision, "not_required",
+         baseline, ^agent_id} ->
+          baseline
+      end
 
     assert is_map(baseline)
     _session = Live.await_session_settled!(agent_id, session_id)
@@ -1313,7 +1336,11 @@ defmodule SalixAgent.LiveLlmIntegrationsE2eTest do
                source_message_id: "im_provider:feishu:feishu-live:#{message_id}"
              )
 
-    assert_receive {:integration_schedule_create, stored}, 180_000
+    stored =
+      SystemsRuntime.Proc.receive do
+        {:integration_schedule_create, stored} -> stored
+      end
+
     assert stored["agent_id"] == agent_id
     assert stored["session_id"] == session_id
     assert stored["cron"] == "0 9 * * 1-5"
@@ -1445,9 +1472,6 @@ defmodule SalixAgent.LiveLlmIntegrationsE2eTest do
         else
           collect_slack_calls_until(agent_id, terminal_api, calls)
         end
-    after
-      180_000 ->
-        flunk("timed out waiting for #{terminal_api}; calls=#{inspect(Enum.reverse(calls))}")
     end
   end
 

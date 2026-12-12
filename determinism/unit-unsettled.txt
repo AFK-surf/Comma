@@ -49,4 +49,3 @@ clients/packages/ui/src/components/ai-input/test/AiInput.test.tsx
 clients/packages/ui/src/components/login/test/Login.test.tsx
 clients/packages/ui/src/components/markdown-stream/test/textReveal.test.ts
 clients/packages/ui/src/components/plugins/test/Plugins.test.tsx
-clients/packages/ui/src/storybook/test/stories.test.tsx

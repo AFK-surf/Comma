@@ -1,9 +1,10 @@
 defmodule SalixIM.OperatorInternalOnlyTest do
   @moduledoc """
-  Deterministic contract tests for Step 3: AI colleague (`operator` Group)
-  internal-only hard gate across inbound, group triage (cloud + full CMFT),
-  outbound (`Provider.call_external`), Slack >20 internal groups, Feishu/Lark
-  boundaries, and ordinary Swarm non-regression.
+  Deterministic contract tests for AI colleague (`operator` Group) audience
+  gate: allow mixed/external groups once added, while blocking direct
+  communication with external users across inbound, group triage (cloud + full
+  CMFT), outbound (`Provider.call_external`), delivery/progress cards, Slack
+  and Feishu/Lark boundaries, and ordinary Swarm non-regression.
   """
 
   use SystemsClock.Case, async: false
@@ -310,160 +311,132 @@ defmodule SalixIM.OperatorInternalOnlyTest do
   end
 
   # ---------------------------------------------------------------------------
-  # 1. Slack >20 members, guests, Enterprise Grid, 429/incomplete, no 60s cache
+  # 1. Slack channels vs DMs/MPIMs, guests, 429/unavailable, no 60s cache
   # ---------------------------------------------------------------------------
 
-  describe "Slack >20 internal channels and guest boundaries" do
-    test "21 internal members pass Operator gate while ordinary ConversationAudience keeps 20-member cap" do
+  describe "Slack channel, DM, MPIM, and live user boundaries" do
+    test "public/private channels (including ext-shared and >20 members) pass without member scan while ConversationAudience keeps 20-member cap" do
       ctx = seed_group_and_router(operator: true)
       connect = seed_slack_connect(ctx)
       members = for i <- 1..21, do: "U#{String.pad_leading(Integer.to_string(i), 3, "0")}"
 
-      FakeSlackApi.route("conversations.info", fn _ ->
-        %{
-          "ok" => true,
-          "channel" => %{
-            "id" => "C21INT",
-            "is_shared" => false,
-            "is_ext_shared" => false,
-            "is_org_shared" => false
+      FakeSlackApi.route("conversations.info", fn
+        %{"channel" => "C21INT"} ->
+          %{
+            "ok" => true,
+            "channel" => %{
+              "id" => "C21INT",
+              "is_channel" => true,
+              "is_shared" => false,
+              "is_ext_shared" => false,
+              "is_org_shared" => false
+            }
           }
-        }
+
+        %{"channel" => "CEXT_CH"} ->
+          %{
+            "ok" => true,
+            "channel" => %{
+              "id" => "CEXT_CH",
+              "is_channel" => true,
+              "is_shared" => true,
+              "is_ext_shared" => true
+            }
+          }
+
+        %{"channel" => "GPRIV_CH"} ->
+          %{
+            "ok" => true,
+            "channel" => %{
+              "id" => "GPRIV_CH",
+              "is_group" => true,
+              "is_mpim" => false,
+              "is_ext_shared" => true
+            }
+          }
       end)
 
       FakeSlackApi.route("conversations.members", fn _ ->
         %{"ok" => true, "members" => members, "response_metadata" => %{"next_cursor" => ""}}
       end)
 
-      FakeSlackApi.route("users.info", fn %{"user" => uid} ->
-        %{
-          "ok" => true,
-          "user" => %{
-            "id" => uid,
-            "team_id" => "T0INT",
-            "is_restricted" => false,
-            "is_ultra_restricted" => false,
-            "is_stranger" => false,
-            "deleted" => false
-          }
-        }
-      end)
-
       assert OperatorAudience.classify_conversation(connect, "C21INT") == :internal_only
+      assert OperatorAudience.classify_conversation(connect, "CEXT_CH") == :internal_only
+      assert OperatorAudience.classify_conversation(connect, "GPRIV_CH") == :internal_only
+      assert FakeSlackApi.calls("conversations.members") == []
+
       # Ordinary Swarm / TeamWorkspaceBridge contract stays unchanged (>20 => :unknown).
       assert ConversationAudience.verify_slack_channel(connect, "C21INT") == :unknown
     end
 
-    test "21st member as single-channel guest with same team_id is rejected as :external" do
-      ctx = seed_group_and_router(operator: true)
-      connect = seed_slack_connect(ctx)
-      members = for i <- 1..21, do: "U#{String.pad_leading(Integer.to_string(i), 3, "0")}"
-
-      FakeSlackApi.route("conversations.info", fn _ ->
-        %{
-          "ok" => true,
-          "channel" => %{
-            "id" => "C21GUEST",
-            "is_shared" => false,
-            "is_ext_shared" => false,
-            "is_org_shared" => false
-          }
-        }
-      end)
-
-      FakeSlackApi.route("conversations.members", fn _ ->
-        %{"ok" => true, "members" => members, "response_metadata" => %{"next_cursor" => ""}}
-      end)
-
-      FakeSlackApi.route("users.info", fn %{"user" => uid} ->
-        guest? = uid == "U021"
-
-        %{
-          "ok" => true,
-          "user" => %{
-            "id" => uid,
-            "team_id" => "T0INT",
-            "is_restricted" => false,
-            "is_ultra_restricted" => guest?,
-            "is_stranger" => false,
-            "deleted" => false
-          }
-        }
-      end)
-
-      assert OperatorAudience.classify_conversation(connect, "C21GUEST") == :external
-    end
-
-    test "same Enterprise Grid internal shared channel passes; Slack Connect is :external; 429 and incomplete page are :unknown" do
+    test "1:1 DM (is_im) and MPIM (is_mpim) verify peer/members live; guest/external is :external; unavailable/429 is :unknown" do
       ctx = seed_group_and_router(operator: true)
       connect = seed_slack_connect(ctx)
 
+      FakeSlackApi.route("conversations.info", fn
+        %{"channel" => "D_INT"} ->
+          %{"ok" => true, "channel" => %{"id" => "D_INT", "is_im" => true, "user" => "U_EMP"}}
+
+        %{"channel" => "D_GUEST"} ->
+          %{"ok" => true, "channel" => %{"id" => "D_GUEST", "is_im" => true, "user" => "U_GUEST"}}
+
+        %{"channel" => "G_MPIM_GUEST"} ->
+          %{
+            "ok" => true,
+            "channel" => %{"id" => "G_MPIM_GUEST", "is_group" => true, "is_mpim" => true}
+          }
+
+        %{"channel" => "C_FAIL"} ->
+          {:http, 429, %{"ok" => false, "error" => "ratelimited"}}
+      end)
+
       FakeSlackApi.route("conversations.members", fn _ ->
-        %{"ok" => true, "members" => ["U001"], "response_metadata" => %{"next_cursor" => ""}}
-      end)
-
-      FakeSlackApi.route("users.info", fn %{"user" => uid} ->
         %{
           "ok" => true,
-          "user" => %{
-            "id" => uid,
-            "team_id" => "T_OTHER_GRID_WS",
-            "enterprise_user" => %{"enterprise_id" => "E0GRID"},
-            "is_restricted" => false,
-            "is_ultra_restricted" => false,
-            "is_stranger" => false,
-            "deleted" => false
-          }
+          "members" => ["U_EMP", "U_GUEST"],
+          "response_metadata" => %{"next_cursor" => ""}
         }
       end)
 
-      # Same Enterprise Grid internal shared channel -> :internal_only
-      FakeSlackApi.route("conversations.info", fn _ ->
-        %{
-          "ok" => true,
-          "channel" => %{
-            "id" => "CGRID",
-            "is_shared" => true,
-            "is_org_shared" => true,
-            "is_ext_shared" => false
+      FakeSlackApi.route("users.info", fn
+        %{"user" => "U_EMP"} ->
+          %{
+            "ok" => true,
+            "user" => %{
+              "id" => "U_EMP",
+              "team_id" => "T0INT",
+              "is_restricted" => false,
+              "is_ultra_restricted" => false,
+              "is_stranger" => false,
+              "deleted" => false
+            }
           }
-        }
-      end)
 
-      assert OperatorAudience.classify_conversation(connect, "CGRID") == :internal_only
-
-      # Slack Connect (is_ext_shared: true) -> :external
-      FakeSlackApi.route("conversations.info", fn _ ->
-        %{
-          "ok" => true,
-          "channel" => %{
-            "id" => "CEXT",
-            "is_shared" => true,
-            "is_org_shared" => true,
-            "is_ext_shared" => true
+        %{"user" => "U_GUEST"} ->
+          %{
+            "ok" => true,
+            "user" => %{
+              "id" => "U_GUEST",
+              "team_id" => "T0INT",
+              "is_restricted" => false,
+              "is_ultra_restricted" => true,
+              "is_stranger" => false,
+              "deleted" => false
+            }
           }
-        }
       end)
 
-      assert OperatorAudience.classify_conversation(connect, "CEXT") == :external
+      assert OperatorAudience.classify_conversation(connect, "D_INT") == :internal_only
+      assert OperatorAudience.classify_conversation(connect, "D_GUEST") == :external
+      assert OperatorAudience.classify_conversation(connect, "G_MPIM_GUEST") == :external
+      assert OperatorAudience.classify_conversation(connect, "C_FAIL") == :unknown
 
-      # Rate limit 429 on users.info -> :unknown
-      FakeSlackApi.route("conversations.info", fn _ ->
-        %{"ok" => true, "channel" => %{"id" => "C429", "is_ext_shared" => false}}
-      end)
-
+      # 429 on users.info for DM peer -> :unknown
       FakeSlackApi.route("users.info", fn _ ->
         {:http, 429, %{"ok" => false, "error" => "ratelimited"}}
       end)
 
-      assert OperatorAudience.classify_conversation(connect, "C429") == :unknown
-
-      # Incomplete member pagination (next_cursor remains past page limit) -> :unknown
-      FakeSlackApi.route("conversations.members", fn _ ->
-        %{"ok" => true, "members" => ["U001"], "response_metadata" => %{"next_cursor" => "more"}}
-      end)
-
-      assert OperatorAudience.classify_conversation(connect, "C429") == :unknown
+      assert OperatorAudience.classify_conversation(connect, "D_INT") == :unknown
     end
 
     test "does not trust 60s positive AudiencePlacement cache when user is demoted to guest" do
@@ -498,104 +471,226 @@ defmodule SalixIM.OperatorInternalOnlyTest do
   # ---------------------------------------------------------------------------
 
   describe "Inbound hard gate" do
-    test "internal employee @mention in mixed/external Slack group is rejected; ordinary Swarm is allowed" do
+    test "Slack inbound admits internal employee in mixed/external channel without conversations.info, rejects guest/external/webhook senders, ordinary Swarm unaffected" do
       op_ctx = seed_group_and_router(operator: true)
       op_connect = seed_slack_connect(op_ctx)
 
-      FakeSlackApi.route("conversations.info", fn _ ->
-        %{"ok" => true, "channel" => %{"id" => "C_MIX", "is_ext_shared" => true}}
+      FakeSlackApi.route("users.info", fn
+        %{"user" => "U_EMP"} ->
+          %{"ok" => true, "user" => %{"id" => "U_EMP", "team_id" => "T0INT"}}
+
+        %{"user" => "U_GUEST"} ->
+          %{
+            "ok" => true,
+            "user" => %{"id" => "U_GUEST", "team_id" => "T0INT", "is_ultra_restricted" => true}
+          }
       end)
 
-      FakeSlackApi.route("users.info", fn %{"user" => uid} ->
-        %{"ok" => true, "user" => %{"id" => uid, "team_id" => "T0INT"}}
-      end)
-
-      metadata = %{
+      internal_meta = %{
         "provider" => "slack",
         "connect_id" => op_connect["connect_id"],
         "channel_id" => "C_MIX",
         "user_id" => "U_EMP"
       }
 
+      # Internal employee in a mixed/ext-shared channel is admitted with zero conversations.info calls.
+      assert :ok ==
+               OperatorAudience.admit_inbound(
+                 op_ctx.group,
+                 internal_meta,
+                 "im_provider:slack:#{op_connect["connect_id"]}:1.0"
+               )
+
+      assert FakeSlackApi.calls("conversations.info") == []
+      assert FakeSlackApi.calls("conversations.members") == []
+
+      guest_meta = %{
+        "provider" => "slack",
+        "connect_id" => op_connect["connect_id"],
+        "channel_id" => "C_MIX",
+        "user_id" => "U_GUEST"
+      }
+
+      # Guest / external sender in group or DM is silently rejected.
       assert {:error, {:ignored, :external_chat}} =
                ProviderConnects.enqueue_group_router_im_provider_message(
                  op_ctx.group_id,
                  "hi bot",
-                 metadata,
+                 guest_meta,
                  "im_provider:slack:#{op_connect["connect_id"]}:1.1"
                )
 
-      # Control command in external chat is also silently rejected (not executed).
+      # Control command from guest/external sender is also rejected.
       assert {:error, {:ignored, :external_chat}} =
                ProviderConnects.enqueue_group_router_im_provider_message(
                  op_ctx.group_id,
                  "<salix-command>status</salix-command>",
-                 metadata,
+                 guest_meta,
                  "im_provider:slack:#{op_connect["connect_id"]}:1.2",
                  command_text: "<salix-command>status</salix-command>"
                )
 
-      # Ordinary Swarm with the same external channel is NOT rejected by Operator gate.
+      # External webhook (app_authored: true, empty user_id) fails closed as :audience_unknown.
+      webhook_meta = %{
+        "provider" => "slack",
+        "connect_id" => op_connect["connect_id"],
+        "channel_id" => "C_MIX",
+        "app_authored" => true,
+        "user_id" => ""
+      }
+
+      assert {:error, {:ignored, :audience_unknown}} =
+               OperatorAudience.admit_inbound(
+                 op_ctx.group,
+                 webhook_meta,
+                 "im_provider:slack:#{op_connect["connect_id"]}:1.25"
+               )
+
+      # Ordinary Swarm with the same external sender is NOT rejected by Operator gate.
       normal_ctx = seed_group_and_router(operator: false)
       normal_connect = seed_slack_connect(normal_ctx)
 
       assert :ok ==
                OperatorAudience.admit_inbound(
                  normal_ctx.group,
-                 Map.put(metadata, "connect_id", normal_connect["connect_id"]),
+                 Map.put(guest_meta, "connect_id", normal_connect["connect_id"]),
                  "im_provider:slack:#{normal_connect["connect_id"]}:1.3"
                )
     end
 
-    test "Feishu/Lark inbound gate blocks external/mixed group even for internal employee and allows internal lead DM" do
-      op_ctx = seed_group_and_router(operator: true)
-      connect = seed_feishu_connect(op_ctx, "feishu")
+    test "Feishu and Lark inbound gate admits internal employee in mixed/external group and DM, blocks external tenant or inactive/missing sender" do
+      for provider <- ~w(feishu lark) do
+        op_ctx = seed_group_and_router(operator: true)
+        connect = seed_feishu_connect(op_ctx, provider)
 
-      FakeFeishuApi.set_handler(fn
-        {"GET", "/open-apis/im/v1/chats/oc_mixed", _, _} ->
-          %{"code" => 0, "data" => %{"chat_id" => "oc_mixed", "external" => true}}
+        FakeFeishuApi.set_handler(fn
+          {"GET", "/open-apis/contact/v3/users/ou_emp", _, _} ->
+            %{
+              "code" => 0,
+              "data" => %{
+                "user" => %{
+                  "open_id" => "ou_emp",
+                  "status" => %{"is_activated" => true, "is_frozen" => false}
+                }
+              }
+            }
 
-        {"GET", "/open-apis/im/v1/chats/oc_lead_dm", _, _} ->
-          %{
-            "code" => 0,
-            "data" => %{"chat_id" => "oc_lead_dm", "external" => false, "chat_mode" => "p2p"}
-          }
-      end)
+          {"GET", "/open-apis/contact/v3/users/ou_resigned", _, _} ->
+            %{
+              "code" => 0,
+              "data" => %{
+                "user" => %{
+                  "open_id" => "ou_resigned",
+                  "status" => %{"is_activated" => true, "is_resigned" => true}
+                }
+              }
+            }
 
-      mixed_envelope = %{
-        "header" => %{"event_type" => "im.message.receive_v1", "tenant_key" => "tk_internal"},
-        "event" => %{
-          "sender" => %{
-            "sender_id" => %{"open_id" => "ou_emp"},
-            "tenant_key" => "tk_internal"
-          },
-          "message" => %{
-            "chat_id" => "oc_mixed",
-            "chat_type" => "group",
-            "message_id" => "om_1"
+          {"GET", "/open-apis/contact/v3/users/" <> _, _, _} ->
+            %{"code" => 41050, "msg" => "user not found"}
+        end)
+
+        # Internal employee in a mixed/external group -> allowed (no /im/v1/chats read needed).
+        mixed_internal_envelope = %{
+          "header" => %{"event_type" => "im.message.receive_v1", "tenant_key" => "tk_internal"},
+          "event" => %{
+            "sender" => %{
+              "sender_id" => %{"open_id" => "ou_emp"},
+              "tenant_key" => "tk_internal"
+            },
+            "message" => %{
+              "chat_id" => "oc_mixed",
+              "chat_type" => "group",
+              "message_id" => "om_1"
+            }
           }
         }
-      }
 
-      assert {:deny, :external_chat} =
-               LarkSuiteInboundGate.admit("feishu", connect, mixed_envelope)
+        assert :allow = LarkSuiteInboundGate.admit(provider, connect, mixed_internal_envelope)
 
-      dm_envelope = %{
-        "header" => %{"event_type" => "im.message.receive_v1", "tenant_key" => "tk_internal"},
-        "event" => %{
-          "sender" => %{
-            "sender_id" => %{"open_id" => "ou_lead"},
-            "tenant_key" => "tk_internal"
-          },
-          "message" => %{
-            "chat_id" => "oc_lead_dm",
-            "chat_type" => "p2p",
-            "message_id" => "om_2"
+        # External tenant sender in group or DM -> denied as :external_chat.
+        external_sender_envelope = %{
+          "header" => %{"event_type" => "im.message.receive_v1", "tenant_key" => "tk_internal"},
+          "event" => %{
+            "sender" => %{
+              "sender_id" => %{"open_id" => "ou_outsider"},
+              "tenant_key" => "tk_other_company"
+            },
+            "message" => %{
+              "chat_id" => "oc_mixed",
+              "chat_type" => "group",
+              "message_id" => "om_2"
+            }
           }
         }
-      }
 
-      assert :allow = LarkSuiteInboundGate.admit("feishu", connect, dm_envelope)
+        assert {:deny, :external_chat} =
+                 LarkSuiteInboundGate.admit(provider, connect, external_sender_envelope)
+
+        # Resigned / inactive sender -> fail closed as :audience_unknown.
+        resigned_envelope = %{
+          "header" => %{"event_type" => "im.message.receive_v1", "tenant_key" => "tk_internal"},
+          "event" => %{
+            "sender" => %{
+              "sender_id" => %{"open_id" => "ou_resigned"},
+              "tenant_key" => "tk_internal"
+            },
+            "message" => %{
+              "chat_id" => "oc_mixed",
+              "chat_type" => "group",
+              "message_id" => "om_3"
+            }
+          }
+        }
+
+        assert {:deny, :audience_unknown} =
+                 LarkSuiteInboundGate.admit(provider, connect, resigned_envelope)
+
+        # Missing sender open_id -> fail closed as :audience_unknown.
+        missing_sender_envelope = %{
+          "header" => %{"event_type" => "im.message.receive_v1", "tenant_key" => "tk_internal"},
+          "event" => %{
+            "sender" => %{"sender_id" => %{}, "tenant_key" => "tk_internal"},
+            "message" => %{
+              "chat_id" => "oc_mixed",
+              "chat_type" => "group",
+              "message_id" => "om_4"
+            }
+          }
+        }
+
+        assert {:deny, :audience_unknown} =
+                 LarkSuiteInboundGate.admit(provider, connect, missing_sender_envelope)
+
+        # Internal employee DM -> allowed.
+        dm_envelope = %{
+          "header" => %{"event_type" => "im.message.receive_v1", "tenant_key" => "tk_internal"},
+          "event" => %{
+            "sender" => %{
+              "sender_id" => %{"open_id" => "ou_emp"},
+              "tenant_key" => "tk_internal"
+            },
+            "message" => %{
+              "chat_id" => "oc_lead_dm",
+              "chat_type" => "p2p",
+              "message_id" => "om_5"
+            }
+          }
+        }
+
+        assert :allow = LarkSuiteInboundGate.admit(provider, connect, dm_envelope)
+
+        # chat_presence (bot deleted from chat) -> passes.
+        presence_envelope = %{
+          "header" => %{
+            "event_type" => "im.chat.member.bot.deleted_v1",
+            "tenant_key" => "tk_internal"
+          },
+          "event" => %{"chat_id" => "oc_mixed"}
+        }
+
+        assert :allow = LarkSuiteInboundGate.admit(provider, connect, presence_envelope)
+      end
     end
 
     test "WeCom operator inbound rejects before open_stream with protocol :ok" do
@@ -679,7 +774,7 @@ defmodule SalixIM.OperatorInternalOnlyTest do
   # ---------------------------------------------------------------------------
 
   describe "Group triage full-CMFT (:router voice) operator gate" do
-    test "full-CMFT operator Group silences external Slack channel before Router handoff; non-operator CMFT passes" do
+    test "full-CMFT operator Group hands off internal sender in mixed channel, silences external/guest sender before handoff; non-operator CMFT passes" do
       owner = SystemsRuntime.Proc.self()
 
       handoff = fn group_id, content, _metadata, _source_id, _opts ->
@@ -687,11 +782,18 @@ defmodule SalixIM.OperatorInternalOnlyTest do
         {:ok, :queued}
       end
 
-      FakeSlackApi.route("conversations.info", fn _ ->
-        %{"ok" => true, "channel" => %{"id" => "C_CMFT_EXT", "is_ext_shared" => true}}
+      FakeSlackApi.route("users.info", fn
+        %{"user" => "U001"} ->
+          %{"ok" => true, "user" => %{"id" => "U001", "team_id" => "T0INT"}}
+
+        %{"user" => "U0GUEST"} ->
+          %{
+            "ok" => true,
+            "user" => %{"id" => "U0GUEST", "team_id" => "T0INT", "is_ultra_restricted" => true}
+          }
       end)
 
-      # 1. Operator Group on full CMFT (:router voice) -> silenced, zero handoff
+      # 1. Operator Group on full CMFT (:router voice): external/guest sender -> silenced, zero handoff
       op_ctx = seed_group_and_router(operator: true)
       op_connect = seed_slack_connect(op_ctx)
       :ok = SlackTriageStore.enable_tenant(op_ctx.tenant_id, %{})
@@ -724,8 +826,8 @@ defmodule SalixIM.OperatorInternalOnlyTest do
           "channel_type" => "channel",
           "channel" => "C_CMFT_EXT",
           "ts" => "#{now_s}.000100",
-          "user" => "U001",
-          "text" => "hello"
+          "user" => "U0GUEST",
+          "text" => "hello from guest"
         })
 
       future = DateTime.add(SystemsClock.utc_now(), 60, :second)
@@ -745,7 +847,34 @@ defmodule SalixIM.OperatorInternalOnlyTest do
 
       refute_received {:cmft_handoff, _, _}
 
-      # 2. Ordinary (non-operator) Group on full CMFT (:router voice) -> hands off normally
+      # 2. Same operator Group in the same mixed channel with internal sender -> hands off!
+      :ok =
+        GroupTriage.Slack.observe_slack(op_connect, %{
+          "type" => "message",
+          "channel_type" => "channel",
+          "channel" => "C_CMFT_EXT",
+          "ts" => "#{now_s + 1}.000100",
+          "user" => "U001",
+          "text" => "hello from employee"
+        })
+
+      assert [{int_batch_id, "applied"}] =
+               TriageWorker.process_once(
+                 now: future,
+                 voice_port: RouterVoice,
+                 router_handoff: handoff
+               )
+
+      assert [["applied", "delegate", "cmft_router"]] =
+               Repo.query!(
+                 "SELECT state, decision_kind, reason_code FROM slack_group_triage_batches WHERE id = $1",
+                 [int_batch_id]
+               ).rows
+
+      op_group_id = op_ctx.group_id
+      assert_received {:cmft_handoff, ^op_group_id, _content}
+
+      # 3. Ordinary (non-operator) Group on full CMFT (:router voice) with guest sender -> hands off normally
       norm_ctx = seed_group_and_router(operator: false)
       norm_connect = seed_slack_connect(norm_ctx)
       :ok = SlackTriageStore.enable_tenant(norm_ctx.tenant_id, %{})
@@ -775,8 +904,8 @@ defmodule SalixIM.OperatorInternalOnlyTest do
           "type" => "message",
           "channel_type" => "channel",
           "channel" => "C_CMFT_EXT",
-          "ts" => "#{now_s + 1}.000100",
-          "user" => "U001",
+          "ts" => "#{now_s + 2}.000100",
+          "user" => "U0GUEST",
           "text" => "hello normal"
         })
 
@@ -803,20 +932,36 @@ defmodule SalixIM.OperatorInternalOnlyTest do
   # ---------------------------------------------------------------------------
 
   describe "Outbound hard gate in Provider.call_external" do
-    test "blocks Slack writes to external channel, send_dm to guest without conversations.open, and invite_users with guest" do
+    test "allows Slack writes to mixed/ext-shared channels, blocks external 1:1 DM, MPIM with guest, send_dm to guest, and invite_users with guest" do
       op_ctx = seed_group_and_router(operator: true)
       connect = seed_slack_connect(op_ctx)
 
       FakeSlackApi.route("conversations.info", fn
         %{"channel" => "C_EXT"} ->
-          %{"ok" => true, "channel" => %{"id" => "C_EXT", "is_ext_shared" => true}}
+          %{
+            "ok" => true,
+            "channel" => %{"id" => "C_EXT", "is_channel" => true, "is_ext_shared" => true}
+          }
 
         %{"channel" => "C_INT"} ->
-          %{"ok" => true, "channel" => %{"id" => "C_INT", "is_ext_shared" => false}}
+          %{
+            "ok" => true,
+            "channel" => %{"id" => "C_INT", "is_channel" => true, "is_ext_shared" => false}
+          }
+
+        %{"channel" => "D_GUEST"} ->
+          %{"ok" => true, "channel" => %{"id" => "D_GUEST", "is_im" => true, "user" => "U_GUEST"}}
+
+        %{"channel" => "G_MPIM"} ->
+          %{"ok" => true, "channel" => %{"id" => "G_MPIM", "is_group" => true, "is_mpim" => true}}
       end)
 
       FakeSlackApi.route("conversations.members", fn _ ->
-        %{"ok" => true, "members" => ["U_EMP"], "response_metadata" => %{"next_cursor" => ""}}
+        %{
+          "ok" => true,
+          "members" => ["U_EMP", "U_GUEST"],
+          "response_metadata" => %{"next_cursor" => ""}
+        }
       end)
 
       FakeSlackApi.route("users.info", fn
@@ -830,21 +975,21 @@ defmodule SalixIM.OperatorInternalOnlyTest do
           }
       end)
 
-      FakeSlackApi.route("chat.postMessage", fn _ ->
-        %{"ok" => true, "channel" => "C_INT", "ts" => "1700000001.000100"}
+      FakeSlackApi.route("chat.postMessage", fn %{"channel" => ch} ->
+        %{"ok" => true, "channel" => ch, "ts" => "1700000001.000100"}
       end)
 
-      # External channel write -> rejected, 0 chat.postMessage calls
+      # External DM, MPIM with guest, send_dm to guest, invite_users with guest -> rejected, 0 writes
       assert {:error, :external_chat} =
                Provider.call_api(op_ctx.router_agent_id, "slack", "slack.post_message", %{
                  "connect_id" => connect["connect_id"],
-                 "params" => %{"channel" => "C_EXT", "text" => "leak"}
+                 "params" => %{"channel" => "D_GUEST", "text" => "dm guest"}
                })
 
       assert {:error, :external_chat} =
-               Provider.call_api(op_ctx.router_agent_id, "slack", "slack.add_reaction", %{
+               Provider.call_api(op_ctx.router_agent_id, "slack", "slack.post_message", %{
                  "connect_id" => connect["connect_id"],
-                 "params" => %{"channel" => "C_EXT", "ts" => "1.1", "name" => "thumbsup"}
+                 "params" => %{"channel" => "G_MPIM", "text" => "mpim guest"}
                })
 
       assert {:error, :external_chat} =
@@ -864,9 +1009,15 @@ defmodule SalixIM.OperatorInternalOnlyTest do
                })
 
       assert FakeSlackApi.calls("chat.postMessage") == []
-      assert FakeSlackApi.calls("reactions.add") == []
       assert FakeSlackApi.calls("conversations.open") == []
       assert FakeSlackApi.calls("conversations.invite") == []
+
+      # Mixed/ext-shared channel write -> allowed
+      assert {:ok, %{"channel" => "C_EXT"}} =
+               Provider.call_api(op_ctx.router_agent_id, "slack", "slack.post_message", %{
+                 "connect_id" => connect["connect_id"],
+                 "params" => %{"channel" => "C_EXT", "text" => "group update"}
+               })
 
       # Internal channel write -> allowed
       assert {:ok, %{"channel" => "C_INT"}} =
@@ -875,29 +1026,38 @@ defmodule SalixIM.OperatorInternalOnlyTest do
                  "params" => %{"channel" => "C_INT", "text" => "internal update"}
                })
 
-      assert length(FakeSlackApi.calls("chat.postMessage")) == 1
+      assert length(FakeSlackApi.calls("chat.postMessage")) == 2
 
-      # Ordinary (non-operator) Swarm writing to C_EXT -> unaffected and succeeds
+      # Ordinary (non-operator) Swarm writing to D_GUEST -> unaffected and succeeds
       norm_ctx = seed_group_and_router(operator: false)
       norm_connect = seed_slack_connect(norm_ctx)
 
       assert {:ok, _} =
                Provider.call_api(norm_ctx.router_agent_id, "slack", "slack.post_message", %{
                  "connect_id" => norm_connect["connect_id"],
-                 "params" => %{"channel" => "C_EXT", "text" => "normal swarm ok"}
+                 "params" => %{"channel" => "D_GUEST", "text" => "normal swarm ok"}
                })
     end
 
-    test "blocks Feishu writes to external chats, resolves reply_text message_id, and rejects empty directory status map" do
+    test "allows Feishu writes to mixed/external groups, blocks external p2p DMs and empty directory status map" do
       op_ctx = seed_group_and_router(operator: true)
       connect = seed_feishu_connect(op_ctx, "feishu")
 
       FakeFeishuApi.set_handler(fn
-        {"GET", "/open-apis/im/v1/messages/om_ext_msg", _, _} ->
-          %{"code" => 0, "data" => %{"items" => [%{"chat_id" => "oc_ext"}]}}
+        {"GET", "/open-apis/im/v1/messages/om_ext_dm_msg", _, _} ->
+          %{"code" => 0, "data" => %{"items" => [%{"chat_id" => "oc_ext_dm"}]}}
 
-        {"GET", "/open-apis/im/v1/chats/oc_ext", _, _} ->
-          %{"code" => 0, "data" => %{"chat_id" => "oc_ext", "external" => true}}
+        {"GET", "/open-apis/im/v1/chats/oc_ext_dm", _, _} ->
+          %{
+            "code" => 0,
+            "data" => %{"chat_id" => "oc_ext_dm", "external" => true, "chat_mode" => "p2p"}
+          }
+
+        {"GET", "/open-apis/im/v1/chats/oc_ext_grp", _, _} ->
+          %{
+            "code" => 0,
+            "data" => %{"chat_id" => "oc_ext_grp", "external" => true, "chat_mode" => "group"}
+          }
 
         {"GET", "/open-apis/im/v1/chats/oc_dm_int", _, _} ->
           %{
@@ -926,11 +1086,11 @@ defmodule SalixIM.OperatorInternalOnlyTest do
           %{"code" => 0, "data" => %{"message_id" => "om_sent_1"}}
       end)
 
-      # Reply by message_id resolves real chat_id ("oc_ext") and blocks!
+      # Reply by message_id resolves real chat_id ("oc_ext_dm", p2p external) and blocks!
       assert {:error, :external_chat} =
                Provider.call_api(op_ctx.router_agent_id, "feishu", "feishu.reply_text", %{
                  "connect_id" => connect["connect_id"],
-                 "params" => %{"message_id" => "om_ext_msg", "text" => "hi"}
+                 "params" => %{"message_id" => "om_ext_dm_msg", "text" => "hi"}
                })
 
       # Send by person with empty status map %{} -> rejected as :audience_unknown!
@@ -944,6 +1104,13 @@ defmodule SalixIM.OperatorInternalOnlyTest do
       refute Enum.any?(FakeFeishuApi.calls(), fn {m, p, _, _} ->
                m == "POST" and String.contains?(p, "/im/v1/messages")
              end)
+
+      # Send to mixed/external group -> allowed!
+      assert {:ok, _} =
+               Provider.call_api(op_ctx.router_agent_id, "feishu", "feishu.send_message", %{
+                 "connect_id" => connect["connect_id"],
+                 "params" => %{"chat_id" => "oc_ext_grp", "text" => "hi mixed group"}
+               })
 
       # Send by person with explicitly activated directory user -> allowed!
       assert {:ok, _} =
@@ -990,16 +1157,16 @@ defmodule SalixIM.OperatorInternalOnlyTest do
 
       FakeFeishuApi.set_handler(fn
         {"GET", "/open-apis/im/v1/chats/oc_origin_int", _, _} ->
-          %{"code" => 0, "data" => %{"chat_id" => "oc_origin_int", "external" => false}}
-
-        {"GET", "/open-apis/im/v1/chats/oc_origin_int/members", _, _} ->
           %{
             "code" => 0,
-            "data" => %{"items" => [%{"member_id" => "ou_alice"}], "has_more" => false}
+            "data" => %{"chat_id" => "oc_origin_int", "external" => false, "chat_mode" => "group"}
           }
 
-        {"GET", "/open-apis/im/v1/chats/oc_origin_ext", _, _} ->
-          %{"code" => 0, "data" => %{"chat_id" => "oc_origin_ext", "external" => true}}
+        {"GET", "/open-apis/im/v1/chats/oc_origin_ext_dm", _, _} ->
+          %{
+            "code" => 0,
+            "data" => %{"chat_id" => "oc_origin_ext_dm", "external" => true, "chat_mode" => "p2p"}
+          }
 
         {"GET", "/open-apis/contact/v3/users/ou_active", _, _} ->
           %{
@@ -1012,15 +1179,25 @@ defmodule SalixIM.OperatorInternalOnlyTest do
             }
           }
 
+        {"GET", "/open-apis/contact/v3/users/ou_outsider", _, _} ->
+          %{"code" => 41050, "msg" => "user not found"}
+
         {"POST", "/open-apis/im/v1/chats/oc_origin_int/members", _, _} ->
           %{"code" => 0, "data" => %{"invalid_id_list" => []}}
       end)
 
-      # Omitted chat_id falls back to reply_origin chat_id ("oc_origin_int") and passes OperatorAudience!
+      # Explicit chat_id + active internal user passes OperatorAudience!
       assert {:ok, _} =
                Provider.call_api(op_ctx.router_agent_id, "feishu", "feishu.add_chat_members", %{
                  "connect_id" => connect["connect_id"],
                  "params" => %{"chat_id" => "oc_origin_int", "user_ids" => ["ou_active"]}
+               })
+
+      # Adding an outsider / unknown user is rejected even for an internal group!
+      assert {:error, :audience_unknown} =
+               Provider.call_api(op_ctx.router_agent_id, "feishu", "feishu.add_chat_members", %{
+                 "connect_id" => connect["connect_id"],
+                 "params" => %{"chat_id" => "oc_origin_int", "user_ids" => ["ou_outsider"]}
                })
 
       # With omitted chat_id and real nested provider_context reply_origin,
@@ -1040,7 +1217,7 @@ defmodule SalixIM.OperatorInternalOnlyTest do
                  }
                })
 
-      # Omitted chat_id with external nested reply_origin chat_id ("oc_origin_ext") is rejected!
+      # Omitted chat_id with external p2p reply_origin chat_id is rejected!
       assert {:error, :external_chat} =
                Provider.call_api(op_ctx.router_agent_id, "feishu", "feishu.add_chat_members", %{
                  "connect_id" => connect["connect_id"],
@@ -1050,7 +1227,7 @@ defmodule SalixIM.OperatorInternalOnlyTest do
                      "provider" => "feishu",
                      "provider_context" => %{
                        "connect_id" => connect["connect_id"],
-                       "chat_id" => "oc_origin_ext"
+                       "chat_id" => "oc_origin_ext_dm"
                      }
                    }
                  }
@@ -1076,12 +1253,18 @@ defmodule SalixIM.OperatorInternalOnlyTest do
               "data" => %{"chat_id" => "oc_grp_ext", "external" => true, "chat_mode" => "group"}
             }
 
+          {"GET", "/open-apis/im/v1/chats/oc_dm_ext", _, _} ->
+            %{
+              "code" => 0,
+              "data" => %{"chat_id" => "oc_dm_ext", "external" => true, "chat_mode" => "p2p"}
+            }
+
           {"POST", "/open-apis/im/v1/messages", _query, body} ->
             SystemsRuntime.Proc.send(owner, {:lark_sent, provider, body})
             %{"code" => 0, "data" => %{"message_id" => "om_sent_1"}}
         end)
 
-        # Internal DM with omitted chat_id and real nested provider_context succeeds and delivers.
+        # Internal DM with omitted chat_id succeeds.
         assert {:ok, _} =
                  Provider.call_api(
                    op_ctx.router_agent_id,
@@ -1104,7 +1287,30 @@ defmodule SalixIM.OperatorInternalOnlyTest do
 
         assert_received {:lark_sent, ^provider, %{"receive_id" => "oc_dm_int"}}
 
-        # External group with omitted chat_id and real nested provider_context is rejected with zero sends.
+        # Mixed/external group with omitted chat_id succeeds!
+        assert {:ok, _} =
+                 Provider.call_api(
+                   op_ctx.router_agent_id,
+                   provider,
+                   "#{provider}.send_message",
+                   %{
+                     "connect_id" => connect["connect_id"],
+                     "params" => %{"text" => "hello mixed group"},
+                     "tool_context" => %{
+                       "reply_origin" => %{
+                         "provider" => provider,
+                         "provider_context" => %{
+                           "connect_id" => connect["connect_id"],
+                           "chat_id" => "oc_grp_ext"
+                         }
+                       }
+                     }
+                   }
+                 )
+
+        assert_received {:lark_sent, ^provider, %{"receive_id" => "oc_grp_ext"}}
+
+        # External p2p DM with omitted chat_id is rejected with zero sends.
         assert {:error, :external_chat} =
                  Provider.call_api(
                    op_ctx.router_agent_id,
@@ -1118,7 +1324,7 @@ defmodule SalixIM.OperatorInternalOnlyTest do
                          "provider" => provider,
                          "provider_context" => %{
                            "connect_id" => connect["connect_id"],
-                           "chat_id" => "oc_grp_ext"
+                           "chat_id" => "oc_dm_ext"
                          }
                        }
                      }
@@ -1129,50 +1335,40 @@ defmodule SalixIM.OperatorInternalOnlyTest do
       end
     end
 
-    test "Feishu/Lark group member pagination requires explicit boolean has_more == false" do
+    test "Feishu and Lark classify_conversation allows group chats regardless of external flag, enforces p2p external check, and fails closed on API error" do
       op_ctx = seed_group_and_router(operator: true)
 
       for provider <- ~w(feishu lark) do
         connect = seed_feishu_connect(op_ctx, provider)
 
-        # Missing has_more (nil) -> :unknown (fail-closed)
         FakeFeishuApi.set_handler(fn
-          {"GET", "/open-apis/im/v1/chats/oc_nil_hm", _, _} ->
-            %{"code" => 0, "data" => %{"chat_id" => "oc_nil_hm", "external" => false}}
-
-          {"GET", "/open-apis/im/v1/chats/oc_nil_hm/members", _, _} ->
-            %{"code" => 0, "data" => %{"items" => [%{"member_id" => "ou_a"}]}}
-        end)
-
-        assert OperatorAudience.classify_conversation(connect, "oc_nil_hm") == :unknown
-
-        # String "false" -> :unknown (fail-closed)
-        FakeFeishuApi.set_handler(fn
-          {"GET", "/open-apis/im/v1/chats/oc_str_hm", _, _} ->
-            %{"code" => 0, "data" => %{"chat_id" => "oc_str_hm", "external" => false}}
-
-          {"GET", "/open-apis/im/v1/chats/oc_str_hm/members", _, _} ->
+          {"GET", "/open-apis/im/v1/chats/oc_grp_ext", _, _} ->
             %{
               "code" => 0,
-              "data" => %{"items" => [%{"member_id" => "ou_a"}], "has_more" => "false"}
+              "data" => %{"chat_id" => "oc_grp_ext", "external" => true, "chat_mode" => "group"}
             }
-        end)
 
-        assert OperatorAudience.classify_conversation(connect, "oc_str_hm") == :unknown
-
-        # Explicit boolean false -> :internal_only
-        FakeFeishuApi.set_handler(fn
-          {"GET", "/open-apis/im/v1/chats/oc_bool_hm", _, _} ->
-            %{"code" => 0, "data" => %{"chat_id" => "oc_bool_hm", "external" => false}}
-
-          {"GET", "/open-apis/im/v1/chats/oc_bool_hm/members", _, _} ->
+          {"GET", "/open-apis/im/v1/chats/oc_p2p_ext", _, _} ->
             %{
               "code" => 0,
-              "data" => %{"items" => [%{"member_id" => "ou_a"}], "has_more" => false}
+              "data" => %{"chat_id" => "oc_p2p_ext", "external" => true, "chat_mode" => "p2p"}
             }
+
+          {"GET", "/open-apis/im/v1/chats/oc_p2p_unknown", _, _} ->
+            %{"code" => 0, "data" => %{"chat_id" => "oc_p2p_unknown", "chat_mode" => "p2p"}}
+
+          {"GET", "/open-apis/im/v1/chats/oc_missing_mode", _, _} ->
+            %{"code" => 0, "data" => %{"chat_id" => "oc_missing_mode", "external" => false}}
+
+          {"GET", "/open-apis/im/v1/chats/oc_err", _, _} ->
+            %{"code" => 99_991_400, "msg" => "rate limited"}
         end)
 
-        assert OperatorAudience.classify_conversation(connect, "oc_bool_hm") == :internal_only
+        assert OperatorAudience.classify_conversation(connect, "oc_grp_ext") == :internal_only
+        assert OperatorAudience.classify_conversation(connect, "oc_p2p_ext") == :external
+        assert OperatorAudience.classify_conversation(connect, "oc_p2p_unknown") == :unknown
+        assert OperatorAudience.classify_conversation(connect, "oc_missing_mode") == :unknown
+        assert OperatorAudience.classify_conversation(connect, "oc_err") == :unknown
       end
     end
 
@@ -1184,9 +1380,11 @@ defmodule SalixIM.OperatorInternalOnlyTest do
       assert :unknown =
                OperatorAudience.classify_slack_channel(
                  connect,
-                 "C_SLOW_DEADLINE",
+                 "G_MPIM_DEADLINE",
                  deadline_ms: expired,
-                 fetch_channel: fn -> %{"id" => "C_SLOW_DEADLINE", "is_ext_shared" => false} end,
+                 fetch_channel: fn ->
+                   %{"id" => "G_MPIM_DEADLINE", "is_group" => true, "is_mpim" => true}
+                 end,
                  fetch_members: fn -> {:ok, ["U1", "U2"]} end,
                  lookup_user: fn _ -> :internal end
                )
@@ -1208,7 +1406,7 @@ defmodule SalixIM.OperatorInternalOnlyTest do
       [{"x-slack-request-timestamp", ts}, {"x-slack-signature", sig}]
     end
 
-    test "handle_slack_event rejects external app_mention with {:error, :ignored} and keeps receipt on replay" do
+    test "handle_slack_event rejects guest/external app_mention with {:error, :ignored} and keeps receipt on replay" do
       op_ctx = seed_group_and_router(operator: true)
 
       connect =
@@ -1217,12 +1415,11 @@ defmodule SalixIM.OperatorInternalOnlyTest do
           "oauth_completed_at" => 1
         })
 
-      FakeSlackApi.route("conversations.info", fn _ ->
-        %{"ok" => true, "channel" => %{"id" => "C_EVT_EXT", "is_ext_shared" => true}}
-      end)
-
       FakeSlackApi.route("users.info", fn %{"user" => uid} ->
-        %{"ok" => true, "user" => %{"id" => uid, "team_id" => "T0INT"}}
+        %{
+          "ok" => true,
+          "user" => %{"id" => uid, "team_id" => "T0INT", "is_ultra_restricted" => true}
+        }
       end)
 
       envelope = %{
@@ -1235,7 +1432,7 @@ defmodule SalixIM.OperatorInternalOnlyTest do
           "type" => "app_mention",
           "channel" => "C_EVT_EXT",
           "channel_type" => "channel",
-          "user" => "U_EMP",
+          "user" => "U_GUEST",
           "text" => "<@U0BOT> status?",
           "ts" => "1700000100.000100"
         }
@@ -1255,7 +1452,7 @@ defmodule SalixIM.OperatorInternalOnlyTest do
       assert FakeSlackApi.calls("reactions.add") == []
     end
 
-    test "handle_slack_interaction blocks external group button press with {:error, {:ignored, :external_chat}} and zero Slack writes" do
+    test "handle_slack_interaction blocks guest/external user button press with {:error, {:ignored, :external_chat}} and zero Slack writes" do
       op_ctx = seed_group_and_router(operator: true)
       suffix = SystemsRuntime.Proc.unique_integer([:positive])
       app_id = "A0INTER_#{suffix}"
@@ -1279,12 +1476,11 @@ defmodule SalixIM.OperatorInternalOnlyTest do
           }
         )
 
-      FakeSlackApi.route("conversations.info", fn _ ->
-        %{"ok" => true, "channel" => %{"id" => "C_INTER_EXT", "is_ext_shared" => true}}
-      end)
-
       FakeSlackApi.route("users.info", fn %{"user" => uid} ->
-        %{"ok" => true, "user" => %{"id" => uid, "team_id" => "T0INT"}}
+        %{
+          "ok" => true,
+          "user" => %{"id" => uid, "team_id" => "T0INT", "is_restricted" => true}
+        }
       end)
 
       payload = %{
@@ -1292,7 +1488,7 @@ defmodule SalixIM.OperatorInternalOnlyTest do
         "api_app_id" => app_id,
         "trigger_id" => "trig_1",
         "team" => %{"id" => "T0INT"},
-        "user" => %{"id" => "U_EMP"},
+        "user" => %{"id" => "U_GUEST"},
         "channel" => %{"id" => "C_INTER_EXT"},
         "message" => %{"ts" => "1700000200.000100"},
         "actions" => [%{"action_id" => "salix_question:opt:0", "value" => "0"}]
@@ -1344,17 +1540,34 @@ defmodule SalixIM.OperatorInternalOnlyTest do
   # ---------------------------------------------------------------------------
 
   describe "ConversationDelivery background write hard gate" do
-    test "existing Slack, Feishu, and Lark Task Card updates are blocked after an external member joins" do
+    test "Slack, Feishu, and Lark Task Card updates are blocked for external 1:1 DMs and allowed for mixed/external groups" do
       op_ctx = seed_group_and_router(operator: true)
       slack_connect = seed_slack_connect(op_ctx)
       feishu_connect = seed_feishu_connect(op_ctx, "feishu")
       lark_connect = seed_feishu_connect(op_ctx, "lark")
 
-      FakeSlackApi.route("conversations.info", fn _ ->
-        %{"ok" => true, "channel" => %{"id" => "C_CARD_EXT", "is_ext_shared" => true}}
+      FakeSlackApi.route("conversations.info", fn
+        %{"channel" => "D_CARD_EXT"} ->
+          %{
+            "ok" => true,
+            "channel" => %{"id" => "D_CARD_EXT", "is_im" => true, "user" => "U_GUEST"}
+          }
+
+        %{"channel" => "C_CARD_MIXED"} ->
+          %{
+            "ok" => true,
+            "channel" => %{"id" => "C_CARD_MIXED", "is_channel" => true, "is_ext_shared" => true}
+          }
       end)
 
-      slack_rec = %{
+      FakeSlackApi.route("users.info", fn %{"user" => "U_GUEST"} ->
+        %{
+          "ok" => true,
+          "user" => %{"id" => "U_GUEST", "team_id" => "T0INT", "is_ultra_restricted" => true}
+        }
+      end)
+
+      slack_dm_rec = %{
         "participant_actor_type" => "provider",
         "agent_group_id" => op_ctx.group_id,
         "conversation_id" => "cnv1_card_slack",
@@ -1363,22 +1576,44 @@ defmodule SalixIM.OperatorInternalOnlyTest do
         "participant_payload" => %{
           "projection" => "slack_task_card",
           "connect_id" => slack_connect["connect_id"],
-          "channel_id" => "C_CARD_EXT",
+          "channel_id" => "D_CARD_EXT",
           "thread_ts" => "1700000000.000100",
           "card_message_ts" => "1700000000.000200",
           "task_id" => "tsk_1"
         }
       }
 
-      assert {:error, :external_chat, false} = SalixIM.ConversationDelivery.deliver(slack_rec)
+      assert {:error, :external_chat, false} = SalixIM.ConversationDelivery.deliver(slack_dm_rec)
       assert FakeSlackApi.calls("chat.postMessage") == []
       assert FakeSlackApi.calls("chat.update") == []
+
+      # Mixed/ext-shared Slack channel passes authorize_delivery.
+      assert :ok ==
+               OperatorAudience.authorize_delivery(
+                 op_ctx.group_id,
+                 slack_connect,
+                 "slack",
+                 %{"channel_id" => "C_CARD_MIXED"}
+               )
 
       owner = SystemsRuntime.Proc.self()
 
       FakeFeishuApi.set_handler(fn
-        {"GET", "/open-apis/im/v1/chats/oc_card_ext", _, _} ->
-          %{"code" => 0, "data" => %{"chat_id" => "oc_card_ext", "external" => true}}
+        {"GET", "/open-apis/im/v1/chats/oc_card_ext_dm", _, _} ->
+          %{
+            "code" => 0,
+            "data" => %{"chat_id" => "oc_card_ext_dm", "external" => true, "chat_mode" => "p2p"}
+          }
+
+        {"GET", "/open-apis/im/v1/chats/oc_card_mixed_grp", _, _} ->
+          %{
+            "code" => 0,
+            "data" => %{
+              "chat_id" => "oc_card_mixed_grp",
+              "external" => true,
+              "chat_mode" => "group"
+            }
+          }
 
         {method, path, _, _} when method in ["POST", "PATCH"] ->
           SystemsRuntime.Proc.send(owner, {:unexpected_lark_write, method, path})
@@ -1398,7 +1633,7 @@ defmodule SalixIM.OperatorInternalOnlyTest do
           "participant_payload" => %{
             "projection" => kind,
             "connect_id" => connect["connect_id"],
-            "chat_id" => "oc_card_ext",
+            "chat_id" => "oc_card_ext_dm",
             "source_message_id" => "om_src_1",
             "card_message_id" => "om_card_1",
             "task_id" => "tsk_1"
@@ -1406,6 +1641,14 @@ defmodule SalixIM.OperatorInternalOnlyTest do
         }
 
         assert {:error, :external_chat, false} = SalixIM.ConversationDelivery.deliver(rec)
+
+        assert :ok ==
+                 OperatorAudience.authorize_delivery(
+                   op_ctx.group_id,
+                   connect,
+                   provider,
+                   %{"chat_id" => "oc_card_mixed_grp"}
+                 )
       end
 
       refute_received {:unexpected_lark_write, _, _}
@@ -1599,7 +1842,7 @@ defmodule SalixIM.OperatorInternalOnlyTest do
   # ---------------------------------------------------------------------------
 
   describe "LarkSuiteProgressCardClient & Actor internal-only gate" do
-    test "operator Feishu/Lark progress card blocks post/patch/react after chat turns external, actor abandons without retry, ordinary Swarm uses zero audience reads" do
+    test "operator Feishu/Lark progress card allows mixed/external groups, blocks external p2p DMs and actor abandons without retry, ordinary Swarm uses zero audience reads" do
       op_ctx = seed_group_and_router(operator: true)
       ord_ctx = seed_group_and_router(operator: false)
       feishu_op = seed_feishu_connect(op_ctx, "feishu")
@@ -1611,6 +1854,18 @@ defmodule SalixIM.OperatorInternalOnlyTest do
       audience_read_counter = :atomics.new(1, signed: false)
 
       FakeFeishuApi.set_handler(fn
+        {"GET", "/open-apis/im/v1/chats/oc_prog_grp", _, _} ->
+          :atomics.add(audience_read_counter, 1, 1)
+
+          %{
+            "code" => 0,
+            "data" => %{
+              "chat_id" => "oc_prog_grp",
+              "external" => true,
+              "chat_mode" => "group"
+            }
+          }
+
         {"GET", "/open-apis/im/v1/chats/oc_prog_op", _, _} ->
           :atomics.add(audience_read_counter, 1, 1)
           external? = :atomics.get(chat_external, 1) == 1
@@ -1620,12 +1875,9 @@ defmodule SalixIM.OperatorInternalOnlyTest do
             "data" => %{
               "chat_id" => "oc_prog_op",
               "external" => external?,
-              "chat_mode" => "group"
+              "chat_mode" => "p2p"
             }
           }
-
-        {"GET", "/open-apis/im/v1/chats/oc_prog_op/members", _, _} ->
-          %{"code" => 0, "data" => %{"items" => [%{"member_id" => "ou_1"}], "has_more" => false}}
 
         {"GET", "/open-apis/im/v1/chats/oc_prog_ord" <> _, _, _} ->
           :atomics.add(audience_read_counter, 1, 1)
@@ -1634,12 +1886,18 @@ defmodule SalixIM.OperatorInternalOnlyTest do
         {"POST", "/open-apis/im/v1/messages/" <> _, _, _} ->
           :atomics.add(write_counter, 1, 1)
 
+          chat_id =
+            case :atomics.get(chat_external, 1) do
+              2 -> "oc_prog_ord"
+              3 -> "oc_prog_grp"
+              _ -> "oc_prog_op"
+            end
+
           %{
             "code" => 0,
             "data" => %{
               "message_id" => "om_card_1",
-              "chat_id" =>
-                if(:atomics.get(chat_external, 1) == 2, do: "oc_prog_ord", else: "oc_prog_op"),
+              "chat_id" => chat_id,
               "reaction_id" => "re_1"
             }
           }
@@ -1650,6 +1908,36 @@ defmodule SalixIM.OperatorInternalOnlyTest do
       end)
 
       for {provider, connect} <- [{"feishu", feishu_op}, {"lark", lark_op}] do
+        # Mixed/external group chat -> progress card post & patch allowed!
+        :atomics.put(chat_external, 1, 3)
+        :atomics.put(write_counter, 1, 0)
+
+        grp_target = %{
+          "group_id" => op_ctx.group_id,
+          "connect_id" => connect["connect_id"],
+          "provider" => provider,
+          "chat_id" => "oc_prog_grp",
+          "agent_id" => op_ctx.router_agent_id
+        }
+
+        assert {:ok, "om_card_1"} =
+                 SalixIM.LarkSuiteProgressCardClient.post(
+                   grp_target,
+                   %{"message_id" => "om_grp_1", "thread" => false},
+                   %{"schema" => "2.0"},
+                   "pc-grp-#{provider}"
+                 )
+
+        assert :ok =
+                 SalixIM.LarkSuiteProgressCardClient.patch(
+                   grp_target,
+                   "om_card_1",
+                   %{"schema" => "2.0"}
+                 )
+
+        assert :atomics.get(write_counter, 1) == 2
+
+        # Internal p2p DM -> allowed; once p2p DM is external -> blocked!
         :atomics.put(chat_external, 1, 0)
         :atomics.put(write_counter, 1, 0)
 
@@ -1671,7 +1959,7 @@ defmodule SalixIM.OperatorInternalOnlyTest do
 
         assert :atomics.get(write_counter, 1) == 1
 
-        # Chat becomes external: patch, post, and react all return {:error, :failed} with zero writes.
+        # External p2p DM: patch, post, and react all return {:error, :failed} with zero writes.
         :atomics.put(chat_external, 1, 1)
         :atomics.put(write_counter, 1, 0)
 

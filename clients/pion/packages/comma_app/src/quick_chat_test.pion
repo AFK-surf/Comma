@@ -1,6 +1,6 @@
 // Quick Chat UI, NameDrop portable shader, and 120Hz motion gate tests.
 // Covers:
-// - `ShaderSource::try_portable` cross-backend lint for both `namedrop_shader()` and `namedrop_blur_shader()`
+// - `ShaderSource::try_portable` cross-backend lint for the mip-sampling NameDrop shader
 // - `NameDropEffect` finite values, present settle, send shockwave, and cancel durations
 // - UI interaction -> real `Effect::QuickChat(SendMessage(ws, crid, text))` with explicit workspace & `client_request_id`
 // - Byte cap (`QUICK_CHAT_TEXT_MAX_BYTES`) rejection without losing text
@@ -25,23 +25,23 @@ fn qc_test_model() -> comma_app_state::AppModel {
   m
 }
 
-test "quick chat shaders: namedrop_shader and namedrop_blur_shader pass ShaderSource::try_portable" {
-  match ui::ShaderSource::try_portable(namedrop_blur_shader()) {
-    Ok(src) => debug_assert(src.msl() != "" && src.glsl() != "" && src.hlsl() != "", "blur shader translated to MSL/GLSL/HLSL")
-    Err(diags) => debug_assert(false, "namedrop_blur_shader failed portable lint: " + diags.join("; "))
-  }
+test "quick chat stage is measured in DIPs before scaling to device pixels" {
+  // 4K, less the native overlay's two-DIP top inset. The height limits 200%, the DIP cap limits 150%.
+  debug_assert((quick_chat_stage_width(3840.0, 2156.0, scale=2.0) - 819.28).abs() < 0.001, "200% stage")
+  debug_assert(quick_chat_stage_width(3840.0, 2157.0, scale=1.5) == 750.0, "150% stage")
+  debug_assert(quick_chat_stage_width(640.0, 2400.0, scale=2.0) == 640.0, "narrow display")
+  debug_assert(quick_chat_stage_width(1920.0, 1078.0) * 2.0 == quick_chat_stage_width(3840.0, 2156.0, scale=2.0), "same DIP size")
+}
+
+test "quick chat shaders: mip-sampling NameDrop passes ShaderSource::try_portable" {
   match ui::ShaderSource::try_portable(namedrop_shader()) {
     Ok(src) => debug_assert(src.msl() != "" && src.glsl() != "" && src.hlsl() != "", "namedrop shader translated to MSL/GLSL/HLSL")
     Err(diags) => debug_assert(false, "namedrop_shader failed portable lint: " + diags.join("; "))
   }
   // P2-1: exact 1:1 effect.hlsl:226 separable dim formula at q=(0, 0.5) equals 0.623843 (+/- 1e-5)
-  // and shader preserves screen-scale `8.0 * su` chromatic dispersion without synthetic aura.
   let dim_q = namedrop_dim_alpha(1.0, 0.0, 0.5)
   let diff = if dim_q > 0.623843 { dim_q - 0.623843 } else { 0.623843 - dim_q }
   debug_assert(diff < 0.00001, "effect.hlsl:226 separable dim at q=(0,0.5) expected 0.623843, got \{dim_q}")
-  let sh = namedrop_shader()
-  debug_assert(sh.contains("nd_sstep(0.40, 0.64, q.y)) * (1.0 - nd_sstep(0.4, 1.6, abs(q.x)))"), "shader uses exact effect.hlsl:226 dim")
-  debug_assert(sh.contains("float fr_sigma = 8.0 * su;"), "shader uses screen-scale 8.0 * su dispersion")
 }
 
 test "NameDropEffect: present settles, send shockwave and cancel finish with finite uniforms" {
@@ -49,7 +49,7 @@ test "NameDropEffect: present settles, send shockwave and cancel finish with fin
   eff.layout(2560.0, 1440.0, quick_chat_stage_width(2560.0, 1440.0))
   eff.present(0.0)
   eff.set_voice_level(0.65)
-  let held = eff.values(3.0, true, true)
+  let held = eff.values(3.0, true, 11.0)
   let u = held.to_uniforms()
   debug_assert(u.length() == 48, "48 uniforms packed into u0..u11")
   for x in u {
@@ -65,7 +65,7 @@ test "NameDropEffect: present settles, send shockwave and cancel finish with fin
 
   eff.present(10.0)
   eff.send(11.0)
-  let mid = eff.values(11.35, true, true)
+  let mid = eff.values(11.35, true, 11.0)
   debug_assert(mid.shocking > 0.5 && mid.rainbow_w > 0.0, "send shockwave active with rainbow arc")
   debug_assert(!eff.finished(11.5), "send still animating at +0.5s")
   debug_assert(eff.finished(11.001 + QUICK_CHAT_SEND_DURATION), "send finishes after SEND_DURATION")
@@ -194,7 +194,7 @@ test "quick chat P1-7: exit shockwave redraws distinct NameDrop uniforms per fra
         exit_done.v = exit_done.v + 1
         m.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::FinishClose))
       },
-      on_frame=fn(v : NameDropValues) { drawn.push(v) },
+      on_frame=fn(v, _, _) { drawn.push(v) },
     )
   }, w=1280.0, h=720.0, dark=false, theme=comma_ui::ui_theme, platform=0)
   t.frame(ms=16.0)

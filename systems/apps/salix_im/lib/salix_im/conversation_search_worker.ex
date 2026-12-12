@@ -32,10 +32,6 @@ defmodule SalixIM.ConversationSearchWorker do
   def drain_once(server \\ __MODULE__),
     do: SystemsRuntime.Server.call(server, :drain_once, 60_000)
 
-  @doc false
-  def with_heartbeat_for_test(claim, lease_ms, fun) when is_function(fun, 0),
-    do: with_heartbeat(claim, lease_ms, fun)
-
   @impl true
   def init(opts) do
     state = %{

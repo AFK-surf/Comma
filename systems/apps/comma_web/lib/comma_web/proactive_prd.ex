@@ -76,6 +76,8 @@ defmodule CommaWeb.ProactivePrd do
       "contentSchema" => schema()
     }
 
+    input = CommaWeb.ProactiveLocalDocs.attach(input, read)
+
     if byte_size(Jason.encode!(input)) <= @max_input_bytes,
       do: {:ok, input},
       else: {:error, :input_too_large}
@@ -147,12 +149,13 @@ defmodule CommaWeb.ProactivePrd do
 
   @doc """
   The deterministic provenance check: a well-formed answer that does not
-  abstain, with every cited item citing only ids of messages in `read`.
+  abstain. Local references can only supplement a real message citation.
   """
   def validate(%{"abstain" => true}, _read), do: {:error, :abstain}
 
   def validate(%{} = answer, read) do
     allowed = citation_ids(read)
+    local = for {_, i} <- Enum.with_index(read["local_docs"] || [], 1), do: "local##{i}"
 
     sections =
       Map.new(@sections, fn {name, _label} -> {name, List.wrap(answer[name])} end)
@@ -167,7 +170,9 @@ defmodule CommaWeb.ProactivePrd do
       not Enum.all?(@cited, fn name ->
         Enum.all?(sections[name], fn item ->
           cites = List.wrap(item["cites"])
-          cites != [] and Enum.all?(cites, &MapSet.member?(allowed, &1))
+
+          Enum.any?(cites, &MapSet.member?(allowed, &1)) and
+              Enum.all?(cites, &(&1 in local or MapSet.member?(allowed, &1)))
         end)
       end) ->
         {:error, :invalid_citation}

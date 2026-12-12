@@ -589,6 +589,7 @@ pub let EXPECTED_SESSION_UNKNOWN : String = "unknown"
 pub let EXPECTED_SESSION_NONE : String = "none"
 
 pub let AUTH_SESSION_PATH : String = "/v1/comma/auth/session"
+pub let SESSION_ACTIVITY_PATH : String = "/v1/comma/auth/session/activity"
 pub let AUTH_EMAIL_LOGIN_PATH : String = "/v1/comma/auth/email/login"
 pub let AUTH_EMAIL_VERIFY_PATH : String = "/v1/comma/auth/email/verify"
 pub let AUTH_GOOGLE_ATTEMPT_PATH : String = "/v1/comma/auth/google/attempt"

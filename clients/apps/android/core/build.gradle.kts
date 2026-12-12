@@ -115,10 +115,11 @@ val bundleCore = tasks.register<BundleCore>("bundleCore") {
     sources.from(fileTree(packages) {
         include("core/src/**", "core/scripts/**", "core/package.json")
         include("core-kernel/src/**", "chat-contract/src/**", "session-contract/src/**")
-        include("recommendation-contract/src/**", "mesh/src/**", "i18n/src/**", "i18n/messages/**")
+        include("recommendation-contract/src/**", "mesh/src/**", "i18n/src/**")
         include("miniapp-sdk/src/**")
         exclude("**/*.test.ts", "**/test/**", "**/testing/**")
     })
+    sources.from(fileTree(repositoryRoot.dir("clients/shared/i18n/messages")))
     sources.from(repositoryRoot.file("pnpm-lock.yaml"))
     sources.from(rootProject.layout.projectDirectory.file("gradle/libs.versions.toml"))
     packageDir.set(repositoryRoot.dir("clients/packages/core"))

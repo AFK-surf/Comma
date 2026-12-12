@@ -71,16 +71,17 @@ struct CommaNotchActivityLeadingSlotView: View {
             if showsTitle {
                 ZStack(alignment: .leading) {
                     if let task = currentTask {
-                        CommaNotchTitleText(
-                            text: task.title,
-                            running: task.status == .inProgress,
-                            font: .system(size: 12, weight: .semibold, design: .rounded)
-                        )
-                        .id(task.id)
-                        .transition(reduceMotion ? .opacity : .asymmetric(
-                            insertion: .offset(y: 12).combined(with: .opacity),
-                            removal: .offset(y: -12).combined(with: .opacity)
-                        ))
+                        Text(task.title)
+                            .font(.system(size: 12, weight: .semibold, design: .rounded))
+                            .foregroundStyle(.white.opacity(task.status == .inProgress ? 0.92 : 0.58))
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .id(task.id)
+                            .transition(reduceMotion ? .opacity : .asymmetric(
+                                insertion: .offset(y: 12).combined(with: .opacity),
+                                removal: .offset(y: -12).combined(with: .opacity)
+                            ))
                     }
                 }
                 .frame(width: titleWidth, height: 18, alignment: .leading)
@@ -271,7 +272,7 @@ struct CommaNotchTaskListView: View {
     }
 }
 
-private struct CommaNotchTaskCardView: View {
+struct CommaNotchTaskCardView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let task: CommaNotchScenePayloadTask
     let openChatLabel: String
@@ -304,14 +305,18 @@ private struct CommaNotchTaskCardView: View {
                     .animation(CommaNotchActivityLeadingSlotView.textSwap(reduceMotion), value: task.status)
 
                     VStack(alignment: .leading, spacing: 2) {
-                        CommaNotchTitleText(
-                            text: task.title,
-                            running: task.status == .inProgress,
-                            font: .system(size: 12, weight: .medium)
-                        )
+                        Text(task.title)
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(.white.opacity(task.status == .inProgress ? 0.92 : 0.58))
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .frame(maxWidth: .infinity, alignment: .leading)
 
                         if !task.subtitle.isEmpty {
-                            CommaNotchTaskStepText(text: task.subtitle)
+                            CommaNotchTaskStepText(
+                                text: task.subtitle,
+                                segments: CommaNotchTaskStepText.segments(for: task)
+                            )
                         }
                     }
                     .layoutPriority(1)
@@ -329,6 +334,7 @@ private struct CommaNotchTaskCardView: View {
             CommaNotchDismissButton(label: dismissTaskLabel, action: onDismiss)
         }
         .padding(.init(top: 8, leading: 12, bottom: 8, trailing: 12))
+        .frame(minHeight: NotchTaskMetrics.taskCardHeight, alignment: .center)
         .background(
             RoundedRectangle(cornerRadius: 18, style: .continuous)
                 .fill(Color(red: 31 / 255, green: 31 / 255, blue: 31 / 255))
@@ -338,7 +344,6 @@ private struct CommaNotchTaskCardView: View {
                 .strokeBorder(.white.opacity(0.08))
                 .allowsHitTesting(false)
         }
-        .frame(minHeight: NotchTaskMetrics.taskCardHeight, alignment: .center)
     }
 
     private func actionButton(
@@ -390,75 +395,94 @@ private struct CommaNotchDismissButton: View {
     }
 }
 
-/// A row's title. When the row stays and its text or state changes (a Quick
-/// Chat message's words becoming the Task the Router made of them), the old
-/// text blurs out upward as the new one blurs in from below, the direction of
-/// the step text under it. A running row's title shimmers.
-private struct CommaNotchTitleText: View {
+/// The Worker's latest step under a Task title. A new step rises in from
+/// below as the old one leaves upward, the same direction as the compact
+/// title rotation. The spring is critically damped and starts from the
+/// on-screen value, so steps that change in quick succession retarget the
+/// motion instead of queueing it. Only the matched progress segment shimmers;
+/// workspace prefixes remain static and truncate before starving the step.
+struct CommaNotchTaskStepText: View {
+    struct Segments: Equatable, Sendable {
+        let prefix: String
+        let highlightedProgress: String?
+        let suffix: String
+    }
+
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let text: String
-    let running: Bool
-    let font: Font
+    let segments: Segments
 
-    private struct Content: Hashable {
-        let text: String
-        let running: Bool
+    nonisolated static func segments(for task: CommaNotchScenePayloadTask) -> Segments {
+        guard task.status == .inProgress,
+              !task.subtitle.isEmpty,
+              let progress = task.progressText,
+              !progress.isEmpty,
+              let range = task.subtitle.range(of: progress, options: .backwards) else {
+            return Segments(prefix: task.subtitle, highlightedProgress: nil, suffix: "")
+        }
+        return Segments(
+            prefix: String(task.subtitle[..<range.lowerBound]),
+            highlightedProgress: String(task.subtitle[range]),
+            suffix: String(task.subtitle[range.upperBound...])
+        )
+    }
+
+    nonisolated static func shouldHighlight(for task: CommaNotchScenePayloadTask) -> Bool {
+        segments(for: task).highlightedProgress != nil
     }
 
     var body: some View {
         ZStack(alignment: .leading) {
             Group {
-                if running {
-                    CommaNotchThinkingHighlightText(
-                        text: text,
-                        font: font,
-                        baseColor: .white.opacity(0.58),
-                        highlightColor: .white.opacity(0.98)
-                    )
+                if let progress = segments.highlightedProgress {
+                    if segments.prefix.isEmpty && segments.suffix.isEmpty {
+                        CommaNotchThinkingHighlightText(
+                            text: progress,
+                            font: .system(size: 12, weight: .regular),
+                            baseColor: .white.opacity(0.46),
+                            highlightColor: .white.opacity(0.92)
+                        )
+                    } else {
+                        NotchSubtitleSplitLayout {
+                            if !segments.prefix.isEmpty {
+                                Text(segments.prefix)
+                                    .font(.system(size: 12, weight: .regular))
+                                    .foregroundStyle(.white.opacity(0.46))
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+                                    .layoutValue(key: NotchSubtitleRoleKey.self, value: .prefix)
+                            }
+                            CommaNotchThinkingHighlightText(
+                                text: progress,
+                                font: .system(size: 12, weight: .regular),
+                                baseColor: .white.opacity(0.46),
+                                highlightColor: .white.opacity(0.92)
+                            )
+                            .layoutValue(key: NotchSubtitleRoleKey.self, value: .progress)
+                            if !segments.suffix.isEmpty {
+                                Text(segments.suffix)
+                                    .font(.system(size: 12, weight: .regular))
+                                    .foregroundStyle(.white.opacity(0.46))
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+                                    .layoutValue(key: NotchSubtitleRoleKey.self, value: .suffix)
+                            }
+                        }
+                    }
                 } else {
                     Text(text)
-                        .font(font)
-                        .foregroundStyle(.white.opacity(0.58))
+                        .font(.system(size: 12, weight: .regular))
+                        .foregroundStyle(.white.opacity(0.46))
                         .lineLimit(1)
                         .truncationMode(.tail)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .id(Content(text: text, running: running))
+            .id(text)
             .transition(reduceMotion ? .opacity : .asymmetric(
-                insertion: .commaTextFromBottom,
-                removal: .commaTextToTop
+                insertion: .offset(y: 8).combined(with: .opacity),
+                removal: .offset(y: -8).combined(with: .opacity)
             ))
-        }
-        .animation(
-            CommaNotchActivityLeadingSlotView.textSwap(reduceMotion),
-            value: Content(text: text, running: running)
-        )
-    }
-}
-
-/// The Worker's latest step under a Task title. A new step rises in from
-/// below as the old one leaves upward, the same direction as the compact
-/// title rotation. The spring is critically damped and starts from the
-/// on-screen value, so steps that change in quick succession retarget the
-/// motion instead of queueing it. Only offset and opacity animate.
-private struct CommaNotchTaskStepText: View {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    let text: String
-
-    var body: some View {
-        ZStack(alignment: .leading) {
-            Text(text)
-                .font(.system(size: 12, weight: .regular))
-                .foregroundStyle(.white.opacity(0.46))
-                .lineLimit(1)
-                .truncationMode(.tail)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .id(text)
-                .transition(reduceMotion ? .opacity : .asymmetric(
-                    insertion: .offset(y: 8).combined(with: .opacity),
-                    removal: .offset(y: -8).combined(with: .opacity)
-                ))
         }
         .clipped()
         .animation(
@@ -467,6 +491,86 @@ private struct CommaNotchTaskStepText: View {
                 : .spring(response: 0.35, dampingFraction: 1),
             value: text
         )
+    }
+}
+
+enum NotchSubtitleRole: Sendable {
+    case prefix
+    case progress
+    case suffix
+}
+
+private struct NotchSubtitleRoleKey: LayoutValueKey {
+    static let defaultValue: NotchSubtitleRole = .progress
+}
+
+/// Lays out a static workspace prefix/suffix alongside a shimmering step on one
+/// line. Short prefixes hug their natural width with no gap; very long prefixes
+/// cap at 38% of available width so the progress step always keeps room.
+struct NotchSubtitleSplitLayout: Layout {
+    static let maxStaticWidthFraction: CGFloat = 0.38
+
+    func sizeThatFits(
+        proposal: ProposedViewSize,
+        subviews: Subviews,
+        cache: inout ()
+    ) -> CGSize {
+        let sizes = subviews.map { $0.sizeThatFits(.unspecified) }
+        let totalIdeal = sizes.reduce(0) { $0 + $1.width }
+        let height = sizes.map(\.height).max() ?? 0
+        let width = proposal.width.map { min(totalIdeal, $0) } ?? totalIdeal
+        return CGSize(width: width, height: height)
+    }
+
+    func placeSubviews(
+        in bounds: CGRect,
+        proposal: ProposedViewSize,
+        subviews: Subviews,
+        cache: inout ()
+    ) {
+        let ideals = subviews.map { $0.sizeThatFits(.unspecified) }
+        let widths = Self.allocateWidths(
+            roles: subviews.map { $0[NotchSubtitleRoleKey.self] },
+            idealWidths: ideals.map(\.width),
+            availableWidth: bounds.width
+        )
+        var x = bounds.minX
+        for (index, subview) in subviews.enumerated() {
+            let width = widths[index]
+            let height = ideals[index].height
+            subview.place(
+                at: CGPoint(x: x, y: bounds.midY - height / 2),
+                anchor: .topLeading,
+                proposal: ProposedViewSize(width: width, height: height)
+            )
+            x += width
+        }
+    }
+
+    nonisolated static func allocateWidths(
+        roles: [NotchSubtitleRole],
+        idealWidths: [CGFloat],
+        availableWidth: CGFloat
+    ) -> [CGFloat] {
+        guard availableWidth > 0 else { return Array(repeating: 0, count: idealWidths.count) }
+        let total = idealWidths.reduce(0, +)
+        if total <= availableWidth {
+            return idealWidths
+        }
+        let maxStatic = floor(availableWidth * maxStaticWidthFraction)
+        var result = idealWidths
+        var usedStatic: CGFloat = 0
+        for (i, role) in roles.enumerated() where role != .progress {
+            let allowed = max(0, maxStatic - usedStatic)
+            let w = min(idealWidths[i], allowed)
+            result[i] = w
+            usedStatic += w
+        }
+        let remaining = max(0, availableWidth - usedStatic)
+        for (i, role) in roles.enumerated() where role == .progress {
+            result[i] = min(idealWidths[i], remaining)
+        }
+        return result
     }
 }
 
@@ -505,20 +609,6 @@ private extension AnyTransition {
     static var commaBlurFromBottom: AnyTransition {
         .modifier(
             active: CommaNotchBlurTransitionModifier(blur: 4, offsetY: 12, opacity: 0),
-            identity: CommaNotchBlurTransitionModifier(blur: 0, offsetY: 0, opacity: 1)
-        )
-    }
-
-    static var commaTextToTop: AnyTransition {
-        .modifier(
-            active: CommaNotchBlurTransitionModifier(blur: 3, offsetY: -8, opacity: 0),
-            identity: CommaNotchBlurTransitionModifier(blur: 0, offsetY: 0, opacity: 1)
-        )
-    }
-
-    static var commaTextFromBottom: AnyTransition {
-        .modifier(
-            active: CommaNotchBlurTransitionModifier(blur: 3, offsetY: 8, opacity: 0),
             identity: CommaNotchBlurTransitionModifier(blur: 0, offsetY: 0, opacity: 1)
         )
     }

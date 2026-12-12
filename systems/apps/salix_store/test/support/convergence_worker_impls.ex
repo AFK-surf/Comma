@@ -46,12 +46,16 @@ defmodule SalixStore.ConvergenceWorkerBlockingImpl do
         :changed
 
       gate ->
+        owner_ref = SystemsRuntime.Proc.monitor(gate)
         SystemsRuntime.Proc.send(gate, {:blocked, SystemsRuntime.Proc.self()})
 
         SystemsRuntime.Proc.receive do
-          :release -> :changed
-        after
-          5_000 -> :changed
+          :release ->
+            SystemsRuntime.Proc.demonitor(owner_ref, [:flush])
+            :changed
+
+          {:DOWN, ^owner_ref, :process, ^gate, _reason} ->
+            :changed
         end
     end
   end

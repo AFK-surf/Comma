@@ -1,4 +1,6 @@
 defmodule AlertRouter.LifecycleDeliveryTest do
+  require SystemsRuntime.Proc
+
   use AlertRouter.DataCase, async: false
 
   import AlertRouter.TestFixtures
@@ -258,7 +260,11 @@ defmodule AlertRouter.LifecycleDeliveryTest do
     }
 
     sender = SystemsRuntime.Task.async(fn -> AlertRouter.Workers.DeliverIncident.perform(job) end)
-    assert_receive {:mock_slack_gate, ^ref, gate_pid}
+
+    gate_pid =
+      SystemsRuntime.Proc.receive do
+        {:mock_slack_gate, ^ref, gate_pid} -> gate_pid
+      end
 
     escalation = %{
       first
@@ -1401,7 +1407,11 @@ defmodule AlertRouter.LifecycleDeliveryTest do
     }
 
     first = SystemsRuntime.Task.async(fn -> AlertRouter.Workers.DeliverIncident.perform(job) end)
-    assert_receive {:mock_slack_gate, ^ref, gate_pid}
+
+    gate_pid =
+      SystemsRuntime.Proc.receive do
+        {:mock_slack_gate, ^ref, gate_pid} -> gate_pid
+      end
 
     second = SystemsRuntime.Task.async(fn -> AlertRouter.Workers.DeliverIncident.perform(job) end)
     assert {:snooze, seconds} = SystemsRuntime.Task.await(second, :infinity)

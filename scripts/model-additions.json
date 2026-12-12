@@ -157,11 +157,7 @@
       "family": "Opus",
       "vendor": "anthropic",
       "release_date": "2025-05-22",
-      "efforts": [
-        "low",
-        "medium",
-        "high"
-      ],
+      "efforts": [],
       "images": true,
       "context_tokens": 200000,
       "max_tokens": 32000,

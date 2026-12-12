@@ -30,7 +30,7 @@ let TASK_FEED_MAX_BACKOFF_MS : Int64 = 15000L
 /// A running Task whose Worker a list of Task cards follows (`FollowedNotchTaskItem`): the Task (its conversation),
 /// its group, whether it is a Task together (its Worker followed only while it works) and whether its step counts only
 /// while the Worker works (a Loop's or a Task together's last step stays in its history between runs).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct WorkerAsk {
   pub task : String
   pub group : String
@@ -40,7 +40,7 @@ pub struct WorkerAsk {
 
 // (a bound Worker's history followed for a Task: the Task, the history (group, conversation, participant), whether
 // its step counts only while the Worker works)
-#derive(Eq, Debug)
+#derive(Eq)
 struct HistoryAsk {
   pub task : String
   pub group : String
@@ -53,7 +53,7 @@ struct HistoryAsk {
 /// A Worker's step in the reader's terms (workerProgress.ts `WorkerStep`): `kind` thinking | command | read | write |
 /// edit | delete | browse | organize | search | update | other; `detail` the words the Worker wrote for people, a file
 /// name or a query ("" none); `at` when it started (0 unknown).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct WorkerStep {
   pub id : String
   pub at : Int64
@@ -64,7 +64,7 @@ pub struct WorkerStep {
 
 ///|
 /// At most 8 finished steps, oldest first, and the step in progress (`WorkerProgress`).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct WorkerProgress {
   pub steps : Array[WorkerStep]
   pub current : Option[WorkerStep]
@@ -73,7 +73,7 @@ pub struct WorkerProgress {
 ///|
 /// The step a card shows (`ShownStep`), its words still to be made in the reader's language: `current` when it is the
 /// step in progress (`stepWords`' `current`).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct WorkerShown {
   pub kind : String
   pub detail : String
@@ -121,6 +121,8 @@ struct TaskFeed {
 }
 
 struct WorkerStepsState {
+  mut notch_asks : Array[WorkerAsk]
+  mut focus_asks : Array[(String, String)]
   mut feeds : Array[TaskFeed]
   // Dedicated foreground participant feed for the currently opened Task (independent of MAX_WORKER_FOLLOWS = 2).
   mut active_feed : Option[TaskFeed]
@@ -132,7 +134,7 @@ struct WorkerStepsState {
 }
 
 fn new_worker_steps() -> WorkerStepsState {
-  WorkerStepsState::{ feeds: [], active_feed: None, active_task_conv: "", follows: [], next_gen: 0, remembered: [] }
+  WorkerStepsState::{ notch_asks: [], focus_asks: [], feeds: [], active_feed: None, active_task_conv: "", follows: [], next_gen: 0, remembered: [] }
 }
 
 // --- The projection (sessionHistoryLive.ts, sessionHistoryEntries.ts, workerProgress.ts) ------------------------------
@@ -467,11 +469,7 @@ pub fn Core::worker_steps(self : Core) -> Array[(String, WorkerShown)] {
 ///|
 /// The Tasks whose Workers are followed now, as last asked.
 pub fn Core::worker_asks(self : Core) -> Array[WorkerAsk] {
-  let out : Array[WorkerAsk] = []
-  for f in self.steps.feeds {
-    out.push(f.ask)
-  }
-  out
+  self.steps.notch_asks.copy()
 }
 
 ///|
@@ -482,6 +480,70 @@ pub fn Core::worker_histories(self : Core) -> Array[(String, String)] {
     out.push((f.ask.task, f.ask.participant))
   }
   out
+}
+
+///|
+/// The Task conversation ids whose bound Worker is actively working now, derived solely from currently-held live
+/// participant feeds (`self.steps.feeds` and `self.steps.active_feed`) so dropped or unfollowed Tasks never leak stale
+/// active status (matching `task-workers.ts` `#release` / `#workers`).
+pub fn Core::active_worker_tasks(self : Core) -> Array[String] {
+  let out : Array[String] = []
+  let add = fn(d : TaskFeed) {
+    match d.worker {
+      Some(w) if w.active && w.conversation != "" && !out.contains(w.conversation) => {
+        let mut pos = out.length()
+        for i in 0..<out.length() {
+          if w.conversation < out[i] {
+            pos = i
+            break
+          }
+        }
+        out.push(w.conversation)
+        let mut j = out.length() - 1
+        while j > pos {
+          out[j] = out[j - 1]
+          j = j - 1
+        }
+        out[pos] = w.conversation
+      }
+      _ => ()
+    }
+  }
+  for d in self.steps.feeds {
+    add(d)
+  }
+  match self.steps.active_feed {
+    Some(d) => add(d)
+    None => ()
+  }
+  out
+}
+
+// Reflect a `task_participant_statuses` snapshot onto every currently-held live feed for `(group, conversation)`
+// without retaining state for unfollowed Tasks; returns true if any live feed's worker snapshot changed.
+fn Core::apply_live_feed_worker(self : Core, w : comma_protocol::TaskWorker) -> Bool {
+  let mut moved = false
+  for d in self.steps.feeds {
+    if d.ask.group == w.group && d.ask.task == w.conversation && d.worker != Some(w) {
+      d.worker = Some(w)
+      moved = true
+    }
+  }
+  match self.steps.active_feed {
+    Some(d) if d.ask.group == w.group && d.ask.task == w.conversation && d.worker != Some(w) => {
+      d.worker = Some(w)
+      moved = true
+    }
+    _ => ()
+  }
+  moved
+}
+
+fn Core::note_live_feed_worker(self : Core, w : comma_protocol::TaskWorker) -> Unit {
+  if self.apply_live_feed_worker(w) {
+    self.feeds_to_histories()
+    self.bump_steps()
+  }
 }
 
 ///|
@@ -993,6 +1055,13 @@ fn Core::close_worker_steps(self : Core) -> Unit {
     self.feed_let_go(d)
     d.backoff = 0L
   }
+  match self.steps.active_feed {
+    Some(d) => {
+      self.feed_let_go(d)
+      d.backoff = 0L
+    }
+    None => ()
+  }
   for f in self.steps.follows {
     self.steps_let_go(f)
     f.stream_status = "closed"
@@ -1048,7 +1117,9 @@ fn Core::clear_worker_steps(self : Core) -> Unit {
   for f in self.steps.follows {
     self.steps_let_go(f)
   }
-  let had = self.steps.feeds.length() > 0 || self.steps.follows.length() > 0 || self.steps.active_feed.is_some()
+  let had = self.steps.feeds.length() > 0 || self.steps.follows.length() > 0 || self.steps.active_feed.is_some() || self.steps.notch_asks.length() > 0 || self.steps.focus_asks.length() > 0
+  self.steps.notch_asks = []
+  self.steps.focus_asks = []
   self.steps.feeds = []
   self.steps.active_feed = None
   self.steps.active_task_conv = ""
@@ -1100,13 +1171,20 @@ fn Core::watch_active_task_worker(self : Core, conv : String) -> Unit {
   self.steps.active_task_conv = target
   let group = self.tasks.stream_group
   if target == "" || group == "" {
-    match self.steps.active_feed {
-      Some(d) => self.feed_let_go(d)
-      None => ()
+    let had_active = match self.steps.active_feed {
+      Some(d) => {
+        self.feed_let_go(d)
+        match d.worker { Some(w) => w.active; None => false }
+      }
+      None => false
     }
     self.steps.active_feed = None
+    if had_active {
+      self.bump_steps()
+    }
     return
   }
+  let mut had_active = false
   match self.steps.active_feed {
     Some(d) if d.ask.group == group && d.ask.task == target => {
       if self.lease().is_some() && d.stream_id.is_none() && d.timer.is_none() {
@@ -1114,7 +1192,10 @@ fn Core::watch_active_task_worker(self : Core, conv : String) -> Unit {
       }
       return
     }
-    Some(d) => self.feed_let_go(d)
+    Some(d) => {
+      had_active = match d.worker { Some(w) => w.active; None => false }
+      self.feed_let_go(d)
+    }
     None => ()
   }
   self.steps.next_gen = self.steps.next_gen + 1
@@ -1131,6 +1212,9 @@ fn Core::watch_active_task_worker(self : Core, conv : String) -> Unit {
   self.steps.active_feed = Some(d)
   if self.lease().is_some() {
     self.feed_open(d)
+  }
+  if had_active {
+    self.bump_steps()
   }
 }
 
@@ -1151,34 +1235,90 @@ fn Core::follow_workers(self : Core, asks : Array[WorkerAsk]) -> Unit {
       }
     }
   }
+  let notch_changed = self.steps.notch_asks != wanted
+  self.steps.notch_asks = wanted
+  self.reconcile_feeds(force_bump=notch_changed)
+}
+
+// Participant-only feeds for Home's activity focus (`useActivityFocus.ts`, at most `MAX_WORKER_FOLLOWS` tasks): shares
+// an open `TaskFeed` when the same `(task, group)` is already followed by Notch, and never opens Worker histories.
+fn Core::follow_focus(self : Core, asks : Array[(String, String)]) -> Unit {
+  let wanted : Array[(String, String)] = []
+  for a in asks {
+    if wanted.length() < MAX_WORKER_FOLLOWS && a.0 != "" && a.1 != "" {
+      let mut dup = false
+      for w in wanted {
+        if w.0 == a.0 {
+          dup = true
+        }
+      }
+      if !dup {
+        wanted.push(a)
+      }
+    }
+  }
+  self.steps.focus_asks = wanted
+  self.reconcile_feeds()
+}
+
+fn Core::reconcile_feeds(self : Core, force_bump~ : Bool = false) -> Unit {
+  let pairs : Array[(String, String)] = []
+  for a in self.steps.notch_asks {
+    pairs.push((a.task, a.group))
+  }
+  for f in self.steps.focus_asks {
+    let mut dup = false
+    for p in pairs {
+      if p.0 == f.0 && p.1 == f.1 {
+        dup = true
+      }
+    }
+    if !dup {
+      pairs.push(f)
+    }
+  }
   let next : Array[TaskFeed] = []
   let mut changed = false
   for d in self.steps.feeds {
-    if wanted.contains(d.ask) {
+    let mut keep = false
+    for p in pairs {
+      if d.ask.task == p.0 && d.ask.group == p.1 {
+        keep = true
+      }
+    }
+    if keep {
       next.push(d)
     } else {
       self.feed_let_go(d)
       changed = true
     }
   }
-  for a in wanted {
+  for p in pairs {
     let mut found = false
     for d in next {
-      if d.ask == a {
+      if d.ask.task == p.0 && d.ask.group == p.1 {
         found = true
       }
     }
     if !found {
       self.steps.next_gen = self.steps.next_gen + 1
-      next.push(TaskFeed::{ ask: a, gen: self.steps.next_gen, stream_id: None, reader: comma_protocol::SseReader::new(), started_at: 0L, backoff: 0L, timer: None, worker: None })
+      next.push(TaskFeed::{
+        ask: WorkerAsk::{ task: p.0, group: p.1, collaborative: false, while_working: false },
+        gen: self.steps.next_gen,
+        stream_id: None,
+        reader: comma_protocol::SseReader::new(),
+        started_at: 0L,
+        backoff: 0L,
+        timer: None,
+        worker: None,
+      })
       changed = true
     }
   }
-  // (in the order asked)
   let ordered : Array[TaskFeed] = []
-  for a in wanted {
+  for p in pairs {
     for d in next {
-      if d.ask == a {
+      if d.ask.task == p.0 && d.ask.group == p.1 {
         ordered.push(d)
       }
     }
@@ -1192,19 +1332,24 @@ fn Core::follow_workers(self : Core, asks : Array[WorkerAsk]) -> Unit {
     }
   }
   self.feeds_to_histories()
-  if changed {
+  if changed || force_bump {
     self.bump_steps()
   }
 }
 
-// (NotchTaskStepFeed: a bound Worker's history, a Task together's only while its Worker works)
+// (NotchTaskStepFeed: a bound Worker's history for Notch-followed Tasks alone, a Task together's only while it works)
 fn Core::feeds_to_histories(self : Core) -> Unit {
   let asks : Array[HistoryAsk] = []
-  for d in self.steps.feeds {
-    match d.worker {
-      Some(w) if w.participant != "" && (!d.ask.collaborative || w.active) =>
-        asks.push(HistoryAsk::{ task: d.ask.task, group: d.ask.group, conversation: d.ask.task, participant: w.participant, while_working: d.ask.while_working })
-      _ => ()
+  for n in self.steps.notch_asks {
+    for d in self.steps.feeds {
+      if d.ask.task == n.task && d.ask.group == n.group {
+        match d.worker {
+          Some(w) if w.participant != "" && (!n.collaborative || w.active) =>
+            asks.push(HistoryAsk::{ task: n.task, group: n.group, conversation: n.task, participant: w.participant, while_working: n.while_working })
+          _ => ()
+        }
+        break
+      }
     }
   }
   self.follow_histories(asks)
@@ -1292,8 +1437,7 @@ fn Core::on_feed_chunk(self : Core, d : TaskFeed, bytes : Bytes) -> Unit {
         self.took_task_run_event(ev.value)
         self.took_participants(ev.value)
         // (a Task with no bound Worker yet is a known answer: task-workers.ts `#set`, this feed's own)
-        if d.worker != Some(w) {
-          d.worker = Some(w)
+        if self.apply_live_feed_worker(w) {
           if w.participant != "" {
             self.tasks.bound_workers.set(w.conversation, w.participant)
           } else {

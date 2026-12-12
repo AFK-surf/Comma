@@ -21,6 +21,33 @@ export const chatAttachmentDownloadMaxFileNameBytes = 1_024 as const;
  */
 export const chatImagePreviewMaxBytes = 8_388_608 as const;
 
+export const screenContextSchema = lazySchema(() =>
+  z
+    .object({
+      app: z.object({ bundle_id: z.string().min(1), name: z.string().min(1) }).strict(),
+      window: z
+        .object({ title: z.string().optional(), url: z.string().optional() })
+        .strict()
+        .optional(),
+      target: z
+        .object({
+          role: z.string().optional(),
+          title: z.string().optional(),
+          value: z.string().optional(),
+          selected_text: z.string().optional(),
+          bounds: z
+            .object({ x: z.number(), y: z.number(), w: z.number(), h: z.number() })
+            .strict()
+            .optional(),
+        })
+        .strict()
+        .optional(),
+      siblings: z.array(z.string().max(512)).max(20).optional(),
+    })
+    .strict()
+);
+export type ScreenContext = z.output<typeof screenContextSchema>;
+
 export const chatMessageDeliverySchema = lazySchema(() =>
   z.enum(["sent", "sending", "failed"])
 );
@@ -725,6 +752,7 @@ export const chatMessageSchema = lazySchema(() =>
       error: z.string().optional(),
       failureAction: z.enum(["billing"]).optional(),
       messageId: z.string(),
+      sourceMessageIds: z.array(z.string().min(1)).optional(),
       /**
        * What the server says the message is for, e.g. `task_command` on the brief that opens a Task, or `quick_chat` on
        * a person's words said to Quick Chat.
@@ -1067,13 +1095,6 @@ export const chatLeasedSetTaskRunInputSchema = lazySchema(() =>
 );
 
 export const chatReleaseInputSchema = chatRetainInputSchema;
-
-/**
- * Where a person wrote a draft's words when it was not this app: the Raycast extension put them in the draft through
- * a link. The message sent from that draft reports it (`client_entry`), for display only.
- */
-export const chatDraftEntrySchema = lazySchema(() => z.enum(["raycast"]));
-export type ChatDraftEntry = z.infer<typeof chatDraftEntrySchema>;
 
 export const chatSetDraftInputSchema = lazySchema(() =>
   chatTargetSchema.extend({

@@ -14,7 +14,7 @@ import {
   type Value,
   type Watch,
 } from "@comma/core-kernel";
-import { Effect, Option, Result } from "effect";
+import { Effect, Option, Result, Semaphore } from "effect";
 import { z } from "zod";
 import type { Account } from "./account.ts";
 import { route } from "./api.ts";
@@ -33,6 +33,7 @@ import {
 } from "./contract.ts";
 import { API_LANE, type Ctx, Live } from "./ctx.ts";
 import type { SessionLease } from "./host.ts";
+import { signedOut } from "./session.ts";
 
 export const WORKSPACES_DOC = "workspaces";
 /** The account's meta key for the workspace the app works in (`workspace.select`). */
@@ -63,9 +64,21 @@ const MAX_RETRY_S = 10;
 /** Answers that a later bootstrap cannot change: the session is gone, or the account has no workspace it may use. */
 const TERMINAL = new Set([401, 403, 404]);
 
+const desktopFlagPatch = z.union([
+  z.strictObject({ proactivity_enabled: z.boolean() }),
+  z.strictObject({ point_to_ask_enabled: z.boolean() }),
+]);
+
+const desktopFlagsResponse = z.object({
+  ok: z.literal(true),
+  proactivity_enabled: z.boolean(),
+  point_to_ask_enabled: z.boolean(),
+});
+
 const workspacesPageSchema = pageSchema(workspaceSchema).extend({
   can_create_team_workspace: z.boolean().optional().catch(undefined),
   proactivity_enabled: z.boolean().optional().catch(undefined),
+  point_to_ask_enabled: z.boolean().optional().catch(undefined),
 });
 
 /** Whether a workspace can have plugins and the onboarding's calls: ready (or from before workspaces had a status). */
@@ -147,12 +160,10 @@ export class Workspaces {
   #cachedSummaries: WorkspaceSummary[] = [];
   /** When the last read of the list began (`ctx.now()`), null before the first. */
   #lastReadAt: number | null = null;
-  /**
-   * The account whose latest list read, in this run of the core, said `proactivity_enabled: true` (the Proactivity
-   * feature flag). It is kept in memory only, never with the account: after a start or a sign-in Proactivity is off
-   * until the server answers, and a read that fails or answers without it turns it off.
-   */
+  // A list read started before the last successful write cannot roll back its flags.
+  #desktopFlagsRevision = 0;
   #proactivityFor: Account | null = null;
+  #pointToAskFor: Account | null = null;
   /** A switch (`workspace.select`) under way: the workspace it goes to, and what reads that workspace meanwhile. */
   #switching: { workspace: string; watches: Watch[] } | null = null;
 
@@ -178,7 +189,36 @@ export class Workspaces {
       stop: (topic) => this.#live.stop(topic),
       compute: (): Value => ({ ok: this.#workspacesValue() }),
     });
+    // Both switches share a queue because every response replaces both values.
+    const desktopWrites = Semaphore.makeUnsafe(1);
     ctx.kernel.calls({
+      "workspace.updateDesktopFlags": {
+        doing: true,
+        run: (p) => {
+          const patch = desktopFlagPatch.safeParse(p);
+          if (!patch.success) throw CoreError.invalid("expected one desktop flag");
+          return ctx.session.account().pipe(
+            Effect.flatMap((account) =>
+              Effect.gen({ self: this }, function* () {
+                if (ctx.session.current() !== account)
+                  return yield* Effect.fail(signedOut());
+                const flags = yield* ctx.api.request(
+                  account,
+                  "PUT",
+                  "/v1/comma/me/desktop-flags",
+                  desktopFlagsResponse,
+                  patch.data
+                );
+                if (ctx.session.current() !== account)
+                  return yield* Effect.fail(signedOut());
+                this.#desktopFlagsRevision++;
+                if (this.#setDesktopFlags(account, flags)) this.#changed();
+                return null;
+              }).pipe(desktopWrites.withPermits(1))
+            )
+          );
+        },
+      },
       // The workspace the app works in from now on, on every window of this device; kept with the account, so a
       // sign-out forgets it.
       "workspace.select": {
@@ -233,6 +273,8 @@ export class Workspaces {
       if (key !== this.#accountKey) {
         // Another account (or none): nothing of the one before is shown or kept going.
         this.#accountKey = key;
+        this.#pointToAskFor = null;
+        this.#proactivityFor = null;
         this.#endSwitch();
         this.#listFailure = null;
         this.#bootstrap = { status: "preparing" };
@@ -451,6 +493,22 @@ export class Workspaces {
     account.setMeta(LOST_WORKSPACE_META, toWorkspaceSummary(current));
   }
 
+  #setDesktopFlags(
+    account: Account,
+    flags: {
+      proactivity_enabled?: boolean | undefined;
+      point_to_ask_enabled?: boolean | undefined;
+    }
+  ): boolean {
+    const proactivity = flags.proactivity_enabled === true ? account : null;
+    const pointToAsk = flags.point_to_ask_enabled === true ? account : null;
+    if (this.#proactivityFor === proactivity && this.#pointToAskFor === pointToAsk)
+      return false;
+    this.#proactivityFor = proactivity;
+    this.#pointToAskFor = pointToAsk;
+    return true;
+  }
+
   #workspacesValue(): WorkspacesValue {
     const account = this.#ctx.session.current();
     const list = account ? this.list(account) : null;
@@ -473,6 +531,7 @@ export class Workspaces {
       workspaces: this.#cachedSummaries,
       canCreateTeamWorkspace:
         account!.meta<boolean>(CAN_CREATE_TEAM_WORKSPACE_META) === true,
+      ...(this.#pointToAskFor === account ? { pointToAskEnabled: true as const } : {}),
       ...(this.#proactivityFor === account
         ? { proactivityEnabled: true as const }
         : {}),
@@ -563,7 +622,8 @@ export class Workspaces {
     const ctx = this.#ctx;
     return ctx.session.account().pipe(
       Effect.tap(() => Effect.sync(() => (this.#lastReadAt = ctx.now()))),
-      Effect.flatMap((account) =>
+      Effect.map((account) => ({ account, revision: this.#desktopFlagsRevision })),
+      Effect.flatMap(({ account, revision }) =>
         ctx.scheduler.ask(
           API_LANE,
           `${account.dbName}:${WORKSPACES_DOC}`,
@@ -579,15 +639,14 @@ export class Workspaces {
                     account.meta<boolean>(CAN_CREATE_TEAM_WORKSPACE_META) !== canCreate;
                   if (createChanged)
                     account.setMeta(CAN_CREATE_TEAM_WORKSPACE_META, canCreate);
-                  const proactivity = page.proactivity_enabled === true;
-                  const proactivityChanged =
-                    (this.#proactivityFor === account) !== proactivity;
-                  if (proactivityChanged)
-                    this.#proactivityFor = proactivity ? account : null;
+                  const flagsChanged =
+                    revision === this.#desktopFlagsRevision &&
+                    ctx.session.current() === account &&
+                    this.#setDesktopFlags(account, page);
                   if (
                     account.putDoc(WORKSPACES_DOC, page.data, ctx.now()) ||
                     createChanged ||
-                    proactivityChanged
+                    flagsChanged
                   ) {
                     this.#listFailure = null;
                     this.#changed();
@@ -596,11 +655,12 @@ export class Workspaces {
               ),
               Effect.tapError((error) =>
                 Effect.sync(() => {
-                  // No answer is no Proactivity: it waits for the next list that says so.
-                  if (this.#proactivityFor === account) {
-                    this.#proactivityFor = null;
+                  if (
+                    revision === this.#desktopFlagsRevision &&
+                    ctx.session.current() === account &&
+                    this.#setDesktopFlags(account, {})
+                  )
                     this.#changed();
-                  }
                   if (account.closed || account.doc(WORKSPACES_DOC)) return;
                   this.#listFailure = error;
                   this.#changed();

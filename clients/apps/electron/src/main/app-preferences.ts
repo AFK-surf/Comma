@@ -85,6 +85,11 @@ export class AppPreferencesService {
   #launchAtLoginReadAt: number;
   #mutationInFlight = false;
   #preferences: AppPreferences;
+  #pickedFolder: { path: string; at: number } | undefined;
+
+  confirmDocFolder(path: string) {
+    this.#pickedFolder = { path, at: this.#clock.now() };
+  }
   #updateTail: Promise<void> = Promise.resolve();
 
   private constructor({
@@ -441,6 +446,20 @@ export class AppPreferencesService {
           }
         : {}),
     });
+    // A settings update can revoke access, but only the native picker can grant it.
+    const roots = clientSettingsPatch?.proactivity?.authorizedDocRoots;
+    if (roots) {
+      const existing = previous.clientSettings?.proactivity.authorizedDocRoots ?? [];
+      const pick = this.#pickedFolder;
+      this.#pickedFolder = undefined;
+      const confirmed =
+        pick && this.#clock.now() - pick.at < 30_000 ? pick.path : undefined;
+      if (
+        new Set(roots).size !== roots.length ||
+        roots.some((root) => root !== confirmed && !existing.includes(root))
+      )
+        throw new Error("Select draft folders in Settings.");
+    }
     const shouldApplyLaunchAtLogin =
       requestedLaunchAtLogin !== undefined &&
       requestedLaunchAtLogin !== launchAtLoginIntent(previous);

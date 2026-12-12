@@ -1057,20 +1057,8 @@ defmodule SalixWeb.StationLLMTest do
   end
 
   defp start_provider! do
-    Enum.find_value(1..10, fn _ ->
-      p = 40_000 + :erlang.phash2(SystemsRuntime.Proc.make_ref(), 20_000)
-
-      case start_supervised(
-             {Bandit,
-              plug: Provider,
-              port: p,
-              ip: {127, 0, 0, 1},
-              thousand_island_options: [num_acceptors: 2]},
-             id: {:provider, p}
-           ) do
-        {:ok, _pid} -> p
-        {:error, _} -> nil
-      end
-    end) || raise "could not bind a test port"
+    SalixIM.TestSupport.BanditServer.start!(fn p ->
+      {Bandit, plug: Provider, port: p, ip: {127, 0, 0, 1}}
+    end)
   end
 end

@@ -2,8 +2,8 @@ defmodule SalixEnv.ComputeReconciler do
   @moduledoc """
   Bounded production caller for provider-specific Compute convergence.
 
-  Each pass selects at most `@batch_size` desired Workloads for the Cloudflare and Agent VMM
-  providers through the workload/allocation/provider-binding indexes and
+  Each pass selects at most `@batch_size` desired Workloads for the Agent VMM
+  provider through the workload/allocation/provider-binding indexes and
   advances each exact `(workload_id, generation)` once. Provider operations are
   idempotent command intents; an unknown side effect is observed before a new
   command is issued.
@@ -24,9 +24,8 @@ defmodule SalixEnv.ComputeReconciler do
   @candidate_limit 128
   @max_per_tenant 8
   @default_interval_ms 5_000
-  # Agent VMM import needs 15 minutes; Cloudflare archive restore can use 45.
+  # Agent VMM import needs 15 minutes.
   @claim_lease_ms 900_000
-  @cloudflare_claim_lease_ms 3_300_000
   @claim_retry_ms 5_000
   @max_retry_ms 60_000
   @concurrency 4
@@ -93,57 +92,15 @@ defmodule SalixEnv.ComputeReconciler do
   end
 
   defp reconcile_with_budget(provider, allocation, workload, opts) do
-    confirmation =
-      if provider == "cloudflare",
-        do: apply(SalixWeb.ComputeProviders.Cloudflare, :reconcile_wake, [workload, opts]),
-        else: :continue
-
-    case confirmation do
-      :continue ->
-        with :ok <- provider_budget(provider, workload, allocation, opts),
-             do: reconcile_provider(provider, allocation, workload, opts)
-
-      result ->
-        result
-    end
+    with :ok <- provider_budget(provider, workload, allocation, opts),
+         do: reconcile_provider(provider, allocation, workload, opts)
   end
 
   defp provider_budget("agent_vmm", _workload, _allocation, _opts), do: :ok
-
-  defp provider_budget(provider, workload, _allocation, _opts)
-       when provider == "cloudflare" do
-    claim =
-      Repo.one(
-        from(c in Compute.ReconcilerClaim,
-          where:
-            c.provider == ^provider and c.workload_id == ^workload.id and
-              c.generation == ^workload.generation
-        )
-      )
-
-    deadline = claim && (claim.last_error || %{})["provider_recovery_deadline"]
-
-    case deadline && DateTime.from_iso8601(deadline) do
-      {:ok, expires, _} ->
-        if DateTime.compare(SystemsClock.utc_now(), expires) != :lt,
-          do:
-            {:error,
-             {:gateway_error,
-              %{
-                "code" => "group_provider_recovery_expired",
-                "provider_recovery_deadline" => deadline
-              }}},
-          else: :ok
-
-      _ ->
-        :ok
-    end
-  end
-
   defp provider_budget(_, _, _, _), do: {:error, :unsupported_provider}
 
   # A Group's Cloud VM on a Host follows its Group record (salix_web composes
-  # it above salix_env, as the Cloudflare one below).
+  # it above salix_env).
   defp reconcile_provider(
          "agent_vmm",
          allocation,
@@ -156,12 +113,6 @@ defmodule SalixEnv.ComputeReconciler do
   defp reconcile_provider("agent_vmm", allocation, workload, opts),
     do: SalixEnv.ComputeProviders.AgentVMM.reconcile(allocation, workload, opts)
 
-  # salix_web composes Group/runtime ownership above salix_env. This fixed call
-  # avoids a reverse application dependency; provider selection is not configurable.
-  defp reconcile_provider(provider, allocation, workload, opts)
-       when provider == "cloudflare",
-       do: apply(SalixWeb.ComputeProviders.Cloudflare, :reconcile, [allocation, workload, opts])
-
   @doc "Advance an expired recovery retry without changing its execution identity. Call through the release RPC boundary."
   def retry_runtime_recovery(workload_id, generation, expected_deadline)
       when is_binary(workload_id) and is_integer(generation) and is_binary(expected_deadline) do
@@ -172,7 +123,7 @@ defmodule SalixEnv.ComputeReconciler do
         Repo.one(
           from(c in Compute.ReconcilerClaim,
             where:
-              c.provider in ["agent_vmm", "cloudflare"] and
+              c.provider == "agent_vmm" and
                 c.workload_id == ^workload_id and
                 c.generation == ^generation,
             lock: "FOR UPDATE"
@@ -182,41 +133,17 @@ defmodule SalixEnv.ComputeReconciler do
       now = SystemsClock.utc_now()
       error = (claim && claim.last_error) || %{}
 
-      {code, deadline_key} =
-        if claim && claim.provider == "cloudflare",
-          do: {"group_provider_recovery_expired", "provider_recovery_deadline"},
-          else: {"runtime_recovery_expired", "runtime_recovery_deadline"}
-
-      desired =
-        workload &&
-          (workload.desired_state == "ready" ||
-             (claim && claim.provider == "cloudflare" &&
-                workload.desired_state in ["draining", "stopped"]))
-
-      unless workload && workload.generation == generation && desired &&
-               claim && error["code"] == code &&
-               error[deadline_key] == expected_deadline &&
+      unless workload && workload.generation == generation && workload.desired_state == "ready" &&
+               claim && error["code"] == "runtime_recovery_expired" &&
+               error["runtime_recovery_deadline"] == expected_deadline &&
                (is_nil(claim.lease_expires_at) ||
                   DateTime.compare(claim.lease_expires_at, now) != :gt) do
         Repo.rollback(:recovery_changed)
       end
 
-      if claim.provider == "cloudflare" do
-        environment = Repo.get(Compute.Environment, workload.environment_id)
-
-        with %{owner_type: "group", owner_id: group} <- environment,
-             {:ok, %{"status" => "waking"}} <- Compute.group_workload(group) do
-          Repo.rollback(:restore_observation_required)
-        end
-      end
-
       Repo.update_all(from(c in Compute.ReconcilerClaim, where: c.id == ^claim.id),
         set: [
-          last_error:
-            if(claim.provider == "agent_vmm",
-              do: Map.put(error, "kind", "retryable"),
-              else: Map.drop(error, ["kind", "code", deadline_key])
-            ),
+          last_error: Map.put(error, "kind", "retryable"),
           next_retry_at: now,
           updated_at: now
         ]
@@ -226,24 +153,9 @@ defmodule SalixEnv.ComputeReconciler do
     end)
   end
 
-  @doc "Request an archived Group wake, reopening only a recovery superseded by a later archive."
+  @doc "Request an archived Group wake."
   def request_group_wake(group_id) when is_binary(group_id) do
     case Compute.update_group_workload(group_id, fn
-           %{"provider" => "cloudflare", "status" => "archived"} = current ->
-             case admit_archived_group_wake(current) do
-               :ok ->
-                 Map.put(current, "wake_requested_at", SystemsClock.system_time(:millisecond))
-
-               {:error, _} = error ->
-                 error
-             end
-
-           %{"provider" => "cloudflare", "status" => "ready"} = current ->
-             Map.put(current, "runtime_activity", SystemsRuntime.Proc.uuid())
-
-           %{"provider" => "cloudflare", "status" => "waking"} = current ->
-             current
-
            # A stopped container on a Host has no archive to restore: it starts again.
            %{"provider" => "agent_vmm", "status" => "archived"} = current ->
              Map.put(current, "wake_requested_at", SystemsClock.system_time(:millisecond))
@@ -264,76 +176,6 @@ defmodule SalixEnv.ComputeReconciler do
       {:error, _} = error ->
         error
     end
-  end
-
-  defp admit_archived_group_wake(current) do
-    workload = Repo.get(Compute.Workload, current["workload_id"])
-
-    claim =
-      workload &&
-        Repo.one(
-          from(c in Compute.ReconcilerClaim,
-            where:
-              c.provider == "cloudflare" and c.workload_id == ^workload.id and
-                c.generation == ^workload.generation,
-            lock: "FOR UPDATE"
-          )
-        )
-
-    case claim && claim.last_error do
-      %{"kind" => "action_required", "code" => "group_provider_recovery_expired"} = error ->
-        archived_at = current["archived_at"]
-
-        if (is_integer(archived_at) and claim.updated_at) &&
-             is_binary(error["provider_recovery_deadline"]) &&
-             DateTime.to_unix(claim.updated_at, :millisecond) < archived_at do
-          case retry_runtime_recovery(
-                 workload.id,
-                 workload.generation,
-                 error["provider_recovery_deadline"]
-               ) do
-            {:ok, _} -> :ok
-            {:error, _} = result -> result
-          end
-        else
-          {:error, :group_recovery_action_required}
-        end
-
-      %{"kind" => "action_required", "code" => "group_transition_recovery_required"} ->
-        if completed_archive_after_claim?(current, claim) do
-          now = SystemsClock.utc_now()
-
-          case Repo.update_all(from(c in Compute.ReconcilerClaim, where: c.id == ^claim.id),
-                 set: [last_error: %{}, next_retry_at: now, updated_at: now]
-               ) do
-            {1, _} -> :ok
-            _ -> {:error, :group_recovery_action_required}
-          end
-        else
-          {:error, :group_recovery_action_required}
-        end
-
-      %{"kind" => "action_required"} ->
-        {:error, :group_recovery_action_required}
-
-      _ ->
-        :ok
-    end
-  end
-
-  defp completed_archive_after_claim?(current, claim) do
-    archived_at = current["archived_at"]
-    archive = current["archive"] || %{}
-    last_operation = current["archive_last_operation"] || %{}
-    archive_operation = archive["operation"] || archive["restore_operation"]
-
-    is_integer(archived_at) and not is_nil(claim.updated_at) and
-      DateTime.to_unix(claim.updated_at, :millisecond) < archived_at and
-      (is_nil(claim.lease_expires_at) or
-         DateTime.compare(claim.lease_expires_at, SystemsClock.utc_now()) != :gt) and
-      is_binary(archive_operation) and
-      archive_operation == last_operation["operation"] and
-      last_operation["result"] == "archived"
   end
 
   @doc "Wake the exact Workload after its Host Session commits. The sweep covers lost notifications."
@@ -725,15 +567,8 @@ defmodule SalixEnv.ComputeReconciler do
                """
                ?->>'kind' = 'action_required'
                AND COALESCE(?->>'code', '') <> 'runtime_recovery_expired'
-               AND NOT (? = 'cloudflare'
-                 AND (? = 'waking' OR COALESCE(? #>> '{archive,archive_reason}', '') = 'disposable_reset')
-                 AND COALESCE(?->>'code', '') IN ('group_archive_restore_expired', 'group_provider_recovery_expired'))
                """,
                claim.last_error,
-               claim.last_error,
-               b.provider,
-               w.observed_state,
-               w.spec,
                claim.last_error
              )),
       where:
@@ -745,23 +580,11 @@ defmodule SalixEnv.ComputeReconciler do
                   w.deletion,
                   w.deletion
                 ))) and
-          ((b.provider == "cloudflare" and
+          ((b.provider == "agent_vmm" and
               fragment("?->>'group_default' = 'true'", w.spec) and
-              (w.desired_state == "stopped" or
+              (w.desired_state != "ready" or
                  fragment("? #>> '{archive,wake_requested_at}' IS NOT NULL", w.spec) or
-                 w.observed_state in [
-                   "creating",
-                   "ready",
-                   "waking",
-                   "archiving",
-                   "eligible_for_resume",
-                   "billing_suspended"
-                 ])) or
-             (b.provider == "agent_vmm" and
-                fragment("?->>'group_default' = 'true'", w.spec) and
-                (w.desired_state != "ready" or
-                   fragment("? #>> '{archive,wake_requested_at}' IS NOT NULL", w.spec) or
-                   w.observed_state in ["creating", "ready", "waking", "archiving", "pending"])) or
+                 w.observed_state in ["creating", "ready", "waking", "archiving", "pending"])) or
              (b.provider == "agent_vmm" and
                 fragment("COALESCE(?->>'group_default', '') <> 'true'", w.spec) and
                 (w.observed_state != w.desired_state or
@@ -803,10 +626,7 @@ defmodule SalixEnv.ComputeReconciler do
       Enum.map(selected, fn %{workload: workload, provider: provider} ->
         claim_token = claim_token()
 
-        lease_ms =
-          if provider == "cloudflare", do: @cloudflare_claim_lease_ms, else: @claim_lease_ms
-
-        lease_expires_at = DateTime.add(now, lease_ms, :millisecond)
+        lease_expires_at = DateTime.add(now, @claim_lease_ms, :millisecond)
 
         %{
           workload: workload,
@@ -1003,18 +823,6 @@ defmodule SalixEnv.ComputeReconciler do
     error =
       if claim && (claim.last_error || %{})["code"] == "runtime_recovery_expired" do
         Map.merge(error, %{"kind" => "retryable", "code" => "runtime_recovery_expired"})
-      else
-        error
-      end
-
-    error =
-      if claim && claim.provider == "cloudflare" do
-        Map.put(
-          error,
-          "provider_recovery_deadline",
-          (claim.last_error || %{})["provider_recovery_deadline"] ||
-            DateTime.to_iso8601(DateTime.add(now, @cloudflare_claim_lease_ms, :millisecond))
-        )
       else
         error
       end

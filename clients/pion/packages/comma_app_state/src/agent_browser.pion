@@ -8,14 +8,14 @@ pub let agent_browser_edge : Double = 16.0
 pub let agent_browser_min_width : Double = 360.0
 pub let agent_browser_default_width : Double = 720.0
 
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum AgentBrowserPlace {
   Closed
   Floating
   Docked
 }
 
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum AgentBrowserStatus {
   Loading
   Connecting
@@ -25,7 +25,7 @@ pub enum AgentBrowserStatus {
   Disconnected
 }
 
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum AgentBrowserError {
   Tabs
   Stream
@@ -35,27 +35,27 @@ pub enum AgentBrowserError {
   Input
 }
 
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct FloatingSpot {
   pub x : Double
   pub y : Double
   pub width : Double
 }
 
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct FloatingArea {
   pub width : Double
   pub height : Double
   pub top : Double
 }
 
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct FloatingShape {
   pub chrome : Double
   pub ratio : Double
 }
 
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct PlacedWindow {
   pub x : Double
   pub y : Double
@@ -110,7 +110,7 @@ pub fn default_agent_browser_spot(area : FloatingArea) -> FloatingSpot {
 
 ///|
 /// A docked Agent Browser tab in the Chat Sidebar (`ChatSidebarAgentBrowserPage`).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct AgentBrowserSideTab {
   pub id : String
   pub workspace_id : String
@@ -120,7 +120,7 @@ pub struct AgentBrowserSideTab {
   pub participant_id : String
 }
 
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct AgentBrowserBinding {
   pub workspace_id : String
   pub agent_id : String
@@ -134,14 +134,14 @@ pub fn AgentBrowserBinding::key(self : AgentBrowserBinding) -> String {
   self.workspace_id + ":" + self.agent_id + ":" + self.session_id
 }
 
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct AgentBrowserTab {
   pub tab_id : String
   pub title : String
   pub url : String
 }
 
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct AgentBrowserState {
   // Current conversation's own discovered ready browser (drives the task header trigger only).
   pub header_binding : Option[AgentBrowserBinding]
@@ -187,7 +187,7 @@ pub fn agent_browser_empty() -> AgentBrowserState {
   }
 }
 
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum AgentBrowserAct {
   SetBinding(Option[AgentBrowserBinding])
   SetHeaderBinding(Option[AgentBrowserBinding])
@@ -210,7 +210,7 @@ pub enum AgentBrowserAct {
   Refresh
 }
 
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum AgentBrowserFx {
   OpenView(String, String, String)
   CloseView

@@ -98,6 +98,19 @@ def contextWhere (state selector : Term) : KernelM Term := do
   let projected ← selected.mapM fun message => RequestPage.fit annotate message >>= annotate
   return list (projected.filter (selects selector))
 
+/-- Text of one current input in the request snapshot, outside compacted history. -/
+def inputText (state sourceId : Term) : KernelM Term := do
+  let floor ← maximum ((valueOf state "compacted_through").default (i 0))
+    ((valueOf state "last_ack_message_id").default (i 0))
+  let messages ← asList (← field state "messages")
+  let message ← StateQuery.findFirst (fun message => do
+    if valueOf message "role" != b "user" || valueOf message "no_wake" == a "true" ||
+        valueOf message "do_not_send_to_llm" == a "true" ||
+        valueOf message "source_message_id" != sourceId then
+      return false
+    greater ((valueOf message "id").default (i 0)) floor) messages
+  return valueOf message "content"
+
 /-- The request is the stored prompt, the stored context and the activation
 delta, which response acceptance stores. Nothing else enters it. -/
 def build (_state args : Term) : KernelM (List Term) := do
@@ -142,6 +155,7 @@ def part (_state args : Term) : KernelM Term := do
 
 def table : OpTable := [("provider_request_part", part),
   ("provider_dispatch", fun state args => dispatch state args),
+  ("provider_request_input_text", inputText),
   ("provider_context", fun state _ => context state),
   ("provider_context_where", contextWhere)]
 

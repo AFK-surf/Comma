@@ -9,6 +9,7 @@
     "rootDir": ".",
     "paths": {
       "@comma/core/markdown": ["../core/src/markdown/index.ts"],
+      "@comma/core/browser-media": ["../core/src/hosts/browser-media.ts"],
       "@comma/i18n": ["../i18n/src/index.ts"],
       "@comma/i18n/react": ["../i18n/src/react.tsx"]
     },
@@ -22,6 +23,9 @@
     },
     {
       "path": "../i18n"
+    },
+    {
+      "path": "../../shared/tokens"
     }
   ]
 }

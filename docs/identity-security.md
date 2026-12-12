@@ -26,7 +26,7 @@ In Admin: select the User, deny Admin access, then **Review login code**. Set si
 
 iOS [SessionCustody](../clients/apps/apple/iOS/Core/SessionCustody.swift) and the Watch's [CommaCore](../clients/packages/apple-core/Sources/CommaCore/Client/Credentials.swift) bind bearers to the API origin. Widgets and WatchConnectivity get no bearer. Auth requests need `x-comma-session-transport: bearer`.
 Sign in with Apple and Google: [AppleAuth](../systems/apps/comma_core/lib/comma/apple_auth.ex) and the Google path check signature, issuer, audience, single-use 5-minute nonce, and lifetime. Linking an existing email needs mailbox OTP.
-Watch and Raycast pair with a 2-minute single-use grant from a full session; parent revocation rejects paired sessions. APNs: [Native Apple clients](clients.md#native-apple-clients).
+A Watch pairs with a two-minute single-use grant from a full session. Parent revocation rejects paired sessions. APNs: [Native Apple clients](clients.md#native-apple-clients).
 
 ## App registration checks
 

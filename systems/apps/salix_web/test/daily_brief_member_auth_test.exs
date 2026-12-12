@@ -50,18 +50,7 @@ defmodule Salix.Bindings.DailyBriefMemberAuthTest do
     :ok = SalixStore.S3.Fake.reset()
     SystemsRuntime.put_env(:salix_web, :daily_brief_auth_owner, SystemsRuntime.Proc.self())
 
-    bandit =
-      start_supervised!(
-        {Bandit,
-         plug: SlackOAuth,
-         scheme: :http,
-         ip: {127, 0, 0, 1},
-         port: 0,
-         startup_log: false,
-         thousand_island_options: [num_acceptors: 2]}
-      )
-
-    {:ok, {_ip, port}} = ThousandIsland.listener_info(bandit)
+    port = SalixIM.TestSupport.BanditServer.start_plug!(SlackOAuth)
     base = "http://127.0.0.1:#{port}"
 
     SystemsRuntime.put_env(:salix_store, :oauth_endpoint_overrides, %{

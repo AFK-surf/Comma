@@ -1289,7 +1289,7 @@ fn view_picker(parent : view::View, f : Frame) -> Unit {
 
 // (which of the page's own states shows: TaskWorkspace.tsx showLoadingState, showErrorState, showEmptyState, the
 // filter's no matches, else the Tasks)
-#derive(Eq, Debug)
+#derive(Eq)
 enum PageState {
   PageLoading
   PageFailed

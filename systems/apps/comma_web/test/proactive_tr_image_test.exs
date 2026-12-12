@@ -617,19 +617,13 @@ defmodule CommaWeb.ProactiveTrImageTest do
         else: SystemsRuntime.delete_env(:salix_agent, :llm)
     end)
 
-    r3_srv =
-      start_supervised!(
-        {Bandit, plug: {R3ImgPlug, r3_img_hits}, port: 0, ip: :loopback, startup_log: false},
-        id: :r3_img_srv
-      )
-
-    {:ok, {_ip, r3_port}} = ThousandIsland.listener_info(r3_srv)
+    r3_base = SalixIM.TestSupport.BanditServer.serve_plug!(R3ImgPlug, r3_img_hits)
 
     r3_cfg = %{
       "provider" => "openai",
       "model" => "gpt-image-1",
       "credential_scope" => "platform",
-      "provider_config" => %{"base_url" => "http://127.0.0.1:#{r3_port}", "api_key" => "sk-p"}
+      "provider_config" => %{"base_url" => r3_base, "api_key" => "sk-p"}
     }
 
     router_model = %{"kind" => "platform", "tier" => "router"}
@@ -801,18 +795,13 @@ defmodule CommaWeb.ProactiveTrImageTest do
         else: SystemsRuntime.delete_env(:salix_agent, :llm_metering_mod)
     end)
 
-    srv =
-      start_supervised!(
-        {Bandit, plug: {B4Plug, hits}, port: 0, ip: :loopback, startup_log: false}
-      )
-
-    {:ok, {_ip, port}} = ThousandIsland.listener_info(srv)
+    base = SalixIM.TestSupport.BanditServer.serve_plug!(B4Plug, hits)
 
     img_cfg = %{
       "provider" => "openai",
       "model" => "gpt-image-1",
       "credential_scope" => "platform",
-      "provider_config" => %{"base_url" => "http://127.0.0.1:#{port}", "api_key" => "sk-p"}
+      "provider_config" => %{"base_url" => base, "api_key" => "sk-p"}
     }
 
     missing_scope = %{

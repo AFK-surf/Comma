@@ -139,20 +139,18 @@ defmodule SalixStore.S3GCPCompatTest do
   end
 
   defp start_bandit_retry! do
-    Enum.find_value(1..10, fn _ ->
-      port = 40_000 + :erlang.phash2(SystemsRuntime.Proc.make_ref(), 20_000)
+    server =
+      start_supervised!(
+        {Bandit,
+         plug: MockGCS,
+         port: 0,
+         ip: {127, 0, 0, 1},
+         startup_log: false,
+         thousand_island_options: [num_acceptors: 2]},
+        id: {:gcp_compat_bandit, SystemsRuntime.Proc.make_ref()}
+      )
 
-      case start_supervised(
-             {Bandit,
-              plug: MockGCS,
-              port: port,
-              ip: {127, 0, 0, 1},
-              thousand_island_options: [num_acceptors: 2]},
-             id: {:gcp_compat_bandit, port}
-           ) do
-        {:ok, _pid} -> port
-        {:error, _} -> nil
-      end
-    end) || raise "could not bind a test port after 10 attempts"
+    {:ok, {_ip, port}} = ThousandIsland.listener_info(server)
+    port
   end
 end

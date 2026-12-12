@@ -25,7 +25,7 @@ import "xml"
 
 ///|
 /// A block of a Word document.
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum WordBlock {
   // A heading: its level (1..6; a title is 1) and words.
   WordHeading(Int, String)
@@ -37,7 +37,7 @@ pub enum WordBlock {
 
 ///|
 /// A sheet of a workbook: its name, its rows of cells' words (as shown, cut at the bounds), and whether it was cut.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct SheetGrid {
   name : String
   rows : Array[Array[String]]
@@ -46,7 +46,7 @@ pub struct SheetGrid {
 
 ///|
 /// A slide: its title ("" none) and the rest of its text, a paragraph each.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct SlideText {
   title : String
   lines : Array[String]
@@ -54,7 +54,7 @@ pub struct SlideText {
 
 ///|
 /// An Office document as read.
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum OfficeDoc {
   WordDoc(Array[WordBlock])
   SheetDoc(Array[SheetGrid])

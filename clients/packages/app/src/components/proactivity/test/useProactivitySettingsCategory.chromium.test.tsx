@@ -58,11 +58,17 @@ function Page({ shown }: { shown: (category: SettingsCategoryDefinition) => void
   const category = useProactivitySettingsCategory({
     value: {
       ...defaultProactivitySettings,
+      authorizedDocRoots: [
+        "/Users/lin/Documents/Design",
+        "/Users/lin/Desktop/Research",
+      ],
       sensorEnabled: true,
       fileLocalMatchEnabled: true,
     },
     runtime,
     supported: true,
+    onPickDocFolder: async () => null,
+    onOpenFilesSettings: () => undefined,
     onChange: () => undefined,
     localCli,
   });

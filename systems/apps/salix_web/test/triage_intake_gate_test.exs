@@ -97,18 +97,8 @@ defmodule SalixWeb.TriageIntakeGateTest do
       for key <- [:event_archive_mod, :llm_metering_mod, :decide],
           do: {key, SystemsRuntime.get_env(:salix_agent, key)}
 
-    server =
-      start_supervised!(
-        {Bandit,
-         plug: {FakeJevPlug, SystemsRuntime.Proc.self()},
-         ip: {127, 0, 0, 1},
-         port: 0,
-         startup_log: false,
-         thousand_island_options: [num_acceptors: 2]}
-      )
-
-    {:ok, {_, port}} = ThousandIsland.listener_info(server)
-    endpoint = "http://127.0.0.1:#{port}/v1/systemone"
+    base = SalixIM.TestSupport.BanditServer.serve_plug!(FakeJevPlug, SystemsRuntime.Proc.self())
+    endpoint = base <> "/v1/systemone"
 
     json = %{
       "decide" => %{

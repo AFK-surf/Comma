@@ -67,7 +67,6 @@ import type { SynchronicityProvider } from "../synchronicity";
 import type { MacAppsProvider } from "../mac-apps";
 import type { BlenderProvider } from "../blender";
 import type { LocalFilePickerProvider } from "../local-files/picker";
-import type { RecommendationMediaProvider } from "../recommendation-media";
 import type { AudioCaptureProvider } from "../audio-capture";
 import type { MeetingPresenceProvider } from "../meeting-presence";
 import type { ProactivityProvider } from "../../proactivity/proactivity-service";
@@ -481,6 +480,7 @@ export function registerNativeBridgeHandlers({
   meetingPresence,
   proactivity,
   proactiveProposals,
+  pointToAsk,
   sitePermissionMenu = unavailableSitePermissionMenu,
   onboardingWindow = unavailableOnboardingWindow,
   meetingRecorder,
@@ -492,7 +492,6 @@ export function registerNativeBridgeHandlers({
   localStation = new LocalStationAdmin({ data: undefined }),
   nativeInfo,
   notch,
-  recommendationMedia,
   peers,
   session,
   sessionAdmissionGuard,
@@ -521,6 +520,7 @@ export function registerNativeBridgeHandlers({
   meetingPresence: MeetingPresenceProvider;
   proactivity: ProactivityProvider;
   proactiveProposals: ProactiveProposalsProvider;
+  pointToAsk?: import("../../point-to-ask").PointToAskProvider | undefined;
   sitePermissionMenu?: SitePermissionMenuProvider;
   onboardingWindow?: OnboardingWindowProvider;
   meetingRecorder: MeetingRecorderWindowProvider;
@@ -533,7 +533,6 @@ export function registerNativeBridgeHandlers({
   localStation?: LocalStationProvider;
   nativeInfo: NativeInfoProvider;
   notch: NotchProvider;
-  recommendationMedia: RecommendationMediaProvider;
   peers: PeersProvider;
   session: SessionProvider;
   sessionAdmissionGuard: NativeSessionAdmissionGuard;
@@ -564,6 +563,11 @@ export function registerNativeBridgeHandlers({
       meetingPresence,
       proactivity,
       proactiveProposals,
+      pointToAsk: pointToAsk ?? {
+        act() {
+          throw new Error("Point & Ask unavailable");
+        },
+      },
       sitePermissionMenu,
       onboardingWindow,
       meetingRecorder,
@@ -574,7 +578,6 @@ export function registerNativeBridgeHandlers({
       localStation,
       nativeInfo,
       notch,
-      recommendationMedia,
       peers,
       session,
       shell,

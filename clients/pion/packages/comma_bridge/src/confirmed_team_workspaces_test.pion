@@ -1,0 +1,115 @@
+// Regression tests for `Bridge::confirmed_team_workspace_ids` (used by desktop browser partition cleanup).
+
+import "comma_app_state"
+import "comma_core"
+import "comma_protocol"
+
+fn ctw_probe(session : String, user : String, email : String) -> String {
+  "{\"expires_at\":2000000000,\"session_id\":\"" + session + "\",\"user\":{\"id\":\"" + user + "\",\"email\":\"" + email + "\"}}"
+}
+
+fn ctw_ws(id : String, name : String, kind : String) -> String {
+  "{\"id\":\"" + id + "\",\"name\":\"" + name + "\",\"group_id\":\"g_" + id + "\",\"kind\":\"" + kind + "\"}"
+}
+
+fn ctw_page(rows : Array[String]) -> String {
+  "{\"data\":[" + rows.join(",") + "]}"
+}
+
+fn ctw_rig() -> (comma_core::FakeHost, comma_core::CoreSignals, Bridge) {
+  let h = comma_core::FakeHost::new(comma_core::HostInfo::{
+    channel: comma_protocol::CommaChannel::Staging,
+    client: comma_protocol::ClientIdentity::{ kind: "electron", platform: "macos", version: Some("0.0.0-test") },
+    client_kind: comma_protocol::ClientKind::Electron,
+    seed: 11L,
+    google: false,
+    timezone: None,
+  })
+  let sigs = comma_core::CoreSignals::new(h.core)
+  let b = Bridge::new(BridgePorts::{
+    core: h.core,
+    signals: sigs,
+    dispatch: fn(c : comma_core::CoreCmd) { h.cmd(c) },
+    open_url: fn(_u : String) { () },
+    platform: comma_app_state::Platform::MacOS,
+    traffic_lights: true,
+  })
+  (h, sigs, b)
+}
+
+fn ctw_sync(h : comma_core::FakeHost, sigs : comma_core::CoreSignals, b : Bridge) -> Unit {
+  let _ = sigs.apply(h.core)
+  b.sync()
+}
+
+fn ctw_respond_exact(h : comma_core::FakeHost, method : String, path : String, status : Int, body : String) -> Bool {
+  for r in h.waiting() {
+    if r.req.method == method && r.req.path == path {
+      h.answer_id(r.id, status, [], body.to_bytes())
+      return true
+    }
+  }
+  false
+}
+
+test "confirmed_team_workspace_ids: None when signed out, cached-only, or workspaces GET fails; Some(team_ids) including empty when live" {
+  // 1. Signed out -> None
+  let (h, sigs, b) = ctw_rig()
+  h.start()
+  ctw_sync(h, sigs, b)
+  debug_assert(b.confirmed_team_workspace_ids() is None, "signed out must return None")
+
+  // 2. Seeded credential + cached workspaces on disk: before live GET /workspaces answers -> None; on 500 -> still None
+  let (h2, sigs2, b2) = ctw_rig()
+  h2.seed_credential("tok_1", "s_1", "u_1", "lin@example.com")
+  h2.store.set("acct:u_1:workspaces", ctw_page([ctw_ws("team_cached", "Cached Team", "team")]))
+  h2.start()
+  debug_assert(h2.respond("GET", "/v1/comma/auth/session", 200, ctw_probe("s_1", "u_1", "lin@example.com")), "session ok")
+  ctw_sync(h2, sigs2, b2)
+  debug_assert(b2.confirmed_team_workspace_ids() is None, "cached workspaces before live GET must return None")
+  debug_assert(h2.respond("GET", "/v1/comma/workspaces", 500, "{}"), "workspaces 500")
+  ctw_sync(h2, sigs2, b2)
+  debug_assert(b2.confirmed_team_workspace_ids() is None, "failed workspaces GET must return None")
+
+  // 3. Live GET /workspaces returns personal + team -> Some(["team_a"]); then 409 renewal -> None -> new live -> Some(["team_b"]); sign out -> None
+  let (h3, sigs3, b3) = ctw_rig()
+  h3.seed_credential("tok_1", "s_1", "u_1", "lin@example.com")
+  h3.start()
+  debug_assert(h3.respond("GET", "/v1/comma/auth/session", 200, ctw_probe("s_1", "u_1", "lin@example.com")), "session ok 3")
+  debug_assert(h3.respond("GET", "/v1/comma/workspaces", 200, ctw_page([ctw_ws("ws_p", "Personal", "standard"), ctw_ws("team_a", "Team A", "team")])), "workspaces ok 3")
+  ctw_sync(h3, sigs3, b3)
+  debug_assert(b3.confirmed_team_workspace_ids() == Some(["team_a"]), "only team workspaces included")
+
+  // 409 session_changed -> lease renews (or switches account) -> None until new lease GET /workspaces answers
+  debug_assert(h3.respond("GET", comma_protocol::PROFILE_PATH, 409, "{\"error\":\"session_changed\"}"), "profile 409")
+  debug_assert(h3.respond("GET", "/v1/comma/auth/session", 200, ctw_probe("s_2", "u_2", "other@example.com")), "switched session ok")
+  ctw_sync(h3, sigs3, b3)
+  debug_assert(b3.confirmed_team_workspace_ids() is None, "None after account switch before new lease GET /workspaces answers")
+  debug_assert(ctw_respond_exact(h3, "GET", "/v1/comma/workspaces", 200, ctw_page([ctw_ws("team_b", "Team B", "team")])), "new lease workspaces ok")
+  ctw_sync(h3, sigs3, b3)
+  debug_assert(b3.confirmed_team_workspace_ids() == Some(["team_b"]), "confirmed again after new lease GET /workspaces")
+
+  // Sign out -> None
+  h3.cmd(comma_core::CoreCmd::SignOut)
+  let _ = h3.respond("POST", "/v1/comma/auth/logout", 200, "{}")
+  ctw_sync(h3, sigs3, b3)
+  debug_assert(b3.confirmed_team_workspace_ids() is None, "signed out returns None")
+
+  // 4. Personal-only account -> Some([])
+  let (h4, sigs4, b4) = ctw_rig()
+  h4.seed_credential("tok_1", "s_1", "u_1", "lin@example.com")
+  h4.start()
+  debug_assert(h4.respond("GET", "/v1/comma/auth/session", 200, ctw_probe("s_1", "u_1", "lin@example.com")), "session ok 4")
+  debug_assert(h4.respond("GET", "/v1/comma/workspaces", 200, ctw_page([ctw_ws("ws_p", "Personal", "standard")])), "only personal")
+  ctw_sync(h4, sigs4, b4)
+  debug_assert(b4.confirmed_team_workspace_ids() == Some([]), "personal-only account yields Some([])")
+
+  // 5. Empty workspaces list (last Team workspace removed) -> Some([])
+  let (h5, sigs5, b5) = ctw_rig()
+  h5.seed_credential("tok_1", "s_1", "u_1", "lin@example.com")
+  h5.start()
+  debug_assert(h5.respond("GET", "/v1/comma/auth/session", 200, ctw_probe("s_1", "u_1", "lin@example.com")), "session ok 5")
+  debug_assert(h5.respond("GET", "/v1/comma/workspaces", 200, ctw_page([])), "empty workspaces")
+  ctw_sync(h5, sigs5, b5)
+  debug_assert(b5.confirmed_team_workspace_ids() == Some([]), "empty workspaces list yields Some([])")
+}

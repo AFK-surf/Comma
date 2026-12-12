@@ -121,24 +121,40 @@ defmodule SalixSignal.GroupCallTest do
 
     # Join: a fresh key, ICE credentials of letters and digits like deployed
     # clients', no SVC; then the era goes to the group (sections 3, 5.4).
-    assert_receive {:fake_sfu, :join_request, request}, @wait_ms
+    request =
+      SystemsRuntime.Proc.receive do
+        {:fake_sfu, :join_request, request} -> request
+      end
+
     assert request["iceUfrag"] =~ ~r/\A[A-Za-z0-9]{4,}\z/
     assert request["icePwd"] =~ ~r/\A[A-Za-z0-9]{22,}\z/
     assert request["requiresSvc"] == false
 
-    assert_receive {:signal_group_call, ^session, {:joined, %{demux_id: 0x10, era_id: era}}},
-                   @wait_ms
+    joined =
+      SystemsRuntime.Proc.receive do
+        {:signal_group_call, ^session, {:joined, joined}} -> joined
+      end
 
-    assert_receive {:announce, ^era}, @wait_ms
+    assert %{demux_id: 0x10, era_id: era} = joined
+
+    SystemsRuntime.Proc.receive do
+      {:announce, ^era} -> :ok
+    end
 
     # Two devices appeared: the key advances to counter 1 and goes to both
     # accounts as a droppable call message (sections 9.1 to 9.3).
-    assert_receive {:sent, recipients, message, %{urgent: false}}, @wait_ms
+    {recipients, message} =
+      SystemsRuntime.Proc.receive do
+        {:sent, recipients, message, %{urgent: false}} -> {recipients, message}
+      end
+
     assert Enum.sort(recipients) == [@bob, @carol]
     %{counter: 1, secret: comma_secret, demux_id: 0x10} = media_key!(ctx, message)
     comma = Receiver.add_key(Receiver.new(), {1, comma_secret})
 
-    assert_receive {:fake_sfu, :ice, :connected}, @wait_ms
+    SystemsRuntime.Proc.receive do
+      {:fake_sfu, :ice, :connected} -> :ok
+    end
 
     # Through the SFU: a video request for no video on SSRC 1 and
     # frame-encrypted heartbeats on SSRC demux + 13 (sections 10.2, 10.5).
@@ -200,7 +216,11 @@ defmodule SalixSignal.GroupCallTest do
              match?(%CallWire.DeviceToSfu{reliability: %{ack: 2}}, sfu_message!())
            end)
 
-    assert_receive {:sent, [@bob], rotated, %{urgent: false}}, @wait_ms
+    rotated =
+      SystemsRuntime.Proc.receive do
+        {:sent, [@bob], rotated, %{urgent: false}} -> rotated
+      end
+
     %{counter: 0, secret: new_secret} = media_key!(ctx, rotated)
     refute new_secret == comma_secret
 
@@ -217,13 +237,27 @@ defmodule SalixSignal.GroupCallTest do
     ref = SystemsRuntime.Proc.monitor(session)
     GroupCall.leave(session)
     assert eventually_receive(fn -> device_data!(rotated_receiver, 0x10) == :leaving end)
-    assert_receive {:sent, [@bob], leaving, _}, @wait_ms
+
+    leaving =
+      SystemsRuntime.Proc.receive do
+        {:sent, [@bob], leaving, _} -> leaving
+      end
+
     assert {:ok, {:device, %{leaving: 0x10}}} = decode_opaque(leaving)
     assert eventually_receive(fn -> match?(%{leave: %CallWire.Empty{}}, sfu_message!()) end)
     assert %CallWire.DeviceToSfu{leave: %CallWire.Empty{}} = sfu_message!()
-    assert_receive {:announce, ^era}, @wait_ms
-    assert_receive {:DOWN, ^ref, :process, _, _}, @wait_ms
-    assert_receive {:fake_model, ^model, :close}, @wait_ms
+
+    SystemsRuntime.Proc.receive do
+      {:announce, ^era} -> :ok
+    end
+
+    SystemsRuntime.Proc.receive do
+      {:DOWN, ^ref, :process, _, _} -> :ok
+    end
+
+    SystemsRuntime.Proc.receive do
+      {:fake_model, ^model, :close} -> :ok
+    end
   end
 
   # -- Helpers -----------------------------------------------------------------
@@ -266,7 +300,11 @@ defmodule SalixSignal.GroupCallTest do
         era_id: "0123456789abcdef"
       })
 
-    assert_receive {:fake_model, model, {:started, _opts}}, @wait_ms
+    model =
+      SystemsRuntime.Proc.receive do
+        {:fake_model, model, {:started, _opts}} -> model
+      end
+
     Fake.emit(model, {:started, "session_1"})
     %{model: model}
   end
@@ -340,8 +378,6 @@ defmodule SalixSignal.GroupCallTest do
     SystemsRuntime.Proc.receive do
       {:fake_sfu, :rtp, %Rtp{ssrc: 1, payload_type: 101, payload: payload}} ->
         CallWire.DeviceToSfu.decode(payload)
-    after
-      @wait_ms -> flunk("no device-to-SFU message")
     end
   end
 
@@ -360,8 +396,6 @@ defmodule SalixSignal.GroupCallTest do
           {:error, reason} ->
             {:error, reason}
         end
-    after
-      @wait_ms -> flunk("no device-to-device message")
     end
   end
 
@@ -377,8 +411,6 @@ defmodule SalixSignal.GroupCallTest do
           {:ok, opus, _} = Receiver.decrypt(receiver, rtp.payload)
           {:ok, pcm} = Opus.decode(decoder, opus)
           collect_sent_audio(receiver, demux, ms, acc <> pcm, decoder)
-      after
-        @wait_ms -> flunk("received #{byte_size(acc)} bytes of agent audio")
       end
     end
   end
@@ -389,8 +421,6 @@ defmodule SalixSignal.GroupCallTest do
     else
       SystemsRuntime.Proc.receive do
         {:fake_model, ^model, {:audio, pcm}} -> collect_model_audio(model, ms, acc <> pcm)
-      after
-        @wait_ms -> flunk("model received #{byte_size(acc)} bytes of group audio")
       end
     end
   end

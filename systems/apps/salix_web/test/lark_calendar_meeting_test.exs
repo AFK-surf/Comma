@@ -307,19 +307,9 @@ defmodule Salix.Bindings.LarkCalendarMeetingTest do
     SalixAgent.TestSupport.stop_all_agents()
     start_supervised!(FakeLark)
 
-    bandit =
-      start_supervised!(
-        {Bandit,
-         plug: FakeLark,
-         ip: {127, 0, 0, 1},
-         port: 0,
-         startup_log: false,
-         thousand_island_options: [num_acceptors: 2]}
-      )
-
-    {:ok, {_ip, port}} = ThousandIsland.listener_info(bandit)
-    SystemsRuntime.put_env(:salix_im, :lark_api_base_url, "http://127.0.0.1:#{port}/open-apis")
-    SystemsRuntime.put_env(:salix_im, :feishu_api_base_url, "http://127.0.0.1:#{port}/open-apis")
+    base = SalixIM.TestSupport.BanditServer.serve_plug!(FakeLark)
+    SystemsRuntime.put_env(:salix_im, :lark_api_base_url, base <> "/open-apis")
+    SystemsRuntime.put_env(:salix_im, :feishu_api_base_url, base <> "/open-apis")
     SalixIM.Provider.Lark.API.reset_token_cache()
     SalixIM.Provider.Feishu.API.reset_token_cache()
 

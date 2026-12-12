@@ -21,7 +21,7 @@ pub let legacy_settings_done_pref : String = "legacySettingsImported"
 /// Where usage analytics' consent is: not known yet (`ConsentWaiting`), known on or off, or `ConsentSilent`: nothing
 /// that may be relied on says it, so nothing is reported and no reporter is made till the person chooses in Settings.
 /// Waiting and silent both send nothing; silent is an end, never turned on by time.
-#[derive(Eq, Debug)]
+#[derive(Eq)]
 pub enum AnalyticsConsent {
   ConsentWaiting
   ConsentOn
@@ -34,7 +34,7 @@ pub enum AnalyticsConsent {
 /// (`ReadUnreadable`: the preferences kept but not readable, the store not read whole, or the consent's own row there but
 /// not a string), its value as kept (`ReadValue`: "true" or "false"; any other value is `ReadUnreadable`), or no value
 /// kept (`ReadAbsent`), with whether the old app's settings were imported (their record kept, made in the same start).
-#[derive(Eq, Debug)]
+#[derive(Eq)]
 pub enum AnalyticsRead {
   ReadUnreadable
   ReadValue(Bool)
@@ -140,7 +140,7 @@ pub fn AnalyticsConsentState::choose(self : AnalyticsConsentState, on : Bool) ->
 
 ///|
 /// What a change of the consent does to the reporter (design §4.3, §4.4).
-#[derive(Eq, Debug)]
+#[derive(Eq)]
 pub enum AnalyticsTurn {
   // Nothing changes.
   TurnNone

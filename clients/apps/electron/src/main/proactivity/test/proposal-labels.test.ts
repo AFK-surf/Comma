@@ -3,12 +3,30 @@
 import { describe, expect, it } from "vitest";
 
 import { ANCHOR_TYPES } from "../anchor-trigger";
-import { proposalLabels } from "../proposal-labels";
+import { proposalLabels } from "../labels";
 
 describe("proposalLabels", () => {
+  it.each([
+    ["gmail", "Gmail"],
+    ["outlook", "Outlook"],
+  ] as const)(
+    "names %s threads in both languages unless the task has a status",
+    (source, name) => {
+      const en = proposalLabels("en");
+      const zh = proposalLabels("zh-CN");
+      expect(en.subtitle(source, "T", undefined)).toBe(`Task from ${name} thread`);
+      expect(en.subtitle(source, "R", undefined)).toBe(`PRD draft from ${name} thread`);
+      expect(zh.subtitle(source, "T", undefined)).toBe(`来自 ${name} 邮件的任务`);
+      expect(zh.subtitle(source, "R", undefined)).toBe(`根据 ${name} 邮件起草的 PRD`);
+      expect(zh.subtitle(source, "T", "created")).toBe("任务已创建");
+    }
+  );
+
   it("says where each row came from, by lane, in either language", () => {
     const en = proposalLabels("en");
     const zh = proposalLabels("zh-CN");
+    expect(en.subtitle("lark", "T", undefined)).toBe("Task from Lark discussion");
+    expect(zh.subtitle("feishu", "T", undefined)).toBe("来自飞书讨论的任务");
     expect(en.subtitle("slack", "T", undefined)).toBe("Task from Slack thread");
     expect(en.subtitle("notion", "R", undefined)).toBe("PRD draft from Notion page");
     expect(zh.subtitle("github", "T", undefined)).toBe("来自 GitHub 的任务");

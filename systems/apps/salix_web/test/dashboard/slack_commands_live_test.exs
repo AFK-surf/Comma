@@ -156,18 +156,7 @@ defmodule SalixWeb.Dashboard.SlackCommandsLiveTest do
   setup do
     start_supervised!(Slack)
 
-    port =
-      Enum.find_value(1..10, fn _ ->
-        port = 40_000 + :erlang.phash2(SystemsRuntime.Proc.make_ref(), 20_000)
-
-        case start_supervised(
-               {Bandit, plug: Slack, port: port, thousand_island_options: [num_acceptors: 2]},
-               id: {:bandit, port}
-             ) do
-          {:ok, _} -> port
-          _ -> nil
-        end
-      end)
+    port = SalixIM.TestSupport.BanditServer.start_plug!(Slack)
 
     previous =
       for key <- [:slack_api_base_url, :public_base_url],

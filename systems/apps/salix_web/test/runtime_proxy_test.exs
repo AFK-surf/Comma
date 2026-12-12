@@ -82,10 +82,7 @@ defmodule SalixWeb.RuntimeProxyTest do
     group_id: group_id,
     token: token
   } do
-    port =
-      start_bandit_retry!(fn p ->
-        {Bandit, plug: FakeLLM, port: p, thousand_island_options: [num_acceptors: 2]}
-      end)
+    port = SalixIM.TestSupport.BanditServer.start_plug!(FakeLLM)
 
     SalixAgent.TestSupport.configure_platform_tier!(
       "worker",
@@ -131,16 +128,5 @@ defmodule SalixWeb.RuntimeProxyTest do
     assert {:ok, raw} = Base.decode64(encoded)
     assert {:ok, decoded} = Jason.decode(raw)
     {status, decoded}
-  end
-
-  defp start_bandit_retry!(spec_fun) do
-    Enum.find_value(1..10, fn _ ->
-      p = 40_000 + :erlang.phash2(SystemsRuntime.Proc.make_ref(), 20_000)
-
-      case ExUnit.Callbacks.start_supervised(spec_fun.(p), id: {:bandit_retry, p}) do
-        {:ok, _pid} -> p
-        {:error, _} -> nil
-      end
-    end) || raise "could not bind a test port after 10 attempts"
   end
 end

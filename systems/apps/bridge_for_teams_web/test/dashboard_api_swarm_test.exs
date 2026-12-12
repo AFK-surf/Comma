@@ -1,6 +1,4 @@
 defmodule BridgeForTeamsWeb.DashboardAPISwarmTest do
-  require SystemsRuntime.Proc
-
   @moduledoc """
   The Agent Swarm API behind the React Tasks and Settings pages and the
   Overview's Websites panel: paged tasks read from Salix, task creation with
@@ -286,17 +284,8 @@ defmodule BridgeForTeamsWeb.DashboardAPISwarmTest do
       gpt = %{"kind" => "catalog", "model" => "gpt-5.6-sol", "allow_paid" => false}
       {:ok, _org} = BridgeForTeams.Orgs.update_org(org, %{"allowed_models" => [gpt]})
 
-      # The tenant has a VM provider: the swarm can have a Cloud VM.
-      {:ok, _} =
-        Salix.Control.Tenants.update(org.salix_tenant_id, %{
-          "config" =>
-            Jason.encode!(%{
-              "vm" => %{
-                "default_provider" => "cloudflare",
-                "providers" => %{"cloudflare" => %{"enabled" => true}}
-              }
-            })
-        })
+      # The swarm has an Agent VMM Cloud VM.
+      ensure_vmm_cloud_vm!(org.salix_tenant_id, project.salix_group_id)
 
       targets = fn ->
         conn |> get(swarm_path(org, project, "/tasks/targets")) |> json_response(200) |> data()
@@ -1019,15 +1008,41 @@ defmodule BridgeForTeamsWeb.DashboardAPISwarmTest do
       {:ok, agent} = create_agent(project, "router")
 
       # 50 more Swarms after "Acme" by name; the last of them is the 51st.
-      others =
-        for n <- 1..50 do
-          name = "Swarm #{String.pad_leading(Integer.to_string(n), 2, "0")}"
-          {:ok, other} = Projects.create_project(org.id, %{"name" => name, "slug" => "s#{n}"})
-          other
+      # Keep the first and 50th on the full create_project + reconcile path and
+      # bulk-insert interior filler Swarms 02..49 directly into projects.
+      {:ok, first_swarm} =
+        Projects.create_project(org.id, %{"name" => "Swarm 01", "slug" => "s1"})
+
+      {:ok, last} = Projects.create_project(org.id, %{"name" => "Swarm 50", "slug" => "s50"})
+      drain_all()
+
+      template =
+        BridgeForTeams.Repo.get!(BridgeForTeams.Schema.Project, first_swarm.id)
+        |> Map.from_struct()
+        |> Map.drop([
+          :__meta__,
+          :org,
+          :department,
+          :created_by_user,
+          :operator_lead_user,
+          :memberships,
+          :agents
+        ])
+
+      filler_swarms =
+        for n <- 2..49 do
+          %{
+            template
+            | id: SystemsRuntime.Proc.uuid(),
+              name: "Swarm #{String.pad_leading(Integer.to_string(n), 2, "0")}",
+              slug: "s#{n}",
+              salix_group_id: SalixStore.Ids.new_group_id(org.salix_tenant_id)
+          }
         end
 
-      drain_all()
-      last = List.last(others)
+      assert {48, nil} =
+               BridgeForTeams.Repo.insert_all(BridgeForTeams.Schema.Project, filler_swarms)
+
       {:ok, last_agent} = create_agent(last, "last router")
       with_client(SchedulesClient)
 
@@ -1300,17 +1315,8 @@ defmodule BridgeForTeamsWeb.DashboardAPISwarmTest do
                |> json_response(200)
                |> data()
 
-      # The tenant has a VM provider, the Cloud VM not retired: both are places.
-      {:ok, _} =
-        Salix.Control.Tenants.update(org.salix_tenant_id, %{
-          "config" =>
-            Jason.encode!(%{
-              "vm" => %{
-                "default_provider" => "cloudflare",
-                "providers" => %{"cloudflare" => %{"enabled" => true}}
-              }
-            })
-        })
+      # The swarm has an Agent VMM Cloud VM, not retired: both are places.
+      ensure_vmm_cloud_vm!(org.salix_tenant_id, project.salix_group_id)
 
       assert %{"places" => places} =
                conn
@@ -1370,7 +1376,9 @@ defmodule BridgeForTeamsWeb.DashboardAPISwarmTest do
       assert %{"error" => %{"code" => "cloud_vm_retired"}} =
                conn |> put(path, %{"place" => %{"kind" => "cloud_vm"}}) |> json_response(422)
 
-      # The Devices page has no Cloud VM section: the swarm has no Cloud VM left to stop.
+      # Once the Group's Cloud VM is retired, the Devices page has no Cloud VM section left to stop.
+      :ok = SalixStore.Compute.retire_group_workload(project.salix_group_id)
+
       assert %{"cloud_vm" => nil} =
                conn |> get(swarm_path(org, project, "/devices")) |> json_response(200) |> data()
     end
@@ -1450,17 +1458,8 @@ defmodule BridgeForTeamsWeb.DashboardAPISwarmTest do
              } =
                conn |> get(swarm_path(org, project, "/settings")) |> json_response(200) |> data()
 
-      # The Cloud VM is a place once the tenant has a VM provider.
-      {:ok, _} =
-        Salix.Control.Tenants.update(org.salix_tenant_id, %{
-          "config" =>
-            Jason.encode!(%{
-              "vm" => %{
-                "default_provider" => "cloudflare",
-                "providers" => %{"cloudflare" => %{"enabled" => true}}
-              }
-            })
-        })
+      # The Cloud VM is a place once the swarm has an Agent VMM Cloud VM.
+      ensure_vmm_cloud_vm!(org.salix_tenant_id, project.salix_group_id)
 
       assert %{"task_place" => %{"place" => %{"kind" => "cloud_vm"}, "label" => "The Cloud VM"}} =
                conn
@@ -1626,6 +1625,42 @@ defmodule BridgeForTeamsWeb.DashboardAPISwarmTest do
                conn |> get(swarm_path(org, project, "/settings")) |> json_response(200) |> data()
 
       assert unset =~ "; no enabled account serves it)"
+    end
+
+    test "an allowlisted discovery keeps its name in the default settings and its OpenAI group",
+         %{conn: conn, org: org, project: project} do
+      alias SalixAgent.SubscriptionStore, as: Store
+
+      id = "gpt-7-preview"
+      choice = %{"kind" => "catalog", "model" => id, "allow_paid" => false}
+      [plan] = serve_models!(org, ["codex"])
+
+      assert {:ok, _} =
+               Store.update(
+                 org.salix_tenant_id,
+                 Map.merge(plan, %{
+                   "models" => [id],
+                   "model_info" => %{id => %{"name" => "GPT-7 Preview"}}
+                 }),
+                 plan["version"]
+               )
+
+      assert {:ok, _} =
+               BridgeForTeams.Orgs.update_org(org, %{
+                 "allowed_models" => [choice],
+                 "default_task_model" => choice
+               })
+
+      settings =
+        conn |> get(swarm_path(org, project, "/settings")) |> json_response(200) |> data()
+
+      assert settings["task_model"]["label"] == "Organization default (GPT-7 Preview)"
+
+      assert %{"choice" => ^choice, "group" => "OpenAI", "label" => "GPT-7 Preview"} =
+               Enum.find(
+                 settings["task_model"]["models"],
+                 &(&1["key"] == "catalog:gpt-7-preview")
+               )
     end
 
     test "without an allowed list, a model only an API key serves is offered pay-per-use and saves",
@@ -2149,34 +2184,71 @@ defmodule BridgeForTeamsWeb.DashboardAPISwarmTest do
     end
   end
 
-  defp query_count(conn, path) do
-    test_pid = SystemsRuntime.Proc.self()
-    handler = "swarm-query-count-#{SystemsRuntime.Proc.unique_integer([:positive])}"
+  defp ensure_vmm_cloud_vm!(tenant_id, group_id) do
+    registration_id =
+      "host-" <> Integer.to_string(SystemsRuntime.Proc.unique_integer([:positive]))
 
-    :ok =
-      SystemsRuntime.Telemetry.attach(
-        handler,
-        [:bridge_for_teams, :repo, :query],
-        fn _event, _measurements, _metadata, _config ->
-          if SystemsRuntime.Proc.self() == test_pid,
-            do: SystemsRuntime.Proc.send(test_pid, :repo_query)
-        end,
-        nil
-      )
+    {:ok, registration} =
+      SalixStore.AgentVMMFixtures.registration(%{
+        id: registration_id,
+        tenant_id: tenant_id,
+        group_id: group_id,
+        device_id: "host-device-#{registration_id}",
+        credential: String.duplicate("h", 32)
+      })
 
-    try do
-      conn |> get(path) |> json_response(200)
-      count_messages(0)
-    after
-      SystemsRuntime.Telemetry.detach(handler)
-    end
-  end
+    {:ok, pool} =
+      SalixStore.Compute.create_pool(%{
+        id: "host-pool-" <> registration_id,
+        tenant_id: tenant_id,
+        name: "Host",
+        region: "local",
+        provider_policy: %{"providers" => ["agent_vmm"]},
+        capabilities: ["runtime_exec"]
+      })
 
-  defp count_messages(count) do
-    SystemsRuntime.Proc.receive do
-      :repo_query -> count_messages(count + 1)
-    after
-      0 -> count
-    end
+    {:ok, environment} =
+      SalixStore.Compute.create_environment(%{
+        id: "host-project-" <> registration_id,
+        tenant_id: tenant_id,
+        owner_type: "project",
+        owner_id: "project-" <> registration_id,
+        pool_id: pool.id
+      })
+
+    {:ok, _binding} =
+      SalixStore.Compute.create_provider_binding(%{
+        id: "host-binding-" <> registration_id,
+        pool_id: pool.id,
+        environment_id: environment.id,
+        provider: "agent_vmm",
+        provider_ref: registration_id
+      })
+
+    Ecto.Changeset.change(registration, status: "ready", desired_enabled: true)
+    |> SalixStore.Repo.update!()
+
+    assert {:ok, :ok} =
+             SalixStore.AgentVMM.observe_registration(registration_id, "gateway-test", %{
+               "connectionEpoch" => "7",
+               "inventoryWatermark" => 0,
+               "inventory" => []
+             })
+
+    {:ok, _vm, :created} =
+      SalixStore.Compute.ensure_group_workload(%{
+        "tenant_id" => tenant_id,
+        "group_id" => group_id,
+        "provider" => "agent_vmm",
+        "provider_resource_id" => registration_id,
+        "provider_resource_name" =>
+          SalixStore.RuntimeIds.cloud_vm_provider_resource_name(group_id),
+        "env_id" => SalixStore.RuntimeIds.cloud_vm_env_id(group_id),
+        "device_id" => SalixStore.RuntimeIds.cloud_vm_device_id(group_id),
+        "connector_id" => SalixStore.RuntimeIds.cloud_vm_connector_id(group_id),
+        "alias" => "cloud-vm",
+        "status" => "ready",
+        "created_at" => SystemsClock.system_time(:millisecond)
+      })
   end
 end

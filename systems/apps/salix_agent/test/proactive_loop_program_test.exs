@@ -279,8 +279,6 @@ defmodule SalixAgent.ProactiveLoopProgramTest do
 
       {:script_terminal, ^id, _status} ->
         calls
-    after
-      10_000 -> flunk("program did not settle: #{inspect(calls)}")
     end
   end
 

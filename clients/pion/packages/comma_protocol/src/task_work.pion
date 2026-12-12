@@ -16,7 +16,7 @@ import "json"
 ///|
 /// A pull request's checks (`pullRequestSchema.checks`): how many passed (the skipped among them), failed, were skipped,
 /// of all.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct PullChecks {
   pub passed : Int
   pub failed : Int
@@ -28,7 +28,7 @@ pub struct PullChecks {
 /// The session branch's pull request as Comma reads it from GitHub (`CodingPullRequest`): its number (0 not said), its
 /// title, description and head commit (None not said), `state` open, draft, merged or closed, `mergeable` mergeable,
 /// conflicting or unknown, its checks, and whether the branch moved past a merged one.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct CodingPull {
   pub url : String
   pub number : Int64
@@ -44,7 +44,7 @@ pub struct CodingPull {
 ///|
 /// A file the branch changed: its path, `status` (added, deleted, removed, renamed, else modified), lines added and
 /// removed, and its diff (None: too long, or binary).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct CodingFile {
   pub path : String
   pub status : String
@@ -55,7 +55,7 @@ pub struct CodingFile {
 
 ///|
 /// A commit of the branch: its sha, first line, author ("" not said) and when (Unix ms, 0 not said).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct CodingCommit {
   pub sha : String
   pub title : String
@@ -66,7 +66,7 @@ pub struct CodingCommit {
 ///|
 /// The branch's changes (`CodingChanges`): read from the `sandbox`, or from `github` once it is gone; its base and name
 /// ("" not said), its files, its pull request, its commits newest first, and whether the sandbox has some not committed.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct CodingChanges {
   pub source : String
   pub base : String
@@ -83,7 +83,7 @@ pub struct CodingChanges {
 /// none: a plain sandbox), the branch it starts from and its own ("" not said), where the sandbox stands and why, who
 /// may see its screen ("" none), and what the server kept of its changes (files, lines added and removed) and of its
 /// pull request: None not said, `Some(None)` it has none.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct SandboxInfo {
   pub owner : String
   pub name : String
@@ -366,7 +366,7 @@ pub fn pull_settling(p : Option[CodingPull]) -> Bool {
 ///|
 /// A file of a Task together's own folder (`taskFolderSchema`, task-files.ts:60): its path (`/task/<task>/…`), name and
 /// size.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct FolderFile {
   pub path : String
   pub name : String
@@ -433,7 +433,7 @@ pub fn repo_snapshot_file(task : String, path : String) -> Option[(String, Bool)
 ///|
 /// A repository snapshot (`RepoSnapshot`): its slug, repository, the ref and commit it was read at, its size, who
 /// imported it, and the file that holds it.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct RepoSnapshot {
   pub slug : String
   pub owner : String
@@ -581,7 +581,7 @@ pub fn snapshot_pull_body(changes : (String, String), base_sha : String, proposa
 
 ///|
 /// A file of a reviewed change (`RepoSnapshotPrFile`): lines counted -1 where it has none (binary).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct SnapshotPrFile {
   pub path : String
   pub status : String
@@ -595,7 +595,7 @@ pub struct SnapshotPrFile {
 ///|
 /// The server's diff of a sandbox's change against a snapshot (`RepoSnapshotPrPreview`): what names it, where it goes,
 /// its files.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct SnapshotPrPreview {
   pub proposal : String
   pub base_ref : String
@@ -643,7 +643,7 @@ pub fn decode_snapshot_pull(v : json::Json, path : String) -> Result[(String, In
 ///|
 /// A document snapshot (`TaskDocSnapshot`): its slug (`<provider>-<token>`), provider (`feishu`, `lark`), its title and
 /// where it lives ("" not said), who imported it ("" not said), and the file that holds it.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct DocSnapshot {
   pub slug : String
   pub provider : String
@@ -806,7 +806,7 @@ pub fn workspace_file_path(group : String, conversation : String, message : Stri
 ///|
 /// An email or a calendar event as its preview has it (`outlookPreviewSchema`, `gmailMessagePreviewSchema`): its
 /// address, subject, sender and recipients ("" not said), when it came or starts (Unix ms, 0 not said), its text.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct MailPreview {
   pub href : String
   pub title : String
@@ -819,7 +819,7 @@ pub struct MailPreview {
 ///|
 /// A message of a still.fail chat (`stillfailChatMessageSchema`): its number, whether a person wrote it, its words, when
 /// (Unix ms, 0 not said), and its card: what was chosen ("" nothing), whether it is closed, its options.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct StillfailMessage {
   pub seq : Int64
   pub person : Bool
@@ -831,7 +831,7 @@ pub struct StillfailMessage {
 ///|
 /// A still.fail chat (`stillfailChatPreviewSchema`): `status` need, running, done or failed; `offline` while its station
 /// is not reached.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct StillfailPreview {
   pub href : String
   pub title : String
@@ -844,7 +844,7 @@ pub struct StillfailPreview {
 
 ///|
 /// What a link previews as, of what a tab shows.
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum LinkTabPreview {
   MailTab(MailPreview)
   StillfailTab(StillfailPreview)

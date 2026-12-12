@@ -1679,12 +1679,22 @@ defmodule Comma.Conversations do
   file, which `send_message/6` resolves in the Workspace for its owner.
   """
   def member_send_message(user, session, group_id, conversation_id, attrs, opts \\ []) do
-    with {:ok, attrs} <- member_message_attrs(stringify(attrs)),
+    raw = stringify(attrs)
+
+    with :ok <- check_point_to_ask(user, raw),
+         :ok <- reject_member_owner_fields(raw),
+         {:ok, attrs} <- member_message_attrs(raw),
          {:ok, workspace, binding} <- authorize_member(user, session, group_id, conversation_id),
-         :ok <- validate_message_source(attrs, workspace, binding) do
+         {:ok, attrs} <- validate_message_source(attrs, workspace, binding) do
       request_id = normalize_request_id(attrs["client_request_id"]) || new_request_id()
       send_salix_message(user, session, workspace, binding, attrs, request_id, opts)
     end
+  end
+
+  defp reject_member_owner_fields(raw) do
+    if is_nil(raw["screen_context"]),
+      do: :ok,
+      else: {:error, {:bad_request, "Invalid screen context"}}
   end
 
   @doc """
@@ -2054,11 +2064,12 @@ defmodule Comma.Conversations do
   def send_message(user, session, group_id, conversation_id, attrs, opts \\ []) do
     attrs = stringify(attrs)
 
-    with {:ok, workspace} <- Workspaces.authorize_group(user, session, group_id),
+    with :ok <- check_point_to_ask(user, attrs),
+         {:ok, workspace} <- Workspaces.authorize_group(user, session, group_id),
          :ok <- Workspaces.group_session_scope(session, group_id, conversation_id),
          {:ok, workspace} <- Comma.Salix.Client.impl().resolve_workspace_scope(workspace),
          {:ok, binding} <- authorized_binding(user, workspace, conversation_id),
-         :ok <- validate_message_source(attrs, workspace, binding) do
+         {:ok, attrs} <- validate_message_source(attrs, workspace, binding) do
       request_id =
         normalize_request_id(attrs["client_request_id"]) ||
           new_request_id()
@@ -3130,6 +3141,14 @@ defmodule Comma.Conversations do
 
   defp accepted_message(error, _message_id), do: error
 
+  defp real_home?(workspace, binding),
+    do: binding["kind"] == "user_chat" and binding["id"] == workspace["router_conversation_id"]
+
+  defp check_point_to_ask(user, %{"screen_context" => context}) when not is_nil(context),
+    do: Comma.PointToAsk.Availability.check(user)
+
+  defp check_point_to_ask(_user, _attrs), do: :ok
+
   # Quick Chat is an input source on Home, not a Task-creation instruction.
   # Keep its bounded text/id contract; arbitrary client metadata is ignored.
   defp validate_message_source(%{"message_type" => "quick_chat"} = attrs, workspace, binding) do
@@ -3137,21 +3156,127 @@ defmodule Comma.Conversations do
     text = text_content(message)
     request = attrs["client_request_id"]
 
-    if binding["kind"] == "user_chat" and binding["id"] == workspace["router_conversation_id"] and
-         is_binary(request) and Regex.match?(~r/\A[A-Za-z0-9_-]{16,64}\z/u, request) and
-         is_binary(text) and byte_size(text) in 1..16_000 and String.trim(text) != "" and
-         structured_content_blocks(message) == [] do
-      :ok
-    else
-      {:error, {:bad_request, "Invalid quick chat message"}}
+    with {:ok, sc} <- validate_screen_context(attrs, workspace, binding) do
+      blocks_ok? =
+        if is_nil(sc),
+          do: structured_content_blocks(message) == [],
+          else: valid_sc_blocks?(message)
+
+      if real_home?(workspace, binding) and
+           is_binary(request) and Regex.match?(~r/\A[A-Za-z0-9_-]{16,64}\z/u, request) and
+           is_binary(text) and byte_size(text) in 1..16_000 and String.trim(text) != "" and
+           blocks_ok? do
+        {:ok, put_validated_sc(attrs, sc)}
+      else
+        {:error, {:bad_request, "Invalid quick chat message"}}
+      end
     end
   end
 
   defp validate_message_source(attrs, _workspace, _binding) do
-    if is_nil(attrs["message_type"]),
-      do: :ok,
-      else: {:error, {:bad_request, "Unknown message type"}}
+    cond do
+      not is_nil(attrs["message_type"]) -> {:error, {:bad_request, "Unknown message type"}}
+      not is_nil(attrs["screen_context"]) -> {:error, {:bad_request, "Invalid screen context"}}
+      true -> {:ok, Map.delete(attrs, "screen_context")}
+    end
   end
+
+  defp put_validated_sc(attrs, nil), do: Map.delete(attrs, "screen_context")
+  defp put_validated_sc(attrs, sc), do: Map.put(attrs, "screen_context", sc)
+
+  defp valid_sc_blocks?(%{"content" => content}) when is_list(content) do
+    case Enum.reject(content, &match?(%{"type" => "text"}, &1)) do
+      [] ->
+        true
+
+      [%{"type" => "local_file", "local_file_ref" => ref, "media_type" => mt} = blk]
+      when is_binary(ref) and ref != "" ->
+        mt in ~w(image/png image/jpeg image/webp) and
+          (is_nil(blk["size"]) or (is_integer(blk["size"]) and blk["size"] in 1..4_194_304))
+
+      _ ->
+        false
+    end
+  end
+
+  defp valid_sc_blocks?(_message), do: true
+
+  defp validate_screen_context(%{"screen_context" => sc}, workspace, binding) when is_map(sc) do
+    with true <-
+           real_home?(workspace, binding) and closed_keys?(sc, ~w(app window target siblings)),
+         {:ok, app} <- validate_sc_app(sc["app"]),
+         {:ok, window} <- validate_sc_fields(sc["window"], ~w(title url)),
+         {:ok, target} <- validate_sc_target(sc["target"]),
+         {:ok, siblings} <- validate_sc_siblings(sc["siblings"]),
+         norm =
+           %{"app" => app}
+           |> put_optional("window", window)
+           |> put_optional("target", target)
+           |> put_optional("siblings", siblings),
+         true <- byte_size(Jason.encode!(norm)) <= 16_384 do
+      {:ok, norm}
+    else
+      _ -> {:error, {:bad_request, "Invalid screen context"}}
+    end
+  end
+
+  defp validate_screen_context(%{"screen_context" => nil}, _workspace, _binding), do: {:ok, nil}
+
+  defp validate_screen_context(%{"screen_context" => _}, _workspace, _binding),
+    do: {:error, {:bad_request, "Invalid screen context"}}
+
+  defp validate_screen_context(_attrs, _workspace, _binding), do: {:ok, nil}
+
+  defp validate_sc_app(%{"bundle_id" => bid, "name" => name} = app) do
+    if closed_keys?(app, ~w(bundle_id name)) and sc_nonempty?(bid) and sc_nonempty?(name),
+      do: {:ok, %{"bundle_id" => String.trim(bid), "name" => String.trim(name)}},
+      else: :error
+  end
+
+  defp validate_sc_app(_), do: :error
+  defp validate_sc_target(nil), do: {:ok, nil}
+
+  defp validate_sc_target(%{} = t) do
+    with true <- closed_keys?(t, ~w(role title value selected_text bounds)),
+         {:ok, norm} <-
+           validate_sc_fields(Map.delete(t, "bounds"), ~w(role title value selected_text)),
+         {:ok, bounds} <- validate_sc_bounds(t["bounds"]),
+         do: {:ok, put_optional(norm, "bounds", bounds)}
+  end
+
+  defp validate_sc_target(_), do: :error
+  defp validate_sc_fields(nil, _fields), do: {:ok, nil}
+
+  defp validate_sc_fields(%{} = map, fields) do
+    if closed_keys?(map, fields) and Enum.all?(fields, &sc_opt_str?(map[&1])),
+      do: {:ok, Enum.reduce(fields, %{}, &put_optional(&2, &1, map[&1]))},
+      else: :error
+  end
+
+  defp validate_sc_fields(_, _fields), do: :error
+  defp validate_sc_bounds(nil), do: {:ok, nil}
+
+  defp validate_sc_bounds(%{"x" => x, "y" => y, "w" => w, "h" => h} = b)
+       when is_number(x) and is_number(y) and is_number(w) and is_number(h) and w >= 0 and h >= 0 do
+    if closed_keys?(b, ~w(x y w h)), do: {:ok, b}, else: :error
+  end
+
+  defp validate_sc_bounds(_), do: :error
+  defp validate_sc_siblings(nil), do: {:ok, nil}
+
+  defp validate_sc_siblings(list) when is_list(list) do
+    if length(list) <= 20 and Enum.all?(list, &(sc_str?(&1) and byte_size(&1) <= 512)),
+      do: {:ok, list},
+      else: :error
+  end
+
+  defp validate_sc_siblings(_), do: :error
+
+  defp closed_keys?(map, allowed), do: Enum.all?(Map.keys(map), &(&1 in allowed))
+  defp sc_str?(v), do: is_binary(v) and String.valid?(v) and not String.contains?(v, <<0>>)
+  defp sc_nonempty?(v), do: sc_str?(v) and String.trim(v) != ""
+  defp sc_opt_str?(nil), do: true
+  defp sc_opt_str?(v), do: sc_str?(v)
 
   # Display-only source context for this Message. The caller cannot use it
   # to select operation authority or expand the workspace boundary.
@@ -3162,7 +3287,7 @@ defmodule Comma.Conversations do
       |> put_optional("client_timezone", client_timezone(attrs["client_timezone"]))
       |> put_optional("client_location", client_location(attrs["client_location"]))
       |> put_optional("message_type", attrs["message_type"])
-      |> put_optional("client_entry", client_entry(attrs["client_entry"]))
+      |> put_optional("screen_context", attrs["screen_context"])
 
     device_id = attrs["client_device_id"]
 
@@ -3196,12 +3321,6 @@ defmodule Comma.Conversations do
   end
 
   defp session_client_metadata(_session), do: %{}
-
-  # Where the person wrote this Message when it was not the sending app: the
-  # Raycast extension put the words in the app's draft. A client-reported
-  # display hint with a closed set of values, never authority.
-  defp client_entry("raycast"), do: "raycast"
-  defp client_entry(_entry), do: nil
 
   # The sending device's IANA timezone, so the Agent can write local times.
   # Like the device, it is a display hint, never authority.
@@ -3715,8 +3834,9 @@ defmodule Comma.Conversations do
 
   def participant_status(_stream_context), do: {:error, :invalid_participant_context}
 
-  defp participant_subscription_status(%{"status" => status}) when is_map(status),
-    do: {:ok, status}
+  defp participant_subscription_status(%{"status" => status})
+       when is_map(status) or is_nil(status),
+       do: {:ok, status}
 
   defp participant_subscription_status(_subscription),
     do: {:error, :invalid_participant_subscription}

@@ -236,18 +236,9 @@ defmodule Salix.Bindings.MeetingPlacementTest do
   end
 
   test "an explicit HTTP runtime error does not prove that it accepted no join", ctx do
-    server =
-      start_supervised!(
-        {Bandit,
-         plug: {HTTPRuntime, self()},
-         ip: {127, 0, 0, 1},
-         port: 0,
-         thousand_island_options: [num_acceptors: 2]}
-      )
-
-    {:ok, {_ip, port}} = ThousandIsland.listener_info(server)
+    base = SalixIM.TestSupport.BanditServer.serve_plug!(HTTPRuntime, self())
     override(:salix_meet, :runtime_driver, SalixMeet.RuntimeDriver.HTTP)
-    override(:salix_meet, :runtime_base_url, "http://127.0.0.1:#{port}")
+    override(:salix_meet, :runtime_base_url, base)
     assert SalixMeet.MeetingRuntimePolicy.default_source() == "connected_runtime"
     override(:salix_meet, :http_runtime_source, "native_runtime")
     assert {:error, {:join_failed, _}} = CommaProvider.join_from_router(ctx.source, %{})

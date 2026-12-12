@@ -1,4 +1,4 @@
-// The six strong anchors (pr2-contracts §2), the breakpoints at them, and the trigger body: what leaves this Mac is
+// The strong anchors (pr2-contracts §2), the breakpoints at them, and the trigger body: what leaves this Mac is
 // the seven whitelisted fields, never the URL or any screen text.
 import { describe, expect, it } from "vitest";
 
@@ -8,6 +8,7 @@ import {
   AuthEpochFence,
   IDLE_PAUSE_MS,
   parseStrongAnchor,
+  slackArchive,
 } from "../anchor-trigger";
 
 const key = (url: string) => {
@@ -18,26 +19,199 @@ const key = (url: string) => {
 };
 
 describe("strong anchors", () => {
-  it("reads each of the six kinds to its canonical key", () => {
-    expect(key("https://acme.slack.com/archives/C0123ABCD/p1700000000123456")).toBe(
-      "slack slack:acme/C0123ABCD/1700000000.123456"
-    );
+  it.each([
+    [
+      "https://acme.slack.com/archives/C0123ABCD/p1700000000123456",
+      "slack slack:acme/C0123ABCD/1700000000.123456",
+    ],
+    ["https://app.slack.com/client/T0123ABCD/C0123ABCD", "rejected bad_path"],
+    [
+      "https://app.slack.com/client/T0123ABCD/C0123ABCD/thread/C0123ABCD-1700000000.123456",
+      "slack slack:acme/C0123ABCD/1700000000.123456",
+    ],
+    ["https://app.slack.com/client/T0123ABCD/D0123ABCD", "rejected bad_path"],
+    [
+      "https://acme.slack.com/archives/D0123ABCD/p1700000000123456",
+      "rejected dm_or_private_group_out_of_scope",
+    ],
+    ["https://github.com/acme/api/issues/7", "github github:acme/api/issues/7"],
+    ["https://github.com/Acme/API/pull/42", "github github:acme/api/pull/42"],
+    [
+      "https://linear.app/Acme/issue/eng-123/fix-the-thing",
+      "linear linear:acme/ENG-123",
+    ],
+    ["https://mail.google.com/mail/u/0/#inbox/abc12345", "gmail gmail:abc12345"],
+    [
+      "https://outlook.office.com/mail/0/inbox/id/Ab-_c%2B%3D%3D?view=1",
+      "outlook outlook:Ab-_c+==",
+    ],
+    ["https://team.feishu.cn/messenger/message/om_c", "feishu feishu:om_c"],
+    ["https://team.feishu.cn/messenger/chat/oc_a", "feishu feishu:oc_a"],
+    ["https://team.larksuite.com/messenger/message/om_c", "lark lark:om_c"],
+    ["https://team.larksuite.com/messenger/chat/oc_a", "lark lark:oc_a"],
+  ])("maps the browser address %s to %s", (url, expected) => {
+    // A verified C channel can be public or private and visible to this member.
+    const verified = { team: "T0123ABCD", channel: "C0123ABCD", host: "acme" };
+    expect(key(slackArchive(url, verified) ?? url)).toBe(expected);
+  });
+
+  it("requires the verified team and channel on both sides of the Slack thread route", () => {
+    const verified = { team: "T0123ABCD", channel: "C0123ABCD", host: "acme" };
+    const web =
+      "https://app.slack.com/client/T0123ABCD/C0123ABCD/thread/C0123ABCD-1700000000.123456";
+    expect(slackArchive(web.replace("C0123", "C9999"), verified)).toBeNull();
+    expect(slackArchive(web.replaceAll("C0123", "D0123"), verified)).toBeNull();
+    expect(slackArchive(web.replaceAll("C0123", "G0123"), verified)).toBeNull();
+  });
+
+  it("takes only the Gmail thread id from a mailbox or label", () => {
+    const mail = "https://mail.google.com/mail/u/12/#";
+    for (const view of [
+      "inbox",
+      "all",
+      "sent",
+      "starred",
+      "snoozed",
+      "drafts",
+      "imp",
+      "label/Team%20A",
+      "label/%E8%AE%A2%E5%8D%95%26A",
+    ]) {
+      expect(parseStrongAnchor(mail + view + "/Ab_1-234")).toEqual({
+        ok: true,
+        anchor: { type: "gmail", key: "gmail:Ab_1-234", documentEdge: false },
+      });
+    }
+    const max = "a".repeat(128);
+    expect(key(mail + "inbox/" + max)).toBe("gmail gmail:" + max);
+  });
+
+  it("limits mail URLs by UTF-8 bytes, including the label", () => {
+    const label = "https://mail.google.com/mail/u/0/#label/订单";
+    const suffix = "/abcdefgh";
+    const exact = label + "a".repeat(2_048 - Buffer.byteLength(label + suffix));
+    expect(key(exact + suffix)).toBe("gmail gmail:abcdefgh");
+    expect(parseStrongAnchor(exact + "a" + suffix).ok).toBe(false);
+  });
+
+  it("decodes Outlook thread ids once and counts padding in the length", () => {
+    for (const host of [
+      "outlook.office.com",
+      "outlook.office365.com",
+      "outlook.live.com",
+    ]) {
+      const mail = "https://" + host + "/mail/";
+      expect(key(mail + "0/inbox/id/Ab-_c%2B%3D%3D?view=1")).toBe(
+        "outlook outlook:Ab-_c+=="
+      );
+      expect(key(mail + "inbox/id/Abc+1234")).toBe("outlook outlook:Abc+1234");
+      const max = "a".repeat(255) + "=";
+      expect(key(mail + "id/" + max)).toBe("outlook outlook:" + max);
+    }
+  });
+
+  it("rejects ambiguous mail views, traversal and invalid ids", () => {
+    const gmail = "mail.google.com/mail/u/0/#";
+    const outlook = "outlook.office.com/mail/";
+    for (const path of [
+      "mail.google.com/mail/u/me/#inbox/abcdefgh",
+      "mail.google.com/mail/x/../u/0/#inbox/abcdefgh",
+      "mail.google.com.example/mail/u/0/#inbox/abcdefgh",
+      "outlook.live.com.example/mail/id/abcdefgh",
+      "outlook.office.com/calendar/id/abcdefgh",
+      ...[
+        "inbox/1234567",
+        "inbox/abcdefgh\u0000",
+        "inbox/" + "x".repeat(129),
+        "inbox/abc+1234",
+        "inbox/%61bcdefgh",
+        "inbox/abcdefgh/",
+        "inbox//abcdefgh",
+        "inbox/a/abcdefgh",
+        "label/abcdefgh",
+        "unknown/abcdefgh",
+        "label/./abcdefgh",
+        "label/a..b/abcdefgh",
+        "label/a%252Fb/abcdefgh",
+        "label/a%5Cb/abcdefgh",
+        "label/a%C2%80b/abcdefgh",
+        "label/%FF/abcdefgh",
+        "label/../abcdefgh",
+        "label/%2e%2e/abcdefgh",
+        "label/a%2Fb/abcdefgh",
+        "label//abcdefgh",
+        "label/A/B/abcdefgh",
+        "search/words/abcdefgh",
+        "../abcdefgh",
+      ].map((hash) => gmail + hash),
+      ...[
+        "inbox/../id/abcdefgh",
+        "%2e/id/abcdefgh",
+        "inbox//id/abcdefgh",
+        "inbox\\id/abcdefgh",
+        "id/abcdefgh/extra",
+        "id/abcdefgh/",
+        "id/abcdef=",
+        "id/" + "a".repeat(255) + "==",
+        "id/abcdef===",
+        "id/abc=defg",
+        "id/abc%252Bdefg",
+        "id/abc%2fdefg",
+        "id/abc%5Cdefg",
+        "id/abc.defg",
+        "id/abcdefgh%",
+        "id/abc%0Adefg",
+      ].map((suffix) => outlook + suffix),
+    ])
+      expect(parseStrongAnchor("https://" + path).ok, path).toBe(false);
+  });
+
+  it.each([
+    ["feishu.cn", "feishu"],
+    ["larksuite.com", "lark"],
+  ] as const)("recognizes discussion URLs on %s", (domain, type) => {
+    for (const [path, id] of [
+      [`applink.${domain}/client/chat/open?openChatId=oc_A-b`, "oc_A-b"],
+      [`applink.${domain}/client/message/open?id=om_x_2`, "om_x_2"],
+      [`team.${domain}/messenger/chat/oc_a`, "oc_a"],
+      [`team.${domain}/messenger/thread/omt_b`, "omt_b"],
+      [`team.${domain}/messenger/message/om_c`, "om_c"],
+      [`team.${domain}/messenger/oc_d`, "oc_d"],
+    ] as const) {
+      expect(key("https://" + path)).toBe(`${type} ${type}:${id}`);
+    }
+  });
+
+  it("rejects snapshot links, ambiguous app links and mismatched discussion ids", () => {
+    for (const url of [
+      "applink.feishu.cn/client/message/link/open?token=om_a",
+      "applink.larksuite.com/client/message/open?id=om_a&id=om_b",
+      "team.feishu.cn/client/chat/open?openChatId=oc_chat",
+      "team.feishu.cn/messenger/chat/om_a",
+      "applink.feishu.cn/messenger/oc_a",
+      "applink.feishu.cn/client/chat/open?openChatId=oc_a&other=1",
+      "team.feishu.cn/messenger/chat/oc_%61",
+      "team.feishu.cn/messenger/om_a?token=unused",
+      "team.feishu.cn/messenger/thread/omt_a/",
+      "team.feishu.cn/other/../messenger/om_a",
+      "team.larksuite.com/messenger/omt_",
+      "team.feishu.cn/messenger/oc_" + "x".repeat(129),
+      "team.feishu.cn.example.com/messenger/oc_a",
+    ])
+      expect(parseStrongAnchor("https://" + url).ok).toBe(false);
+  });
+
+  it("reads the other providers to its canonical key", () => {
     expect(
       key(
         "https://acme.slack.com/archives/C0123ABCD/p1700000099000001?thread_ts=1700000000.123456&cid=C0123ABCD"
       )
     ).toBe("slack slack:acme/C0123ABCD/1700000000.123456");
-    expect(key("https://github.com/Acme/API/pull/42")).toBe(
-      "github github:acme/api/pull/42"
-    );
     expect(key("https://github.com/acme/api/issues/7#issuecomment-1")).toBe(
       "github github:acme/api/issues/7"
     );
     expect(key("https://github.com/acme/api/actions/runs/9001")).toBe(
       "github_run github_run:acme/api/9001"
-    );
-    expect(key("https://linear.app/Acme/issue/eng-123/fix-the-thing")).toBe(
-      "linear linear:acme/ENG-123"
     );
     expect(
       key("https://www.notion.so/acme/Spec-0123456789abcdef0123456789ABCDEF")
@@ -57,10 +231,7 @@ describe("strong anchors", () => {
     expect(key("https://linear.app/issue/ENG-123")).toBe("rejected bad_path");
   });
 
-  it("refuses DMs and private groups, other schemes, user info, ports, other hosts and loose text", () => {
-    expect(key("https://acme.slack.com/archives/D0123ABCD/p1700000000123456")).toBe(
-      "rejected dm_or_private_group_out_of_scope"
-    );
+  it("refuses Slack G groups, other schemes, user info, ports, other hosts and loose text", () => {
     expect(key("https://acme.slack.com/archives/G0123ABCD/p1700000000123456")).toBe(
       "rejected dm_or_private_group_out_of_scope"
     );

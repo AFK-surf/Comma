@@ -295,6 +295,7 @@ test "Chat Activity: Home names the Task its Worker runs; after 300ms its card s
     comma_app_state::Message::{ id: "a-1", from: "Comma", at_ms: comma_app_state::fixture_now_ms - 599000L, parts: [comma_app_state::Part::Markdown("Started it."), comma_app_state::Part::TaskCard("t-run")] },
   ]
   let m = comma_app_state::AppModel::new(tasks=[task], chat~)
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::ActiveWorkers(["t-run"]))))
   m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskSteps([("t-run", "Reading the sales sheet")]))))
   let (t, _) = cas_tester(m)
   let words = msg("chat_activity_worker_task", args=[("title", "Write the report")])
@@ -419,6 +420,46 @@ test "Chat Activity: the line's words cross-fade as they change, and a band of l
   cas_done(t)
 }
 
+fn cas_breath_height(t : ui::Tester, label : String) -> Double {
+  let line = t.get(view::Role::Status, label~).rect
+  for d in t.drawn() {
+    if d.ground == comma_ui::colors().markdown_bg_message &&
+      (d.y + d.h * 0.5 - line.1 - line.3 * 0.5).abs() < 0.1 &&
+      (d.x + d.w * 0.5 - line.0 - line.2 * 0.5).abs() < 0.1 {
+      return d.h
+    }
+  }
+  panic("missing activity bubble")
+}
+
+test "Chat Activity: the bubble wakes at 60 Hz, then sleeps when motion is reduced or the reply times out" {
+  let m = cas_task_model("t-run", cas_messages(4))
+  let active = comma_app_state::ChatLive::{ thread: "t-run", status: Some(cas_status("t-run", "active")), activity: None, older: false, reply: comma_app_state::ReplyWait::NotAwaited }
+  cas_live(m, [active])
+  let (t, _) = cas_tester(m)
+  let start = t.time()
+  let label = msg("chat_activity_working")
+  let mut previous = cas_breath_height(t, label)
+  for i in 1..<61 {
+    let next = t.wanted_after()
+    debug_assert((next - (start + i.to_double() * 1000.0 / 60.0)).abs() < 0.01, "wake \{i} at \{next}, start \{start}, why \{t.wanted_why()}")
+    t.frame_at(next)
+    debug_assert(t.frame_perf().tree_laid == 0, "no layout for the bubble")
+    let height = cas_breath_height(t, label)
+    debug_assert(height != previous, "breath step \{i} changes the background height")
+    previous = height
+  }
+  ui::set_reduced_motion(Some(true))
+  t.run_for(400.0)
+  debug_assert(!t.wanted_after().is_finite(), "reduced motion stops both animations")
+  ui::set_reduced_motion(None)
+  cas_live(m, [comma_app_state::ChatLive::{ ..active, status: None, reply: comma_app_state::ReplyWait::AwaitTimedOut }])
+  t.run_for(600.0)
+  debug_assert(cas_drawn(t, msg("chat_timeout")) is Some(_), "the timeout line is visible")
+  debug_assert(!t.wanted_after().is_finite(), "the timeout line does not breathe")
+  cas_done(t)
+}
+
 test "Chat Activity: sweep starts at 0 ms on appear, restarts on new key, continues on elapsed tick, and pauses during in-viewport scroll" {
   let blue = fn(c : Int64) { ((c >> 8) & 0xFFL) - ((c >> 24) & 0xFFL) > 40L }
   let lit_xs = fn(t : ui::Tester, words : String) -> Array[Double] {
@@ -482,12 +523,15 @@ test "Chat Activity: sweep starts at 0 ms on appear, restarts on new key, contin
   t.run_shown(50.0)
   debug_assert(cas_drawn(t, fresh) is Some(_), "activity line still inside viewport after -40 px scroll")
   let held_1 = lit_xs(t, fresh)
+  let held_height = cas_breath_height(t, fresh)
   t.run_shown(50.0)
   let held_2 = lit_xs(t, fresh)
+  debug_assert(cas_breath_height(t, fresh) == held_height, "the background holds its scale too")
   debug_assert(held_1.length() >= 3 && held_2 == held_1, "during 120 ms scroll-idle pause, phase stays frozen: \{held_1.length()} vs \{held_2.length()}")
   // (past 120 ms after last scroll: sweep resumes from the held phase and advances to the right)
   t.run_shown(400.0)
   let after_resume = lit_xs(t, fresh)
+  debug_assert(cas_breath_height(t, fresh) != held_height, "the background breathes again")
   debug_assert(after_resume != held_1, "after 120 ms idle, sweep resumes and moves on from held phase")
   cas_done(t)
 }
@@ -499,6 +543,7 @@ test "Chat Activity: Home's thinking bubble becomes the running Task's link as t
     comma_app_state::Message::{ id: "a-1", from: "Comma", at_ms: comma_app_state::fixture_now_ms - 599000L, parts: [comma_app_state::Part::Markdown("Started them."), comma_app_state::Part::TaskCard("t-1"), comma_app_state::Part::TaskCard("t-2")] },
   ]
   let m = comma_app_state::AppModel::new(tasks=[mk("t-1", "Write the report", comma_app_state::TaskState::InProgress), mk("t-2", "Send the summary", comma_app_state::TaskState::Done)], chat~)
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::ActiveWorkers(["t-1"]))))
   let home = fn(state : String) { cas_live(m, [comma_app_state::ChatLive::{ thread: "home", status: if state == "" { None } else { Some(cas_status("home", state)) }, activity: None, older: false, reply: comma_app_state::ReplyWait::NotAwaited }]) }
   home("active")
   let (t, _) = cas_tester(m)
@@ -518,6 +563,7 @@ test "Chat Activity: Home's thinking bubble becomes the running Task's link as t
   // (back Home, t-1 done and t-2 running: the bubble is t-2's)
   m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
   m.act(comma_app_state::AppAction::TasksLoaded([mk("t-1", "Write the report", comma_app_state::TaskState::Done), mk("t-2", "Send the summary", comma_app_state::TaskState::InProgress)]))
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::ActiveWorkers(["t-2"]))))
   t.run_for(600.0)
   let second = msg("chat_activity_worker_task", args=[("title", "Send the summary")])
   debug_assert(t.query(view::Role::Button, label=first) is None, "the first Task's link gone")
@@ -554,4 +600,44 @@ test "Chat Activity: a Task together's Worker stopped on its model offers no Swi
   debug_assert(t.query(view::Role::Button, label=msg("task_run_switch")) is None, "no Switch model")
   debug_assert(t.query(view::Role::Button, label=msg("settings_models_title")) is Some(_), "the models still offered")
   cas_done(t)
+}
+
+test "Chat Activity: Home stays quiet for an in-progress Task whose Worker is idle, and clears again once the Worker stops" {
+  let task = comma_app_state::TaskItem::{ id: "t-collab", title: "Collaborate on monitoring", state: comma_app_state::TaskState::InProgress, assignee: "", priority: 0, updated_ms: comma_app_state::fixture_now_ms, report: "" }
+  let chat = [
+    comma_app_state::Message::{ id: "a-1", from: "Nova", at_ms: comma_app_state::fixture_now_ms - 60000L, parts: [comma_app_state::Part::TaskMention("left ", "t-collab", ".")] },
+  ]
+  let m = comma_app_state::AppModel::new(tasks=[task], chat~)
+  let (t, _) = cas_tester(m)
+  let words = msg("chat_activity_worker_task", args=[("title", "Collaborate on monitoring")])
+  debug_assert(t.query(view::Role::Button, label=words) is None, "idle Worker leaves Home slot empty")
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::ActiveWorkers(["t-collab"]))))
+  t.run_for(600.0)
+  debug_assert(t.query(view::Role::Button, label=words) is Some(_), "active Worker shows on Home slot")
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::ActiveWorkers([]))))
+  t.run_for(600.0)
+  debug_assert(t.query(view::Role::Button, label=words) is None, "stopped Worker clears Home slot even while Task stays InProgress")
+  cas_done(t)
+}
+
+test "Chat Activity: a station-hosted Task in Home transcript does not displace a live server Worker from the last-2 window" {
+  let mk = fn(id : String, title : String) {
+    comma_app_state::TaskItem::{ id, title, state: comma_app_state::TaskState::InProgress, assignee: "", priority: 1, updated_ms: comma_app_state::fixture_now_ms, report: "" }
+  }
+  let local = "station:mac-mini-1:42"
+  let chat = [
+    comma_app_state::Message::{
+      id: "m1",
+      from: "Nova",
+      at_ms: comma_app_state::fixture_now_ms,
+      parts: [
+        comma_app_state::Part::TaskCard("a"),
+        comma_app_state::Part::TaskCard("b"),
+        comma_app_state::Part::TaskCard(local),
+      ],
+    },
+  ]
+  let m = comma_app_state::AppModel::new(tasks=[mk("a", "Server Alpha"), mk("b", "Server Beta"), mk(local, "Local Station")], chat~)
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::ActiveWorkers(["a"]))))
+  debug_assert(slot_line(m, "home", chat) is SlotLine::SlotActive(_, "a", _), "station-hosted task does not evict active server task a")
 }

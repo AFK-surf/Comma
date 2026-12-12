@@ -9,7 +9,7 @@
 ///|
 /// A link the app was opened with: Home, a task (its workspace, group and task ids), a Mini App's link token. A
 /// navigation hint only: the server authorizes what it names; none sends or grants anything on its own.
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum AppLink {
   LinkHome
   LinkTask(String, String, String)
@@ -197,22 +197,12 @@ pub fn parse_app_link(url : String, scheme : String) -> Option[AppLink] {
   }
   // (the launcher's links take a path with one `/` at its end as without it)
   let bare = if path.length() > 1 && path.ends_with("/") { path.slice(0, path.length() - 1) } else { path }
-  let has = fn(k : String) -> Bool {
-    for p in params {
-      if p.0 == k {
-        return true
-      }
-    }
-    false
-  }
   if same_ci(host, "home") && path == "" && only([]) {
     return Some(AppLink::LinkHome)
   }
-  // (Home's composer given words: their text there, at most 8000 code points and not only white space; `entry`
-  // says where they were written and is left to the send, which Pion does not mark)
-  if same_ci(host, "home") && bare == "/compose" && only(["text", "entry"]) {
+  if same_ci(host, "home") && bare == "/compose" && only(["text"]) {
     let text = param("text")
-    if js_trim(text) == "" || code_points(text) > launcher_compose_max || (has("entry") && param("entry") != "raycast") {
+    if js_trim(text) == "" || code_points(text) > launcher_compose_max {
       return None
     }
     return Some(AppLink::LinkCompose(text))
@@ -254,7 +244,7 @@ pub fn parse_app_link(url : String, scheme : String) -> Option[AppLink] {
 ///|
 /// An App's address as the Router gives it (`https://app.comma.surf/#/apps/<workspace>/<app>/run`): the app and its
 /// Workspace, or an address of that shape whose ids do not hold (said as an app that cannot be opened).
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum MiniAppRunLink {
   RunLink(String, String)
   BadRunLink
@@ -335,7 +325,7 @@ pub fn parse_mini_app_run_link(url : String) -> Option[MiniAppRunLink] {
 ///|
 /// The shell's own preferences (Settings › General): start at login (with optional macOS `requires-approval`
 /// status), and keep an icon in the menu bar (macOS) or the system tray (Windows, Linux) while the window is closed.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct DesktopPrefs {
   launch_at_login : Bool
   in_menu_bar : Bool
@@ -350,7 +340,7 @@ pub let desktop_prefs_default : DesktopPrefs = DesktopPrefs::{ launch_at_login: 
 /// The updater as Settings › About shows it: no release feed set (nothing to check), nothing asked yet, asking the
 /// feed, nothing newer, a newer version on its way (its percent, -1 not known), downloaded and ready on restart (its
 /// version), or failed (the host's or the feed's words).
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum UpdateView {
   NoFeed
   UpdateIdle
@@ -547,4 +537,191 @@ pub fn browser_partitions_gone(kept : Array[String], workspaces : Array[String])
     }
   }
   out
+}
+
+///|
+/// The base partitions and any matching `.task-*` sub-partitions in `kept` for each Team workspace id in `team_ids`.
+/// Shared partitions and other Team workspaces' partitions are never returned.
+pub fn browser_partitions_for_teams(kept : Array[String], team_ids : Array[String]) -> Array[String] {
+  if team_ids.length() == 0 {
+    return []
+  }
+  let bases : Array[String] = []
+  let out : Array[String] = []
+  for w in team_ids {
+    let trimmed = w.trim(" \t\r\n").to_string()
+    if trimmed != "" {
+      let base = browser_partition_team + partition_part(trimmed)
+      if !bases.contains(base) {
+        bases.push(base)
+        out.push(base)
+      }
+    }
+  }
+  if bases.length() == 0 {
+    return []
+  }
+  for p in kept {
+    if !p.starts_with(browser_partition_team) {
+      continue
+    }
+    let mut matched = false
+    for b in bases {
+      if p == b || p.starts_with(b + browser_partition_task) {
+        matched = true
+      }
+    }
+    if matched && !out.contains(p) {
+      out.push(p)
+    }
+  }
+  out
+}
+
+fn browser_team_accounts_read(kept : String) -> Array[(String, Array[String])] {
+  let out : Array[(String, Array[String])] = []
+  for line in kept.split("\n") {
+    let raw = line.to_string().trim("\r").to_string()
+    if raw == "" {
+      continue
+    }
+    let parts : Array[String] = []
+    for part in raw.split("\t") {
+      let s = part.to_string().trim(" \t\r\n").to_string()
+      if s != "" {
+        parts.push(s)
+      }
+    }
+    if parts.length() < 2 {
+      continue
+    }
+    let acct = parts[0]
+    let ids : Array[String] = []
+    for i in 1..<parts.length() {
+      if !ids.contains(parts[i]) {
+        ids.push(parts[i])
+      }
+    }
+    if ids.length() == 0 {
+      continue
+    }
+    let mut merged = false
+    for row in out {
+      if row.0 == acct {
+        for id in ids {
+          if !row.1.contains(id) {
+            row.1.push(id)
+          }
+        }
+        merged = true
+      }
+    }
+    if !merged {
+      out.push((acct, ids))
+    }
+  }
+  out
+}
+
+fn browser_team_accounts_text(rows : Array[(String, Array[String])]) -> String {
+  let lines : Array[String] = []
+  for row in rows {
+    if row.0 != "" && row.1.length() > 0 {
+      lines.push(row.0 + "\t" + row.1.join("\t"))
+    }
+  }
+  lines.join("\n")
+}
+
+///|
+/// All Team workspace ids recorded for any account in `kept` (used on full app reset to drop all Team base partitions).
+pub fn browser_team_accounts_all_ids(kept : String) -> Array[String] {
+  let out : Array[String] = []
+  for row in browser_team_accounts_read(kept) {
+    for id in row.1 {
+      if !out.contains(id) {
+        out.push(id)
+      }
+    }
+  }
+  out
+}
+
+///|
+/// Records `team_id` under `account` in `kept` (1:1 with Electron `TeamBrowserPartitionStore.record`).
+pub fn browser_team_accounts_record(kept : String, account : String, team_id : String) -> String {
+  let acct = account.trim(" \t\r\n").to_string()
+  let tid = team_id.trim(" \t\r\n").to_string()
+  if acct == "" || tid == "" {
+    return kept
+  }
+  let rows = browser_team_accounts_read(kept)
+  let mut found = false
+  for row in rows {
+    if row.0 == acct {
+      found = true
+      if row.1.contains(tid) {
+        return kept
+      }
+      row.1.push(tid)
+    }
+  }
+  if !found {
+    rows.push((acct, [tid]))
+  }
+  browser_team_accounts_text(rows)
+}
+
+///|
+/// Reconciles `account`'s live `active_team_ids` against the per-account Team workspace history stored in `kept`
+/// (1:1 with Electron `TeamBrowserPartitionStore.reconcile`): returns `(updated_text, removed_team_ids)` where
+/// `removed_team_ids` contains ONLY Team workspace ids previously recorded for `account` that are no longer present
+/// in `active_team_ids` and not still held by another account on this device.
+pub fn browser_team_accounts_reconcile(
+  kept : String,
+  account : String,
+  active_team_ids : Array[String],
+) -> (String, Array[String]) {
+  let acct = account.trim(" \t\r\n").to_string()
+  if acct == "" {
+    return (kept, [])
+  }
+  let next : Array[String] = []
+  for id in active_team_ids {
+    let trimmed = id.trim(" \t\r\n").to_string()
+    if trimmed != "" && !next.contains(trimmed) {
+      next.push(trimmed)
+    }
+  }
+  let rows = browser_team_accounts_read(kept)
+  let mut previous : Array[String] = []
+  let updated : Array[(String, Array[String])] = []
+  let other_held : Array[String] = []
+  let mut seen = false
+  for row in rows {
+    if row.0 == acct {
+      previous = row.1
+      seen = true
+      if next.length() > 0 {
+        updated.push((acct, next))
+      }
+    } else {
+      updated.push(row)
+      for id in row.1 {
+        if !other_held.contains(id) {
+          other_held.push(id)
+        }
+      }
+    }
+  }
+  if !seen && next.length() > 0 {
+    updated.push((acct, next))
+  }
+  let removed : Array[String] = []
+  for id in previous {
+    if !next.contains(id) && !other_held.contains(id) {
+      removed.push(id)
+    }
+  }
+  (browser_team_accounts_text(updated), removed)
 }

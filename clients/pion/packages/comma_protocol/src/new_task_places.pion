@@ -37,7 +37,7 @@ pub fn coding_branches_path(workspace : String, owner : String, name : String) -
 ///|
 /// A repository the workspace's GitHub account reaches (`CodingRepo`): its owner, name, default branch ("" not said)
 /// and whether it is private.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct CodingRepo {
   pub owner : String
   pub name : String
@@ -124,7 +124,7 @@ pub let SANDBOX_TASK_RUNTIMES : Array[String] = ["codex", "claude"]
 /// One choice of what runs a coding session (`SandboxTaskRun`): its runtime, the subscription it runs on ("" none:
 /// the runtime alone) and that account's name, and a catalog model with its name and line ("" the runtime's own
 /// default model).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct SandboxRun {
   pub runtime : String
   pub account_id : String
@@ -228,7 +228,7 @@ pub fn workspace_computers_path(workspace : String) -> String {
 /// An enrolled station (StationEndpoints `view`): its id, name ("" none), whether the control plane says it is
 /// online, and where an online one may be reached as it says (`home_relay`, "" none; `addrs`, `ip:port`s; a malformed
 /// one taken as none, control.ts `reach`).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct EnrolledStation {
   pub id : String
   pub name : String
@@ -279,7 +279,7 @@ pub fn decode_enrolled_stations(v : json::Json, path : String) -> Result[Array[E
 /// and alias ("" none), status (`connected`, `disconnected`), its station ("" none), its kind (`stillfail` for a
 /// still.fail station) and whether it can take Tasks (`tasks_readiness`: `ready`, `device_needs_station`,
 /// `station_outdated`, `offline`, ...).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct WorkspaceComputer {
   pub device_id : String
   pub name : String
@@ -326,7 +326,7 @@ fn decode_workspace_computer(d : json::Json, path : String) -> Result[WorkspaceC
 ///|
 /// A station a new Task could run on, as the machine picker lists it under Your devices: its id, its name, whether it
 /// is online, and the computer it is of ("" an enrolled station no computer of the list names).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct TaskMachine {
   pub id : String
   pub name : String
@@ -337,7 +337,7 @@ pub struct TaskMachine {
 ///|
 /// A computer whose Connector runs without a station ready for Tasks: its device id, its name, and whether its station
 /// is there but too old (`station_outdated`; else `device_needs_station`).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct TaskInstall {
   pub device_id : String
   pub name : String

@@ -19,12 +19,8 @@ defmodule CommaWeb.ProactiveMailSource do
         try do
           with {:ok, profile} <- get(settings, session, "profile"),
                email when is_binary(email) and email != "" <- profile["emailAddress"],
-               {:ok, message} <-
-                 get(settings, session, "messages/" <> message_id <> "?format=full"),
-               true <- message["id"] == message_id and valid_id?(message["threadId"]),
-               {:ok, thread} <-
-                 get(settings, session, "threads/" <> message["threadId"] <> "?format=full"),
-               {:ok, result} <- normalize(message, thread, email) do
+               {:ok, message, result} <-
+                 message_thread(&get(settings, session, &1), message_id, email) do
             {:ok, Map.merge(result, attachments(settings, session, message))}
           else
             {:error, _} = error -> error
@@ -36,6 +32,46 @@ defmodule CommaWeb.ProactiveMailSource do
       end
     else
       {:error, :invalid_message_id}
+    end
+  end
+
+  # A desktop URL can name a message or the whole thread. Only a missing
+  # message permits the second lookup, on the same account.
+  def anchored_thread(request, id, mailbox) do
+    get = &request.("GET", "https://gmail.googleapis.com/gmail/v1/users/me/" <> &1, [])
+
+    case message_thread(get, id, mailbox) do
+      {:ok, _, mail} ->
+        {:ok, mail}
+
+      {:error, {:member_provider_http, 404}} ->
+        with {:ok, %{"id" => ^id, "messages" => [%{} = first | _]} = thread} <-
+               get.("threads/" <> id <> "?format=full") do
+          normalize(first, thread, mailbox)
+        else
+          {:error, _} = error -> error
+          _ -> {:error, :invalid_mail_response}
+        end
+
+      error ->
+        error
+    end
+  end
+
+  defp message_thread(get, id, mailbox) do
+    with {:ok, %{"id" => ^id, "threadId" => tid} = message} <-
+           get.("messages/" <> id <> "?format=full"),
+         true <- valid_id?(tid) do
+      with {:ok, thread} <- get.("threads/" <> tid <> "?format=full"),
+           {:ok, mail} <- normalize(message, thread, mailbox) do
+        {:ok, message, mail}
+      else
+        {:error, {:member_provider_http, 404}} -> {:error, :mail_thread_incomplete_or_too_large}
+        error -> error
+      end
+    else
+      {:error, _} = error -> error
+      _ -> {:error, :invalid_mail_response}
     end
   end
 
@@ -89,7 +125,7 @@ defmodule CommaWeb.ProactiveMailSource do
   def normalize(message, thread, email) do
     messages = thread["messages"]
 
-    with true <- thread["id"] == message["threadId"],
+    with true <- thread["id"] == message["threadId"] and not Map.has_key?(thread, "nextPageToken"),
          true <- is_list(messages) and messages != [],
          true <- Enum.all?(messages, &(is_map(&1) and &1["threadId"] == thread["id"])),
          true <- Enum.any?(messages, &(&1["id"] == message["id"])),

@@ -1,6 +1,11 @@
-// The Chat Sidebar's web views' ground (browser_host.pion).
+// The Chat Sidebar's web views' ground and Team partition cleanup (`browser_host.pion`).
 
+import "comma_app_state"
+import "comma_bridge"
+import "comma_core"
+import "comma_protocol"
 import "comma_ui"
+import "signals"
 
 test "browser_background: a sidebar web view shows the sidebar's opaque main-panel-bg, light and dark, never clear" {
   comma_ui::set_dark(Some(false))
@@ -11,4 +16,283 @@ test "browser_background: a sidebar web view shows the sidebar's opaque main-pan
   debug_assert(light == comma_ui::colors().main_panel_bg, "light: main-panel-bg \{light}")
   debug_assert((light & 0xFFL) == 0xFFL && (dark & 0xFFL) == 0xFFL, "opaque in both: \{light} \{dark}")
   debug_assert(light != dark, "it follows the theme: \{light} \{dark}")
+}
+
+fn bh_probe(session : String, user : String, email : String) -> String {
+  "{\"expires_at\":2000000000,\"session_id\":\"" + session + "\",\"user\":{\"id\":\"" + user + "\",\"email\":\"" + email + "\"}}"
+}
+
+fn bh_ws(id : String, name : String, kind : String) -> String {
+  "{\"id\":\"" + id + "\",\"name\":\"" + name + "\",\"group_id\":\"g_" + id + "\",\"kind\":\"" + kind + "\"}"
+}
+
+fn bh_page(rows : Array[String]) -> String {
+  "{\"data\":[" + rows.join(",") + "]}"
+}
+
+fn bh_rig() -> (comma_core::FakeHost, comma_core::CoreSignals, comma_bridge::Bridge) {
+  let h = comma_core::FakeHost::new(comma_core::HostInfo::{
+    channel: comma_protocol::CommaChannel::Staging,
+    client: comma_protocol::ClientIdentity::{ kind: "electron", platform: "macos", version: Some("0.0.0-test") },
+    client_kind: comma_protocol::ClientKind::Electron,
+    seed: 19L,
+    google: false,
+    timezone: None,
+  })
+  let sigs = comma_core::CoreSignals::new(h.core)
+  let b = comma_bridge::Bridge::new(comma_bridge::BridgePorts::{
+    core: h.core,
+    signals: sigs,
+    dispatch: fn(c : comma_core::CoreCmd) { h.cmd(c) },
+    open_url: fn(_u : String) { () },
+    platform: comma_app_state::Platform::MacOS,
+    traffic_lights: true,
+  })
+  (h, sigs, b)
+}
+
+fn bh_sync(h : comma_core::FakeHost, sigs : comma_core::CoreSignals, b : comma_bridge::Bridge) -> Unit {
+  let _ = sigs.apply(h.core)
+  b.sync()
+}
+
+fn bh_respond_exact(h : comma_core::FakeHost, method : String, path : String, status : Int, body : String) -> Bool {
+  for r in h.waiting() {
+    if r.req.method == method && r.req.path == path {
+      h.answer_id(r.id, status, [], body.to_bytes())
+      return true
+    }
+  }
+  false
+}
+
+fn bh_signed_in_bridge(ws_rows : Array[String]) -> comma_bridge::Bridge {
+  let (h, sigs, b) = bh_rig()
+  h.seed_credential("tok_1", "s_1", "u_1", "lin@example.com")
+  h.start()
+  debug_assert(h.respond("GET", "/v1/comma/auth/session", 200, bh_probe("s_1", "u_1", "lin@example.com")), "session ok")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces", 200, bh_page(ws_rows)), "workspaces ok")
+  bh_sync(h, sigs, b)
+  b
+}
+
+fn bh_seed_partitions(b : comma_bridge::Bridge, parts : Array[String]) -> Unit {
+  partitions_keep(b, parts)
+}
+
+fn bh_seed_team_accounts(b : comma_bridge::Bridge, text : String) -> Unit {
+  b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(browser_team_accounts_pref, text))))
+}
+
+fn bh_kept_partitions(b : comma_bridge::Bridge) -> Array[String] {
+  partitions_kept(b)
+}
+
+test "browser_tidy: removing account's last Team workspace (GET /workspaces -> []) drops Team and task sub-partitions while keeping shared" {
+  let (h, sigs, b) = bh_rig()
+  h.seed_credential("tok_1", "s_1", "u_1", "lin@example.com")
+  h.start()
+  debug_assert(h.respond("GET", "/v1/comma/auth/session", 200, bh_probe("s_1", "u_1", "lin@example.com")), "session ok")
+  bh_sync(h, sigs, b)
+  bh_seed_partitions(b, [
+    "comma-browser",
+    "comma-browser.task-t0",
+    "comma-browser-ws-team_last",
+    "comma-browser-ws-team_last.task-t1",
+  ])
+  bh_seed_team_accounts(b, "u_1\tteam_last")
+  // Before live GET /workspaces answers, nothing is dropped.
+  browser_tidy(b)
+  bh_sync(h, sigs, b)
+  debug_assert(bh_kept_partitions(b).length() == 4, "unread workspaces must not drop partitions")
+
+  // Live GET /workspaces returns [] (account's last Team workspace removed).
+  debug_assert(h.respond("GET", "/v1/comma/workspaces", 200, bh_page([])), "empty workspaces ok")
+  bh_sync(h, sigs, b)
+  browser_tidy(b)
+  bh_sync(h, sigs, b)
+  debug_assert(bh_kept_partitions(b) == ["comma-browser", "comma-browser.task-t0"], "last team partitions dropped, shared kept")
+}
+
+test "browser_tidy: removing Team when personal workspace remains drops Team partition and keeps shared" {
+  let (h, sigs, b) = bh_rig()
+  h.seed_credential("tok_1", "s_1", "u_1", "lin@example.com")
+  h.start()
+  debug_assert(h.respond("GET", "/v1/comma/auth/session", 200, bh_probe("s_1", "u_1", "lin@example.com")), "session ok")
+  bh_sync(h, sigs, b)
+  bh_seed_partitions(b, [
+    "comma-browser",
+    "comma-browser-ws-team_gone",
+    "comma-browser-ws-team_gone.task-k2",
+  ])
+  bh_seed_team_accounts(b, "u_1\tteam_gone")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces", 200, bh_page([bh_ws("ws_personal", "Personal", "standard")])), "personal-only workspaces")
+  bh_sync(h, sigs, b)
+  browser_tidy(b)
+  bh_sync(h, sigs, b)
+  debug_assert(bh_kept_partitions(b) == ["comma-browser"], "removed team dropped even when personal workspace remains")
+}
+
+test "browser_tidy: active Team partition stays while removed Team partition drops; signed-out and 500 never drop" {
+  // Signed out: never drop.
+  let (h, sigs, b) = bh_rig()
+  h.start()
+  bh_sync(h, sigs, b)
+  bh_seed_partitions(b, ["comma-browser", "comma-browser-ws-team_a", "comma-browser-ws-team_b"])
+  bh_seed_team_accounts(b, "u_1\tteam_a\tteam_b")
+  browser_tidy(b)
+  bh_sync(h, sigs, b)
+  debug_assert(bh_kept_partitions(b).length() == 3, "signed out must not drop partitions")
+
+  // Signed in, GET /workspaces fails 500: never drop and never overwrite per-account history.
+  let (h2, sigs2, b2) = bh_rig()
+  h2.seed_credential("tok_1", "s_1", "u_1", "lin@example.com")
+  h2.start()
+  debug_assert(h2.respond("GET", "/v1/comma/auth/session", 200, bh_probe("s_1", "u_1", "lin@example.com")), "session ok 2")
+  bh_sync(h2, sigs2, b2)
+  bh_seed_partitions(b2, [
+    "comma-browser",
+    "comma-browser-ws-team_a",
+    "comma-browser-ws-team_a.task-k1",
+    "comma-browser-ws-team_b",
+    "comma-browser-ws-team_b.task-k2",
+  ])
+  bh_seed_team_accounts(b2, "u_1\tteam_a\tteam_b")
+  debug_assert(h2.respond("GET", "/v1/comma/workspaces", 500, "{}"), "workspaces 500")
+  bh_sync(h2, sigs2, b2)
+  browser_tidy(b2)
+  bh_sync(h2, sigs2, b2)
+  debug_assert(bh_kept_partitions(b2).length() == 5, "500 workspaces response must not drop partitions")
+  debug_assert(b2.model.pref(browser_team_accounts_pref, "") == "u_1\tteam_a\tteam_b", "500 must not erase history")
+
+  // Live 200 with team_a still active and team_b removed -> only team_b & its task sub-partition dropped.
+  let (h3, sigs3, b3) = bh_rig()
+  h3.seed_credential("tok_1", "s_1", "u_1", "lin@example.com")
+  h3.start()
+  debug_assert(h3.respond("GET", "/v1/comma/auth/session", 200, bh_probe("s_1", "u_1", "lin@example.com")), "session ok 3")
+  bh_sync(h3, sigs3, b3)
+  bh_seed_partitions(b3, [
+    "comma-browser",
+    "comma-browser-ws-team_a",
+    "comma-browser-ws-team_a.task-k1",
+    "comma-browser-ws-team_b",
+    "comma-browser-ws-team_b.task-k2",
+  ])
+  bh_seed_team_accounts(b3, "u_1\tteam_a\tteam_b")
+  debug_assert(h3.respond("GET", "/v1/comma/workspaces", 200, bh_page([bh_ws("ws_personal", "Personal", "standard"), bh_ws("team_a", "Team A", "team")])), "team_a active")
+  bh_sync(h3, sigs3, b3)
+  browser_tidy(b3)
+  bh_sync(h3, sigs3, b3)
+  debug_assert(
+    bh_kept_partitions(b3) == ["comma-browser", "comma-browser-ws-team_a", "comma-browser-ws-team_a.task-k1"],
+    "active team_a and shared kept; removed team_b dropped",
+  )
+}
+
+test "browser_tidy: B empty live list preserves A Team partitions; switch back to A keeps them until A loses them" {
+  let (h, sigs, b) = bh_rig()
+  h.seed_credential("tok_1", "s_1", "u_1", "lin@example.com")
+  h.start()
+  debug_assert(h.respond("GET", "/v1/comma/auth/session", 200, bh_probe("s_1", "u_1", "lin@example.com")), "session A")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces", 200, bh_page([bh_ws("team_a", "A", "team")])), "team A")
+  bh_sync(h, sigs, b)
+  let parts = ["comma-browser", "comma-browser-ws-team_a", "comma-browser-ws-team_a.task-t1"]
+  bh_seed_partitions(b, parts)
+  browser_tidy(b)
+  bh_sync(h, sigs, b)
+  debug_assert(bh_kept_partitions(b) == parts, "A retained")
+
+  // Switch to B via 409 session_changed; B gets empty live list [] -> A's partitions MUST stay intact.
+  debug_assert(h.respond("GET", comma_protocol::PROFILE_PATH, 409, "{\"error\":\"session_changed\"}"), "409 to B")
+  debug_assert(h.respond("GET", "/v1/comma/auth/session", 200, bh_probe("s_2", "u_2", "other@example.com")), "session B")
+  bh_sync(h, sigs, b)
+  browser_tidy(b)
+  debug_assert(bh_kept_partitions(b) == parts, "before B answered")
+  debug_assert(bh_respond_exact(h, "GET", "/v1/comma/workspaces", 200, bh_page([])), "B empty workspaces")
+  bh_sync(h, sigs, b)
+  debug_assert(b.confirmed_team_workspace_ids() == Some([]), "B confirmed empty")
+  browser_tidy(b)
+  bh_sync(h, sigs, b)
+  debug_assert(bh_kept_partitions(b) == parts, "B erased A: " + bh_kept_partitions(b).join(","))
+
+  // Switch back to A while A still holds team_a -> partitions still preserved.
+  debug_assert(h.respond("GET", comma_protocol::PROFILE_PATH, 409, "{\"error\":\"session_changed\"}"), "409 back to A")
+  debug_assert(h.respond("GET", "/v1/comma/auth/session", 200, bh_probe("s_3", "u_1", "lin@example.com")), "session A again")
+  debug_assert(bh_respond_exact(h, "GET", "/v1/comma/workspaces", 200, bh_page([bh_ws("team_a", "A", "team")])), "A still has team_a")
+  bh_sync(h, sigs, b)
+  browser_tidy(b)
+  bh_sync(h, sigs, b)
+  debug_assert(bh_kept_partitions(b) == parts, "A still holds team_a -> retained")
+
+  // Now A loses its last Team (409 -> s_4 -> GET /workspaces returns []) -> team_a and its task sub-partition cleaned.
+  debug_assert(h.respond("GET", comma_protocol::PROFILE_PATH, 409, "{\"error\":\"session_changed\"}"), "409 A refresh")
+  debug_assert(h.respond("GET", "/v1/comma/auth/session", 200, bh_probe("s_4", "u_1", "lin@example.com")), "session A s_4")
+  debug_assert(bh_respond_exact(h, "GET", "/v1/comma/workspaces", 200, bh_page([])), "A lost last team")
+  bh_sync(h, sigs, b)
+  browser_tidy(b)
+  bh_sync(h, sigs, b)
+  debug_assert(bh_kept_partitions(b) == ["comma-browser"], "A lost last team -> cleaned, shared kept")
+}
+
+test "browser_tidy: restart persistence cleans A offline-removed Team while preserving A Team if B signs in after restart" {
+  // Run 1: A signs in with team_a and persists prefs into FakeHost.store.
+  let (h1, sigs1, b1) = bh_rig()
+  h1.seed_credential("tok_1", "s_1", "u_1", "lin@example.com")
+  h1.start()
+  debug_assert(h1.respond("GET", "/v1/comma/auth/session", 200, bh_probe("s_1", "u_1", "lin@example.com")), "run1 session A")
+  debug_assert(h1.respond("GET", "/v1/comma/workspaces", 200, bh_page([bh_ws("team_a", "A", "team")])), "run1 team A")
+  bh_sync(h1, sigs1, b1)
+  let parts = ["comma-browser", "comma-browser-ws-team_a", "comma-browser-ws-team_a.task-t1"]
+  bh_seed_partitions(b1, parts)
+  browser_tidy(b1)
+  bh_sync(h1, sigs1, b1)
+  debug_assert(h1.store.get("comma.client-prefs").is_some(), "prefs persisted to device store")
+
+  // Restart 2a: new Core/Bridge with persisted store, B signs in with [] -> A's partitions still preserved.
+  let (h2, sigs2, b2) = bh_rig()
+  for k in h1.store.keys() {
+    match h1.store.get(k) {
+      Some(v) => h2.store.set(k, v)
+      None => ()
+    }
+  }
+  h2.seed_credential("tok_2", "s_2", "u_2", "other@example.com")
+  h2.start()
+  debug_assert(h2.respond("GET", "/v1/comma/auth/session", 200, bh_probe("s_2", "u_2", "other@example.com")), "restart B session")
+  debug_assert(h2.respond("GET", "/v1/comma/workspaces", 200, bh_page([])), "restart B empty")
+  bh_sync(h2, sigs2, b2)
+  browser_tidy(b2)
+  bh_sync(h2, sigs2, b2)
+  debug_assert(bh_kept_partitions(b2) == parts, "restart as B with empty list preserves A partitions")
+
+  // Restart 2b: new Core/Bridge with persisted store, A signs in after losing team_a offline -> cleaned immediately!
+  let (h3, sigs3, b3) = bh_rig()
+  for k in h1.store.keys() {
+    match h1.store.get(k) {
+      Some(v) => h3.store.set(k, v)
+      None => ()
+    }
+  }
+  h3.seed_credential("tok_1", "s_3", "u_1", "lin@example.com")
+  h3.start()
+  debug_assert(h3.respond("GET", "/v1/comma/auth/session", 200, bh_probe("s_3", "u_1", "lin@example.com")), "restart A session")
+  debug_assert(h3.respond("GET", "/v1/comma/workspaces", 200, bh_page([])), "restart A empty after offline removal")
+  bh_sync(h3, sigs3, b3)
+  browser_tidy(b3)
+  bh_sync(h3, sigs3, b3)
+  debug_assert(bh_kept_partitions(b3) == ["comma-browser"], "restart as A after offline removal cleans team_a")
+}
+
+test "browser_tidy: legacy unattributed Team partitions are never deleted by B empty list" {
+  let (h, sigs, b) = bh_rig()
+  h.seed_credential("tok_2", "s_2", "u_2", "other@example.com")
+  h.start()
+  debug_assert(h.respond("GET", "/v1/comma/auth/session", 200, bh_probe("s_2", "u_2", "other@example.com")), "session B")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces", 200, bh_page([])), "B empty")
+  bh_sync(h, sigs, b)
+  let legacy = ["comma-browser", "comma-browser-ws-legacy_team"]
+  bh_seed_partitions(b, legacy)
+  browser_tidy(b)
+  bh_sync(h, sigs, b)
+  debug_assert(bh_kept_partitions(b) == legacy, "legacy unattributed partition preserved")
 }

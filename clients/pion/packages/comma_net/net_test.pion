@@ -213,9 +213,38 @@ fn bytes_contain(hay : Bytes, needle : String) -> Bool {
   false
 }
 
+extern "C" fn comma_net_test_pid() -> Int64
+extern "C" fn comma_net_test_mkdir_exclusive(path : Ptr) -> Int
+extern "C" fn comma_net_test_rmdir(path : Ptr) -> Int
+
+fn scratch_dir(prefix : String) -> String {
+  let base = comma_store::temp_dir()
+  let pid = comma_net_test_pid().to_string()
+  for i in 0..<10000 {
+    let dir = base + "/" + prefix + "_" + pid + "_" + i.to_string()
+    let rc = comma_net_test_mkdir_exclusive(dir.as_cstr())
+    let _ = dir.length()
+    if rc == 0 {
+      return dir
+    }
+    if rc != 1 {
+      abort("cannot create scratch dir: " + dir)
+    }
+  }
+  abort("exhausted scratch dir slots for: " + prefix)
+}
+
+fn remove_scratch_dir(path : String) -> Bool {
+  let rc = comma_net_test_rmdir(path.as_cstr())
+  let _ = path.length()
+  rc == 0
+}
+
 test "secret: the device store seals its file, or keeps nothing on disk, and reads back" {
-  let dir = comma_store::temp_dir()
-  let key = "comma_net_test_" + clock_monotonic_us().to_string()
+  let dir = scratch_dir("comma_net_sealed")
+  let key = "comma_net_test_sealed"
+  let pre = FileSecretStore::new(dir)
+  debug_assert(pre.delete(key).is_ok() && pre.get(key) == Ok(None), "clean profile")
   let fs = FileSecretStore::new(dir)
   let doc = "{\"bearer\":\"plain-bearer-7f3a\"}"
   debug_assert(fs.get(key) == Ok(None), "absent")
@@ -244,6 +273,7 @@ test "secret: the device store seals its file, or keeps nothing on disk, and rea
   }
   debug_assert(fs.delete(key).is_ok() && fs.get(key) == Ok(None), "deleted")
   debug_assert(fs.delete(key).is_ok(), "deleting what is gone")
+  let _ = remove_scratch_dir(dir)
   ignore(json::Json::Null)
 }
 
@@ -251,16 +281,18 @@ test "secret: a plain file an older build left is moved into the store and delet
   if FileSecretStore::sealed() {
     return
   }
-  let dir = comma_store::temp_dir()
-  let key = "comma_net_old_" + clock_monotonic_us().to_string()
+  let dir = scratch_dir("comma_net_old")
+  let key = "comma_net_old_migration"
   let doc = "{\"bearer\":\"old-plain-bearer-91c2\"}"
   let old = FileSecretStore::new(dir)
+  debug_assert(old.delete(key).is_ok() && old.get(key) == Ok(None), "clean profile before legacy file")
   debug_assert(old.put_on_disk(key, doc).is_ok() && old.mode(key) == 384, "an older build's 0600 file")
   let fs = FileSecretStore::new(dir)
   debug_assert(fs.get(key) == Ok(Some(doc)), "its secret is kept")
   debug_assert(fs.mode(key) == -1 && fs.on_disk(key) is Ok(None), "the plain file is gone")
   debug_assert(fs.get(key) == Ok(Some(doc)), "still kept after the file is gone")
   debug_assert(fs.delete(key).is_ok() && fs.get(key) == Ok(None), "deleted")
+  let _ = remove_scratch_dir(dir)
 }
 
 test "wire: credential filtering ignores header name casing" {

@@ -1,8 +1,0 @@
-{
-  "extends": "../../tsconfig.node.json",
-  "compilerOptions": {
-    "tsBuildInfoFile": "../../../node_modules/.tmp/tsconfig.raycast-lib.tsbuildinfo",
-    "noEmit": true
-  },
-  "include": ["src/lib/**/*.ts"]
-}

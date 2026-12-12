@@ -1,10 +1,10 @@
 // The rows the card host's golden holds (show-proposals-golden.test.ts checks it; write-show-proposals-golden.ts writes
-// it): the real orchestrator and proposal-labels.ts write `showProposals` lines through the real card host bridge.
+// it): the real orchestrator and labels.ts write `showProposals` lines through the real card host bridge.
 import { ManualMainClock } from "../../test-clock";
 import { IDLE_PAUSE_MS } from "../anchor-trigger";
 import { ActiveProposalArbiter } from "../arbiter-and-governance";
 import { FileCardHostBridge, type FileCardHostProcess } from "../file-card-host-bridge";
-import { proposalLabels } from "../proposal-labels";
+import { proposalLabels } from "../labels";
 import { ProactiveProposalsService } from "../tr-orchestrator";
 import {
   draft,

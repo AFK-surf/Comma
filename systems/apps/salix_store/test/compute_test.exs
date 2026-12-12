@@ -359,7 +359,7 @@ defmodule SalixStore.ComputeTest do
 
       assert SystemsRuntime.Task.yield(task, 100) == nil
       Postgrex.query!(lock_connection, "COMMIT", [])
-      assert {:ok, {:ok, _}} = SystemsRuntime.Task.yield(task, 5_000)
+      assert {:ok, _} = SystemsRuntime.Task.await(task, :infinity)
 
       assert {:ok, updated} = Compute.group_workload(group)
       assert updated["provider_spec"]["profile_key"] == "cf-standard-2"

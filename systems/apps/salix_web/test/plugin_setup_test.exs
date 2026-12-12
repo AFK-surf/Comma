@@ -9,7 +9,19 @@ defmodule Salix.Control.PluginSetupTest do
     use GenServer
 
     def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
-    def base_url(pid), do: GenServer.call(pid, :base_url)
+
+    def base_url(pid) do
+      case GenServer.call(pid, :base_url) do
+        nil ->
+          url = SalixIM.TestSupport.BanditServer.serve_plug!(__MODULE__.Plug, pid)
+          GenServer.call(pid, {:set_base_url, url})
+          url
+
+        url ->
+          url
+      end
+    end
+
     def calls(pid), do: GenServer.call(pid, :calls)
     def clear_calls(pid), do: GenServer.call(pid, :clear_calls)
 
@@ -18,28 +30,19 @@ defmodule Salix.Control.PluginSetupTest do
 
     @impl true
     def init(opts) do
-      {:ok, bandit} =
-        Bandit.start_link(
-          plug: {__MODULE__.Plug, SystemsRuntime.Proc.self()},
-          port: 0,
-          ip: {127, 0, 0, 1},
-          startup_log: false,
-          thousand_island_options: [num_acceptors: 2]
-        )
-
-      {:ok, {_ip, port}} = ThousandIsland.listener_info(bandit)
-
       {:ok,
        %{
-         port: port,
+         base_url: nil,
          expected_authorization: Keyword.fetch!(opts, :expected_authorization),
          calls: []
        }}
     end
 
     @impl true
-    def handle_call(:base_url, _from, state),
-      do: {:reply, "http://127.0.0.1:#{state.port}", state}
+    def handle_call(:base_url, _from, state), do: {:reply, state.base_url, state}
+
+    def handle_call({:set_base_url, url}, _from, state),
+      do: {:reply, :ok, %{state | base_url: url}}
 
     def handle_call(:calls, _from, state), do: {:reply, Enum.reverse(state.calls), state}
     def handle_call(:clear_calls, _from, state), do: {:reply, :ok, %{state | calls: []}}
@@ -136,17 +139,7 @@ defmodule Salix.Control.PluginSetupTest do
     import Elixir.Plug.Conn
 
     def start do
-      {:ok, bandit} =
-        Bandit.start_link(
-          plug: __MODULE__,
-          port: 0,
-          ip: {127, 0, 0, 1},
-          startup_log: false,
-          thousand_island_options: [num_acceptors: 2]
-        )
-
-      {:ok, {_ip, port}} = ThousandIsland.listener_info(bandit)
-      "http://127.0.0.1:#{port}"
+      SalixIM.TestSupport.BanditServer.serve_plug!(__MODULE__)
     end
 
     @impl true

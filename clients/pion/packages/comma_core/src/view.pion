@@ -113,7 +113,7 @@ pub enum ChatRow {
 /// Whether a chat waits on a reply (conversationChannel.ts `reply`: `awaitingReply`, `thinking`, `timedOut`): not; on
 /// the conversation's own word; for a send begun here (`locallyAwaitingReply`: its line says the Router thinks); or for
 /// 150 s and more, either way (its line says the message went and no reply came).
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum ReplyWait {
   NotAwaited
   Awaited

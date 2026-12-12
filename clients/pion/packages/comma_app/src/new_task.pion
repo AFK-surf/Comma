@@ -1622,7 +1622,7 @@ fn branch_chip(parent : view::View, f : Frame, starting : () -> Bool) -> Unit {
 
 ///|
 /// A repository the window offers (`CodingRepo`): its owner, name and default branch ("" not said).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct NewTaskRepo {
   pub owner : String
   pub name : String
@@ -1632,7 +1632,7 @@ pub struct NewTaskRepo {
 ///|
 /// A coding session's repositories as read (`coding.repos`): the list (None while its first page is read), whether a
 /// next page is there, one on its way, one that failed, and the first page's refusal (its code, its words; "" none).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct NewTaskRepos {
   pub list : Option[Array[NewTaskRepo]]
   pub more : Bool
@@ -1644,7 +1644,7 @@ pub struct NewTaskRepos {
 
 ///|
 /// A station of the account's under Your devices: its id, its name, whether it is online.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct NewTaskMachine {
   pub id : String
   pub name : String
@@ -1654,7 +1654,7 @@ pub struct NewTaskMachine {
 ///|
 /// A computer whose Connector runs without a station ready for Tasks: its device id, its name, whether its station is
 /// outdated (else not installed).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct NewTaskInstall {
   pub device_id : String
   pub name : String
@@ -1665,7 +1665,7 @@ pub struct NewTaskInstall {
 ///|
 /// What can run a coding session (`SandboxTaskRun`): its key, runtime (`codex`, `claude`), model and its name ("" the
 /// runtime's default), and its subscription and that account's name ("" none).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct NewTaskRun {
   pub key : String
   pub runtime : String

@@ -8,7 +8,7 @@ import "json"
 
 // The Workspace's Task model and the models its cloud Tasks may use (a Team Workspace's `cloud_task_model_ids`; None
 // for any other).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct TaskAgents {
   pub selection : ModelChoice
   pub platform_ids : Option[Array[String]]
@@ -25,7 +25,7 @@ pub fn decode_task_agents(v : json::Json, path : String) -> Result[TaskAgents, D
 
 // A model a cloud Task can run on (`CloudTaskModel`): a catalog model (`id`), or Comma's built-in one (`id` "", sent
 // as `{kind: platform}` where `explicit`, else not named at all); `default`: the Workspace's own choice.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct CloudTaskModel {
   pub id : String
   pub name : String

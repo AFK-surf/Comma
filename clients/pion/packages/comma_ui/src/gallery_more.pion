@@ -11,7 +11,7 @@ import "view"
 
 ///|
 /// What the second gallery page shows open.
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum PartsOpen {
   Nothing
   ContextMenu

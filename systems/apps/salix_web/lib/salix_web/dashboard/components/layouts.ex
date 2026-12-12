@@ -9,7 +9,7 @@ defmodule SalixWeb.Dashboard.Layouts do
 
     * `@active_nav`  — atom marking the active sidebar item
       (`:home | :cluster | :tenants | :groups | :initial_agents |
-        :agents | :environments | :im | :oauth | :composio | :drive | :cloud_vm | :voice | :signal`)
+        :agents | :environments | :im | :oauth | :composio | :drive | :voice | :signal`)
     * `@breadcrumbs` — list of `{label, path | nil}` for the topbar; default `[]`
     * `@flash`       — the flash map (always present in LiveView)
 
@@ -159,12 +159,6 @@ defmodule SalixWeb.Dashboard.Layouts do
         <.nav_item label="Browser Run" icon="globe-alt" navigate="/dash/browser" active={@active_nav == :browser} />
         <.nav_item label="Composio" icon="bolt" navigate="/dash/composio" active={@active_nav == :composio} />
         <.nav_item label="Drive" icon="folder" navigate="/dash/drive" active={@active_nav == :drive} />
-        <.nav_item
-          label="Cloud VM"
-          icon="server"
-          navigate="/dash/cloud-vm"
-          active={@active_nav == :cloud_vm}
-        />
         <.nav_item label="Voice" icon="chat" navigate="/dash/voice" active={@active_nav == :voice} />
         <.nav_item label="Signal" icon="chat" navigate="/dash/signal" active={@active_nav == :signal} />
         <.nav_item label="LiveDashboard" icon="server" navigate="/dash/live-dashboard" active={@active_nav == :live_dashboard} />

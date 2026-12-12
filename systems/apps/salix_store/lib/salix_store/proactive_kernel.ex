@@ -1018,7 +1018,8 @@ defmodule SalixStore.ProactiveKernel do
   # 7. Desktop T/R anchors: strict grammar, stable root identity, evidence edges
   # ---------------------------------------------------------------------------
 
-  @anchor_types ~w(slack github github_run linear notion drive)
+  @anchor_types ~w(slack github github_run linear notion drive feishu lark gmail outlook)
+  @lark_host ~r/\A([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)\.(feishu\.cn|larksuite\.com)\z/
   @document_anchor_types ~w(notion drive)
   @ticket_anchor_types ~w(github linear)
   @max_evidence_edges 4
@@ -1036,6 +1037,10 @@ defmodule SalixStore.ProactiveKernel do
   @drive_id ~r/^[A-Za-z0-9_-]{20,128}$/
 
   @anchor_keys %{
+    "gmail" => ~r/\Agmail:([A-Za-z0-9_-]{8,128})\z/,
+    "outlook" => ~r/\Aoutlook:(?=.{8,256}\z)([A-Za-z0-9_+-]+={0,2})\z/,
+    "feishu" => ~r/\Afeishu:((?:oc|omt|om)_[A-Za-z0-9_-]{1,128})\z/,
+    "lark" => ~r/\Alark:((?:oc|omt|om)_[A-Za-z0-9_-]{1,128})\z/,
     "slack" =>
       ~r<^slack:([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)/(C[A-Z0-9]{6,})/(\d{1,12}\.\d{6})$>,
     "github" =>
@@ -1047,7 +1052,7 @@ defmodule SalixStore.ProactiveKernel do
     "drive" => ~r<^drive:([A-Za-z0-9_-]{20,128})$>
   }
 
-  @doc "The six strong desktop anchor types (`REQ-TR-01`)."
+  @doc "The strong desktop anchor types (`REQ-TR-01`)."
   def anchor_types, do: @anchor_types
 
   @doc """
@@ -1072,7 +1077,7 @@ defmodule SalixStore.ProactiveKernel do
     with {:ok, %URI{scheme: "https", userinfo: nil, host: host, path: path} = uri}
          when is_binary(host) and is_binary(path) <- URI.new(url),
          true <- uri.port in [nil, 443] and not String.contains?(url, ["\\", " "]) do
-      parse_anchor(String.downcase(host), path, uri.query)
+      parse_anchor(String.downcase(host), path, uri)
     else
       _ -> {:error, :invalid_anchor}
     end
@@ -1080,9 +1085,32 @@ defmodule SalixStore.ProactiveKernel do
 
   def anchor(_url), do: {:error, :invalid_anchor}
 
-  defp parse_anchor(host, path, query) do
+  @gmail_fragment ~r{\A(?:inbox|all|sent|starred|snoozed|drafts|imp|label/([^/]+))/([^/]+)\z}
+  defp parse_anchor("mail.google.com", path, uri) do
+    with true <- Regex.match?(~r{\A/mail/u/[0-9]+/\z}, path),
+         [_, label, id] <- Regex.run(@gmail_fragment, uri.fragment || ""),
+         name = URI.decode(label),
+         true <-
+           String.valid?(name) and name != "." and
+             not Regex.match?(~r"[\\/\p{Cc}]|\.\.|%[0-9a-f]{2}"iu, name) do
+      anchor_from_key("gmail", "gmail:" <> id)
+    else
+      _ -> {:error, :invalid_anchor}
+    end
+  end
+
+  defp parse_anchor(host, path, _uri)
+       when host in ~w(outlook.office.com outlook.office365.com outlook.live.com) do
+    case Regex.run(~r{\A/mail/(?:[A-Za-z0-9_-]+/)*id/([^/]+)\z}, path) do
+      [_, id] -> anchor_from_key("outlook", "outlook:" <> URI.decode(id))
+      _ -> {:error, :invalid_anchor}
+    end
+  end
+
+  defp parse_anchor(host, path, %URI{query: query}) do
     cond do
       match = Regex.run(@slack_host, host) -> slack_anchor(Enum.at(match, 1), path, query)
+      match = Regex.run(@lark_host, host) -> lark_anchor(match, path, query)
       host == "github.com" -> github_anchor(String.split(path, "/"))
       host == "linear.app" -> linear_anchor(String.split(path, "/"))
       host in ["notion.so", "www.notion.so"] -> notion_anchor(path)
@@ -1090,6 +1118,25 @@ defmodule SalixStore.ProactiveKernel do
       host == "drive.google.com" -> drive_anchor(:drive, String.split(path, "/"))
       true -> {:error, :invalid_anchor}
     end
+  end
+
+  # A copied message link contains a share token, not a live IM object ID.
+  defp lark_anchor([_, subdomain, domain], path, query) do
+    type = if domain == "feishu.cn", do: "feishu", else: "lark"
+
+    id =
+      case {subdomain, path, query} do
+        {"applink", "/client/chat/open", "openChatId=oc_" <> rest} -> "oc_" <> rest
+        {"applink", "/client/message/open", "id=om_" <> rest} -> "om_" <> rest
+        {"applink", _, _} -> nil
+        {_, "/messenger/chat/oc_" <> rest, nil} -> "oc_" <> rest
+        {_, "/messenger/thread/omt_" <> rest, nil} -> "omt_" <> rest
+        {_, "/messenger/message/om_" <> rest, nil} -> "om_" <> rest
+        {_, "/messenger/" <> id, nil} -> id
+        _ -> nil
+      end
+
+    anchor_from_key(type, "#{type}:#{id}")
   end
 
   defp slack_anchor(workspace_host, path, query) do
@@ -1237,6 +1284,9 @@ defmodule SalixStore.ProactiveKernel do
 
   def anchor_from_key(_type, _key), do: {:error, :invalid_anchor}
 
+  defp anchor_parts(type, [id]) when type in ~w(gmail outlook), do: %{"mail_id" => id}
+  defp anchor_parts(type, [id]) when type in ~w(feishu lark), do: %{"im_id" => id}
+
   defp anchor_parts("slack", [host, channel, ts]),
     do: %{"workspace_host" => host, "channel" => channel, "thread_ts" => ts, "message_ts" => ts}
 
@@ -1275,10 +1325,11 @@ defmodule SalixStore.ProactiveKernel do
   The depth-1 evidence edges a root names: `urls` are the links its own
   messages carry, in message order. At most four distinct strong anchors
   other than the root, in order of first mention. Each edge is `document` (Notion, Drive), `ticket` (GitHub issue or
-  pull request, Linear), `run` (GitHub Actions) or `thread` (another Slack
-  thread). Edges are never followed further and never join two roots.
+  pull request, Linear), `run` (GitHub Actions) or `thread` (Slack, Feishu, or Lark).
+  Edges are never followed further and never join two roots.
   """
-  def evidence_edges(root_key, urls) when is_binary(root_key) and is_list(urls) do
+  def evidence_edges(root_key, urls, companions \\ [])
+      when is_binary(root_key) and is_list(urls) do
     urls
     |> Enum.flat_map(fn url ->
       case anchor(url) do
@@ -1286,6 +1337,7 @@ defmodule SalixStore.ProactiveKernel do
         _ -> []
       end
     end)
+    |> Enum.concat(companions)
     |> Enum.uniq_by(& &1["key"])
     |> Enum.take(@max_evidence_edges)
     |> Enum.map(&Map.put(&1, "kind", edge_kind(&1["type"])))
@@ -1294,7 +1346,7 @@ defmodule SalixStore.ProactiveKernel do
   defp edge_kind(type) when type in @document_anchor_types, do: "document"
   defp edge_kind(type) when type in @ticket_anchor_types, do: "ticket"
   defp edge_kind("github_run"), do: "run"
-  defp edge_kind("slack"), do: "thread"
+  defp edge_kind(type) when type in ~w(slack feishu lark gmail outlook), do: "thread"
 
   @doc """
   Whether a ticket edge joins the root's context: only when the root names the

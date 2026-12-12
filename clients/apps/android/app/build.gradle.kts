@@ -1,6 +1,44 @@
 import java.util.Properties
 import java.security.KeyStore
 import java.security.PrivateKey
+import javax.inject.Inject
+import org.gradle.api.DefaultTask
+import org.gradle.api.file.DirectoryProperty
+import org.gradle.api.file.RegularFileProperty
+import org.gradle.api.tasks.CacheableTask
+import org.gradle.api.tasks.InputFile
+import org.gradle.api.tasks.OutputDirectory
+import org.gradle.api.tasks.PathSensitive
+import org.gradle.api.tasks.PathSensitivity
+import org.gradle.api.tasks.TaskAction
+import org.gradle.process.ExecOperations
+
+@CacheableTask
+abstract class GenerateFixtureImagesTask : DefaultTask() {
+    @get:InputFile
+    @get:PathSensitive(PathSensitivity.NONE)
+    abstract val scriptFile: RegularFileProperty
+
+    @get:OutputDirectory
+    abstract val outputDir: DirectoryProperty
+
+    @get:Inject
+    abstract val execOperations: ExecOperations
+
+    @TaskAction
+    fun generate() {
+        val drawableDir = outputDir.dir("drawable-nodpi").get().asFile
+        drawableDir.mkdirs()
+        execOperations.exec {
+            commandLine(
+                "python3",
+                scriptFile.get().asFile.absolutePath,
+                "--output",
+                drawableDir.absolutePath,
+            )
+        }
+    }
+}
 
 plugins {
     alias(libs.plugins.android.application)
@@ -186,9 +224,7 @@ android {
         // initWith copies build settings, not source sets. Reuse release's no-op factories.
         getByName("internal").setRoot("src/release")
         getByName("debug").kotlin.directories.add("src/fixtures/java")
-        getByName("debug").res.directories.add("src/fixtures/res")
         getByName("benchmark").kotlin.directories.add("src/fixtures/java")
-        getByName("benchmark").res.directories.add("src/fixtures/res")
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
@@ -224,6 +260,15 @@ androidComponents.beforeVariants(androidComponents.selector().withBuildType("ben
 }
 androidComponents.beforeVariants(androidComponents.selector().withBuildType("internal")) {
     if (it.productFlavors.none { flavor -> flavor.second == "staging" }) it.enable = false
+}
+androidComponents.onVariants { variant ->
+    if (variant.buildType == "debug" || variant.buildType == "benchmark") {
+        val taskName = "generate${variant.name.replaceFirstChar { it.uppercase() }}FixtureImages"
+        val taskProvider = tasks.register<GenerateFixtureImagesTask>(taskName) {
+            scriptFile.set(rootProject.layout.projectDirectory.file("scripts/generate-fixture-images.py"))
+        }
+        variant.sources.res?.addGeneratedSourceDirectory(taskProvider, GenerateFixtureImagesTask::outputDir)
+    }
 }
 androidComponents.onVariants(androidComponents.selector().withBuildType("release")) { variant ->
     if (variant.productFlavors.any { it.second == "prod" } && playBuildCode.isPresent) {

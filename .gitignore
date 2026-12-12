@@ -12,7 +12,6 @@
 **/.native-cache/
 **/out/
 **/.vite/
-**/storybook-static/
 **/release/
 !systems/apps/comma/priv/release/
 !systems/apps/comma/priv/release/migration-manifest-v2.json

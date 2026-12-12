@@ -123,16 +123,33 @@ defmodule SalixSignal.CallMedia.TLSRelayTest do
         ice_opts: [ip_filter: fn ip -> tuple_size(ip) == 4 end]
       })
 
-    assert_receive :allocated
-    assert_receive {:signal_call_media, ^connection, {:local_candidate, candidate}}
+    SystemsRuntime.Proc.receive do
+      :allocated -> :ok
+    end
+
+    candidate =
+      SystemsRuntime.Proc.receive do
+        {:signal_call_media, ^connection, {:local_candidate, candidate}} -> candidate
+      end
+
     assert candidate =~ "192.0.2.42 45000 typ relay"
     assert {:error, :timeout} = :gen_udp.recv(udp, 0, 200)
-    assert_receive :refreshed
+
+    SystemsRuntime.Proc.receive do
+      :refreshed -> :ok
+    end
+
     refute_receive {:signal_call_media, ^connection, {:local_candidate, _}}, 200
     relay = :sys.get_state(connection).tls_relay
     monitor = monitor_relay(relay)
     GenServer.stop(connection)
-    assert_receive {:DOWN, ^monitor, :process, ^relay, :normal}
+
+    reason =
+      SystemsRuntime.Proc.receive do
+        {:DOWN, ^monitor, :process, ^relay, reason} -> reason
+      end
+
+    assert reason == :normal
     SystemsRuntime.Task.await(server, :infinity)
   end
 

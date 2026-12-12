@@ -32,7 +32,7 @@ pub let MEETING_ENDING_GRACE_MS : Int64 = 5000L
 
 ///|
 /// How a meeting was detected.
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum MeetingAppKind {
   Native
   Browser
@@ -41,7 +41,7 @@ pub enum MeetingAppKind {
 
 ///|
 /// Catalog entry for a recognized meeting application or web-call browser.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct MeetingAppDescriptor {
   pub id : String
   pub name : String
@@ -161,7 +161,7 @@ pub let BROWSER_MEETING_BATCH_MAX : Int = 4
 /// - `joined`: trusted per-tab, per-navigation joined-call signal (`Some(true)` = confirmed joined even when muted or
 ///   in a background tab, `Some(false)` = lobby / post-call / not joined, `None` = no trusted per-tab joined signal
 ///   available). `auto`/`ask` NEVER upgrades machine-wide WebView mic processes to per-tab `joined` authorization.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct BrowserMeetingPage {
   pub id : String
   pub tab_id : Int
@@ -294,7 +294,7 @@ pub fn BrowserMeetingProbe::sample(
 
 ///|
 /// One OS process reported by `comma_meeting_audio_processes`.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct ActiveAudioProcess {
   pub pid : Int
   pub identifier : String
@@ -356,7 +356,7 @@ pub fn parse_audio_processes(lines : Array[String]) -> Array[ActiveAudioProcess]
 
 ///|
 /// One tracked meeting in OS presence (`status`: `"active"` while holding the mic, `"ending"` during inactive grace).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct DetectedMeeting {
   pub key : String
   pub app_id : String
@@ -498,7 +498,7 @@ pub fn MeetingPresenceTracker::observe(
 /// - `StartAuto` (`"auto"`): start recording automatically when a meeting is detected;
 /// - `StartAsk` (`"reminder"`, any other): prompt the user to start or dismiss once per meeting (AppSettingsRoute's
 ///   Start recording offers Reminder and Auto only).
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum MeetingStartMode {
   StartAuto
   StartAsk
@@ -514,7 +514,7 @@ pub fn meeting_start_mode(pref : String) -> MeetingStartMode {
 
 ///|
 /// Policy decisions emitted by `MeetingPresencePolicy::step`.
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum PresenceDecision {
   // Show confirmation prompt for `(meeting_key, app_name)` (`ask` / `reminder` mode).
   Offer(String, String)

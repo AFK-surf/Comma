@@ -328,7 +328,7 @@ fn lerp(a : Double, b : Double, k : Double) -> Double {
 }
 
 // (what the recorder shows, by MeetingRecorder.tsx's phase)
-#derive(Eq, Debug)
+#derive(Eq)
 enum RecShows {
   RecDetected(String, String)
   RecLive(Bool, Bool)

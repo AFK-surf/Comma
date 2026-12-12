@@ -2609,7 +2609,7 @@ defmodule SalixWeb.StationTasks do
   # other work for the VM is. Which device that is, the Group's Workload says;
   # a Group whose VM was never made has none, and the Cloud VM's station with
   # a Task to take asks for the VM to be made, as its Worker running a command
-  # there would (`SalixWeb.ComputeProviders.Cloudflare.ensure_provisioning/1`).
+  # there would (`SalixWeb.GroupStationLifecycle.ensure_provisioning/1`).
   # The VM's station then says hello and is given the Task. A wake already on
   # its way is the same wake; one that cannot be made is said once, and asked
   # again only when the station is next given something. A station of any
@@ -2675,7 +2675,7 @@ defmodule SalixWeb.StationTasks do
          {:ok, [%{agent_id: agent_id} | _]} <- StationTaskSessions.of_task(group, conversation),
          {:ok, %{"group_id" => ^group} = agent} <- SalixAgent.Control.get_record(agent_id),
          true <- SalixAgent.CloudVM.allowed?(agent) || {:error, :cloud_vm_disabled},
-         {:ok, _record} <- SalixWeb.ComputeProviders.Cloudflare.ensure_provisioning(agent) do
+         {:ok, _record} <- SalixWeb.GroupStationLifecycle.ensure_provisioning(agent) do
       :ok
     else
       {:ok, _} -> {:error, :no_station_worker}
@@ -6703,7 +6703,7 @@ defmodule SalixWeb.StationTasks do
   # A station that posts or takes a Task Message is at work: the Group's Cloud
   # VM, when the station is its, counts it toward its idle clock.
   defp station_activity(group, device),
-    do: SalixWeb.ComputeProviders.Cloudflare.mark_station_activity(group, device)
+    do: SalixWeb.GroupStationLifecycle.mark_station_activity(group, device)
 
   @doc false
   def conversations_module, do: conversations()

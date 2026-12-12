@@ -26,6 +26,19 @@ defmodule SalixAgent.ModelChoiceTest do
     refute Map.has_key?(value, "profile_id")
   end
 
+  test "a stored Claude choice keeps its model after losing its inferred effort", %{
+    tenant: tenant
+  } do
+    for model <- ["claude-haiku-4-5", "claude-sonnet-4-5"] do
+      choice = %{"kind" => "catalog", "model" => model, "reasoning_effort" => "low"}
+
+      assert {:error, :invalid_model_configuration} = ModelChoice.choose(choice, tenant)
+      assert {:ok, llm} = ModelChoice.resolve_llm(choice, tenant)
+      assert llm["catalog_model"] == model
+      assert llm["reasoning_effort"] == nil
+    end
+  end
+
   test "pinning an API-key Profile is choosing to pay for it", %{tenant: tenant} do
     profile = openrouter_key(tenant)
 

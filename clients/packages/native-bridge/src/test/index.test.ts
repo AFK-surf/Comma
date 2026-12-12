@@ -39,8 +39,6 @@ import {
   peersConnectContract,
   proactiveDraftPreviewSchema,
   proactivityListDraftsCapability,
-  recommendationMediaLoadInputSchema,
-  recommendationMediaLoadResultSchema,
   surfacesStateContract,
   shellOpenExternalInputSchema,
   synchronicityReadInputSchema,
@@ -327,37 +325,6 @@ describe("saved-download native boundary", () => {
       filesSaveDownloadInputSchema.safeParse({
         content: new Uint8Array([1]),
         fileName: `${exactName}b`,
-      }).success
-    ).toBe(false);
-  });
-});
-
-describe("recommendation media capability leaf", () => {
-  it("admits only credential-free HTTPS and bounded PNG output", () => {
-    expect(
-      recommendationMediaLoadInputSchema.parse({
-        url: "https://media.example/release.png",
-      })
-    ).toEqual({ url: "https://media.example/release.png" });
-    expect(
-      recommendationMediaLoadInputSchema.safeParse({
-        url: "http://media.example/release.png",
-      }).success
-    ).toBe(false);
-    expect(
-      recommendationMediaLoadInputSchema.safeParse({
-        url: "https://user:secret@media.example/release.png",
-      }).success
-    ).toBe(false);
-
-    const pngImage = new Uint8Array([137, 80, 78, 71]);
-    expect(
-      recommendationMediaLoadResultSchema.parse({ pngImage, status: "ready" })
-    ).toEqual({ pngImage, status: "ready" });
-    expect(
-      recommendationMediaLoadResultSchema.safeParse({
-        pngImage: new Uint8Array(1024 * 1024 + 1),
-        status: "ready",
       }).success
     ).toBe(false);
   });
@@ -672,6 +639,7 @@ describe("native bridge contracts", () => {
   it("publishes event leaves as first-class generated manifest entries", () => {
     expect(nativeEventRegistry.map((event) => event.id)).toEqual([
       "applicationMenu.command",
+      "pointToAsk.changed",
       "sitePermissionMenu.changed",
       "appPreferences.state.changed",
       "connectorRuntime.state.changed",
@@ -706,6 +674,12 @@ describe("native bridge contracts", () => {
         id: "applicationMenu.command",
         permission: "application-menu.control",
         target: { role: "main-window", type: "role" },
+      },
+      {
+        channel: "comma:point-to-ask:changed",
+        id: "pointToAsk.changed",
+        permission: "point-to-ask.control",
+        target: { type: "window", windowId: "point-to-ask" },
       },
       {
         channel: "comma:site-permission-menu:changed",

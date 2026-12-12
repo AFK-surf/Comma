@@ -232,8 +232,7 @@ defmodule SalixStore.ConfigJson do
         # platform-managed VM; BFT organizations do not inherit it by default.
         {:comma_core, :salix_vm, vm_config(json)},
         {:salix_web, :platform_vm, vm_config(json)},
-        {:salix_web, :cloud_vm_archive_r2, cloud_vm_archive_r2(json)},
-        {:salix_env, :cloudflare_vm_gateway, cloudflare_vm_gateway(json)}
+        {:salix_web, :cloud_vm_archive_r2, cloud_vm_archive_r2(json)}
       ]
 
     base
@@ -908,28 +907,6 @@ defmodule SalixStore.ConfigJson do
 
       _ ->
         nil
-    end
-  end
-
-  defp cloudflare_vm_gateway(json) do
-    section = json_get(json, ~w(vm providers cloudflare))
-
-    cond do
-      not is_map(section) ->
-        nil
-
-      true ->
-        base_url =
-          str(%{"section" => section}, ~w(section gateway_base_url)) ||
-            str(%{"section" => section}, ~w(section base_url))
-
-        secret =
-          str(%{"section" => section}, ~w(section gateway_secret)) ||
-            str(%{"section" => section}, ~w(section secret))
-
-        if is_binary(base_url) and is_binary(secret) do
-          [base_url: base_url, secret: secret]
-        end
     end
   end
 

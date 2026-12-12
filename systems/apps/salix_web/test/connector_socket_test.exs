@@ -274,7 +274,7 @@ defmodule SalixWeb.ConnectorSocketTest do
         "group_id" => group,
         "device_id" => device,
         "env_id" => run,
-        "connector_id" => SalixWeb.ComputeProviders.Cloudflare.cloudvm_connector_id(group),
+        "connector_id" => SalixStore.RuntimeIds.cloud_vm_connector_id(group),
         "provider" => "cloudflare",
         "provider_resource_name" => "managed-binding-test"
       })
@@ -1681,12 +1681,62 @@ defmodule SalixWeb.ConnectorSocketTest do
              match?({:ok, _id}, visible_environment_id(agent_id, "cloud-vm"))
            end)
 
+    registration_id =
+      "host-" <> Integer.to_string(SystemsRuntime.Proc.unique_integer([:positive]))
+
+    {:ok, registration} =
+      SalixStore.AgentVMMFixtures.registration(%{
+        id: registration_id,
+        tenant_id: tenant_id(),
+        group_id: group_id,
+        device_id: "host-device-#{registration_id}",
+        credential: String.duplicate("h", 32)
+      })
+
+    {:ok, pool} =
+      GroupCompute.create_pool(%{
+        id: "host-pool-" <> registration_id,
+        tenant_id: tenant_id(),
+        name: "Host",
+        region: "local",
+        provider_policy: %{"providers" => ["agent_vmm"]},
+        capabilities: ["runtime_exec"]
+      })
+
+    {:ok, environment} =
+      GroupCompute.create_environment(%{
+        id: "host-project-" <> registration_id,
+        tenant_id: tenant_id(),
+        owner_type: "project",
+        owner_id: "project-" <> registration_id,
+        pool_id: pool.id
+      })
+
+    {:ok, _binding} =
+      GroupCompute.create_provider_binding(%{
+        id: "host-binding-" <> registration_id,
+        pool_id: pool.id,
+        environment_id: environment.id,
+        provider: "agent_vmm",
+        provider_ref: registration_id
+      })
+
+    Ecto.Changeset.change(registration, status: "ready", desired_enabled: true)
+    |> SalixStore.Repo.update!()
+
+    assert {:ok, :ok} =
+             SalixStore.AgentVMM.observe_registration(registration_id, "gateway-test", %{
+               "connectionEpoch" => "7",
+               "inventoryWatermark" => 0,
+               "inventory" => []
+             })
+
     assert {:ok, _record, :created} =
              GroupCompute.ensure_group_workload(%{
                "tenant_id" => tenant_id(),
                "group_id" => group_id,
-               "provider" => "cloudflare",
-               "provider_resource_id" => "sandbox-stream-op",
+               "provider" => "agent_vmm",
+               "provider_resource_id" => registration_id,
                "provider_resource_name" =>
                  SalixStore.RuntimeIds.cloud_vm_provider_resource_name(group_id),
                "env_id" => connector_run_id,
@@ -3986,7 +4036,7 @@ defmodule SalixWeb.ConnectorSocketTest do
     end)
 
     assert {:ok, %{"active_operation_count" => 0, "active_operations" => %{}}} =
-             SalixWeb.ComputeProviders.Cloudflare.get_record(group_id)
+             SalixWeb.GroupStationLifecycle.get_record(group_id)
   end
 
   test "two near-deadline artifact streams still finalize, ACK, and replay over the real WebSocket",

@@ -464,7 +464,7 @@ defmodule SalixIM.GroupTriageSlackTest do
            }
   end
 
-  test "an AI colleague's wake-up names an app's message as one, and a session's state only inside",
+  test "an AI colleague's wake-up names an app's message as one, allows internal senders in mixed channels, and blocks bot-only or guest batches",
        %{connect: connect} do
     owner = SystemsRuntime.fetch_env!(:salix_im, :lark_triage_test_owner)
 
@@ -473,6 +473,10 @@ defmodule SalixIM.GroupTriageSlackTest do
       {:ok, :queued}
     end
 
+    # 1. App alert (`B0GH`) followed by an internal colleague (`U0LIN`) in a
+    # mixed/ext-shared channel wakes and preserves the `[bot/app]` tag (even
+    # on legacy rows without `sender_type`).
+    shared()
     alert = ts(0)
     question = ts(1)
 
@@ -523,18 +527,80 @@ defmodule SalixIM.GroupTriageSlackTest do
     refute content =~ "(U0LIN) [bot/app]"
     assert content =~ "(state: waiting_for_person; waiting on login)"
     refute content =~ "outside the organization"
-
     assert_received {:evaluated, _inside, _identity}
 
-    # Shared with another organization: silenced before evaluation with zero
-    # evaluator calls and zero Router handoffs.
-    shared()
+    # 2. Bot-only batch (`[B0GH]`, no human sender) fails closed as
+    # `audience_unknown` with zero evaluator calls and zero Router handoffs.
     Repo.query!("DELETE FROM slack_group_triage_batches")
-    later = ts(2)
-    :ok = GroupTriage.Slack.observe_slack(connect, event(later, %{"text" => "any update?"}))
+    bot_only_ts = ts(2)
+    :ok = GroupTriage.Slack.observe_slack(connect, event(bot_only_ts, app))
+
+    assert [{bot_only_id, "applied"}] =
+             run(
+               voice_port: OperatorVoice,
+               router_handoff: handoff,
+               station_tasks: fn _group -> [] end
+             )
+
+    assert [["applied", "silence", "audience_unknown", nil]] ==
+             Repo.query!(
+               "SELECT state, decision_kind, reason_code, error_code FROM slack_group_triage_batches WHERE id = $1",
+               [bot_only_id]
+             ).rows
+
+    refute_received {:router_handoff, _, _}
+    refute_received {:evaluated, _, _}
+
+    # 3. Mixed batch (`[U0LIN, U0GUEST]`) containing a guest sender is silenced
+    # as `external_chat` with zero evaluator calls and zero Router handoffs.
+    SlackApi.route("users.info", fn
+      %{"user" => "U0GUEST"} ->
+        {:ok, %{"id" => "U0GUEST", "team_id" => "T0INT", "is_ultra_restricted" => true}}
+
+      %{"user" => uid} ->
+        {:ok, %{"id" => uid, "team_id" => "T0INT"}}
+    end)
+
+    Repo.query!("DELETE FROM slack_group_triage_batches")
+    mix_internal = ts(3)
+    mix_guest = ts(4)
+
+    :ok = GroupTriage.Slack.observe_slack(connect, event(mix_internal, %{"text" => "checking"}))
+
+    :ok =
+      GroupTriage.Slack.observe_slack(
+        connect,
+        event(mix_guest, %{"user" => "U0GUEST", "text" => "any update?"})
+      )
+
+    assert [{mix_id, "applied"}] =
+             run(
+               voice_port: OperatorVoice,
+               router_handoff: handoff,
+               station_tasks: fn _group -> [] end
+             )
+
+    assert [["applied", "silence", "external_chat", nil]] ==
+             Repo.query!(
+               "SELECT state, decision_kind, reason_code, error_code FROM slack_group_triage_batches WHERE id = $1",
+               [mix_id]
+             ).rows
+
+    refute_received {:router_handoff, _, _}
+    refute_received {:evaluated, _, _}
+
+    # 4. Standalone guest sender (`[U0GUEST]`) is silenced as `external_chat`.
+    Repo.query!("DELETE FROM slack_group_triage_batches")
+    later = ts(5)
+
+    :ok =
+      GroupTriage.Slack.observe_slack(
+        connect,
+        event(later, %{"user" => "U0GUEST", "text" => "any update?"})
+      )
 
     SlackApi.route("conversations.history", fn _ ->
-      {:ok, [listed(later, %{"text" => "any update?"})]}
+      {:ok, [listed(later, %{"user" => "U0GUEST", "text" => "any update?"})]}
     end)
 
     waiting = %{waiting | thread: "T0RD/#{@channel}/#{later}"}
@@ -557,24 +623,24 @@ defmodule SalixIM.GroupTriageSlackTest do
     assert SlackApi.calls("chat.postMessage") == []
   end
 
-  # Evaluates like `Evaluator`, then the channel is shared with another
-  # organization before the hand-off reads its audience again.
-  defmodule WakeThenShareEvaluator do
+  # Evaluates like `Evaluator`, then demotes the sender to a guest before the
+  # hand-off reads sender audience again.
+  defmodule WakeThenDemoteEvaluator do
     @moduledoc false
     alias SalixIM.GroupTriageSlackTest.{Evaluator, SlackApi}
 
     def evaluate(request, identity) do
       answer = Evaluator.evaluate(request, identity)
 
-      SlackApi.route("conversations.info", fn _ ->
-        {:ok, %{"is_shared" => true, "is_ext_shared" => true, "is_org_shared" => false}}
+      SlackApi.route("users.info", fn _ ->
+        {:ok, %{"id" => "U0LIN", "team_id" => "T0INT", "is_restricted" => true}}
       end)
 
       answer
     end
   end
 
-  test "a channel shared while a wake-up is weighed settles stale/audience_changed with zero Router handoff",
+  test "a sender demoted to guest while a wake-up is weighed settles stale/audience_changed with zero Router handoff",
        %{connect: connect} do
     owner = SystemsRuntime.fetch_env!(:salix_im, :lark_triage_test_owner)
 
@@ -601,17 +667,17 @@ defmodule SalixIM.GroupTriageSlackTest do
 
     assert [{id, "stale"}] =
              run(
-               evaluator: WakeThenShareEvaluator,
+               evaluator: WakeThenDemoteEvaluator,
                voice_port: OperatorVoice,
                router_handoff: handoff,
                station_tasks: fn _group -> [waiting] end
              )
 
-    # Weighed as a chat without outside members.
+    # Weighed as a chat with an internal sender.
     assert_received {:evaluated, request, _identity}
     assert %{"team_context" => %{}, "stillfail_session" => %{}} = request
 
-    # Re-check before hand-off saw the external share and stopped before Router.
+    # Re-check before hand-off saw the demoted guest sender and stopped before Router.
     assert [["stale", "delegate", "audience_changed", nil]] ==
              Repo.query!(
                "SELECT state, decision_kind, reason_code, error_code FROM slack_group_triage_batches WHERE id = $1",
@@ -707,6 +773,37 @@ defmodule SalixIM.GroupTriageSlackTest do
     assert SlackApi.calls() == []
     refute_received {:evaluated, _request, _identity}
     assert [["", _ids, "failed", nil, "effect_unknown"]] = batches()
+  end
+
+  test "after a node stops mid-batch, another node takes the claim over once its lease ends",
+       %{connect: connect} do
+    SlackApi.route("conversations.history", fn _ -> {:ok, []} end)
+    decide(%{"kind" => "silence", "reason_code" => "no_useful_addition"})
+    now = DateTime.add(SystemsClock.utc_now(), 60, :second)
+
+    # node-a claims the batch and stops before any write.
+    :ok = GroupTriage.Slack.observe_slack(connect, event(ts(0)))
+    assert {:ok, [stopped]} = Store.claim_due_batches("node-a", 4, now: now)
+
+    # Inside the lease, no node takes it.
+    assert [] = run(holder: "node-b", now: DateTime.add(now, 119, :second))
+    refute_received {:evaluated, _request, _identity}
+
+    # Past the lease, node-b takes it over and settles it once.
+    after_lease = DateTime.add(now, 121, :second)
+    assert [{id, "applied"}] = run(holder: "node-b", now: after_lease)
+    assert id == stopped.id
+    assert_received {:evaluated, _request, _identity}
+    refute_received {:evaluated, _request, _identity}
+    assert [["", _ids, "applied", "no_useful_addition", nil]] = batches()
+
+    # node-a comes back: its claim no longer settles the batch.
+    assert {:error, :lease_lost} =
+             Store.complete_batch(stopped.id, "node-a", %{state: "failed"}, now: after_lease)
+
+    assert [] = run(holder: "node-b", now: DateTime.add(after_lease, 300, :second))
+    refute_received {:evaluated, _request, _identity}
+    assert [["", _ids, "applied", "no_useful_addition", nil]] = batches()
   end
 
   test "a delegation investigates in private; its draft is sent once, after a live reread", %{

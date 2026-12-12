@@ -231,7 +231,7 @@ pub enum DriveRead {
   ReadFailed(String)
 }
 
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum DriveWriteState {
   Writing
   Written(String)
@@ -383,11 +383,18 @@ struct LiveState {
   // Quick Chat sends and live dictation tickets (`quick_chat.pion`).
   qc_sends : Map[String, QuickChatSendStatus]
   qc_send_files : Map[String, Array[QuickChatSendFile]]
+  qc_point_bindings : Map[String, PointAskBinding]
   qc_tickets : Map[String, QuickChatTicketStatus]
   mut ver_qc : Int
   // The Router's messages to notify of, each read's together (`ChatAppended`), oldest first, until taken
   // (`Core::take_chat_notices`; the newest 50 reads' should nobody take them, index.ts `RING`).
   mut chat_notices : Array[Array[ChatNotice]]
+  // The local files each committed user message carried, every one kept until taken (`Core::take_committed_local_files`,
+  // each sync), and the refs already noted, the newest 1000 (conversationChannel.ts `committedLocalFileRefs`,
+  // `PRESENTATION_INDEX_LIMIT`), so a read again tells none twice.
+  mut committed_local_files : Array[Array[String]]
+  committed_local_refs : Map[String, Bool]
+  mut committed_local_order : Array[String]
   // The messages waiting on their files (queued_send.pion).
   mut held : Array[HeldSend]
   // A send's required attachments (client_request_id -> [HeldAttachment]) until all upload and are composed into its body.
@@ -542,9 +549,13 @@ fn new_live_state() -> LiveState {
     dictation_queue: [],
     qc_sends: Map::new(),
     qc_send_files: Map::new(),
+    qc_point_bindings: Map::new(),
     qc_tickets: Map::new(),
     ver_qc: 0,
     chat_notices: [],
+    committed_local_files: [],
+    committed_local_refs: Map::new(),
+    committed_local_order: [],
     held: [],
     held_files: Map::new(),
     inflight_sends: Map::new(),
@@ -631,6 +642,7 @@ fn Core::forget_live(self : Core) -> Unit {
   l.dictation_queue.clear()
   l.qc_sends.clear()
   l.qc_send_files.clear()
+  l.qc_point_bindings.clear()
   l.qc_tickets.clear()
   l.chat_notices = []
   l.bump_all()

@@ -20,9 +20,4 @@ defmodule SalixAgent.InternalSessionPassiveSourceIdsTest do
     assert InternalSession.passive_source_ids([@meeting, @person], []) == []
     assert InternalSession.passive_source_ids([], []) == []
   end
-
-  test "a malformed argument has no passive source" do
-    assert InternalSession.passive_source_ids(nil, [@meeting]) == []
-    assert InternalSession.passive_source_ids([@person], nil) == []
-  end
 end

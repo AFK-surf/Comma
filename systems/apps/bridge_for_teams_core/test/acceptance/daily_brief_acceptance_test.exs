@@ -193,18 +193,7 @@ defmodule BridgeForTeams.DailyBriefAcceptanceTest do
       SystemsRuntime.delete_env(:bridge_for_teams_core, :acceptance_owner)
     end)
 
-    bandit =
-      start_supervised!(
-        {Bandit,
-         plug: Slack,
-         scheme: :http,
-         ip: {127, 0, 0, 1},
-         port: 0,
-         startup_log: false,
-         thousand_island_options: [num_acceptors: 2]}
-      )
-
-    {:ok, {_ip, port}} = ThousandIsland.listener_info(bandit)
+    port = SalixIM.TestSupport.BanditServer.start_plug!(Slack)
     base = "http://127.0.0.1:#{port}"
 
     SystemsRuntime.put_env(:salix_im, :slack_api_base_url, base <> "/api")
@@ -324,19 +313,7 @@ defmodule BridgeForTeams.DailyBriefAcceptanceTest do
     SystemsRuntime.put_env(:salix_store, :s3_backend, SalixStore.S3.Fake)
     SystemsRuntime.put_env(:salix_agent, :oauth_store_mod, OAuthStoreStub)
 
-    gh_bandit =
-      start_supervised!(
-        {Bandit,
-         plug: GitHubStub,
-         scheme: :http,
-         ip: {127, 0, 0, 1},
-         port: 0,
-         startup_log: false,
-         thousand_island_options: [num_acceptors: 2]},
-        id: :gh_stub
-      )
-
-    {:ok, {_ip, gh_port}} = ThousandIsland.listener_info(gh_bandit)
+    gh_port = SalixIM.TestSupport.BanditServer.start_plug!(GitHubStub)
 
     SystemsRuntime.put_env(:salix_store, :oauth_endpoint_overrides, %{
       "github" => %{"api_url" => "http://127.0.0.1:#{gh_port}"}

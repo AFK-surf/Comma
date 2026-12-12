@@ -8421,6 +8421,38 @@
         "postgres.constraint/ephemeral_proactive_drafts_artifact_check=present"
       ],
       "repair": "transaction_rollback_then_exact_retry"
+    },
+    {
+      "id": "comma-20261212160000",
+      "owner": "comma_core",
+      "store": "postgres",
+      "version": 20261212160000,
+      "phase": "expand",
+      "source": "systems/apps/comma_core/priv/repo/migrations/20261212160000_add_desktop_feature_flags.exs",
+      "checksum": "sha256:aa77288b095058d7821fc235a1bb042e2bd6b3dec22c614ec617c108bf117181",
+      "execution": {
+        "transactional": false,
+        "idempotent": true,
+        "timeoutSeconds": 60
+      },
+      "postconditions": [
+        "postgres.table/comma_desktop_feature_flags=present",
+        "postgres.constraint/comma_admin_audit_events.comma_admin_audit_action_valid=present"
+      ],
+      "repair": "rerun_step"
+    },
+    {
+      "id": "comma-20261212180000",
+      "owner": "comma_core",
+      "store": "postgres",
+      "version": 20261212180000,
+      "source": "systems/apps/comma_core/priv/repo/migrations/20261212180000_create_user_desktop_flags.exs",
+      "checksum": "sha256:a1600aa6800b6e61610c48ded5b424910eaae462fdf1f42a873cf65a223f890b",
+      "postconditions": [
+        "postgres.table/comma_user_desktop_flags=present",
+        "postgres.index/comma_user_desktop_flags_pkey=valid",
+        "postgres.constraint/comma_user_desktop_flags.comma_user_desktop_flags_user_id_fkey=present"
+      ]
     }
   ],
   "orderingConstraints": [

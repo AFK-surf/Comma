@@ -88,7 +88,6 @@ defmodule SalixWeb.Dashboard.Router do
       live("/composio", ComposioLive, :index)
       live("/browser", BrowserLive, :index)
       live("/drive", DriveLive, :index)
-      live("/cloud-vm", CloudVMLive, :index)
       live("/voice", VoiceLive, :index)
       live("/signal", SignalLive, :index)
       live("/signal/register", SignalRegisterLive, :index)

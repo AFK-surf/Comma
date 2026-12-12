@@ -1,6 +1,4 @@
 defmodule BridgeForTeamsWeb.DashboardAPIControllerTest do
-  require SystemsRuntime.Proc
-
   use BridgeForTeamsWeb.DashboardCase, async: false
 
   use SystemsClock.Test,
@@ -341,29 +339,6 @@ defmodule BridgeForTeamsWeb.DashboardAPIControllerTest do
   defp overview_query_count(conn, org),
     do: query_count(conn, ~p"/dashboard/api/v1/orgs/#{org.slug}/overview")
 
-  defp query_count(conn, path) do
-    test_pid = SystemsRuntime.Proc.self()
-    handler = "dashboard-query-count-#{SystemsRuntime.Proc.unique_integer([:positive])}"
-
-    :ok =
-      SystemsRuntime.Telemetry.attach(
-        handler,
-        [:bridge_for_teams, :repo, :query],
-        fn _event, _measurements, _metadata, _config ->
-          if SystemsRuntime.Proc.self() == test_pid,
-            do: SystemsRuntime.Proc.send(test_pid, :repo_query)
-        end,
-        nil
-      )
-
-    try do
-      conn |> get(path) |> json_response(200)
-      count_messages(:repo_query, 0)
-    after
-      SystemsRuntime.Telemetry.detach(handler)
-    end
-  end
-
   defp create_event(org, attrs) do
     %{
       org_id: org.id,
@@ -375,13 +350,5 @@ defmodule BridgeForTeamsWeb.DashboardAPIControllerTest do
     }
     |> Map.merge(attrs)
     |> Observability.create_event()
-  end
-
-  defp count_messages(message, count) do
-    SystemsRuntime.Proc.receive do
-      ^message -> count_messages(message, count + 1)
-    after
-      0 -> count
-    end
   end
 end

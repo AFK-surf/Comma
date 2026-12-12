@@ -332,4 +332,42 @@ describe("proactive-api wire validation (B1, S2, S3)", () => {
       if (!res.ok) expect(res.existingTask).toBeUndefined();
     }
   });
+
+  it("anchorTrigger preserves lane and rootKey from async lane R response", async () => {
+    const api = apiFor(() =>
+      Response.json(
+        {
+          ok: true,
+          skipped_reason: null,
+          root_key: "rk1:0123456789abcdef0123456789abcdef",
+          lane: "R",
+          claimed: false,
+          proposal: null,
+        },
+        { status: 200 }
+      )
+    );
+    const res = await api.anchorTrigger(
+      {
+        workspace_id: "ws-1",
+        anchor_type: "github",
+        anchor_key: "github:acme/api#7",
+        breakpoint_kind: "idle_pause",
+        device_id: "dev-1",
+        auth_epoch: 1,
+        client_ts: 1_797_000_000_000,
+      },
+      new AbortController().signal
+    );
+    expect(res).toEqual({
+      ok: true,
+      value: {
+        ok: true,
+        skippedReason: null,
+        lane: "R",
+        rootKey: "rk1:0123456789abcdef0123456789abcdef",
+        proposal: null,
+      },
+    });
+  });
 });

@@ -29,7 +29,8 @@ defmodule SalixAgent.SessionToolDispatch do
   end
 
   @doc false
-  def execute_with_async_window(calls, ctx) when is_list(calls) and is_map(ctx) do
+  def execute_with_async_window(calls, ctx, request_session \\ nil)
+      when is_list(calls) and is_map(ctx) do
     calls = Tools.prepare_for_dispatch(calls, ctx)
     {decisions, executable} = authorize(calls, ctx)
     archive_withheld(calls, decisions, ctx)
@@ -40,7 +41,11 @@ defmodule SalixAgent.SessionToolDispatch do
     SalixAgent.SendMessageDraftStream.publish_terminal_reply(executable, ctx)
 
     {executed, pending} =
-      Tools.execute_with_async_window(executable, Map.put(ctx, :calls_prepared, true))
+      Tools.execute_with_async_window(
+        executable,
+        Map.put(ctx, :calls_prepared, true),
+        request_session
+      )
 
     results =
       executed

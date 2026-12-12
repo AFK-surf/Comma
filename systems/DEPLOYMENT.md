@@ -420,30 +420,6 @@ The Salix subsystem alone does not serve Comma login or the Web client.
   A dead storage kernel stops the node by design (fail-stop).
 - **Logs and metrics**: Logger writes to stdout. Lease losses log as warnings.
   `fenced; terminating` lines are normal during steals and drains.
-- **Cloud VM ops**:
-  The three list endpoints below return `{data, next_cursor}`.
-  Set `limit` from 1 to 100 (default 50). Pass `next_cursor` as the next request's `cursor`.
-  Read until `next_cursor` is null before you draw a full-scope conclusion. An empty `data` page can have a next cursor.
-  - `GET /v1/admin/vm/worker-release` shows the desired Worker version that Salix controls.
-    `GET /v1/admin/vm/worker-release/outdated` lists Cloudflare VMs whose `current_worker_version_id` has not converged.
-  - `GET /v1/admin/vm/ops/stuck` lists Cloudflare VM records in `creating`, `reviving`, `archiving`, `waking`, or `failed`, with `ops_age_ms` and `last_error` when present.
-  - `GET /v1/admin/vm/ops/keepalive-leaks` lists Cloudflare records that still imply provider keepAlive but have no live Salix attachment.
-    Use it after teardown, idle archive rollout, and node drains. After archive, the expected state is an `archived` record that does not appear here.
-  - Worker and Gateway logs emit `sandbox_ensure`, `sandbox_status`, `sandbox_connect`, `sandbox_keepalive`, `sandbox_destroy`, `sandbox_checkpoint`, and `sandbox_restore`
-    with `worker_version_id`, `worker_version_tag`, `gateway_build_id`, and `connector_image_version`.
-  - A stopped Container logs `sandbox_stopped` with its exit code or the monitor's error, and whether Salix commanded it (`requested`).
-    The same record is `last_stop` in the Gateway's control observation.
-    Exit code 65 means a waking Container could not restore its archive and started no station.
-    The Gateway keeps the last uncommanded stop as `last_uncommanded_stop`. A later archive's destroy does not replace it.
-  - When Salix finds a ready VM's Container stopped, it copies that stop into the record's `container_loss.stop` and its log line:
-    exit code, monitor error, `started_at`, the Worker and image versions, and `seen_by`.
-    `seen_by: "sdk"` with `started_at: null` means the Durable Object that started the Container did not see it end.
-    `recorded: false` means the Gateway kept no stop for it.
-  - Salix CloudVM records store the Worker metadata under `provider_spec.cloudflare_worker`. Use it to tie one VM call to the Worker and connector image that served it.
-  - Cloudflare attachments use the shared Connector protocol. A disconnect ends that connection's pending requests and streams.
-    Interrupted non-idempotent calls return `vm_reconnecting`. Salix does not replay them.
-  - Connector archive and native checkpoint or restore failures go to VM `last_error` and Gateway operation logs.
-    The Connector archive is the durable recovery source. Native checkpoint or snapshot is an optional provider-local speedup.
 - **Background singletons**: recovery, GC, timers, and schedules are lease-gated. Check `ctl/singletons/*.json` to see holders.
 - **IM provider connects**: configure provider-specific connects per group.
   Inbound provider events enter the group router session through SalixIM.
@@ -483,30 +459,7 @@ See [`.github/CI.md`](../.github/CI.md).
 `.github/workflows/systems-docker.yml` copies each private input in `private/sources.lock.json` to `private/<name>` before the build.
 Builds without these inputs, including self-hosted builds, have no live ASR provider.
 
-## Cloudflare Group VM archives
+## Legacy Cloudflare VM archive erasure
 
-Cloudflare Group disks are temporary, disposable storage. Follow the [Cloud VM data policy](../docs/compute-devices.md#cloud-vm-data-policy).
-The Connector tries a full archive before an idle stop and an ordinary image replacement.
-Fault recovery can try a smaller checkpoint after sealing and quiet confirmation.
-The archive excludes generated caches and `.codex/tmp` under the managed legacy home and Connector home.
-It keeps Codex credentials, configuration, Session history, dependency installation trees, local changes, Git metadata, settings, credentials, the Salix managed runtime, and other ignored files.
-An Agent can use `env.dependency_installations` to declare repository packages or manually installed tools. A declaration does not exclude a directory.
-Restore keeps internal symbolic links. It rejects links and extraction paths that escape the workspace.
-After a restore from an older archive, supported omitted packages install in the background.
-The Agent can read progress, stop the installer, or install packages in the normal shell. An installation failure does not block VM commands.
-
-Recovery archives omit Agent workspaces, managed dependency packages, and workspace sweep archives.
-They keep native continuation and opaque auth and configuration files when available, as best-effort recovery material.
-A failed archive or restore permits exact owner-led destruction and rebuild. Do not repeat failures only to keep local files.
-Do not restore old pending execution after a destructive reset. Keep central Salix Sessions and unknown outcomes under their owners.
-Report interrupted work, lost local files, and any required authentication.
-See the [Gateway release procedure](cloudflare/salix-vm-gateway/RELEASE.md#container-image-release) for owner operations.
-
-New Cloudflare archives use direct Connector transfer to R2 with short-lived URLs that Salix signs.
-Set `cloud_vm_archives.r2` in the environment config with the endpoint, bucket, access key ID, and secret access key.
-Old Connector images export to Salix S3 until their image updates. Old Salix S3 generations stay readable until a later archive replaces them.
-Restore uses a complete Salix S3 copy of the same generation if R2 cannot serve it.
-
-CF Sandbox publishing is retired. Comma Deployment requests background stops without waiting for archives or provider cleanup.
-The [Gateway retirement contract](cloudflare/salix-vm-gateway/RELEASE.md) separates release completion from resource cleanup.
-Cloudflare Group disk loss has product-owner approval. Deployment-wide shutdown still needs the documented human approval.
+Legacy Cloudflare Container VMs are retired; Task execution runs on L4ES sandboxes or persistent Agent VMM Hosts.
+Keep `cloud_vm_archives.r2` configured only while personal tenant erasure (`Salix.Control.TenantErasure`) may still need to purge historical R2 archive objects.

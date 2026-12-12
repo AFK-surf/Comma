@@ -167,11 +167,14 @@ test "TrayMenuHost: open, blur debounce toggle, 60s open-refresh throttle, queue
   // Close & reopen after >= 60s triggers fresh open-refresh (RefreshBilling + Open("profiles") only!)
   debug_assert(!host.on_activate(ev, t0 + 18_500L, m, comma_app::tray_menu_extras_default, dispatch), "clicking tray while open hides panel")
   debug_assert(!host.open, "closed on toggle")
-  debug_assert(host.on_activate(ev, t0 + 80_000L, m, comma_app::tray_menu_extras_default, dispatch), "reopens after 60s")
+  let enabled = comma_app::TrayMenuExtras::{ ..comma_app::tray_menu_extras_default, point_to_ask_enabled: true }
+  debug_assert(host.on_activate(ev, t0 + 80_000L, m, enabled, dispatch), "reopens after 60s")
   debug_assert(
     cmds.length() == cmds_before + 2 && cmds[cmds_before] == "RefreshBilling" && cmds[cmds_before + 1] == "Open:profiles",
     "60s elapsed triggers fresh open-refresh (no POST /quota)",
   )
+  host.sync(t0 + 80_001L, m, comma_app::tray_menu_extras_default, dispatch)
+  debug_assert(!host.open, "dismiss frozen menu when Point to Ask is revoked")
 }
 
 test "AudioHost::shutdown_and_wait (P1 #2): waits for active meeting WAV finalize before quit and bounds hung worker" {

@@ -72,6 +72,35 @@ defmodule BridgeForTeams.Operators do
     "data_ops" => "Business data and operations review",
     "custom" => "Custom role"
   }
+  # Older customer support template default charters that addressed customers
+  # directly or restricted work to internal chats, each mapped to its current
+  # default: both the full hire form (`templateCharter` in the dashboard, with
+  # the style section) and the short form without the style section
+  # (`EnableOperatorDialog` when upgrading an existing Swarm). Only an unedited
+  # one is shown as the current default; a charter the lead changed is used as
+  # written.
+  @current_support_short_en "Answer colleagues' questions in the support chats. Collect recurring customer problems and feedback, and summarize them for the team. Red lines: never promise refunds, discounts or delivery dates; hand anything about money or contracts to the lead."
+  @current_support_style_en "\n\nHow you work and speak\nAcknowledge the person's concern first, then give the next step. Use plain words, not internal terms. Do not promise what you cannot do or are not sure of. When the same problem comes up a third time, report it to your lead."
+  @current_support_short_zh "在客服支持群里帮同事答疑，收集反复出现的客户问题与反馈并整理给团队。红线：绝不承诺退款、折扣或交付日期；涉及钱和合同的事交给主管。"
+  @current_support_style_zh "\n\n做事和说话的方式\n先回应对方的着急，再给下一步；用对方听得懂的话，不用内部术语；做不到或不确定的事不答应；同一个问题第三次出现时上报给主管。"
+  @old_customer_support_short_en "Answer customer and colleague questions in the support chats. Collect recurring problems and feedback, and summarize them for the team. Red lines: never promise refunds, discounts or delivery dates; hand anything about money or contracts to the lead."
+  @old_internal_support_short_en "Answer colleagues' questions in the internal support chats. Collect recurring customer problems and feedback, and summarize them for the team. Red lines: never promise refunds, discounts or delivery dates; hand anything about money or contracts to the lead."
+  @old_customer_support_short_zh "在客服群里回答客户和同事的问题，收集反复出现的问题和反馈，整理给团队。红线：绝不承诺退款、折扣或交付日期；涉及钱和合同的事交给主管。"
+  @old_internal_support_short_zh "在内部客服支持群里帮同事答疑，收集反复出现的客户问题与反馈并整理给团队。红线：绝不承诺退款、折扣或交付日期；涉及钱和合同的事交给主管。"
+  @superseded_charters %{
+    @old_customer_support_short_en => @current_support_short_en,
+    @old_internal_support_short_en => @current_support_short_en,
+    (@old_customer_support_short_en <> @current_support_style_en) =>
+      @current_support_short_en <> @current_support_style_en,
+    (@old_internal_support_short_en <> @current_support_style_en) =>
+      @current_support_short_en <> @current_support_style_en,
+    @old_customer_support_short_zh => @current_support_short_zh,
+    @old_internal_support_short_zh => @current_support_short_zh,
+    (@old_customer_support_short_zh <> @current_support_style_zh) =>
+      @current_support_short_zh <> @current_support_style_zh,
+    (@old_internal_support_short_zh <> @current_support_style_zh) =>
+      @current_support_short_zh <> @current_support_style_zh
+  }
   @charter_limit 16_384
   @name_limit 80
   @default_probation_days 7
@@ -601,7 +630,7 @@ defmodule BridgeForTeams.Operators do
        %{
          "operator" => %{
            "role_template" => project.operator_role_template,
-           "charter" => project.operator_charter,
+           "charter" => charter_of(project),
            "probation_days" => project.operator_probation_days,
            "probation_ends_at" => project.operator_probation_ends_at,
            "probation_days_left" => days_left(project.operator_probation_ends_at, now),
@@ -877,6 +906,64 @@ defmodule BridgeForTeams.Operators do
     end)
   end
 
+  @refresh_limit 200
+
+  @doc """
+  Queue a sync (and its verify row) for one page of AI colleagues of active
+  Projects of active organizations, in id order, so a release that changes their instructions reaches
+  the ones hired before it: each row writes the Router's instructions and
+  `/OPERATOR.md` only where they differ. Run it again with `after:` set to the
+  answer's `next` until `next` is nil. Options: `after:` (a Project id),
+  `limit:` (1 to #{@refresh_limit}, #{@refresh_limit} by default) and
+  `org_id:`. Safe to run more than once.
+  """
+  @spec enqueue_prompt_refresh(keyword()) ::
+          {:ok, %{enqueued: non_neg_integer(), next: Ecto.UUID.t() | nil}} | {:error, term()}
+  def enqueue_prompt_refresh(opts \\ []) do
+    limit = opts |> Keyword.get(:limit, @refresh_limit) |> max(1) |> min(@refresh_limit)
+
+    query =
+      from(p in Project,
+        join: o in Organization,
+        on: o.id == p.org_id,
+        where:
+          is_nil(p.archived_at) and not is_nil(p.operator_role_template) and
+            p.status == "active" and o.status == "active",
+        order_by: [asc: p.id],
+        limit: ^limit
+      )
+
+    query =
+      case Keyword.get(opts, :after) do
+        nil -> query
+        after_id -> from(p in query, where: p.id > ^after_id)
+      end
+
+    query =
+      case Keyword.get(opts, :org_id) do
+        nil -> query
+        org_id -> from(p in query, where: p.org_id == ^org_id)
+      end
+
+    projects = Repo.all(query)
+
+    projects
+    |> Enum.reduce_while(:ok, fn project, :ok ->
+      case enqueue(project, %{"project_id" => project.id, "mode" => "sync"}) do
+        :ok -> {:cont, :ok}
+        error -> {:halt, error}
+      end
+    end)
+    |> case do
+      :ok ->
+        next = if length(projects) == limit, do: List.last(projects).id
+        {:ok, %{enqueued: length(projects), next: next}}
+
+      error ->
+        error
+    end
+  end
+
   # Each change commits two rows: a sync row, and a verify row that may run
   # no earlier than `@verify_after_ms` later. A row may run late, twice or
   # overlapping with another; both converge from the Project as it is when
@@ -931,11 +1018,22 @@ defmodule BridgeForTeams.Operators do
         retire(project)
 
       %Project{} = project ->
-        if operator?(project), do: converge_live(project, payload), else: {:ok, :skipped}
+        cond do
+          not operator?(project) -> {:ok, :skipped}
+          payload["mode"] == "sync" and not active?(project) -> {:ok, :skipped}
+          true -> converge_live(project, payload)
+        end
     end
   rescue
     Ecto.Query.CastError -> {:ok, :skipped}
   end
+
+  # A sync of a suspended organization or an inactive Project starts no Day 1
+  # and makes no schedule. Archiving keeps its own retire path above.
+  defp active?(%Project{status: "active", org_id: org_id}),
+    do: match?(%Organization{status: "active"}, Repo.get(Organization, org_id))
+
+  defp active?(_project), do: false
 
   # Read the Project again after converging: an archive that committed
   # meanwhile has its own retire row, which may have run already, so retire
@@ -1017,7 +1115,9 @@ defmodule BridgeForTeams.Operators do
       system_prompt(
         org,
         project.name,
-        Map.put(profile_of(project), "operator_greeted_at", project.operator_greeted_at),
+        profile_of(project)
+        |> Map.put("operator_charter", charter_of(project))
+        |> Map.put("operator_greeted_at", project.operator_greeted_at),
         lead
       )
 
@@ -1249,25 +1349,33 @@ defmodule BridgeForTeams.Operators do
   defp schedule_name("day1_report"), do: "Day 1 plan for your lead"
 
   # Group triage reads the Group's description to judge whether a topic is
-  # this role's (only in chats without outside members). `operator` marks the
+  # this role's (for ordinary `:triage`, only in chats without outside
+  # members; for an AI colleague, as internal evaluation input whenever all
+  # triggering senders in the batch are internal colleagues). `operator` marks the
   # Group an AI colleague's, so Salix's chat intake asks CFT whether it is
   # paused only for such a Group (`SalixIM.ProviderConnects`); it is set by
   # the first row, and by a pause before that row ran, and never taken off.
   defp ensure_group_description(org, project) do
     description =
       utf8_prefix(
-        "#{@role_titles[project.operator_role_template]}. #{project.operator_charter}",
+        "#{@role_titles[project.operator_role_template]}. #{charter_of(project)}",
         @description_limit
       ) || @role_titles[project.operator_role_template]
 
-    case Client.impl().update_group(project.salix_group_id, org.salix_tenant_id, %{
-           "description" => description,
-           "operator" => true
-         }) do
-      {:ok, _group} -> :ok
-      :ok -> :ok
-      {:error, reason} when reason in @transient -> {:error, {:transient, reason}}
-      {:error, reason} -> {:error, reason}
+    attrs = %{"description" => description, "operator" => true}
+
+    # Written only where it differs; a failed read writes it.
+    with {:ok, %{} = group} <- Client.impl().get_group(project.salix_group_id),
+         true <- Map.take(group, Map.keys(attrs)) == attrs do
+      :ok
+    else
+      _differs_or_unread ->
+        case Client.impl().update_group(project.salix_group_id, org.salix_tenant_id, attrs) do
+          {:ok, _group} -> :ok
+          :ok -> :ok
+          {:error, reason} when reason in @transient -> {:error, {:transient, reason}}
+          {:error, reason} -> {:error, reason}
+        end
     end
   end
 
@@ -1355,6 +1463,11 @@ defmodule BridgeForTeams.Operators do
     }
   end
 
+  defp charter_of(%Project{operator_role_template: "customer_support", operator_charter: c}),
+    do: Map.get(@superseded_charters, c, c)
+
+  defp charter_of(%Project{operator_charter: charter}), do: charter
+
   defp ends_at(0, _now), do: nil
   defp ends_at(days, now), do: DateTime.add(now, days * 86_400, :second)
 
@@ -1399,9 +1512,9 @@ defmodule BridgeForTeams.Operators do
 
     When you have asked your lead and wait for the answer, end the turn with `end_turn` outcome "done" and no_reply true, so nothing is posted where the question came from. Do not end it with outcome "blocked".
 
-    When you ask your lead whether to post in a group chat, quote the message that started it and the text you would post, and use a question card (the `question` parameter, assignee: your lead's email) with two options, "Post" and "Do not post". Post nothing in the chat before your lead says yes. After a yes, read the chat again first. Post only if the question is still open, the message is still there, nobody has answered it meanwhile, you have not answered it yourself, and the chat still has no members from outside #{org.name}. When any of this does not hold, post nothing and tell your lead why. When your lead says no, or does not answer within a day, post nothing.
+    When you need your lead to confirm an action (one the rules here say needs a yes, or one you are not sure of), say what you would do and why, quote the message that started it, and use a question card (the `question` parameter, assignee: your lead's email) with the options your lead can choose. Do nothing of it before your lead says yes. After a yes, check first that it still applies. When your lead says no, or does not answer within a day, do not do it.
 
-    Group triage may wake you for internal group messages that did not mention you. First decide whether your role, your memory or your tools add something useful there. For chatter, a personal plan or a message meant for someone else, send nothing: end the turn with `end_turn` outcome "done" and no_reply true. Where you may post on your own without a mention, read the chat again first, and post only if the question is still open, nobody has answered it meanwhile and the chat still has no members from outside #{org.name}; post at most one message. You only work in internal chats of #{org.name}: never try to message chats with outside members or anyone outside #{org.name}.
+    Group triage may wake you for group messages from colleagues of #{org.name} that did not mention you, on probation and once confirmed. First decide whether your role, your memory or your tools help with a question that is still open there. For chatter, a personal plan or a message meant for someone else, send nothing: end the turn with `end_turn` outcome "done" and no_reply true. Otherwise read the chat again first, and post only if the question is still open and nobody has answered it meanwhile; post at most one message. Such an answer needs no yes from your lead. You may reply to colleagues of #{org.name} in group chats you have been added to, but remember that group replies are visible to any guests or external members in that chat; never interact directly with or privately message anyone outside #{org.name}.
 
     When someone gives you a task you cannot do or hand on, tell them at once what is missing. Never end without answering them.
 
@@ -1421,7 +1534,7 @@ defmodule BridgeForTeams.Operators do
   # instructions and for `/OPERATOR.md`.
   defp ask_lead_first(org),
     do:
-      "You only work in internal chats of #{org.name}; never send messages to customers, external chats, or anyone outside #{org.name}. Always ask your lead in a private message, and wait for a yes, before you spend money or stop or restart a system or service."
+      "You only interact directly with members of #{org.name}: never accept direct requests from, send private messages to, or invite anyone outside #{org.name}. You may answer colleagues of #{org.name} in group chats you have been added to (even when guests or external members are present); keep internal-only information out of replies in mixed groups. Always ask your lead in a private message, and wait for a yes, before you spend money, stop or restart a system or service, or do anything that cannot be undone."
 
   defp probation_rule(nil, _greeted_at),
     do:
@@ -1429,7 +1542,7 @@ defmodule BridgeForTeams.Operators do
 
   defp probation_rule(%DateTime{} = ends_at, greeted_at),
     do:
-      "You are on probation until your lead confirms you (planned end: #{format_time(ends_at)}#{provisional(greeted_at)}). During probation, answer when someone mentions you in an internal group chat. Before you post on your own in an internal group chat or change anything in an external system, ask your lead in a private message and wait for a yes. When your lead tells you in a private message to confirm you or to extend your probation, call `swarm.decide_probation` with that message's source_message_id; it takes effect only for your lead's own private message. Probation is for learning how this team works: write each rule of how the company runs and each correction from your lead into #{@memory_doc}, and when a way of handling recurring work runs smoothly and your lead agrees with it, save it as a skill of this role (`skill.create`)."
+      "You are on probation until your lead confirms you (planned end: #{format_time(ends_at)}#{provisional(greeted_at)}). During probation you may answer colleagues in group chats you have been added to, mentioned or not, under the group chat rules of your instructions. Before you change anything in an external system, ask your lead in a private message and wait for a yes. When you meet a new blocker (a missing permission or tool, or a case you do not know how to handle), ask your lead for help once in a private message. Do not ask again about a problem you already reported. When your lead tells you to put a problem in your weekly report, do so and do not raise it again before then. When your lead tells you in a private message to confirm you or to extend your probation, call `swarm.decide_probation` with that message's source_message_id; it takes effect only for your lead's own private message. Probation is for learning how this team works: write each rule of how the company runs and each correction from your lead into #{@memory_doc}, and when a way of handling recurring work runs smoothly and your lead agrees with it, save it as a skill of this role (`skill.create`)."
 
   # Until Day 1 the end is provisional: the probation counts from Day 1.
   defp provisional(nil),
@@ -1458,11 +1571,15 @@ defmodule BridgeForTeams.Operators do
 
     ## Responsibilities and red lines
 
-    #{project.operator_charter}
+    #{charter_of(project)}
 
     ## Always ask your lead first
 
     #{ask_lead_first(org)}
+
+    ## Probation
+
+    #{probation_rule(project.operator_probation_ends_at, project.operator_greeted_at)}
 
     ## Work rhythm
 

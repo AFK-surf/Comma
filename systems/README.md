@@ -128,7 +128,7 @@ mix run --no-halt   # API :4000, transfer :4400
 mix run --no-halt -- --log-file salix.jsonl   # verbose JSONL (release: log.file)
 ```
 
-Config: `/etc/salix/config.json`, `systems/config.json` (private, `0600`, untracked), or `SALIX_CONFIG_PATH`; examples in [config.example.json](config/config.example.json). Platform VM config is `ctl/vm/default_config.json` (`/v1/admin/vm/default-config`); a BFT tenant's own VM config wins unless `vm.config_source` is `"platform"`. Real rounds need provider config in the Template; there is no cluster-wide fallback key. The deployment bearer is for tooling; human admins use [Comma Admin](../docs/identity-security.md).
+Config: `/etc/salix/config.json`, `systems/config.json` (private, `0600`, untracked), or `SALIX_CONFIG_PATH`; examples in [config.example.json](config/config.example.json). Real rounds need provider config in the Template; there is no cluster-wide fallback key. The deployment bearer is for tooling; human admins use [Comma Admin](../docs/identity-security.md).
 
 ### Salix emergency agent recovery
 
@@ -210,8 +210,6 @@ The login key is `union_id` (else `open_id`), never `user_id`, and never matches
 See [Feishu](../docs/bridge-for-teams/design.md#feishu).
 
 ```sh
-systems/scripts/bridge_tob_acceptance_harness.sh --print-env-template
-systems/scripts/bridge_tob_acceptance_harness.sh
 cd systems
 mix run --no-start scripts/bridge_tob_feishu_live_smoke.exs                       # read-only
 BRIDGE_TOB_LIVE_FEISHU_SEND=true mix run --no-start scripts/bridge_tob_feishu_live_smoke.exs

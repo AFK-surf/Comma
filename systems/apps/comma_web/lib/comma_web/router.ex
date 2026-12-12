@@ -29,12 +29,6 @@ defmodule CommaWeb.Router do
   alias Comma.Workspaces.Capabilities
   require SystemsClock
 
-  @local_recommendation_mock_compiled Application.compile_env(
-                                        :comma_web,
-                                        :local_recommendation_mock_compiled,
-                                        false
-                                      )
-
   @default_comma_sse_wait_ms 1_000
   @max_comma_sse_wait_ms 30_000
   @default_comma_sse_heartbeat_ms 15_000
@@ -252,52 +246,6 @@ defmodule CommaWeb.Router do
     CommaWeb.CollaborationGuestEndpoints.leave(conn)
   end
 
-  if @local_recommendation_mock_compiled do
-    get "/v1/debug/recommendation-mock" do
-      with_user(conn, fn _user, _session ->
-        send_json(conn, 200, SalixWeb.LocalOAuthMock.status())
-      end)
-    end
-
-    patch "/v1/debug/recommendation-mock" do
-      with_user(conn, fn user, session ->
-        case conn.body_params do
-          %{"enabled" => enabled} when is_boolean(enabled) ->
-            case SalixWeb.LocalOAuthMock.set_enabled(enabled) do
-              {:ok, status} ->
-                sync_error =
-                  case conn.body_params["workspaceId"] do
-                    workspace_id when is_binary(workspace_id) and workspace_id != "" ->
-                      with {:ok, workspace} <-
-                             Comma.Workspaces.authorize(user, session, workspace_id),
-                           :ok <-
-                             CommaWeb.RecommendationRuntime.reset_for_mode_change(
-                               user,
-                               session,
-                               workspace
-                             ) do
-                        false
-                      else
-                        _ -> true
-                      end
-
-                    _ ->
-                      false
-                  end
-
-                send_json(conn, 200, Map.put(status, :syncError, sync_error))
-
-              {:error, reason} ->
-                comma_error(conn, reason)
-            end
-
-          _params ->
-            send_error(conn, 400, :invalid_recommendation_mock_setting)
-        end
-      end)
-    end
-  end
-
   defp send_lifecycle_readiness(conn, surface) do
     lifecycle = Module.concat([Comma, PodLifecycle])
 
@@ -422,29 +370,6 @@ defmodule CommaWeb.Router do
     case Comma.WatchPairing.exchange(conn.body_params || %{}) do
       {:ok, session} -> send_auth_result(conn, 200, session)
       {:error, :invalid_watch_pairing} -> send_error(conn, 401, :invalid_watch_pairing)
-      {:error, _} -> send_error(conn, 503, :auth_unavailable)
-    end
-  end
-
-  # The Raycast extension starts its own pairing: the desktop app's full
-  # session asks for a grant bound to the extension's challenge, and the
-  # extension exchanges the grant with the matching verifier.
-  post "/v1/comma/auth/raycast/pairing" do
-    with_session_management(conn, fn user, session ->
-      case Comma.RaycastPairing.create(user, session, (conn.body_params || %{})["challenge"]) do
-        {:ok, grant} -> send_json(conn, 201, grant)
-        {:error, :invalid_challenge} -> send_error(conn, 400, :invalid_challenge)
-        {:error, :rate_limited, retry_after} -> send_rate_limited(conn, retry_after)
-        {:error, :forbidden} -> send_error(conn, 403, :forbidden)
-        {:error, _} -> send_error(conn, 503, :auth_unavailable)
-      end
-    end)
-  end
-
-  post "/v1/comma/auth/raycast/exchange" do
-    case Comma.RaycastPairing.exchange(conn.body_params || %{}) do
-      {:ok, session} -> send_auth_result(conn, 200, session)
-      {:error, :invalid_raycast_pairing} -> send_error(conn, 401, :invalid_raycast_pairing)
       {:error, _} -> send_error(conn, 503, :auth_unavailable)
     end
   end
@@ -831,6 +756,25 @@ defmodule CommaWeb.Router do
       case Comma.ProfileAvatar.update(user["id"], conn.body_params || %{}) do
         {:ok, profile} -> send_json(conn, 200, profile)
         {:error, reason} -> send_profile_error(conn, reason)
+      end
+    end)
+  end
+
+  put "/v1/comma/me/desktop-flags" do
+    with_profile_management(conn, fn user, _session ->
+      case Comma.DesktopFeatureFlags.update_personal(user, conn.body_params) do
+        :ok ->
+          send_json(conn, 200, %{
+            ok: true,
+            proactivity_enabled: Comma.Proactivity.Availability.enabled_for?(user),
+            point_to_ask_enabled: Comma.PointToAsk.Availability.enabled_for?(user)
+          })
+
+        {:error, :forbidden} ->
+          send_error(conn, 403, :forbidden)
+
+        {:error, :invalid} ->
+          send_error(conn, 400, :invalid)
       end
     end)
   end
@@ -2521,6 +2465,54 @@ defmodule CommaWeb.Router do
     |> send_cmft_result(conn)
   end
 
+  get "/v1/comma/admin/desktop-flags" do
+    with_admin_query(conn, fn ->
+      case Comma.DesktopFeatureFlags.get_policy() do
+        {:ok, policy} -> send_json(conn, 200, policy)
+        {:error, reason} -> send_error(conn, 503, reason)
+      end
+    end)
+  end
+
+  put "/v1/comma/admin/desktop-flags" do
+    result =
+      run_admin_command(
+        conn,
+        "update_desktop_flags",
+        "desktop_flags",
+        "comma",
+        "update-desktop-flags:comma",
+        fn actor, attrs ->
+          keys = ~w(expected_revision overrides reason idempotency_key confirmation)
+
+          cond do
+            Map.keys(conn.body_params) -- keys != [] ->
+              {:error, :invalid_desktop_flags}
+
+            actor == :ops ->
+              Comma.Admin.run_desktop_flags_ops(attrs, fn id ->
+                Comma.DesktopFeatureFlags.update_policy(Map.put(attrs, "admin_command_id", id))
+              end)
+
+            true ->
+              Comma.DesktopFeatureFlags.update_policy(attrs)
+          end
+        end
+      )
+
+    case result do
+      {:ok, policy} ->
+        Comma.DesktopFeatureFlags.publish(policy)
+        send_json(conn, 200, policy)
+
+      {:error, :desktop_flags_unavailable} ->
+        send_error(conn, 503, :desktop_flags_unavailable)
+
+      {:error, reason} ->
+        admin_command_error(conn, reason)
+    end
+  end
+
   get "/v1/comma/admin/guest-mode" do
     with_admin_query(conn, fn ->
       case Comma.GuestMode.get_policy() do
@@ -3626,7 +3618,8 @@ defmodule CommaWeb.Router do
             "can_create_team_workspace" => Comma.TeamWorkspaces.Availability.enabled_for?(user),
             # The Proactivity flag (`Comma.Proactivity.Availability`): whether
             # this User's clients offer Proactivity at all.
-            "proactivity_enabled" => Comma.Proactivity.Availability.enabled_for?(user)
+            "proactivity_enabled" => Comma.Proactivity.Availability.enabled_for?(user),
+            "point_to_ask_enabled" => Comma.PointToAsk.Availability.enabled_for?(user)
           })
 
         {:error, reason} ->
@@ -5141,6 +5134,10 @@ defmodule CommaWeb.Router do
         {:error, reason} -> compute_error(conn, reason)
       end
     end)
+  end
+
+  post "/v1/comma/proactive/slack-channel" do
+    with_user(conn, &CommaWeb.ProactiveTrEndpoints.slack_channel(conn, &1, &2))
   end
 
   # Proactive file recommendation ranking for any signed-in Workspace member.
@@ -8740,6 +8737,9 @@ defmodule CommaWeb.Router do
   # participant, or object-store keys. Only explicitly enumerated product
   # errors may cross this boundary; arbitrary atoms, binaries and tuples fail
   # closed so no internal reason text can become a `/v1` response.
+  defp conversation_error(conn, :point_to_ask_unavailable),
+    do: send_error(conn, 403, :point_to_ask_unavailable)
+
   defp conversation_error(conn, :invalid_task_labels),
     do: send_error(conn, 400, :invalid_task_labels)
 

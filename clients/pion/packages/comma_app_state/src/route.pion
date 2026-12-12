@@ -5,7 +5,7 @@
 ///|
 /// A place on the left rail (SidebarChrome.tsx sidebarItems, in its order): Home, Inbox, People, Drive, Tasks, Apps,
 /// Plugins.
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum Nav {
   Home
   Inbox
@@ -45,7 +45,7 @@ pub fn Nav::message_key(self : Nav) -> String {
 
 ///|
 /// How Tasks shows its tasks (task-board TaskView): feed, list, or a board of status columns.
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum TasksView {
   Feed
   List
@@ -54,7 +54,7 @@ pub enum TasksView {
 
 ///|
 /// A task's status bucket (packages/i18n task-status.ts visibleTaskStatusBuckets, in its order).
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum TaskState {
   InProgress
   NeedsReview
@@ -124,7 +124,7 @@ pub fn task_status_bucket_state(status : String) -> TaskState {
 
 ///|
 /// A Settings category (AppSettingsRoute.tsx, the sidebar's groups in order).
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum SettingsTab {
   General
   Privacy
@@ -319,7 +319,7 @@ pub fn settings_tab_of(id : String) -> SettingsTab {
 ///|
 /// Where the app is: signed out (Login), or a page of the shell. Settings is not here: it is a modal over a route
 /// (`AppModel::settings`).
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum Route {
   Login
   Home

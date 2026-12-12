@@ -78,14 +78,17 @@ defmodule SalixIM.ProviderHTTP do
       events_url: events_url,
       interactions_url: interactions_url,
       manifest: %{
-        "display_information" => %{"name" => app_name},
+        "display_information" => %{"name" => app_name |> String.slice(0, 35) |> trim()},
         "features" => %{
           "app_home" => %{
             "home_tab_enabled" => true,
             "messages_tab_enabled" => true,
             "messages_tab_read_only_enabled" => false
           },
-          "bot_user" => %{"display_name" => app_name, "always_online" => false}
+          "bot_user" => %{
+            "display_name" => slack_bot_display_name(app_name),
+            "always_online" => false
+          }
         },
         "oauth_config" => %{
           "redirect_urls" => [
@@ -128,6 +131,44 @@ defmodule SalixIM.ProviderHTTP do
         }
       }
     }
+  end
+
+  # Slack's English reserved display names (22 entries), from
+  # https://slack.com/help/articles/216360827-Change-your-display-name
+  @slack_reserved_bot_handles ~w(
+    all archive archived archives channel channels create delete
+    deleted-channel edit everyone general group groups here ja me ms
+    slack slackbot today you
+  )
+
+  # The bot display name uses an ASCII subset that Slack accepts: letters,
+  # digits, ".", "_", "-" and spaces, at most 80 characters, with at least one
+  # letter or digit and no reserved handle. A name already in this subset is
+  # kept as is; any other name is cleaned, and "Comma" replaces an unusable
+  # result. The app name keeps its UTF-8 text.
+  #
+  # The reserved check lowercases the name and removes spaces first, so
+  # "Slack Bot" and "h e r e" also match. This is a local conservative
+  # normalization; it does not cover every Slack rule in every language.
+  defp slack_bot_display_name(app_name) do
+    name =
+      if app_name =~ ~r/\A[A-Za-z0-9._ -]{1,80}\z/ do
+        app_name
+      else
+        app_name
+        |> String.replace(~r/[^A-Za-z0-9._ -]+/, " ")
+        |> String.split()
+        |> Enum.join(" ")
+        |> String.slice(0, 80)
+        |> String.replace(~r/^[._ -]+|[._ -]+$/, "")
+      end
+
+    handle =
+      name |> String.downcase() |> String.replace(~r/[^a-z0-9._-]/, "") |> String.slice(0, 21)
+
+    if name =~ ~r/[A-Za-z0-9]/ and handle not in @slack_reserved_bot_handles,
+      do: name,
+      else: "Comma"
   end
 
   def exchange_slack_oauth(connect, code) do

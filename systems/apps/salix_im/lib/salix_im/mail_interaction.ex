@@ -1801,7 +1801,7 @@ defmodule SalixIM.MailInteraction do
 
   defp tr_transition(nil, owner, %{"action" => "tr_observe"} = command, _now) do
     with {:ok, root_key} <- tr_text(command["root_key"], 160),
-         {:ok, _anchor} <- tr_text(command["anchor"], 256) do
+         {:ok, _anchor} <- tr_text(command["anchor"], tr_anchor_limit(command["anchor"], 256)) do
       {:ok,
        %{
          "account_id" => @tr_account,
@@ -2121,11 +2121,16 @@ defmodule SalixIM.MailInteraction do
   defp tr_draft?(tr, field, value),
     do: is_map(tr["draft"]) and not is_nil(value) and tr["draft"][field] == value
 
+  defp tr_anchor_limit("outlook:" <> _, _), do: 264
+  defp tr_anchor_limit(_, limit), do: limit
+
   defp tr_edges(edges) when is_list(edges) do
     edges
     |> Enum.flat_map(fn
-      %{"k" => k} = edge when is_binary(k) and byte_size(k) <= 200 ->
-        [%{"k" => k, "t" => edge["t"], "m" => edge["m"] == true}]
+      %{"k" => k} = edge when is_binary(k) ->
+        if byte_size(k) <= tr_anchor_limit(k, 200),
+          do: [%{"k" => k, "t" => edge["t"], "m" => edge["m"] == true}],
+          else: []
 
       _ ->
         []

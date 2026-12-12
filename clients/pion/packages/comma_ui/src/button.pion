@@ -13,7 +13,7 @@ import "view"
 
 ///|
 /// A button's hierarchy (types.ts ButtonHierarchy).
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum Hierarchy {
   Primary
   SecondaryColor
@@ -27,7 +27,7 @@ pub enum Hierarchy {
 
 ///|
 /// A button's size (types.ts ButtonSize): Xs 32 high (a row's action in a panel), Sm 36, Md 40, Lg 44.
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum Size {
   Xs
   Sm
@@ -162,7 +162,7 @@ fn Hierarchy::ring(self : Hierarchy) -> Int64 {
 
 ///|
 /// A button's tactile surface (styles.css `comma-btn-surface-*`): Lit (primary, destructive), Flat (secondary), None.
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum Surface {
   Lit
   Flat

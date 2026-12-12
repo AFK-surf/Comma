@@ -72,3 +72,35 @@ run "active_staging_alerts" {
     error_message = "Production datasource and project references are outside this adoption."
   }
 }
+
+run "production_acceptance" {
+  command = plan
+  variables {
+    production = { gcp_project_id = "example-prod-project", gcm_datasource_uid = "example-prod-datasource" }
+  }
+
+  assert {
+    condition = (
+      length(grafana_rule_group.comma_business_slo.rule) == 7 &&
+      alltrue([for rule in grafana_rule_group.comma_business_slo.rule :
+        rule.uid == "comma-prod-proactive-tr-accept-rate" ? (
+          rule.labels.environment == "production" &&
+          rule.annotations.policy_id == "comma_grafana:prod_proactive_tr_accept_rate" &&
+          !rule.is_paused && rule.for == "15m" &&
+          one([for q in rule.data : q.datasource_uid if q.ref_id == "A"]) == "example-prod-datasource" &&
+          one([for q in rule.data : jsondecode(q.model).promQLQuery.projectName if q.ref_id == "A"]) == "example-prod-project"
+        ) : rule.labels.environment == "staging"
+      ]) &&
+      length([for rule in grafana_rule_group.comma_business_slo.rule : rule if rule.labels.environment == "production"]) == 1
+    )
+    error_message = "Only the acceptance alert can use the production project and datasource."
+  }
+}
+
+run "reject_staging_project" {
+  command = plan
+  variables {
+    production = { gcp_project_id = "example-staging-project", gcm_datasource_uid = "example-prod-datasource" }
+  }
+  expect_failures = [var.production]
+}

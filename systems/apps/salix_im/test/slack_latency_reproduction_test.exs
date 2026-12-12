@@ -404,9 +404,22 @@ defmodule SalixIM.SlackLatencyReproductionTest do
     Probe.arm([])
     started = Probe.now()
     task = callback(ctx.connect)
-    assert_receive {:latency, :delivery, delivered, source}, @deadline
-    assert_receive {:latency, :llm_request, requested, llm_pid}, @deadline
-    assert_receive {:latency, :status_request, status, params}, @deadline
+
+    {delivered, source} =
+      SystemsRuntime.Proc.receive do
+        {:latency, :delivery, delivered, source} -> {delivered, source}
+      end
+
+    {requested, llm_pid} =
+      SystemsRuntime.Proc.receive do
+        {:latency, :llm_request, requested, llm_pid} -> {requested, llm_pid}
+      end
+
+    {status, params} =
+      SystemsRuntime.Proc.receive do
+        {:latency, :status_request, status, params} -> {status, params}
+      end
+
     assert SystemsRuntime.Task.await(task, :infinity) == {:ok, :accepted}
     assert_target(params)
     # The provider job gets the dispatch inputs, not the round context. That

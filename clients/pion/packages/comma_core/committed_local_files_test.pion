@@ -1,0 +1,65 @@
+// Which local files the core tells the host committed (`Core::take_committed_local_files`): a canonical read's user
+// messages' `local_file` blocks, each ref once, as Electron's core does (`conversationChannel.ts`
+// `notifyCommittedLocalFiles`, `canonicalLocalFiles`; `chat/index.ts` `chatCommittedFiles`), so the desktop binds
+// their snapshots only once a send is committed (Main's `chat.follow.onCommitted` -> `markBound`).
+
+fn cl_local(ref_id : String, more~ : String = ",\"size\":12") -> String {
+  "{\"type\":\"local_file\",\"local_file_ref\":\"" + ref_id + "\",\"display_name\":\"a.txt\",\"media_type\":\"text/plain\"" + more + "}"
+}
+
+fn cl_msg(id : String, seq : Int, actor : String, blocks : Array[String]) -> String {
+  "{\"message_id\":\"" + id + "\",\"kind\":\"message\",\"actor_type\":\"" + actor + "\",\"seq\":" + seq.to_string() + ",\"content\":[" + blocks.join(",") + "]}"
+}
+
+let CL_A : String = "lfi1_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+let CL_B : String = "lfi1_BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
+let CL_C : String = "lfi1_CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC"
+
+test "committed local files: a user message's files told once, its read again nothing, an agent's or an incomplete block never" {
+  let sent = cl_msg("u1", 1, "user", [cl_local(CL_A), cl_local(CL_A), cl_local(CL_B)])
+  let h = nt_home([])
+  nt_snapshot(h, [sent])
+  debug_assert(h.core.take_committed_local_files() == [[CL_A, CL_B]], "the message's two files, each once")
+  nt_snapshot(h, [sent])
+  debug_assert(h.core.take_committed_local_files().length() == 0, "read again: nothing more")
+  // (an agent's message carrying one, and a user block without its size: neither)
+  nt_snapshot(h, [sent, cl_msg("a2", 2, "agent", [cl_local(CL_C)]), cl_msg("u3", 3, "user", [cl_local(CL_C, more="")])])
+  debug_assert(h.core.take_committed_local_files().length() == 0, "an agent's file or one without its size: nothing")
+  nt_snapshot(h, [cl_msg("u4", 4, "user", [cl_local(CL_C)])])
+  debug_assert(h.core.take_committed_local_files() == [[CL_C]], "then its message committed: told")
+}
+
+test "committed local files: an empty read where messages are held commits nothing" {
+  let h = nt_home([cl_msg("u1", 1, "user", [cl_local(CL_A)])])
+  let _ = h.core.take_committed_local_files()
+  nt_snapshot(h, [])
+  debug_assert(h.core.take_committed_local_files().length() == 0, "a suspect empty read: nothing")
+}
+
+// (`lfi1_` and 43 characters: the number `i` padded)
+fn cl_ref(i : Int) -> String {
+  let n = i.to_string()
+  let pad = StringBuilder::new()
+  for _ in 0..<(43 - n.length()) {
+    pad.write_string("A")
+  }
+  "lfi1_" + pad.to_string() + n
+}
+
+test "committed local files: every one a read brings is kept until taken, however many, and a read again adds none" {
+  let h = nt_home([])
+  let rows : Array[String] = []
+  for i in 1..=51 {
+    rows.push(cl_msg("u" + i.to_string(), i, "user", [cl_local(cl_ref(i))]))
+  }
+  nt_snapshot(h, rows)
+  let got : Array[String] = []
+  for b in h.core.take_committed_local_files() {
+    for r in b {
+      got.push(r)
+    }
+  }
+  debug_assert(got.length() == 51 && got.contains(cl_ref(1)) && got.contains(cl_ref(51)), "all 51 told: " + got.length().to_string())
+  nt_snapshot(h, rows)
+  debug_assert(h.core.take_committed_local_files().length() == 0, "read again at once: none twice")
+}

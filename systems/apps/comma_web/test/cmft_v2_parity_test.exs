@@ -5,6 +5,7 @@ defmodule CommaWeb.CmftV2ParityTest do
   import Ecto.Query
   import Plug.Test
   import Plug.Conn
+  import SystemsClock.Assertions, only: [settle_receive: 1]
 
   alias BridgeForTeams.Cmft
   alias BridgeForTeams.Schema.{Agent, Organization, Project}
@@ -13,6 +14,8 @@ defmodule CommaWeb.CmftV2ParityTest do
   alias Comma.Stations.Signature
   alias CommaWeb.{CmftMcpToken, CmftRuntimeEvents, Router, StationSocket}
   alias SalixAgent.AgentActor.SessionDelivery
+  alias SalixCluster.TaskSchedules
+  alias SalixIM.{ConversationServer, Conversations, TaskPlacement}
 
   @origin "https://api.comma.test"
 
@@ -771,6 +774,251 @@ defmodule CommaWeb.CmftV2ParityTest do
       )
 
     assert {:cancel, "cmft_inbound_rejected:unsupported"} = Task.await(refused, :infinity)
+  end
+
+  test "a delegated Task opens a short-lived workspace session and follow-ups keep normal retention",
+       %{org: org, project: project, router: router} do
+    bind_retention_workspace!(project, "workers_only")
+    SystemsClock.manual()
+    on_exit(&SystemsClock.reset/0)
+    group = project.salix_group_id
+    router_id = router.salix_agent_id
+    worker = insert_worker!(org, project, "Worker")
+
+    assert {:ok, %{"conversation_id" => conversation}} =
+             TaskSchedules.create_task_conversation(group, router_id, worker, %{
+               "title" => "Summarize a fixture",
+               "content" => "Summarize the example input.",
+               "source_refs" => %{
+                 "ifc_requester" => SalixAgent.Principal.encode!({:comma_user, "retention-owner"})
+               }
+             })
+
+    params = retention_dispatch(conversation)
+    metadata = params["metadata"]
+    assert metadata["ephemeral"] == true
+    refute Map.has_key?(metadata, "retention_days")
+    origin = metadata["trusted_origin"]
+    refute Map.has_key?(origin, "session_retention")
+    "Bearer " <> token = params["session_mcp"]["cft"]["headers"]["Authorization"]
+    assert {:ok, %{origin: ^origin, role: "worker"}} = CmftMcpToken.verify(token)
+
+    assert {:ok, [opening]} = Conversations.list_group_conversation_messages(group, conversation)
+    assert opening["seq"] == 1
+    assert opening["actor_type"] == "agent"
+
+    assert {:ok, _} =
+             ConversationServer.append_group_conversation_agent_message(
+               group,
+               conversation,
+               router_id,
+               %{"content" => "Please check the conclusion.", "kind" => "message"}
+             )
+
+    follow_up = retention_dispatch(conversation)
+    assert follow_up["thread_key"] == params["thread_key"]
+    assert follow_up["metadata"]["ephemeral"] == false
+
+    assert {:ok, _} =
+             ConversationServer.redeliver_group_conversation_agent_message(group, conversation, %{
+               "participant_id" => origin["participant_id"],
+               "message_id" => opening["message_id"],
+               "request_id" => "replay-opening"
+             })
+
+    replay = retention_dispatch(conversation)
+    assert replay["id"] != params["id"]
+    assert replay["metadata"]["ephemeral"] == false
+
+    for kind <- ~w(schedule loop) do
+      assert {:ok, :created} =
+               SalixAgent.deliver(
+                 worker,
+                 %{session_id: metadata["cft_session_id"], kind: kind, content: "Run now."},
+                 source_message_id: "fixture-" <> kind,
+                 create: false
+               )
+
+      assert_received {:workspace_request, "run_retention", "cmft.dispatch",
+                       %{"metadata" => %{"event_kind" => ^kind, "ephemeral" => false}}, _}
+    end
+  end
+
+  test "task lifecycle exclusions and Router activations use normal workspace retention",
+       %{org: org, project: project, router: router} do
+    bind_retention_workspace!(project, "full")
+    SystemsClock.manual()
+    on_exit(&SystemsClock.reset/0)
+    group = project.salix_group_id
+    router_id = router.salix_agent_id
+    worker = insert_worker!(org, project, "Worker")
+
+    cases = [
+      {"owner", %{"initial_author" => "owner", "owner_user_id" => "retention-owner"}},
+      {"scheduled", %{"schedule" => %{"interval_minutes" => 5}}},
+      {"loop", %{"loop" => %{"cadence" => %{"every_minutes" => 5}}}},
+      {"multi", %{"sessions" => [%{"slot" => "lead", "primary" => true}, %{"slot" => "review"}]}},
+      {"meeting preparation",
+       %{
+         "source_refs" => %{
+           "meeting_plan_id" => "fixture-plan",
+           "meeting_preparation" => %{
+             "meeting_plan_id" => "fixture-plan",
+             "source_policy" => "public_originals",
+             "dispatch_revision" => 1
+           }
+         }
+       }},
+      {"cross-Swarm ask",
+       %{"conversation_metadata" => %{"cross_swarm_ask" => %{"ask_id" => "fixture-ask"}}}},
+      {"attachment",
+       %{
+         "initial_attachments" => [
+           %{"type" => "file", "file_name" => "fixture.txt", "path" => "/inbox/fixture.txt"}
+         ]
+       }},
+      {"collaboration",
+       %{
+         "initial_author" => "owner",
+         "owner_user_id" => "retention-owner",
+         "conversation_metadata" => %{"collaboration" => %{"mode" => "task"}}
+       }}
+    ]
+
+    for {name, attrs} <- cases do
+      attrs = Map.merge(attrs, %{"content" => "Process the #{name} fixture.", "title" => name})
+
+      assert {:ok, %{"conversation_id" => conversation}} =
+               TaskSchedules.create_task_conversation(group, router_id, worker, attrs)
+
+      dispatch = retention_dispatch(conversation)
+      assert dispatch["metadata"]["ephemeral"] == false, name
+      refute Map.has_key?(dispatch["metadata"], "retention_days")
+
+      if name == "scheduled" do
+        assert {:ok, task} = Conversations.get_group_conversation_record(group, conversation)
+        schedule_id = task["schedule"]["schedule_id"]
+        assert {:ok, schedule} = SalixCluster.Schedules.get(schedule_id)
+        due = SalixCluster.Schedules.next_fire_ms(schedule)
+
+        assert {:ok, _} =
+                 ConversationServer.notify_task_schedule(group, conversation, schedule_id, due,
+                   now: due
+                 )
+
+        assert retention_dispatch(conversation)["metadata"]["ephemeral"] == false
+      end
+    end
+
+    assert {:ok, %{"conversation_id" => dashboard_task}} =
+             TaskPlacement.create_task_conversation(
+               group,
+               router_id,
+               %{"content" => "Review the member's fixture.", "runs_on" => %{"kind" => "salix"}},
+               %{requester_user_id: "retention-owner"}
+             )
+
+    assert {:ok, dashboard_record} =
+             Conversations.get_group_conversation_record(group, dashboard_task)
+
+    assert get_in(dashboard_record, ["source_refs", "requester_origin"]) == "member_ui"
+    assert dashboard_record["runs_on"] == nil
+    assert retention_dispatch(dashboard_task)["metadata"]["ephemeral"] == false
+
+    assert {:ok, %{"conversation_id" => private_task}} =
+             TaskSchedules.create_task_conversation(group, router_id, worker, %{
+               "content" => "Private context.",
+               "owner_user_id" => "retention-owner",
+               "conversation_metadata" => %{"privacy_cft" => %{"mode" => "private"}}
+             })
+
+    assert {:ok, _} =
+             ConversationServer.append_group_conversation_message(group, private_task, %{
+               "actor_type" => "user",
+               "user_id" => "retention-owner",
+               "kind" => "message",
+               "content" => "A private follow-up."
+             })
+
+    assert retention_dispatch(private_task)["metadata"]["ephemeral"] == false
+
+    assert {:ok, :created} =
+             SalixAgent.deliver(
+               router_id,
+               %{session_id: router_session!(router_id), content: "A Router input."},
+               source_message_id: "router-without-retention"
+             )
+
+    assert_received {:workspace_request, "run_retention", "cmft.dispatch",
+                     %{"metadata" => %{"role" => "router"} = metadata}, _}
+
+    assert Map.take(metadata, ["ephemeral", "retention_days"]) == %{}
+  end
+
+  test "Oban keeps the workspace retention decision on retry",
+       %{org: org, project: project, router: router} do
+    bind_retention_workspace!(project, "workers_only")
+    SystemsClock.manual()
+    on_exit(&SystemsClock.reset/0)
+    SystemsRuntime.put_env(:comma_web, :cmft_v2_workspace_answer, {:error, :disconnected})
+    worker = insert_worker!(org, project, "Worker")
+
+    assert {:ok, %{"conversation_id" => conversation}} =
+             TaskSchedules.create_task_conversation(
+               project.salix_group_id,
+               router.salix_agent_id,
+               worker,
+               %{"content" => "Run an example command."}
+             )
+
+    initial = retention_dispatch(conversation)
+    assert initial["metadata"]["ephemeral"] == true
+    SystemsClock.settle()
+    id = initial["id"]
+
+    assert [job] =
+             Comma.Repo.all(
+               from(j in Oban.Job,
+                 where:
+                   j.worker == "CommaWeb.CmftDispatchWorker" and
+                     fragment("?->>'dedupe_id'", j.args) == ^id
+               )
+             )
+
+    assert job.args["frame"]["metadata"] == initial["metadata"]
+    SystemsRuntime.delete_env(:comma_web, :cmft_v2_workspace_answer)
+
+    assert :ok = CommaWeb.CmftDispatchWorker.perform(%{job | attempt: 2})
+    retried = retention_dispatch(conversation)
+    assert retried["id"] == id
+    assert retried["metadata"] == initial["metadata"]
+  end
+
+  defp bind_retention_workspace!(project, mode) do
+    device_id = "dvc_retention"
+
+    SystemsRuntime.put_env(:comma_web, :cmft_v2_fake_devices, %{
+      device_id => %{
+        "status" => "connected",
+        "connector_run_id" => "run_retention",
+        "meta" => %{
+          "device_kind" => "stillfail",
+          "capabilities" => %{"cmft_v2" => 1, "session_scoped_mcp" => 1}
+        }
+      }
+    })
+
+    assert {:ok, _} = Cmft.bind_workspace(project.id, device_id, mode)
+    assert {:ok, _} = Cmft.set_execution_mode(project.id, "cmft")
+  end
+
+  defp retention_dispatch(conversation) do
+    settle_receive(
+      {:workspace_request, "run_retention", "cmft.dispatch",
+       %{"metadata" => %{"role" => "worker", "conversation_id" => ^conversation}} = params, _}
+    )
+
+    params
   end
 
   test "a bound Monoid workspace runs Workers only: the Router stays in the cloud everywhere, Workers dispatch over cmft.dispatch with a scoped bearer identity, and unbinding returns the Swarm to the cloud",

@@ -432,12 +432,16 @@ defmodule CommaWeb.SwarmTaskRequestTest do
     path = path(personal)
     input = fn number -> input(ctx, "budget-#{number}") end
 
-    for number <- 1..10, do: request(ctx.token, :post, path, 201, input.(number))
+    %{"id" => first_id} = request(ctx.token, :post, path, 201, input.(1))
+    seed_request_clones!(first_id, "budget", 2..9)
+    request(ctx.token, :post, path, 201, input.(10))
 
     request(ctx.token, :post, path, 429, input.(11))
     request(ctx.token, :post, path, 201, input.(1))
     Repo.update_all(Request, set: [status: "completed"])
-    for number <- 11..20, do: request(ctx.token, :post, path, 201, input.(number))
+    %{"id" => eleventh_id} = request(ctx.token, :post, path, 201, input.(11))
+    seed_request_clones!(eleventh_id, "budget", 12..19)
+    request(ctx.token, :post, path, 201, input.(20))
     request(ctx.token, :post, path, 429, input.(21))
     assert Repo.aggregate(Request, :count) == 20
   end
@@ -462,10 +466,14 @@ defmodule CommaWeb.SwarmTaskRequestTest do
       activate_binding!(binding, team["id"])
       accounts = [{ctx.token, personal}, {work_token, team}]
 
-      for number <- 1..9 do
-        {token, workspace} = Enum.at(accounts, rem(number, 2))
-        request(token, :post, path(workspace), 201, input(ctx, "active-#{number}"))
-      end
+      %{"id" => team_active_id} =
+        request(work_token, :post, path(team), 201, input(ctx, "active-1"))
+
+      %{"id" => personal_active_id} =
+        request(ctx.token, :post, path(personal), 201, input(ctx, "active-2"))
+
+      seed_request_clones!(team_active_id, "active", [3, 5, 7, 9])
+      seed_request_clones!(personal_active_id, "active", [4, 6, 8])
 
       related =
         from(r in Request, where: r.org_id == ^ctx.org.id and r.bft_user_id == ^ctx.member.id)
@@ -509,10 +517,15 @@ defmodule CommaWeb.SwarmTaskRequestTest do
 
       Repo.update_all(related, set: [status: "completed"])
 
-      for number <- 11..20 do
-        {token, workspace} = Enum.at(accounts, rem(number, 2))
-        request(token, :post, path(workspace), 201, input(ctx, "daily-#{number}"))
-      end
+      %{"id" => team_daily_id} =
+        request(work_token, :post, path(team), 201, input(ctx, "daily-11"))
+
+      %{"id" => personal_daily_id} =
+        request(ctx.token, :post, path(personal), 201, input(ctx, "daily-12"))
+
+      seed_request_clones!(team_daily_id, "daily", [13, 15, 17, 19])
+      seed_request_clones!(personal_daily_id, "daily", [14, 16, 18])
+      request(ctx.token, :post, path(personal), 201, input(ctx, "daily-20"))
 
       for {token, workspace} <- accounts do
         request(token, :post, path(workspace), 429, input(ctx, "over-daily"))
@@ -611,9 +624,11 @@ defmodule CommaWeb.SwarmTaskRequestTest do
 
     SystemsRuntime.put_env(:bridge_for_teams_core, :salix_client, BridgeForTeams.Salix.Erpc)
 
-    for number <- 1..9 do
-      request(ctx.token, :post, path(personal), 201, input(ctx, "in-flight-#{number}"))
-    end
+    %{"id" => first_in_flight_id} =
+      request(ctx.token, :post, path(personal), 201, input(ctx, "in-flight-1"))
+
+    seed_request_clones!(first_in_flight_id, "in-flight", 2..8)
+    request(ctx.token, :post, path(personal), 201, input(ctx, "in-flight-9"))
 
     extra = input(ctx, "after-completion")
     request(ctx.token, :post, path(personal), 429, extra)
@@ -1588,6 +1603,7 @@ defmodule CommaWeb.SwarmTaskRequestTest do
     assert_received {:workspace_request, "run-byo", "cmft.dispatch", %{"id" => frame_id}, _}
     assert frame_id == params["id"]
     assert %{"thread_key" => ^key, "outbound_mode" => "mcp_only"} = params
+    assert Map.take(params["metadata"], ["ephemeral", "retention_days"]) == %{}
     "Bearer " <> token = params["session_mcp"]["cft"]["headers"]["Authorization"]
     assert {:ok, %{srq_id: ^id, device_id: ^device}} = CmftMcpToken.verify(token)
     assert %Request{status: "queued", task_conversation_id: ^key} = Repo.get!(Request, id)
@@ -2142,6 +2158,27 @@ defmodule CommaWeb.SwarmTaskRequestTest do
   defp router_messages(group) do
     assert {:ok, %{"conversation_id" => router}} = RouterConversationInput.ensure(group)
     Conversations.list_group_conversation_messages(group, router)
+  end
+
+  defp seed_request_clones!(template_id, prefix, numbers) do
+    template =
+      Repo.get!(Request, template_id)
+      |> Map.take(Request.__schema__(:fields))
+
+    rows =
+      for number <- numbers do
+        %{
+          template
+          | id: "srq_seed_#{prefix}_#{number}_#{SystemsRuntime.Proc.unique_integer([:positive])}",
+            client_request_id: "#{prefix}-#{number}",
+            dispatch_job_id: nil,
+            task_conversation_id: nil,
+            next_reconcile_at: nil
+        }
+      end
+
+    expected = Enum.count(numbers)
+    assert {^expected, nil} = Repo.insert_all(Request, rows)
   end
 
   defp input(ctx, key) do

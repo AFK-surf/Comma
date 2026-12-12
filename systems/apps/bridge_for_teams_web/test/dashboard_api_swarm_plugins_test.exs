@@ -1,6 +1,4 @@
 defmodule BridgeForTeamsWeb.DashboardAPISwarmPluginsTest do
-  require SystemsRuntime.Proc
-
   @moduledoc """
   The Plugins API behind the React Agent Swarm Plugins page: the swarm's
   product plugins with their enablement and setup attention, one plugin's
@@ -1179,36 +1177,5 @@ defmodule BridgeForTeamsWeb.DashboardAPISwarmPluginsTest do
         do: SystemsRuntime.delete_env(:bridge_for_teams_core, key),
         else: SystemsRuntime.put_env(:bridge_for_teams_core, key, previous)
     end)
-  end
-
-  defp query_count(conn, path) do
-    test_pid = SystemsRuntime.Proc.self()
-    handler = "swarm-plugins-query-count-#{SystemsRuntime.Proc.unique_integer([:positive])}"
-
-    :ok =
-      SystemsRuntime.Telemetry.attach(
-        handler,
-        [:bridge_for_teams, :repo, :query],
-        fn _event, _measurements, _metadata, _config ->
-          if SystemsRuntime.Proc.self() == test_pid,
-            do: SystemsRuntime.Proc.send(test_pid, :repo_query)
-        end,
-        nil
-      )
-
-    try do
-      conn |> get(path) |> json_response(200)
-      count_messages(0)
-    after
-      SystemsRuntime.Telemetry.detach(handler)
-    end
-  end
-
-  defp count_messages(count) do
-    SystemsRuntime.Proc.receive do
-      :repo_query -> count_messages(count + 1)
-    after
-      0 -> count
-    end
   end
 end

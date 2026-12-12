@@ -1,7 +1,6 @@
 import type {
   ChatBeginSendIntentReceipt,
   ChatCommandReceipt,
-  ChatDraftEntry,
   ChatLeasedAcknowledgeIntakeFailuresInput,
   ChatLeasedAttachInput,
   ChatLeasedAttachConversationFilesInput,
@@ -114,9 +113,7 @@ export class ChatCoordinator implements ChatProvider {
     this.#leases.disposeWorkspaceIdle(workspaceId);
   }
 
-  setDraft(
-    input: ChatLeasedSetDraftInput & { entry?: ChatDraftEntry | undefined }
-  ): ChatCommandReceipt {
+  setDraft(input: ChatLeasedSetDraftInput): ChatCommandReceipt {
     return this.#drafts.setDraft(input);
   }
 
@@ -199,9 +196,10 @@ export class ChatCoordinator implements ChatProvider {
     target: ChatTarget,
     text: string,
     requestId: string,
-    messageType?: "quick_chat"
+    messageType?: "quick_chat",
+    extra?: import("../api.ts").QuickChatSendExtra
   ): Effect.Effect<string | undefined, Error> {
-    return this.#sends.sendRequest(target, text, requestId, messageType);
+    return this.#sends.sendRequest(target, text, requestId, messageType, extra);
   }
 
   holdRequest(

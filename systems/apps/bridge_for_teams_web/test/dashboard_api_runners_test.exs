@@ -1,6 +1,4 @@
 defmodule BridgeForTeamsWeb.DashboardAPIRunnersTest do
-  require SystemsRuntime.Proc
-
   @moduledoc """
   The Runners API behind the React Runners page (`/orgs/:org/fin`): the paged
   fleet, the onboarding guide, install commands, runner key revoke/rotate, runner removal, and the
@@ -282,36 +280,5 @@ defmodule BridgeForTeamsWeb.DashboardAPIRunnersTest do
       |> Repo.insert()
 
     %{token: token, api_key: api_key, install_code: install_code}
-  end
-
-  defp query_count(conn, path) do
-    test_pid = SystemsRuntime.Proc.self()
-    handler = "runners-query-count-#{SystemsRuntime.Proc.unique_integer([:positive])}"
-
-    :ok =
-      SystemsRuntime.Telemetry.attach(
-        handler,
-        [:bridge_for_teams, :repo, :query],
-        fn _event, _measurements, _metadata, _config ->
-          if SystemsRuntime.Proc.self() == test_pid,
-            do: SystemsRuntime.Proc.send(test_pid, :repo_query)
-        end,
-        nil
-      )
-
-    try do
-      conn |> get(path) |> json_response(200)
-      count_messages(0)
-    after
-      SystemsRuntime.Telemetry.detach(handler)
-    end
-  end
-
-  defp count_messages(count) do
-    SystemsRuntime.Proc.receive do
-      :repo_query -> count_messages(count + 1)
-    after
-      0 -> count
-    end
   end
 end

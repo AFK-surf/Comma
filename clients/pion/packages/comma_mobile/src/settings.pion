@@ -27,7 +27,7 @@ pub enum Trail {
 
 ///|
 /// What a row does, which sets its colours (SettingsRowRole): a setting or a place, an action, a destructive action.
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum RowRole {
   Standard
   Action

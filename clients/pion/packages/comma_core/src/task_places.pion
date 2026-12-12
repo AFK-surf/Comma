@@ -688,7 +688,7 @@ pub fn Core::task_facet_options(self : Core) -> TaskFacetOptions {
 
 // --- Home "To decide" lightweight per-task message preview (`HomeTaskReviewPreview.tsx`) -------------------------
 
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum TaskPreviewStatus {
   Loading
   Ready(String)
@@ -1015,7 +1015,7 @@ fn new_task_edits() -> TaskEditsState {
 /// a labels change under way and whether the last was refused; what it runs on and its model (none not said); its Worker
 /// sessions (more than one: a Task several work on); a run switch under way, the last refusal's reason and the server's
 /// words for it (`""` none; `failed` where it gave none), and how many switches were taken.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct TaskEdit {
   pub status : String
   pub labels_busy : Bool
@@ -1323,7 +1323,7 @@ pub fn Core::task_activity_earlier(self : Core, conv : String) -> String {
 /// A group of a Task's Activity (taskActivity.ts ChatTaskActivityGroup): what it followed (`brief` the Task's brief,
 /// `follow_up` a later word of a person or a request the Router handed in, with its first line; `""` none), when, and
 /// its milestones' titles with when each was reached and the message each was recorded in (`messageId`).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct TaskActivityGroup {
   pub request : String
   pub request_text : String

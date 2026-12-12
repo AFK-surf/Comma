@@ -879,22 +879,32 @@ defmodule Salix.Bindings.MeetingCalendarTest do
   test "a member's calendar full of all-day and link-less events still lists its meeting", %{
     group: group
   } do
-    filler =
-      for n <- 1..60 do
-        %{
-          "id" => "all-day-#{n}",
-          "iCalUID" => "all-day-#{n}@example.com",
-          "summary" => "Out of office #{n}",
-          "status" => "confirmed",
-          "sequence" => 1,
-          "updated" => "2030-01-02T00:00:00Z",
-          "start" => %{"date" => "2030-01-14"},
-          "end" => %{"date" => "2030-01-15"},
-          "organizer" => %{"self" => true, "email" => "owner@example.com"}
-        }
-      end
+    first_all_day = %{
+      "id" => "all-day-1",
+      "iCalUID" => "all-day-1@example.com",
+      "summary" => "Out of office 1",
+      "status" => "confirmed",
+      "sequence" => 1,
+      "updated" => "2030-01-02T00:00:00Z",
+      "start" => %{"date" => "2030-01-14"},
+      "end" => %{"date" => "2030-01-15"},
+      "organizer" => %{"self" => true, "email" => "owner@example.com"}
+    }
 
-    stub_list(filler ++ [standalone_event("Standup", 1, "2030-01-02T00:00:00Z")], "sync-crowded")
+    # Sync the first filler via the full adapter path, clone the remaining 59
+    # identical S3 projections directly, then sync "Standup" incrementally so it
+    # still lands last with the largest monotonic item ID.
+    stub_list([first_all_day], "sync-crowded-1")
+    assert {:ok, _} = sync_source(group)
+
+    seed_cloned_calendar_items!(
+      group,
+      "2030-01",
+      2..60,
+      fn n -> {"all-day-#{n}", "all-day-#{n}@example.com", "Out of office #{n}"} end
+    )
+
+    stub_list([standalone_event("Standup", 1, "2030-01-02T00:00:00Z")], "sync-crowded")
     assert {:ok, _} = sync_source(group)
 
     assert {:error, :occurrence_limit_exceeded} =
@@ -982,39 +992,59 @@ defmodule Salix.Bindings.MeetingCalendarTest do
   end
 
   test "a paged member scan reads a month with more than 1000 indexed events", %{group: group} do
-    filler =
-      for n <- 1..1001 do
-        %{
-          "id" => "busy-#{n}",
-          "iCalUID" => "busy-#{n}@example.com",
-          "summary" => "Busy #{n}",
-          "status" => "confirmed",
-          "sequence" => 1,
-          "updated" => "2030-01-02T00:00:00Z",
-          "start" => %{"dateTime" => "2030-01-20T10:00:00Z", "timeZone" => "Etc/UTC"},
-          "end" => %{"dateTime" => "2030-01-20T10:30:00Z", "timeZone" => "Etc/UTC"},
-          "organizer" => %{"self" => true, "email" => "owner@example.com"}
-        }
-      end
+    busy_event = fn n ->
+      %{
+        "id" => "busy-#{n}",
+        "iCalUID" => "busy-#{n}@example.com",
+        "summary" => "Busy #{n}",
+        "status" => "confirmed",
+        "sequence" => 1,
+        "updated" => "2030-01-02T00:00:00Z",
+        "start" => %{"dateTime" => "2030-01-20T10:00:00Z", "timeZone" => "Etc/UTC"},
+        "end" => %{"dateTime" => "2030-01-20T10:30:00Z", "timeZone" => "Etc/UTC"},
+        "organizer" => %{"self" => true, "email" => "owner@example.com"}
+      }
+    end
 
-    all = filler ++ [standalone_event("Standup", 1, "2030-01-02T00:00:00Z")]
-
+    # Exercise real multi-page Google Calendar continuation across two pages
+    # ("busy-1" then "busy-2"), clone the remaining 999 filler S3 projections
+    # directly, then sync "Standup" incrementally so it still gets the largest
+    # monotonic item ID on the final page.
     MockExternalHTTP.stub("POST", @proxy_execute_path, fn request ->
-      offset =
+      page_token =
         (request["parameters"] || [])
         |> Enum.find_value("0", &(&1["name"] == "pageToken" && &1["value"]))
-        |> String.to_integer()
 
-      page = Enum.slice(all, offset, 200)
+      case page_token do
+        "0" ->
+          %{"status" => 200, "data" => %{"items" => [busy_event.(1)], "nextPageToken" => "1"}}
 
-      data =
-        if offset + 200 < length(all),
-          do: %{"items" => page, "nextPageToken" => Integer.to_string(offset + 200)},
-          else: %{"items" => page, "nextSyncToken" => "sync-busy"}
-
-      %{"status" => 200, "data" => data}
+        "1" ->
+          %{
+            "status" => 200,
+            "data" => %{"items" => [busy_event.(2)], "nextSyncToken" => "sync-busy-1"}
+          }
+      end
     end)
 
+    assert {:ok, _} = sync_source(group)
+
+    assert {:ok, %{"data" => synced_items}} =
+             Calendar.list_items(group["group_id"], group["calendar_id"])
+
+    assert Enum.sort(Enum.map(synced_items, &get_in(&1, ["object", "title"]))) == [
+             "Busy 1",
+             "Busy 2"
+           ]
+
+    seed_cloned_calendar_items!(
+      group,
+      "2030-01",
+      3..1001,
+      fn n -> {"busy-#{n}", "busy-#{n}@example.com", "Busy #{n}"} end
+    )
+
+    stub_list([standalone_event("Standup", 1, "2030-01-02T00:00:00Z")], "sync-busy")
     assert {:ok, _} = sync_source(group)
 
     assert {:error, :calendar_query_index_budget_exceeded} =
@@ -5572,6 +5602,101 @@ defmodule Salix.Bindings.MeetingCalendarTest do
     source_id = get_in(group, ["calendars", Access.at(0), "source_id"])
 
     refresh_source(group, source_id)
+  end
+
+  defp seed_cloned_calendar_items!(group, month_key, range, spec_fn) do
+    group_id = group["group_id"]
+    calendar_id = group["calendar_id"]
+    source_id = get_in(group, ["calendars", Access.at(0), "source_id"])
+
+    {:ok, %{objects: [%{key: member_key} | _]}} =
+      S3.list(Keys.ctl_calendar_source_members_prefix(group_id, calendar_id, source_id),
+        max_keys: 10
+      )
+
+    template_item_id = Path.basename(member_key, ".json")
+
+    {:ok, template_envelope} =
+      SalixCalendar.Query.envelope(group_id, calendar_id, template_item_id)
+
+    for n <- range do
+      {ext_id, uid, title} = spec_fn.(n)
+      item_id = Ids.new_calendar_item_id()
+      link_id = Ids.new_scheduling_link_id()
+
+      updated_versions =
+        Map.new(template_envelope["versions"] || %{}, fn {gen, %{"base" => base} = version} ->
+          updated_object =
+            (base["object"] || %{})
+            |> Map.put("title", title)
+            |> Map.put("uid", uid)
+
+          shared_fact_hash =
+            updated_object
+            |> Map.take(
+              ~w(@type uid title description start duration timeZone showWithoutTime status recurrenceRules recurrenceOverrides virtualLocations)
+            )
+            |> :erlang.term_to_binary([:deterministic])
+            |> SalixStore.Crypto.hex()
+
+          updated_base =
+            base
+            |> Map.put("scheduling_link_id", link_id)
+            |> Map.put("object", updated_object)
+            |> Map.update("scheduling_identity", nil, fn
+              %{} = identity -> Map.put(identity, "series_uid", uid)
+              other -> other
+            end)
+            |> Map.update("scheduling_revision", nil, fn
+              %{} = revision -> Map.put(revision, "shared_fact_hash", shared_fact_hash)
+              other -> other
+            end)
+
+          {gen, Map.put(version, "base", updated_base)}
+        end)
+
+      updated_origin =
+        Map.update(template_envelope["origin"] || %{}, "external_locator", nil, fn
+          %{} = locator -> Map.put(locator, "event_id", ext_id)
+          other -> other
+        end)
+
+      envelope =
+        template_envelope
+        |> Map.put("calendar_item_id", item_id)
+        |> Map.put("origin", updated_origin)
+        |> Map.put("versions", updated_versions)
+
+      {:ok, _} =
+        S3.put(
+          Keys.ctl_calendar_item(group_id, calendar_id, item_id),
+          Jason.encode!(envelope),
+          if_none_match: "*"
+        )
+
+      {:ok, _} =
+        S3.put(
+          Keys.ctl_calendar_source_member(group_id, calendar_id, source_id, item_id),
+          "{}",
+          if_none_match: "*"
+        )
+
+      {:ok, _} =
+        S3.put(
+          Keys.ctl_calendar_link_member(group_id, calendar_id, link_id, item_id),
+          "{}",
+          if_none_match: "*"
+        )
+
+      {:ok, _} =
+        S3.put(
+          Keys.ctl_calendar_query_month(group_id, calendar_id, month_key, item_id),
+          "{}",
+          if_none_match: "*"
+        )
+    end
+
+    :ok
   end
 
   defp refresh_source(group, source_id) do

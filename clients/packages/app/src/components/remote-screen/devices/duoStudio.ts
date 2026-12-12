@@ -4,6 +4,17 @@
 
 /** The frame's polished metal: a light silver champagne (sRGB), as the device's light finish. */
 export const DUO_METAL_LIGHT = { r: 0.85, g: 0.84, b: 0.81 } as const;
+/** Linear-sRGB base colors for the black finish (matching build-iphone-duo.py DUO_FINISH=black). */
+export const DUO_BLACK_COLORS: Readonly<
+  Record<string, readonly [number, number, number]>
+> = {
+  Frame: [0.05, 0.06, 0.07],
+  Back: [0.07, 0.075, 0.085],
+  CameraPlate: [0.06, 0.07, 0.08],
+  LensRing: [0.05, 0.06, 0.07],
+  AntennaBreak: [0.035, 0.04, 0.045],
+  CameraKey: [0.05, 0.06, 0.07],
+};
 /** How rough each metal of the model is, by its material's name: near mirror for the frame, keys and lens rings. */
 export const DUO_METAL_ROUGHNESS: Readonly<Record<string, number>> = {
   Frame: 0.06,

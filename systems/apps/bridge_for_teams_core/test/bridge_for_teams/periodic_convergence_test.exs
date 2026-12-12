@@ -37,6 +37,7 @@ defmodule BridgeForTeams.PeriodicConvergenceTest do
            ) do
         pid when SystemsRuntime.Proc.is_process(pid) ->
           ref = SystemsRuntime.Proc.make_ref()
+          owner_ref = SystemsRuntime.Proc.monitor(pid)
 
           SystemsRuntime.Proc.send(
             pid,
@@ -44,9 +45,12 @@ defmodule BridgeForTeams.PeriodicConvergenceTest do
           )
 
           SystemsRuntime.Proc.receive do
-            {:continue_dashboard_external_read, ^ref, result} -> result
-          after
-            5_000 -> {:error, :timeout}
+            {:continue_dashboard_external_read, ^ref, result} ->
+              SystemsRuntime.Proc.demonitor(owner_ref, [:flush])
+              result
+
+            {:DOWN, ^owner_ref, :process, ^pid, _reason} ->
+              {:error, :timeout}
           end
 
         _ ->

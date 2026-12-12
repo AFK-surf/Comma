@@ -87,7 +87,8 @@ defmodule CommaWeb.AgentManagement do
              {:ok, choice} <- task_choice(workspace, choice),
              do:
                SalixAgent.ModelChoice.choose(choice, scope.tenant_id,
-                 served: not TeamModelPolicy.team?(workspace)
+                 served: not TeamModelPolicy.team?(workspace),
+                 account_id: scope[:account_id]
                )
 
       :other_product ->

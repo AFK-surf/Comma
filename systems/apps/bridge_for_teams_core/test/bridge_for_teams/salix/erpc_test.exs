@@ -110,9 +110,18 @@ defmodule BridgeForTeams.Salix.ErpcTest do
         Erpc.call(LocalTarget, :wait_and_report, [test_pid], 60_000)
       end)
 
-    assert_receive :local_target_started
+    SystemsRuntime.Proc.receive do
+      :local_target_started -> :ok
+    end
+
     SystemsRuntime.Proc.exit(caller, :kill)
-    assert_receive {:local_target_down, :killed}
+
+    reason =
+      SystemsRuntime.Proc.receive do
+        {:local_target_down, reason} -> reason
+      end
+
+    assert reason == :killed
   end
 
   test "schedule CRUD and workspace reads go over erpc" do

@@ -96,7 +96,7 @@ pub struct NameDropValues {
   pub size_x : Double
   pub size_y : Double
   pub has_screen : Double
-  pub has_blur : Double
+  pub max_lod : Double
   pub stage_x : Double
   pub stage_y : Double
   pub stage_z : Double
@@ -141,7 +141,7 @@ pub struct NameDropValues {
 
 fn nd_values_zero() -> NameDropValues {
   NameDropValues::{
-    size_x: 1.0, size_y: 1.0, has_screen: 0.0, has_blur: 0.0,
+    size_x: 1.0, size_y: 1.0, has_screen: 0.0, max_lod: 0.0,
     stage_x: 0.0, stage_y: 1.0, stage_z: 1.0, lift: 0.0,
     blur: 0.0, backdrop: 1.0, shocking: 0.0, dim: 0.0,
     shock_x: 0.0, shock_y: 0.0, shock_z: 0.0, shock_w: 0.0,
@@ -158,9 +158,13 @@ fn nd_values_zero() -> NameDropValues {
 
 ///|
 /// Packs all 48 floats into `invar_u(0)..invar_u(11)`.
-pub fn NameDropValues::to_uniforms(self : NameDropValues) -> Array[Double] {
+pub fn NameDropValues::to_uniforms(self : NameDropValues, texture_size~ : Option[(Int, Int)] = None) -> Array[Double] {
+  let (tw, th) = match texture_size {
+    Some((w, h)) => (w.to_double(), h.to_double())
+    None => (self.size_x, self.size_y)
+  }
   [
-    self.size_x, self.size_y, self.has_screen, self.has_blur,
+    self.size_x, self.size_y, self.has_screen, self.max_lod,
     self.stage_x, self.stage_y, self.stage_z, self.lift,
     self.blur, self.backdrop, self.shocking, self.dim,
     self.shock_x, self.shock_y, self.shock_z, self.shock_w,
@@ -171,7 +175,7 @@ pub fn NameDropValues::to_uniforms(self : NameDropValues) -> Array[Double] {
     self.ridge_glow_x, self.ridge_glow_y, self.ridge_glow_z, 0.0,
     self.shock_sheen_x, self.shock_sheen_y, self.shock_sheen_z, 0.0,
     self.hint_x, self.hint_y, self.hint_z, self.hint_w,
-    self.hint_move_x, self.hint_move_y, 0.0, 0.0,
+    self.hint_move_x, self.hint_move_y, tw, th,
   ]
 }
 
@@ -209,12 +213,11 @@ pub fn NameDropEffect::new() -> NameDropEffect {
 }
 
 ///|
-/// Computes the NameDrop canvas stage width in physical/logical pixels for a screen `w × h`.
-pub fn quick_chat_stage_width(w : Double, h : Double) -> Double {
-  let by_w = w * 0.46
-  let by_h = h * 0.72
-  let pick = if by_w < by_h { by_w } else { by_h }
-  nd_clamp(pick, 420.0, 880.0)
+/// QuickChatHost main.rs:744–745. Take the minimum in DIPs, then convert to canvas pixels.
+pub fn quick_chat_stage_width(w : Double, h : Double, scale~ : Double = 1.0) -> Double {
+  let dip_w = w / scale
+  let dip_h = h / scale
+  qcw_min(qcw_min(dip_w, 500.0), dip_h * 0.38) * scale
 }
 
 pub fn NameDropEffect::layout(self : NameDropEffect, width : Double, height : Double, stage_width : Double) -> Unit {
@@ -236,13 +239,13 @@ pub fn NameDropEffect::set_voice_level(self : NameDropEffect, level : Double) ->
 }
 
 pub fn NameDropEffect::send(self : NameDropEffect, now : Double) -> Unit {
-  let from = self.values(now, false, false)
+  let from = self.values(now, false, 0.0)
   let lifted = nd_lift * nd_spring((now - self.presented_at) * nd_tempo, 0.0, nd_lift_speed)
   self.phase = NameDropPhase::NdSend(now, from, lifted)
 }
 
 pub fn NameDropEffect::cancel(self : NameDropEffect, now : Double) -> Unit {
-  let from = self.values(now, false, false)
+  let from = self.values(now, false, 0.0)
   self.phase = NameDropPhase::NdCancel(now, from)
 }
 
@@ -264,7 +267,7 @@ fn NameDropEffect::canvas_pt(self : NameDropEffect, x : Double, y : Double) -> (
   (self.stage_left + x * scale, (2556.0 - y) * scale)
 }
 
-pub fn NameDropEffect::values(self : NameDropEffect, now : Double, has_screen : Bool, has_blur : Bool) -> NameDropValues {
+pub fn NameDropEffect::values(self : NameDropEffect, now : Double, has_screen : Bool, max_lod : Double) -> NameDropValues {
   let scale = self.stage_width / 1179.0
   let base_hint_y = self.canvas_pt(589.0, 694.5).1
   let still = NameDropValues::{
@@ -272,7 +275,7 @@ pub fn NameDropEffect::values(self : NameDropEffect, now : Double, has_screen : 
     size_x: self.width,
     size_y: self.height,
     has_screen: if has_screen { 1.0 } else { 0.0 },
-    has_blur: if has_blur { 1.0 } else { 0.0 },
+    max_lod,
     stage_x: self.stage_left,
     stage_y: self.stage_width,
     stage_z: self.stage_height,
@@ -286,7 +289,7 @@ pub fn NameDropEffect::values(self : NameDropEffect, now : Double, has_screen : 
       size_x: still.size_x,
       size_y: still.size_y,
       has_screen: still.has_screen,
-      has_blur: still.has_blur,
+      max_lod: still.max_lod,
       stage_x: still.stage_x,
       stage_y: still.stage_y,
       stage_z: still.stage_z,
@@ -394,22 +397,6 @@ pub fn NameDropEffect::values(self : NameDropEffect, now : Double, has_screen : 
 // --- Portable GLSL ES 3.00 shaders (Metal / Vulkan / GLES3 / D3D11 FXC) ---------------------------------------------
 
 ///|
-/// Separable 9-tap Gaussian pre-blur pass for captured desktop textures (`invar_tex0` -> blurred target `invar_tex1`).
-/// `u0 = (step_x, step_y, 0.0, 0.0)` in UV coordinates. Passes `ShaderSource::try_portable`.
-pub fn namedrop_blur_shader() -> String {
-  "vec4 invar_frag(vec2 uv) {\n" +
-  "  vec4 u0 = invar_u(0);\n" +
-  "  vec2 step_uv = u0.xy;\n" +
-  "  vec4 acc = invar_tex0(clamp(uv, vec2(0.0), vec2(1.0))) * 0.204164;\n" +
-  "  acc = acc + invar_tex0(clamp(uv + step_uv * 1.407333, vec2(0.0), vec2(1.0))) * 0.304005;\n" +
-  "  acc = acc + invar_tex0(clamp(uv - step_uv * 1.407333, vec2(0.0), vec2(1.0))) * 0.304005;\n" +
-  "  acc = acc + invar_tex0(clamp(uv + step_uv * 3.294215, vec2(0.0), vec2(1.0))) * 0.093913;\n" +
-  "  acc = acc + invar_tex0(clamp(uv - step_uv * 3.294215, vec2(0.0), vec2(1.0))) * 0.093913;\n" +
-  "  return vec4(clamp(acc.rgb, vec3(0.0), vec3(1.0)), 1.0);\n" +
-  "}\n"
-}
-
-///|
 /// Exact 1:1 separable dim factor from `effect.hlsl:226`:
 /// `dim_v * (1 - smoothstep(0.40, 0.64, q.y)) * (1 - smoothstep(0.4, 1.6, |q.x|))`.
 pub fn namedrop_dim_alpha(dim_v : Double, qx : Double, qy : Double) -> Double {
@@ -419,8 +406,7 @@ pub fn namedrop_dim_alpha(dim_v : Double, qx : Double, qy : Double) -> Double {
 
 ///|
 /// 1:1 portable GLSL ES 3.00 port of `effect.hlsl` / `NameDropEffect.swift`.
-/// Zero top-level `static const`, zero `pow(0, ...)` NaN, zero division by zero, all `invar_u`/`invar_tex*` inside
-/// `invar_frag`. Verified by `ShaderSource::try_portable` across Metal, Vulkan/GLES3, and Windows D3D11 FXC.
+/// Invar composites a premultiplied overlay. Return only the contribution needed over the live desktop.
 pub fn namedrop_shader() -> String {
   "float nd_sq(float x) { return x * x; }\n" +
   "float nd_sstep(float a, float b, float x) {\n" +
@@ -458,6 +444,20 @@ pub fn namedrop_shader() -> String {
   "  float lens = mesh_deriv * 0.010 * shock_v.y + mesh_body * 0.00105 * shock_v.y + recoil_deriv * 0.0035 * shock_v.w;\n" +
   "  float dx = nrm.x * lens - 0.03 * across * curve * mesh_body * shock_v.y;\n" +
   "  return vec2(dx, nrm.y * lens + nd_lift_at(q.y, lift_v)) * strength;\n" +
+  "}\n" +
+  "vec3 nd_screen_lod(vec2 px, vec2 tex_sz, float lod) {\n" +
+  "  return invar_tex0_lod(vec2(px.x / tex_sz.x, 1.0 - px.y / tex_sz.y), lod).rgb;\n" +
+  "}\n" +
+  "vec3 nd_screen_at(vec2 px, vec2 tex_sz, float sigma, float max_lod) {\n" +
+  "  if (sigma < 0.5) { return nd_screen_lod(px, tex_sz, 0.0); }\n" +
+  "  float lod = clamp(log2(sigma / 1.5), 0.0, max_lod);\n" +
+  "  vec3 acc = nd_screen_lod(px, tex_sz, lod) * 0.2;\n" +
+  "  float rad = sigma * 1.1;\n" +
+  "  for (int i = 0; i < 8; i = i + 1) {\n" +
+  "    float ang = 6.2831853 * (float(i) + 0.5) / 8.0;\n" +
+  "    acc = acc + nd_screen_lod(px + vec2(cos(ang), sin(ang)) * rad, tex_sz, lod) * 0.1;\n" +
+  "  }\n" +
+  "  return acc;\n" +
   "}\n" +
   "float nd_glow_alpha(vec2 px, vec2 ctr, vec2 sz) {\n" +
   "  vec2 half_sz = max(sz * 0.5, vec2(1.0));\n" +
@@ -583,7 +583,7 @@ pub fn namedrop_shader() -> String {
   "  vec4 u11 = invar_u(11);\n" +
   "  vec2 sz = max(u0.xy, vec2(1.0));\n" +
   "  float has_scr = u0.z;\n" +
-  "  float has_blr = u0.w;\n" +
+  "  float max_lod = u0.w;\n" +
   "  vec3 stage = u1.xyz;\n" +
   "  float lift_v = u1.w;\n" +
   "  float blur_v = u2.x;\n" +
@@ -611,16 +611,15 @@ pub fn namedrop_shader() -> String {
   "      dark_mul = mix(1.0, nd_dark_arc(duv), u7.w);\n" +
   "    }\n" +
   "  }\n" +
+  // Without a capture keep the desktop visible through local light and shade instead of painting black.
   "  if (has_scr < 0.5) {\n" +
-  "    float dark_a = clamp(dim_a * 0.35 + (1.0 - dark_mul), 0.0, 0.65);\n" +
-  "    vec3 add_rgb = bloom_rgb + rainbow_rgb * u6.w + light_rgb;\n" +
-  "    float add_m = max(add_rgb.r, max(add_rgb.g, add_rgb.b));\n" +
-  "    float out_a = clamp(max(dark_a, add_m), 0.0, 1.0);\n" +
-  "    vec3 pm = clamp(add_rgb, vec3(0.0), vec3(out_a));\n" +
-  "    return vec4(pm, out_a);\n" +
+  "    float shade = 1.0 - (1.0 - dim_a) * dark_mul;\n" +
+  "    vec3 glow = clamp((bloom_rgb + rainbow_rgb * u6.w) * dark_mul + light_rgb, vec3(0.0), vec3(1.0));\n" +
+  "    return vec4(glow, max(shade, max(glow.r, max(glow.g, glow.b))));\n" +
   "  }\n" +
-  "  vec2 base_uv = clamp(vec2(px.x / sz.x, 1.0 - px.y / sz.y), vec2(0.0), vec2(1.0));\n" +
-  "  vec3 base = invar_tex0(base_uv).rgb;\n" +
+  // SHORT_OF_TOP leaves the bottom edge fixed. Each pixel samples the same desktop row.
+  "  vec2 tex_sz = u11.zw;\n" +
+  "  vec3 base = nd_screen_lod(px, tex_sz, 0.0);\n" +
   "  vec3 color = base;\n" +
   "  vec2 ctr = vec2(stage.x + stage.y * 0.5, 0.0);\n" +
   "  float half_w = min(sz.x * 0.5, stage.y * 0.5 * 1.36);\n" +
@@ -635,48 +634,18 @@ pub fn namedrop_shader() -> String {
   "    vec2 src_px = clamp(px + vec2(disp.x * stage.y, disp.y * stage.z), lo, hi);\n" +
   "    float boundary = 0.44 + 0.020 * q.x * q.x;\n" +
   "    float blur_mask = min(1.0, (1.0 - nd_sstep(boundary - 0.055, boundary + 0.13, q.y)) * 1.1) * nd_strength_across(q.x);\n" +
-  "    float sigma = blur_v * blur_mask;\n" +
-  "    vec2 suv = clamp(vec2(src_px.x / sz.x, 1.0 - src_px.y / sz.y), vec2(0.0), vec2(1.0));\n" +
-  "    vec3 moved = invar_tex0(suv).rgb;\n" +
-  "    if (sigma >= 0.5) {\n" +
-  "      float bmix = has_blr > 0.5 ? clamp(sigma / 10.0, 0.0, 1.0) : 0.0;\n" +
-  "      vec3 c0 = mix(invar_tex0(suv).rgb, invar_tex1(suv).rgb, bmix);\n" +
-  "      vec3 acc = c0 * 0.2;\n" +
-  "      float rad = sigma * 1.1;\n" +
-  "      for (int i = 0; i < 8; i = i + 1) {\n" +
-  "        float ang = 6.2831853 * (float(i) + 0.5) / 8.0;\n" +
-  "        vec2 tp = src_px + vec2(cos(ang), sin(ang)) * rad;\n" +
-  "        vec2 tuv = clamp(vec2(tp.x / sz.x, 1.0 - tp.y / sz.y), vec2(0.0), vec2(1.0));\n" +
-  "        acc = acc + mix(invar_tex0(tuv).rgb, invar_tex1(tuv).rgb, bmix) * 0.1;\n" +
-  "      }\n" +
-  "      moved = acc;\n" +
-  "    }\n" +
+  "    vec3 moved = nd_screen_at(src_px, tex_sz, blur_v * blur_mask, max_lod);\n" +
   "    if (u4.y > 0.0) {\n" +
   "      float curve = min(abs(q.x), 1.0);\n" +
   "      float dist_y = (px.y - u4.x) / max(stage.z, 1.0) - 0.045 * curve * curve;\n" +
   "      float band = exp(-nd_sq(dist_y / 0.17)) * nd_strength_across(q.x) * u4.y;\n" +
   "      if (band > 0.002) {\n" +
   "        float fr_sigma = 8.0 * su;\n" +
-  "        float fr_bmix = has_blr > 0.5 ? clamp(fr_sigma / 10.0, 0.0, 1.0) : 0.0;\n" +
-  "        float fr_rad = fr_sigma * 1.1;\n" +
-  "        vec2 r_px = src_px + vec2(0.0, u4.z);\n" +
-  "        vec2 b_px = src_px - vec2(0.0, u4.z);\n" +
-  "        vec2 ruv = clamp(vec2(r_px.x / sz.x, 1.0 - r_px.y / sz.y), vec2(0.0), vec2(1.0));\n" +
-  "        vec2 buv = clamp(vec2(b_px.x / sz.x, 1.0 - b_px.y / sz.y), vec2(0.0), vec2(1.0));\n" +
-  "        float fr_r = mix(invar_tex0(ruv).r, invar_tex1(ruv).r, fr_bmix) * 0.2;\n" +
-  "        float fr_g = mix(invar_tex0(suv).g, invar_tex1(suv).g, fr_bmix) * 0.2;\n" +
-  "        float fr_b = mix(invar_tex0(buv).b, invar_tex1(buv).b, fr_bmix) * 0.2;\n" +
-  "        for (int j = 0; j < 8; j = j + 1) {\n" +
-  "          float jang = 6.2831853 * (float(j) + 0.5) / 8.0;\n" +
-  "          vec2 joff = vec2(cos(jang), sin(jang)) * fr_rad;\n" +
-  "          vec2 tr = clamp(vec2((r_px.x + joff.x) / sz.x, 1.0 - (r_px.y + joff.y) / sz.y), vec2(0.0), vec2(1.0));\n" +
-  "          vec2 tg = clamp(vec2((src_px.x + joff.x) / sz.x, 1.0 - (src_px.y + joff.y) / sz.y), vec2(0.0), vec2(1.0));\n" +
-  "          vec2 tb = clamp(vec2((b_px.x + joff.x) / sz.x, 1.0 - (b_px.y + joff.y) / sz.y), vec2(0.0), vec2(1.0));\n" +
-  "          fr_r = fr_r + mix(invar_tex0(tr).r, invar_tex1(tr).r, fr_bmix) * 0.1;\n" +
-  "          fr_g = fr_g + mix(invar_tex0(tg).g, invar_tex1(tg).g, fr_bmix) * 0.1;\n" +
-  "          fr_b = fr_b + mix(invar_tex0(tb).b, invar_tex1(tb).b, fr_bmix) * 0.1;\n" +
-  "        }\n" +
-  "        moved = mix(moved, vec3(fr_r, fr_g, fr_b), band);\n" +
+  "        vec2 fringe = vec2(0.0, u4.z);\n" +
+  "        vec3 fringed = vec3(nd_screen_at(src_px + fringe, tex_sz, fr_sigma, max_lod).r,\n" +
+  "                            nd_screen_at(src_px, tex_sz, fr_sigma, max_lod).g,\n" +
+  "                            nd_screen_at(src_px - fringe, tex_sz, fr_sigma, max_lod).b);\n" +
+  "        moved = mix(moved, fringed, band);\n" +
   "      }\n" +
   "    }\n" +
   "    color = mix(base, moved, fade * backdrop_v);\n" +
@@ -689,12 +658,12 @@ pub fn namedrop_shader() -> String {
   "  }\n" +
   "  color = color * dark_mul;\n" +
   "  color = color + light_rgb;\n" +
-  "  float edge_top = 1.0 - nd_sstep(stage.z * 0.85, stage.z * 0.95, px.y);\n" +
-  "  float light_m = max(light_rgb.r, max(light_rgb.g, light_rgb.b)) + max(bloom_rgb.r, max(bloom_rgb.g, bloom_rgb.b));\n" +
-  "  float cov = clamp(max(fade * backdrop_v, max(dim_a, max(u6.w, light_m * 2.0))), 0.0, 1.0) * edge_top;\n" +
-  "  float alpha = nd_sstep(0.0, 0.04, cov);\n" +
-  "  vec3 out_rgb = clamp(color, vec3(0.0), vec3(1.0)) * alpha;\n" +
-  "  return vec4(out_rgb, alpha);\n" +
+  "  // Solve rgb + (1 - alpha) * base = color with the smallest alpha for which 0 <= rgb <= alpha.\n" +
+  "  // Unchanged desktop pixels then pass through even when the rainbow layer is active elsewhere.\n" +
+  "  vec3 delta = clamp(color, vec3(0.0), vec3(1.0)) - base;\n" +
+  "  vec3 cover = max(-delta / max(base, vec3(0.00001)), delta / max(vec3(1.0) - base, vec3(0.00001)));\n" +
+  "  float alpha = clamp(max(cover.r, max(cover.g, cover.b)), 0.0, 1.0);\n" +
+  "  return vec4(clamp(delta + base * alpha, vec3(0.0), vec3(alpha)), alpha);\n" +
   "}\n"
 }
 
@@ -703,28 +672,29 @@ pub fn namedrop_shader() -> String {
 ///|
 /// Mounts the full-screen transparent click-through NameDrop GPU effect inside `parent`.
 /// All animation ticks and exit-completion timers are anchored on `parent`'s own visible `View` clock (so hiding
-/// the main window never stalls Quick Chat animations). Cleanly releases all `ShaderTarget` / `GpuPass` resources
-/// on unmount.
+/// the main window never stalls Quick Chat animations). The canvas belongs to this view. The desktop can supply
+/// a pass already bound to the main window.
 pub fn quick_chat_effect_node(
   parent : view::View,
   model : comma_app_state::AppModel,
+  effect_pass~ : Option[ui::GpuPass] = None,
   screen_target~ : Option[ui::ShaderTarget] = None,
   screen_target_by~ : Option[() -> Option[ui::ShaderTarget]] = None,
+  revealing~ : () -> Bool = fn() { false },
   on_exit_done~ : () -> Unit = fn() { () },
-  on_frame~ : (NameDropValues) -> Unit = fn(_v : NameDropValues) { () },
+  on_frame~ : (NameDropValues, Bool, Int) -> Unit = fn(_, _, _) { () },
   preview_time~ : Option[Double] = None,
   preview_phase~ : Option[String] = None,
 ) -> Unit {
   let _ = parent.box(fn(fx : view::View) -> Unit {
     let _ = fx.over(view::Live::Is(true)).points(view::Live::Is(false)).clips(view::Live::Is(true)).hides(view::Live::Is(true))
     let effect = NameDropEffect::new()
-    let main_pass = ui::GpuPass::portable(namedrop_shader())
-    let blur_pass = ui::GpuPass::portable(namedrop_blur_shader())
-    let canvas = ui::GpuCanvas::new(fx, cap=2.0)
-    let blur_tmp : signals::Ref[Option[ui::ShaderTarget]] = signals::ref_new(None)
-    let blur_out : signals::Ref[Option[ui::ShaderTarget]] = signals::ref_new(None)
-    let blur_rev = signals::ref_new(-1)
-    let blur_tex_id = signals::ref_new(-1)
+    let main_pass = match effect_pass {
+      Some(pass) => pass
+      None => ui::GpuPass::portable(namedrop_shader())
+    }
+    // Windows supports display scaling up to 500%. Keep one canvas pixel per display pixel.
+    let canvas = ui::GpuCanvas::new(fx, cap=5.0)
     let origin_ms = hostapi::now()
     let clock_s = signals::ref_new(0.0)
     let phase_seen : signals::Ref[comma_app_state::QuickChatOverlayPhase] = signals::ref_new(comma_app_state::QuickChatOverlayPhase::QcClosed)
@@ -732,6 +702,8 @@ pub fn quick_chat_effect_node(
     let pumping = signals::ref_new(false)
     let gpu_on = signals::signal(false)
     let frame_tick = signals::signal(0)
+    let frame_ms = 1000.0 / 60.0
+    let was_revealing = signals::ref_new(false)
 
     let current_target = fn() -> Option[ui::ShaderTarget] {
       match screen_target_by {
@@ -740,53 +712,9 @@ pub fn quick_chat_effect_node(
       }
     }
 
-    fx.owns(fn() {
-      match blur_tmp.v { Some(t) => t.destroy(); None => () }
-      match blur_out.v { Some(t) => t.destroy(); None => () }
-      blur_tmp.v = None
-      blur_out.v = None
-      blur_rev.v = -1
-      blur_tex_id.v = -1
-    })
-
-    let ensure_blur = fn(src : ui::ShaderTarget) -> Option[ui::ShaderTarget] {
-      if !src.is_alive() || src.rev() <= 0 {
-        return None
-      }
-      let tid = src.texture_id()
-      if blur_tex_id.v == tid && blur_rev.v == src.rev() {
-        return blur_out.v
-      }
-      let bw = if src.width() / 2 > 1 { src.width() / 2 } else { 1 }
-      let bh = if src.height() / 2 > 1 { src.height() / 2 } else { 1 }
-      let tmp = match blur_tmp.v {
-        Some(t) if t.is_alive() => { t.resize(bw, bh); t }
-        _ => { let t = ui::ShaderTarget::new(bw, bh, float16=false); blur_tmp.v = Some(t); t }
-      }
-      let out = match blur_out.v {
-        Some(t) if t.is_alive() => { t.resize(bw, bh); t }
-        _ => { let t = ui::ShaderTarget::new(bw, bh, float16=false); blur_out.v = Some(t); t }
-      }
-      match blur_pass.get(fx) {
-        Some(sh) => {
-          let sx = 1.0 / bw.to_double()
-          let sy = 1.0 / bh.to_double()
-          let ok1 = sh.run(tmp, uniforms=[sx, 0.0, 0.0, 0.0], inputs=[tid])
-          let ok2 = if ok1 { sh.run(out, uniforms=[0.0, sy, 0.0, 0.0], inputs=[tmp.texture_id()]) } else { false }
-          if ok2 {
-            blur_tex_id.v = tid
-            blur_rev.v = src.rev()
-            Some(out)
-          } else {
-            None
-          }
-        }
-        None => None
-      }
-    }
-
     let _ = fx.box(fn(img : view::View) -> Unit {
       let _ = canvas.show_in(img.over(view::Live::Is(true)).points(view::Live::Is(false)))
+      .alpha(view::Live::By(fn() { if gpu_on.get() { 1.0 } else { 0.0 } }))
     })
 
     // Sync NameDropEffect state machine with QuickChatState phase & voice level.
@@ -840,7 +768,7 @@ pub fn quick_chat_effect_node(
 
     let now_elapsed_s = fn() -> Double {
       let dt = (hostapi::now() - origin_ms) / 1000.0
-      if dt > clock_s.v { dt } else { clock_s.v + 0.016 }
+      if dt > clock_s.v { dt } else { clock_s.v + frame_ms / 1000.0 }
     }
 
     let step : signals::Ref[() -> Unit] = signals::ref_new(fn() { () })
@@ -867,22 +795,31 @@ pub fn quick_chat_effect_node(
           }
         _ => ()
       }
-      let _ = ui::after(fx, 16.0, fn() { (step.v)() }, later=true)
+      let _ = ui::after(fx, frame_ms, fn() { (step.v)() }, later=true)
     }
 
     fx.reacts(fn() {
       let st = model.quick_chat.state.get()
       let (w, h) = fx.laid_size_told().unwrap_or((0.0, 0.0))
       let tick = frame_tick.get()
+      let pending = revealing()
+      // src() subscribes to the texture revision. Once live, the frame clock samples the
+      // latest texture without a second full-screen draw for each arriving desktop frame.
       let (scr_tid, scr_rev) = match current_target() {
-        Some(t) if t.is_alive() => { let _ = t.src(); (t.texture_id(), t.rev()) }
+        Some(t) if t.is_alive() => {
+          let rev = signals::untracked(fn() { t.rev() })
+          if pending || rev == 0 || preview_time.is_some() {
+            let _ = t.src()
+            (t.texture_id(), rev)
+          } else {
+            (t.texture_id(), -1)
+          }
+        }
         _ => (-1, 0)
       }
-      // Include `tick` and `(scr_tid, scr_rev)` in the observed tuple so Invar's `view.pion` triggers
-      // per-frame redraws during exit shockwave and switches immediately when a new capture generation lands.
-      (st, w, h, scr_tid, scr_rev, tick)
-    }, fn(arg : (comma_app_state::QuickChatState, Double, Double, Int, Int, Int)) {
-      let (st, w, h, _scr_tid, _scr_rev, _tick) = arg
+      (st, w, h, fx.pixel_scale(), scr_tid, scr_rev, tick, pending)
+    }, fn(arg : (comma_app_state::QuickChatState, Double, Double, Double, Int, Int, Int, Bool)) {
+      let (st, w, h, scale, _scr_tid, _scr_rev, tick, pending) = arg
       if w < 1.0 || h < 1.0 {
         return
       }
@@ -894,57 +831,38 @@ pub fn quick_chat_effect_node(
           clock_s.v
         }
       }
-      sync_phase(st, now)
       let (pw, ph) = signals::untracked(fn() { canvas.pixels(w, h) })
       let pw_d = pw.to_double()
       let ph_d = ph.to_double()
-      let stage_w = quick_chat_stage_width(pw_d, ph_d)
-      effect.layout(pw_d, ph_d, stage_w)
-      let mut has_scr = false
-      let mut has_blr = false
+      effect.layout(pw_d, ph_d, quick_chat_stage_width(pw_d, ph_d, scale=nd_clamp(scale, 1.0, 5.0)))
+      sync_phase(st, now)
+      if was_revealing.v && !pending && preview_time is None &&
+         (st.phase == comma_app_state::QuickChatOverlayPhase::QcListening || st.phase == comma_app_state::QuickChatOverlayPhase::QcEditing) {
+        effect.present(now)
+        effect.set_voice_level(st.voice_level)
+      }
+      was_revealing.v = pending
       let ins : Array[Int] = []
-      match signals::untracked(current_target) {
+      let (lod, texture_size) = match signals::untracked(current_target) {
         Some(t) if t.is_alive() && t.rev() > 0 => {
-          has_scr = true
           ins.push(t.texture_id())
-          match ensure_blur(t) {
-            Some(bt) => {
-              has_blr = true
-              ins.push(bt.texture_id())
-            }
-            None => ()
-          }
+          let side = if t.width() > t.height() { t.width() } else { t.height() }
+          ((31 - side.leading_zeros()).to_double(), Some((t.width(), t.height())))
         }
-        _ => ()
+        _ => (0.0, None)
       }
-      let vals = effect.values(now, has_scr, has_blr)
-      on_frame(vals)
-      if hostapi::layer_supported() && canvas.draw(main_pass, w, h, uniforms=vals.to_uniforms(), inputs=ins) {
-        if !gpu_on.untracked() {
-          gpu_on.set(true)
-        }
-      }
+      let vals = effect.values(now, !ins.is_empty(), lod)
+      let drawn = hostapi::layer_supported() && canvas.draw(main_pass, w, h, uniforms=vals.to_uniforms(texture_size~), inputs=ins)
+      // Draw offscreen while waiting. Expose only the newly restarted entrance.
+      let visible = drawn && !pending
+      if gpu_on.untracked() != visible { gpu_on.set(visible) }
+      on_frame(vals, drawn, tick)
       if preview_time is None && st.is_open() && !pumping.v {
         pumping.v = true
-        let _ = ui::after(fx, 16.0, fn() { (step.v)() }, later=true)
+        let _ = ui::after(fx, frame_ms, fn() { (step.v)() }, later=true)
       }
     })
 
-    // Lightweight gradient fallback when running in headless Tester (where GPU shader hooks are absent).
-    fx.show(fn() { !gpu_on.get() }, fn(flat : view::View) -> Unit {
-      let _ = flat.over(view::Live::Is(true)).points(view::Live::Is(false))
-      let vis = comma_ui::eased_by(flat, fn() {
-        let p = model.quick_chat.state.get().phase
-        p != comma_app_state::QuickChatOverlayPhase::QcClosed && !(p is comma_app_state::QuickChatOverlayPhase::QcLeaving(_))
-      }, comma_tokens::ms_dialog_enter, comma_tokens::ease_smooth_out)
-      let _ = flat.box(fn(g : view::View) -> Unit {
-        let _ = g
-        .over(view::Live::Is(true))
-        .points(view::Live::Is(false))
-        .alpha(view::Live::By(fn() { vis.shown(g) * 0.55 }))
-        .gradient(view::Live::Is(Some(paint_gradient(with_alpha(comma_tokens::palette_brand_900, 0.0), with_alpha(comma_tokens::palette_brand_600, 0.72)))))
-      })
-    })
   })
 }
 
@@ -1111,6 +1029,8 @@ pub fn quick_chat_panel_node(
   auto_focus~ : Bool = true,
   focused~ : () -> Bool = fn() { ui::this_window_focused() },
   rise~ : () -> Double = fn() { quick_chat_words_rise(1080.0) },
+  revealing~ : () -> Bool = fn() { false },
+  on_hit_rects~ : (Array[(Double, Double, Double, Double)]) -> Unit = fn(_) { () },
 ) -> Unit {
   // (Windows draws it as its native QuickChatHost did: quick_chat_words.pion)
   let words_layer = model.platform == comma_app_state::Platform::Windows
@@ -1139,6 +1059,7 @@ pub fn quick_chat_panel_node(
   let _ = parent.box(fn(stage : view::View) -> Unit {
     let _ = stage
     .over(view::Live::Is(true))
+    .alpha(view::Live::By(fn() { if revealing() { 0.0 } else { 1.0 } }))
     .lines_up(view::Live::Is(Some(view::Along::Middle)))
     .lies_along(view::Live::Is(view::Lies::End))
     .padding(view::Live::Is(if words_layer { (0.0, 0.0, 0.0, 0.0) } else { (comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl, 44.0) }))
@@ -1290,12 +1211,75 @@ pub fn quick_chat_panel_node(
       p != comma_app_state::QuickChatOverlayPhase::QcClosed && !(p is comma_app_state::QuickChatOverlayPhase::QcLeaving(_))
     }, comma_tokens::ms_dialog_enter, comma_tokens::ease_smooth_out)
 
-    // Keep ui::Field synced with external voice transcripts or draft restoration without breaking caret.
-    stage.reacts(fn() { model.quick_chat.state.get() }, fn(st : comma_app_state::QuickChatState) {
-      if field.text() != st.text {
-        field.set(st.text)
+    // Keep ui::Field synced with external voice transcripts or draft restoration without breaking caret/selection
+    // or active IME composition (`editor.rs:243-255`, `main.rs:follow_editing`).
+    let seen_tail_seq : signals::Ref[Int] = signals::ref_new(0)
+    let deferred_tail : signals::Ref[Option[(Int, String, String)]] = signals::ref_new(None)
+    let apply_field_tail = fn(from : String, to : String) -> (String, Bool) {
+      let cur = signals::untracked(fn() { field.text() })
+      let (merged, changed) = comma_app_state::quick_chat_replace_prefix(cur, from, to)
+      if !changed {
+        return (cur, false)
       }
-      if auto_focus && st.is_open() && !(st.phase is comma_app_state::QuickChatOverlayPhase::QcLeaving(_)) {
+      let (anchor, caret) = field.selection()
+      let from_len = utf16::len(from)
+      let to_len = utf16::len(to)
+      let shift = fn(at : Int) -> Int {
+        if at >= from_len {
+          at + to_len - from_len
+        } else if at < to_len {
+          at
+        } else {
+          to_len
+        }
+      }
+      let next_anchor = shift(anchor)
+      let next_caret = shift(caret)
+      field.set(merged)
+      field.set_selection(next_anchor, next_caret)
+      (merged, true)
+    }
+    stage.reacts(fn() { (model.quick_chat.state.get(), field.composing(), revealing()) }, fn(pair : (comma_app_state::QuickChatState, Bool, Bool)) {
+      let (st, composing, pending) = pair
+      let is_tail_event = st.edit_tail_seq != seen_tail_seq.v
+      if is_tail_event {
+        seen_tail_seq.v = st.edit_tail_seq
+      }
+      if !st.is_open() || (st.phase is comma_app_state::QuickChatOverlayPhase::QcLeaving(_)) {
+        deferred_tail.v = None
+      } else if composing {
+        if is_tail_event && st.edit_tail_from != st.edit_tail_to {
+          deferred_tail.v = match deferred_tail.v {
+            Some((prev_sid, orig_from, _)) if prev_sid == st.session_id =>
+              Some((st.session_id, orig_from, st.edit_tail_to))
+            _ => Some((st.session_id, st.edit_tail_from, st.edit_tail_to))
+          }
+        }
+      } else {
+        match deferred_tail.v {
+          Some((prev_sid, orig_from, final_to)) => {
+            deferred_tail.v = None
+            if prev_sid == st.session_id && st.phase == comma_app_state::QuickChatOverlayPhase::QcEditing {
+              let (merged, changed) = apply_field_tail(orig_from, final_to)
+              if changed && merged != st.text {
+                model.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::EditTailUpdated(st.session_id, orig_from, final_to)))
+              }
+            }
+          }
+          None =>
+            if signals::untracked(fn() { field.text() }) != st.text {
+              if is_tail_event && st.phase == comma_app_state::QuickChatOverlayPhase::QcEditing {
+                let (merged, changed) = apply_field_tail(st.edit_tail_from, st.edit_tail_to)
+                if !changed || merged != st.text {
+                  field.set(st.text)
+                }
+              } else {
+                field.set(st.text)
+              }
+            }
+        }
+      }
+      if auto_focus && !pending && st.is_open() && !(st.phase is comma_app_state::QuickChatOverlayPhase::QcLeaving(_)) {
         match field_view.v {
           Some(fv) if fv.alive() => { let _ = fv.ask_focus() }
           _ => ()
@@ -1418,6 +1402,8 @@ pub fn quick_chat_panel_node(
           let hint = quick_chat_resume_trigger(model).hint_key
           if hint != "" { msg("quick_chat_resume", args=[("key", hint)]) } else { "" }
         },
+        revealing~,
+        on_hit_rects~,
       )
       return
     }

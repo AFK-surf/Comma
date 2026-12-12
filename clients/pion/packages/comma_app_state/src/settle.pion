@@ -10,7 +10,7 @@ pub let resize_quiet_ms : Double = 500.0
 
 ///|
 /// What can happen to the window's size.
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum ResizeEvent {
   // A resize frame at this moment.
   Resized(Double)
@@ -24,7 +24,7 @@ pub enum ResizeEvent {
 
 ///|
 /// Whether a resize is in flight, and when its quiet period runs out.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct ResizeState {
   resizing : Bool
   quiet_until : Double
@@ -53,7 +53,7 @@ pub fn ResizeState::transitions_on(self : ResizeState) -> Bool {
 ///|
 /// A surface kept mounted while hidden (Home under another route): whether it is seen, and the draft selection it
 /// holds while hidden (commaSurfacePause.ts stashes the selection as it hides and gives it back as it shows).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct Surface {
   seen : Bool
   kept_selection : Option[(Int, Int)]

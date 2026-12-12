@@ -76,6 +76,7 @@ fn tray_test_model() -> comma_app_state::AppModel {
 fn tray_test_extras() -> TrayMenuExtras {
   TrayMenuExtras::{
     open_keys: "Alt+,",
+    point_to_ask_enabled: false,
     quick_chat_enabled: true,
     quick_chat_hint: tray_shortcut_display("tap:meta", comma_app_state::Platform::MacOS),
     usage_refreshing: false,
@@ -689,4 +690,27 @@ test "tray: Quit shows ⌘Q on the Mac and no shortcut on Windows, where Ctrl+Q 
   debug_assert(hint(tray_test_model()) == "⌘ Q", "the Mac: ⌘Q")
   let win = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, platform=comma_app_state::Platform::Windows)
   debug_assert(hint(win) == "", "Windows: none: \{hint(win)}")
+}
+
+test "point_ask: the signed-in Mac menu dispatches the third action" {
+  let m = tray_test_model()
+  debug_assert(!tray_menu_snapshot(m,tray_test_extras()).row_ids.contains("action:point-ask"),"off by default")
+  let on = TrayMenuExtras::{ ..tray_test_extras(), point_to_ask_enabled: true }
+  let win = comma_app_state::AppModel::new(route=.Home, platform=.Windows)
+  let login = comma_app_state::AppModel::new(route=.Login, platform=.MacOS)
+  for other in [win,login] {
+    debug_assert(!tray_menu_snapshot(other,on).row_ids.contains("action:point-ask"),"only signed-in Mac")
+  }
+  let order = tray_menu_snapshot(m,on).row_ids
+  debug_assert(order[2] == "action:point-ask","third action")
+  let rest : Array[String] = []
+  for id in order { if id != "action:point-ask" { rest.push(id) } }
+  debug_assert(rest == tray_menu_snapshot(m,tray_test_extras()).row_ids,"other rows unchanged")
+  let fired : Array[TrayMenuAction] = []
+  let t = ui::Tester::tree(fn(r) { tray_menu_tree(r,m,fn() { on },fn(a) { fired.push(a) }) },
+    w=300.0, h=960.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(300.0)
+  for _ in 0..<3 { t.key(ui::key_code_down) }
+  t.key(ui::key_enter); t.run_for(100.0); t.dispose()
+  debug_assert(fired.contains(TrayMenuAction::PointAsk), "dispatch the real menu action")
 }

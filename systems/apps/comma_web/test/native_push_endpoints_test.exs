@@ -109,17 +109,7 @@ defmodule CommaWeb.NativePushEndpointsTest do
       end)
     end)
 
-    server =
-      start_supervised!(
-        {Bandit,
-         plug: CommaWeb.Router,
-         ip: {127, 0, 0, 1},
-         port: 0,
-         startup_log: false,
-         thousand_island_options: [num_acceptors: 2]}
-      )
-
-    {:ok, {_, port}} = ThousandIsland.listener_info(server)
+    port = SalixIM.TestSupport.BanditServer.start_plug!(CommaWeb.Router)
     %{workspace: workspace, base: "http://127.0.0.1:#{port}"}
   end
 

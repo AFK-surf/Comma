@@ -1064,23 +1064,14 @@ defmodule Salix.Bindings.TriageNativeIdentityTest do
   test "v3 tool-required triage uses one disclosed read-only tool before its final decision" do
     {:ok, script} = Agent.start_link(fn -> 0 end)
 
-    {:ok, server} =
-      Bandit.start_link(
-        plug: {ReadPagePlug, SystemsRuntime.Proc.self()},
-        port: 0,
-        startup_log: false,
-        thousand_island_options: [num_acceptors: 2]
-      )
-
-    {:ok, {_address, port}} = ThousandIsland.listener_info(server)
+    base = SalixIM.TestSupport.BanditServer.serve_plug!(ReadPagePlug, SystemsRuntime.Proc.self())
 
     previous_base = SystemsRuntime.get_env(:salix_agent, :exa_base_url)
     previous_key = SystemsRuntime.get_env(:salix_agent, :exa_api_key)
-    SystemsRuntime.put_env(:salix_agent, :exa_base_url, "http://127.0.0.1:#{port}")
+    SystemsRuntime.put_env(:salix_agent, :exa_base_url, base)
     SystemsRuntime.put_env(:salix_agent, :exa_api_key, "triage-test-key")
 
     on_exit(fn ->
-      SystemsRuntime.Proc.exit(server, :shutdown)
       restore_env(:exa_base_url, previous_base)
       restore_env(:exa_api_key, previous_key)
     end)
@@ -1525,18 +1516,11 @@ defmodule Salix.Bindings.TriageNativeIdentityTest do
   defp phase_http_evaluate(input, protocol, responses, read_context \\ nil) do
     {:ok, script} = Agent.start_link(fn -> responses end)
 
-    {:ok, server} =
-      Bandit.start_link(
-        plug:
-          {PhaseResponsePlug,
-           %{owner: SystemsRuntime.Proc.self(), script: script, protocol: protocol}},
-        port: 0,
-        startup_log: false,
-        thousand_island_options: [num_acceptors: 2]
+    base =
+      SalixIM.TestSupport.BanditServer.serve_plug!(
+        PhaseResponsePlug,
+        %{owner: SystemsRuntime.Proc.self(), script: script, protocol: protocol}
       )
-
-    {:ok, {_address, port}} = ThousandIsland.listener_info(server)
-    SystemsRuntime.Proc.unlink(server)
 
     try do
       Salix.Bindings.TriageEvaluator.evaluate(input,
@@ -1544,7 +1528,7 @@ defmodule Salix.Bindings.TriageNativeIdentityTest do
         provider_name: "fixture-provider",
         provider_opts: %{
           "protocol" => protocol,
-          "base_url" => "http://127.0.0.1:#{port}",
+          "base_url" => base,
           "api_key" => "fixture-key",
           "model" => "fixture-model"
         },
@@ -1552,7 +1536,6 @@ defmodule Salix.Bindings.TriageNativeIdentityTest do
         transport_receipt: fn bytes -> %{payload_sha256: sha256(bytes), request_count: 1} end
       )
     after
-      SystemsRuntime.Proc.exit(server, :shutdown)
       Agent.stop(script)
     end
   end
@@ -1774,22 +1757,17 @@ defmodule Salix.Bindings.TriageNativeIdentityTest do
   end
 
   defp install_slack_permalink_transport!(options \\ []) do
-    server =
-      start_supervised!(
-        {Bandit,
-         plug: {SlackPermalinkPlug, {SystemsRuntime.Proc.self(), options}},
-         port: 0,
-         startup_log: false,
-         thousand_island_options: [num_acceptors: 2]}
+    base =
+      SalixIM.TestSupport.BanditServer.serve_plug!(
+        SlackPermalinkPlug,
+        {SystemsRuntime.Proc.self(), options}
       )
-
-    {:ok, {_address, port}} = ThousandIsland.listener_info(server)
 
     previous =
       for {app, key, value} <- [
-            {:salix_im, :slack_api_base_url, "http://127.0.0.1:#{port}/api"},
+            {:salix_im, :slack_api_base_url, base <> "/api"},
             {:salix_agent, :im_provider_mod, SalixIM.Provider},
-            {:salix_agent, :exa_base_url, "http://127.0.0.1:#{port}"},
+            {:salix_agent, :exa_base_url, base},
             {:salix_im, :slack_message_mirror_mod, SalixIM.SlackMessageMirror.Noop}
           ] do
         old = SystemsRuntime.get_env(app, key)

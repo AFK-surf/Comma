@@ -8,11 +8,11 @@ fn times(s : String, part : String) -> Int {
 
 test "loopback page: signed in, in Chinese: lang, title, two 56 tiles and the arrow" {
   let page = page_response(LoopbackPage::Received, "zh-CN")
-  let title = comma_i18n::text(comma_i18n::Locale::ZhCn, comma_i18n::m_auth_callback_complete_title)
+  let title = comma_i18n::text(comma_i18n::Locale::ZhCn, comma_i18n::require_key("auth_callback_complete_title"))
   debug_assert(page.starts_with("HTTP/1.1 200 OK"), page)
   debug_assert(page.contains("<html lang=\"zh-CN\">"), "lang zh-CN")
   debug_assert(page.contains("<title>" + title + "</title>") && page.contains("<h1>" + title + "</h1>"), "the title in Chinese")
-  debug_assert(page.contains(comma_i18n::text(comma_i18n::Locale::ZhCn, comma_i18n::m_auth_callback_complete)), "what to do")
+  debug_assert(page.contains(comma_i18n::text(comma_i18n::Locale::ZhCn, comma_i18n::require_key("auth_callback_complete"))), "what to do")
   debug_assert(times(page, "<div class=\"tile\">") == 2 && page.contains("width:56px;height:56px"), "two 56x56 tiles")
   debug_assert(page.contains("arrow-left-right") && !page.contains("circle-x"), "the arrow between them")
   // (content-length counts the UTF-8 bytes of the body)
@@ -24,11 +24,11 @@ test "loopback page: signed in, in Chinese: lang, title, two 56 tiles and the ar
 test "loopback page: cancelled is the failure page; English otherwise; a stray path is the plain page" {
   let denied = page_response(LoopbackPage::Denied, "zh-CN")
   debug_assert(denied.starts_with("HTTP/1.1 400"), "400")
-  debug_assert(denied.contains(comma_i18n::text(comma_i18n::Locale::ZhCn, comma_i18n::m_auth_callback_failed)), "the failure words in Chinese")
+  debug_assert(denied.contains(comma_i18n::text(comma_i18n::Locale::ZhCn, comma_i18n::require_key("auth_callback_failed"))), "the failure words in Chinese")
   debug_assert(denied.contains("circle-x") && times(denied, "<div class=\"tile\">") == 2, "the failure mark between the tiles")
   let en = page_response(LoopbackPage::Received, "en")
   debug_assert(en.contains("<html lang=\"en\">") && en.contains("<title>Signed in to Comma</title>"), "English")
   let stray = not_found_response("zh-CN")
   debug_assert(stray.starts_with("HTTP/1.1 404") && times(stray, "<div class=\"tile\">") == 1, "plain: Comma's tile alone")
-  debug_assert(stray.contains(comma_i18n::text(comma_i18n::Locale::ZhCn, comma_i18n::m_auth_callback_not_found)), "not found, in Chinese")
+  debug_assert(stray.contains(comma_i18n::text(comma_i18n::Locale::ZhCn, comma_i18n::require_key("auth_callback_not_found"))), "not found, in Chinese")
 }

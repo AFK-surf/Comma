@@ -41,7 +41,6 @@ import { ChatConsumerBoundary, ChatSessionProvider } from "./chat/ChatProvider";
 import { RouterIdentityProvider } from "./router-identity/RouterIdentityProvider";
 import { HomeConversationTargetBootstrap } from "./chat/HomeConversationTargetBootstrap";
 import { HomeRoute } from "./RouteScreens";
-import { RecommendationMockDebugSettingsRoute } from "../devtools/recommendation-mock/RecommendationMockDebugSettingsRoute";
 import { ChatSidebar } from "./chat-sidebar/ChatSidebar";
 import {
   ChatSidebarProvider,
@@ -95,22 +94,6 @@ import { WebIntroCard } from "./web-intro/WebIntroCard";
 import { LegacyActiveWorkspace, useActiveWorkspace } from "./activeWorkspace";
 import { LostWorkspaceDialog } from "./LostWorkspaceDialog";
 import { ScreenWindowHost } from "./remote-screen/ScreenWindowHost";
-
-declare const COMMA_DEFINED_BUILD_FLAVOR: string | undefined;
-
-export function settingsRouteComponentForBuildFlavor(buildFlavor: string | undefined) {
-  return buildFlavor === "dev"
-    ? RecommendationMockDebugSettingsRoute
-    : AppSettingsRoute;
-}
-
-// Vite replaces this value at build time. Prod/staging builds therefore drop
-// the Debug wrapper and its mock-only API/UI dependency graph.
-const SettingsRouteComponent =
-  typeof COMMA_DEFINED_BUILD_FLAVOR !== "undefined" &&
-  COMMA_DEFINED_BUILD_FLAVOR === "dev"
-    ? RecommendationMockDebugSettingsRoute
-    : AppSettingsRoute;
 
 // Root layout: resolve native info once and expose it. The route hierarchy
 // decides the authenticated product session. Settings is a location of that
@@ -465,18 +448,11 @@ function CommaContent({
       return typeof search.draft === "string" ? search.draft : undefined;
     },
   });
-  // A Raycast link's text says where it was written (`comma://home/compose`, launcherLink.ts in Main).
-  const routeDraftEntry = useRouterState({
-    select: (state) =>
-      (state.location.search as { entry?: unknown }).entry === "raycast"
-        ? ("raycast" as const)
-        : undefined,
-  });
   // Home writes the handed-over text into its composer once, then the URL drops it.
   const takeRouteDraft = useCallback(() => {
     void navigate({
       replace: true,
-      search: (search) => ({ ...search, draft: undefined, entry: undefined }),
+      search: (search) => ({ ...search, draft: undefined }),
       to: "/",
     });
   }, [navigate]);
@@ -586,7 +562,6 @@ function CommaContent({
                       onConnectApps={handleConnectApps}
                       onRequestedDraftTaken={takeRouteDraft}
                       requestedDraft={homeVisible ? routeDraft : undefined}
-                      requestedDraftEntry={routeDraftEntry}
                       surfaceActive={homeVisible}
                     />
                   </ChatPanelVideoSurfaceProvider>
@@ -636,7 +611,7 @@ function useProductAccountKey() {
 function CommaSettingsSurface() {
   const accountKey = useProductAccountKey();
 
-  return <SettingsRouteComponent key={accountKey} />;
+  return <AppSettingsRoute key={accountKey} />;
 }
 
 // The Chat Sidebar's ceiling is a pure function of the window frame and the

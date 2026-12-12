@@ -19,6 +19,7 @@ export interface NativeCallerContext {
   windowId: string;
   viewId?: string;
   role:
+    | "point-to-ask"
     | "site-permission-menu"
     | "meeting-recorder-window"
     | "main-window"

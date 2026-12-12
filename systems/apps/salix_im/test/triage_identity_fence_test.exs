@@ -39,56 +39,6 @@ defmodule SalixIM.TriageIdentityFenceTest do
     ~r/-----BEGIN [A-Z ]*PRIVATE KEY-----/
   ]
 
-  defmodule SlowRecoveryStore do
-    def list(prefix, opts) do
-      {history_prefix, owner} = SystemsRuntime.PersistentTerm.get(__MODULE__)
-
-      if String.starts_with?(history_prefix, prefix),
-        do: SystemsRuntime.Proc.send(owner, :recovery_page_started)
-
-      SalixStore.S3.list(prefix, opts)
-    end
-
-    def get(key, opts) do
-      {history_prefix, owner} = SystemsRuntime.PersistentTerm.get(__MODULE__)
-
-      if String.starts_with?(key, history_prefix) do
-        # Hold the recovery reader inside its page until the test releases it.
-        # The fallback exceeds Runtime's 5-second call timeout, so a Runtime
-        # that waited on this page would still fail the live call.
-        if not SystemsRuntime.PersistentTerm.get({__MODULE__, :released}, false) do
-          SystemsRuntime.Proc.send(owner, {:recovery_read_blocked, SystemsRuntime.Proc.self()})
-          await_release(SystemsClock.monotonic_time(:millisecond) + 10_000)
-        end
-
-        SystemsRuntime.Proc.send(owner, {:recovery_record_read, key})
-      end
-
-      SalixStore.S3.get(key, opts)
-    end
-
-    defp await_release(deadline) do
-      cond do
-        SystemsRuntime.PersistentTerm.get({__MODULE__, :released}, false) ->
-          :ok
-
-        SystemsClock.monotonic_time(:millisecond) > deadline ->
-          :ok
-
-        true ->
-          SystemsRuntime.Proc.receive do
-            :release_recovery_read ->
-              SystemsRuntime.PersistentTerm.put({__MODULE__, :released}, true)
-          after
-            10 -> await_release(deadline)
-          end
-      end
-    end
-
-    defdelegate put(key, body, opts), to: SalixStore.S3
-    defdelegate head(key), to: SalixStore.S3
-  end
-
   setup do
     previous_backend = SystemsRuntime.get_env(:salix_store, :s3_backend)
     previous_triage_backend = SystemsRuntime.get_env(:salix_store, :triage_record_backend)

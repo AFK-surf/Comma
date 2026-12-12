@@ -15,7 +15,7 @@ defmodule SalixWeb.CloudVM.FleetMetrics do
 
   alias SalixStore.Compute
 
-  @providers ~w(cloudflare agent_vmm)
+  @providers ~w(agent_vmm)
 
   @doc "Publish the fleet gauges. `:ok`, or the read's error (the gauges keep their last values)."
   @spec emit(keyword()) :: :ok | {:error, term()}

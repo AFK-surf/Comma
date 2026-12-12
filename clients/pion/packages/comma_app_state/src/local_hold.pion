@@ -8,7 +8,7 @@
 /// What people are told: nothing; the old Comma still finishing (a restart and it recovers by itself); this computer's
 /// Comma data not read this time (a restart and it is tried again by itself); or a person from support needed (it does
 /// not get better by itself).
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum LocalHoldKind {
   HoldNone
   HoldWaitOld

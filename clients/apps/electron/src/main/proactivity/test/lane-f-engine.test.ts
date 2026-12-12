@@ -70,9 +70,9 @@ function setup({
     spotlight: async () => ({ paths: spotlight, truncated: false }),
     ...(answer
       ? {
-          fileDecide: async (request) => {
+          fileDecide: (request) => {
             requests.push(request);
-            return answer(request);
+            return Promise.resolve(answer(request));
           },
         }
       : {}),
@@ -884,6 +884,57 @@ describe("LaneFEngine Step 3: model decision and monotonic 500 ms hard cutoff", 
       kind: "abstain",
       reason: "t1_late",
     });
+  });
+
+  it("blocks a browser thread during a request and starts its cooldown at completion", async () => {
+    const answer = Promise.withResolvers<FileDecideResponse>();
+    const t = setup({ answer: () => answer.promise });
+    t.add("a.pdf");
+    const rank = () =>
+      t.engine.decide(
+        t.input("", {
+          appBundleId: "com.google.Chrome",
+          anchor: { type: "github", key: "github:acme/api/issues/7" },
+        })
+      );
+    const pending = rank();
+    await t.clock.advanceTo(t.clock.now());
+    expect(t.requests).toHaveLength(1);
+    await t.clock.advanceTo(t.clock.now() + 100);
+    expect(await rank()).toMatchObject({ reason: "t1_scope_limit" });
+    answer.resolve(sure);
+    await pending;
+    await t.clock.advanceTo(t.clock.now() + 9_999);
+    expect(await rank()).toMatchObject({ reason: "t1_scope_limit" });
+    await t.clock.advanceTo(t.clock.now() + 1);
+    await rank();
+    expect(t.requests).toHaveLength(2);
+    expect(t.governance.stats().t1Calls).toBe(2);
+  });
+
+  it("releases the browser thread after the deadline and cooldown if dispatch throws synchronously", async () => {
+    let first = true;
+    const t = setup({
+      answer: () => {
+        if (first) {
+          first = false;
+          throw new Error("dispatch failed");
+        }
+        return sure;
+      },
+    });
+    t.add("a.pdf");
+    const rank = () =>
+      t.engine.decide(
+        t.input("", {
+          appBundleId: "com.google.Chrome",
+          anchor: { type: "github", key: "github:acme/api/issues/7" },
+        })
+      );
+    await expect(rank()).rejects.toThrow("dispatch failed");
+    await t.clock.advanceTo(t.clock.now() + T1_BUDGET_MS + 10_000);
+    expect(await rank()).toMatchObject({ kind: "show" });
+    expect(t.requests).toHaveLength(2);
   });
 
   it("respects scope limit, daily limit, bulk paste localOnly, context_moved, and t1_off", async () => {

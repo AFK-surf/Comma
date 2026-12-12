@@ -205,16 +205,7 @@ defmodule BridgeForTeamsWeb.M2squareTeamsPaymentContractTest do
          [fn -> %{emails: [], fail_next: 0} end, [name: __MODULE__.MailState]]}
     })
 
-    port =
-      Enum.find_value(43_100..43_150, fn p ->
-        case start_supervised(
-               {Bandit, plug: MockPostmark, port: p, thousand_island_options: [num_acceptors: 2]},
-               id: {:bandit_m2_pm, p}
-             ) do
-          {:ok, _pid} -> p
-          {:error, _} -> nil
-        end
-      end)
+    port = SalixIM.TestSupport.BanditServer.start_plug!(MockPostmark)
 
     m2_config = %{
       mch_id: @mch_id,

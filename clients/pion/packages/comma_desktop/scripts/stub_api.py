@@ -47,10 +47,15 @@ class _LoopbackServer(ThreadingHTTPServer):
 
 BEARER = "bearer-smoke-5d1c"
 DELAY_S = int(os.environ.get("STUB_DELAY_MS") or 0) / 1000
+# (drills: any bearer taken, as for an account the app took over; Task Files in N pages of M, each late by D ms)
+ANY_BEARER = os.environ.get("STUB_ANY_BEARER") == "1"
+TF_PAGES = int(os.environ.get("STUB_TASK_FILES_PAGES") or 0)
+TF_PER_PAGE = int(os.environ.get("STUB_TASK_FILES_PER_PAGE") or 0)
+TF_DELAY_S = int(os.environ.get("STUB_TASK_FILES_DELAY_MS") or 0) / 1000
 STATE = {"sent": 0, "said": False, "reread": False, "conns": [], "task_events": 0, "home_replied": False,
-         "requests": [], "logout": False,
+         "requests": [], "logout": False, "activity_posts": 0,
          "home_message": "", "next_page": False, "file_read": False, "installed": False,
-         "app_opened": "", "bundle_read": False, "app_storage": {}}
+         "app_opened": "", "bundle_read": False, "app_storage": {}, "task_file_pages": 0}
 AUTH_PAGE = "https://example.com/oauth/github"
 
 
@@ -193,11 +198,13 @@ class Handler(BaseHTTPRequestHandler):
                                    "requests": len(STATE["requests"]), "home_message": STATE["home_message"],
                                    "next_page": STATE["next_page"], "file_read": STATE["file_read"],
                                    "installed": STATE["installed"], "app_opened": STATE["app_opened"],
-                                   "bundle_read": STATE["bundle_read"], "app_storage": STATE["app_storage"]})
+                                   "bundle_read": STATE["bundle_read"], "app_storage": STATE["app_storage"],
+                                   "task_file_pages": STATE["task_file_pages"],
+                                   "activity_posts": STATE["activity_posts"]})
         if t.startswith("/v1/comma/auth/") and self.headers.get("x-comma-session-transport") != "bearer":
             return self.json(400, {"error": "invalid_session_transport"})
         product = t.startswith("/v1/comma/") and not t.startswith("/v1/comma/auth/")
-        if product and auth != "Bearer " + BEARER:
+        if product and auth != "Bearer " + BEARER and not (ANY_BEARER and auth.startswith("Bearer ")):
             return self.json(401, {"error": "unauthorized"})
         if t == "/v1/comma/auth/email/login":
             return self.json(200, {"challenge_id": "ch_smoke", "expires_in": 600})
@@ -206,6 +213,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self.json(200, {"expires_at": 2000000000, "session_id": "s_smoke", "token": BEARER,
                                        "user": {"id": "u_smoke", "email": "lin@example.com"}})
             return self.json(400, {"error": "invalid_verification_code"})
+        if t == "/v1/comma/auth/session/activity" and method == "POST":
+            with LOCK:
+                STATE["activity_posts"] += 1
+            return self.json(200, {"ok": True})
         if t == "/v1/comma/auth/logout":
             STATE["logout"] = auth == "Bearer " + BEARER
             return self.json(200, {"signed_out": True})
@@ -277,7 +288,18 @@ class Handler(BaseHTTPRequestHandler):
             return self.json(200, {"entries": [{"path": "notes.md", "name": "notes.md", "kind": "file", "size": 8,
                                                 "modified_at": 7}]})
         if t.startswith("/v1/comma/groups/g_1/task-files"):
-            return self.json(200, {"data": [], "next_cursor": None})
+            if not TF_PAGES:
+                return self.json(200, {"data": [], "next_cursor": None})
+            page = int(t.split("cursor=tf_", 1)[1].split("&", 1)[0]) if "cursor=tf_" in t else 0
+            time.sleep(TF_DELAY_S)
+            with LOCK:
+                STATE["task_file_pages"] += 1
+            rows = [{"conversation_id": "t_1", "task_title": "Review", "message_id": "m_%d_%d" % (page, i),
+                     "seq": page * TF_PER_PAGE + i + 1, "index": 0, "type": "file",
+                     "file_name": "report-%d-%d.txt" % (page, i), "mime_type": "text/plain", "size": 10,
+                     "created_at": 1700000000 + page * TF_PER_PAGE + i} for i in range(TF_PER_PAGE)]
+            more = "tf_%d" % (page + 1) if page + 1 < TF_PAGES else None
+            return self.json(200, {"data": rows, "next_cursor": more})
         if t == "/v1/comma/groups/g_1/drive/file?path=notes.md":
             STATE["file_read"] = True
             return self.raw(200, "text/markdown", "# Notes\n")

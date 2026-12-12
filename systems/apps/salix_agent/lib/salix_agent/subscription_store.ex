@@ -104,6 +104,7 @@ defmodule SalixAgent.SubscriptionStore do
     })
     |> Map.put_new("name", record["email"])
     |> Map.put_new("disabled_models", [])
+    |> public_model_listing()
     |> then(fn view ->
       if is_map(record["quota"]),
         do: Map.put(view, "quota", public_quota(record["quota"])),
@@ -146,6 +147,22 @@ defmodule SalixAgent.SubscriptionStore do
   def stored_protocol("openai_completions"), do: "chat_completions"
   def stored_protocol("openai_responses"), do: "responses"
   def stored_protocol(_), do: nil
+
+  defp public_model_listing(%{"model_info" => info} = view) when is_map(info) do
+    as_of = SystemsClock.utc_now()
+
+    Map.put(
+      view,
+      "model_info",
+      Map.new(info, fn {id, model} ->
+        if is_map(model) and not SalixAgent.Models.discovery_listed?(model, as_of),
+          do: {id, Map.put(model, "listed", false)},
+          else: {id, model}
+      end)
+    )
+  end
+
+  defp public_model_listing(view), do: view
 
   defp public_status("ok"), do: "active"
   defp public_status("login"), do: "reauthorization_required"
@@ -596,28 +613,55 @@ defmodule SalixAgent.SubscriptionStore do
   # API-key Profiles a request may use. A tenant connects a handful; the cap
   # keeps one dispatch bounded however many are saved.
   @doc """
-  A Custom Profile of the tenant that lists `model`: `{:ok, info}`, with what
-  that Profile says of the model in `model_info` (`%{}` when nothing), or
-  `:error` when none lists it.
+  Metadata from a Profile that lists the model. Prefer subscriptions in service,
+  then keys in service, then other subscriptions and keys. A source restricts
+  the lookup to subscriptions in service. A Profile id restricts it to that Profile.
   """
-  def custom_model_info(tenant, model) when is_binary(model) do
+  def unlisted_model_info(tenant, model, source \\ nil, profile_id \\ nil)
+
+  def unlisted_model_info(tenant, model, source, profile_id) when is_binary(model) do
+    now = SystemsClock.system_time(:second)
+
     case query(
            """
-           SELECT value->'model_info'->$2 FROM subscription_accounts
-           WHERE tenant_id=$1 AND value->>'credential'='api_key'
-             AND value->>'source'='custom' AND value->'models' ? $2
-           ORDER BY (value->'model_info' ? $2) DESC, id
+           SELECT info, credential, source
+           FROM (
+             SELECT id, value->'model_info'->$2 AS info,
+               value->>'credential' AS credential, value->>'source' AS source,
+               CASE
+                 WHEN value->>'disabled'='false'
+                   AND NOT (COALESCE(value->'disabled_models', '[]'::jsonb) ? $2)
+                   AND value->>'credential'='subscription'
+                   AND (value->>'status'='ok' OR (value->>'status'='login'
+                     AND NULLIF(value->>'refresh_deadline', '')::bigint > $4)) THEN 0
+                 WHEN value->>'disabled'='false'
+                   AND NOT (COALESCE(value->'disabled_models', '[]'::jsonb) ? $2)
+                   AND value->>'credential'='api_key' THEN 1
+                 WHEN value->>'credential'='subscription' THEN 2
+                 ELSE 3
+               END AS preference
+             FROM subscription_accounts
+             WHERE tenant_id=$1 AND value->'models' ? $2
+               AND (value->>'credential'='subscription'
+                 OR (value->>'credential'='api_key' AND value->>'source'='custom'))
+               AND ($5::text IS NULL OR id=$5)
+           ) AS listings
+           WHERE $3::text IS NULL OR (source=$3 AND preference=0)
+           ORDER BY preference, (info IS NOT NULL) DESC, id
            LIMIT 1
            """,
-           [tenant, model]
+           [tenant, model, source, now, profile_id]
          ) do
-      {:ok, %{rows: [[info]]}} when is_map(info) -> {:ok, info}
-      {:ok, %{rows: [_]}} -> {:ok, %{}}
-      _ -> :error
+      {:ok, %{rows: [[info, credential, source]]}} ->
+        {:ok,
+         %{info: if(is_map(info), do: info, else: %{}), credential: credential, source: source}}
+
+      _ ->
+        :error
     end
   end
 
-  def custom_model_info(_, _), do: :error
+  def unlisted_model_info(_, _, _, _), do: :error
 
   # The order API keys serve in: higher `priority` first (an integer from
   # -1000 to 1000, absent or malformed counting as 0), then by id. Every

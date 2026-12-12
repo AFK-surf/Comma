@@ -351,6 +351,7 @@ fn Bridge::quick_chat_effect(self : Bridge, fx : comma_app_state::QuickChatFx) -
     }
     comma_app_state::QuickChatFx::StartMic(_)
     | comma_app_state::QuickChatFx::FinishMic(_, _, _)
+    | comma_app_state::QuickChatFx::FinishMicForEdit(_, _)
     | comma_app_state::QuickChatFx::StopMic
     | comma_app_state::QuickChatFx::DismissOverlay(_)
     | comma_app_state::QuickChatFx::ResetSession =>

@@ -187,7 +187,7 @@ pub fn resolve_web_route(pathname : String, hash : String, query_route~ : String
 
 ///|
 /// A shell hash route (matching React `clients/packages/app/src/index.tsx` hash router).
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum ShellHash {
   Home
   HomeQuery(String, String)

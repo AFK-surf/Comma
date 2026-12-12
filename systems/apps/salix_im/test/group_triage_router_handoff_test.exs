@@ -196,13 +196,23 @@ defmodule SalixIM.GroupTriageRouterHandoffTest do
   end
 
   defp triage_opts(at, target) do
-    provider_call = fn _provider, _agent, _connect, op, _params ->
+    provider_call = fn _provider, _agent, _connect, op, params ->
       case op do
         op when op in ["list_messages", "get_chat_history"] ->
           {:ok, %{"messages" => [Message.normalize(listed(target, at))]}}
 
         "get_chat" ->
           {:ok, %{"chat_id" => @chat, "external" => false}}
+
+        "get_user" ->
+          {:ok,
+           %{
+             "user" => %{
+               "open_id" => params["user_id"],
+               "name" => "Alice",
+               "status" => %{"is_activated" => true, "is_frozen" => false}
+             }
+           }}
 
         "list_chat_members" ->
           {:ok, %{"items" => [%{"member_id" => "ou_alice"}]}}

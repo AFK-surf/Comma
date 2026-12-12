@@ -139,15 +139,29 @@ defmodule Comma.MemberSourceConsents do
       do: nil
 
   def binding(workspace_id, user_id, toolkit, connection_id) do
-    case Repo.get_by(MemberSourceConsent,
-           workspace_id: workspace_id,
-           user_id: user_id,
-           toolkit: toolkit,
-           connection_id: connection_id
-         ) do
+    case receipt(workspace_id, user_id, toolkit, connection_id) do
       %MemberSourceConsent{} = receipt -> view(receipt)
       nil -> nil
     end
+  end
+
+  @doc "The exact receipt and provider identity from the same row, without the display label."
+  def verified_binding(workspace_id, user_id, toolkit, id) when is_binary(id) do
+    with %MemberSourceConsent{provider_subject: %{} = subject} = row <-
+           receipt(workspace_id, user_id, toolkit, id) do
+      {:ok, Map.merge(identity_key(subject), view(row))}
+    else
+      _ -> {:error, :member_source_changed}
+    end
+  end
+
+  defp receipt(workspace_id, user_id, toolkit, id) do
+    Repo.get_by(MemberSourceConsent,
+      workspace_id: workspace_id,
+      user_id: user_id,
+      toolkit: toolkit,
+      connection_id: id
+    )
   end
 
   @doc "The member's receipts for a toolkit, oldest consent first."

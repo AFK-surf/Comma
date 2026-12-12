@@ -81,8 +81,6 @@ defmodule Comma.GoogleAuthTest do
 
             SystemsRuntime.Proc.receive do
               :commit_otp -> result
-            after
-              10_000 -> raise "timed out waiting to commit the OTP authentication"
             end
           end)
         end)
@@ -96,7 +94,13 @@ defmodule Comma.GoogleAuthTest do
       end
     end)
 
-    assert_receive {:otp_pending_commit, otp_owner, otp_backend_pid, {:ok, _session}}
+    {otp_owner, otp_backend_pid, otp_pending_result} =
+      SystemsRuntime.Proc.receive do
+        {:otp_pending_commit, otp_owner, otp_backend_pid, result} ->
+          {otp_owner, otp_backend_pid, result}
+      end
+
+    assert {:ok, _session} = otp_pending_result
 
     google_task =
       SystemsRuntime.Task.async(fn ->
@@ -113,7 +117,11 @@ defmodule Comma.GoogleAuthTest do
       end
     end)
 
-    assert_receive {:google_backend_pid, google_backend_pid}
+    google_backend_pid =
+      SystemsRuntime.Proc.receive do
+        {:google_backend_pid, google_backend_pid} -> google_backend_pid
+      end
+
     assert_google_blocked_after_identity_lock!(google_backend_pid, otp_backend_pid)
 
     SystemsRuntime.Proc.send(otp_owner, :commit_otp)
@@ -125,7 +133,7 @@ defmodule Comma.GoogleAuthTest do
     assert otp_session["user"]["id"] == google_session["user"]["id"]
 
     # The accepted continuation adds a classification transaction. The regression is recovery and one identity, not a query count.
-    assert_receive {:google_serialization_failure, _failed_query}
+    assert_received {:google_serialization_failure, _failed_query}
 
     assert {:error, :invalid_google_attempt} =
              Comma.AuthAbuseTestSupport.complete_google(complete_attrs(attempt, credential))

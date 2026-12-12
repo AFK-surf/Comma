@@ -117,11 +117,19 @@ defmodule SalixStore.S3.AWSTimeoutBudgetTest do
   end
 
   # Accepts, then neither reads nor writes: an upload black hole.
-  defp start_black_hole_server(listener),
-    do:
-      SystemsRuntime.Proc.spawn_link(fn ->
-        accept_loop(listener, fn _socket -> SystemsRuntime.Proc.sleep(60_000) end)
+  defp start_black_hole_server(listener) do
+    SystemsRuntime.Proc.spawn_link(fn ->
+      owner = SystemsRuntime.Proc.self()
+
+      accept_loop(listener, fn socket ->
+        ref = SystemsRuntime.Proc.monitor(owner)
+
+        SystemsRuntime.Proc.receive do
+          {:DOWN, ^ref, :process, ^owner, _reason} -> :gen_tcp.close(socket)
+        end
       end)
+    end)
+  end
 
   defp stop_server(pid) do
     ref = SystemsRuntime.Proc.monitor(pid)

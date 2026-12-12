@@ -22,7 +22,7 @@ pub let MESH_STREAM_PROTOCOL : Int = 2
 ///|
 /// What went wrong, as the mesh says it: `code` is stable (`unauthorized`, `credential_expired`, `internal`,
 /// `protocol`, `frame_too_large`, `unreachable`, `disconnected`, `cancelled`, `closed`), `message` is for people.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct MeshError {
   pub code : String
   pub message : String
@@ -135,7 +135,7 @@ pub fn MeshFrameReader::take_rest(self : MeshFrameReader) -> Bytes {
 
 ///|
 /// A control frame (the control stream, both directions).
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum MeshControl {
   Hello(String)
   Credential(String)
@@ -217,7 +217,7 @@ fn mesh_headers_of(v : json::Json) -> Option[Array[(String, String)]] {
 
 ///|
 /// A request stream's first frame.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct MeshRequest {
   pub method : String
   pub path : String
@@ -237,7 +237,7 @@ pub fn mesh_request_frame(v : json::Json) -> Result[MeshRequest, MeshError] {
 
 ///|
 /// The answer's first frame on a request stream: a response (its body follows), or an error.
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum MeshReply {
   Response(Int, Array[(String, String)])
   Failed(MeshError)

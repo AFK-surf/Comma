@@ -87,7 +87,7 @@ export const InboxItem = ({
         className={cx(
           "-m-px inline-flex p-px",
           Boolean(badge) &&
-            "[mask-image:radial-gradient(circle_at_calc(100%_-_5px)_calc(100%_-_5px),transparent_9.5px,#000_10px)]"
+            "[mask-image:radial-gradient(circle_at_calc(100%_-_4px)_calc(100%_-_4px),transparent_9.5px,#000_10px)]"
         )}
       >
         {avatar}
@@ -95,13 +95,13 @@ export const InboxItem = ({
       {badge ? (
         <span
           className={cx(
-            "absolute -right-xs -bottom-xs inline-flex size-[16px] items-center justify-center rounded-full",
+            "absolute -right-[5px] -bottom-[5px] inline-flex size-[16px] items-center justify-center rounded-full",
             badgeToneClasses[badgeTone]
           )}
           data-slot="inbox-item-badge"
           data-tone={badgeTone}
         >
-          <span className="comma-icon-slot inline-flex size-[12px] [&_svg]:size-full">
+          <span className="comma-icon-slot inline-flex size-[14px] [&_svg]:size-full">
             {badge}
           </span>
         </span>

@@ -1,0 +1,21 @@
+# Programmable scenario harness executor for Comma in Pion (Wave 3-1).
+# Outside the pure workspace (depends on comma_bridge + comma_core); runs pure CPU on Linux/macOS via `pionc run`.
+[package]
+name = "comma_harness"
+version = "0.1.0"
+license = "UNLICENSED"
+
+[dependencies]
+comma_protocol = { path = "../comma_protocol" }
+comma_core = { path = "../comma_core" }
+comma_bridge = { path = "../comma_bridge" }
+comma_tokens = { path = "../comma_tokens" }
+comma_i18n = { path = "../comma_i18n" }
+comma_ui = { path = "../comma_ui" }
+comma_app_state = { path = "../comma_app_state" }
+comma_app = { path = "../comma_app" }
+json = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "json-v0.1.1", subdir = "packages/json" }
+# AFK-surf/invar at the workspace's single pinned rev (clients/pion/pion.toml)
+signals = { git = "https://github.com/AFK-surf/invar.git", rev = "ffde2117c2fecd58f44080fa75b7a1c052c05ef1", subdir = "packages/signals" }
+view = { git = "https://github.com/AFK-surf/invar.git", rev = "ffde2117c2fecd58f44080fa75b7a1c052c05ef1", subdir = "packages/view" }
+ui = { git = "https://github.com/AFK-surf/invar.git", rev = "ffde2117c2fecd58f44080fa75b7a1c052c05ef1", subdir = "packages/ui" }

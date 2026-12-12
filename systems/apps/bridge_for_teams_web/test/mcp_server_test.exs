@@ -305,10 +305,8 @@ defmodule BridgeForTeamsWeb.MCPServerTest do
             {"POST", "/cli/device-login/#{code}/approve"},
             {"GET", "/dashboard/api/v1/onboarding"},
             {"POST", "#{base}/personal-link/approve"},
-            {"DELETE", "#{base}/personal-link"},
             {"DELETE", "#{base}/settings/cli-sessions/#{other.session.id}"},
             {"POST", "#{base}/personal%2Dlink/approve"},
-            {"DELETE", "#{base}/personal%2Dlink"},
             {"DELETE", "#{base}/settings/cli%2Dsessions/#{other.session.id}"},
             {"DELETE", "#{base}/%73ettings/cli-sessions/#{other.session.id}"}
           ] do

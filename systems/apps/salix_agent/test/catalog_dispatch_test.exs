@@ -94,6 +94,68 @@ defmodule SalixAgent.CatalogDispatchTest do
     assert opts["reasoning_effort"] == "high"
   end
 
+  test "Anthropic streaming effort follows the selected Profile's declaration", %{tenant: tenant} do
+    {:ok, _} = key(tenant, "anthropic", "sk-ant-test-0123456789")
+    {:ok, _} = key(tenant, "minimax", "sk-minimax-test-0123456789")
+
+    {:ok, custom} =
+      key(tenant, "custom", "sk-custom-test-0123456789", %{
+        "base_url" => "https://llm.example.test",
+        "protocol" => "anthropic",
+        "models" => ["compatible-model"],
+        "model_info" => %{"compatible-model" => %{"efforts" => ["low"]}}
+      })
+
+    for {model, profile_id, stream_effort} <- [
+          {"claude-sonnet-5-5", nil, "low"},
+          {"minimax-m2.5", nil, nil},
+          {"compatible-model", custom["id"], "low"}
+        ] do
+      route =
+        tenant
+        |> route(model, true)
+        |> Map.merge(%{"reasoning_effort" => "low", "profile_id" => profile_id})
+
+      assert {:ok, opts} = AccountPool.dispatch(route, &{:ok, &1})
+      assert opts["protocol"] == "anthropic"
+
+      cfg = SalixVerifiedKernel.Provider.call(:config, {opts, "", ""})
+      messages = [%{role: "user", content: "hello"}]
+      stream = SalixVerifiedKernel.Provider.body("anthropic", cfg, messages, [], "stream")
+      blocking = SalixVerifiedKernel.Provider.body("anthropic", cfg, messages, [], "complete")
+
+      assert get_in(Jason.decode!(stream), ["output_config", "effort"]) == stream_effort
+      assert get_in(Jason.decode!(blocking), ["output_config", "effort"]) == "low"
+    end
+  end
+
+  test "an unlisted Claude stream uses the chosen subscription's effort declaration", %{
+    tenant: tenant
+  } do
+    model = "claude-test-unlisted"
+
+    for {declared, expected} <- [{%{"efforts" => ["low"]}, "low"}, {%{}, nil}] do
+      profile =
+        subscription(tenant, "claude", %{
+          "models" => [model],
+          "model_info" => %{model => declared}
+        })
+
+      route =
+        tenant
+        |> route(model, false)
+        |> Map.merge(%{"profile_id" => profile["id"], "reasoning_effort" => "low"})
+
+      assert {:ok, opts} = AccountPool.dispatch(route, &{:ok, &1})
+      assert opts["protocol"] == "anthropic"
+
+      cfg = SalixVerifiedKernel.Provider.call(:config, {Map.delete(opts, "transport"), "", ""})
+      messages = [%{role: "user", content: "hello"}]
+      stream = SalixVerifiedKernel.Provider.body("anthropic", cfg, messages, [], "stream")
+      assert get_in(Jason.decode!(stream), ["output_config", "effort"]) == expected
+    end
+  end
+
   test "an OpenCode Go key is asked with the Session's x-opencode-session, which it requires", %{
     tenant: tenant
   } do
@@ -354,15 +416,14 @@ defmodule SalixAgent.CatalogDispatchTest do
                flunk("a pay-per-use key must not be called")
              end)
 
-    # Only that key serves the model, so choosing it is choosing to pay for it,
-    # and a stored choice that says otherwise reads the same.
+    # A new Custom-only choice opts in. Old choices with no flag inherit
+    # that default, while stored false keeps the original billing decision.
     assert {:ok, %{"allow_paid" => true}} = choose(tenant, "llama3.2:3b", nil, false)
 
-    stored = %{"kind" => "catalog", "model" => "llama3.2:3b", "allow_paid" => false}
-    assert {:ok, %{"allow_paid" => true}} = ModelChoice.public(stored, tenant)
-    {:ok, llm} = ModelChoice.resolve_llm(stored, tenant)
-    assert {:ok, opts} = AccountPool.dispatch(llm, &{:ok, &1})
-    assert opts["base_url"] == "https://ollama.example.test/v1"
+    legacy = %{"kind" => "catalog", "model" => "llama3.2:3b"}
+    assert {:ok, %{"allow_paid" => true}} = ModelChoice.public(legacy, tenant)
+    stored = Map.put(legacy, "allow_paid", false)
+    assert {:ok, %{"allow_paid" => false}} = ModelChoice.public(stored, tenant)
 
     # Pinned to the Custom Profile.
     {:ok, pinned} = choose(tenant, "llama3.2:3b", nil, false, custom["id"])
@@ -598,6 +659,242 @@ defmodule SalixAgent.CatalogDispatchTest do
     {:ok, router} = key(tenant, "openrouter", "sk-or-v1-0123456789abcdef")
     assert AccountPool.profile_serves?(tenant, router["id"], "gpt-5.6-sol")
     assert AccountPool.profile_serves?(tenant, router["id"], "claude-opus-5")
+  end
+
+  test "an unlisted subscription model dispatches without granting paid fallback", %{
+    tenant: tenant
+  } do
+    id = "gpt-7-preview"
+    unlisted = subscription(tenant, "codex")
+
+    plan =
+      subscription(tenant, "codex", %{
+        "models" => [id, "gpt-5.5-20261201"],
+        "model_info" => %{
+          id => %{
+            "name" => "GPT-7 Preview",
+            "context_tokens" => 1_050_000,
+            "max_tokens" => 96_000,
+            "efforts" => ["high"],
+            "images" => true
+          }
+        }
+      })
+
+    {:ok, _custom} =
+      key(tenant, "custom", "", %{
+        "base_url" => "https://api.example.test/v1",
+        "protocol" => "chat_completions",
+        "models" => [id]
+      })
+
+    assert {:ok, %{"models" => [entry]}} = AccountPool.servable_models(tenant, query: id)
+
+    assert %{
+             "id" => ^id,
+             "name" => "GPT-7 Preview",
+             "served_by" => "subscription",
+             "vendor" => "openai",
+             "in_catalog" => false,
+             "efforts" => ["high"],
+             "subscription_plans" => ["codex"],
+             "api_key_sources" => [%{"id" => "custom"}],
+             "requires_allow_paid" => false
+           } = entry
+
+    assert id in AccountPool.profile_models(plan)
+    refute "gpt-5.5-20261201" in AccountPool.profile_models(plan)
+    refute AccountPool.profile_serves?(tenant, unlisted["id"], id)
+    assert {:ok, [candidate]} = Store.candidates(tenant, "codex", id, nil, [], id)
+    assert candidate["id"] == plan["id"]
+
+    assert {:ok, %{"allow_paid" => false} = choice} =
+             ModelChoice.choose(%{"kind" => "catalog", "model" => id}, tenant, served: true)
+
+    assert {:ok, route} = ModelChoice.resolve_llm(choice, tenant)
+
+    assert {:ok,
+            %{
+              "base_url" => "subscription://worker/v1",
+              "model" => ^id,
+              "context_tokens" => 1_050_000,
+              "max_tokens" => 96_000,
+              "supports_images" => true
+            }} = AccountPool.dispatch(route, &{:ok, &1})
+
+    assert {:ok, _} = AccountPool.delete(tenant, plan["id"], plan["version"])
+
+    assert {:ok, %{"provider_config" => %{"allow_paid" => false}}} =
+             ModelChoice.record(choice, tenant)
+
+    assert {:ok, no_subscription} = ModelChoice.resolve_llm(choice, tenant)
+
+    assert {:error,
+            %{
+              "reason" => "model_unavailable",
+              "pay_per_use_required" => true,
+              "retryable" => false
+            }} =
+             AccountPool.dispatch(no_subscription, fn _ ->
+               flunk("a removed subscription must not grant pay-per-use")
+             end)
+  end
+
+  test "older Claude models and alternate spellings do not reappear as discoveries", %{
+    tenant: tenant
+  } do
+    older = %{
+      "claude-3-opus-20240229" => "2024-02-29",
+      "claude-3-5-sonnet-20241022" => "2024-10-22",
+      "claude-3-7-sonnet-20250219" => "2025-02-19"
+    }
+
+    alias_id = "claude-opus-4-1-20250805"
+    fresh = "claude-next-preview"
+    info = Map.new(older, fn {id, date} -> {id, %{"release_date" => date}} end)
+
+    plan =
+      subscription(tenant, "claude", %{
+        "models" => [alias_id, fresh | Map.keys(older)],
+        "model_info" => info
+      })
+
+    assert {:ok, %{"models" => models}} = AccountPool.servable_models(tenant)
+    discovered = for %{"in_catalog" => false, "id" => id} <- models, do: id
+    assert discovered == [fresh]
+    assert fresh in AccountPool.profile_models(plan)
+    refute alias_id in AccountPool.profile_models(plan)
+  end
+
+  test "a usable key supplies its own limits while an OAuth refresh keeps the plan eligible",
+       %{tenant: tenant} do
+    id = "gpt-7-preview"
+    now = SystemsClock.system_time(:second)
+
+    subscription(tenant, "codex", %{
+      "status" => "login",
+      "refresh_deadline" => now - 1,
+      "models" => [id]
+    })
+
+    subscription(tenant, "codex", %{
+      "models" => [id],
+      "disabled_models" => [id]
+    })
+
+    {:ok, custom} =
+      key(tenant, "custom", "", %{
+        "base_url" => "https://api.example.test/v1",
+        "protocol" => "chat_completions",
+        "models" => [id],
+        "model_info" => %{id => %{"context_tokens" => 50_000, "max_tokens" => 16_000}}
+      })
+
+    request = %{"kind" => "catalog", "model" => id}
+
+    assert {:ok, %{"custom_only" => true, "context_tokens" => 50_000, "max_tokens" => 16_000}} =
+             AccountPool.custom_model(tenant, id)
+
+    assert :error = AccountPool.plan_listed_model(tenant, "codex", id)
+    assert {:ok, %{"allow_paid" => true}} = ModelChoice.choose(request, tenant)
+
+    refreshing =
+      subscription(tenant, "codex", %{
+        "status" => "login",
+        "refresh_deadline" => now + 300,
+        "models" => [id],
+        "model_info" => %{id => %{"name" => "GPT-7 Preview", "efforts" => ["high"]}}
+      })
+
+    assert {:ok, %{"custom_only" => false, "max_tokens" => 128_000}} =
+             AccountPool.custom_model(tenant, id)
+
+    runtime = %{
+      "kind" => "runtime",
+      "provider" => "codex",
+      "model" => id,
+      "reasoning_effort" => "high"
+    }
+
+    assert {:ok, ^runtime} = ModelChoice.choose(runtime, tenant, account_id: refreshing["id"])
+    assert {:ok, %{"allow_paid" => false}} = ModelChoice.choose(request, tenant)
+
+    assert {:ok, %{"allow_paid" => true} = pinned} =
+             ModelChoice.choose(Map.put(request, "profile_id", custom["id"]), tenant)
+
+    assert {:ok, %{"max_tokens" => 16_000, "context_tokens" => 50_000, "model_vendor" => nil}} =
+             ModelChoice.record(pinned, tenant)
+
+    assert {:ok, llm} = ModelChoice.resolve_llm(pinned, tenant)
+
+    assert {:ok, %{"max_tokens" => 16_000, "base_url" => "https://api.example.test/v1"}} =
+             AccountPool.dispatch(llm, &{:ok, &1})
+  end
+
+  test "runtime choices use subscription metadata and remain readable after removal", %{
+    tenant: tenant
+  } do
+    id = "gpt-7-preview"
+
+    subscription(tenant, "codex", %{
+      "models" => [id],
+      "disabled_models" => [id],
+      "model_info" => %{id => %{"name" => "Disabled listing", "efforts" => ["low"]}}
+    })
+
+    plan =
+      subscription(tenant, "codex", %{
+        "models" => [id],
+        "model_info" => %{id => %{"name" => "GPT-7 Preview", "efforts" => ["high"]}}
+      })
+
+    subscription(tenant, "claude", %{"models" => ["claude-next-preview"]})
+
+    request = %{
+      "kind" => "runtime",
+      "provider" => "codex",
+      "model" => id,
+      "reasoning_effort" => "high"
+    }
+
+    assert {:ok, ^request} = ModelChoice.choose(request, tenant)
+    assert {:ok, ^request} = SalixAgent.StationBinding.model(request, tenant)
+
+    assert {:ok,
+            %{
+              "model" => ^id,
+              "model_display_name" => "GPT-7 Preview",
+              "model_vendor" => "openai",
+              "context_tokens" => 200_000,
+              "max_tokens" => 128_000
+            }} = ModelChoice.record(request, tenant)
+
+    assert {:ok, %{"context_tokens" => 200_000, "max_tokens" => 128_000, "custom_only" => false}} =
+             AccountPool.custom_model(tenant, id)
+
+    assert {:ok,
+            %{"model_vendor" => "anthropic", "context_tokens" => 200_000, "max_tokens" => 64_000}} =
+             ModelChoice.record(
+               %{"kind" => "runtime", "provider" => "claude", "model" => "claude-next-preview"},
+               tenant
+             )
+
+    for invalid <- [
+          Map.put(request, "reasoning_effort", "low"),
+          Map.put(request, "model", "gpt-7-unlisted"),
+          Map.put(request, "provider", "claude")
+        ] do
+      assert {:error, :invalid_model_configuration} = ModelChoice.choose(invalid, tenant)
+    end
+
+    assert {:ok, _} = AccountPool.delete(tenant, plan["id"], plan["version"])
+    assert {:error, :invalid_model_configuration} = ModelChoice.choose(request, tenant)
+
+    assert {:ok,
+            %{"model" => ^id, "model_display_name" => ^id, "model_vendor" => "openai"} = stale} =
+             ModelChoice.record(request, tenant)
+
+    assert {:error, :invalid_model_configuration} = ModelChoice.llm_config(stale)
   end
 
   test "a subscription serves before any pay-per-use key", %{tenant: tenant} do

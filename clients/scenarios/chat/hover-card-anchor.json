@@ -1,0 +1,26 @@
+{
+  "v": 1,
+  "id": "hover-card.anchor",
+  "surface": "app",
+  "env": {
+    "viewport": [1440, 800],
+    "dpr": 2,
+    "theme": "light",
+    "locale": "en",
+    "motion": "normal",
+    "epochMs": 1700000000000,
+    "seed": 7
+  },
+  "fixture": { "mode": "home_inline_task", "taskId": "t-smoke" },
+  "reducedMotionCheck": false,
+  "steps": [
+    { "op": "act", "kind": "hover", "target": "task.chip" },
+    { "op": "step_frames", "count": 24 },
+    {
+      "op": "check",
+      "id": "card_open",
+      "nodes": ["task.chip", "hover.card"],
+      "expect": { "hoverCardVisible": true, "anchorMaxDeltaPx": 1.0 }
+    }
+  ]
+}

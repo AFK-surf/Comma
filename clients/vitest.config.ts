@@ -1,4 +1,4 @@
-import { globSync, readFileSync } from "node:fs";
+import { globSync, readFileSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { availableParallelism, totalmem } from "node:os";
 import { basename, resolve } from "node:path";
@@ -22,6 +22,12 @@ import { browserCommands } from "./packages/test-utils/src/browser-commands";
 import { browserTestFiles } from "./e2e/app-shell/browser-files.mjs";
 import { nodeRealmCommands } from "./e2e/ui-runtime/node-realm-host";
 import { workerPreludeParameter } from "./e2e/ui-runtime/realm-names";
+
+declare module "vitest/browser" {
+  interface BrowserCommands {
+    writeScenarioReport: (report: string) => Promise<void>;
+  }
+}
 
 type OxcConfig = Exclude<UserConfig["oxc"], false | undefined>;
 
@@ -79,6 +85,14 @@ const testTransform = {
       "@comma/core/chat": resolve(
         import.meta.dirname,
         "packages/core/src/chat/public.ts"
+      ),
+      "@comma/core/public-share": resolve(
+        import.meta.dirname,
+        "packages/core/src/hosts/public-share.ts"
+      ),
+      "@comma/core/browser-media": resolve(
+        import.meta.dirname,
+        "packages/core/src/hosts/browser-media.ts"
       ),
       "@comma/core/markdown": resolve(
         import.meta.dirname,
@@ -751,6 +765,10 @@ function browserProject(name: string, include: string[]) {
         commands: {
           ...browserCommands,
           webAppDocument: () => webAppDocument(),
+          writeScenarioReport: (_ctx: unknown, report: string) => {
+            const destination = process.env.COMMA_SCENARIO_REPORT;
+            if (destination) writeFileSync(destination, report + "\n");
+          },
           frameQueryEngine: () =>
             frameQueryEngine(testTransform.resolve.alias as Record<string, string>),
           ...nodeRealmCommands({

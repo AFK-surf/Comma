@@ -17,7 +17,7 @@ pub let ATTACHED_TEXT_HEADER : String = "Attached text"
 
 ///|
 /// A workspace or local file listed in the trailing attachment block of a user message.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct AttachedWorkspaceFile {
   pub name : String
   pub path : String
@@ -26,7 +26,7 @@ pub struct AttachedWorkspaceFile {
 
 ///|
 /// An attached text block (e.g. from Slack or a Routine) leading a user message.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct AttachedText {
   pub source : String
   pub text : String
@@ -34,7 +34,7 @@ pub struct AttachedText {
 
 ///|
 /// A user message decoded out of its wire text.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct DecodedUserMessage {
   pub body : String
   pub quotes : Array[String]
@@ -45,7 +45,7 @@ pub struct DecodedUserMessage {
 
 ///|
 /// A segment of a user message split on inline `[Title](comma:task/<id>)` task mentions.
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum UserTextSegment {
   Plain(String)
   TaskRef(String, String)
@@ -792,7 +792,7 @@ pub fn compose_message_with_attachments(text : String, files : Array[(String, St
 ///|
 /// A Mini App card block carried inside an assistant message
 /// (`conversationChannel.ts:4358-4390`: `{type:"mini_app", version:1, app_id, app_version, name, summary}`).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct MiniAppBlock {
   pub app_id : String
   pub version : Int64
@@ -878,7 +878,7 @@ fn valid_hex_color(s : String) -> String {
 
 ///|
 /// A Mac app item carried in an assistant message (`chatMacAppItemSchema`: calendar, reminders, notes, contacts, maps).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct MacAppItem {
   pub app : String
   pub item_id : String

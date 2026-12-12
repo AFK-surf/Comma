@@ -959,23 +959,14 @@ defmodule SalixWeb.LoopEventsTest do
          end}
       )
 
-    {:ok, server} =
-      start_supervised(
-        {Bandit,
-         plug: {ComposioAPI, state},
-         port: 0,
-         startup_log: false,
-         thousand_island_options: [num_acceptors: 2]}
-      )
-
-    {:ok, {_ip, port}} = ThousandIsland.listener_info(server)
+    base = SalixIM.TestSupport.BanditServer.serve_plug!(ComposioAPI, state)
 
     overrides = [
       {:salix_agent, :composio_store_mod, Salix.Bindings.AgentComposioStore},
       {:salix_agent, :oauth_store_mod, Salix.Bindings.AgentOAuthStore},
       {:salix_agent, :composio_client_mod, SalixStore.Composio},
       {:salix_web, :composio_client_mod, SalixStore.Composio},
-      {:salix_store, :composio_base_url_override, "http://127.0.0.1:#{port}"}
+      {:salix_store, :composio_base_url_override, base}
     ]
 
     for {app, key, value} <- overrides do
@@ -1438,16 +1429,27 @@ defmodule SalixWeb.LoopEventsTest do
     SalixWeb.Router.call(conn, SalixWeb.Router.init([]))
   end
 
-  defp await(check, attempts \\ 600), do: do_await(check, attempts, 5)
+  defp await(check, attempts \\ 600) do
+    budget_ms = attempts * 50
+    do_await(check, budget_ms, budget_ms, 8, 1)
+  end
 
-  defp do_await(_check, 0, _sleep_ms), do: flunk("Loop did not converge within five seconds")
+  defp do_await(check, remaining_ms, budget_ms, yields_left, sleep_ms) do
+    cond do
+      check.() ->
+        :ok
 
-  defp do_await(check, attempts, sleep_ms) do
-    if check.() do
-      :ok
-    else
-      SystemsRuntime.Proc.sleep(sleep_ms)
-      do_await(check, attempts - 1, min(sleep_ms * 2, 50))
+      remaining_ms <= 0 ->
+        flunk("Loop did not converge within #{budget_ms}ms")
+
+      yields_left > 0 ->
+        :erlang.yield()
+        do_await(check, remaining_ms, budget_ms, yields_left - 1, sleep_ms)
+
+      true ->
+        step = min(sleep_ms, remaining_ms)
+        SystemsRuntime.Proc.sleep(step)
+        do_await(check, remaining_ms - step, budget_ms, 0, min(sleep_ms * 2, 25))
     end
   end
 

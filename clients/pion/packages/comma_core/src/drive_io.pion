@@ -55,7 +55,7 @@ pub fn is_simple_upload_ext(name : String) -> Bool {
 ///|
 /// Where a file sent is: on its way, in the workspace's files (its path there), or refused (why: an API error's code,
 /// `too_large`, `empty`, `local_read`, `signed_out`, `no_workspace`).
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum GroupUpload {
   Uploading
   Uploaded(String)
@@ -64,7 +64,7 @@ pub enum GroupUpload {
 
 ///|
 /// Real-time byte and part progress for an in-flight or completed group file upload.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct GroupUploadProgress {
   pub uploaded_bytes : Int64
   pub total_bytes : Int64

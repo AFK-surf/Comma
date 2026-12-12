@@ -58,13 +58,9 @@ defmodule CommaWeb.RecommendationComposioMemberSource do
     end
   end
 
-  defp identity("gmail", request) do
-    with {:ok, %{"emailAddress" => email}} <- request.("GET", @gmail <> "/profile", []),
-         true <- is_binary(email) and email != "" do
-      {:ok, %{"subject" => %{"provider_mailbox" => email}, "display" => display(email, email)}}
-    else
-      {:error, _} = error -> error
-      _ -> {:error, :member_identity_or_source_unavailable}
+  defp identity(toolkit, request) when toolkit in ~w(gmail outlook) do
+    with {:ok, subject, mailbox} <- mail_profile(toolkit, request) do
+      {:ok, %{"subject" => subject, "display" => display(mailbox, subject["provider_user_id"])}}
     end
   end
 
@@ -82,22 +78,6 @@ defmodule CommaWeb.RecommendationComposioMemberSource do
     end
   end
 
-  defp identity("outlook", request) do
-    with {:ok, %{"id" => id} = me} <-
-           request.("GET", @graph <> "/me?$select=id,mail,userPrincipalName", []),
-         true <- is_binary(id) and id != "" do
-      mailbox =
-        if is_binary(me["mail"]) and me["mail"] != "",
-          do: me["mail"],
-          else: me["userPrincipalName"]
-
-      {:ok, %{"subject" => %{"provider_user_id" => id}, "display" => display(mailbox, id)}}
-    else
-      {:error, _} = error -> error
-      _ -> {:error, :member_identity_or_source_unavailable}
-    end
-  end
-
   defp identity("googledrive", request) do
     with {:ok, %{"user" => %{"permissionId" => id} = user}} <-
            request.("GET", @drive <> "/about?fields=user", []),
@@ -107,6 +87,78 @@ defmodule CommaWeb.RecommendationComposioMemberSource do
     else
       {:error, _} = error -> error
       _ -> {:error, :member_identity_or_source_unavailable}
+    end
+  end
+
+  defp mail_profile("gmail", request) do
+    with {:ok, %{"emailAddress" => email}} <- request.("GET", @gmail <> "/profile", []),
+         true <- is_binary(email) and email != "" do
+      {:ok, %{"provider_mailbox" => email}, email}
+    else
+      {:error, _} = error -> error
+      _ -> {:error, :member_identity_or_source_unavailable}
+    end
+  end
+
+  defp mail_profile("outlook", request) do
+    with {:ok, %{"id" => id} = me} <-
+           request.("GET", @graph <> "/me?$select=id,mail,userPrincipalName", []),
+         true <- is_binary(id) and id != "" do
+      mailbox =
+        if is_binary(me["mail"]) and me["mail"] != "",
+          do: me["mail"],
+          else: me["userPrincipalName"]
+
+      {:ok, %{"provider_user_id" => id}, mailbox}
+    else
+      {:error, _} = error -> error
+      _ -> {:error, :member_identity_or_source_unavailable}
+    end
+  end
+
+  def mail_identity(ws, owner, %{"toolkit" => toolkit, "connectionId" => id})
+      when is_binary(id) and id != "" and toolkit in ~w(gmail outlook) do
+    if is_binary(owner) and ws["owner_user_id"] == owner,
+      do: Comma.MemberSourceConsents.verified_binding(ws["id"], owner, toolkit, id),
+      else: {:error, :member_source_changed}
+  end
+
+  def mail_identity(_, _, _), do: {:error, :member_source_changed}
+
+  def mail_thread(ws, owner, %{source: source, identity: expected}, id) do
+    toolkit = source["toolkit"]
+
+    read = fn request ->
+      with {:ok, subject, mailbox} <- mail_profile(toolkit, request),
+           true <- subject == Map.drop(expected, ~w(connection_id consent_revision)),
+           true <- is_binary(mailbox) and mailbox != "" do
+        case toolkit do
+          "gmail" -> CommaWeb.ProactiveMailSource.anchored_thread(request, id, mailbox)
+          "outlook" -> CommaWeb.ProactiveOutlookMailSource.anchored_thread(request, id, mailbox)
+        end
+      else
+        false -> {:error, :member_source_identity_mismatch}
+        error -> error
+      end
+    end
+
+    with {:ok, ^expected} <- mail_identity(ws, owner, source),
+         {:ok, settings} <- settings().get(ws["salix_tenant_id"]),
+         {:ok, mail} <-
+           with_proxy(
+             settings,
+             ws,
+             source["connectionId"],
+             toolkit,
+             RecommendationMemberRead.deadline(),
+             read,
+             true
+           ),
+         {:ok, ^expected} <- mail_identity(ws, owner, source) do
+      {:ok, mail}
+    else
+      {:error, _} = error -> error
+      _ -> {:error, :member_source_changed}
     end
   end
 

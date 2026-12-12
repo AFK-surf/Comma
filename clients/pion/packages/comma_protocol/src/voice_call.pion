@@ -76,7 +76,7 @@ pub fn voice_call_key_create_body(name : String, expires_at_ms : Int64) -> json:
 
 ///|
 /// Audio quality statistics reported by the desktop audio layer (`VoiceCallAudioStats` in `contract.ts`).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct VoiceCallAudioStats {
   pub underruns : Int
   pub buffer_ms : Int
@@ -127,7 +127,7 @@ pub fn encode_voice_client_metrics(s : VoiceCallAudioStats) -> String {
   ]))
 }
 
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct VoiceDelegationUpdate {
   pub id : String
   pub status : String
@@ -136,7 +136,7 @@ pub struct VoiceDelegationUpdate {
   pub task_title : Option[String]
 }
 
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum VoiceServerFrame {
   // resume_token, agent_name, router_call, resumed
   SessionStarted(Option[String], Option[String], Option[Bool], Bool)

@@ -22,7 +22,6 @@ import "view"
 ///|
 /// What reading this Mac's calendar answered (MacAppsCalendarEventsResult): its events (each `{title, start, end,
 /// allDay, location?}`), Calendar off in Comma, macOS not allowing Comma, no Mac apps here; or the read failed (why).
-#derive(Debug)
 pub enum CalendarRead {
   CalendarEvents(json::Json)
   CalendarOff

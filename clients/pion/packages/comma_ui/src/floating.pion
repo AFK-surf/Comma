@@ -790,7 +790,7 @@ pub fn dropdown_node(parent : view::View, layer : Layer, options : Array[String]
 
 ///|
 /// Popup.tsx widths: sm `w-[280px]`, md `w-[360px]`, lg `w-[480px]`.
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum PopupWidth {
   PopupSm
   PopupMd
@@ -947,7 +947,7 @@ let dialog_body_making : signals::Ref[Option[signals::Ref[Option[(() -> Unit, ()
 
 ///|
 /// A dialog footer shortcut (types.ts DialogShortcut): Escape or Enter.
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum DialogShortcut {
   Esc
   Enter

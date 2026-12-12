@@ -168,9 +168,7 @@ defmodule BridgeForTeamsWeb.DashboardAPIBearerAuthTest do
       for {method, path} <- [
             {:get, "/dashboard/api/v1/cli/device-login/#{code}"},
             {:post, "/dashboard/api/v1/cli/device-login/#{code}/approve"},
-            {:get, "/dashboard/api/v1/personal-links"},
             {:post, "/dashboard/api/v1/orgs/#{org.slug}/personal-link/approve"},
-            {:delete, "/dashboard/api/v1/orgs/#{org.slug}/personal-link"},
             {:delete, "/dashboard/api/v1/orgs/#{org.slug}/settings/cli-sessions/x"},
             # No agent or MCP tool reads what the inbound gate refused.
             {:get,
@@ -198,7 +196,6 @@ defmodule BridgeForTeamsWeb.DashboardAPIBearerAuthTest do
 
       for {method, path} <- [
             {:post, "#{base}/personal%2Dlink/approve"},
-            {:delete, "#{base}/personal%2Dlink"},
             {:delete, "#{base}/settings/cli%2Dsessions/#{other.session.id}"},
             {:delete, "#{base}/%73ettings/cli-sessions/#{other.session.id}"}
           ] do

@@ -796,16 +796,36 @@ fn local_device_name(w : World, os : DesktopOs) -> String {
   if name.ends_with(".local") { name.slice(0, name.length() - 6).to_string() } else { name }
 }
 
+extern "C" fn comma_pick_folder_win(out_len : Ptr) -> Ptr
+
+fn pick_native_folder_win() -> Option[String] {
+  let lb = ptr_alloc(8L)
+  ptr_write_i64(lb, 0L, 0L)
+  let p = comma_pick_folder_win(lb)
+  let n = ptr_read_i64(lb, 0L)
+  ptr_free(lb)
+  if ptr_is_null(p) {
+    return None
+  }
+  let s = if n > 0L { bytes_from_ptr(p, n.to_int()).to_string() } else { "" }
+  comma_open_with_free(p)
+  let trimmed = s.trim(" \t\r\n").to_string()
+  if trimmed == "" { None } else { Some(trimmed) }
+}
+
 fn pick_native_folder(w : World) -> Option[String] {
   let override_dir = env_get(w, "COMMA_SYNCH_PICK_FOLDER").unwrap_or("")
   if override_dir != "" {
     return Some(override_dir)
   }
   let os = desktop_os()
+  if os == DesktopOs::Windows {
+    return pick_native_folder_win()
+  }
   let out = match os {
     DesktopOs::MacOS => proc_exec_capture(w, ["/usr/bin/osascript", "-e", "POSIX path of (choose folder)"])
     DesktopOs::Linux => proc_exec_capture(w, ["/bin/sh", "-c", "command -v zenity >/dev/null 2>&1 && zenity --file-selection --directory || (command -v kdialog >/dev/null 2>&1 && kdialog --getexistingdirectory)"])
-    DesktopOs::Windows => proc_exec_capture(w, ["powershell", "-NoProfile", "-Command", "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.FolderBrowserDialog; if ($d.ShowDialog() -eq 'OK') { $d.SelectedPath }"])
+    DesktopOs::Windows => Ok("")
   }
   match out {
     Ok(s) => {
@@ -1412,6 +1432,14 @@ pub fn synch_worker_step(w : World, st : SynchWorkerState, cmd : SynchCmd, emit 
     SynchCmd::AddSpace => {
       match pick_native_folder(w) {
         Some(dir) => {
+          if st.abort.load() != 0 {
+            return
+          }
+          if !fs_is_dir(w, dir) {
+            emit(SynchEv::Notice(false, "Could not add local folder: selected path is not a directory"))
+            emit(SynchEv::Snapshot(st.encode_snapshot(w)))
+            return
+          }
           let label = path_basename(dir)
           let id = "local-" + st.next_space_seq.to_string()
           match st.control_run(w, ["source", "add", id, dir]) {
@@ -1482,11 +1510,12 @@ pub fn synch_worker_step(w : World, st : SynchWorkerState, cmd : SynchCmd, emit 
 pub struct SynchLink {
   cmds : Channel[SynchCmd]
   events : ui::EventQueue[SynchEv]
+  picking_space : AtomicInt
 }
 
 ///|
 pub fn SynchLink::new() -> SynchLink {
-  SynchLink::{ cmds: Channel::new(0), events: ui::EventQueue::new() }
+  SynchLink::{ cmds: Channel::new(0), events: ui::EventQueue::new(), picking_space: AtomicInt::new(0) }
 }
 
 ///|
@@ -1521,7 +1550,12 @@ pub fn synch_run_loop(w : World, st : SynchWorkerState, link : SynchLink) -> Uni
       link.cmds.recv_timeout(if wait > 0L { wait } else { 0L })
     }
     match got {
-      Ok(Some(cmd)) => synch_worker_step(w, st, cmd, emit)
+      Ok(Some(cmd)) => {
+        synch_worker_step(w, st, cmd, emit)
+        if cmd is SynchCmd::AddSpace {
+          link.picking_space.store(0)
+        }
+      }
       Ok(None) => break
       Err(_) => if st.abort.load() == 0 && st.held == "" { st.life.tick(st.ports(w, emit)) }
     }
@@ -1601,7 +1635,10 @@ pub fn install_synch_host(
         true
       }
       comma_app_state::SurfaceFx::LocalDriveAddSpace => {
-        worker.send(SynchCmd::AddSpace)
+        if worker.picking_space.load() == 0 {
+          worker.picking_space.store(1)
+          worker.send(SynchCmd::AddSpace)
+        }
         true
       }
       comma_app_state::SurfaceFx::LocalDriveRenameSpace(sp, label) => {

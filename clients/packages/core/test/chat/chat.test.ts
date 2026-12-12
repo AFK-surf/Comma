@@ -1427,63 +1427,32 @@ describe("a draft the app suggests", () => {
     expect(shownDraft()).toBe("Mine\n\nConnect another device");
   });
 
-  it("marks the message sent from a draft Raycast filled, until that draft is sent or emptied", async () => {
+  it("degrades historical Raycast messages without a special source", async () => {
     const t = setup();
-    t.api.on("GET", base, conversation([]));
-    t.api.on("POST", `${base}/messages`, (request) => {
-      const body = request.body as { client_request_id: string };
-      return json(
-        200,
-        conversation([message("m_sent", "user", "sent", body.client_request_id)])
-      );
-    });
+    t.api.on(
+      "GET",
+      base,
+      conversation([
+        {
+          ...message("m_extension", "user", "Book a table"),
+          metadata: { client_kind: "raycast" },
+        },
+        {
+          ...message("m_desktop", "user", "And a taxi"),
+          metadata: {
+            client_kind: "electron",
+            client_entry: "raycast",
+            client_platform: "macos",
+          },
+        },
+      ])
+    );
     t.core.observeSession(signedIn());
     t.show();
     await t.time.pass(100);
-    const sent = () =>
-      t.api
-        .seen("POST", `${base}/messages`)
-        .map(
-          (r) => (r.body as { client_entry?: string; message: { text: string } }) ?? {}
-        )
-        .map((body) => [body.message.text, body.client_entry]);
-    const sources = () =>
-      (
-        t.shown() as
-          | { messages: { clientSource?: string; source: string }[] }
-          | undefined
-      )?.messages
-        .filter((m) => m.source === "pending")
-        .map((m) => m.clientSource);
 
-    // Written in Raycast, edited here, then sent: the message is still Raycast's, and shows so before the server
-    // answers.
-    await t.act("setDraft", { draft: "Book a table", entry: "raycast" });
-    await t.act("setDraft", { draft: "Book a table for two" });
-    const hold = t.api.hold("POST", `${base}/messages`);
-    void t.act("send", { text: "Book a table for two" }).catch(() => undefined);
-    await t.time.pass(100);
-    expect(sources()).toEqual(["raycast"]);
-    hold();
-    await t.time.pass(1_500);
-
-    // The next draft was written here.
-    await t.act("setDraft", { draft: "And a taxi" });
-    await t.act("send", { text: "And a taxi" });
-    await t.time.pass(1_500);
-
-    // A Raycast draft the person emptied leaves no mark on what they write next.
-    await t.act("setDraft", { draft: "Never mind", entry: "raycast" });
-    await t.act("setDraft", { draft: "" });
-    await t.act("setDraft", { draft: "Thanks" });
-    await t.act("send", { text: "Thanks" });
-    await t.time.pass(1_500);
-
-    expect(sent()).toEqual([
-      ["Book a table for two", "raycast"],
-      ["And a taxi", undefined],
-      ["Thanks", undefined],
-    ]);
+    const messages = (t.shown() as { messages: { clientSource?: string }[] })?.messages;
+    expect(messages.map((item) => item.clientSource)).toEqual([undefined, "mac"]);
   });
 
   it("fails when the conversation is not ready within 10 seconds", async () => {

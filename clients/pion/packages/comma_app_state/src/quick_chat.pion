@@ -31,7 +31,7 @@ pub fn quick_chat_thread_workspace(thread : String) -> Option[String] {
 ///|
 /// One ordered staged attachment submitted with Quick Chat: either already uploaded (`ready_path != ""`)
 /// or still uploading / preparing (`ready_path == ""`, tracked by `upload_key`).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct QuickChatAttachment {
   pub name : String
   pub upload_key : String
@@ -60,7 +60,7 @@ fn qc_ready_pairs(files : Array[QuickChatAttachment]) -> Array[(String, String)]
 ///|
 /// One ordered staged attachment restored into Quick Chat after a failed send (preserving both already-uploaded
 /// `ready_path` items and failed/in-flight `upload_key` items so partial upload failures never drop attachments).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct QuickChatRestoredFile {
   pub name : String
   pub upload_key : String
@@ -107,7 +107,7 @@ fn qc_upload_keys(files : Array[QuickChatAttachment]) -> Array[String] {
 
 ///|
 /// Lifecycle phase of the Quick Chat overlay.
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum QuickChatOverlayPhase {
   QcClosed
   QcListening
@@ -119,7 +119,7 @@ pub enum QuickChatOverlayPhase {
 
 ///|
 /// Microphone & speech recognition status shown in Quick Chat.
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum QuickChatMicStatus {
   QcMicOff
   QcMicStarting
@@ -136,7 +136,7 @@ pub enum QuickChatMicStatus {
 /// `reused_from` carries `Some((failed_workspace_id, failed_text, failed_files))` whenever `request_id` was
 /// provisionally reused from an earlier failed send, so `SubmitClip` can verify immutably whether
 /// the final dictated text and ordered files still match that original failed snapshot.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct QuickChatPendingPrep {
   pub workspace_id : String
   pub request_id : String
@@ -150,7 +150,7 @@ pub struct QuickChatPendingPrep {
 /// Immutable per-request send record keyed by `client_request_id`, ensuring late or out-of-order
 /// send failures always restore the exact `(workspace_id, text, files)` snapshot of that request
 /// and idempotency keys are only ever reused for an exact `(workspace_id, text, files)` retry.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct QuickChatSentRecord {
   pub workspace_id : String
   pub workspace_explicit : Bool
@@ -162,7 +162,7 @@ pub struct QuickChatSentRecord {
 
 ///|
 /// Observable state of the Quick Chat panel.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct QuickChatState {
   pub phase : QuickChatOverlayPhase
   pub text : String
@@ -189,6 +189,10 @@ pub struct QuickChatState {
   pub failed_text : String
   pub failed_files : Array[(String, String)]
   pub workspace_picker_open : Bool
+  pub edit_finishing : Bool
+  pub edit_tail_seq : Int
+  pub edit_tail_from : String
+  pub edit_tail_to : String
   pub session_id : Int
 }
 
@@ -218,7 +222,23 @@ pub let quick_chat_closed_state : QuickChatState = QuickChatState::{
   failed_text: "",
   failed_files: [],
   workspace_picker_open: false,
+  edit_finishing: false,
+  edit_tail_seq: 0,
+  edit_tail_from: "",
+  edit_tail_to: "",
   session_id: 0,
+}
+
+///|
+/// Electron `editor.rs:243-255` (`replace_prefix`): replaces the spoken prefix `from` at the start of `current`
+/// with `to` while preserving anything the user typed after `from`. If `from == to` or `current` no longer
+/// starts with `from` (the user edited inside the spoken prefix), returns `(current, false)` without clobbering.
+pub fn quick_chat_replace_prefix(current : String, from : String, to : String) -> (String, Bool) {
+  if from == to || !current.starts_with(from) {
+    return (current, false)
+  }
+  let suffix = current.slice(from.length(), current.length())
+  (to + suffix, true)
 }
 
 ///|
@@ -297,7 +317,7 @@ pub fn AppModel::restore_quick_chat_attachments(self : AppModel, a : ThreadAttac
 
 ///|
 /// Actions changing Quick Chat state (`AppAction::QuickChat`).
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum QuickChatAct {
   Open
   // Cancel (click outside, blur, silence): closes overlay while preserving current non-empty draft.
@@ -307,6 +327,10 @@ pub enum QuickChatAct {
   FinishClose
   SetText(String)
   TranscriptUpdated(Int, String)
+  // Tail words arriving while editing after mic release: (session_id, from_prefix, to_prefix).
+  EditTailUpdated(Int, String, String)
+  // Host-owned flag indicating whether edit-finishing dictation is actively draining for `session_id`.
+  SetEditFinishing(Int, Bool)
   SelectWorkspace(String)
   ToggleWorkspacePicker
   ToggleMic
@@ -327,7 +351,7 @@ pub enum QuickChatAct {
 
 ///|
 /// Host & core effects requested by Quick Chat (`Effect::QuickChat`).
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum QuickChatFx {
   // (workspace_id, client_request_id, text)
   PrepareMessage(String, String, String)
@@ -347,6 +371,8 @@ pub enum QuickChatFx {
   StartMic(Int)
   // (session_id, workspace_id, client_request_id): stop mic hardware now, flush final WS/clip with deadline, then SubmitClip.
   FinishMic(Int, String, String)
+  // (session_id, opened_text): release mic hardware now while keeping WS/clips draining tail words into the editor.
+  FinishMicForEdit(Int, String)
   StopMic
   // (sent)
   DismissOverlay(Bool)
@@ -571,6 +597,10 @@ fn AppModel::apply_quick_chat(self : AppModel, a : QuickChatAct) -> Array[Effect
             failed_text: if has_failed { cur.kept_draft } else { "" },
             failed_files: if has_failed { cur.kept_draft_files } else { [] },
             workspace_picker_open: false,
+            edit_finishing: false,
+            edit_tail_seq: cur.edit_tail_seq,
+            edit_tail_from: "",
+            edit_tail_to: "",
             session_id: sid,
           })
           if has_kept {
@@ -587,6 +617,7 @@ fn AppModel::apply_quick_chat(self : AppModel, a : QuickChatAct) -> Array[Effect
             voice_level: 0.0,
             error_banner: "",
             workspace_picker_open: false,
+            edit_finishing: false,
           })
           [Effect::QuickChat(QuickChatFx::StartMic(cur.session_id))]
         }
@@ -640,6 +671,7 @@ fn AppModel::apply_quick_chat(self : AppModel, a : QuickChatAct) -> Array[Effect
             failed_text: if keep_failed { preserved } else { "" },
             failed_files: if keep_failed { cur.kept_draft_files } else { [] },
             workspace_picker_open: false,
+            edit_finishing: false,
           })
           fx.push(Effect::QuickChat(QuickChatFx::DismissOverlay(false)))
           fx
@@ -679,6 +711,7 @@ fn AppModel::apply_quick_chat(self : AppModel, a : QuickChatAct) -> Array[Effect
             failed_text: "",
             failed_files: [],
             workspace_picker_open: false,
+            edit_finishing: false,
           })
           if cur.kept_draft_superseded_request_id != "" {
             fx.push(Effect::QuickChat(QuickChatFx::DismissFailedInHome(cur.kept_draft_superseded_workspace_id, cur.kept_draft_superseded_request_id)))
@@ -769,11 +802,11 @@ fn AppModel::apply_quick_chat(self : AppModel, a : QuickChatAct) -> Array[Effect
           } else {
             cur.error_banner
           }
-          let stop_mic = !was_sending && cur.mic_status.is_active()
-          if stop_mic {
-            fx.push(Effect::QuickChat(QuickChatFx::StopMic))
+          let finish_for_edit = !was_sending && cur.mic_status.is_active()
+          if finish_for_edit {
+            fx.push(Effect::QuickChat(QuickChatFx::FinishMicForEdit(cur.session_id, cur.text)))
           }
-          let next_mic = if was_sending || stop_mic { QuickChatMicStatus::QcMicMuted } else { cur.mic_status }
+          let next_mic = if was_sending || finish_for_edit { QuickChatMicStatus::QcMicMuted } else { cur.mic_status }
           // Editing text away from the failed send body (or clearing it) allocates a fresh client_request_id on next submit.
           let trimmed_next = next_text.trim().to_string()
           if next_text != cur.text {
@@ -804,12 +837,54 @@ fn AppModel::apply_quick_chat(self : AppModel, a : QuickChatAct) -> Array[Effect
             failed_text: if keep_retry { cur.kept_draft } else if edited_failed { "" } else { cur.failed_text },
             failed_files: if keep_retry { cur.kept_draft_files } else if edited_failed { [] } else { cur.failed_files },
             mic_status: next_mic,
-            voice_level: if was_sending || stop_mic { 0.0 } else { cur.voice_level },
+            voice_level: if was_sending || finish_for_edit { 0.0 } else { cur.voice_level },
             error_banner: err,
+            edit_finishing: if was_sending { false } else { cur.edit_finishing },
           })
           fx
         }
       }
+    }
+    QuickChatAct::EditTailUpdated(sid, from_prefix, to_prefix) => {
+      if sid != cur.session_id || (cur.phase != QuickChatOverlayPhase::QcEditing && cur.phase != QuickChatOverlayPhase::QcSending) {
+        return none
+      }
+      let (merged, changed) = quick_chat_replace_prefix(cur.text, from_prefix, to_prefix)
+      if !changed {
+        return none
+      }
+      let over = quick_chat_text_bytes(merged) > QUICK_CHAT_TEXT_MAX_BYTES
+      self.bump_quick_chat_draft_epoch()
+      let err = if over { "quick_chat_task_too_long" } else if cur.error_banner == "quick_chat_task_too_long" { "" } else { cur.error_banner }
+      let changed_failed = cur.kept_draft_retry_request_id != "" && merged.trim().to_string() != cur.kept_draft.trim().to_string()
+      self.quick_chat.state.set(QuickChatState::{
+        ..cur,
+        text: merged,
+        edit_tail_seq: cur.edit_tail_seq + 1,
+        edit_tail_from: from_prefix,
+        edit_tail_to: to_prefix,
+        kept_draft_files: if changed_failed { [] } else { cur.kept_draft_files },
+        kept_draft_is_failed_retry: if changed_failed { false } else { cur.kept_draft_is_failed_retry },
+        kept_draft_retry_request_id: if changed_failed { "" } else { cur.kept_draft_retry_request_id },
+        restored_from_id: "",
+        restored_epoch: 0,
+        failed_request_id: if changed_failed { "" } else { cur.failed_request_id },
+        failed_workspace_id: if changed_failed { "" } else { cur.failed_workspace_id },
+        failed_workspace_explicit: if changed_failed { false } else { cur.failed_workspace_explicit },
+        failed_text: if changed_failed { "" } else { cur.failed_text },
+        failed_files: if changed_failed { [] } else { cur.failed_files },
+        error_banner: err,
+      })
+      none
+    }
+    QuickChatAct::SetEditFinishing(sid, active) => {
+      if sid != cur.session_id || !cur.is_open() || cur.phase is QuickChatOverlayPhase::QcLeaving(_) {
+        return none
+      }
+      if cur.edit_finishing != active {
+        self.quick_chat.state.set(QuickChatState::{ ..cur, edit_finishing: active })
+      }
+      none
     }
     QuickChatAct::TranscriptUpdated(sid, text) => {
       if sid != cur.session_id || !cur.is_open() || cur.phase is QuickChatOverlayPhase::QcLeaving(_) {
@@ -885,13 +960,14 @@ fn AppModel::apply_quick_chat(self : AppModel, a : QuickChatAct) -> Array[Effect
               mic_status: QuickChatMicStatus::QcMicMuted,
               voice_level: 0.0,
             })
-            [Effect::QuickChat(QuickChatFx::StopMic)]
+            [Effect::QuickChat(QuickChatFx::FinishMicForEdit(cur.session_id, cur.text))]
           } else {
             self.quick_chat.state.set(QuickChatState::{
               ..cur,
               phase: QuickChatOverlayPhase::QcListening,
               mic_status: QuickChatMicStatus::QcMicStarting,
               error_banner: "",
+              edit_finishing: false,
             })
             [Effect::QuickChat(QuickChatFx::StartMic(cur.session_id))]
           }
@@ -1357,6 +1433,7 @@ fn AppModel::prepare_quick_chat_send(
         mic_status: QuickChatMicStatus::QcMicOff,
         voice_level: 0.0,
         workspace_picker_open: false,
+        edit_finishing: false,
       })
       let fx : Array[Effect] = []
       if preview != "" && all_ready {
@@ -1397,10 +1474,10 @@ fn AppModel::submit_quick_chat_payload(
         })
         return [Effect::QuickChat(QuickChatFx::StopMic)]
       }
-      // While listening / mic active, go through the real prepare -> finish-with-deadline -> send/fail chain
-      // (`QuickChatSubmission.swift:14-29`) without clearing staged attachments until Core takes ownership.
-      if cur.phase == QuickChatOverlayPhase::QcListening || cur.mic_status.is_active() {
-        if trimmed == "" && !has_files && !cur.mic_status.is_active() {
+      // While listening, mic active, or edit-finishing tail draining, go through the real
+      // prepare -> finish-with-deadline -> send/fail chain without dropping in-flight tail words.
+      if cur.phase == QuickChatOverlayPhase::QcListening || cur.mic_status.is_active() || cur.edit_finishing {
+        if trimmed == "" && !has_files && !cur.mic_status.is_active() && !cur.edit_finishing {
           return none
         }
         return self.prepare_quick_chat_send(cur, files)

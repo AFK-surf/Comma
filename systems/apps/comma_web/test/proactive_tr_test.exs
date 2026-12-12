@@ -109,6 +109,7 @@ defmodule CommaWeb.ProactiveTrTest do
       )
       |> Repo.update!()
 
+    start_supervised!(CommaWeb.ProactiveLocalDocs)
     start_supervised!({Fake, fake_state()})
     SystemsRuntime.put_env(:comma_web, :proactive_tr_ports, ports())
 
@@ -193,6 +194,8 @@ defmodule CommaWeb.ProactiveTrTest do
                 "provider_user_id" => "UOWNER01",
                 "provider_workspace_id" => "TACME001"
               }),
+            "gmail" => grant("ca_gmail", "gmail", %{"provider_mailbox" => "owner@example.test"}),
+            "outlook" => grant("ca_outlook", "outlook", %{"provider_user_id" => "UOWNER01"}),
             "github" => grant("ca_github", "github", %{"provider_user_id" => "1001"})
           }
           |> Map.take(Fake.get(:grants))
@@ -214,7 +217,8 @@ defmodule CommaWeb.ProactiveTrTest do
           end
         end
       },
-      decide: fn _args, entrypoint, _deadline ->
+      decide: fn args, entrypoint, _deadline ->
+        Fake.log(:states, args["state"])
         Fake.log(:decide, entrypoint)
         d = Fake.get(:decide)
 
@@ -384,6 +388,137 @@ defmodule CommaWeb.ProactiveTrTest do
     )
   end
 
+  test "only the signed-in owner's grant resolves a visible Slack channel to its archive root",
+       ctx do
+    ws = ctx.workspace
+    owner = ctx.user
+    {other, other_session} = user!()
+    member!(ws, other, "member")
+    proactivity!(enabled: true, user_ids: [])
+    SystemsRuntime.delete_env(:comma_web, :proactive_tr_ports)
+    previous = SystemsRuntime.get_env(:comma_web, :recommendation_oauth_http_options)
+
+    SystemsRuntime.put_env(:comma_web, :recommendation_oauth_http_options,
+      plug: {Req.Test, __MODULE__}
+    )
+
+    on_exit(fn ->
+      if is_nil(previous),
+        do: SystemsRuntime.delete_env(:comma_web, :recommendation_oauth_http_options),
+        else: SystemsRuntime.put_env(:comma_web, :recommendation_oauth_http_options, previous)
+    end)
+
+    Req.Test.set_req_test_to_shared()
+    path = "/v1/comma/proactive/slack-channel"
+    channel = "C0FEATURE1"
+    body = %{workspace_id: ws.id, team: "TACME001", channel: channel}
+    assert %{status: 403} = post(ctx, path, body)
+    conn = "oauth_slack_#{SystemsRuntime.Proc.unique_integer([:positive])}"
+
+    connection = %{
+      "connection_id" => conn,
+      "provider" => "slack",
+      "tenant" => ws.salix_tenant_id,
+      "status" => "active",
+      "access_token" => "test-member",
+      "scopes" => ["channels:read", "groups:read"],
+      "comma_member" => %{"user_id" => owner["id"], "workspace_id" => ws.id},
+      "metadata" => %{"metadata" => %{"team_id" => "TACME001", "authed_user_id" => "UOWNER01"}}
+    }
+
+    :ok = SalixStore.OAuth.put(conn, connection)
+
+    {:ok, binding, _} =
+      Salix.Control.OAuthBindings.put(
+        ws.salix_tenant_id,
+        ws.salix_group_id,
+        "slack",
+        "slack",
+        conn
+      )
+
+    ctx.profile
+    |> Ecto.Changeset.change(sources: [source(binding["binding_id"], "slack")])
+    |> Repo.update!()
+
+    public = %{"id" => channel, "is_channel" => true, "is_private" => false}
+
+    stub = fn answer ->
+      Req.Test.stub(__MODULE__, fn req ->
+        assert Plug.Conn.get_req_header(req, "authorization") == ["Bearer test-member"]
+
+        case req.request_path do
+          "/api/auth.test" ->
+            Req.Test.json(req, %{
+              "ok" => true,
+              "user_id" => "UOWNER01",
+              "team_id" => "TACME001",
+              "url" => "https://acme.slack.com/"
+            })
+
+          "/api/conversations.info" ->
+            assert Plug.Conn.fetch_query_params(req).query_params["channel"] == channel
+
+            if is_integer(answer),
+              do: Plug.Conn.send_resp(req, answer, ""),
+              else: Req.Test.json(req, answer)
+        end
+      end)
+    end
+
+    stub.(%{"ok" => true, "channel" => public})
+    assert %{status: 403} = post(ctx, path, body, other_session)
+    assert %{status: 403} = post(ctx, path, %{body | team: "TOTHER01"})
+    assert %{status: 400} = post(ctx, path, %{body | channel: "D0FEATURE1"})
+
+    for visible <- [public, %{public | "is_private" => true}] do
+      stub.(%{"ok" => true, "channel" => visible})
+
+      assert %{
+               status: 200,
+               body: %{"team" => "TACME001", "channel" => ^channel, "host" => "acme"}
+             } = post(ctx, path, body)
+    end
+
+    for failure <- [429, 502, %{"ok" => false, "error" => "ratelimited"}] do
+      stub.(failure)
+      assert %{status: 503, body: %{"retryable" => true}} = post(ctx, path, body)
+    end
+
+    root = fn url ->
+      {:ok, anchor} = SalixStore.ProactiveKernel.anchor(url)
+
+      scope = %{
+        workspace_id: ws.id,
+        owner_id: owner["id"],
+        grants: %{"slack" => %{subject: "slack:TACME001:UOWNER01"}}
+      }
+
+      {:ok, result} = CommaWeb.ProactiveTr.Drafts.root_for(scope, anchor)
+      {result.root_key, result.mail_key}
+    end
+
+    assert root.(@root_url) ==
+             root.(
+               "https://acme.slack.com/archives/C0FEATURE1/p1796900000000123?thread_ts=1796900000.000100"
+             )
+
+    for answer <- [
+          %{"ok" => false, "error" => "channel_not_found"},
+          %{"ok" => true, "channel" => Map.put(public, "is_im", true)},
+          %{"ok" => true, "channel" => Map.put(public, "is_mpim", true)},
+          %{"ok" => true, "channel" => %{public | "id" => "COTHER01"}},
+          %{"ok" => false, "error" => "missing_scope"}
+        ] do
+      stub.(answer)
+      assert %{status: 403} = post(ctx, path, body)
+    end
+
+    stub.(%{"ok" => true, "channel" => public})
+    :ok = SalixStore.OAuth.put(conn, %{connection | "status" => "reauthorization_required"})
+    assert %{status: 403} = post(ctx, path, body)
+  end
+
   defp trigger(ctx, device \\ "mac-a", key \\ @root_key, type \\ "slack", kind \\ "idle_pause") do
     post(ctx, "/v1/comma/proactive/anchor-trigger", %{
       "workspace_id" => ctx.workspace.id,
@@ -399,6 +534,79 @@ defmodule CommaWeb.ProactiveTrTest do
   defp advance(ms) do
     Fake.update(:now, &(&1 + ms))
     if Fake.get(:actor_clock), do: SystemsClock.advance(ms)
+  end
+
+  # Evict a settled proposal by pushing 64 newer settled roots past `@tr_limit`.
+  # Runs root 1 and root 64 through the full `mail_tr` observe+dismiss path so
+  # `MailInteraction.tr_fit/5` performs the real eviction, while bulk-seeding
+  # roots 2..63 from root 1's persisted shape with identical clock progression.
+  defp evict_tr_proposal!(ctx, home, mail_key, step_ms) do
+    owner = ctx.user["id"]
+
+    observe_and_dismiss = fn i ->
+      advance(step_ms)
+      root = "rk1:other#{i}"
+      key = MailInteraction.tr_key(root)
+
+      assert {:ok, %{"message_id" => epoch}} =
+               SalixIM.ConversationServer.mail_tr(ctx.group, home, owner, %{
+                 "action" => "tr_observe",
+                 "key" => key,
+                 "root_key" => root,
+                 "anchor" => "acme/api/issues/other#{i}",
+                 "request_id" => "tr-other#{i}",
+                 "evidence_rev" => "ev:other#{i}"
+               })
+
+      assert {:ok, %{"state" => "handled"}} =
+               SalixIM.ConversationServer.mail_tr(ctx.group, home, owner, %{
+                 "action" => "tr_dismiss",
+                 "key" => key,
+                 "intent_epoch" => epoch
+               })
+
+      key
+    end
+
+    first_key = observe_and_dismiss.(1)
+    {:ok, conversation} = Conversations.get_group_conversation_record(ctx.group, home)
+    stored = MailInteraction.tr_entries(conversation)
+    template = Map.fetch!(stored, first_key)
+    base_at = template["changed_at"]
+
+    seeded =
+      Enum.reduce(2..63, stored, fn i, acc ->
+        root = "rk1:other#{i}"
+        key = MailInteraction.tr_key(root)
+        at = base_at + (i - 1) * step_ms
+        epoch = "ep_" <> SalixStore.Ids.new_message_id()
+
+        entry =
+          template
+          |> Map.put("thread_id", root)
+          |> Map.put("message_id", epoch)
+          |> Map.put("request_id", "tr-other#{i}")
+          |> Map.put("delegate_request_id", SalixStore.Ids.new_message_id())
+          |> Map.put("changed_at", at)
+          |> put_in(["tr", "anchor"], "acme/api/issues/other#{i}")
+          |> put_in(["tr", "rev"], "ev:other#{i}")
+          |> put_in(["tr", "dismissed"], epoch)
+
+        Map.put(acc, key, entry)
+      end)
+
+    advance(62 * step_ms)
+
+    assert {:ok, _} =
+             SalixIM.ConversationServer.update_group_conversation_metadata_key(
+               ctx.group,
+               home,
+               "proactive_tr",
+               seeded
+             )
+
+    observe_and_dismiss.(64)
+    assert entry(ctx, mail_key) == nil
   end
 
   # The Home actor judges a delivery's deadline on its own clock
@@ -993,18 +1201,28 @@ defmodule CommaWeb.ProactiveTrTest do
     owner = ctx.user["id"]
     router = ctx.workspace.salix_router_agent_id
 
+    present_cmd = fn thread ->
+      %{
+        "action" => "present",
+        "automatic" => false,
+        "key" => MailInteraction.key("internal", thread),
+        "request_id" => "req-#{thread}",
+        "account_id" => "internal",
+        "thread_id" => thread,
+        "message_id" => "m1",
+        "text" => "Home #{thread}"
+      }
+    end
+
     present = fn thread ->
       assert {:ok, _} =
-               SalixIM.ConversationServer.mail_interaction(ctx.group, home, owner, router, %{
-                 "action" => "present",
-                 "automatic" => false,
-                 "key" => MailInteraction.key("internal", thread),
-                 "request_id" => "req-#{thread}",
-                 "account_id" => "internal",
-                 "thread_id" => thread,
-                 "message_id" => "m1",
-                 "text" => "Home #{thread}"
-               })
+               SalixIM.ConversationServer.mail_interaction(
+                 ctx.group,
+                 home,
+                 owner,
+                 router,
+                 present_cmd.(thread)
+               )
     end
 
     store = fn ->
@@ -1013,9 +1231,54 @@ defmodule CommaWeb.ProactiveTrTest do
     end
 
     # One matter untouched for 20 days and not watched, then 127 recent ones: Home is full.
+    # Keep `"old"`, `"home-1"`, `"home-127"`, and `"home-128"` on the full `mail_interaction`
+    # path and bulk-seed the 125 interior entries from `"home-1"`'s persisted shape.
     present.("old")
     advance(20 * 86_400_000)
-    for i <- 1..127, do: present.("home-#{i}")
+    present.("home-1")
+
+    base_entries = store.()
+    template = Map.fetch!(base_entries, MailInteraction.key("internal", "home-1"))
+
+    seeded =
+      Enum.reduce(2..126, base_entries, fn i, acc ->
+        thread = "home-#{i}"
+        cmd = present_cmd.(thread)
+
+        command_sha256 =
+          cmd
+          |> Enum.sort_by(&elem(&1, 0))
+          |> Jason.OrderedObject.new()
+          |> Jason.encode!()
+          |> then(&:crypto.hash(:sha256, &1))
+          |> Base.encode16(case: :lower)
+
+        last_command =
+          Map.merge(template["last_command"], %{
+            "request_id" => cmd["request_id"],
+            "command_sha256" => command_sha256
+          })
+
+        entry =
+          template
+          |> Map.delete("presented_seq")
+          |> Map.put("thread_id", thread)
+          |> Map.put("request_id", cmd["request_id"])
+          |> Map.put("delegate_request_id", SalixStore.Ids.new_message_id())
+          |> Map.put("last_command", last_command)
+
+        Map.put(acc, cmd["key"], entry)
+      end)
+
+    assert {:ok, _} =
+             SalixIM.ConversationServer.update_group_conversation_metadata_key(
+               ctx.group,
+               home,
+               "mail_interactions",
+               seeded
+             )
+
+    present.("home-127")
     before = store.()
     assert map_size(before) == 128
 
@@ -1188,30 +1451,8 @@ defmodule CommaWeb.ProactiveTrTest do
     assert length(Fake.calls(:create)) == 1
 
     # Settled proposals of 64 newer roots push the accepted one out.
-    for i <- 1..64 do
-      advance(1_000)
-      root = "rk1:other#{i}"
-      key = MailInteraction.tr_key(root)
+    evict_tr_proposal!(ctx, home, proposal["key"], 1_000)
 
-      assert {:ok, %{"message_id" => epoch}} =
-               SalixIM.ConversationServer.mail_tr(ctx.group, home, ctx.user["id"], %{
-                 "action" => "tr_observe",
-                 "key" => key,
-                 "root_key" => root,
-                 "anchor" => "acme/api/issues/other#{i}",
-                 "request_id" => "tr-other#{i}",
-                 "evidence_rev" => "ev:other#{i}"
-               })
-
-      assert {:ok, %{"state" => "handled"}} =
-               SalixIM.ConversationServer.mail_tr(ctx.group, home, ctx.user["id"], %{
-                 "action" => "tr_dismiss",
-                 "key" => key,
-                 "intent_epoch" => epoch
-               })
-    end
-
-    assert entry(ctx, proposal["key"]) == nil
     assert %{status: 404, body: %{"error" => "proposal_unavailable"}} = post(ctx, path, apply)
 
     # News on the same discussion proposes it again, at a new intent epoch: the old Apply is refused.
@@ -1320,26 +1561,7 @@ defmodule CommaWeb.ProactiveTrTest do
                    "delegate_request_id" => old["delegate_request_id"]
                  })
 
-        for i <- 1..64 do
-          advance(1)
-          root = "rk1:other#{i}"
-          key = MailInteraction.tr_key(root)
-
-          assert {:ok, %{"message_id" => epoch}} =
-                   mail_tr.(%{
-                     "action" => "tr_observe",
-                     "key" => key,
-                     "root_key" => root,
-                     "anchor" => "acme/api/issues/other#{i}",
-                     "request_id" => "tr-other#{i}",
-                     "evidence_rev" => "ev:other#{i}"
-                   })
-
-          assert {:ok, %{"state" => "handled"}} =
-                   mail_tr.(%{"action" => "tr_dismiss", "key" => key, "intent_epoch" => epoch})
-        end
-
-        assert entry(ctx, mail_key) == nil
+        evict_tr_proposal!(ctx, home, mail_key, 1)
         run.(Enum.take(next_steps, ctx.steps), anchor)
       end)
 
@@ -1495,11 +1717,273 @@ defmodule CommaWeb.ProactiveTrTest do
     assert reopened != first
   end
 
+  defp context_trigger(ctx, extra) do
+    body = %{
+      "workspace_id" => ctx.workspace.id,
+      "anchor_type" => "slack",
+      "anchor_key" => @root_key,
+      "breakpoint_kind" => "idle_pause",
+      "device_id" => "mac-a",
+      "auth_epoch" => 1,
+      "client_ts" => @t0
+    }
+
+    post(ctx, "/v1/comma/proactive/anchor-trigger", Map.merge(body, extra))
+  end
+
+  test "context rejects malformed, oversized or open input before any read", ctx do
+    anchor = %{"anchor_type" => "github", "anchor_key" => @issue_key}
+    doc = %{"name" => "plan", "excerpt" => "notes"}
+    large = %{doc | "excerpt" => String.duplicate("z", 4096)}
+
+    for invalid <- [
+          %{"other" => []},
+          %{"companion_anchors" => List.duplicate(anchor, 4)},
+          %{"companion_anchors" => [Map.put(anchor, "url", "bad")]},
+          %{"companion_anchors" => [%{anchor | "anchor_type" => "linear"}]},
+          %{
+            "companion_anchors" => [
+              %{"anchor_type" => "drive", "anchor_key" => "drive:12345678901234567890"}
+            ]
+          },
+          %{"companion_anchors" => [nil]},
+          %{"local_docs" => nil},
+          %{"local_docs" => List.duplicate(doc, 3)},
+          %{"local_docs" => [large, large]},
+          %{"local_docs" => [%{doc | "excerpt" => String.duplicate("\n", 4096)}]},
+          %{"local_docs" => [Map.put(doc, "path", "/file")]},
+          %{"local_docs" => [%{doc | "excerpt" => ""}]},
+          %{"local_docs" => [%{doc | "name" => "a" <> <<0>>}]},
+          %{"local_docs" => [%{doc | "excerpt" => "a" <> <<0>>}]},
+          %{"local_docs" => [%{doc | "name" => String.duplicate("字", 43)}]},
+          %{"local_docs" => [%{doc | "excerpt" => String.duplicate("x", 4097)}]}
+        ] do
+      assert %{status: 400} = context_trigger(ctx, invalid)
+    end
+
+    assert Fake.calls(:read) == []
+  end
+
+  test "context accepts exactly 8192 encoded bytes and rejects one extra byte", ctx do
+    first = %{"name" => String.duplicate("x", 128), "excerpt" => String.duplicate("z", 4096)}
+    second = %{"name" => "二", "excerpt" => ""}
+    remaining = 8192 - byte_size(Jason.encode!([first, second]))
+    boundary = %{second | "excerpt" => String.duplicate("y", remaining)}
+    excess = %{boundary | "excerpt" => boundary["excerpt"] <> "y"}
+    assert %{status: 400} = context_trigger(ctx, %{"local_docs" => [first, excess]})
+    assert Fake.calls(:read) == []
+
+    assert %{status: 200, body: %{"lane" => "R"}} =
+             context_trigger(ctx, %{"local_docs" => [first, boundary]})
+
+    [%{args: args}] = Fake.calls(:enqueue)
+    assert {:ok, _} = CommaWeb.ProactiveTr.draft(args)
+    [{input, _}] = Fake.calls(:llm)
+    assert boundary in List.flatten(input["local_docs"])
+  end
+
+  test "context reads authorized companions once, drafts with the local excerpt and keeps Home clean",
+       ctx do
+    other = "github:acme/billing/issues/88"
+    Fake.update(:objects, &Map.put(&1, other, issue()))
+    doc = %{"name" => "private-name.txt", "excerpt" => "unique private excerpt"}
+    anchor = %{"anchor_type" => "github", "anchor_key" => other}
+    Fake.put(:prd, put_in(prd(), ["agreed_scope", Access.at(0), "cites"], ["e1#9001", "local#1"]))
+    self_anchor = %{"anchor_type" => "slack", "anchor_key" => @root_key}
+
+    assert %{status: 200, body: %{"lane" => "R", "root_key" => root}} =
+             context_trigger(ctx, %{
+               "companion_anchors" => [anchor, anchor, self_anchor],
+               "local_docs" => [doc]
+             })
+
+    assert root ==
+             SalixStore.ProactiveKernel.root_key(
+               ctx.user["id"],
+               ctx.workspace.id,
+               "slack:TACME001:UOWNER01",
+               @root_key
+             )
+
+    assert Enum.count(Fake.calls(:read), &(&1 == {:edge, other})) == 1
+    refute {:edge, @root_key} in Fake.calls(:read)
+    assert [_, _] = Fake.calls(:states)
+    assert Enum.all?(Fake.calls(:states), &(doc in List.flatten(&1["local_docs"])))
+    [%{args: args}] = Fake.calls(:enqueue)
+    assert {:ok, row} = CommaWeb.ProactiveTr.draft(args)
+    [{input, _}] = Fake.calls(:llm)
+    assert row.body_markdown =~ "local#1"
+    assert doc in List.flatten(input["local_docs"])
+    assert length(input["edges"]) == 2
+    assert Enum.any?(row.contributing_sources, &(&1["anchor_key"] == other))
+    home = entry(ctx, MailInteraction.tr_key(root))
+
+    for value <- [args, Map.from_struct(row), home], sensitive <- Map.values(doc) do
+      refute inspect(value, limit: :infinity, printable_limit: :infinity) =~ sensitive
+    end
+
+    assert %{body: %{"claimed" => true}} = trigger(ctx)
+    Fake.put(:access, %{other => {:only, :edge, :denied}})
+    path = "/v1/comma/proactive/drafts/#{row.id}/preview?workspace_id=#{ctx.workspace.id}"
+    assert %{status: 403, body: %{"error" => "object_access_denied"}} = get(ctx, path)
+  end
+
+  test "context permits local references only alongside verified message ids" do
+    read = %{
+      "messages" => [%{"id" => "1796900000.000100"}],
+      "edges" => [%{"messages" => [%{"id" => "9001"}]}],
+      "local_docs" => [%{"name" => "brief", "excerpt" => "notes"}]
+    }
+
+    for cites <- [["local#1"], ["local#1", "e1#missing"], ["e1#9001", "local#2"]] do
+      answer = put_in(prd(), ["agreed_scope", Access.at(0), "cites"], cites)
+      assert {:error, :invalid_citation} = CommaWeb.ProactivePrd.validate(answer, read)
+    end
+  end
+
+  test "context rejects an echoed document before the draft write", ctx do
+    doc = %{"name" => "secret.txt", "excerpt" => "private words from the document."}
+    Fake.put(:prd, Map.put(prd(), "title", doc["excerpt"]))
+    assert %{body: %{"lane" => "R"}} = context_trigger(ctx, %{"local_docs" => [doc]})
+    [%{args: args}] = Fake.calls(:enqueue)
+    assert {:error, :local_document_echo} = CommaWeb.ProactiveTr.draft(args)
+    refute Repo.get_by(EphemeralProactiveDraft, root_key: args["root_key"])
+  end
+
+  test "context token binds the evidence, expires and can only be consumed once" do
+    actor_clock!()
+    alias CommaWeb.ProactiveLocalDocs
+    base = %{"root_key" => "root", "evidence_rev" => "revision"}
+    read = Map.put(base, "local_docs", [%{"name" => "private.txt", "excerpt" => "notes"}])
+    args = ProactiveLocalDocs.stage(base, read)
+    other = %{base | "root_key" => "other"}
+    assert ProactiveLocalDocs.take(other, args) == other
+    assert ProactiveLocalDocs.take(base, args) == read
+    assert ProactiveLocalDocs.take(base, args) == base
+    args = ProactiveLocalDocs.stage(base, read)
+    advance(60_000)
+    assert ProactiveLocalDocs.take(base, args) == base
+  end
+
+  test "context reaches image and demo generation and respects the evaluation budget" do
+    doc = %{"name" => "brief.md", "excerpt" => String.duplicate("z", 4000)}
+    read = %{"local_docs" => [doc, %{doc | "name" => "second.md"}]}
+
+    port = fn input, _ ->
+      assert Enum.filter(List.flatten(input["local_docs"]), &is_map/1) == read["local_docs"]
+      {:error, :stop}
+    end
+
+    assert {:error, :stop} = CommaWeb.ProactiveDemo.generate(%{}, read, %{}, %{demo: port})
+
+    assert {:error, :stop} =
+             CommaWeb.ProactiveImage.generate(%{}, read, %{}, %{image_brief: port})
+
+    state = %{"messages" => [String.duplicate("x", 5000)]}
+    payload = CommaWeb.ProactiveLocalDocs.attach(state, read, 10_800)
+    assert payload["messages"] == state["messages"]
+    assert Enum.filter(List.flatten(payload["local_docs"]), &is_map/1) == [doc]
+    assert byte_size(Jason.encode!(payload)) <= 10_800
+  end
+
+  test "context skips incomplete or mismatched companions even with a connected source", ctx do
+    a = "github:acme/billing/issues/90"
+    b = "github:acme/billing/issues/91"
+
+    Fake.update(
+      :objects,
+      &Map.merge(&1, %{
+        a => Map.put(issue(), "complete", false),
+        b => Map.put(issue(), "subject", "github::other")
+      })
+    )
+
+    anchors = for key <- [a, b], do: %{"anchor_type" => "github", "anchor_key" => key}
+    assert %{body: %{"lane" => "R"}} = context_trigger(ctx, %{"companion_anchors" => anchors})
+    [%{args: args}] = Fake.calls(:enqueue)
+    refute Map.has_key?(args, "companion_anchors")
+    assert {:ok, _} = CommaWeb.ProactiveTr.draft(args)
+    [{input, _}] = Fake.calls(:llm)
+    assert length(input["edges"]) == 1
+  end
+
+  test "context skips missing grants and failed companions without silencing the root", ctx do
+    other = "github:acme/billing/issues/99"
+    Fake.put(:access, %{other => :transient})
+
+    assert %{status: 200, body: %{"lane" => "R"}} =
+             context_trigger(ctx, %{
+               "companion_anchors" => [
+                 %{"anchor_type" => "gmail", "anchor_key" => "gmail:abcdefgh"},
+                 %{"anchor_type" => "github", "anchor_key" => other},
+                 %{"anchor_type" => "github", "anchor_key" => @issue_key}
+               ]
+             })
+
+    refute {:edge, "gmail:abcdefgh"} in Fake.calls(:read)
+    assert Enum.count(Fake.calls(:read), &(&1 == {:edge, @issue_key})) == 1
+    [%{args: args}] = Fake.calls(:enqueue)
+    assert {:ok, _} = CommaWeb.ProactiveTr.draft(args)
+  end
+
+  test "the T/R switch rejects mail anchors before reading an account", ctx do
+    SystemsRuntime.Test.put_env(:comma_core, :proactivity_lane_tr_enabled, false)
+
+    for type <- ~w(gmail outlook) do
+      assert %{status: 403, body: %{"error" => "proactivity_unavailable"}} =
+               trigger(ctx, "mac-a", type <> ":abcdefgh", type)
+    end
+
+    assert Fake.calls(:read) == []
+  end
+
   test "an unconnected source is not a Workspace refusal", ctx do
     Fake.put(:grants, ["slack"])
 
-    assert %{body: %{"ok" => false, "skipped_reason" => "source_unconnected"}} =
-             trigger(ctx, "mac-a", @issue_key, "github")
+    for {key, type} <- [
+          {@issue_key, "github"},
+          {"feishu:oc_launch", "feishu"},
+          {"lark:omt_plan", "lark"},
+          {"gmail:ABC_1234", "gmail"},
+          {"outlook:" <> String.duplicate("a", 256), "outlook"}
+        ] do
+      assert %{status: 200, body: %{"ok" => false, "skipped_reason" => "source_unconnected"}} =
+               trigger(ctx, "mac-a", key, type)
+    end
+  end
+
+  for {type, id, owner} <- [
+        {"gmail", "mail1234", "owner@example.test"},
+        {"outlook", String.duplicate("a", 253) <> "+==", "UOWNER01"}
+      ] do
+    test "#{type} persists the complete anchor on an authorized trigger", ctx do
+      type = unquote(type)
+      key = type <> ":" <> unquote(id)
+      subject = type <> "::" <> unquote(owner)
+      mail = Map.merge(source("ca_" <> type, type), %{"kind" => "composio", "toolkit" => type})
+
+      ctx.profile
+      |> Ecto.Changeset.change(sources: [mail | ctx.profile.sources])
+      |> Repo.update!()
+
+      Fake.put(:grants, [type, "github"])
+
+      object =
+        thread()
+        |> Map.put("subject", subject)
+        |> put_in(["messages", Access.at(1), "author_id"], unquote(owner))
+
+      Fake.update(:objects, &Map.put(&1, key, object))
+
+      assert %{status: 200, body: %{"ok" => true, "lane" => "R"}} =
+               trigger(ctx, "mac-a", key, type)
+
+      [%{args: args}] = Fake.calls(:enqueue)
+      assert args["anchor_key"] == key
+      assert {:ok, row} = CommaWeb.ProactiveTr.draft(args)
+      assert hd(row.contributing_sources)["anchor_key"] == key
+      assert entry(ctx, MailInteraction.tr_key(args["root_key"]))["tr"]["anchor"] == key
+    end
   end
 
   test "a quiet pre-gate spends no evaluation and seen evidence is not judged again", ctx do
@@ -1862,7 +2346,7 @@ defmodule CommaWeb.ProactiveTrTest do
     assert id == row.id
   end
 
-  defp two_linked_issues!(ctx) do
+  defp two_linked_issues!() do
     Fake.update(:objects, fn objects ->
       objects
       |> Map.put(
@@ -1886,7 +2370,7 @@ defmodule CommaWeb.ProactiveTrTest do
   end
 
   test "one root and two linked issues of one source draft at once on a full bucket", ctx do
-    jobs = two_linked_issues!(ctx)
+    jobs = two_linked_issues!()
     assert %{body: %{"ok" => true, "lane" => "R"}} = trigger(ctx)
     assert [job] = jobs.()
 
@@ -1899,7 +2383,7 @@ defmodule CommaWeb.ProactiveTrTest do
   test "a drained bucket: the job waits as long as admission says, then drafts once (real Oban uniqueness)",
        ctx do
     owner = ctx.user["id"]
-    jobs = two_linked_issues!(ctx)
+    jobs = two_linked_issues!()
 
     assert %{body: %{"ok" => true, "lane" => "R"}} = trigger(ctx)
     advance(6 * 60_000)

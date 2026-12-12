@@ -172,7 +172,7 @@ defmodule BridgeForTeamsWeb.DashboardSwarmSettings do
               {Models.option(current, offered)["label"], []}
 
             true ->
-              option = Models.option(current, allowed)
+              option = Models.option(current, allowed, served)
 
               {label, unavailable} =
                 if Models.served?(current, served) or
@@ -219,7 +219,7 @@ defmodule BridgeForTeamsWeb.DashboardSwarmSettings do
     model =
       case org.default_task_model do
         %{} = choice ->
-          label = Models.option(choice, allowed)["label"]
+          label = Models.option(choice, allowed, served)["label"]
           if Models.served?(choice, served), do: label, else: unserved_label(label)
 
         nil ->

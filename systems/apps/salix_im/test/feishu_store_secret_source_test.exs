@@ -78,10 +78,7 @@ defmodule SalixIM.FeishuStoreSecretSourceTest do
     start_supervised!(FakeTenantAppStore)
     SystemsRuntime.put_env(:salix_im, :provider_app_store_mod, FakeTenantAppStore)
 
-    port =
-      start_bandit_retry!(fn p ->
-        {Bandit, plug: MockFeishuAPI, port: p, thousand_island_options: [num_acceptors: 2]}
-      end)
+    port = SalixIM.TestSupport.BanditServer.start_plug!(MockFeishuAPI)
 
     SystemsRuntime.put_env(:salix_im, :feishu_api_base_url, "http://127.0.0.1:#{port}/open-apis")
 
@@ -246,16 +243,4 @@ defmodule SalixIM.FeishuStoreSecretSourceTest do
 
   defp restore(app, key, nil), do: SystemsRuntime.delete_env(app, key)
   defp restore(app, key, value), do: SystemsRuntime.put_env(app, key, value)
-
-  # Bind Bandit on a random port, retrying on collisions across suites.
-  defp start_bandit_retry!(spec_fun) do
-    Enum.find_value(1..10, fn _ ->
-      p = 40_000 + :erlang.phash2(SystemsRuntime.Proc.make_ref(), 20_000)
-
-      case start_supervised(spec_fun.(p), id: {:bandit_retry, p}) do
-        {:ok, _pid} -> p
-        {:error, _} -> nil
-      end
-    end) || raise "could not bind a test port after 10 attempts"
-  end
 end

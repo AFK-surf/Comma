@@ -1,19 +1,13 @@
-// Which workspace lanes F, T and R work in, whether the server's Proactivity flag is on for the account, and whether T
-// and R may (REQ-ARCH-02): the client core's active workspace (its id and kind), its workspace list's
-// `proactivityEnabled`, and its owner's automatic messages switch. Proactivity is made late in Main's start (after the
-// session settles), so what the core says before it exists is kept and applied when it attaches.
+// Bind eligibility to the current identity generation so a stale workspace list cannot authorize another user.
 
-/** Lane F's service as this sees it (`ProactivityService`). */
 export interface WorkspaceLane {
   setAuthorization(identity: {
     sessionId: string | undefined;
     workspaceId: string | undefined;
   }): void;
-  /** The server's Proactivity flag for the account: off, nothing of the lane runs. */
   setFeatureEnabled(enabled: boolean): void | Promise<void>;
 }
 
-/** Lanes T and R's service as this sees it (`ProactiveProposalsService`). */
 export interface WorkspaceProposals extends WorkspaceLane {
   setEligibility(next: {
     soleMemberPersonal: boolean;
@@ -22,19 +16,13 @@ export interface WorkspaceProposals extends WorkspaceLane {
 }
 
 export interface ProactivityWorkspaceSyncDeps {
-  /** The signed-in session's id, or undefined. */
   sessionId: () => string | undefined;
-  /**
-   * Watches the owner's automatic messages for a workspace (the core's `proactive` topic): calls `onValue` with each
-   * value; the returned function stops it.
-   */
   watchAutomatic: (
     workspaceId: string,
     onValue: (value: unknown) => void
   ) => (() => void) | undefined;
 }
 
-/** A personal workspace: its kind, or none from an older server that omits it there. */
 export function isPersonalWorkspaceKind(kind: string | undefined) {
   return kind === undefined || kind === "standard";
 }
@@ -45,14 +33,9 @@ export class ProactivityWorkspaceSync {
     id: undefined,
     kind: undefined,
   };
-  /** The server's flag, as the core's latest workspace list said (off until it says so). */
   #featureEnabled = false;
   #lane: WorkspaceLane | undefined;
   #proposals: WorkspaceProposals | undefined;
-  /**
-   * What the automatic messages watch is for (the session and workspace: its answers are for them alone), and its
-   * stop. A new session or workspace starts another; until it answers, T and R are off.
-   */
   #watched:
     | { sessionId: string | undefined; id: string | undefined; personal: boolean }
     | undefined;
@@ -62,19 +45,16 @@ export class ProactivityWorkspaceSync {
     this.#deps = deps;
   }
 
-  /** The client core names its active workspace (or none). */
   workspaceChanged(workspace: { id: string | undefined; kind: string | undefined }) {
     this.#workspace = { ...workspace };
     this.sync();
   }
 
-  /** The core's workspace list says whether the server's flag is on for the account. */
   featureChanged(enabled: boolean) {
     this.#featureEnabled = enabled;
     this.#applyFeature();
   }
 
-  /** Proactivity exists now: it takes the latest workspace and flag at once. */
   attach(targets: {
     lane?: WorkspaceLane | undefined;
     proposals?: WorkspaceProposals | undefined;
@@ -94,10 +74,6 @@ export class ProactivityWorkspaceSync {
     );
   }
 
-  /**
-   * The session changed (its id, when the caller has it already): the same workspace under it, none while signed
-   * out (a new authorization epoch when either differs).
-   */
   sync(sessionId: string | undefined = this.#deps.sessionId()) {
     const workspaceId = sessionId ? this.#workspace.id : undefined;
     const identity = { sessionId, workspaceId };

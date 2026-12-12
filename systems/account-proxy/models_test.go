@@ -35,6 +35,7 @@ func TestCodexCatalogPreservesModelReasoningChoices(t *testing.T) {
 }
 
 func TestModelsAdapterUsesSDKAndBodyCredential(t *testing.T) {
+	t.Setenv("COMMA_CODEX_DISCOVERY_CLIENT_VERSION", "")
 	for _, provider := range []string{"codex", "claude"} {
 		t.Run(provider, func(t *testing.T) {
 			calls := 0
@@ -49,11 +50,11 @@ func TestModelsAdapterUsesSDKAndBodyCredential(t *testing.T) {
 					}
 					// The provider selects the catalog by client version: an older
 					// version omits newer models.
-					if r.URL.Query().Get("client_version") != "0.174.0" {
+					if r.URL.Query().Get("client_version") != "0.177.1" {
 						fmt.Fprint(w, `{"models":[{"slug":"legacy-model"}]}`)
 						return
 					}
-					fmt.Fprint(w, `{"models":[{"slug":"gpt-6.2-sol","display_name":"GPT-6.2-Sol","input_modalities":["text","image"]},{"slug":"gpt-6-sol","display_name":"GPT-6-Sol","input_modalities":["text","image"]}]}`)
+					fmt.Fprint(w, `{"models":[{"slug":"gpt-6.3-astra","display_name":"GPT-6.3 Astra","input_modalities":["text","image"]},{"slug":"gpt-6.2-sol","display_name":"GPT-6.2-Sol","input_modalities":["text","image"]},{"slug":"gpt-6-sol","display_name":"GPT-6-Sol","input_modalities":["text","image"]}]}`)
 				} else {
 					if r.URL.Path != "/v1/models" || r.Header.Get("anthropic-beta") != "oauth-2025-04-20" || r.Header.Get("anthropic-version") != "2023-06-01" || r.URL.Query().Get("limit") != "1000" {
 						t.Error("missing Claude discovery contract")
@@ -66,7 +67,7 @@ func TestModelsAdapterUsesSDKAndBodyCredential(t *testing.T) {
 			var listing modelListing
 			wantIDs := []string{"live-claude"}
 			if provider == "codex" {
-				wantIDs = []string{"gpt-6.2-sol", "gpt-6-sol"}
+				wantIDs = []string{"gpt-6.3-astra", "gpt-6.2-sol", "gpt-6-sol"}
 			}
 			if got.Code != 200 || json.Unmarshal(got.Body.Bytes(), &listing) != nil || len(listing.Data) != len(wantIDs) || listing.Truncated || calls != 1 {
 				t.Fatalf("result=%+v body=%s calls=%d", got, got.Body, calls)
@@ -78,6 +79,72 @@ func TestModelsAdapterUsesSDKAndBodyCredential(t *testing.T) {
 			}
 			if !strings.Contains(got.Body.String(), `"supports_images":true`) {
 				t.Fatal("missing explicit capability")
+			}
+		})
+	}
+}
+
+func TestModelDiscoveryTokenLimits(t *testing.T) {
+	for _, tc := range []struct{ provider, body string }{
+		{"codex", `{"models":[{"slug":"live","context_window":1050000,"max_output_tokens":128000},{"slug":"bad","context_window":10000001,"max_output_tokens":"128000"},{"slug":"missing"}]}`},
+		{"claude", `{"data":[{"id":"live","max_input_tokens":1050000,"max_tokens":128000},{"id":"bad","max_input_tokens":-1,"max_tokens":1.5},{"id":"missing"}]}`},
+	} {
+		t.Run(tc.provider, func(t *testing.T) {
+			listing, err := queryModelsWithRequester(context.Background(), &auth.Auth{Provider: tc.provider},
+				func(context.Context, *auth.Auth, *http.Request) (*http.Response, error) {
+					return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(tc.body))}, nil
+				})
+			if err != nil || len(listing.Data) != 3 {
+				t.Fatalf("listing: %+v, %v", listing, err)
+			}
+			if m := listing.Data[0]; m.ContextTokens != 1_050_000 || m.MaxTokens != 128_000 {
+				t.Fatalf("lost provider limits: %+v", m)
+			}
+			for _, m := range listing.Data[1:] {
+				if m.ContextTokens != 0 || m.MaxTokens != 0 {
+					t.Fatalf("accepted invalid token limits: %+v", m)
+				}
+			}
+		})
+	}
+}
+
+func TestClaudeDiscoveryReleaseDateUsesUTC(t *testing.T) {
+	call, _ := fixture(t, "claude", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"data":[{"id":"claude-3-opus-20240229","created_at":"2024-03-01T01:00:00+02:00"},{"id":"unknown","created_at":"bad date"}]}`)
+	}))
+	got := call("/models", `{"provider":"claude","credentials":{"access_token":"synthetic"}}`)
+	var listing modelListing
+	if got.Code != 200 || json.Unmarshal(got.Body.Bytes(), &listing) != nil || len(listing.Data) != 2 {
+		t.Fatalf("catalog: status=%d body=%s", got.Code, got.Body)
+	}
+	if listing.Data[0].ReleaseDate != "2024-02-29" || listing.Data[1].ReleaseDate != "" {
+		t.Fatalf("release dates: %+v", listing.Data)
+	}
+}
+
+func TestCodexDiscoveryClientVersionOverride(t *testing.T) {
+	for _, tc := range []struct{ value, want string }{
+		{"1.234.5", "1.234.5"},
+		{"", "0.177.1"},
+		{"1.2.3-beta", "0.177.1"},
+		{"1.2.3&other=4", "0.177.1"},
+		{" 1.2.3", "0.177.1"},
+	} {
+		t.Run(tc.value, func(t *testing.T) {
+			t.Setenv("COMMA_CODEX_DISCOVERY_CLIENT_VERSION", tc.value)
+			_, err := queryModelsWithRequester(context.Background(), &auth.Auth{Provider: "codex"},
+				func(_ context.Context, _ *auth.Auth, req *http.Request) (*http.Response, error) {
+					if got := req.URL.Query().Get("client_version"); got != tc.want {
+						t.Errorf("query version = %q, want %q", got, tc.want)
+					}
+					if got := req.UserAgent(); got != "codex_cli_rs/"+tc.want {
+						t.Errorf("user agent = %q, want Codex CLI %s", got, tc.want)
+					}
+					return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"models":[]}`))}, nil
+				})
+			if err != nil {
+				t.Fatal(err)
 			}
 		})
 	}

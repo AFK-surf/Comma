@@ -48,6 +48,8 @@ defmodule CommaWeb.ProactiveDemo do
 
     payload = %{"outputLanguage" => locale, "title" => read["title"], "messages" => msgs}
 
+    payload = CommaWeb.ProactiveLocalDocs.attach(payload, read)
+
     with true <- byte_size(Jason.encode!(payload)) <= 48_000 || {:error, :demo_invalid_format},
          {:ok, _} <- live_cfg.(),
          {:ok, raw} <- ports.demo.(payload, max_tokens: 8_192, tools: []),

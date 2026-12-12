@@ -82,8 +82,13 @@ struct FollowLink {
   // last counted.
   mut meta_seen : Array[comma_app_state::TaskMeta]
   mut steps_seen : Array[(String, String)]
+  mut active_workers_seen : Array[String]
   // The Workers last asked to be followed, under the lease generation they were asked in.
   mut asks_seen : (Int, Array[comma_core::WorkerAsk])
+  // Participant-only Home activity focus feeds last asked, under the lease generation.
+  mut focus_asks_seen : (Int, Array[(String, String)])
+  mut focus_scan_key : (Bool, Int, Int, String, Int, Int)
+  mut focus_scan_cache : Array[(String, String)]
   mut load_seen : comma_app_state::TasksLoad
   mut order_failures : Int
   mut hits_seen : Option[Array[String]]
@@ -137,7 +142,11 @@ fn FollowLink::new() -> FollowLink {
     paging_seen: comma_app_state::TaskPaging::{ has_more: false, loading_more: false },
     meta_seen: [],
     steps_seen: [],
+    active_workers_seen: [],
     asks_seen: (-1, []),
+    focus_asks_seen: (-1, []),
+    focus_scan_key: (false, -1, -1, "", -1, -1),
+    focus_scan_cache: [],
     load_seen: comma_app_state::tasks_load_none,
     order_failures: 0,
     hits_seen: None,
@@ -180,7 +189,11 @@ fn FollowLink::forget(self : FollowLink) -> Unit {
   self.paging_seen = comma_app_state::TaskPaging::{ has_more: false, loading_more: false }
   self.meta_seen = []
   self.steps_seen = []
+  self.active_workers_seen = []
   self.asks_seen = (-1, [])
+  self.focus_asks_seen = (-1, [])
+  self.focus_scan_key = (false, -1, -1, "", -1, -1)
+  self.focus_scan_cache = []
   self.load_seen = comma_app_state::tasks_load_none
   self.hits_seen = None
   self.options_seen = comma_app_state::task_facet_options_none
@@ -1156,7 +1169,8 @@ fn Bridge::task_cards_from_core(self : Bridge, tv : comma_core::TasksView) -> Un
   }
   // The running Tasks' Workers, followed while the Tasks page shows their cards, or always on the desktop as the
   // Notch follows them (NotchTaskSync.tsx), and each one's step in the reader's words (TaskSteps).
-  let watched = match signals::untracked(fn() { self.model.route.get() }) {
+  let route = signals::untracked(fn() { self.model.route.get() })
+  let watched = match route {
     comma_app_state::Route::Tasks(_, _, _) => true
     _ => false
   }
@@ -1169,6 +1183,35 @@ fn Bridge::task_cards_from_core(self : Bridge, tv : comma_core::TasksView) -> Un
     f.asks_seen = (gen, asks)
     (self.ports.dispatch)(comma_core::CoreCmd::FollowWorkers(asks.to_imm()))
   }
+  // Home activity focus (`useActivityFocus.ts`): bounded participant-only feeds for the last 2 in-progress Tasks
+  // announced in Home's transcript, independent of Notch's 2-slot `FollowWorkers` budget.
+  let on_home = match route {
+    comma_app_state::Route::Home => true
+    _ => false
+  }
+  let chat_ver = signals::untracked(fn() { self.ports.signals.chats_version.get() })
+  let focus_asks = if !on_home {
+    f.focus_scan_key = (false, chat_ver, 0, "", 0, core.version_tasks())
+    f.focus_scan_cache = []
+    []
+  } else {
+    let home_msgs = signals::untracked(fn() { self.model.thread_messages("home") })
+    let n = home_msgs.length()
+    let (last_id, last_parts) = if n > 0 { (home_msgs[n - 1].id, home_msgs[n - 1].parts.length()) } else { ("", 0) }
+    let scan_key = (true, chat_ver, n, last_id, last_parts, core.version_tasks())
+    if scan_key == f.focus_scan_key {
+      f.focus_scan_cache
+    } else {
+      let next = home_focus_asks(self.tasks_seen, home_msgs)
+      f.focus_scan_key = scan_key
+      f.focus_scan_cache = next
+      next
+    }
+  }
+  if (gen, focus_asks) != f.focus_asks_seen {
+    f.focus_asks_seen = (gen, focus_asks)
+    (self.ports.dispatch)(comma_core::CoreCmd::FollowFocus(focus_asks.to_imm()))
+  }
   let steps : Array[(String, String)] = []
   for x in core.worker_steps() {
     steps.push((x.0, worker_step_words(x.1)))
@@ -1176,6 +1219,11 @@ fn Bridge::task_cards_from_core(self : Bridge, tv : comma_core::TasksView) -> Un
   if steps != f.steps_seen {
     f.steps_seen = steps
     self.fed(comma_app_state::MoreFeed::TaskSteps(steps))
+  }
+  let active_workers = core.active_worker_tasks()
+  if active_workers != f.active_workers_seen {
+    f.active_workers_seen = active_workers
+    self.fed(comma_app_state::MoreFeed::ActiveWorkers(active_workers))
   }
   let failed = core.task_order_failures()
   if failed != f.order_failures {
@@ -1246,6 +1294,55 @@ fn worker_asks(tasks : Array[comma_protocol::TaskConversation]) -> Array[comma_c
     }
   }
   asks
+}
+
+// Home's activity-focus candidates (`useChatCreatedTasks.ts:122-144` + `activityFocus.ts:141`): Tasks announced in
+// Home's transcript in first-appearance order, filtered to server-backed `InProgress` Tasks, taking the last
+// `MAX_WORKER_FOLLOWS` (2) `(task, group)` pairs.
+fn home_focus_asks(
+  tasks : Array[comma_protocol::TaskConversation],
+  chat : Array[comma_app_state::Message],
+) -> Array[(String, String)] {
+  let by_id : Map[String, comma_protocol::TaskConversation] = Map::new()
+  for t in tasks {
+    if t.station_host.is_none() && !t.id.starts_with("station:") && state_of(t) == Some(comma_app_state::TaskState::InProgress) {
+      by_id.set(t.id, t)
+    }
+  }
+  if by_id.length() == 0 {
+    return []
+  }
+  let seen : Map[String, Bool] = Map::new()
+  let running : Array[(String, String)] = []
+  let record = fn(id : String) {
+    if id != "" && !seen.contains(id) {
+      seen.set(id, true)
+      match by_id.get(id) {
+        Some(t) => running.push((t.id, t.group_id))
+        None => ()
+      }
+    }
+  }
+  for said in chat {
+    let agent = said.from != ""
+    for p in said.parts {
+      match p {
+        comma_app_state::Part::TaskCard(id) => record(id)
+        comma_app_state::Part::TaskMention(_, id, _) => if agent { record(id) }
+        _ => ()
+      }
+    }
+  }
+  let start = if running.length() > comma_core::MAX_WORKER_FOLLOWS {
+    running.length() - comma_core::MAX_WORKER_FOLLOWS
+  } else {
+    0
+  }
+  let out : Array[(String, String)] = []
+  for i in start..<running.length() {
+    out.push(running[i])
+  }
+  out
 }
 
 // (useWorkerSteps.ts `stepWords`: a command shows only the description the Worker wrote for people; finished steps

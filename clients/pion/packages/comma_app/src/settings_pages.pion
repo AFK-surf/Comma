@@ -4169,7 +4169,7 @@ pub fn category_head(t : comma_app_state::SettingsTab) -> (String, String) {
   }
 }
 
-// (Debug (AppSettingsRoute's `debug`): this device's switches, each its own section)
+// (Debug (AppSettingsRoute's `debug`): device preferences followed by the account's switches)
 fn debug_category(c : view::View, m : comma_app_state::AppModel) -> Unit {
   let switches : Array[(String, String, String, String, Bool)] = [
     ("session_history_title", "settings_debug_session_history", "settings_debug_session_history_description", "sessionHistoryEnabled", false),
@@ -4184,6 +4184,27 @@ fn debug_category(c : view::View, m : comma_app_state::AppModel) -> Unit {
       row(card, msg(title), msg(about), fn(x : view::View) { pref_toggle(x, m, key, default, msg(title)) }, last=true)
     })
   }
+  c.show(fn() { m.user_id.get() != "" && !m.more.guest_session.get() }, fn(slot : view::View) -> Unit {
+    let _ = slot.gap(view::Live::Is(comma_tokens::space_3xl))
+    let flags = [
+      ("settings_debug_proactivity_title", "settings_debug_proactivity", "settings_debug_proactivity_description", "proactivity_enabled"),
+      ("settings_debug_point_to_ask_title", "settings_debug_point_to_ask", "settings_debug_point_to_ask_description", "point_to_ask_enabled"),
+    ]
+    for flag in flags {
+      let (head, title, about, key) = flag
+      section(slot, msg(head), fn(card : view::View) {
+        row_by(card, msg(title), fn() {
+          if m.settings_failed(key) { msg("settings_label_changes_failed") } else { msg(about) }
+        }, fn(x : view::View) {
+          model_toggle(x, fn() {
+            let f = m.settings_feed.get()
+            if key == "proactivity_enabled" { f.proactivity_enabled } else { f.point_to_ask_enabled }
+          }, fn(on : Bool) { act_do(m, comma_app_state::SettingsCmd::SetDesktopFlag(key, on)) },
+          msg(title), disabled=fn() { !m.settings_feed.get().desktop_flags_ready || m.settings_busy(key) })
+        }, last=true)
+      })
+    }
+  })
 }
 
 // --- The organization (a Team Workspace's) ---------------------------------------------------------------------------
@@ -4214,7 +4235,7 @@ fn owners(members : Array[comma_app_state::TeamMemberRow]) -> Int {
 let member_search_delay_ms : Double = 250.0
 
 // (a write a member's menu offers: teamMembers.ts `MemberAction`)
-#derive(Eq, Debug)
+#derive(Eq)
 enum MemberAction {
   MakeRole(String)
   EditCap

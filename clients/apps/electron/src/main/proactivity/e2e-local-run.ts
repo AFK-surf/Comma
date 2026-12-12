@@ -1,6 +1,4 @@
-// An e2e's local run (`COMMA_ELECTRON_E2E_LOCAL_RUN`, e2e-hooks.ts: an unpackaged test launch only, never in a
-// release): the real `LocalRunDomain` and its `proactivity.localRun` snapshot, over a scripted scope and an in-memory
-// station, so a test drives the real windows. A run records its confirmation and starts nothing.
+// Unpackaged E2E only. The in-memory station records confirmations but cannot launch a Task.
 import {
   localCliChoiceSchema,
   localCliPreferenceSchema,
@@ -24,12 +22,10 @@ import {
   type ProactiveProposalsProvider,
 } from "./tr-orchestrator";
 
-/** What the test scripts: the scope, the station's switches and remembered choice, and what the folder chooser picks. */
 export const e2eLocalRunSchema = z
   .object({
     // Main numbers its entry (`scopeEpoch`) itself.
     scope: proactiveLocalRunStateSchema.shape.scope.unwrap().omit({ scopeEpoch: true }),
-    /** The station's switches; a missing `updatedAtMs` is the time Main starts. */
     preferences: z
       .array(
         localCliPreferenceSchema.extend({
@@ -38,15 +34,12 @@ export const e2eLocalRunSchema = z
       )
       .max(16),
     choice: localCliChoiceSchema.nullable(),
-    /** The folder chooser's answer; null or absent: cancelled. */
     directory: z.string().min(1).max(4_096).nullable().optional(),
-    /** A file the test reads: each launch adds one JSON line (draft, device, runtime, folder). */
     launchesFile: z.string().min(1).max(4_096).optional(),
   })
   .strict();
 export type E2eLocalRun = z.infer<typeof e2eLocalRunSchema>;
 
-/** The in-memory station an e2e's local run talks to, with what it recorded. */
 function scriptedStation(script: E2eLocalRun, startedAtMs: number) {
   const preferences = new Map<LocalCliRuntime, LocalCliStationPreference>(
     script.preferences.map((preference) => [
@@ -133,10 +126,8 @@ export function createE2eLocalRun({
 }: {
   script: E2eLocalRun;
   clock: MainClock;
-  /** The e2e's draft preview, if any: the draft a run is for. */
   preview: ProactiveDraftPreviewState | undefined;
   publish: (state: ProactiveLocalRunState) => void;
-  /** Appends to `launchesFile` (the file system; a unit test gives its own). */
   appendLine?: (path: string, line: string) => Promise<void>;
 }) {
   const { station, confirmations } = scriptedStation(script, clock.now());
@@ -180,7 +171,6 @@ export function createE2eLocalRun({
   return { domain, confirmations, launches };
 }
 
-/** Lanes T and R as an e2e runs them: its draft preview (if any) and its local run, nothing else. */
 export function e2eLocalRunProvider(
   domain: LocalRunDomain,
   preview: ProactiveDraftPreviewState | undefined

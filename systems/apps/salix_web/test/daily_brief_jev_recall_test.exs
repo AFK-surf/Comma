@@ -100,17 +100,8 @@ defmodule Salix.Bindings.DailyBriefJevRecallTest do
   end
 
   defp start_decide_server!(mode) do
-    server =
-      start_supervised!(
-        {Bandit,
-         plug: {DecidePlug, {SystemsRuntime.Proc.self(), mode}},
-         ip: {127, 0, 0, 1},
-         port: 0,
-         startup_log: false,
-         thousand_island_options: [num_acceptors: 2]}
-      )
-
-    {:ok, {_, port}} = ThousandIsland.listener_info(server)
+    port =
+      SalixIM.TestSupport.BanditServer.start_plug!(DecidePlug, {SystemsRuntime.Proc.self(), mode})
 
     SystemsRuntime.put_env(:salix_agent, :decide,
       endpoint: "http://127.0.0.1:#{port}/v1/systemone",

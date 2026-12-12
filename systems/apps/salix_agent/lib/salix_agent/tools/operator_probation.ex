@@ -6,11 +6,13 @@ defmodule SalixAgent.Tools.OperatorProbation do
   (`BridgeForTeams.Operators.ProbationChat`, through the injected
   `:salix_agent, :operator_probation_mod`, failing closed when unconfigured).
 
-  Disclosed with the other `swarm.` tools, to the Router of a `"standard"`
-  CFT Swarm. Each call checks again, from the turn's sealed origins and never
+  Disclosed only to the Router of a `"standard"` CFT Swarm whose Group is
+  marked `operator` (an AI colleague, `SalixAgent.RoundConfig`). Each call
+  checks again, from the turn's sealed origins and never
   from the model:
 
-    * the caller is the Group's Router and the Group is a `"standard"` Swarm;
+    * the caller is the Group's Router and the Group is a `"standard"` Swarm
+      marked `operator`;
     * every asking input of the turn is a person's own provider message
       (`SalixAgent.Tools.CrossSwarmAsk.asking_people/1`): a schedule, a Task,
       a notice, a bot or a forwarded claim decides nothing;
@@ -27,6 +29,28 @@ defmodule SalixAgent.Tools.OperatorProbation do
 
   @tool "swarm.decide_probation"
   @auto_wait_seconds AsyncPolicy.normal_tool_auto_wait_seconds()
+
+  @doc "The tool's name."
+  def tool_name, do: @tool
+
+  @doc """
+  Whether the Group is an AI colleague's: a `"standard"` CFT Swarm marked
+  `operator`. Disclosure (`SalixAgent.RoundConfig`) and each call use this.
+  """
+  def offered?(%{} = group),
+    do: CrossSwarmAsk.standard_swarm?(group) and group["operator"] == true
+
+  def offered?(_group), do: false
+
+  @doc "`offered?/1` for the Group read now; false when it cannot be read."
+  def offered_in?(tenant_id, group_id) when is_binary(tenant_id) and is_binary(group_id) do
+    case GroupContext.get(group_id, tenant_id) do
+      {:ok, group} -> offered?(group)
+      _error -> false
+    end
+  end
+
+  def offered_in?(_tenant_id, _group_id), do: false
 
   def defs do
     [
@@ -86,7 +110,7 @@ defmodule SalixAgent.Tools.OperatorProbation do
 
     case GroupContext.get(group_id, text(ctx[:tenant_id])) do
       {:ok, group} ->
-        if CrossSwarmAsk.standard_swarm?(group),
+        if offered?(group),
           do: group_id,
           else: raise("#{@tool} is not available in this Swarm")
 

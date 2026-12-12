@@ -1,6 +1,4 @@
 defmodule BridgeForTeamsWeb.DashboardAPIMeetingsTest do
-  require SystemsRuntime.Proc
-
   @moduledoc """
   The Meetings API behind the React pages at `/orgs/:org/meetings`,
   `/meetings/past` and `/meetings/settings`, through the real Salix meeting
@@ -36,15 +34,9 @@ defmodule BridgeForTeamsWeb.DashboardAPIMeetingsTest do
 
     start_supervised!(Provider)
 
-    server =
-      start_supervised!(
-        {Bandit,
-         plug: Provider, port: 0, ip: {127, 0, 0, 1}, thousand_island_options: [num_acceptors: 2]}
-      )
-
-    {:ok, {_ip, port}} = ThousandIsland.listener_info(server)
-    SystemsRuntime.put_env(:salix_store, :composio_base_url_override, "http://127.0.0.1:#{port}")
-    SystemsRuntime.put_env(:salix_im, :slack_api_base_url, "http://127.0.0.1:#{port}/api")
+    base = SalixIM.TestSupport.BanditServer.serve_plug!(Provider)
+    SystemsRuntime.put_env(:salix_store, :composio_base_url_override, base)
+    SystemsRuntime.put_env(:salix_im, :slack_api_base_url, base <> "/api")
     project = bare_project_fixture(org, %{name: "Product team"})
     fixture = MeetingPreparationFixture.seed(org, project)
 
@@ -485,7 +477,7 @@ defmodule BridgeForTeamsWeb.DashboardAPIMeetingsTest do
     test "pages through hidden records at a fixed query cost",
          %{conn: conn, org: org, project: project, group: group, connect_id: connect_id} do
       configure_history(group, connect_id)
-      empty_cost = query_count(conn, meetings_path(org, project, "/history"))
+      empty_cost = meetings_query_count(conn, meetings_path(org, project, "/history"))
 
       for number <- 1..21 do
         MeetingPreparationFixture.seed_record(
@@ -496,7 +488,7 @@ defmodule BridgeForTeamsWeb.DashboardAPIMeetingsTest do
         )
       end
 
-      assert query_count(conn, meetings_path(org, project, "/history")) == empty_cost
+      assert meetings_query_count(conn, meetings_path(org, project, "/history")) == empty_cost
 
       first = conn |> get(meetings_path(org, project, "/history")) |> json_response(200) |> data()
       assert first["meetings"] == []
@@ -586,35 +578,8 @@ defmodule BridgeForTeamsWeb.DashboardAPIMeetingsTest do
   # driven clock may jump between two measured requests (seeding records waits
   # on clock-scoped servers), so clear the stamp first: each measured request
   # then pays the same one session write, and the counts compare the page.
-  defp query_count(conn, path) do
+  defp meetings_query_count(conn, path) do
     BridgeForTeams.Repo.update_all(BridgeForTeams.Schema.AuthSession, set: [last_seen_at: nil])
-    test_pid = SystemsRuntime.Proc.self()
-    handler = "meetings-query-count-#{SystemsRuntime.Proc.unique_integer([:positive])}"
-
-    :ok =
-      SystemsRuntime.Telemetry.attach(
-        handler,
-        [:bridge_for_teams, :repo, :query],
-        fn _event, _measurements, _metadata, _config ->
-          if SystemsRuntime.Proc.self() == test_pid,
-            do: SystemsRuntime.Proc.send(test_pid, :repo_query)
-        end,
-        nil
-      )
-
-    try do
-      conn |> get(path) |> json_response(200)
-      count_messages(0)
-    after
-      SystemsRuntime.Telemetry.detach(handler)
-    end
-  end
-
-  defp count_messages(count) do
-    SystemsRuntime.Proc.receive do
-      :repo_query -> count_messages(count + 1)
-    after
-      0 -> count
-    end
+    query_count(conn, path)
   end
 end

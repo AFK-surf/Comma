@@ -1,8 +1,7 @@
 defmodule Comma.SessionPairing do
   @moduledoc """
-  One full Auth Session delegates one short-lived grant to another client of
-  the same person: a paired Watch (`Comma.WatchPairing`) or the Raycast
-  extension (`Comma.RaycastPairing`).
+  A full Auth Session delegates a short-lived grant to the same person's Watch
+  (`Comma.WatchPairing`).
 
   The delegating session owns the account and the grant's expected secret. A
   redeemed grant creates an independently stored, revocable Auth Session whose

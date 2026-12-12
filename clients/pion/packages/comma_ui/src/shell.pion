@@ -280,8 +280,8 @@ pub fn window_bar_node(
       }
       let _ = lead.box(fn(h : view::View) -> Unit {
         let _ = h.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_xs))
-        let back_label = said(comma_i18n::m_shell_back)
-        let fwd_label = said(comma_i18n::m_shell_forward)
+        let back_label = said(comma_i18n::require_key("shell_back"))
+        let fwd_label = said(comma_i18n::require_key("shell_forward"))
         let back_btn = shell_icon_button_node(h, comma_icons::outlined_arrow_left, back_label, back, disabled=fn() { !can_back() })
         let fwd_btn = shell_icon_button_node(h, comma_icons::outlined_arrow_right, fwd_label, forward, disabled=fn() { !can_forward() })
         match layer {
@@ -341,7 +341,7 @@ pub fn window_buttons_node(parent : view::View, loc : () -> comma_i18n::Locale, 
       .ground(view::Live::By(fn() { colors().border_primary }))
     })
     let said = fn(k : comma_i18n::Key) { fn() { comma_i18n::format(loc(), k, []) } }
-    let min_label = said(comma_i18n::m_shell_window_minimize)
+    let min_label = said(comma_i18n::require_key("shell_window_minimize"))
     let min_btn = shell_icon_button_node(g, comma_icons::outlined_minus_medium, min_label, fn() { ui::window_act(1) })
     match layer {
       Some(l) => tooltip_node(l, min_btn, min_label, side=view::Side::Bottom)
@@ -350,7 +350,7 @@ pub fn window_buttons_node(parent : view::View, loc : () -> comma_i18n::Locale, 
     let max_slot = g.box(fn(slot : view::View) -> Unit {
       let _ = slot.shrink(view::Live::Is(0.0))
       slot.switch_by(fn() { ui::window_zoomed() }, fn(one : view::View, zoomed : Bool) -> Unit {
-        let max_label = said(if zoomed { comma_i18n::m_shell_window_restore } else { comma_i18n::m_shell_window_maximize })
+        let max_label = said(if zoomed { comma_i18n::require_key("shell_window_restore") } else { comma_i18n::require_key("shell_window_maximize") })
         let max_btn = shell_icon_button_node(
           one,
           if zoomed { comma_icons::outlined_square_behind_square_6 } else { comma_icons::outlined_square_placeholder },
@@ -363,7 +363,7 @@ pub fn window_buttons_node(parent : view::View, loc : () -> comma_i18n::Locale, 
         }
       })
     })
-    let close_label = said(comma_i18n::m_shell_window_close)
+    let close_label = said(comma_i18n::require_key("shell_window_close"))
     let close_btn = shell_icon_button_node(g, comma_icons::outlined_cross_medium, close_label, fn() { ui::window_act(3) }, danger=true)
     match layer {
       Some(l) => tooltip_node(l, close_btn, close_label, side=view::Side::Bottom)
@@ -573,7 +573,7 @@ fn round_control(parent : view::View, icon : comma_icons::Icon, label : () -> St
 ///|
 /// Whose a chat bubble is: the person's own (`bg-brand-solid`, `text-white`), or someone else's
 /// (`markdown-bg-message`, `text-primary`).
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum BubbleSide {
   Mine
   Others

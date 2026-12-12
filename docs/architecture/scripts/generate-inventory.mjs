@@ -445,23 +445,8 @@ const productConceptAnchorSpecs = [
     layer: "客户端边界",
     implementation: "@comma/recommendation-contract",
     path: "clients/packages/recommendation-contract/src/index.ts",
-    supportingSources: [
-      {
-        label: "recommendationMedia.load",
-        path: "clients/packages/native-bridge/src/capability-leaves.ts",
-      },
-      {
-        label: "Electron Recommendation Media",
-        path: "clients/apps/electron/src/main/modules/recommendation-media/index.ts",
-      },
-    ],
-    tests: [
-      {
-        path: "clients/apps/electron/src/main/test/recommendation-media.test.ts",
-        name: 'it("rejects a hostname if any returned address is private',
-        name: "rejects a hostname if any returned address is private",
-      },
-    ],
+    supportingSources: [],
+    tests: [],
   },
   {
     concept: "Internal Runtime Session",

@@ -46,7 +46,7 @@ pub fn picker_account(id : String, name : String, note~ : String = "", warning~ 
 ///|
 /// What is chosen (ModelPickerValue): the model (None the built-in), its effort (None its default), the account (None
 /// the system's choice) and, with that, whether it may use pay-per-use keys.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct ModelChoice {
   model : Option[String]
   effort : Option[String]

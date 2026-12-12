@@ -10,7 +10,7 @@ import "json"
 
 ///|
 /// What an operation of an exchange is for.
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum ExSlot {
   Open
   Write

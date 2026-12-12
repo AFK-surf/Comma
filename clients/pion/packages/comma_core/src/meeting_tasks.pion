@@ -59,7 +59,7 @@ pub enum MeetingCmd {
 
 ///|
 /// A meeting's Task as the recorder shows it (tasks.ts `MeetingTaskState`).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct MeetingTaskState {
   // pending | synced | error
   pub status : String
@@ -72,7 +72,7 @@ pub struct MeetingTaskState {
 
 ///|
 /// A finalized recording still uploading, queued or failed (tasks.ts `pendingSyncs`).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct MeetingPendingItem {
   pub occurrence_id : String
   pub title : String
@@ -148,7 +148,7 @@ struct MeetingRetry {
 /// - `Unknown`: initial settings/list fetch for the signed-in personal workspace has not settled yet; defer auto-start.
 /// - `Allowed`: safe to allow local desktop detection (`prefer_local_when_desktop_active == true`, no active bot, or no personal workspace).
 /// - `Suppressed`: `prefer_local_when_desktop_active == false` and a personal cloud bot is `joining | waiting_room | in_meeting`.
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum CloudBotGate {
   Unknown
   Allowed
@@ -927,9 +927,9 @@ fn Core::meeting_enter(
       let time = comma_protocol::meeting_title_time(started_at, offset, zh)
       let loc = if zh { comma_i18n::Locale::ZhCn } else { comma_i18n::Locale::En }
       let name = if app == "" || comma_protocol::is_manual_meeting_key(key) {
-        comma_i18n::format(loc, comma_i18n::m_meeting_task_title, [("time", time)])
+        comma_i18n::format(loc, comma_i18n::require_key("meeting_task_title"), [("time", time)])
       } else {
-        comma_i18n::format(loc, comma_i18n::m_meeting_task_title_app, [("app", app), ("time", time)])
+        comma_i18n::format(loc, comma_i18n::require_key("meeting_task_title_app"), [("app", app), ("time", time)])
       }
       // (the intended workspace is kept even while it is provisioning or lost, so the audio stays bound to it)
       let workspace = match self.lost_workspace() {
@@ -1928,7 +1928,7 @@ fn meeting_can_retry(stage : String, f : MeetingFail) -> Bool {
 // How a send's failure is worded (errors.ts `meetingSubmissionError`): the stage and a class of cause only.
 fn Core::meeting_submission_error(self : Core, stage : String, f : MeetingFail, team : Bool) -> String {
   if f.code == "workspace_lost" {
-    return self.meeting_text(comma_i18n::m_workspace_lost_title)
+    return self.meeting_text(comma_i18n::require_key("workspace_lost_title"))
   }
   let mut detail = "Unexpected failure. Retry this meeting."
   if f.host {
@@ -1943,24 +1943,24 @@ fn Core::meeting_submission_error(self : Core, stage : String, f : MeetingFail, 
     if f.status == Some(402) || f.code == "billing_unavailable" || f.code == "budget_exhausted" || f.code == "insufficient_credits" {
       if f.code == "budget_exhausted" || f.code == "insufficient_credits" {
         return if team {
-          self.meeting_text(comma_i18n::m_billing_team_out_of_credits_detail)
+          self.meeting_text(comma_i18n::require_key("billing_team_out_of_credits_detail"))
         } else {
-          self.meeting_text(comma_i18n::m_meeting_submission_insufficient_credits)
+          self.meeting_text(comma_i18n::require_key("meeting_submission_insufficient_credits"))
         }
       }
       if f.code == "account_inactive" {
-        return self.meeting_text(comma_i18n::m_meeting_submission_account_inactive)
+        return self.meeting_text(comma_i18n::require_key("meeting_submission_account_inactive"))
       }
       if f.code == "missing_account" {
-        return self.meeting_text(comma_i18n::m_meeting_submission_account_missing)
+        return self.meeting_text(comma_i18n::require_key("meeting_submission_account_missing"))
       }
-      return self.meeting_text(comma_i18n::m_meeting_submission_billing_unavailable)
+      return self.meeting_text(comma_i18n::require_key("meeting_submission_billing_unavailable"))
     }
     if f.status == Some(429) || f.code == "rate_limited" {
-      return self.meeting_text(comma_i18n::m_meeting_submission_rate_limited)
+      return self.meeting_text(comma_i18n::require_key("meeting_submission_rate_limited"))
     }
     if f.status == Some(503) {
-      return self.meeting_text(comma_i18n::m_meeting_submission_service_unavailable)
+      return self.meeting_text(comma_i18n::require_key("meeting_submission_service_unavailable"))
     }
     match f.status {
       Some(s) => detail = "HTTP " + s.to_string() + "."
@@ -2017,11 +2017,11 @@ pub fn Core::meeting_pending(self : Core) -> Array[MeetingPendingItem] {
       Some(m) => m
       None =>
         if archive == "missing" {
-          self.meeting_text(comma_i18n::m_meeting_archive_missing)
+          self.meeting_text(comma_i18n::require_key("meeting_archive_missing"))
         } else if archive == "pending" {
-          self.meeting_text(comma_i18n::m_meeting_archive_pending)
+          self.meeting_text(comma_i18n::require_key("meeting_archive_pending"))
         } else if archive == "error" {
-          self.meeting_text(comma_i18n::m_meeting_archive_failed_local)
+          self.meeting_text(comma_i18n::require_key("meeting_archive_failed_local"))
         } else {
           ""
         }

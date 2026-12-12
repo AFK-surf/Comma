@@ -368,14 +368,12 @@ test "links open their place once signed in; one that comes before waits for sig
   debug_assert(m.route.get() == Route::Home && m.can_back(), "home, with the way back kept")
 }
 
-// (Old: the Raycast extension's links (launcher-link.ts) were refused, a task by its path and words for Home's composer.
-// New: read as the Electron app reads them; anything else of their shape still refused)
 test "links: the launcher's task by its path and words for Home's composer" {
   debug_assert(parse_app_link("comma://task/ws_1/g-2/c3", "comma") == Some(AppLink::LinkInbox("ws_1", "g-2", "c3")), "a task by its path")
   debug_assert(parse_app_link("comma://task/ws_1/g-2/c3/", "comma") == Some(AppLink::LinkInbox("ws_1", "g-2", "c3")), "one / at its end")
   debug_assert(parse_app_link("comma://home/compose?text=Hello%20world%2B1+ok", "comma") == Some(AppLink::LinkCompose("Hello world+1 ok")), "its text decoded as URLSearchParams does")
   debug_assert(parse_app_link("comma://home/compose?%74ext=hello&&", "comma") == Some(AppLink::LinkCompose("hello")), "names decoded too, empty pieces skipped")
-  debug_assert(parse_app_link("comma-staging://home/compose/?text=%E4%BD%A0%E5%A5%BD&entry=raycast", "comma-staging") == Some(AppLink::LinkCompose("\u{4F60}\u{597D}")), "UTF-8, with where it was written")
+  debug_assert(parse_app_link("comma-staging://home/compose/?text=%E4%BD%A0%E5%A5%BD", "comma-staging") == Some(AppLink::LinkCompose("\u{4F60}\u{597D}")), "UTF-8")
   let mut most = ""
   let mut wide = ""
   for _ in 0..<8000 {

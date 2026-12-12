@@ -3,7 +3,6 @@ export function isComputerUseCiPath(path: string): boolean;
 export function computerUseCiChanged(paths: string[]): boolean;
 export function electronCiChanged(paths: string[]): boolean;
 export function synchCiChanged(paths: string[]): boolean;
-export function raycastCiChanged(paths: string[]): boolean;
 /** `pullRequest`: messages-only changes to the phones' core bundle do not build the apps. */
 export function androidCiChanged(
   paths: string[],
@@ -17,7 +16,6 @@ export function clientCiChanged(paths: string[]): boolean;
 export function clientBuildChanged(paths: string[]): boolean;
 export function electronBuildChanged(paths: string[]): boolean;
 export function websiteChanged(paths: string[]): boolean;
-export function storybookChanged(paths: string[]): boolean;
 export function workflowCiChanged(paths: string[]): boolean;
 export function clientCiOutputs(
   files: string[],
@@ -36,8 +34,6 @@ export function clientCiOutputs(
   website: boolean;
   computer_use?: boolean;
   synch?: boolean;
-  raycast?: boolean;
-  storybook?: boolean;
   workflows?: boolean;
 };
 export function gitChangedFiles(base: string, head: string, cwd: string): string[];

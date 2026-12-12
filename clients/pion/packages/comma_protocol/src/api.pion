@@ -337,7 +337,7 @@ pub fn iso8601_utc(epoch_ms : Int64) -> String {
 
 // `ClientLocation` (location-sharing.ts:26-33): the device's coordinates attached to outgoing messages when the
 // target workspace has Share location enabled (`chat/http.ts:75-79, 593`).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct ClientLocation {
   pub latitude : Double
   pub longitude : Double

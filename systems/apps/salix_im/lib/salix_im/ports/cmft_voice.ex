@@ -7,11 +7,12 @@ defmodule SalixIM.Ports.CmftVoice do
   `workers_only`) has one public voice: that Router. Slack Triage effects and
   group triage hand their work to the Router there instead of answering in
   the chat. An AI colleague, on probation (`:lead`) or confirmed
-  (`:operator`), speaks only through its Router and only in chats proven
-  `:internal_only` (`SalixIM.OperatorAudience`): group triage checks internal
-  audience before evaluation and before Router handoff (including full-CMFT
-  `:router` Groups marked `operator`), decides whether to wake the Router for
-  an internal batch, and the Router decides what to say and when to ask its
+  (`:operator`), speaks only through its Router and wakes only for batches
+  whose triggering human senders prove `:internal_only`
+  (`SalixIM.OperatorAudience`): group triage checks sender audience before
+  evaluation and before Router handoff (including full-CMFT `:router` Groups
+  marked `operator`), decides whether to wake the Router for an internal
+  colleague's batch, and the Router decides what to say and when to ask its
   lead first on probation (`SalixIM.GroupTriage`). The two values tell
   the hand-off whether the colleague is on probation. A paused AI colleague
   (`:paused`) is silent: group triage evaluates nothing, and

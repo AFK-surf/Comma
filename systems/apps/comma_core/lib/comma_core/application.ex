@@ -24,6 +24,7 @@ defmodule CommaCore.Application do
         profile_avatar_children() ++
         [
           {SystemsRuntime.TaskSupervisor, name: Comma.TaskSupervisor},
+          Comma.DesktopFeatureFlags,
           Comma.Ports.CmftControl.Cache,
           Comma.Notifications.APNs.Transport.finch_child_spec(),
           Comma.Notifications.APNs.ProviderToken

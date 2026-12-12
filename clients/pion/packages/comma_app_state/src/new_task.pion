@@ -18,7 +18,7 @@ pub let new_task_thread : String = "new-task"
 /// A model a cloud Task can run on (`CloudTaskModel`): a catalog model's id ("" Comma's built-in one), its name, its
 /// maker and line, whether the built-in one is named when sent (a Team Workspace's), and whether it is the Workspace's
 /// own choice.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct NewTaskModel {
   pub id : String
   pub name : String
@@ -32,7 +32,7 @@ pub struct NewTaskModel {
 ///|
 /// A Task being made after its window closed: its key, its words as typed, its words as sent (its files listed), and
 /// where it runs; whether its last try failed.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct NewTaskPending {
   pub key : String
   pub text : String

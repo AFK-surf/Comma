@@ -142,10 +142,7 @@ defmodule SalixLlm.AudioChunkerTest do
     on_exit(fn -> File.rm_rf!(dir) end)
 
     # A tone for speech at 0-8.3 s and 9.7-20 s, silence elsewhere, 30 s.
-    lavfi!(ffmpeg, [
-      "aevalsrc=0.2*sin(2*PI*440*t)*(lt(t\\,8.3)+gte(t\\,9.7)*lt(t\\,20)):s=16000:d=30",
-      source
-    ])
+    write_sine_wav!(source, 16_000, 440, [{8.3, 0.2}, {1.4, 0.0}, {10.3, 0.2}, {10.0, 0.0}])
 
     assert {:ok, chunks} =
              AudioChunker.with_mp3_chunks(
@@ -199,14 +196,12 @@ defmodule SalixLlm.AudioChunkerTest do
 
     # 10 s quiet meeting chunk (hum ~29, speech body ~114 at 1-8 s with peaks
     # ~417 at 2-3.5 s so p95 >= 180 while p50 < 180).
-    lavfi!(ffmpeg, [
-      "aevalsrc=sin(2*PI*440*t)*(" <>
-        "0.0014*lt(t\\,1)+" <>
-        "0.0055*gte(t\\,1)*lt(t\\,2)+" <>
-        "0.020*gte(t\\,2)*lt(t\\,3.5)+" <>
-        "0.0055*gte(t\\,3.5)*lt(t\\,8)+" <>
-        "0.0014*gte(t\\,8)):s=16000:d=10",
-      quiet_meeting
+    write_sine_wav!(quiet_meeting, 16_000, 440, [
+      {1.0, 0.0014},
+      {1.0, 0.0055},
+      {1.5, 0.020},
+      {4.5, 0.0055},
+      {2.0, 0.0014}
     ])
 
     assert {:ok, [quiet]} =
@@ -225,14 +220,12 @@ defmodule SalixLlm.AudioChunkerTest do
 
     # 8 dB quieter recording (p95 ~167 < 180): no cliff at 180 — adaptive
     # voiced seconds still tracks the full 7 s of quiet speech.
-    lavfi!(ffmpeg, [
-      "aevalsrc=sin(2*PI*440*t)*(" <>
-        "0.0006*lt(t\\,1)+" <>
-        "0.0025*gte(t\\,1)*lt(t\\,2)+" <>
-        "0.008*gte(t\\,2)*lt(t\\,3.5)+" <>
-        "0.0025*gte(t\\,3.5)*lt(t\\,8)+" <>
-        "0.0006*gte(t\\,8)):s=16000:d=10",
-      quieter_meeting
+    write_sine_wav!(quieter_meeting, 16_000, 440, [
+      {1.0, 0.0006},
+      {1.0, 0.0025},
+      {1.5, 0.008},
+      {4.5, 0.0025},
+      {2.0, 0.0006}
     ])
 
     assert {:ok, [quieter]} =
@@ -251,12 +244,13 @@ defmodule SalixLlm.AudioChunkerTest do
     # Non-stationary pink room noise (~60 mean) for 20 s with speech only in
     # 0-6 s: speech_end_seconds stays at ~6 s (never pushed to 20 s by tail
     # pink noise), and adaptive_voiced_seconds does not count the tail noise.
+    pink_tone = Path.join(dir, "pink_tone.wav")
+    write_sine_wav!(pink_tone, 16_000, 440, [{6.0, 0.025}, {14.0, 0.0}])
+
     lavfi!(ffmpeg, [
       "anoisesrc=color=pink:amplitude=0.013:duration=20:sample_rate=16000:seed=1",
-      "-f",
-      "lavfi",
       "-i",
-      "aevalsrc=0.025*sin(2*PI*440*t)*lt(t\\,6):s=16000:d=20",
+      pink_tone,
       "-filter_complex",
       "[0:a][1:a]amix=inputs=2:normalize=0",
       pink_then_quiet
@@ -278,12 +272,13 @@ defmodule SalixLlm.AudioChunkerTest do
 
     # Non-stationary brown room noise (~100 mean) for 10 s with one 1.2 s loud
     # event: 2.2 * p10 stays above the brown noise instead of inflating voiced.
+    brown_tone = Path.join(dir, "brown_tone.wav")
+    write_sine_wav!(brown_tone, 16_000, 440, [{2.0, 0.0}, {1.2, 0.03}, {6.8, 0.0}])
+
     lavfi!(ffmpeg, [
       "anoisesrc=color=brown:amplitude=0.018:duration=10:sample_rate=16000:seed=2",
-      "-f",
-      "lavfi",
       "-i",
-      "aevalsrc=0.03*sin(2*PI*440*t)*gte(t\\,2)*lt(t\\,3.2):s=16000:d=10",
+      brown_tone,
       "-filter_complex",
       "[0:a][1:a]amix=inputs=2:normalize=0",
       brown_with_event
@@ -305,12 +300,13 @@ defmodule SalixLlm.AudioChunkerTest do
 
     # Pink noise 8 s with one 0.6 s door slam stays below 1.0 s on both strict
     # voiced_seconds (so recordings still skip it) and adaptive_voiced_seconds.
+    slam_tone = Path.join(dir, "slam_tone.wav")
+    write_sine_wav!(slam_tone, 16_000, 440, [{3.0, 0.0}, {0.6, 0.04}, {4.4, 0.0}])
+
     lavfi!(ffmpeg, [
       "anoisesrc=color=pink:amplitude=0.013:duration=8:sample_rate=16000:seed=3",
-      "-f",
-      "lavfi",
       "-i",
-      "aevalsrc=0.04*sin(2*PI*440*t)*gte(t\\,3)*lt(t\\,3.6):s=16000:d=8",
+      slam_tone,
       "-filter_complex",
       "[0:a][1:a]amix=inputs=2:normalize=0",
       pink_door_slam
@@ -717,7 +713,7 @@ defmodule SalixLlm.AudioChunkerTest do
 
     blocked_stream =
       Stream.map(["x"], fn chunk ->
-        SystemsRuntime.Proc.sleep(1_000)
+        SystemsRuntime.Proc.sleep(:infinity)
         chunk
       end)
 
@@ -745,7 +741,7 @@ defmodule SalixLlm.AudioChunkerTest do
   # exit status 0 on errors.
   @tag :ffmpeg
   test "decodes a SILK voice message through the SILK decoder before ffmpeg" do
-    ffmpeg = System.find_executable("ffmpeg") || flunk("ffmpeg is required for meeting audio")
+    _ffmpeg = System.find_executable("ffmpeg") || flunk("ffmpeg is required for meeting audio")
 
     dir =
       Path.join(
@@ -757,12 +753,7 @@ defmodule SalixLlm.AudioChunkerTest do
     on_exit(fn -> File.rm_rf!(dir) end)
     pcm = Path.join(dir, "speech.pcm")
 
-    lavfi!(ffmpeg, [
-      "sine=frequency=440:duration=2:sample_rate=24000",
-      "-f",
-      "s16le",
-      pcm
-    ])
+    File.write!(pcm, sine_pcm(24_000, 440, [{2.0, 0.125}]))
 
     File.write!(Path.join(dir, "header"), <<2, "#!SILK_V3">>)
 
@@ -956,6 +947,61 @@ defmodule SalixLlm.AudioChunkerTest do
         score + source_sample * chunk_sample
       end)
     end)
+  end
+
+  defp write_sine_wav!(path, sample_rate, freq, segments) do
+    pcm = sine_pcm(sample_rate, freq, segments)
+    data_size = byte_size(pcm)
+    byte_rate = sample_rate * 2
+
+    wav =
+      <<"RIFF", data_size + 36::little-32, "WAVE", "fmt ", 16::little-32, 1::little-16,
+        1::little-16, sample_rate::little-32, byte_rate::little-32, 2::little-16, 16::little-16,
+        "data", data_size::little-32, pcm::binary>>
+
+    File.write!(path, wav)
+  end
+
+  defp sine_pcm(sample_rate, freq, segments) do
+    period = div(sample_rate, Integer.gcd(sample_rate, freq))
+    two_pi_f_over_sr = 2.0 * :math.pi() * freq / sample_rate
+
+    {chunks, _offset} =
+      Enum.map_reduce(segments, 0, fn {seconds, amp}, offset ->
+        total = round(seconds * sample_rate)
+
+        chunk =
+          cond do
+            total <= 0 ->
+              <<>>
+
+            amp == 0 or amp == 0.0 ->
+              :binary.copy(<<0, 0>>, total)
+
+            true ->
+              scale = amp * 32_767.0
+              phase0 = rem(offset, period)
+              tile_samples = min(total, period)
+
+              tile =
+                for i <- 0..(tile_samples - 1), into: <<>> do
+                  s =
+                    round(scale * :math.sin(two_pi_f_over_sr * (phase0 + i)))
+                    |> max(-32_768)
+                    |> min(32_767)
+
+                  <<s::signed-little-16>>
+                end
+
+              repeats = div(total, tile_samples)
+              tail_bytes = rem(total, tile_samples) * 2
+              :binary.copy(tile, repeats) <> binary_part(tile, 0, tail_bytes)
+          end
+
+        {chunk, offset + total}
+      end)
+
+    IO.iodata_to_binary(chunks)
   end
 
   defp lavfi!(ffmpeg, args) do

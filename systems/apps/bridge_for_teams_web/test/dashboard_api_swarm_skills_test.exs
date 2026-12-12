@@ -1,6 +1,4 @@
 defmodule BridgeForTeamsWeb.DashboardAPISwarmSkillsTest do
-  require SystemsRuntime.Proc
-
   @moduledoc """
   The Skills API behind the React Agent Swarm Skills page, against the real
   Salix skill catalog: the custom and system skills of the swarm's Router,
@@ -350,36 +348,5 @@ defmodule BridgeForTeamsWeb.DashboardAPISwarmSkillsTest do
     {:ok, _} = Memberships.put_org_member(org.id, member.id, "member")
     {:ok, _} = Memberships.put_project_member(project.id, member.id, "user")
     {log_in_user(build_conn(), member), member}
-  end
-
-  defp query_count(conn, path) do
-    test_pid = SystemsRuntime.Proc.self()
-    handler = "swarm-skills-query-count-#{SystemsRuntime.Proc.unique_integer([:positive])}"
-
-    :ok =
-      SystemsRuntime.Telemetry.attach(
-        handler,
-        [:bridge_for_teams, :repo, :query],
-        fn _event, _measurements, _metadata, _config ->
-          if SystemsRuntime.Proc.self() == test_pid,
-            do: SystemsRuntime.Proc.send(test_pid, :repo_query)
-        end,
-        nil
-      )
-
-    try do
-      conn |> get(path) |> json_response(200)
-      count_messages(0)
-    after
-      SystemsRuntime.Telemetry.detach(handler)
-    end
-  end
-
-  defp count_messages(count) do
-    SystemsRuntime.Proc.receive do
-      :repo_query -> count_messages(count + 1)
-    after
-      0 -> count
-    end
   end
 end

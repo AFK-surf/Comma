@@ -137,12 +137,7 @@ defmodule CommaWeb.ProactiveTrTelemetryTest do
 
     SystemsRuntime.put_env(:comma_web, :proactive_tr_ports, ports())
 
-    server =
-      start_supervised!(
-        {Bandit, plug: CommaWeb.Router, ip: {127, 0, 0, 1}, port: 0, startup_log: false}
-      )
-
-    {:ok, {_ip, port}} = ThousandIsland.listener_info(server)
+    port = SalixIM.TestSupport.BanditServer.start_plug!(CommaWeb.Router)
 
     events = start_supervised!({Agent, fn -> [] end}, id: :tr_telemetry_events)
     handler_id = "proactive-tr-telemetry-test-#{SystemsRuntime.Proc.unique_integer([:positive])}"

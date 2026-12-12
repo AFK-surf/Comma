@@ -425,13 +425,60 @@ private struct FakePasteTarget: ProactivityPasteTarget {
         #expect(ProactivityAnchorURL.normalize("https://acme.slack.com/archives/C0123456/p1700000000123456?thread_ts=1700000000.123456")
             == "https://acme.slack.com/archives/C0123456/p1700000000123456?thread_ts=1700000000.123456")
         for other in [
-            "https://mail.google.com/mail/u/0/#inbox", "https://example.com/acme/api/issues/12",
+            "https://calendar.google.com/calendar/u/0/", "https://example.com/acme/api/issues/12",
             "http://github.com/acme/api/issues/12", "https://user:pw@github.com/acme/api/issues/12",
             "https://github.com:8443/acme/api/issues/12", "https://a.b.slack.com/archives/C0123456/p1",
             "https://github.com.evil.example/acme/api/issues/12",
         ] {
             #expect(ProactivityAnchorURL.normalize(other) == nil, "\(other)")
         }
+    }
+
+    @Test func onlyGmailKeepsTheFragmentOfABrowserAnchor() {
+        #expect(ProactivityAnchorURL.normalize("HTTPS://MAIL.GOOGLE.COM/mail/u/0/#all/abc12345")
+            == "https://mail.google.com/mail/u/0/#all/abc12345")
+        for route in ["inbox", "all", "label/Project%20A"] {
+            let url = "https://mail.google.com/mail/u/0/#\(route)/abc12345"
+            let document = ProactivityWindowDocument.read(url, isBrowser: true)
+            #expect(document.anchorUrl == url)
+            #expect(document.pageOrigin == "https://mail.google.com")
+        }
+        for url in [
+            "https://outlook.office.com/mail/inbox/id/abc12345",
+            "https://outlook.office365.com/mail/id/abc12345",
+            "https://outlook.live.com/mail/0/id/abc12345",
+            "https://a.feishu.cn/messenger/chat/oc_123",
+            "https://team-2.larksuite.com/messenger/thread/omt_123",
+            "https://applink.feishu.cn/client/message/open?id=om_123",
+            "https://\(String(repeating: "a", count: 63)).larksuite.com/messenger/om_123",
+            "https://team.slack.com/archives/C0123456/p1700000000123456",
+        ] {
+            #expect(ProactivityAnchorURL.normalize(url + "#private") == url)
+        }
+    }
+
+    @Test func browserAnchorsRejectInvalidHostsAndAuthorities() {
+        for host in [
+            "feishu.cn", "larksuite.com", ".feishu.cn", "a.b.feishu.cn", "a.b.larksuite.com",
+            "-team.feishu.cn", "team-.larksuite.com", "a_b.feishu.cn", "例.larksuite.com",
+            "%61.feishu.cn", "ａ.feishu.cn", "-team.slack.com", "team-.slack.com",
+            "\(String(repeating: "a", count: 64)).feishu.cn", "team.larkoffice.com",
+            "team.feishu.cn.example.com", "mail.google.com.example.com", "a.outlook.live.com",
+            "mail.google.com:443", "team.feishu.cn:8443", "user@outlook.live.com", "user:pw@mail.google.com",
+        ] {
+            #expect(ProactivityAnchorURL.normalize("https://\(host)/") == nil, "\(host)")
+        }
+        #expect(ProactivityAnchorURL.normalize("http://mail.google.com/mail/u/0/#all/abc12345") == nil)
+    }
+
+    @Test func browserAnchorByteLimitIncludesTheFragmentBeforeRemoval() {
+        let prefix = "https://outlook.live.com/mail/id/abc12345#"
+        let limit = prefix + String(repeating: "x", count: 2048 - prefix.utf8.count)
+        #expect(ProactivityAnchorURL.normalize(limit) == "https://outlook.live.com/mail/id/abc12345")
+        #expect(ProactivityAnchorURL.normalize(limit + "x") == nil)
+        #expect(ProactivityAnchorURL.normalize(String(limit.dropLast()) + "é") == nil)
+        let gmail = "https://mail.google.com/mail/u/0/#label/" + String(repeating: "é", count: 400) + "/abc12345"
+        #expect(ProactivityAnchorURL.normalize(gmail) == nil)
     }
 
     @Test func aFocusNamesItsAnchorOnlyWithoutAPrivacyVeto() throws {
@@ -453,12 +500,17 @@ private struct FakePasteTarget: ProactivityPasteTarget {
             return (object["window"] as? [String: Any])?["anchorUrl"]
         }
         #expect(try anchor(page) as? String == "https://github.com/acme/api/issues/12")
+        var gmail = page
+        let thread = "https://mail.google.com/mail/u/0/#inbox/abc12345"
+        gmail.window?.anchorUrl = thread
+        #expect(try anchor(gmail) as? String == thread)
         for veto: ProactivitySensorVeto in [
             .unknownPrivacy, .blockedWindow, .secureField, .fullscreen, .screenLocked, .screenSharing, .axDenied,
         ] {
-            var vetoed = page
-            vetoed.veto = veto
-            #expect(try anchor(vetoed) is NSNull, "\(veto)")
+            for var vetoed in [page, gmail] {
+                vetoed.veto = veto
+                #expect(try anchor(vetoed) is NSNull, "\(veto)")
+            }
         }
         var elsewhere = page
         elsewhere.window?.anchorUrl = "https://example.com/acme/api/issues/12"

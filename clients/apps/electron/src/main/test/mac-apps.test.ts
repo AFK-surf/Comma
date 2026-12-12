@@ -158,6 +158,28 @@ describe("Mac apps MCP server in Main", () => {
     expect(switches()).toEqual([]);
   });
 
+  it("opens only Files and Folders on macOS without MacAppsHost", async () => {
+    const openExternal = vi.fn(async () => undefined);
+    const options = {
+      engine: undefined,
+      switches: { enabledApps: async () => [], setEnabledApps: async () => undefined },
+      driveRoot: async () => undefined,
+      openExternal,
+    };
+    const mac = new MacAppsService({ ...options, platform: "darwin" });
+    const linux = new MacAppsService({ ...options, platform: "linux" });
+    const files = { requirement: "files_and_folders" };
+
+    expect(await mac.openPrivacySettings(files)).toEqual({ opened: true });
+    expect(await mac.openPrivacySettings({ requirement: "calendars" })).toEqual({
+      opened: false,
+    });
+    expect(await linux.openPrivacySettings(files)).toEqual({ opened: false });
+    expect(openExternal).toHaveBeenCalledExactlyOnceWith(
+      "x-apple.systempreferences:com.apple.preference.security?Privacy_FilesAndFolders"
+    );
+  });
+
   it("sees a Screen Recording grant made in System Settings without restarting Comma", async () => {
     // Main's clock (realMainClock) on the test's fake time.
     vi.useFakeTimers();

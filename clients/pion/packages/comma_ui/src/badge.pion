@@ -10,7 +10,7 @@ import "view"
 ///|
 /// A badge's colour (styles.ts BadgeColor; a Tag takes the first five as TagColor: gray, brand, error, warning,
 /// success).
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum Tone {
   Gray
   Brand
@@ -26,7 +26,7 @@ pub enum Tone {
 
 ///|
 /// A badge's type (styles.ts BadgeType).
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum BadgeKind {
   PillColor
   PillOutline
@@ -37,7 +37,7 @@ pub enum BadgeKind {
 
 ///|
 /// A badge's or tag's size (BadgeSize xs–lg; TagSize sm–lg).
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum BadgeSize {
   BadgeXs
   BadgeSm

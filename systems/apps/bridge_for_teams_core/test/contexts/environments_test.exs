@@ -48,6 +48,7 @@ defmodule BridgeForTeams.EnvironmentsTest do
     def page_group_envs(group_id, tenant_id, opts) do
       config = SystemsRuntime.fetch_env!(:bridge_for_teams_core, :projection_blocking_probe)
       test_pid = if is_map(config), do: config.test_pid, else: config
+      owner_ref = SystemsRuntime.Proc.monitor(test_pid)
 
       SystemsRuntime.Proc.send(
         test_pid,
@@ -55,9 +56,12 @@ defmodule BridgeForTeams.EnvironmentsTest do
       )
 
       SystemsRuntime.Proc.receive do
-        {:release_projection_page, result} -> result
-      after
-        5_000 -> {:error, :projection_probe_timeout}
+        {:release_projection_page, result} ->
+          SystemsRuntime.Proc.demonitor(owner_ref, [:flush])
+          result
+
+        {:DOWN, ^owner_ref, :process, ^test_pid, _reason} ->
+          {:error, :projection_probe_timeout}
       end
     end
   end

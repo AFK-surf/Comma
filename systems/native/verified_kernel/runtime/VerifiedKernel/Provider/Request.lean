@@ -24,6 +24,7 @@ def config (overrides apiKey authToken : Term) : KernelM Term := do
     ("prompt_caching", Term.bool (get overrides "prompt_caching" != a "false")), ("store", get overrides "store"),
     ("include", listValue "include"), ("context_management", listValue "context_management"),
     ("reasoning", if reasoning.isMap then reasoning else if nonempty effort then obj [("effort", effort)] else nil),
+    ("anthropic_stream_efforts", listValue "anthropic_stream_efforts"),
     ("thinking", ← objectValue "thinking"), ("response_format", ← objectValue "response_format"),
     ("prompt_cache_key", if nonempty cacheKey then cacheKey else nil),
     ("thinking_replay_after", replayAfter),
@@ -141,12 +142,13 @@ def body (protocol : String) (cfg : Term) (messages tools : List Term) (mode : S
     let .tuple [system, specs, msgs] := cache system toolDefs msgs (cfg.get (a "prompt_caching")) trailing (cacheMarker cfg) | fail "badarg"
     let mut value := anthropicEnvelope (anthropicHead cfg) (cfg.get (a "max_tokens")) msgs
     value := putOptional (putOptional (putOptional value "system" system) "tools" specs) "thinking" (anthropicThinking cfg)
-    -- Preserve the existing streaming request contract. Only blocking calls send output_config.
-    if mode == "stream" then return value.put (b "stream") (a "true")
     let reasoning := cfg.get (a "reasoning")
     let effort := coalesce [get reasoning "effort", reasoning.get (a "effort")]
-    return if member effort ["low", "medium", "high", "xhigh", "max"] then
+    let effortAllowed := member effort ["low", "medium", "high", "xhigh", "max"] &&
+      (mode != "stream" || (items (cfg.get (a "anthropic_stream_efforts"))).contains effort)
+    value := if effortAllowed then
       value.put (b "output_config") (obj [("effort", effort)]) else value
+    return if mode == "stream" then value.put (b "stream") (a "true") else value
   if protocol == "responses" then
     let .tuple [input, instructions] ← Messages.responsesParts messages | fail "badarg"
     let mut value := putOptional (putOptional (obj [("model", model), ("input", input)]) "instructions" instructions) "tools" toolDefs

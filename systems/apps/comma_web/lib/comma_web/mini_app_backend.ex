@@ -5,7 +5,7 @@ defmodule CommaWeb.MiniAppBackend do
   viewer's access, the app's status and the owner's billing.
 
   `POST {dispatch_base_url}/internal/v1/apps/<script>/<path>` carries the
-  salix-vm-gateway HMAC headers (`SalixEnv.VM.Providers.Cloudflare.Client.signature/6`;
+  HMAC headers (`CommaWeb.MiniAppBackend.Signing.signature/6`;
   the Worker answers 404 to an unsigned or replayed request) and
   `x-comma-app-method`, `x-comma-app-version`, `x-comma-viewer` and
   `x-comma-app-egress`. The answer's status, `content-type` and body (at most
@@ -19,7 +19,7 @@ defmodule CommaWeb.MiniAppBackend do
   require Logger
 
   alias Comma.MiniApps.{Config, RateLimit}
-  alias SalixEnv.VM.Providers.Cloudflare.Client
+  alias CommaWeb.MiniAppBackend.Signing
 
   @methods ~w(GET POST PUT PATCH DELETE)
   @response_max 5 * 1024 * 1024
@@ -42,7 +42,7 @@ defmodule CommaWeb.MiniAppBackend do
 
       timestamp = SystemsClock.system_time(:second) |> Integer.to_string()
       nonce = SystemsRuntime.Proc.random_bytes(16) |> Base.encode16(case: :lower)
-      signature = Client.signature(dispatch.secret, "POST", path, timestamp, nonce, body)
+      signature = Signing.signature(dispatch.secret, "POST", path, timestamp, nonce, body)
       egress = get_in(version.manifest, ["backend", "egress"]) || []
 
       headers =

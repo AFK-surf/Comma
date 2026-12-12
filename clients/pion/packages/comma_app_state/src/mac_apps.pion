@@ -26,7 +26,7 @@ pub let mac_recent_activity : Int = 10
 
 ///|
 /// A tool of an app, as MacAppsHost lists it.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct MacAppTool {
   pub name : String
   pub title : String
@@ -38,7 +38,7 @@ pub struct MacAppTool {
 /// A permission an app needs: its name (`calendars`, `automation:com.apple.Notes`…), its state (granted,
 /// not_determined, denied, restricted, not_granted, unknown, unavailable), whether turning the app on asks for it, and
 /// the tools that need it (none: every tool).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct MacAppRequirement {
   pub requirement : String
   pub state : String
@@ -48,7 +48,7 @@ pub struct MacAppRequirement {
 
 ///|
 /// An app: its switch on this Mac, its tools and what macOS allows it.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct MacAppState {
   pub id : String
   pub enabled : Bool
@@ -59,7 +59,7 @@ pub struct MacAppState {
 ///|
 /// A call of an app's tool on this Mac: when (ISO, and in ms), the app, the tool and its outcome (ok,
 /// permission_required, plugin_off, or another failure's code).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct MacAppActivity {
   pub at : String
   pub at_ms : Int64
@@ -71,7 +71,7 @@ pub struct MacAppActivity {
 ///|
 /// What the host says of the Mac apps (MacAppsSnapshot): `unavailable` (not a Mac, or no MacAppsHost), `ready`, or
 /// `error` (the server could not be read: the switches alone, `message` why).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct MacAppsSnapshot {
   pub revision : Int
   pub status : String
@@ -116,7 +116,7 @@ pub fn MacAppsModel::forget(self : MacAppsModel, signed_out : Bool) -> Unit {
 
 ///|
 /// What changes the Mac apps: the host's answers, and the page's asks.
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum MacAppsAct {
   // A snapshot read (its revision decides whether it is newer).
   MacSnapshot(MacAppsSnapshot)
@@ -140,7 +140,7 @@ pub enum MacAppsAct {
 
 ///|
 /// What the Mac apps ask of the host.
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum MacAppsFx {
   MacReadState
   MacSwitch(String, Bool, Int)

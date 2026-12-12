@@ -41,6 +41,7 @@ fn Core::on_lease_changed(self : Core, before : Option[comma_protocol::SessionLe
     Some(_) => self.close_streams()
     None => ()
   }
+  self.reset_desktop_flags()
   self.feed_lease_changed()
   match after {
     None => ()
@@ -112,6 +113,7 @@ fn Core::forget_account_state(self : Core) -> Unit {
   self.locale_choice = None
   self.locale_saves = 0
   self.workspaces = []
+  self.reset_desktop_flags()
   self.workspaces_error = None
   self.current_workspace = None
   self.client_location = None
@@ -222,14 +224,21 @@ fn Core::request_workspaces(self : Core) -> Unit {
   let _ = self.api_request("GET", comma_protocol::WORKSPACES_PATH, None, Pending::Workspaces(gen))
 }
 
-fn Core::on_workspaces(self : Core, v : json::Json) -> Unit {
+// Cached lists may restore workspace names, but only live answers can enable screen selection.
+pub fn Core::point_to_ask_enabled(self : Core) -> Bool {
+  self.point_to_ask_enabled && self.desktop_flags_ready() &&
+    self.lost_ws.is_none() && self.current_ws().is_some()
+}
+
+fn Core::on_workspaces(self : Core, v : json::Json, request~ : Int = 0) -> Unit {
   match comma_protocol::decode_page(v, "$", comma_protocol::decode_workspace) {
     Ok(page) => {
       self.note_lost(v, page.data)
       self.workspaces = page.data
       self.workspaces_error = None
       self.workspaces_answered = self.lease_gen()
-      self.put_kept("workspaces", v)
+      self.apply_desktop_flags(request, v)
+      self.put_kept("workspaces", cacheable_workspaces(v))
       self.pick_default_workspace()
       self.ver_account = self.ver_account + 1
       // (the Requests pages follow the list: `workspaces.onChange`, task-requests.ts :560-575; the reads that waited
@@ -239,17 +248,18 @@ fn Core::on_workspaces(self : Core, v : json::Json) -> Unit {
       // (a workspace left takes its socket through Salix with it)
       self.station_relays_follow()
     }
-    Err(e) => self.on_workspaces_error(comma_protocol::ApiError::{ code: "bad_response", message: e.to_string(), status: Some(200) })
+    Err(e) => self.on_workspaces_error(comma_protocol::ApiError::{ code: "bad_response", message: e.to_string(), status: Some(200) }, request~)
   }
 }
 
-fn Core::on_workspaces_error(self : Core, e : comma_protocol::ApiError) -> Unit {
+fn Core::on_workspaces_error(self : Core, e : comma_protocol::ApiError, request~ : Int = 0) -> Unit {
+  self.apply_desktop_flags(request, json::Json::Null)
+  self.ver_account = self.ver_account + 1
   // (the Requests reads waiting for the list go on with what resolves now, task_requests.pion)
   self.requests_resume_waiting()
   // A failed read shows only when nothing was ever read (`listFailure`).
   if self.workspaces.length() == 0 {
     self.workspaces_error = Some(e.code)
-    self.ver_account = self.ver_account + 1
   }
 }
 
@@ -368,6 +378,7 @@ fn Core::select_workspace(self : Core, id : String) -> Unit {
     // (the conversations closed and not yet let go are the workspace before's: let go now, SurfaceLeases.ts
     // `disposeWorkspaceIdle`)
     self.dispose_released_chats()
+    for id in self.live.qc_point_bindings.keys() { self.drop_point_request(id) }
     self.live.home = new_home()
     self.bump_home()
     self.forget_recommendations()
@@ -390,7 +401,7 @@ fn Core::select_workspace(self : Core, id : String) -> Unit {
     self.tasks.station_dirty = false
     self.tasks.station_ws_gen = self.tasks.station_ws_gen + 1
     self.tasks.participants.clear()
-  self.tasks.bound_workers.clear()
+    self.tasks.bound_workers.clear()
     self.tasks.next_cursor = None
     self.tasks.loading_more = false
     self.tasks.facets = comma_protocol::no_task_facets()
@@ -676,6 +687,7 @@ fn Core::took_participant_statuses(self : Core, v : json::Json) -> Unit {
       } else {
         self.tasks.bound_workers.remove(w.conversation)
       }
+      self.note_live_feed_worker(w)
       self.ver_tasks = self.ver_tasks + 1
     }
     Err(_) => ()

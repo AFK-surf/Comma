@@ -4,7 +4,11 @@ import {
   source,
 } from "./fixtures/web-app/routes/recommendations-data";
 import { expect, test } from "./support/page";
-import { stepUntil, testClock } from "./support/virtual-time";
+import {
+  stepUntil,
+  stepUntilAnimationsFinish,
+  testClock,
+} from "./support/virtual-time";
 import { useWebApp } from "./support/web-app";
 
 // A Routine briefing and the Routines settings, on the web app as one world
@@ -447,4 +451,74 @@ test("a proactive reminder reads as a Comma chat message with its source link", 
       exact: true,
     })
   ).toBeVisible();
+});
+
+test("decision choices stay under the pointer and leave room to ask Comma", async ({
+  page,
+}) => {
+  const href = "https://linear.app/example/issue/APP-42";
+  const title = "Approve the release";
+  const options = [
+    { effect: "reply", label: "Approve", draft: "Go ahead." },
+    {
+      effect: "reply",
+      label: "Wait",
+      draft: "Wait for the build.\nThen check the release notes.",
+    },
+  ];
+  const card = {
+    ...launchApprovalCard,
+    id: "release",
+    title,
+    sourceIds: [source.connectionId],
+    items: [
+      {
+        id: "decision",
+        action: {
+          type: "send_to_comma",
+          label: title,
+          prompt: title,
+          requiresConfirmation: true,
+          sourceId: source.connectionId,
+          sourceUrl: href,
+        },
+        parts: [
+          {
+            kind: "inline-link",
+            link: {
+              href,
+              label: title,
+              sourceId: source.connectionId,
+              objective: title,
+              brief: {
+                deliveryMode: "draft",
+                options,
+                understanding: "The build is ready.",
+              },
+            },
+          },
+        ],
+      },
+    ],
+  };
+  await page.setViewportSize({ width: 960, height: 800 });
+  await app.stub().call("setRecommendations", {
+    name: "fixed",
+    envelope: {
+      ...oldMockEnvelope,
+      snapshot: { ...oldMockEnvelope.snapshot, cards: [card] },
+    },
+  });
+  await app.open(page);
+  await page.getByTestId("fp-greeting-subtitle").click();
+  const wait = page.getByRole("button", { name: "Wait", exact: true });
+  await expect(wait).toBeVisible();
+  await stepUntilAnimationsFinish();
+  const top = () => wait.evaluate((button) => button.getBoundingClientRect().top);
+  const before = await top();
+  await wait.click();
+  await expect(wait).toHaveAttribute("aria-pressed", "true");
+  expect(await top()).toBeCloseTo(before, 0);
+  const ask = page.locator('input[data-testid^="fp-ask-"]');
+  expect((await ask.boundingBox())!.width).toBeGreaterThan(140);
 });

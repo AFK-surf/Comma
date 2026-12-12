@@ -1,0 +1,219 @@
+// Run the installed window makers through the same window slots and signals as the native app.
+import "comma_app"
+import "comma_app_state"
+import "comma_bridge"
+import "comma_host"
+import "comma_protocol"
+import "hostapi"
+import "signals"
+import "ui"
+
+fn point_words(t : ui::Tester, s : String) -> Bool {
+  for w in t.words() { if w.0 == s { return true } }
+  false
+}
+
+test "point_ask: two live window kinds, hover changes, cancellation, stale and locked snapshots, ownership and shutdown" {
+  let app = comma_bridge::DemoApp::new(host_info(comma_protocol::CommaChannel::Staging, 7L), fn(_) { () })
+  let b = comma_bridge::Bridge::new(app.ports(fn(_) { () },comma_app_state::Platform::MacOS,false))
+  app.on_step(fn() { b.sync() }); app.start()
+  b.act(.TypeEmail("lin@example.com")); b.act(.SubmitEmail); b.act(.TypeCode("424242"))
+  let queue : Array[PointCmd] = []
+  let worker : ui::Worker[PointCmd,PointEv] = ui::Worker::inline(fn(cmd,_) { queue.push(cmd) })
+  let keys : Array[String] = []
+  let shells : Array[Shell] = []
+  let locked = signals::ref_new(false)
+  let t = ui::Tester::tree(fn(root) {
+    let _ = root.fill()
+    let native = hostapi::host()
+    native.hotkey_set = fn(id, key) { if id == point_ask_hotkey { keys.push(key) }; true }
+    native.hotkey_clear = fn(id) { if id == point_ask_hotkey { keys.push("clear") } }
+    let h = install_point_ask(b,app.host.core,fn(cmd) { app.host.cmd(cmd) },worker,AtomicInt::new(0),"Alt+Shift+Space")
+    h.locked = fn() { locked.v }; h.revoked = h.locked; h.cursor = fn() { Some((120.0,80.0)) }; h.full = fn() { (0.0,0.0,440.0,360.0) }
+    let (updates, _) : (ui::Worker[UpdateCmd,UpdateEv],ui::WorkerCtx[UpdateCmd,UpdateEv]) = ui::Worker::pair()
+    let sh = install_shell(b,.Staging,"",updates,comma_host::install_mini_app_host(b,windows=false))
+    sh.point_ask = Some(h); shells.push(sh)
+  })
+  t.set_windows_in_process(true); t.frame(ms=16.0)
+  let h = match shells[0].point_ask { Some(host) => host; None => panic("point host") }
+  let emit = fn(pick : Bool, raw : String) {
+    h.accept(PointEv::{ gen: queue[queue.length()-1].gen,picking: pick,raw })
+    t.run_for(64.0)
+  }
+  let hit = fn(name : String, x : String, secret : Bool) {
+    h.read(false)
+    emit(false,"{\"pid\":12,\"window_id\":34,\"app_name\":\"Charts\",\"summary\":\"" + name +
+      "\",\"protected\":" + (if secret { "true" } else { "false" }) + ",\"window_only\":false,\"bounds\":{\"x\":" + x + ",\"y\":60,\"w\":160,\"h\":40}}")
+  }
+  let snapshot = "{\"app\":{\"bundle_id\":\"app.charts\",\"name\":\"Charts\"},\"window\":{},\"target\":{\"bounds\":{\"x\":60,\"y\":60,\"w\":160,\"h\":40}},\"siblings\":[]}"
+  // Watching an unknown workspace requests a fresh workspace list.
+  let refresh = fn(name : String, flag : String) {
+    app.host.cmd(.Extra(.RequestsWatch(name)))
+    debug_assert(app.host.respond("GET","/v1/comma/workspaces",200,
+      "{\"data\":[{\"group_id\":\"g_demo\",\"id\":\"ws_demo\",\"name\":\"Smoke Workspace\",\"status\":\"ready\"}],\"point_to_ask_enabled\":" + flag + "}"),"workspace refresh")
+  }
+  h.sync_from_core()
+  shells[0].tray_action(.PointAsk); h.enter_selection()
+  debug_assert(keys.length() == 0 && queue.length() == 0 && h.overlay == 0,"default off ignores both entry points")
+  debug_assert(!shells[0].tray_extras_now().point_to_ask_enabled,"no tray entry")
+  let write = fn(on : Bool) {
+    b.act(.Settings(.Do(.SetDesktopFlag("point_to_ask_enabled", on))))
+    debug_assert(b.model.settings_busy("point_to_ask_enabled"), "pending until reply")
+    debug_assert(app.host.respond("PUT","/v1/comma/me/desktop-flags",200,
+      "{\"ok\":true,\"proactivity_enabled\":false,\"point_to_ask_enabled\":" + (if on { "true" } else { "false" }) + "}"), "desktop flag PUT")
+    app.settle()
+    h.sync_from_core()
+    let menu = comma_app::tray_menu_snapshot(b.model, shells[0].tray_extras_now())
+    debug_assert(menu.row_ids.contains("action:point-ask") == on, "menu follows the PUT response")
+    debug_assert(!b.model.settings_busy("point_to_ask_enabled") && b.model.settings_feed.get().point_to_ask_enabled == on, "published to Settings")
+  }
+  write(true); h.sync_from_core()
+  debug_assert(shells[0].tray_extras_now().point_to_ask_enabled,"tray enabled")
+  debug_assert(keys.length() == 1 && keys[0] == "Alt+Shift+Space","register once after opt-in")
+  shells[0].tray_action(.PointAsk)
+  debug_assert(h.overlay > 0 && queue.length() == 1,"custom tray opens selection")
+  hit("First","20",false)
+  t.in_window(h.overlay,fn() { debug_assert(point_words(t,"First"),"overlay maker reached") })
+  hit("Second","60",false)
+  t.in_window(h.overlay,fn() {
+    let mut moved = false
+    for r in t.drawn_rects() { if r.0 == 60.0 && r.2 == 160.0 { moved = true } }
+    debug_assert(moved && point_words(t,"Second") && !point_words(t,"First"),"geometry and label follow B")
+  })
+  h.read(false); emit(false,"")
+  t.in_window(h.overlay,fn() { debug_assert(t.words().length() == 0,"empty hit clears label") })
+  hit("Private","60",true)
+  let n = queue.length(); h.read(true); debug_assert(queue.length() == n,"protected target never read")
+  hit("Second","60",false); h.read(true); emit(true,"")
+  debug_assert(h.panel == 0 && h.overlay == 0 && h.context.is_none(),"stale snapshot closes both windows")
+  h.enter_selection()
+  hit("Second","60",false); h.read(true); h.cancel(); emit(true,snapshot)
+  debug_assert(h.context.is_none() && h.panel == 0,"Escape fences queued result")
+  h.enter_selection(); hit("Second","60",false); h.read(true); locked.v = true; emit(true,snapshot)
+  debug_assert(h.panel == 0 && h.context.is_none(),"locked before adoption")
+  locked.v = false; h.enter_selection(); hit("Second","60",false); h.read(true); emit(true,snapshot)
+  debug_assert(h.panel > 0 && h.context.is_some(),"panel opened")
+  debug_assert(h.overlay > 0,"locked target stays visible")
+  let count = queue.length(); h.read(false); h.read(true)
+  debug_assert(queue.length() == count,"locked selection cannot retarget or read again")
+  t.in_window(h.overlay,fn() { debug_assert(point_words(t,"Second"),"source stays with the selection") })
+  t.in_window(h.panel,fn() { debug_assert(!point_words(t,"Second") && t.focused().is_some(),"only the focused composer opens") })
+  t.close_window_beside(h.panel)
+  debug_assert(h.overlay == 0 && h.context.is_none() && h.home == "" && h.account == "","external close synchronously clears owner")
+  h.enter_selection(); hit("Second","60",false); h.read(true); emit(true,snapshot)
+  t.in_window(h.panel,fn() { t.key(ui::key_escape) }); t.run_for(64.0)
+  debug_assert(h.panel == 0 && h.overlay == 0 && h.context.is_none(),"Escape closes both windows")
+  h.enter_selection(); hit("Second","60",false)
+  let warm = h.warm
+  debug_assert(warm > 0 && h.panel == 0,"eligible hover prepares a hidden panel")
+  h.read(true); t.run_for(32.0)
+  debug_assert(h.panel == warm && h.picking && h.context.is_none(),"panel opens before snapshot")
+  t.in_window(h.panel,fn() { debug_assert(t.focused().is_some(),"ready to type while picking") })
+  let before_pick = app.host.sent.length()
+  h.submit("discard"); h.sync_from_core()
+  debug_assert(h.request == "" && h.state.untracked().awaiting,"no send until verified")
+  emit(true,""); h.sync_from_core()
+  debug_assert(h.panel == 0 && h.request == "" && h.state.untracked().question == "","failed pick drops pending text")
+  debug_assert(app.host.sent.length() == before_pick,"invalid snapshot never posts")
+  h.enter_selection(); hit("Second","60",false); h.read(true)
+  h.submit("abandon"); let old = h.latest.load()
+  h.cancel(); h.enter_selection(); hit("Second","60",false); h.read(true)
+  h.accept(PointEv::{ gen:old, picking:true, raw:snapshot })
+  debug_assert(h.picking && h.context.is_none() && h.request == "","prior session cannot resolve the new pick")
+  h.submit("locked"); locked.v = true; emit(true,snapshot); locked.v = false
+  debug_assert(h.panel == 0 && h.context.is_none() && h.request == "","lock drops an early Enter")
+  h.enter_selection(); hit("Second","60",false); h.read(true)
+  app.dispatch(.OpenHomeChat)
+  h.submit("why"); h.submit("duplicate"); h.sync_from_core()
+  debug_assert(h.picking && h.request == "" && h.state.untracked().question == "why","one pending question")
+  emit(true,snapshot); h.sync_from_core()
+  debug_assert(h.overlay == 0 && h.panel > 0,"sending retires only the highlight")
+  let req = h.request; let path = "/v1/comma/groups/g_demo/conversations/" + h.home + "/messages"
+  h.submit("second")
+  debug_assert(req != "" && h.request == req && h.state.untracked().question == "why", "one in flight")
+  debug_assert(app.host.respond("POST",path,400,"{}"), "same Home")
+  h.sync_from_core()
+  let failed = h.state.untracked()
+  debug_assert(!failed.awaiting && failed.failed && failed.question == "why" && h.request == "", "terminal HTTP failure")
+  let prev = app.host.sent.length()
+  h.context = None; h.submit("why")
+  debug_assert(app.host.sent.length() == prev && h.state.untracked().failed && h.state.untracked().question == "why","invalid snapshot, no POST")
+  app.host.cmd(.SelectWorkspace("other")); h.sync_from_core()
+  debug_assert(h.panel == 0 && h.account == "", "workspace change")
+  app.host.cmd(.SelectWorkspace("ws_demo")); app.settle()
+  h.enter_selection()
+  h.sync_from_core()
+  let registered = keys.length()
+  debug_assert(h.overlay > 0 && h.hotkey,"signed in")
+  hit("Second","60",false); h.read(true); h.submit("pending")
+  write(false)
+  debug_assert(!shells[0].tray_extras_now().point_to_ask_enabled,"tray revoked")
+  emit(true,snapshot); h.enter_selection()
+  debug_assert(h.overlay == 0 && h.panel == 0 && h.context.is_none() && h.request == "" && h.account == "", "revoke during pick")
+  debug_assert(keys.length() == registered+1 && keys[registered] == "clear","unregister on revoke")
+  h.shortcut = "off"
+  refresh("again","true"); h.sync_from_core(); h.enter_selection()
+  debug_assert(keys.length() == registered+1 && h.overlay == 0 && !shells[0].tray_extras_now().point_to_ask_enabled,"local off wins")
+  h.shortcut = "Alt+Shift+P"; h.sync_from_core(); h.enter_selection()
+  debug_assert(keys[registered+1] == "Alt+Shift+P","custom shortcut only after opt-in")
+  debug_assert(h.overlay > 0 && keys.length() == registered+2,"opt back in")
+  app.host.cmd(.SignOut); h.sync_from_core()
+  debug_assert(keys.length() == registered+3 && keys[registered+2] == "clear","unregister on sign out")
+  debug_assert(h.overlay == 0 && h.account == "", "sign out")
+  h.shutdown(); debug_assert(!worker.send(queue[0]),"worker closed")
+  t.dispose()
+}
+
+test "point_ask: send once, waiting, restore on failure and scroll a capped reply" {
+  let state = signals::signal(comma_app::PointAskUiState::{ ..comma_app::point_ask_closed_ui, app_name: "Charts", summary: "Revenue" })
+  let asks : Array[String] = []; let heights : Array[Double] = []
+  let t = ui::Tester::tree(fn(root) {
+    comma_app::point_ask_panel_node(root,state,fn(q) {
+      asks.push(q); state.set(comma_app::PointAskUiState::{ ..state.untracked(),question: q,awaiting: true,failed: false })
+    },fn() { () },fn() { () },fitted=fn(h) { heights.push(h) })
+  },w=548.0,h=580.0)
+  t.run_for(100.0); let start = heights[heights.length()-1]
+  debug_assert(t.focused().is_some(),"initial input focus")
+  debug_assert(start == 48.0 && start == comma_app::point_input_height() && !point_words(t,"Revenue"),"first frame is the standalone pill")
+  for height in heights { debug_assert(height == start,"opening never jumps") }
+  let label = comma_app::en_zh("Send","发送")
+  debug_assert(t.get(.Button,label~).disabled,"empty")
+  t.type_text("why"); t.run_for(32.0)
+  debug_assert(!t.get(.Button,label~).disabled && heights[heights.length()-1] == start,"typing activates Send without expanding")
+  t.key(ui::key_enter); t.run_for(80.0); t.key(ui::key_enter)
+  debug_assert(t.get(.Button,label~).disabled,"waiting")
+  debug_assert(asks == ["why"],"enter submissions: " + asks.join(","))
+  debug_assert(point_words(t,"Revenue") && point_words(t,"why"),"first submission reveals source header and question together")
+  debug_assert(heights[heights.length()-1] > start,"layout height " + start.to_string() + " -> " + heights[heights.length()-1].to_string())
+  state.set(comma_app::PointAskUiState::{ ..state.untracked(),awaiting: false,failed: true })
+  t.run_for(80.0); t.click(.Button,label~); t.run_for(80.0)
+  debug_assert(asks == ["why","why"], "retry without retyping")
+  let sb = StringBuilder::new()
+  for i in 0..<100 { sb.write_string("Line " + i.to_string() + "\n") }
+  state.set(comma_app::PointAskUiState::{ ..state.untracked(),awaiting: false,answer: sb.to_string() })
+  t.run_for(100.0)
+  let tall = heights[heights.length()-1]
+  debug_assert(start < 150.0 && tall > start+160.0 && tall < 480.0 && t.scroll_all_to_end() > 0,"short card and scrollable answer")
+  for mixed in [true,false] {
+    state.set(comma_app::PointAskUiState::{ ..state.untracked(),answer: "",notice: Some(mixed) })
+    t.run_for(80.0); t.key(ui::key_enter)
+    debug_assert(t.query(.Button,label~).is_none() && t.query(.TextField,label=comma_app::en_zh("Question","问题")).is_none(),"terminal reply retires the composer")
+    debug_assert(t.query(.Button,label=comma_app::en_zh("Open in main window","在主窗口打开")).is_some() && asks.length() == 2,"only Home can continue")
+  }
+  t.dispose()
+}
+
+test "point_ask: locked source stays clear of the composer at both screen edges" {
+  for y in [2.0,308.0] {
+    let rect = point_ask_panel_rect((60.0,y,160.0,40.0),(0.0,0.0,548.0,360.0),comma_app::point_input_height())
+    let state = signals::signal(comma_app::PointAskUiState::{ ..comma_app::point_ask_closed_ui,
+      app_name: "Charts", summary: "Revenue", bx: 60.0, by: y, bw: 160.0, bh: 40.0, input_top: Some(rect.1) })
+    let noop = fn() { () }
+    let t = ui::Tester::tree(fn(root) { comma_app::point_ask_overlay_node(root,state,noop,noop,noop) },w=548.0,h=360.0)
+    t.run_for(80.0)
+    debug_assert(point_words(t,"Revenue"),"label remains visible")
+    for r in t.drawn_rects() {
+      debug_assert(r.1+r.3 <= rect.1 || r.1 >= rect.1+rect.3,"label collides with anchored input")
+    }
+  }
+}

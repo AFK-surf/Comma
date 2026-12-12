@@ -8,7 +8,7 @@ import "signals"
 
 ///|
 /// Light, dark, or as the system is (Settings › Appearance; Theme Studio's scheme).
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum Scheme {
   System
   Light
@@ -18,7 +18,7 @@ pub enum Scheme {
 ///|
 /// The theme picker's choice (commaCustomThemeStudio.tsx themePickerItems): Comma's default, light, signal light, dark,
 /// signal dark, or a custom sample from Theme Studio.
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum ThemeChoice {
   Default
   Light
@@ -31,7 +31,7 @@ pub enum ThemeChoice {
 ///|
 /// Theme Studio's sample: hue (degrees), chroma gain and sample lightness (comma_tokens::Theme's h, c, l), and the
 /// scheme it is drawn in.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct Studio {
   hue : Double
   chroma : Double
@@ -58,7 +58,7 @@ pub fn Studio::theme(self : Studio) -> comma_tokens::Theme {
 ///|
 /// Where sign-in is (LoginScreen.tsx StagedLoginScreen): typing the address, waiting on Google, the code sent to an
 /// address (its six characters so far), signed in.
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum LoginStage {
   Email
   GooglePending
@@ -70,7 +70,7 @@ pub enum LoginStage {
 /// A refusal sign-in shows: the address malformed (under the field), a server's words (under the stage, or under the
 /// code with a retry), Google's sign-in refused (under its button, which then says Retry Google sign-in), or a security
 /// check to pass first (CaptchaChallenge: a dialog over the stage).
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum LoginTrouble {
   NoTrouble
   BadEmail
@@ -85,10 +85,10 @@ pub enum LoginTrouble {
 /// in), signing out (`auth_signing_out`), a refused session being checked (`auth_checking_session`), the server not
 /// reached on a retryable probe (ConnectionRecovery: Cannot connect, Try again), or a problem the person retries
 /// (SessionRecoveryScreen: `auth_session_unconfirmed_title` over the problem's code, Try again).
-#derive(Eq, Debug)
+#derive(Eq)
 ///|
 /// Host OS permission status reported by the desktop host (P1-8: never fabricated on click).
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum PermStatus {
   PermUnknown
   PermDenied
@@ -96,7 +96,7 @@ pub enum PermStatus {
   PermUnreadable
 }
 
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct HostPermissions {
   pub available : Bool
   pub accessibility : PermStatus
@@ -121,7 +121,7 @@ pub let host_permissions_default : HostPermissions = HostPermissions::{
 
 ///|
 /// Local compute node state reported by the host (P1-10: entry hidden when `available == false`).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct LocalComputeState {
   pub available : Bool
   pub status : String
@@ -138,7 +138,7 @@ pub let local_compute_default : LocalComputeState = LocalComputeState::{
   busy: false,
 }
 
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum SessionGate {
   GateBooting
   GateOpen
@@ -150,7 +150,7 @@ pub enum SessionGate {
 
 ///|
 /// What the host does for the model (it does no IO itself).
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum Effect {
   // A code for the address: from the address step a new one (or the one under way for it), from the code step another.
   RequestCode(String)
@@ -293,7 +293,7 @@ pub let home_resolution_notice : String = "workspace-resolution"
 
 ///|
 /// Everything that changes the model.
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum AppAction {
   Navigate(Route)
   ReplaceRoute(Route)
@@ -600,7 +600,7 @@ pub enum AppAction {
 
 ///|
 /// Where the New task panel is: typing, the Task asked for, or refused (the words to show).
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum NewTaskStage {
   NewTaskEditing
   NewTaskStarting
@@ -610,7 +610,7 @@ pub enum NewTaskStage {
 ///|
 /// The New task panel while open: its first message so far, the key the Task is made once under (kept for a retry, so
 /// a Create sent again is the same Task), and its stage.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct NewTaskDraft {
   text : String
   key : String
@@ -3410,7 +3410,7 @@ pub let ROUTER_NOTICE : String = "router:home"
 ///|
 /// A Router message's notification as the host shows it (chat/index.ts `ChatNotice`): its tag (the message's own, so
 /// none replaces another), its title and words, what it opens (`router_notice_opens`).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct RouterNotice {
   pub tag : String
   pub title : String

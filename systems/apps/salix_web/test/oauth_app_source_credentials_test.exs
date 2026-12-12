@@ -58,18 +58,7 @@ defmodule Salix.Bindings.OAuthAppSourceCredentialsTest do
     :ok = SalixStore.S3.Fake.reset()
     start_supervised!(TokenEndpoint)
 
-    bandit =
-      start_supervised!(
-        {Bandit,
-         plug: TokenEndpoint,
-         scheme: :http,
-         ip: {127, 0, 0, 1},
-         port: 0,
-         startup_log: false,
-         thousand_island_options: [num_acceptors: 2]}
-      )
-
-    {:ok, {_ip, port}} = ThousandIsland.listener_info(bandit)
+    port = SalixIM.TestSupport.BanditServer.start_plug!(TokenEndpoint)
     token_url = "http://127.0.0.1:#{port}/token"
 
     SystemsRuntime.put_env(:salix_store, :oauth_endpoint_overrides, %{

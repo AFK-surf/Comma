@@ -121,7 +121,7 @@ let IM_CLAIM_RETRY_MS : FixedArray[Int64] = [
 
 let EMPTY_PAGE_FOLLOW_LIMIT : Int = 5
 
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum ImClaimCoreState {
   ImClaimLoading
   ImClaimInvalid
@@ -134,7 +134,7 @@ pub enum ImClaimCoreState {
   ImClaimFailed(comma_protocol::ImClaimPreview, Bool, String)
 }
 
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct SessionHistoryCoreView {
   pub group : String
   pub conversation : String
@@ -150,7 +150,7 @@ pub struct SessionHistoryCoreView {
   pub error : String
 }
 
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum PublicShareCoreState {
   PublicShareLoading
   PublicShareTask(String, Int64, Int, Array[comma_protocol::PublicShareMessage], Option[Int64], Bool, Array[comma_protocol::PublicShareArtifact], Bool)
@@ -170,7 +170,7 @@ pub enum MediaRead {
 
 ///|
 /// A file being saved where downloads go (`DownloadMedia`), by the asker's key.
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum MediaDownload {
   Downloading
   // where it went, its bytes
@@ -215,7 +215,7 @@ pub struct SkillsView {
 
 ///|
 /// A skill's file as its page asked for it.
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum SkillFileRead {
   SkillFileReading
   SkillFileReady(String)
@@ -225,7 +225,7 @@ pub enum SkillFileRead {
 ///|
 /// The skill page open (SkillDetailPage.tsx): its SKILL.md being read, failed or read (its words and its files, SKILL.md
 /// first however the server lists them), and the file shown (`path`) as it is read.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct SkillPageView {
   pub skill : String
   pub reading : Bool
@@ -245,7 +245,7 @@ pub let SKILL_FILE_CHARS_KEPT : Int = 2000000
 // (SkillDetailPage.tsx `entryFilePath`)
 let SKILL_ENTRY : String = "SKILL.md"
 
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum SendState {
   Sending
   Sent

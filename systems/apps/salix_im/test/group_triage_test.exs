@@ -481,6 +481,24 @@ defmodule SalixIM.GroupTriageTest do
         "get_chat" ->
           chat
 
+        "get_user" ->
+          case chat do
+            {:ok, %{"external" => false}} ->
+              {:ok,
+               %{
+                 "user" => %{
+                   "open_id" => params["user_id"],
+                   "status" => %{"is_activated" => true, "is_frozen" => false}
+                 }
+               }}
+
+            {:ok, %{"external" => true}} ->
+              {:error, :external}
+
+            other ->
+              other
+          end
+
         "list_chat_members" ->
           case chat do
             {:ok, %{"external" => false}} ->
@@ -656,8 +674,8 @@ defmodule SalixIM.GroupTriageTest do
 
       assert_received {:evaluated, _inside, _identity}
 
-      # Confirmed, in a chat whose members cannot be read: silenced before
-      # evaluation with zero evaluator calls and zero Router handoffs.
+      # Confirmed, when a sender is unreadable: silenced before evaluation with
+      # zero evaluator calls and zero Router handoffs.
       unknown = colleague_platform(at, {:error, :forbidden})
       deliver(@provider, connect, envelope("om_op", thread: "omt_op", at: at))
 
@@ -672,7 +690,7 @@ defmodule SalixIM.GroupTriageTest do
       refute_received {:router_handoff, _, _, _, _, _}
       refute_received {:evaluated, _, _}
 
-      # Confirmed, in a chat with outside members: silenced before evaluation.
+      # Confirmed, when a sender is external: silenced before evaluation.
       outside = colleague_platform(at, {:ok, %{"chat_id" => @chat, "external" => true}})
       deliver(@provider, connect, envelope("om_ext", thread: "omt_ext", at: at))
 
@@ -795,6 +813,15 @@ defmodule SalixIM.GroupTriageTest do
 
         "get_chat" ->
           {:ok, %{"chat_id" => @chat, "external" => false}}
+
+        "get_user" ->
+          {:ok,
+           %{
+             "user" => %{
+               "open_id" => params["user_id"],
+               "status" => %{"is_activated" => true, "is_frozen" => false}
+             }
+           }}
 
         "list_chat_members" ->
           {:ok, %{"items" => [%{"member_id" => "ou_alice"}]}}
@@ -1059,6 +1086,60 @@ defmodule SalixIM.GroupTriageTest do
     assert length(Platform.writes()) == writes
   end
 
+  test "a tick claims only the batches it starts at once; the rest stay unleased for another node",
+       %{connects: connects} do
+    connect = connects["lark"]
+    owner = SystemsRuntime.Proc.self()
+
+    for i <- 1..8 do
+      {:ok, _chat} =
+        Store.add_or_enable_chat(%{
+          tenant_id: connect["tenant_id"],
+          provider: "lark",
+          connect_id: connect["connect_id"],
+          group_id: connect["group_id"],
+          chat_id: "oc_due_#{i}",
+          chat_name: "群 #{i}"
+        })
+
+      assert {:ok, _ack} =
+               deliver("lark", connect, envelope("om_due_#{i}", chat: "oc_due_#{i}"))
+    end
+
+    # Each evaluation sees how many batches are leased while it runs.
+    decide(fn _request, _identity ->
+      leased =
+        Repo.query!(
+          "SELECT state, lease_holder, count(*) FROM lark_suite_triage_batches " <>
+            "GROUP BY state, lease_holder ORDER BY state, lease_holder"
+        ).rows
+
+      SystemsRuntime.Proc.send(owner, {:leased, leased})
+      {:ok, %{"kind" => "silence", "reason_code" => "already_handled"}}
+    end)
+
+    first = run(holder: "node-a")
+    assert length(first) == 4
+    assert Enum.all?(first, fn {_id, state} -> state == "applied" end)
+
+    # The first evaluation runs before any batch settles: node-a leased
+    # only the 4 batches it started, and the other 4 were not leased.
+    assert_received {:leased, [["claimed", "node-a", 4], ["collecting", nil, 4]]}
+
+    second = run(holder: "node-b")
+    assert length(second) == 4
+    assert Enum.all?(second, fn {_id, state} -> state == "applied" end)
+
+    ids = Enum.map(first ++ second, &elem(&1, 0))
+    assert length(Enum.uniq(ids)) == 8
+    assert run(holder: "node-c") == []
+
+    assert Enum.sort(Enum.map(batches(), fn [_provider, [id], state] -> {id, state} end)) ==
+             Enum.sort(for i <- 1..8, do: {"om_due_#{i}", "applied"})
+
+    assert Platform.writes() == []
+  end
+
   test "a person writing again while the model thinks makes the batch stale", %{
     connects: connects
   } do
@@ -1198,7 +1279,11 @@ defmodule SalixIM.GroupTriageTest do
         deliver(@provider, connect, envelope("om_" <> name, thread: "omt_" <> name, at: at))
       end
 
-      started = run(task_delegator: Delegator, provider_call: provider_call)
+      # Two ticks: each claims one batch per concurrency slot.
+      started =
+        run(task_delegator: Delegator, provider_call: provider_call) ++
+          run(task_delegator: Delegator, provider_call: provider_call)
+
       assert length(started) == 8 and Enum.all?(started, &match?({_, "applied"}, &1))
       # Starting an investigation writes nothing: no receipt, card or thread binding.
       refute_received {:wrote, _op, _params}
@@ -1215,12 +1300,16 @@ defmodule SalixIM.GroupTriageTest do
 
       # The chat could not be read when the Tasks were made, so they were made
       # for a chat with outside members: their drafts need no internal chat.
-      settled =
+      # Two ticks: each claims one batch per concurrency slot.
+      tick = fn ->
         run(
           provider_call: provider_call,
           investigation_external: true,
           now: DateTime.from_unix!(now + 60_000, :millisecond)
         )
+      end
+
+      settled = tick.() ++ tick.()
 
       assert Map.new(settled) == %{
                ids["omt_ok"] => "applied",
@@ -1296,7 +1385,12 @@ defmodule SalixIM.GroupTriageTest do
         deliver(@provider, connect, envelope("om_" <> name, thread: name, at: at))
       end
 
-      assert length(run(task_delegator: Delegator, provider_call: provider_call)) == 8
+      # Two ticks: each claims one batch per concurrency slot.
+      assert length(
+               run(task_delegator: Delegator, provider_call: provider_call) ++
+                 run(task_delegator: Delegator, provider_call: provider_call)
+             ) == 8
+
       ids = batch_ids()
 
       assert :ok =

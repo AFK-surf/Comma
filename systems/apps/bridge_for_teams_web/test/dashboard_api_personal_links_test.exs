@@ -120,24 +120,13 @@ defmodule BridgeForTeamsWeb.DashboardAPIPersonalLinksTest do
              })
              |> json_response(200)
 
-    assert {:ok, _link} =
+    org_id = org.id
+
+    assert {:ok, %{org_id: ^org_id, linked_at: %DateTime{}}} =
              PersonalBridge.complete_personal_link(%{
                comma_user_id: "cu_owner_private",
                grant: grant,
                code_verifier: verifier
              })
-
-    assert %{"data" => %{"personal_links" => [%{"linked" => true}]}} =
-             conn |> get("/dashboard/api/v1/personal-links") |> json_response(200)
-
-    assert %{"data" => %{"linked" => false}} =
-             conn
-             |> delete("/dashboard/api/v1/orgs/#{org.slug}/personal-link")
-             |> json_response(200)
-
-    assert %{"error" => %{"code" => "not_linked"}} =
-             conn
-             |> delete("/dashboard/api/v1/orgs/#{org.slug}/personal-link")
-             |> json_response(404)
   end
 end

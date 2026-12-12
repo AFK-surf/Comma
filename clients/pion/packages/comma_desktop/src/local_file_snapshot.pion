@@ -15,7 +15,7 @@ import "json"
 pub let LOCAL_FILE_SNAPSHOT_MAX_BYTES : Int64 = 536870912L
 pub let LOCAL_FILE_SNAPSHOT_MAX_REGISTER_ATTEMPTS : Int = 2
 
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct LocalFileSnapshotEntry {
   pub version : Int
   pub local_file_ref : String
@@ -30,12 +30,156 @@ pub struct LocalFileSnapshotEntry {
   pub created_at_ms : Int64
 }
 
+// Retention (snapshot-store.ts:28-34), each from the record's `created_at_ms`: a draft 24 h, a registered snapshot 8
+// days (its local ambiguity window), a bound one 8 days (the Electron app keeps 7: `lfs_ttl` says why); a revoked one
+// is never aged out. What the startup repair takes is at least an
+// hour old (`LOCAL_FILE_ORPHAN_GRACE_MS`). One pass looks at no more than 1000 names (`limit`), on from where the last
+// stopped; the cleanup runs at the store's opening and each hour after (electron-main.module.ts:233,1311,2112-2118).
+pub let LOCAL_FILE_DRAFT_TTL_MS : Int64 = 86400000L
+pub let LOCAL_FILE_BOUND_TTL_MS : Int64 = 604800000L
+pub let LOCAL_FILE_REGISTERED_TTL_MS : Int64 = 691200000L
+pub let LOCAL_FILE_ORPHAN_GRACE_MS : Int64 = 3600000L
+pub let LOCAL_FILE_CLEANUP_INTERVAL_MS : Int64 = 3600000L
+pub let LOCAL_FILE_CLEANUP_LIMIT : Int = 1000
+// (a startup repair pass over a directory that met something it could not settle: that directory alone is passed over
+// again this long after, snapshot-store.ts `LOCAL_FILE_STARTUP_CLEANUP_RETRY_MS`)
+pub let LOCAL_FILE_STARTUP_RETRY_MS : Int64 = 60000L
+// (a record's file: more than 0 bytes and no more than 16 KiB, snapshot-store.ts:930)
+pub let LOCAL_FILE_RECORD_MAX_BYTES : Int = 16384
+// (JavaScript's `Number.MAX_SAFE_INTEGER`: the record's whole numbers as the Electron app takes them)
+let LFS_SAFE_INT_MAX : Int64 = 9007199254740991L
+
+///|
+/// What a record's file says, read strictly (`read_record_strict`): a record exactly of its file (with that file's
+/// identity, `ls_fs_kind`), something there that is not one, nothing there at all, or what could not be told. Every
+/// path that rewrites or removes a record reads it this way; `read_entry` is for what only shows one.
+pub enum LfsRead {
+  Valid(LocalFileSnapshotEntry, String)
+  Invalid
+  Missing
+  Unknown
+}
+
+///|
+/// Status of a managed snapshot subdirectory (`entries`, `objects`, `tmp`) verified by path identity (`dir:<vol>:<id>`):
+/// `Managed(id)` is a real directory matching any expected pass identity, `Missing` is absent, `NotDir` is a link,
+/// junction, file, or swapped directory identity, and `Unknown` could not be inspected.
+enum LfsDir {
+  Managed(String)
+  Missing
+  NotDir
+  Unknown
+}
+
 pub struct LocalFileSnapshotStore {
   pub root : String
+  // (each cleanup's pass over its directory: what is left of the names it read at the pass's start)
+  retention_scan : LfsScan
+  objects_scan : LfsScan
+  tmp_scan : LfsScan
+  entry_tmp_scan : LfsScan
+}
+
+// (one pass over a directory: its names, read whole once at the pass's start (`ls_fs_list_dir_whole`), and how many
+// have been handed out; a batch takes the next ones, never more than its budget; the pass ends when none are left, and
+// the next reads the directory again. A directory that does not read starts no pass: nothing is handed out, and it is
+// read again the next time)
+struct LfsScan {
+  mut names : Array[String]
+  mut next : Int
+  mut open : Bool
+  mut dir_id : String
+  // (the startup repair's: a pass ended with nothing left to retry, so the directory is not looked at again)
+  mut finished : Bool
+  mut failed_in_pass : Bool
+  // (a pass that met something it could not settle: when the directory is passed over again, 0 at once)
+  mut retry_at : Int64
+}
+
+fn LfsScan::new() -> LfsScan {
+  LfsScan::{ names: [], next: 0, open: false, dir_id: "", finished: false, failed_in_pass: false, retry_at: 0L }
+}
+
+fn LocalFileSnapshotStore::managed_dir(self : LocalFileSnapshotStore, sub : String, expected_id~ : String = "") -> LfsDir {
+  let root_k = ls_fs_kind_id(self.root)
+  if root_k == "none" {
+    return LfsDir::Missing
+  }
+  if root_k == "unknown" {
+    return LfsDir::Unknown
+  }
+  if !root_k.starts_with("dir:") {
+    return LfsDir::NotDir
+  }
+  let sub_k = ls_fs_kind_id(self.root + "/" + sub)
+  if sub_k == "none" {
+    return LfsDir::Missing
+  }
+  if sub_k == "unknown" {
+    return LfsDir::Unknown
+  }
+  if !sub_k.starts_with("dir:") {
+    return LfsDir::NotDir
+  }
+  let full_id = root_k + "/" + sub_k
+  if expected_id != "" && full_id != expected_id {
+    return LfsDir::NotDir
+  }
+  LfsDir::Managed(full_id)
+}
+
+// (the next names of `sub`'s pass, at most `limit`, and whether the pass ended with them; None when `sub` did not
+// read or what it is could not be told. Re-verifies `managed_dir` on EVERY batch, including cached subsequent batches:
+// if the directory was swapped to a symlink or another directory mid-pass, the cached pass closes without touching it)
+fn LfsScan::take(self : LfsScan, store : LocalFileSnapshotStore, sub : String, limit : Int) -> Option[(Array[String], Bool)] {
+  if limit <= 0 {
+    return Some(([], false))
+  }
+  let dir = store.root + "/" + sub
+  if !self.open {
+    let dir_id = match store.managed_dir(sub) {
+      LfsDir::Managed(id) => id
+      LfsDir::Unknown => return None
+      LfsDir::Missing | LfsDir::NotDir => return Some(([], true))
+    }
+    match ls_fs_list_dir_whole(dir) {
+      Some(ns) => {
+        self.names = ns
+        self.next = 0
+        self.open = true
+        self.dir_id = dir_id
+      }
+      None => return None
+    }
+  } else {
+    match store.managed_dir(sub, expected_id=self.dir_id) {
+      LfsDir::Managed(_) => ()
+      LfsDir::Unknown => return None
+      LfsDir::Missing | LfsDir::NotDir => {
+        self.names = []
+        self.next = 0
+        self.open = false
+        self.dir_id = ""
+        return Some(([], true))
+      }
+    }
+  }
+  let out : Array[String] = []
+  while out.length() < limit && self.next < self.names.length() {
+    out.push(self.names[self.next])
+    self.next = self.next + 1
+  }
+  let ended = self.next >= self.names.length()
+  if ended {
+    self.names = []
+    self.next = 0
+    self.open = false
+  }
+  Some((out, ended))
 }
 
 pub fn LocalFileSnapshotStore::new(data_dir : String) -> LocalFileSnapshotStore {
-  LocalFileSnapshotStore::{ root: data_dir + "/local-file-index" }
+  LocalFileSnapshotStore::{ root: data_dir + "/local-file-index", retention_scan: LfsScan::new(), objects_scan: LfsScan::new(), tmp_scan: LfsScan::new(), entry_tmp_scan: LfsScan::new() }
 }
 
 fn LocalFileSnapshotStore::ensure_dirs(self : LocalFileSnapshotStore) -> Bool {
@@ -197,7 +341,8 @@ pub fn LocalFileSnapshotStore::snapshot_file(
 }
 
 ///|
-/// Reads a V2 snapshot entry by its `lfi1_...` ref (`entries/<43-char-object-id>.json`).
+/// Reads a V2 snapshot entry by its `lfi1_...` ref (`entries/<43-char-object-id>.json`), leniently: for what only
+/// shows one. Nothing that rewrites or removes a record reads it this way (`read_record_strict`).
 pub fn LocalFileSnapshotStore::read_entry(self : LocalFileSnapshotStore, ref_id : String) -> Option[LocalFileSnapshotEntry] {
   if !comma_protocol::is_valid_local_file_ref(ref_id) {
     return None
@@ -211,22 +356,148 @@ pub fn LocalFileSnapshotStore::read_entry(self : LocalFileSnapshotStore, ref_id 
 }
 
 ///|
-/// Transitions a snapshot entry's state (`"draft" -> "registered" -> "bound"` or `"revoked"`).
+/// Reads the record of `ref_id` as every path that rewrites or removes one does (snapshot-store.ts `#readRecord`): its
+/// file a plain file (a link, a junction or a directory there: Invalid; nothing: Missing), 1..16 KiB as read, the same
+/// file after the read as before it, and exactly a record of that file (`lfs_valid_record`). A read that fails, or a
+/// file that changed under it: Unknown.
+pub fn LocalFileSnapshotStore::read_record_strict(self : LocalFileSnapshotStore, ref_id : String) -> LfsRead {
+  if !comma_protocol::is_valid_local_file_ref(ref_id) || !lfs_object_name(ref_id.slice(5, ref_id.length()).to_string()) {
+    return LfsRead::Invalid
+  }
+  self.read_strict_at(ref_id.slice(5, ref_id.length()).to_string())
+}
+
+fn LocalFileSnapshotStore::read_strict_at(self : LocalFileSnapshotStore, object_id : String) -> LfsRead {
+  let ent_dir_id = match self.managed_dir("entries") {
+    LfsDir::Managed(id) => id
+    LfsDir::Missing => return LfsRead::Missing
+    LfsDir::NotDir => return LfsRead::Invalid
+    LfsDir::Unknown => return LfsRead::Unknown
+  }
+  let p = self.root + "/entries/" + object_id + ".json"
+  let kind = ls_fs_kind(p)
+  if kind == "none" {
+    return LfsRead::Missing
+  }
+  if kind == "unknown" {
+    return LfsRead::Unknown
+  }
+  if !kind.starts_with("file:") {
+    return LfsRead::Invalid
+  }
+  // (its size first, so a file far past the bound is never read whole; the bound holds on the bytes read too)
+  let size = ls_fs_size(p)
+  if size < 0L {
+    return LfsRead::Unknown
+  }
+  if size == 0L || size > LOCAL_FILE_RECORD_MAX_BYTES.to_int64() {
+    return LfsRead::Invalid
+  }
+  let bytes = match ls_fs_read_bytes(p) {
+    Some(b) => b
+    None => return LfsRead::Unknown
+  }
+  match self.managed_dir("entries", expected_id=ent_dir_id) {
+    LfsDir::Managed(_) => ()
+    _ => return LfsRead::Unknown
+  }
+  if ls_fs_kind(p) != kind {
+    return LfsRead::Unknown
+  }
+  if bytes.length() == 0 || bytes.length() > LOCAL_FILE_RECORD_MAX_BYTES {
+    return LfsRead::Invalid
+  }
+  match lfs_valid_record(bytes.to_string(), object_id) {
+    Some(e) => LfsRead::Valid(e, kind)
+    None => LfsRead::Invalid
+  }
+}
+
+///|
+/// Transitions a snapshot's state as the Electron app's store allows (snapshot-store.ts:300-376), on its record read
+/// strictly (`read_record_strict`: anything but a valid record is an error, and nothing is written): to `"registered"`
+/// only from a draft whose object is a plain file of the record's size (its eight-day window from `now_ms`; already
+/// registered or bound: nothing); to `"bound"` only from registered (its retention from `now_ms`, never later than a
+/// day after it was registered; already bound: nothing); to `"revoked"` from any state (what tests make; the app never
+/// revokes one, as the Electron app never does). Anything else, or a write that fails: an error, the record as it was.
 pub fn LocalFileSnapshotStore::mark_state(
   self : LocalFileSnapshotStore,
   ref_id : String,
   new_state : String,
+  now_ms~ : Int64 = 0L,
 ) -> Result[LocalFileSnapshotEntry, String] {
-  let cur = match self.read_entry(ref_id) {
-    Some(e) => e
-    None => return Err("entry_not_found")
+  let cur = match self.read_record_strict(ref_id) {
+    LfsRead::Valid(e, _) => e
+    LfsRead::Missing => return Err("entry_missing")
+    LfsRead::Invalid => return Err("entry_invalid")
+    LfsRead::Unknown => return Err("entry_unknown")
   }
-  let next = LocalFileSnapshotEntry::{ ..cur, state: new_state }
+  let created_at_ms = match (new_state, cur.state) {
+    ("registered", "draft") => {
+      // T1 handle check (`snapshot-store.ts:317-340`): verify `objects/` is still a managed directory,
+      // then open the object without following symlinks and fstat its open handle for regular file + exact size.
+      match self.managed_dir("objects") {
+        LfsDir::Managed(_) => ()
+        _ => return Err("object_unavailable")
+      }
+      let obj = self.root + "/objects/" + cur.object_id
+      let (okind, osize) = ls_fs_open_check(obj)
+      if okind != 1 || osize != cur.size {
+        return Err("object_unavailable")
+      }
+      now_ms
+    }
+    ("registered", "registered") | ("registered", "bound") | ("bound", "bound") => return Ok(cur)
+    ("bound", "registered") => if cur.created_at_ms + LOCAL_FILE_DRAFT_TTL_MS < now_ms { cur.created_at_ms + LOCAL_FILE_DRAFT_TTL_MS } else { now_ms }
+    ("revoked", _) => cur.created_at_ms
+    _ => return Err("entry_state_" + cur.state)
+  }
+  match self.managed_dir("entries") {
+    LfsDir::Managed(_) => ()
+    _ => return Err("entry_dir_invalid")
+  }
+  let next = LocalFileSnapshotEntry::{ ..cur, state: new_state, created_at_ms }
   let entry_path = self.root + "/entries/" + cur.object_id + ".json"
   if !fs_write_atomic(entry_path, encode_snapshot_entry(next), mode_0600=true) {
     return Err("entry_write_failed")
   }
   Ok(next)
+}
+
+///|
+/// A draft whose registration is known never to have gone out, released (snapshot-store.ts `releaseDraft`): only a
+/// valid draft's record, then its object (`remove_snapshot`); anything else, or what could not be told, as it is: a
+/// draft left is aged out after its day.
+pub fn LocalFileSnapshotStore::release_draft(self : LocalFileSnapshotStore, ref_id : String) -> Bool {
+  match self.read_record_strict(ref_id) {
+    LfsRead::Valid(e, _) if e.state == "draft" => self.remove_snapshot(e.object_id)
+    _ => false
+  }
+}
+
+// (a record removed, then its object: true once the record is known gone. The object goes only once the record is,
+// and only a plain file: one not there is done with, a directory, link or junction is left, and one that could not be
+// told or did not go is an orphan, which the startup repair takes, this launch's if its pass over the objects has not
+// finished, else the next launch's)
+fn LocalFileSnapshotStore::remove_snapshot(self : LocalFileSnapshotStore, object_id : String) -> Bool {
+  match self.managed_dir("entries") {
+    LfsDir::Managed(_) => ()
+    _ => return false
+  }
+  let path = self.root + "/entries/" + object_id + ".json"
+  if !ls_fs_remove(path) || ls_fs_kind(path) != "none" {
+    return false
+  }
+  match self.managed_dir("objects") {
+    LfsDir::Managed(_) => {
+      let obj = self.root + "/objects/" + object_id
+      if ls_fs_kind(obj).starts_with("file:") {
+        let _ = ls_fs_remove(obj)
+      }
+    }
+    _ => ()
+  }
+  true
 }
 
 ///|
@@ -241,50 +512,353 @@ pub fn LocalFileSnapshotEntry::to_block(self : LocalFileSnapshotEntry) -> comma_
   }
 }
 
+// (a strict managed name: 43 base64url characters, then what `rest` allows)
+fn lfs_managed(name : String, rest : (String) -> Bool) -> Bool {
+  if name.length() < 43 {
+    return false
+  }
+  for i in 0..<43 {
+    let c = name.code_unit_at(i)
+    let ok = (c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A) || c == 0x2D || c == 0x5F
+    if !ok {
+      return false
+    }
+  }
+  rest(name.slice(43, name.length()).to_string())
+}
+
+fn lfs_digits(s : String, signed~ : Bool = false) -> Bool {
+  let start = if signed && s.starts_with("-") { 1 } else { 0 }
+  if s.length() <= start {
+    return false
+  }
+  for i in start..<s.length() {
+    let c = s.code_unit_at(i)
+    if c < 0x30 || c > 0x39 {
+      return false
+    }
+  }
+  true
+}
+
+// (an object's name: the 43 characters alone)
+fn lfs_object_name(n : String) -> Bool {
+  lfs_managed(n, fn(r : String) { r == "" })
+}
+
+// (an entry record's name: `<43>.json`)
+fn lfs_entry_name(n : String) -> Bool {
+  lfs_managed(n, fn(r : String) { r == ".json" })
+}
+
+// (canonical signed 64-bit decimal integer: no leading zeros, no `-0`, exact [-9223372036854775808, 9223372036854775807])
+fn lfs_int64_canonical(s : String) -> Bool {
+  if s == "0" {
+    return true
+  }
+  let neg = s.starts_with("-")
+  let body = if neg { s.slice(1, s.length()).to_string() } else { s }
+  if body.length() == 0 || body.length() > 19 || body.code_unit_at(0) == 0x30 {
+    return false
+  }
+  if !lfs_digits(body) {
+    return false
+  }
+  if body.length() < 19 {
+    return true
+  }
+  let limit = if neg { "9223372036854775808" } else { "9223372036854775807" }
+  body <= limit
+}
+
+// (an object staged by `snapshot_file`: `tmp/<43>.<canonical signed Int64>`)
+fn lfs_object_tmp_name(n : String) -> Bool {
+  lfs_managed(n, fn(r : String) { r.starts_with(".") && lfs_int64_canonical(r.slice(1, r.length()).to_string()) })
+}
+
+// (an entry record staged by `fs_write_atomic` beside it: `entries/<43>.json.tmp.<pid>.<seq>`, browser_import_native.c
+// `comma_fs_write_atomic`)
+fn lfs_entry_tmp_name(n : String) -> Bool {
+  lfs_managed(n, fn(r : String) {
+    if !r.starts_with(".json.tmp.") {
+      return false
+    }
+    let parts = r.slice(10, r.length()).to_string().split(".")
+    parts.length() == 2 && lfs_digits(parts[0].to_string()) && lfs_digits(parts[1].to_string())
+  })
+}
+
+// (the UTF-8 length of `s`)
+fn lfs_bytes(s : String) -> Int {
+  s.to_bytes().length()
+}
+
+// (a field that JSON holds as a safe whole number, however written (`1000`, `1000.0`, `1e3`), as the Electron app's
+// `Number.isSafeInteger` takes it; a fraction, anything past 2^53 - 1 either way, or not a number: None)
+fn lfs_int(v : json::Json, key : String) -> Option[Int64] {
+  match v.get(key) {
+    Some(json::Json::Int(n)) => if n >= -LFS_SAFE_INT_MAX && n <= LFS_SAFE_INT_MAX { Some(n) } else { None }
+    Some(json::Json::Float(f)) => {
+      let max = LFS_SAFE_INT_MAX.to_double()
+      if !(f >= -max && f <= max) {
+        return None
+      }
+      let n = f.to_int64()
+      if n.to_double() == f { Some(n) } else { None }
+    }
+    _ => None
+  }
+}
+
 ///|
-/// Prunes expired draft/revoked entries older than `max_age_ms` and removes unreferenced object blobs.
-pub fn LocalFileSnapshotStore::prune(self : LocalFileSnapshotStore, max_age_ms : Int64, now_ms : Int64) -> Int {
-  let entries_dir = self.root + "/entries"
-  let objects_dir = self.root + "/objects"
-  if !ls_fs_exists(entries_dir) {
+/// A record exactly as the Electron app's `validRecord` takes one (snapshot-store.ts:1262-1300) and named as the file
+/// it is in: V2's ten keys and no other, its ref `lfi1_<object_id>` with `object_id` the file's name, a positive
+/// creation time no later than 2^53 - 1, a display name and a media type of 1..255 bytes (the name without NUL, CR, LF, `/` or `\`), a whole
+/// size 0..512 MiB, a lower-case SHA-256, an owner of 1..160 bytes without NUL, CR or LF, and a known state. Anything
+/// else: None, and the cleanup leaves the record and its object as they are.
+pub fn lfs_valid_record(text : String, object_id : String) -> Option[LocalFileSnapshotEntry] {
+  let v = match json::parse(text) {
+    Ok(v) => v
+    Err(_) => return None
+  }
+  let keys = match v {
+    json::Json::Object(m) => m.keys()
+    _ => return None
+  }
+  let want = ["version", "local_file_ref", "object_id", "display_name", "media_type", "size", "sha256", "state", "created_at_ms", "owner_user_id"]
+  let mut n = 0
+  for k in keys {
+    if !want.contains(k) {
+      return None
+    }
+    n = n + 1
+  }
+  if n != want.length() {
+    return None
+  }
+  let version = lfs_int(v, "version").unwrap_or(-1L)
+  let created = lfs_int(v, "created_at_ms").unwrap_or(-1L)
+  let size = lfs_int(v, "size").unwrap_or(-1L)
+  let ref_id = v.get_str("local_file_ref").unwrap_or("")
+  let obj = v.get_str("object_id").unwrap_or("")
+  let name = v.get_str("display_name").unwrap_or("")
+  let media = v.get_str("media_type").unwrap_or("")
+  let sha = v.get_str("sha256").unwrap_or("")
+  let owner = v.get_str("owner_user_id").unwrap_or("")
+  let state = v.get_str("state").unwrap_or("")
+  if version != comma_protocol::LOCAL_FILE_INDEX_VERSION.to_int64() || created <= 0L || created > LFS_SAFE_INT_MAX || size < 0L || size > LOCAL_FILE_SNAPSHOT_MAX_BYTES {
+    return None
+  }
+  if obj != object_id || ref_id != "lfi1_" + object_id || !comma_protocol::is_valid_local_file_ref(ref_id) {
+    return None
+  }
+  if lfs_bytes(name) < 1 || lfs_bytes(name) > 255 || name.contains("\u{0}") || name.contains("\r") || name.contains("\n") || name.contains("/") || name.contains("\\") {
+    return None
+  }
+  if lfs_bytes(media) < 1 || lfs_bytes(media) > 255 {
+    return None
+  }
+  if sha.length() != 64 {
+    return None
+  }
+  for i in 0..<64 {
+    let c = sha.code_unit_at(i)
+    if !((c >= 0x30 && c <= 0x39) || (c >= 0x61 && c <= 0x66)) {
+      return None
+    }
+  }
+  if lfs_bytes(owner) < 1 || lfs_bytes(owner) > 160 || owner.contains("\u{0}") || owner.contains("\r") || owner.contains("\n") {
+    return None
+  }
+  if !["bound", "draft", "registered", "revoked"].contains(state) {
+    return None
+  }
+  Some(LocalFileSnapshotEntry::{ version: version.to_int(), local_file_ref: ref_id, object_id: obj, display_name: name, media_type: media, size, sha256: sha, owner_user_id: owner, state, created_at_ms: created })
+}
+
+// (how long a state is kept from its `created_at_ms`: a draft its day, a registered snapshot its eight, a bound one
+// eight too. Why not seven, as the Electron app keeps a bound one: earlier builds of this app wrote a snapshot bound
+// as it was sent, before its message committed, keeping its draft's time; such a record was in truth only registered,
+// and nothing in it tells it from one bound at a commit since. So every bound record has the one rule, eight days from
+// its `created_at_ms`: one bound at a commit has that reset to `min(now, registered + 24 h)` (`mark_state`), so it is
+// kept at most a day longer than the Electron app keeps it, never shorter. A revoked record, or a state not known:
+// never aged out.
+// A snapshot whose binding never happened (its commit not told to the worker, or the write failing: the Electron app
+// too lets a failed `markBound` go) stays registered: eight days from its registering, no earlier than the Electron
+// app's bound record goes at the latest (`min(commit, registered + 24 h)` + 7 days). A missed binding loses nothing,
+// so nothing retries it)
+fn lfs_ttl(state : String) -> Int64 {
+  match state {
+    "draft" => LOCAL_FILE_DRAFT_TTL_MS
+    "registered" => LOCAL_FILE_REGISTERED_TTL_MS
+    "bound" => LOCAL_FILE_REGISTERED_TTL_MS
+    _ => -1L
+  }
+}
+
+///|
+/// One bounded pass of retention cleanup (`cleanupExpiredSnapshots`): the next `limit` names of the entries' pass; a
+/// record goes only when it is valid as read strictly (`read_record_strict`), named as its file, and past its state's
+/// time, read again just before and the same; the record is removed first, and its object only once the record is gone
+/// (`remove_snapshot`); any step that does not go as said leaves what is left for a later pass (the object of a record
+/// that went is then an orphan, which the startup repair takes). Every write to the store is on the station's worker, this pass's thread. Returns how many
+/// records went.
+pub fn LocalFileSnapshotStore::cleanup_expired(self : LocalFileSnapshotStore, now_ms : Int64, limit~ : Int = LOCAL_FILE_CLEANUP_LIMIT) -> Int {
+  let lim = if limit > 10000 { 10000 } else { limit }
+  if lim <= 0 {
     return 0
   }
+  let names = match self.retention_scan.take(self, "entries", lim) {
+    Some((ns, _)) => ns
+    None => return 0
+  }
   let mut removed = 0
-  let live_objects : Map[String, Bool] = Map::new()
-  for f in ls_fs_list_dir(entries_dir) {
-    if !f.ends_with(".json") {
+  for name in names {
+    if !lfs_entry_name(name) {
       continue
     }
-    let full = entries_dir + "/" + f
-    match ls_fs_read_text(full) {
-      Some(text) =>
-        match decode_snapshot_entry(text) {
-          Some(e) => {
-            let expired = (e.state == "draft" || e.state == "revoked") && now_ms - e.created_at_ms > max_age_ms
-            if expired {
-              if ls_fs_remove(full) {
-                removed = removed + 1
-              }
-            } else {
-              live_objects.set(e.object_id, true)
-            }
-          }
-          None =>
-            if ls_fs_remove(full) {
-              removed = removed + 1
-            }
-        }
-      None => ()
+    let object_id = name.slice(0, 43).to_string()
+    // (only a valid record: one not valid, not there, or not readable now is left, its object with it)
+    let (e, kind) = match self.read_strict_at(object_id) {
+      LfsRead::Valid(e, k) => (e, k)
+      _ => continue
     }
-  }
-  if ls_fs_exists(objects_dir) {
-    for o in ls_fs_list_dir(objects_dir) {
-      if !live_objects.contains(o) {
-        if ls_fs_remove(objects_dir + "/" + o) {
-          removed = removed + 1
-        }
-      }
+    // (past its time, compared so nothing overflows: a time in the future is never past)
+    let ttl = lfs_ttl(e.state)
+    if ttl < 0L || now_ms < e.created_at_ms || now_ms - e.created_at_ms < ttl {
+      continue
+    }
+    match self.read_strict_at(object_id) {
+      LfsRead::Valid(again, k) if again == e && k == kind => ()
+      _ => continue
+    }
+    if self.remove_snapshot(object_id) {
+      removed = removed + 1
     }
   }
   removed
+}
+
+// (what the startup repair makes of one candidate at `path`: 1 it goes, 0 it is kept (not a plain file, not there, or
+// newer than the grace), -1 it could not be told (what it is, or its modification time): the directory's pass is
+// retried)
+fn lfs_old_file(path : String, cutoff : Int64, mtime_ms : (String) -> Int64) -> Int {
+  let kind = ls_fs_kind(path)
+  if kind == "unknown" {
+    return -1
+  }
+  if !kind.starts_with("file:") {
+    return 0
+  }
+  let t = mtime_ms(path)
+  if t <= 0L {
+    -1
+  } else if t <= cutoff {
+    1
+  } else {
+    0
+  }
+}
+
+///|
+/// One bounded pass of startup repair (`cleanupStartupArtifacts`): files a crash left before a record committed, each a
+/// plain file at least an hour old by its modification time (`mtime_ms`): objects whose record is known not to be there
+/// (its path seen as nothing at all, under an entries directory that is one), and the staged copies of objects and
+/// records, by their strict names. Nothing else is inferred or removed. Each directory goes on from where its last
+/// batch stopped, the next batch at the next call; one whose pass met what could not be told (the directory, a file, its
+/// record's path or its modification time) or a file that did not go is passed over again from its start, that
+/// directory alone, a minute after the pass ended (`LOCAL_FILE_STARTUP_RETRY_MS`); one whose pass ended clean is not
+/// looked at again. Returns how many went and whether all three have finished.
+pub fn LocalFileSnapshotStore::cleanup_startup(self : LocalFileSnapshotStore, now_ms : Int64, mtime_ms : (String) -> Int64, limit~ : Int = LOCAL_FILE_CLEANUP_LIMIT) -> (Int, Bool) {
+  let lim = if limit > 10000 { 10000 } else { limit }
+  if lim <= 0 {
+    return (0, false)
+  }
+  let cutoff = now_ms - LOCAL_FILE_ORPHAN_GRACE_MS
+  let mut removed = 0
+  let pass = fn(scan : LfsScan, sub : String, judge : (String) -> Int) {
+    if scan.finished {
+      return
+    }
+    if now_ms < scan.retry_at {
+      return
+    }
+    let dir = self.root + "/" + sub
+    match scan.take(self, sub, lim) {
+      Some((names, ended)) => {
+        let pass_dir_id = scan.dir_id
+        for n in names {
+          match self.managed_dir(sub, expected_id=pass_dir_id) {
+            LfsDir::Managed(_) => ()
+            LfsDir::Unknown => {
+              scan.failed_in_pass = true
+              continue
+            }
+            LfsDir::Missing | LfsDir::NotDir => {
+              scan.names = []
+              scan.next = 0
+              scan.open = false
+              scan.dir_id = ""
+              break
+            }
+          }
+          match judge(n) {
+            1 =>
+              match self.managed_dir(sub, expected_id=pass_dir_id) {
+                LfsDir::Managed(_) =>
+                  if ls_fs_remove(dir + "/" + n) {
+                    removed = removed + 1
+                  } else {
+                    scan.failed_in_pass = true
+                  }
+                LfsDir::Unknown => scan.failed_in_pass = true
+                LfsDir::Missing | LfsDir::NotDir => {
+                  scan.names = []
+                  scan.next = 0
+                  scan.open = false
+                  scan.dir_id = ""
+                  break
+                }
+              }
+            0 => ()
+            _ => scan.failed_in_pass = true
+          }
+        }
+        if ended {
+          scan.dir_id = ""
+          if scan.failed_in_pass {
+            scan.failed_in_pass = false
+            scan.retry_at = now_ms + LOCAL_FILE_STARTUP_RETRY_MS
+          } else {
+            scan.finished = true
+          }
+        }
+      }
+      None => scan.retry_at = now_ms + LOCAL_FILE_STARTUP_RETRY_MS
+    }
+  }
+  let entries_dir = self.root + "/entries"
+  let objects_dir = self.root + "/objects"
+  let tmp_dir = self.root + "/tmp"
+  // (an object goes only when its record is known not to be there: under an entries directory that is one, or is
+  // not there at all; one that is something else keeps every object)
+  pass(self.objects_scan, "objects", fn(n : String) {
+    if !lfs_object_name(n) {
+      return 0
+    }
+    match self.managed_dir("entries") {
+      LfsDir::Managed(_) | LfsDir::Missing => ()
+      LfsDir::Unknown => return -1
+      LfsDir::NotDir => return 0
+    }
+    match ls_fs_kind(entries_dir + "/" + n + ".json") {
+      "none" => lfs_old_file(objects_dir + "/" + n, cutoff, mtime_ms)
+      "unknown" => -1
+      _ => 0
+    }
+  })
+  pass(self.tmp_scan, "tmp", fn(n : String) { if lfs_object_tmp_name(n) { lfs_old_file(tmp_dir + "/" + n, cutoff, mtime_ms) } else { 0 } })
+  pass(self.entry_tmp_scan, "entries", fn(n : String) { if lfs_entry_tmp_name(n) { lfs_old_file(entries_dir + "/" + n, cutoff, mtime_ms) } else { 0 } })
+  let finished = self.objects_scan.finished && self.tmp_scan.finished && self.entry_tmp_scan.finished
+  (removed, finished)
 }

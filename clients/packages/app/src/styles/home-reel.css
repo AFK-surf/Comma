@@ -62,7 +62,7 @@
 /* One row: the card in the middle, a side card a gap away on each side. A
    step moves a card by one place (homeDeckMotion.ts reads the same gap). */
 .comma-ig-reel-stage {
-  --reel-card-w: clamp(360px, 36vw, 560px);
+  --reel-card-w: min(35rem, 100vw - 2 * var(--reel-gap));
   --reel-card-h: min(80dvh, 880px);
   --reel-gap: 64px;
   --reel-peer-scale: 0.9;
@@ -228,6 +228,21 @@
   gap: var(--spacing-2xl);
 }
 
+/* Keep the choices in place when the next reply has a different length.
+   The editor scrolls within the space below the choices. */
+.comma-ig-reel-card .comma-fp-brief-action:has(.comma-fp-brief-options) {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: auto 7rem;
+}
+
+.comma-ig-reel-card
+  .comma-fp-brief-action:has(.comma-fp-brief-options)
+  .comma-fp-editable {
+  min-height: 0;
+  flex: 1;
+}
+
 /* Comma's reading leads the page in the text's own colour; the source's
    words under it are the evidence, a step quieter. */
 .comma-ig-reel-card .comma-fp-brief-context {
@@ -344,6 +359,37 @@
   display: none;
 }
 
+/* Reserve space for the input even when a channel has a long name. */
+.comma-ig-reel-card
+  .comma-fp-card-footer:has(.comma-fp-card-ask)
+  .comma-fp-card-primary-group {
+  max-width: 48%;
+}
+
+@container comma-fp-deck (width < 31rem) {
+  .comma-ig-reel-card .comma-fp-card-footer:has(.comma-fp-card-ask) {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+  }
+
+  .comma-ig-reel-card
+    .comma-fp-card-footer
+    .comma-fp-card-secondary-actions[data-foldable] {
+    display: contents;
+  }
+
+  .comma-ig-reel-card .comma-fp-card-ask {
+    grid-column: 1 / -1;
+    grid-row: 1;
+  }
+
+  .comma-ig-reel-card
+    .comma-fp-card-footer:has(.comma-fp-card-ask)
+    .comma-fp-card-primary-group {
+    max-width: 100%;
+  }
+}
+
 /* A line at the card's foot to tell Comma something about it, as a story's
    reply field: it takes the room the quieter buttons leave. */
 .comma-fp-card-secondary-actions:has(.comma-fp-card-ask) {
@@ -432,10 +478,20 @@
   background: none;
   color: rgb(255 255 255 / 0.9);
   cursor: pointer;
+  outline: none;
 }
 
-.comma-ig-reel-close:hover {
+.comma-ig-reel-close[data-hovered] {
   background: rgb(255 255 255 / 0.1);
+}
+
+/* The keyboard ring on the scrim: the hover wash and a thin white edge (no
+   system accent outline). */
+.comma-ig-reel-close[data-focus-visible],
+.comma-ig-reel-tools .comma-fp-refresh-btn[data-focus-visible] {
+  background: rgb(255 255 255 / 0.1);
+  box-shadow: 0 0 0 1.5px rgb(255 255 255 / 0.5);
+  color: rgb(255 255 255 / 0.9);
 }
 
 .comma-ig-reel-close svg {
@@ -465,9 +521,17 @@
   background: none;
   color: rgb(255 255 255 / 0.9);
   cursor: pointer;
+  outline: none;
 }
 
-.comma-ig-reel-tools .comma-fp-refresh-btn:hover {
+/* home-desk.css's light-surface focus look stays off the scrim. */
+.comma-ig-reel-tools .comma-fp-refresh-btn:focus-visible:not([data-focus-visible]) {
+  background: none;
+  box-shadow: none;
+  color: rgb(255 255 255 / 0.9);
+}
+
+.comma-ig-reel-tools .comma-fp-refresh-btn[data-hovered]:not([data-disabled]) {
   background: rgb(255 255 255 / 0.1);
 }
 

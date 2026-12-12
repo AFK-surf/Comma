@@ -287,7 +287,11 @@ defmodule SalixMeet.CalendarAutojoinWorkerSafetyTest do
     configure_calendar([{group, [worker_event]}], block_upcoming: true)
 
     _worker = start_worker!([group], max_concurrency: 1)
-    assert_receive {:calendar_upcoming_started, group_task, "group-stale"}
+
+    group_task =
+      SystemsRuntime.Proc.receive do
+        {:calendar_upcoming_started, group_task, "group-stale"} -> group_task
+      end
 
     assert {:ok, competing_snapshot} =
              CalendarProjection.load(group, max_events: 1, lease_epoch: 999, now: @now + 1)
@@ -368,7 +372,11 @@ defmodule SalixMeet.CalendarAutojoinWorkerSafetyTest do
     configure_calendar([{group, [event("worker", @now + 30_000)]}], block_upcoming: true)
 
     worker = start_worker!([group], max_concurrency: 1)
-    assert_receive {:calendar_upcoming_started, group_task, "group-lease-loss"}
+
+    group_task =
+      SystemsRuntime.Proc.receive do
+        {:calendar_upcoming_started, group_task, "group-lease-loss"} -> group_task
+      end
 
     stolen_lease = %{
       holder: "other-worker",
@@ -459,10 +467,25 @@ defmodule SalixMeet.CalendarAutojoinWorkerSafetyTest do
   end
 
   defp eventually(fun, retries \\ 1500) do
+    do_eventually(fun, max(retries, 0) * 20, 4, 1)
+  end
+
+  defp do_eventually(fun, remaining_ms, yields_left, delay_ms) do
     cond do
-      fun.() -> true
-      retries == 0 -> false
-      true -> SystemsRuntime.Proc.sleep(20) && eventually(fun, retries - 1)
+      fun.() ->
+        true
+
+      yields_left > 0 ->
+        :erlang.yield()
+        do_eventually(fun, remaining_ms, yields_left - 1, delay_ms)
+
+      remaining_ms <= 0 ->
+        false
+
+      true ->
+        step_ms = min(delay_ms, remaining_ms)
+        SystemsRuntime.Proc.sleep(step_ms)
+        do_eventually(fun, remaining_ms - step_ms, 0, min(delay_ms * 2, 20))
     end
   end
 

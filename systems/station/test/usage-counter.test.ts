@@ -5,7 +5,6 @@ import assert from "node:assert/strict";
 import { appendFileSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { monitorEventLoopDelay } from "node:perf_hooks";
 import { DatabaseSync } from "node:sqlite";
 import { after, test } from "node:test";
 import { zstdCompressSync, zstdDecompressSync } from "node:zlib";
@@ -326,27 +325,9 @@ test("on a real station's copy, the calls counted are the Rust's", { skip: !exis
   store.db.exec("DELETE FROM usage; DELETE FROM usage_files");
   const counter = new UsageCounter({ store, config: () => ({ dataDir: dir, profiles: [] }) });
 
-  // How long the main thread is held while it reads: a 1 ms timer's lateness, and the event loop's delay.
-  const delay = monitorEventLoopDelay({ resolution: 1 });
-  delay.enable();
-  let worst = 0;
-  let previous = performance.now();
-  const probe = setInterval(() => {
-    const now = performance.now();
-    worst = Math.max(worst, now - previous);
-    previous = now;
-  }, 1);
-  const began = performance.now();
   const added = await counter.read();
-  const took = performance.now() - began;
-  clearInterval(probe);
-  delay.disable();
-  const again = performance.now();
   const more = await counter.read();
-  const tookAgain = performance.now() - again;
-  t.diagnostic(`first read: ${added} calls in ${Math.round(took)} ms; longest gap between 1 ms ticks ${worst.toFixed(1)} ms; ` +
-    `loop delay p50 ${(delay.percentile(50) / 1e6).toFixed(1)} ms, p99 ${(delay.percentile(99) / 1e6).toFixed(1)} ms, max ${(delay.max / 1e6).toFixed(1)} ms`);
-  t.diagnostic(`second read: ${more} new calls in ${Math.round(tookAgain)} ms`);
+  t.diagnostic(`first read: ${added} calls; second read: ${more} new calls`);
 
   const rust = new DatabaseSync(join(WORK, "station.db"), { readOnly: true });
   const theirs = rust.prepare(DAYS).all() as DayTotal[];

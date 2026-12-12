@@ -11,7 +11,7 @@ import "view"
 
 ///|
 /// A checkbox's or a toggle's size ("sm" | "md").
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum ControlSize {
   ControlSm
   ControlMd

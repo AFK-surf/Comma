@@ -23,7 +23,6 @@ defmodule CommaWeb.ClientSurface do
     "/v1/comma/auth/apple",
     "/v1/comma/auth/apple/link/verify",
     "/v1/comma/auth/watch/exchange",
-    "/v1/comma/auth/raycast/exchange",
     "/v1/comma/auth/email/login",
     "/v1/comma/auth/email/verify",
     "/v1/comma/auth/registration/complete",
@@ -158,6 +157,7 @@ defmodule CommaWeb.ClientSurface do
   def admin_product_path?(path) when is_binary(path) do
     path in [
       "/v1/comma/admin/audit-events",
+      "/v1/comma/admin/desktop-flags",
       "/v1/comma/admin/lookup",
       "/v1/comma/admin/stats/users"
     ] or

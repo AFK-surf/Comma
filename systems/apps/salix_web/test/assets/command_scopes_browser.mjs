@@ -14,8 +14,9 @@ const screenshot = async (name) => {
   if (shots) await page.screenshot({ path: `${shots}/${name}.png` });
 };
 const connected = () => page.waitForSelector('.phx-connected');
-const settled = () => page.waitForFunction(() => document.querySelector('#app-command-editor').dataset.busy === 'false');
-const dialogOpen = () => page.waitForFunction(() => document.querySelector('#command-dialog').open);
+const settled = () => page.locator('#app-command-editor[data-busy="false"]').waitFor({ state: 'attached' });
+const dialogOpen = () => page.locator('#command-dialog[open]').waitFor();
+const dialogClosed = () => page.locator('#command-dialog:not([open])').waitFor({ state: 'attached' });
 const mockFailure = async mode => {
   const url = new URL(process.env.COMMAND_BROWSER_SLACK);
   assert.equal(url.hostname, '127.0.0.1');
@@ -40,7 +41,7 @@ try {
   await command.waitFor();
   await command.fill('/mydraft');
   await page.locator('input[name=sample]').fill('Check this PR');
-  await page.waitForFunction(() => document.querySelector('#command-request-preview').textContent.includes('Check this PR'));
+  await page.locator('#command-request-preview').filter({ hasText: 'Check this PR' }).waitFor();
   assert.equal(await page.evaluate(()=>document.activeElement.name), 'sample');
   await screenshot('03-command-editor');
   assert.equal(await page.locator('#slack-command-list').count(), 0);
@@ -57,14 +58,14 @@ try {
   await settled();
   assert.equal(await command.inputValue(), '/mydraft');
   await page.locator('#slack-command-form button[type=submit]').click();
-  await page.waitForFunction(()=>!document.querySelector('#command-dialog').open);
+  await dialogClosed();
   await page.locator('#command-sync-status').filter({hasText:'Latest App configuration synchronized to Slack'}).waitFor();
   await screenshot('04-publish-success');
   await page.locator('[phx-click=edit]').click();
   await page.locator('input[type=checkbox][name="entry[enabled]"]').uncheck();
   await mockFailure('rate_limit');
   await page.locator('#slack-command-form button[type=submit]').click();
-  await page.waitForFunction(()=>!document.querySelector('#command-dialog').open);
+  await dialogClosed();
   await page.locator('#command-sync-status').filter({hasText:'Slack rejected this update attempt'}).waitFor();
   assert.equal(await page.getByText('Slack may already have received the update.', {exact:true}).count(), 0);
   await screenshot('05a-publish-rejected');

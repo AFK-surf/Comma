@@ -64,16 +64,6 @@ import { TaskPanelApp } from "../task-panel";
 import { createProductInboxProjectionHarness } from "./productInboxProjectionHarness";
 import { stubProperty } from "@comma/test-utils/stub-property";
 
-vi.mock("tweakpane", () => ({
-  Pane: class PaneMock {
-    addBinding = vi.fn();
-    addBlade = vi.fn();
-    addButton = vi.fn(() => ({ on: vi.fn() }));
-    addFolder = vi.fn(() => this);
-    dispose = vi.fn();
-  },
-}));
-
 const legacySessionTokenStorageKey = "comma.sessionToken";
 const legacyUserAdminStorageKey = "comma.userAdmin";
 const legacyUserEmailStorageKey = "comma.userEmail";

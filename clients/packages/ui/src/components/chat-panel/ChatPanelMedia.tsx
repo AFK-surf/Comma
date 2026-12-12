@@ -9,6 +9,7 @@ import {
   useState,
 } from "react";
 import { createPortal } from "react-dom";
+import { readBrowserMediaBlob } from "@comma/core/browser-media";
 import { useCommaMessages } from "@comma/i18n/react";
 import { uiClock, type CancelUiTimer } from "../../clock";
 import { isReducedMotionEnabled, spacing } from "../../tokens";
@@ -164,10 +165,9 @@ const copyImageSource = async (src: string) => {
     throw new Error("Image clipboard writes are unavailable.");
   }
 
-  const response = await fetch(src);
-  if (!response.ok) throw new Error("The generated image could not be read.");
-
-  const blob = await response.blob();
+  const blob = await readBrowserMediaBlob(src, {
+    errorMessage: "The generated image could not be read.",
+  });
   if (!blob.type.startsWith("image/")) {
     throw new Error("The generated asset is not an image.");
   }

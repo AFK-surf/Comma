@@ -285,3 +285,154 @@ test "quick chat: on macOS the card's target is where it sends, the main window 
   debug_assert(shows_personal && sent.length() == 1 && sent[0] == "ws-personal", "shows Personal=\{shows_personal}, sends \{sent.length()}")
   t.dispose()
 }
+
+fn qcw_tail_field_case(tail : Bool, ime : Bool) -> Unit {
+  let m = qcw_test_model()
+  qcw_act(m, comma_app_state::QuickChatAct::Open)
+  let t = qcw_tester(m)
+  t.run_for(300.0)
+  let sid = signals::untracked(fn() { m.quick_chat.state.get().session_id })
+  qcw_act(m, comma_app_state::QuickChatAct::TranscriptUpdated(sid, "Ship"))
+  t.run_for(100.0)
+  qcw_act(m, comma_app_state::QuickChatAct::ToggleMic)
+  qcw_act(m, comma_app_state::QuickChatAct::SetEditFinishing(sid, true))
+  t.run_for(50.0)
+  t.type_text(" now")
+  t.key(ui::key_code_left, mods=ui::mod_shift_key)
+  if ime { t.compose("ni") }
+  t.run_for(50.0)
+  if tail {
+    qcw_act(m, comma_app_state::QuickChatAct::EditTailUpdated(sid, "Ship", "Ship it"))
+    t.run_for(50.0)
+  }
+  if ime { t.type_text("你") } else { t.type_text("X") }
+  t.run_for(50.0)
+  let got = signals::untracked(fn() { m.quick_chat.state.get().text })
+  let expected = (if tail { "Ship it" } else { "Ship" }) + " no" + (if ime { "你" } else { "X" })
+  t.dispose()
+  debug_assert(got == expected, "expected=" + expected + " actual=" + got)
+}
+
+test "quick chat words: edit-finishing tail preserves selection and defers during IME composition" {
+  qcw_tail_field_case(false, false)
+  qcw_tail_field_case(true, false)
+  qcw_tail_field_case(false, true)
+  qcw_tail_field_case(true, true)
+}
+
+test "quick chat words: editing field is centred with halo, and hit rects match words + buttons only" {
+  set_locale(comma_i18n::Locale::En)
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, platform=comma_app_state::Platform::Windows, tasks=[])
+  m.login.set(comma_app_state::LoginStage::SignedIn)
+  qcw_act(m, comma_app_state::QuickChatAct::Open)
+  let sid = signals::untracked(fn() { m.quick_chat.state.get().session_id })
+  qcw_act(m, comma_app_state::QuickChatAct::SetMicStatus(sid, comma_app_state::QuickChatMicStatus::QcMicLive))
+
+  let rect_log : Array[Array[(Double, Double, Double, Double)]] = []
+  let w = 480.0
+  let h = QC_WORDS_ABOVE + QC_WORDS_TALLEST + QC_WORDS_BELOW
+  let t = ui::Tester::tree(
+    fn(root : view::View) {
+      quick_chat_panel_node(
+        root,
+        m,
+        auto_focus=true,
+        on_hit_rects=fn(rs : Array[(Double, Double, Double, Double)]) { rect_log.push(rs) },
+      )
+    },
+    w~,
+    h~,
+    theme=comma_ui::ui_theme,
+    platform=3,
+  )
+  t.frame(ms=16.0)
+
+  // 1. Listening with empty text (hint only): hit rects contain ONLY the 2 circular buttons (no text rect, no gap, no corners)
+  let hit_in = fn(rs : Array[(Double, Double, Double, Double)], x : Double, y : Double) -> Bool {
+    for r in rs {
+      if x >= r.0 && y >= r.1 && x < r.0 + r.2 && y < r.1 + r.3 {
+        return true
+      }
+    }
+    false
+  }
+  debug_assert(rect_log.length() >= 1, "initial layout published hit rects")
+  let r_empty = rect_log[rect_log.length() - 1]
+  debug_assert(r_empty.length() > 0, "empty listening exposes circular button hit rects")
+  // Centres hit, gap and transparent corners pass through
+  debug_assert(hit_in(r_empty, 218.0, 216.0) && hit_in(r_empty, 262.0, 216.0), "both button centres hit")
+  debug_assert(!hit_in(r_empty, 240.0, 216.0), "12 DIP gap between buttons passes through")
+  debug_assert(!hit_in(r_empty, 203.0, 201.0) && !hit_in(r_empty, 247.0, 201.0), "transparent button corners pass through")
+  debug_assert(!hit_in(r_empty, w / 2.0, QC_WORDS_ABOVE + QC_WORDS_TALLEST - QC_WORDS_BOX / 2.0), "hint area passes through")
+  // Clicking blank space / hint during empty dictation keeps listening
+  t.tap(w / 2.0, QC_WORDS_ABOVE + QC_WORDS_TALLEST - QC_WORDS_BOX / 2.0)
+  t.frame(ms=16.0)
+  debug_assert(signals::untracked(fn() { m.quick_chat.state.get().phase }) == comma_app_state::QuickChatOverlayPhase::QcListening, "clicking blank/hint during empty dictation keeps listening")
+
+  // 2. Listening with short text: hit rects = 1 words band + circular button rows; clicking blank space above words keeps listening
+  qcw_act(m, comma_app_state::QuickChatAct::TranscriptUpdated(sid, "Hello"))
+  t.run_for(120.0)
+  debug_assert(signals::untracked(fn() { m.quick_chat.state.get().phase }) == comma_app_state::QuickChatOverlayPhase::QcListening, "TranscriptUpdated keeps QcListening")
+  let r_words = rect_log[rect_log.length() - 1]
+  debug_assert(r_words.length() > r_empty.length(), "listening with words adds words band to button rows")
+  debug_assert(r_words[0].0 == QC_WORDS_PAD && r_words[0].2 == w - 2.0 * QC_WORDS_PAD, "words rect excludes side margins")
+  debug_assert(r_words[0].3 < QC_WORDS_BOX, "1-line listening words rect is tighter than full box, got h=\{r_words[0].3}")
+  // Click blank space in left margin and above the 1-line words -> must stay QcListening
+  t.tap(4.0, h / 2.0)
+  t.frame(ms=16.0)
+  debug_assert(signals::untracked(fn() { m.quick_chat.state.get().phase }) == comma_app_state::QuickChatOverlayPhase::QcListening, "clicking side margin keeps listening")
+  t.tap(w / 2.0, QC_WORDS_ABOVE + 4.0)
+  t.frame(ms=16.0)
+  debug_assert(signals::untracked(fn() { m.quick_chat.state.get().phase }) == comma_app_state::QuickChatOverlayPhase::QcListening, "clicking blank space above 1-line words keeps listening")
+
+  // 3. Transition to QcEditing: full text box [QC_WORDS_PAD, box_top, text_w, QC_WORDS_TALLEST] + circular button rows,
+  //    centred glyphs and halo emitted on the edit field
+  qcw_act(m, comma_app_state::QuickChatAct::ToggleMic)
+  t.frame(ms=16.0)
+  debug_assert(signals::untracked(fn() { m.quick_chat.state.get().phase }) == comma_app_state::QuickChatOverlayPhase::QcEditing, "entered QcEditing")
+  let r_edit = rect_log[rect_log.length() - 1]
+  debug_assert(r_edit[0].0 == QC_WORDS_PAD && (r_edit[0].1 - QC_WORDS_ABOVE).abs() < 0.5 && r_edit[0].2 == w - 2.0 * QC_WORDS_PAD && r_edit[0].3 == QC_WORDS_TALLEST, "editing text rect covers full text area only")
+
+  // Verify edit field text is horizontally centred (caret/IME near w/2, not left-aligned near QC_WORDS_PAD) and emits halo
+  let (halos_blurred, halos_put) = t.halos_made()
+  debug_assert(halos_blurred >= 1 && halos_put >= 1, "editing field must emit words_halo: blurred=\{halos_blurred}, put=\{halos_put}")
+  let (ime_on, _, _, _) = t.ime()
+  let (ime_x, _, _, _) = t.ime_rect()
+  debug_assert(ime_on && ime_x > w / 2.0 - 10.0 && ime_x < w / 2.0 + 80.0, "centred edit field caret/IME must be near horizontal centre (w/2=\{w / 2.0}), got ime_x=\{ime_x}")
+
+  // 4. Leaving clears hit rects to [] (caller converts to pass-through)
+  qcw_act(m, comma_app_state::QuickChatAct::Close)
+  t.frame(ms=16.0)
+  let r_leave = rect_log[rect_log.length() - 1]
+  debug_assert(r_leave.length() == 0, "leaving must publish empty hit rects for pass-through, got \{r_leave.length()}")
+
+  // 5. Initial reveal (stage_w == 0 or revealing=true) returns []
+  let r_unlaid = quick_chat_words_hit_rects(0.0, 0.0, comma_app_state::QuickChatOverlayPhase::QcListening, "Hello", 31.0, 0.0)
+  debug_assert(r_unlaid.length() == 0, "unlaid-out reveal returns empty hit rects")
+  let r_rev = quick_chat_words_hit_rects(w, h, comma_app_state::QuickChatOverlayPhase::QcListening, "Hello", 31.0, 0.0, revealing=true)
+  debug_assert(r_rev.length() == 0, "revealing=true returns empty hit rects even when laid out")
+
+  // 6. Exhaustive native integer-cursor disk oracle across ALL device points at 1x, 1.5x, and 3x DPI
+  for sc in [1.0, 1.5, 3.0] {
+    let rs = quick_chat_words_hit_rects(480.0, 240.0, comma_app_state::QuickChatOverlayPhase::QcListening, "", 0.0, 0.0, scale=sc)
+    let mut mismatches = 0
+    let r_dev = (16.0 * sc).to_int()
+    for cx in [218.0, 262.0] {
+      for dy in (-r_dev)..<(r_dev + 1) {
+        for dx in (-r_dev)..<(r_dev + 1) {
+          let x = (cx * sc + dx.to_double()) / sc
+          let y = (216.0 * sc + dy.to_double()) / sc
+          let got = hit_in(rs, x, y)
+          let want = dx * dx + dy * dy <= r_dev * r_dev
+          if got != want {
+            mismatches = mismatches + 1
+          }
+        }
+      }
+    }
+    debug_assert(mismatches == 0, "native integer-cursor disk mismatches at scale=\{sc}: \{mismatches}")
+    debug_assert(!hit_in(rs, 240.0, 216.0), "button gap passes through at scale=\{sc}")
+  }
+
+  t.dispose()
+}

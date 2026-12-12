@@ -1,0 +1,223 @@
+// Point-to-Ask uses two independent borderless windows. All coordinates are screen points.
+import "comma_tokens"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+#derive(Eq)
+pub struct PointAskUiState {
+  pub app_icon : Option[(String,Bytes)]; pub app_name : String; pub summary : String; pub ox : Double; pub oy : Double
+  pub bx : Double; pub by : Double; pub bw : Double; pub bh : Double
+  pub protected_target : Bool; pub window_only : Bool; pub input_top : Option[Double]
+  pub question : String; pub awaiting : Bool; pub failed : Bool; pub answer : String
+  pub notice : Option[Bool] // Mixed batch (true) or missing attribution (false).
+}
+
+pub let point_ask_closed_ui : PointAskUiState = PointAskUiState::{
+  app_icon: None, app_name: "", summary: "", ox: 0.0, oy: 0.0, bx: 0.0, by: 0.0, bw: 0.0, bh: 0.0,
+  protected_target: false, window_only: false, input_top: None, question: "", awaiting: false, failed: false, answer: "", notice: None,
+}
+
+fn point_row(v : view::View) -> Unit {
+  let _ = v.row(.Is(true)).lines_up(.Is(Some(.Middle))).gap(.Is(comma_tokens::space_md))
+}
+
+fn point_logo(v : view::View, state : signals::Signal[PointAskUiState], side : Double) -> Unit {
+  v.switch_by(fn() { let s = state.get(); (s.app_name,s.app_icon) },fn(slot,app) {
+    let name = if app.0 == "飞书" { "Feishu" } else if app.0 == "微信" { "WeChat" } else { app.0 }
+    if comma_ui::brand_logo_node(slot,name,side).is_none() {
+      match app.1 {
+        Some((key,png)) => { ui::add_image(key,png); let _ = mac_glyph(slot,mac_icon_image+key,side); return }
+        None => ()
+      }
+      let fallback = match name {
+        "Safari" => "brandMarks.safari"
+        "Google Chrome" => "brandMarks.chrome"
+        "Figma" => "brandMarks.figma"
+        "Numbers" => "TableIcon"
+        _ => mac_fallback_icon(ascii_lower(name))
+      }
+      let _ = comma_ui::icon_node(slot,ic(fallback),side,fn() { comma_ui::colors().text_secondary })
+    }
+  })
+}
+
+fn point_label(v : view::View, state : signals::Signal[PointAskUiState]) -> Unit {
+  point_row(v); let _ = v.shrink(.Is(1.0)).min_width(.Is(Some(0.0)))
+  let _ = v.show(fn() { state.get().protected_target },fn(slot) {
+    let _ = comma_ui::icon_node(slot,ic("LockIcon"),comma_ui::tw(3.5),fn() { comma_ui::colors().text_secondary })
+  })
+  let _ = v.show(fn() { !state.get().protected_target },fn(slot) { point_logo(slot,state,comma_tokens::space_xl) })
+  let _ = v.box(fn(t) {
+    let _ = t.max_width(.Is(Some(comma_tokens::space_10xl))).ellipsis_past(.Is(true))
+      .words(.By(fn() { state.get().app_name }), look=comma_ui::words_in(comma_tokens::type_mini), one_line=true)
+      .ink(.By(fn() { comma_ui::colors().text_secondary }))
+  })
+  let _ = v.box(fn(t) {
+    let _ = t.shrink(.Is(1.0)).min_width(.Is(Some(0.0))).ellipsis_past(.Is(true))
+      .words(.By(fn() { let s = state.get(); if s.protected_target { en_zh("Protected content","受保护内容") } else { s.summary } }),
+        look=comma_ui::words_in(comma_tokens::type_mini, weight=comma_tokens::weight_semibold), one_line=true)
+      .ink(.By(fn() { if state.get().protected_target { comma_ui::colors().text_secondary } else { comma_ui::colors().text_primary } }))
+  })
+}
+
+fn point_clip(x : Double, gap : Double, limit : Double) -> Double {
+  if x < gap { gap } else if x > limit { limit } else { x }
+}
+
+pub fn point_ask_overlay_node(root : view::View, state : signals::Signal[PointAskUiState],
+  on_hover : () -> Unit, on_pick : () -> Unit, on_cancel : () -> Unit) -> Unit {
+  let _ = root.fill().presses(.Is(true)).on_press(on_pick).on_pointer_moved(on_hover)
+    .on_menu(fn(_) { on_cancel() }).on_key_first(fn(ev) { if ev.code == ui::key_escape { on_cancel(); true } else { false } })
+  let _ = root.show(fn() { state.get().bw > 0.0 }, fn(host) {
+    let stroke = fn() { if state.get().protected_target { comma_ui::colors().text_tertiary } else { comma_ui::colors().fg_brand_primary } }
+    let _ = host.box(fn(box) {
+      let _ = box.over_at(.By(fn() { let s = state.get(); (Some(s.bx-s.ox),Some(s.by-s.oy),None,None) }))
+        .width(.By(fn() { Some(state.get().bw) })).height(.By(fn() { Some(state.get().bh) }))
+      comma_ui::face(box, fn() { comma_tokens::radius_md }, fn() { comma_ui::alpha(stroke(),if state.get().protected_target { 0.05 } else { 0.06 }) }, edge=fn() { (comma_tokens::icon_stroke_width,stroke()) })
+    })
+    let _ = host.box(fn(pill) {
+      let gap = comma_tokens::space_md; let pad = comma_tokens::space_lg; let py = comma_tokens::space_sm
+      let room = fn() { root.laid_size_told().unwrap_or((comma_ui::tw(110.0),comma_ui::tw(80.0))) }
+      let _ = pill.padding(.Is((pad,py,pad,py))).max_width(.By(fn() { Some(point_clip(room().0-2.0*gap,0.0,comma_ui::tw(80.0))) }))
+        .over_at(.By(fn() {
+          let s = state.get(); let (w,h) = room(); let (pw,ph) = pill.laid_size_told().unwrap_or((0.0,0.0))
+          let top = s.by-s.oy; let preferred = if top >= ph+gap*2.0 { top-ph-gap } else if top+s.bh+ph+gap*2.0 <= h { top+s.bh+gap } else { top+gap }
+          let y = match s.input_top {
+            Some(t) if preferred+ph+gap > t && preferred < t+point_input_height()+gap =>
+              if t < top && t >= ph+2.0*gap { t-ph-gap } else { t+point_input_height()+gap }
+            _ => preferred
+          }
+          (Some(point_clip(s.bx-s.ox,gap,w-pw-gap)),Some(point_clip(y,gap,h-ph-gap)),None,None)
+        }))
+      comma_ui::face(pill, fn() { comma_tokens::radius_full }, fn() { comma_ui::colors().main_panel_bg }, edge=fn() { (comma_tokens::border_width_default,comma_ui::colors().border_secondary) },
+        shadow=fn() { comma_ui::elevation(comma_tokens::shadow_md,comma_tokens::shadow_dark_md) })
+      point_label(pill,state)
+    })
+  })
+}
+
+// Keep the FloatingRouter shadow outside the measured, anchored content rect.
+pub let point_shadow_insets : (Double,Double,Double) = (comma_tokens::space_7xl,comma_tokens::space_4xl,comma_tokens::space_9xl)
+
+pub fn point_input_height() -> Double {
+  comma_tokens::space_6xl
+}
+
+pub fn point_ask_panel_node(root : view::View, state : signals::Signal[PointAskUiState],
+  on_submit : (String) -> Unit, on_open_main : () -> Unit, on_close : () -> Unit,
+  fitted~ : (Double) -> Unit = fn(_) { () }, auto_focus~ : Bool = true) -> Unit {
+  let (side,top,bottom) = point_shadow_insets
+  let pad = comma_tokens::space_xl; let gap = comma_tokens::space_lg
+  let _ = root.fill().padding(.Is((side,top,side,bottom))).on_key_first(fn(ev) {
+    if ev.code == ui::key_escape { on_close(); true } else { false }
+  })
+  root.switch_by(fn() {
+    let s = state.get()
+    s.question == "" && s.answer == "" && !s.awaiting && !s.failed && s.notice.is_none()
+  },fn(card,first) {
+    let _ = card.shrink(.Is(0.0))
+    comma_ui::face(card, fn() { if first { comma_tokens::radius_full } else { comma_tokens::radius_2xl } }, fn() { comma_ui::colors().main_panel_bg },
+      edge=fn() { (comma_tokens::border_width_default,comma_ui::colors().border_primary) },
+      shadow=fn() { comma_ui::elevation(comma_tokens::shadow_2xl,comma_tokens::shadow_dark_3xl) })
+    card.reacts(fn() { card.laid_size_told() },fn(size) { match size { Some((_,h)) => fitted(h); None => () } })
+    if first { point_composer(card,state,on_submit,auto_focus,true); return }
+    let _ = card.box(fn(header) {
+      point_row(header)
+      let _ = header.height(.Is(Some(router_header_height))).padding(.Is((pad,0.0,pad,0.0)))
+      let _ = header.box(fn(label) { let _ = label.grow(.Is(1.0)); point_label(label,state) })
+      let _ = comma_ui::icon_button_node(header,ic("XIcon"),fn() { msg("common_close") },on_close,size=.Xs)
+        .width(.Is(Some(router_header_button))).height(.Is(Some(router_header_button)))
+      let _ = header.box(fn(rule) {
+        let _ = rule.over(.Is(true),edges=(Some(0.0),None,Some(0.0),Some(0.0))).height(.Is(Some(comma_tokens::border_width_default)))
+          .ground(.By(fn() { comma_ui::colors().border_secondary })).points(.Is(false))
+      })
+    })
+    let body = card.box(fn(v) { let _ = v.padding(.Is((pad,gap,pad,gap))).gap(.Is(gap)) })
+    let _ = body.show(fn() { state.get().question != "" && !state.get().failed }, fn(q) {
+      let _ = q.box(fn(row) {
+        let _ = row.row(.Is(true)).lies_along(.Is(.End))
+        let _ = row.box(fn(t) {
+          let px = comma_ui::tw(3.5); let py = comma_tokens::space_md
+          let _ = t.shrink(.Is(1.0)).min_width(.Is(Some(0.0))).padding(.Is((px,py,px,py)))
+            .radius(.Is(comma_tokens::radius_2xl)).ground(.By(fn() { comma_ui::colors().markdown_bg_message }))
+            .words(.By(fn() { state.get().question }),look=comma_ui::words_in(comma_tokens::type_small),one_line=true)
+            .ellipsis_past(.Is(true)).ink(.By(fn() { comma_ui::colors().text_primary }))
+        })
+      })
+    })
+    let _ = body.show(fn() { state.get().awaiting && state.get().answer == "" },fn(loading) {
+      let _ = loading.box(fn(line) {
+        point_row(line)
+        comma_ui::task_status_spin(comma_ui::icon_node(line,ic("LoaderIcon"),comma_ui::tw(4.0),fn() { comma_ui::colors().text_tertiary }))
+        let _ = line.box(fn(t) { let _ = t.words(.By(fn() { en_zh("Thinking…","正在思考…") }),look=comma_ui::words_in(comma_tokens::type_small)).ink(.By(fn() { comma_ui::colors().text_secondary })) })
+      })
+    })
+    let _ = body.show(fn() { state.get().answer != "" },fn(body) {
+      let look = comma_ui::words_in(comma_tokens::type_small,wrap=true)
+      let _ = body.box(fn(port) {
+        let _ = port.height(.By(fn() {
+          let w = card.laid_size_told().unwrap_or((comma_ui::tw(105.0),0.0)).0-2.0*pad
+          Some(point_clip(ui::host_words_measure(state.get().answer,look,w,1.0).1,look.line,comma_ui::tw(60.0)))
+        })).scrolls(view::Scroll::new(),fn(inner) {
+          let _ = inner.box(fn(t) { let _ = t.words(.By(fn() { state.get().answer }),look~).ink(.By(fn() { comma_ui::colors().text_primary })) })
+        },bar=comma_ui::scroll_bar(),slop=ui::touch_slop())
+      })
+    })
+    let _ = body.show(fn() { state.get().notice.is_some() },fn(notice) {
+      let _ = notice.padding(.Is((gap,gap,gap,gap))).gap(.Is(comma_tokens::space_md))
+        .radius(.Is(comma_tokens::radius_lg)).ground(.By(fn() { comma_ui::colors().bg_tertiary }))
+      let _ = notice.box(fn(t) {
+        let _ = t.words(.By(fn() { if state.get().notice.unwrap_or(false) {
+          en_zh("This answer includes other messages. Open Home to read it.","回答合并了其他消息，请到主对话查看。")
+        } else { en_zh("Open Home to check which question this answers.","无法确认回复对应的问题，请到主对话查看。") } }),
+          look=comma_ui::words_in(comma_tokens::type_small,wrap=true)).ink(.By(fn() { comma_ui::colors().text_secondary }))
+      })
+      let _ = notice.box(fn(action) {
+        point_row(action)
+        let _ = comma_ui::button_node(action,fn() { en_zh("Open in main window","在主窗口打开") },on_open_main,size=.Sm,hierarchy=.LinkColor)
+      })
+    })
+    let _ = body.show(fn() { state.get().failed },fn(err) {
+      let _ = err.padding(.Is((gap,gap,gap,gap))).radius(.Is(comma_tokens::radius_lg)).ground(.By(fn() { comma_ui::colors().bg_tertiary }))
+      let _ = err.box(fn(t) { let _ = t.words(.By(fn() { en_zh("Send failed. Try again.","发送失败，请重试。") }),look=comma_ui::words_in(comma_tokens::type_small)).ink(.By(fn() { comma_ui::colors().text_error_primary })) })
+    })
+    let _ = body.show(fn() { state.get().notice.is_none() },fn(slot) {
+      point_composer(slot,state,on_submit,auto_focus,false)
+    })
+  })
+}
+
+fn point_composer(slot : view::View, state : signals::Signal[PointAskUiState], on_submit : (String) -> Unit, auto_focus : Bool, first : Bool) -> Unit {
+  let field = ui::Field::new()
+  let waiting = fn() { state.get().awaiting }
+  let disabled = fn() { waiting() || field.text().trim() == "" }
+  let send = fn() { if !disabled() && state.untracked().notice.is_none() { on_submit(field.text().trim()) } }
+  slot.reacts(fn() { (waiting(),state.get().failed) },fn(status) {
+    if status.0 { field.set("") } else if status.1 { field.set(state.untracked().question) }
+  })
+  let _ = slot.box(fn(bar) {
+    point_row(bar)
+    if first {
+      let _ = bar.height(.Is(Some(point_input_height()))).padding(.Is((comma_tokens::space_xl,0.0,comma_tokens::space_md,0.0)))
+      point_logo(bar,state,comma_tokens::space_2xl)
+    } else {
+      composer_face(bar,fn() { false })
+      let _ = bar.height(.Is(Some(comma_ui::tw(9.5)))).padding(.Is((comma_tokens::space_lg,0.0,comma_tokens::space_xs,0.0)))
+    }
+    let _ = bar.box(fn(inner) {
+      let _ = inner.grow(.Is(1.0)).shrink(.Is(1.0)).min_width(.Is(Some(0.0)))
+      let input = ui::field(inner,field,placeholder=en_zh("Ask about this…","针对此处提问…"),label=en_zh("Question","问题"),
+        min_lines=1,max_lines=1,max_length=4096,enter_sends=true,submitted=fn(_) { send() },
+        size_by=fn() { comma_tokens::type_small.size },line=comma_tokens::type_small.line,
+        colors_by=fn() { let c = comma_ui::colors(); (c.text_primary,c.text_placeholder,c.fg_brand_primary) })
+      let _ = input.presses(.By(fn() { !waiting() })).points(.By(waiting)).focusable(.By(fn() { !waiting() }),keys=0)
+      comma_ui::field_edit_menu_on(input,field,disabled=waiting)
+      if auto_focus {
+        input.reacts(fn() { input.laid_size_told().is_some() && !waiting() },fn(ready) { if ready { field.focus() } })
+      }
+    })
+    composer_send(bar,fn() { en_zh("Send","发送") },send,disabled)
+  })
+}

@@ -356,10 +356,11 @@ fn ls_proactivity(v : Option[json::Json]) -> Bool {
   match v {
     None => true
     Some(p) if ls_obj(p) =>
-      ls_strict(p, ["sensorEnabled", "fileLocalMatchEnabled", "fileCloudRankEnabled", "blockedAppBundleIds", "blockedWindowPatterns"]) &&
+      ls_strict(p, ["sensorEnabled", "fileLocalMatchEnabled", "fileCloudRankEnabled", "blockedAppBundleIds", "blockedWindowPatterns", "authorizedDocRoots"]) &&
       ls_bool(p.get("sensorEnabled")) &&
       ls_bool(p.get("fileLocalMatchEnabled")) &&
       ls_bool(p.get("fileCloudRankEnabled")) &&
+      ls_strings(p.get("authorizedDocRoots"), max_items=16) &&
       ls_strings(p.get("blockedAppBundleIds")) &&
       ls_strings(p.get("blockedWindowPatterns"))
     _ => false

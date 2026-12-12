@@ -20,10 +20,10 @@ comma_core = { path = "../comma_core" }
 comma_bridge = { path = "../comma_bridge" }
 markdown = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "markdown-v0.4.1", subdir = "packages/markdown" }
 # AFK-surf/invar at the workspace's pin (clients/pion/pion.toml): comma_ui is built on it, so one rev for both.
-signals = { git = "https://github.com/AFK-surf/invar.git", rev = "d5c9ce829ca76e03333222034ca7a26494df3343", subdir = "packages/signals" }
-view = { git = "https://github.com/AFK-surf/invar.git", rev = "d5c9ce829ca76e03333222034ca7a26494df3343", subdir = "packages/view" }
-ui = { git = "https://github.com/AFK-surf/invar.git", rev = "d5c9ce829ca76e03333222034ca7a26494df3343", subdir = "packages/ui" }
-headless = { git = "https://github.com/AFK-surf/invar.git", rev = "d5c9ce829ca76e03333222034ca7a26494df3343", subdir = "packages/headless" }
-paint = { git = "https://github.com/AFK-surf/invar.git", rev = "d5c9ce829ca76e03333222034ca7a26494df3343", subdir = "packages/paint" }
+signals = { git = "https://github.com/AFK-surf/invar.git", rev = "ffde2117c2fecd58f44080fa75b7a1c052c05ef1", subdir = "packages/signals" }
+view = { git = "https://github.com/AFK-surf/invar.git", rev = "ffde2117c2fecd58f44080fa75b7a1c052c05ef1", subdir = "packages/view" }
+ui = { git = "https://github.com/AFK-surf/invar.git", rev = "ffde2117c2fecd58f44080fa75b7a1c052c05ef1", subdir = "packages/ui" }
+headless = { git = "https://github.com/AFK-surf/invar.git", rev = "ffde2117c2fecd58f44080fa75b7a1c052c05ef1", subdir = "packages/headless" }
+paint = { git = "https://github.com/AFK-surf/invar.git", rev = "ffde2117c2fecd58f44080fa75b7a1c052c05ef1", subdir = "packages/paint" }
 # The floating controls' Liquid Glass (CommaGlass.swift's `.commaGlass`).
-lg = { git = "https://github.com/AFK-surf/invar.git", rev = "d5c9ce829ca76e03333222034ca7a26494df3343", subdir = "packages/lg" }
+lg = { git = "https://github.com/AFK-surf/invar.git", rev = "ffde2117c2fecd58f44080fa75b7a1c052c05ef1", subdir = "packages/lg" }

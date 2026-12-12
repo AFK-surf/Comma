@@ -93,7 +93,7 @@ pub fn plugin_authorize_path(workspace : String, plugin : String) -> String {
 }
 
 // `pluginToolGroupsSchema` (comma/schemas.ts:208).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct PluginToolGroup {
   pub id : String
   pub name : String
@@ -119,14 +119,14 @@ pub fn decode_plugin_tool_groups(v : json::Json, path : String) -> Result[Array[
 
 // `pluginPersonalSourcesSchema` (comma/schemas.ts:225): `candidates` are the accounts' ids, `mcp_ids` the MCPs a
 // `native_mcp_oauth` grant authorizes.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct PluginPersonalSourceAccount {
   pub id : String
   pub label : Option[String]
   pub state : String
 }
 
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct PluginPersonalSource {
   pub binding_id : Option[String]
   pub connection_id : String
@@ -233,7 +233,7 @@ pub fn plugin_sources_state_body(state : String) -> json::Json {
 }
 
 // `pluginAccountConfirmationSchema` (comma/schemas.ts:264).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct PluginAccountConfirmation {
   pub state : String
   pub toolkit : String
@@ -391,7 +391,7 @@ pub struct PluginResource {
 
 // `pluginCredentialSetupSchema` (comma/schemas.ts:68): the credential a plugin is installed with (`format` "": typed as a
 // secret, "show": a line shown to copy (`value`, plugin_connections.ex:1070), "oauth_code": a code pasted back).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct PluginCredentialSetup {
   pub key : String
   pub label : String
@@ -485,7 +485,7 @@ pub struct PluginAuthorization {
 // `pluginRegistrationSchema` (comma/schemas.ts:115; plugin_connections.ex:1105, :1232, :1528): a plugin installed by a
 // scan. `waiting` carries the sealed `token` to ask again with and the `url` the member confirms; `step` "member" is the
 // member's own sign-in with the app the scan made. Seconds are the server's (`intervalS`, `expiresInS`; 0 not said).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct PluginRegistration {
   // waiting | denied | expired | failed
   pub state : String
@@ -670,14 +670,14 @@ pub struct SignalBinding {
 }
 
 // A connection code not used yet. `expires_at` is Unix ms here (signal_connects.ex:190), not seconds.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct SignalClaim {
   pub claim_id : String
   pub expires_at : Int64
 }
 
 // A new code's message and the number it goes to: only in the answer that made it.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct SignalCode {
   pub claim_id : String
   pub command : String

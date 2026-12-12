@@ -24,7 +24,7 @@ let title_swap_travel_em : Double = 0.25
 
 // (one text of the swap (TitleSwap.tsx `Layer`, keyed by `key`) and its `data-motion`: 0 none, at rest; 1 "enter"; 2
 // "exit")
-#derive(Eq, Debug)
+#derive(Eq)
 struct TitleLayer {
   key : Int
   text : String

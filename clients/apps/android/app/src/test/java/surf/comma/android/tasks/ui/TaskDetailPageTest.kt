@@ -1,6 +1,5 @@
 package surf.comma.android.tasks.ui
 
-import android.os.SystemClock
 import android.text.TextUtils
 import android.view.MotionEvent
 import android.view.View
@@ -230,8 +229,11 @@ class TaskDetailPageTest {
         assertEquals(short.brief!!.expandedCellHeightPx, short.cellHeightPx)
     }
 
+    private var nextTouchTimeMs = 1_000L
+
     private fun tap(view: View, y: Float) {
-        val now = SystemClock.uptimeMillis()
+        val now = nextTouchTimeMs
+        nextTouchTimeMs += 1_000L
         view.dispatchTouchEvent(MotionEvent.obtain(now, now, MotionEvent.ACTION_DOWN, view.width / 2f, y, 0))
         view.dispatchTouchEvent(MotionEvent.obtain(now, now + 50, MotionEvent.ACTION_UP, view.width / 2f, y, 0))
     }
@@ -245,7 +247,8 @@ class TaskDetailPageTest {
         tap(cell, cell.height / 2f)
         assertEquals(listOf(42L), toggled)
         // A swipe whose moves never arrived is not a tap.
-        val now = SystemClock.uptimeMillis()
+        val now = nextTouchTimeMs
+        nextTouchTimeMs += 1_000L
         cell.dispatchTouchEvent(MotionEvent.obtain(now, now, MotionEvent.ACTION_DOWN, 100f, 20f, 0))
         cell.dispatchTouchEvent(MotionEvent.obtain(now, now + 50, MotionEvent.ACTION_UP, 100f, cell.height - 20f, 0))
         assertEquals(listOf(42L), toggled)

@@ -59,6 +59,7 @@ export interface StatusTrayContent {
   locale?: CommaLocale | undefined;
   /** Quick Chat runs: the menu has a row that starts it. */
   quickChat?: boolean | undefined;
+  pointToAskEnabled?: boolean | undefined;
   /** What opens Quick Chat (`quickChatShortcut`); null is the platform's double tap. */
   quickChatShortcut?: QuickChatShortcut | null | undefined;
   /** The accelerator of Quick Chat's global shortcut, while it holds one. */
@@ -316,6 +317,7 @@ export function createCommaStatusTray({
   onOpenTasks,
   onOpenUsageSettings,
   onMenuOpened,
+  onPointToAsk,
   onQuickChat,
   onRefreshUsage,
   clock = realMainClock,
@@ -343,6 +345,8 @@ export function createCommaStatusTray({
   onMenuOpened(): void;
   /** The Quick Chat row, shown while `content.quickChat`: Quick Chat listens. */
   onQuickChat(): void;
+  /** Point & Ask: enters screen selection mode on macOS, independent of Proactivity. */
+  onPointToAsk?: () => void;
   /** Refresh: the usage is read again now. */
   onRefreshUsage(): void;
   clock?: MainClock;
@@ -386,6 +390,16 @@ export function createCommaStatusTray({
               id: "quick-chat",
               label: messages.electron_tray_quick_chat({}, language),
               ...quickChatShortcutRow(next, platform, language),
+            },
+          ]
+        : []),
+      ...(platform === "darwin" && next.pointToAskEnabled === true && onPointToAsk
+        ? [
+            {
+              click: onPointToAsk,
+              id: "point-to-ask",
+              label: messages.electron_tray_point_to_ask({}, language),
+              ...shortcut("Alt+Shift+Space"),
             },
           ]
         : []),

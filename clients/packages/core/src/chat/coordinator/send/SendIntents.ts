@@ -160,13 +160,18 @@ export class SendIntents {
     target: ChatTarget,
     text: string,
     requestId: string,
-    messageType?: "quick_chat"
+    messageType?: "quick_chat",
+    extra?: import("../../api.ts").QuickChatSendExtra
   ): Effect.Effect<string | undefined, Error> {
     return Effect.suspend(() => {
       const boundary = this.#entries.openBoundary();
       boundary.assertCurrent();
       const entry = this.#entries.get(chatKey(target));
       const clientDeviceId = this.#getClientDeviceId?.(target.workspaceId);
+      const opt = {
+        ...(messageType ? { messageType } : {}),
+        ...extra,
+      };
       const sent: Effect.Effect<CommaConversation | undefined, Error> =
         entry && isSameLiveBoundary(entry.boundary, boundary)
           ? entry.channel
@@ -176,13 +181,13 @@ export class SendIntents {
             : entry.channel.send(text, {
                 consumeDraft: false,
                 clientRequestId: requestId,
-                ...(messageType ? { messageType } : {}),
+                ...opt,
               })
           : boundary.api.sendMessage(target, {
               text,
               clientRequestId: requestId,
-              ...(messageType ? { messageType } : {}),
               ...(clientDeviceId ? { clientDeviceId } : {}),
+              ...opt,
             });
       return sent.pipe(Effect.map((conversation) => conversation?.accepted_message_id));
     });

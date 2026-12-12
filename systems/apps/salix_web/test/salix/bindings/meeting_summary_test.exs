@@ -222,18 +222,7 @@ defmodule Salix.Bindings.MeetingSummaryTest do
         end
       end)
 
-      start_supervised!(
-        {Bandit,
-         plug: MockSummaryProvider,
-         port: 0,
-         startup_log: false,
-         thousand_island_options: [
-           num_acceptors: 2,
-           supervisor_options: [name: __MODULE__.MockSummaryServer]
-         ]}
-      )
-
-      {:ok, {_addr, port}} = ThousandIsland.listener_info(__MODULE__.MockSummaryServer)
+      port = SalixIM.TestSupport.BanditServer.start_plug!(MockSummaryProvider)
 
       SystemsRuntime.put_env(:salix_web, :meeting_summary_skip_metering, true)
 

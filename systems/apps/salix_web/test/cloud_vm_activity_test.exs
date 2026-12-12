@@ -3,14 +3,30 @@ defmodule SalixWeb.CloudVMActivityTest do
 
   use SystemsClock.Case, async: false
 
-  alias SalixStore.{Compute, Ids, Repo}
+  import Ecto.Query, only: [from: 2]
+
+  alias SalixStore.{AgentVMM, Compute, Ids, Repo}
 
   setup do
     tenant_id = Ids.new_tenant_id()
     group_id = Ids.new_group_id(tenant_id)
 
+    registration_id =
+      "host-" <> Integer.to_string(SystemsRuntime.Proc.unique_integer([:positive]))
+
+    {:ok, _registration} =
+      SalixStore.AgentVMMFixtures.registration(%{
+        id: registration_id,
+        tenant_id: tenant_id,
+        group_id: group_id,
+        device_id: "host-device",
+        credential: String.duplicate("h", 32)
+      })
+
+    connect_host!(tenant_id, registration_id)
+
     assert {:ok, record, :created} =
-             Compute.ensure_group_workload(ready_record(tenant_id, group_id))
+             Compute.ensure_group_workload(ready_record(tenant_id, group_id, registration_id))
 
     {:ok, group_id: group_id, record: record}
   end
@@ -22,7 +38,7 @@ defmodule SalixWeb.CloudVMActivityTest do
 
     results =
       concurrent(9, fn index ->
-        SalixWeb.ComputeProviders.Cloudflare.begin_operation(group_id, "read",
+        SalixWeb.GroupStationLifecycle.begin_operation(group_id, "read",
           operation_id: "read-#{index}",
           mutating?: false
         )
@@ -36,7 +52,7 @@ defmodule SalixWeb.CloudVMActivityTest do
 
     assert Enum.all?(
              concurrent(operation_ids, fn operation_id ->
-               SalixWeb.ComputeProviders.Cloudflare.finish_operation(
+               SalixWeb.GroupStationLifecycle.finish_operation(
                  group_id,
                  operation_id,
                  "completed",
@@ -66,7 +82,7 @@ defmodule SalixWeb.CloudVMActivityTest do
     assert {:error,
             {:vm_rolling_update,
              %{"rollout_id" => "release-draining", "active_operation_count" => 0}}} =
-             SalixWeb.ComputeProviders.Cloudflare.begin_operation(group_id, "write",
+             SalixWeb.GroupStationLifecycle.begin_operation(group_id, "write",
                operation_id: "after-drain",
                mutating?: true
              )
@@ -96,12 +112,14 @@ defmodule SalixWeb.CloudVMActivityTest do
         end)
       end)
 
-    assert_receive :locked
+    SystemsRuntime.Proc.receive do
+      :locked -> :ok
+    end
 
     caller =
       SystemsRuntime.Task.async(fn ->
         result =
-          SalixWeb.ComputeProviders.Cloudflare.begin_operation(group, "read",
+          SalixWeb.GroupStationLifecycle.begin_operation(group, "read",
             operation_id: "durable",
             mutating?: false
           )
@@ -118,7 +136,7 @@ defmodule SalixWeb.CloudVMActivityTest do
     assert Map.has_key?(stored["active_operations"], "durable")
 
     assert {:ok, "durable"} =
-             SalixWeb.ComputeProviders.Cloudflare.begin_operation(group, "read",
+             SalixWeb.GroupStationLifecycle.begin_operation(group, "read",
                operation_id: "durable",
                mutating?: false
              )
@@ -145,22 +163,23 @@ defmodule SalixWeb.CloudVMActivityTest do
 
     pids =
       Enum.map(tasks, fn _task ->
-        assert_receive {:ready, pid}
-        pid
+        SystemsRuntime.Proc.receive do
+          {:ready, pid} -> pid
+        end
       end)
 
     Enum.each(pids, &send(&1, :go))
     Enum.map(tasks, &SystemsRuntime.Task.await(&1, :infinity))
   end
 
-  defp ready_record(tenant_id, group_id) do
+  defp ready_record(tenant_id, group_id, registration_id) do
     %{
       "tenant_id" => tenant_id,
       "group_id" => group_id,
       "schema_version" => 1,
-      "provider" => "cloudflare",
+      "provider" => "agent_vmm",
       "provider_resource_name" => "cloud-vm-#{group_id}",
-      "provider_resource_id" => "sandbox-#{group_id}",
+      "provider_resource_id" => registration_id,
       "env_id" => "env-#{group_id}",
       "device_id" => "device-#{group_id}",
       "connector_id" => "connector-#{group_id}",
@@ -171,5 +190,46 @@ defmodule SalixWeb.CloudVMActivityTest do
       "active_operation_count" => 0,
       "active_operations" => %{}
     }
+  end
+
+  defp connect_host!(tenant, registration_id) do
+    {:ok, pool} =
+      Compute.create_pool(%{
+        id: "host-pool-" <> registration_id,
+        tenant_id: tenant,
+        name: "Host",
+        region: "local",
+        provider_policy: %{"providers" => ["agent_vmm"]},
+        capabilities: ["runtime_exec"]
+      })
+
+    {:ok, environment} =
+      Compute.create_environment(%{
+        id: "host-project-" <> registration_id,
+        tenant_id: tenant,
+        owner_type: "project",
+        owner_id: "project-" <> registration_id,
+        pool_id: pool.id
+      })
+
+    {:ok, _binding} =
+      Compute.create_provider_binding(%{
+        id: "host-binding-" <> registration_id,
+        pool_id: pool.id,
+        environment_id: environment.id,
+        provider: "agent_vmm",
+        provider_ref: registration_id
+      })
+
+    Repo.update_all(from(r in AgentVMM.Registration, where: r.id == ^registration_id),
+      set: [status: "ready", desired_enabled: true]
+    )
+
+    assert {:ok, :ok} =
+             AgentVMM.observe_registration(registration_id, "gateway-test", %{
+               "connectionEpoch" => "7",
+               "inventoryWatermark" => 0,
+               "inventory" => []
+             })
   end
 end

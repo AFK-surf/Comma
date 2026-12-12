@@ -327,3 +327,95 @@ test "Tasks P1-023b: in the browser the running Tasks' Workers are followed only
   app.settle()
   debug_assert(!app.host.stream_open(feed), "the feed closed as the board goes")
 }
+
+test "Home activity focus follows announced in-progress Tasks and only activates when the bound Worker is active" {
+  let (app, b) = tbb_demo([
+    tbb_task("t-collab", "Collaborate on monitoring", "active", 1720000200, more=",\"origin\":\"collaboration\",\"together\":[\"u-me\"]"),
+  ])
+  app.settle()
+  let m = b.model
+  // Announce t-collab in Home chat (e.g. an inline collaboration status mention from Nova).
+  let _ = m.dispatch(comma_app_state::AppAction::ChatLoaded("home", [
+    comma_app_state::Message::{
+      id: "m-left",
+      from: "Nova",
+      at_ms: 1720000200000L,
+      parts: [comma_app_state::Part::TaskMention("left ", "t-collab", ".")],
+    },
+  ]))
+  b.sync()
+  app.settle()
+  let feed = "/v1/comma/groups/g_demo/conversations/events?wait=30000&conversation_id=t-collab"
+  debug_assert(app.host.stream_open(feed), "Home follows announced in-progress Task's participant feed")
+  let t = tbb_tree(b)
+  t.run_shown(200.0)
+  let label = comma_app::msg("chat_activity_worker_task", args=[("title", "Collaborate on monitoring")])
+  // Idle bound worker (participants: []) leaves Home slot empty.
+  debug_assert(app.host.stream_push(feed, tbb_worker("t-collab", "w-c", "[]")), "idle snapshot pushed")
+  app.settle()
+  t.run_shown(600.0)
+  debug_assert(!signals::untracked(fn() { m.worker_active("t-collab") }), "idle bound worker is not active")
+  debug_assert(t.query(view::Role::Button, label~) is None, "idle collaborative task does not sweep Home slot")
+  // Non-bound participant (router) active while bound worker is absent must NOT activate the slot.
+  debug_assert(app.host.stream_push(feed, tbb_worker("t-collab", "w-c", "[{\"conversation_id\":\"t-collab\",\"participant_id\":\"r-1\",\"name\":\"Nova\",\"actor_role\":\"router\",\"state\":\"active\",\"status\":\"thinking\",\"updated_at\":1720000201}]")), "router-only active snapshot pushed")
+  app.settle()
+  t.run_shown(600.0)
+  debug_assert(!signals::untracked(fn() { m.worker_active("t-collab") }), "router active does not mark bound worker active")
+  debug_assert(t.query(view::Role::Button, label~) is None, "Home slot stays empty when only router is active")
+  // Bound worker active -> Home slot shows the task in progress.
+  debug_assert(app.host.stream_push(feed, tbb_worker("t-collab", "w-c", "[{\"conversation_id\":\"t-collab\",\"participant_id\":\"w-c\",\"name\":\"Kai\",\"actor_role\":\"worker\",\"state\":\"active\",\"status\":\"working\",\"updated_at\":1720000202}]")), "active worker snapshot pushed")
+  app.settle()
+  t.run_shown(600.0)
+  debug_assert(signals::untracked(fn() { m.worker_active("t-collab") }), "bound worker active")
+  debug_assert(t.query(view::Role::Button, label~) is Some(_), "active bound worker shows on Home slot")
+  // Bound worker goes idle again -> Home slot clears immediately.
+  debug_assert(app.host.stream_push(feed, tbb_worker("t-collab", "w-c", "[]")), "worker stopped snapshot pushed")
+  app.settle()
+  t.run_shown(600.0)
+  debug_assert(!signals::untracked(fn() { m.worker_active("t-collab") }), "worker idle again")
+  debug_assert(t.query(view::Role::Button, label~) is None, "Home slot clears once worker goes idle")
+  t.dispose()
+}
+
+test "Home activity focus picks the last 2 announced Tasks by transcript order (even when updated_at is reversed) and never steals desktop Notch slots" {
+  let (app, b) = tbb_demo([
+    // Two workspace one-shot tasks with newest updated_at for desktop Notch slots.
+    tbb_task("t-notch-1", "Notch One", "active", 1720000900),
+    tbb_task("t-notch-2", "Notch Two", "active", 1720000800),
+    // Three Home-announced collaborative tasks with updated_at reversed vs transcript order (A > B > C).
+    tbb_task("t-home-a", "Home Alpha", "active", 1720000500, more=",\"origin\":\"collaboration\",\"together\":[\"u-me\"]"),
+    tbb_task("t-home-b", "Home Beta", "active", 1720000400, more=",\"origin\":\"collaboration\",\"together\":[\"u-me\"]"),
+    tbb_task("t-home-c", "Home Gamma", "active", 1720000300, more=",\"origin\":\"collaboration\",\"together\":[\"u-me\"]"),
+  ])
+  app.settle()
+  let m = b.model
+  // Announce A, B, C in transcript order (plus a duplicate mention of A later that must not reorder A).
+  let _ = m.dispatch(comma_app_state::AppAction::ChatLoaded("home", [
+    comma_app_state::Message::{ id: "m1", from: "Nova", at_ms: 1720000100000L, parts: [comma_app_state::Part::TaskCard("t-home-a")] },
+    comma_app_state::Message::{ id: "m2", from: "Nova", at_ms: 1720000200000L, parts: [comma_app_state::Part::TaskMention("created ", "t-home-b", "")] },
+    comma_app_state::Message::{ id: "m3", from: "Nova", at_ms: 1720000300000L, parts: [comma_app_state::Part::TaskMention("created ", "t-home-c", "")] },
+    comma_app_state::Message::{ id: "m4", from: "Nova", at_ms: 1720000400000L, parts: [comma_app_state::Part::TaskMention("updated ", "t-home-a", "")] },
+  ]))
+  b.sync()
+  app.settle()
+  let feed_n1 = "/v1/comma/groups/g_demo/conversations/events?wait=30000&conversation_id=t-notch-1"
+  let feed_n2 = "/v1/comma/groups/g_demo/conversations/events?wait=30000&conversation_id=t-notch-2"
+  let feed_a = "/v1/comma/groups/g_demo/conversations/events?wait=30000&conversation_id=t-home-a"
+  let feed_b = "/v1/comma/groups/g_demo/conversations/events?wait=30000&conversation_id=t-home-b"
+  let feed_c = "/v1/comma/groups/g_demo/conversations/events?wait=30000&conversation_id=t-home-c"
+  // Desktop Notch retains both one-shot tasks (with history streams), while Home FollowFocus follows [B, C] only (transcript slice(-2)).
+  debug_assert(app.host.stream_open(feed_n1) && app.host.stream_open(feed_n2), "desktop Notch keeps both one-shot slots")
+  debug_assert(!app.host.stream_open(feed_a) && app.host.stream_open(feed_b) && app.host.stream_open(feed_c), "Home FollowFocus follows last 2 by first-appearance transcript order: [B, C]")
+  // Bind active worker on Home Gamma (t-home-c) -> no history stream opened for Home-only task, but Home slot displays it.
+  debug_assert(app.host.stream_push(feed_c, tbb_worker("t-home-c", "w-c", "[{\"conversation_id\":\"t-home-c\",\"participant_id\":\"w-c\",\"name\":\"Kai\",\"actor_role\":\"worker\",\"state\":\"active\",\"status\":\"working\",\"updated_at\":1720000501}]")), "active snapshot on t-home-c")
+  // Bind Notch One (t-notch-1) -> Notch task DOES open its Worker history stream.
+  debug_assert(app.host.stream_push(feed_n1, tbb_worker("t-notch-1", "w-n1", "[{\"conversation_id\":\"t-notch-1\",\"participant_id\":\"w-n1\",\"name\":\"Kai\",\"actor_role\":\"worker\",\"state\":\"active\",\"status\":\"working\",\"updated_at\":1720000501}]")), "active snapshot on t-notch-1")
+  app.settle()
+  debug_assert(app.host.stream_open("/v1/comma/groups/g_demo/conversations/t-notch-1/participants/w-n1/history/events"), "Notch task opens Worker history")
+  debug_assert(!app.host.stream_open("/v1/comma/groups/g_demo/conversations/t-home-c/participants/w-c/history/events"), "Home-only focus task does not open Worker history")
+  let t = tbb_tree(b)
+  t.run_shown(600.0)
+  let label_c = comma_app::msg("chat_activity_worker_task", args=[("title", "Home Gamma")])
+  debug_assert(t.query(view::Role::Button, label=label_c) is Some(_), "Home slot displays Home Gamma despite reversed updated_at")
+  t.dispose()
+}

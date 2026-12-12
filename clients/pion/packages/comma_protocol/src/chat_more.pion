@@ -19,7 +19,7 @@ pub let FILE_READ_MAX : Int = 10000000
 pub let FILE_READ_TIMEOUT_MS : Int64 = 600000L
 
 // A chat file by where it is (`fileSourceSchema`, files.ts:52), the sources a client without a station reads.
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum FileSource {
   // group, conversation, message, attachment index
   Attachment(String, String, String, Int)
@@ -60,7 +60,7 @@ fn id_ok(s : String) -> Bool {
 // Who keeps a message's attachment, decided here for every read of one: Comma's server, or the station that hosts its
 // Task (a `station:<station>:<thread>` conversation, `station-tasks.ts` `hostedChat`), whose files are read from that
 // station and never from the server's conversation (files.ts `hostedAttachment`, `StationConversations.owns`).
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum AttachmentOwner {
   CommaServer
   // the station's id
@@ -755,7 +755,7 @@ pub fn decode_skill_file(v : json::Json, path : String) -> Result[String, Decode
 }
 
 // The `/` typed before the caret, and what follows it (`detectMentionTrigger`: `(^|\s)\/([^\s/]*)$`).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct MentionTrigger {
   pub query : String
   pub start : Int
@@ -1260,7 +1260,7 @@ pub fn im_claim_preview_path(token : String) -> String {
   "/v1/comma/public/im-guest/claims/" + enc(token)
 }
 
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct ImClaimPreview {
   pub provider : String
   pub peer_hint : String
@@ -1383,7 +1383,7 @@ fn sanitize_im_return_url(provider : String, raw : Option[String]) -> Option[Str
   }
 }
 
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct ImClaimRedeem {
   pub provider : String
   pub workspace_id : Option[String]
@@ -1434,7 +1434,7 @@ pub fn public_share_messages_path(token : String, after_seq : Int64) -> String {
   "/v1/comma/public/shares/" + enc(token) + "/messages?after_seq=" + seq.to_string() + "&limit=100"
 }
 
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct PublicShareArtifact {
   pub ty : String
   pub seq : Int64
@@ -1444,7 +1444,7 @@ pub struct PublicShareArtifact {
   pub size : Int64
 }
 
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct PublicShareMessage {
   pub seq : Int64
   pub role : String
@@ -1455,13 +1455,13 @@ pub struct PublicShareMessage {
   pub attachments : Array[(Int, String, String, Int64)]
 }
 
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum PublicShareSummary {
   TaskSummary(String, Int64, Int, Array[PublicShareArtifact], Bool)
   DocumentSummary(String, Int64, Int64)
 }
 
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct PublicSharePage {
   pub messages : Array[PublicShareMessage]
   pub next_after_seq : Option[Int64]
@@ -1536,7 +1536,7 @@ pub fn decode_public_share_page(v : json::Json, path : String) -> Result[PublicS
 
 // --- Task Participant Statuses SSE (`api-schemas.ts:533-572`) -----------------------------------------------------------
 
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct TaskParticipantEntry {
   pub conversation_id : String
   pub participant_id : String
@@ -1578,7 +1578,7 @@ pub fn decode_task_participant_statuses(v : json::Json, path : String) -> Result
 // A Task's bound Worker as its participant feed says it (task-workers.ts `boundWorker`): the Task's group and
 // conversation, the bound Worker's participant ("" none bound yet: a known answer), and whether it works now (the feed
 // leaves a waiting Participant out: listed and active is working).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct TaskWorker {
   pub group : String
   pub conversation : String

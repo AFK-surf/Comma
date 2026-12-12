@@ -113,9 +113,9 @@ test "mermaid block: its switch and copy speak the locale it is given" {
       let _ = mermaid_node(w, "graph LR\nA-->B", loc=zh)
     })
   })
-  let preview = comma_i18n::format(zh, comma_i18n::m_markdown_preview, [])
-  let source = comma_i18n::format(zh, comma_i18n::m_markdown_source, [])
-  let copy = comma_i18n::format(zh, comma_i18n::m_markdown_copy_mermaid, [])
+  let preview = comma_i18n::format(zh, comma_i18n::require_key("markdown_preview"), [])
+  let source = comma_i18n::format(zh, comma_i18n::require_key("markdown_source"), [])
+  let copy = comma_i18n::format(zh, comma_i18n::require_key("markdown_copy_mermaid"), [])
   debug_assert(preview != "Preview" && copy != "Copy Mermaid code", "the Chinese catalog has its own words")
   debug_assert(chosen(t, preview) && t.query(view::Role::Radio, label=source) is Some(_), "预览 / 源代码")
   debug_assert(t.query(view::Role::Button, label=copy) is Some(_), "the copy in Chinese")
@@ -133,7 +133,7 @@ test "markdown block: a mermaid fence is drawn as its diagram with the switch, n
   debug_assert(t.query(view::Role::Radio, label="Preview") is Some(_), "with its Preview / Source switch")
   t.dispose()
   let z = md_case("```mermaid\ngraph TD\nA-->B\n```", loc=comma_i18n::Locale::ZhCn)
-  debug_assert(z.query(view::Role::Radio, label=comma_i18n::format(comma_i18n::Locale::ZhCn, comma_i18n::m_markdown_preview, [])) is Some(_), "the block's locale reaches the diagram")
+  debug_assert(z.query(view::Role::Radio, label=comma_i18n::format(comma_i18n::Locale::ZhCn, comma_i18n::require_key("markdown_preview"), [])) is Some(_), "the block's locale reaches the diagram")
   z.dispose()
 }
 

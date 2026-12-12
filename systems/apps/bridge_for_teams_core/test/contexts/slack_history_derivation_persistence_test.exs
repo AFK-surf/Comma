@@ -771,7 +771,10 @@ defmodule BridgeForTeams.SlackHistoryDerivationPersistenceTest do
     derivation_task =
       SystemsRuntime.Task.async(fn -> Derivations.run_claim(claim, processor: Processor) end)
 
-    assert_receive {:processor_started, processor_pid}
+    processor_pid =
+      SystemsRuntime.Proc.receive do
+        {:processor_started, processor_pid} -> processor_pid
+      end
 
     lifecycle_task =
       SystemsRuntime.Task.async(fn ->

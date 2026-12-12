@@ -257,25 +257,15 @@ pub struct QuickChatOverlayPorts {
   pub move_to_cursor : (Int) -> Bool
   pub set_frame : (Int, Double, Double, Double, Double) -> Unit
   pub ignores_mouse : (Int, Bool) -> Unit
-  // Asks the keyboard for window `wid` without activating the app: true if the host read back that it has it now (the
-  // panel's microphone opens only after a true answer).
+  // Ask for the keyboard without activating the app. A refusal at reveal stops the pending dictation.
   pub focus_no_activate : (Int) -> Bool
-  // Whether window `wid` holds the keyboard now, read by its id (`ui::window_focused_of`), never as the reading tree's
-  // own (`ui::this_window_focused`, which in the panel's tree reads the main window's): the microphone opens only then,
-  // so whenever it listens the person sees the panel and Escape or a click elsewhere closes it. Read in a binding, it
-  // is read again as that changes.
+  // Read focus by id (`ui::window_focused_of`). In the panel's tree `ui::this_window_focused` reads the main window.
   pub keyboard : (Int) -> Bool
-  pub capture_display : (Int, ui::ShaderTarget, Int) -> Int
-  pub capture_at_cursor : (ui::ShaderTarget, Int) -> Int
+  pub start_stream : (Int, ui::ShaderTarget) -> Int
+  pub stop_stream : (Int) -> Unit
   pub supports_fx : Bool
   // The FX window is left out while the device draws in software (`quick_chat_fx_needs_gpu`).
   pub fx_needs_gpu : Bool
-  // Closes the host's window `wid` if the host still holds one open there that Invar has let go of
-  // (`quick_chat_drop_orphan`); true if it did. A close told late, of a
-  // window gone before, may reach Invar after its id was given to a new one: Invar then lets the new one's tree go and
-  // the host keeps its window, shown and never closed (Windows: `WM_MB_TOLD` posted as the old one is destroyed). A
-  // stopgap for that Invar host race: removed once Invar's fix comes with a pin bump.
-  pub drop_left : (Int) -> Bool
 }
 
 ///|
@@ -295,36 +285,11 @@ pub fn quick_chat_overlay_ports() -> QuickChatOverlayPorts {
     ignores_mouse: fn(wid : Int, on : Bool) { ui::window_set_ignores_mouse(wid, on) },
     focus_no_activate: fn(wid : Int) { ui::window_front_here(wid, activate=false) },
     keyboard: fn(wid : Int) { wid != 0 && ui::window_focused_of(wid) },
-    capture_display: fn(wid : Int, target : ui::ShaderTarget, max_dim : Int) {
-      ui::display_capture_to_target(wid, target, max_dim~)
-    },
-    capture_at_cursor: fn(target : ui::ShaderTarget, max_dim : Int) {
-      ui::display_capture_at_cursor_to_target(target, max_dim~)
-    },
+    start_stream: fn(wid, target) { ui::display_capture_stream_start(wid, target, max_fps=60, mipmaps=true) },
+    stop_stream: ui::display_capture_stream_stop,
     supports_fx: quick_chat_supports_fx_overlay(desktop_os()),
     fx_needs_gpu: quick_chat_fx_needs_gpu(desktop_os()),
-    drop_left: fn(wid : Int) {
-      quick_chat_drop_orphan(
-        wid,
-        fn(w : Int) { ui::window_shows(w) is Some(_) },
-        fn(w : Int) { (hostapi::window_state_id(w) & 8) != 0 },
-        fn(w : Int) { hostapi::window_close_id(w) },
-      )
-    },
   }
-}
-
-///|
-/// Closes the host's window `wid` only when it is an orphan: Invar has let go of every tree at `wid` (`invar_shows`
-/// false) while the host still holds a window there, not being closed (`host_open`). Whichever window took the id last
-/// (a new Quick Chat window or another of the app's), Invar has already let its tree go when a late close names it, so
-/// what the host keeps there is drawn by nothing and closed by nothing. True if it closed one.
-pub fn quick_chat_drop_orphan(wid : Int, invar_shows : (Int) -> Bool, host_open : (Int) -> Bool, host_close : (Int) -> Unit) -> Bool {
-  if wid <= 0 || invar_shows(wid) || !host_open(wid) {
-    return false
-  }
-  host_close(wid)
-  true
 }
 
 // One static external-close listener so repeated installs never leak closures.
@@ -336,16 +301,13 @@ fn install_qc_close_listener() -> Unit {
     return
   }
   qc_close_listener_installed.v = true
-  ui::when_window_closed(quick_chat_window_closed)
-}
-
-// A window Invar let go of as closed: Quick Chat's ends the session.
-fn quick_chat_window_closed(wid : Int) -> Unit {
-  match active_quick_chat.v {
-    Some(q) if (q.fx_wid != 0 && wid == q.fx_wid) || (q.panel_wid != 0 && wid == q.panel_wid) =>
-      q.handle_external_close(wid)
-    _ => ()
-  }
+  ui::when_window_closed(fn(wid : Int) {
+    match active_quick_chat.v {
+      Some(q) if (q.fx_wid != 0 && wid == q.fx_wid) || (q.panel_wid != 0 && wid == q.panel_wid) =>
+        q.handle_external_close(wid)
+      _ => ()
+    }
+  })
 }
 
 ///|
@@ -369,13 +331,21 @@ pub struct QuickChat {
   // Live dual-window overlay handles (0 = closed).
   pub mut fx_wid : Int
   pub mut panel_wid : Int
+  // Only the compiled program survives an FX window. Its canvas and capture belong to that summons.
+  mut effect_owner : Option[view::View]
+  mut effect_pass : Option[ui::GpuPass]
   // Captured desktop texture passed into NameDrop GPU shader (generational, reactive via `screen_target_gen`).
   mut screen_target : Option[ui::ShaderTarget]
   screen_target_gen : signals::Signal[Int]
   // Monotonic capture generation counter (incremented on every open/cross-screen recapture).
   pub mut capture_gen : Int
-  // Latest display capture request id (> 0 if requested).
-  pub mut capture_req_id : Int
+  // One live display stream through the exit wave. Zero when unavailable or stopped.
+  pub mut stream_id : Int
+  // Reveal gate matching Electron Windows QuickChatHost (`main.rs:100,1247,1475-1490`): stays click-through until
+  // 2 captured FX frames draw with `has_screen`, `QUICK_CHAT_REVEAL_TIMEOUT_MS` (1500 ms) elapses, or no capture.
+  pub revealing : signals::Signal[Bool]
+  mut reveal_drawn : Int
+  mut reveal_last_tick : Int
   // Per-session listening silence deadline (`QUICK_CHAT_SILENCE_LIMIT_MS`, 0 = disarmed).
   pub mut silence_sid : Int
   pub mut silence_deadline_ms : Double
@@ -394,8 +364,7 @@ pub struct QuickChat {
   // Quick Chat's window in the window book, when its overlay panel could not be made (0 none). The session's window is
   // the panel or this one: the same rules for the microphone, the keyboard and a close from outside.
   pub mut book_wid : Int
-  // The panel whose ask for the keyboard (`focus_no_activate`) was answered yes (0 none): its microphone opens only
-  // then, never on a later read alone.
+  // The panel granted the keyboard at this summons (0 none). A later read alone cannot grant it.
   pub mut focus_given : Int
   // When the windows of a session left go at the latest (`qc_mono_ms`, one deadline the clock's thread shares; -1
   // none): `poll_leave`, woken by
@@ -433,10 +402,15 @@ pub fn install_quick_chat(
     closed: 0,
     fx_wid: 0,
     panel_wid: 0,
+    effect_owner: None,
+    effect_pass: None,
     screen_target: None,
     screen_target_gen: signals::signal(0),
     capture_gen: 0,
-    capture_req_id: 0,
+    stream_id: 0,
+    revealing: signals::signal(false),
+    reveal_drawn: 0,
+    reveal_last_tick: -1,
     silence_sid: 0,
     silence_deadline_ms: 0.0,
     edit_mod_down_at: 0.0,
@@ -621,6 +595,8 @@ pub fn QuickChat::hotkey_said(self : QuickChat, json : String) -> Bool {
 ///|
 /// Follows main-window modifiers, focus, key releases, and sign-out/reset transitions.
 pub fn QuickChat::follow(self : QuickChat, root : view::View) -> Unit {
+  self.effect_owner = Some(root)
+  let _ = root.owns(fn() { self.effect_owner = None })
   root.reacts(fn() { ui::key_modifiers() }, fn(now : Int) {
     match self.shortcut {
       Some(QuickChatShortcut::TapOf(m)) => self.modifiers_now(now, hostapi::now() / 1000.0, m)
@@ -757,6 +733,9 @@ pub fn QuickChat::current_screen_target(self : QuickChat) -> Option[ui::ShaderTa
 }
 
 fn QuickChat::destroy_screen_target(self : QuickChat) -> Unit {
+  let handle = self.stream_id
+  self.stream_id = 0
+  if handle > 0 { (self.ports.stop_stream)(handle) }
   match self.screen_target {
     Some(t) => {
       t.destroy()
@@ -765,7 +744,6 @@ fn QuickChat::destroy_screen_target(self : QuickChat) -> Unit {
     }
     None => ()
   }
-  self.capture_req_id = 0
 }
 
 ///|
@@ -814,6 +792,15 @@ pub fn quick_chat_align_monitors(
   (aligned, chosen_full, chosen_work)
 }
 
+// QuickChatHost main.rs: SHORT_OF_TOP avoids Windows treating the overlay as exclusive full screen.
+fn QuickChat::fx_bounds(self : QuickChat, full : (Double, Double, Double, Double)) -> (Double, Double, Double, Double) {
+  if self.words_layer() && full.3 > 2.0 {
+    (full.0, full.1 + 2.0, full.2, full.3 - 2.0)
+  } else {
+    full
+  }
+}
+
 ///|
 /// Opens Quick Chat: guards `quickChatEnabled`, locks one target monitor for both overlay windows and display
 /// capture, allocates a fresh generational display capture target on every open/cross-screen reopen (destroying any
@@ -856,6 +843,7 @@ pub fn QuickChat::open(self : QuickChat) -> Unit {
      (prev_phase is comma_app_state::QuickChatOverlayPhase::QcLeaving(_)) && self.words_rect.2 > 0.0 {
     let (x, y, w, h) = self.words_rect
     (self.ports.set_frame)(self.panel_wid, x, y, w, h)
+    // Open already restored the hit regions. Only a new panel needs the initial sentinel.
     (self.ports.ignores_mouse)(self.panel_wid, false)
     self.ask_focus()
     hostapi::log("quick chat: summoned again as it left: its panel " + self.panel_wid.to_string() + " on the same display")
@@ -878,13 +866,15 @@ pub fn QuickChat::open(self : QuickChat) -> Unit {
     // and only to make a new FX window: one the last summons left that is still alive is used as it is, as a change
     // while the panel is open neither opens nor closes it.
     if self.ports.supports_fx && !(self.ports.fx_needs_gpu && hostapi::thermal_throttled()) && self.fx_wid == 0 {
-      self.fx_wid = (self.ports.open)(quick_chat_fx_spec(full))
+      self.fx_wid = (self.ports.open)(quick_chat_fx_spec(self.fx_bounds(full)))
     }
     if self.panel_wid == 0 {
       self.panel_wid = (self.ports.open)(quick_chat_panel_spec(eff_work))
     }
     if self.panel_wid != 0 {
       if self.ports.supports_fx && self.fx_wid != 0 {
+        // Stop the previous display before moving a reused FX window.
+        self.destroy_screen_target()
         // Converge BOTH windows onto one shared target monitor BEFORE computing DIP bounds, framing, or capturing,
         // so FX, display capture, and panel ALWAYS agree on the exact same monitor and DPI scale.
         let (aligned, target_full, target_work) = quick_chat_align_monitors(
@@ -895,26 +885,26 @@ pub fn QuickChat::open(self : QuickChat) -> Unit {
           self.ports.work,
         )
         if aligned {
-          let fx_bounds = if target_full.2 > 0.0 && target_full.3 > 0.0 { target_full } else { full }
+          let fx_bounds = self.fx_bounds(target_full)
           (self.ports.set_frame)(self.fx_wid, fx_bounds.0, fx_bounds.1, fx_bounds.2, fx_bounds.3)
           (self.ports.ignores_mouse)(self.fx_wid, true)
 
-          // Always allocate a brand-new generational `ShaderTarget` (destroying any previous hanging capture target)
-          // so a late capture from Screen A is cancelled and can never reject or pollute Screen B.
-          // Never fall back to `capture_at_cursor` here — capture MUST target the exact monitor `fx_wid` & `panel_wid` share.
-          self.destroy_screen_target()
+          // Bind to the aligned window, never to the pointer a second time. The first GPU frame
+          // supplies the physical size. Until then (or without a stream) only the transparent FX draw.
           self.capture_gen = self.capture_gen + 1
-          let tw = if fx_bounds.2.to_int() > 1 { fx_bounds.2.to_int() } else { 1 }
-          let th = if fx_bounds.3.to_int() > 1 { fx_bounds.3.to_int() } else { 1 }
-          let target = ui::ShaderTarget::new(tw, th, float16=false)
-          self.screen_target = Some(target)
-          self.screen_target_gen.set(self.screen_target_gen.untracked() + 1)
-          self.capture_req_id = (self.ports.capture_display)(self.fx_wid, target, 0)
+          let target = ui::ShaderTarget::new(1, 1, mipmaps=true)
+          let handle = (self.ports.start_stream)(self.fx_wid, target)
+          if handle > 0 {
+            self.stream_id = handle
+            self.screen_target = Some(target)
+            self.screen_target_gen.set(self.screen_target_gen.untracked() + 1)
+          } else {
+            target.destroy()
+          }
         } else {
           // Persistent cursor oscillation prevented converging both windows: never split FX/capture across monitors.
           (self.ports.close)(self.fx_wid)
           self.fx_wid = 0
-          self.destroy_screen_target()
         }
         if target_work.2 > 0.0 && target_work.3 > 0.0 {
           eff_work = target_work
@@ -940,9 +930,18 @@ pub fn QuickChat::open(self : QuickChat) -> Unit {
         quick_chat_panel_rect(eff_work)
       }
       (self.ports.set_frame)(self.panel_wid, px, py, pw, ph)
+      if self.words_layer() {
+        // Hold overlay click-through while display capture reveal is pending (`main.rs:1247,1475-1490`).
+        if self.stream_id > 0 {
+          self.begin_reveal()
+        } else {
+          self.revealing.set(false)
+        }
+        qc_apply_hit_rects(self.panel_wid, [])
+      }
       (self.ports.ignores_mouse)(self.panel_wid, false)
       self.ask_focus()
-      hostapi::log("quick chat: opened panel " + self.panel_wid.to_string() + ", effect " + self.fx_wid.to_string() + ", focus asked " + (if self.focus_given != 0 { "given" } else { "refused" }))
+      hostapi::log("quick chat: opened panel " + self.panel_wid.to_string() + ", effect " + self.fx_wid.to_string())
       self.reconcile()
       return
     }
@@ -974,6 +973,7 @@ pub fn QuickChat::session_wid(self : QuickChat) -> Int {
 
 // (the panel asks for the keyboard at each summons; the host's answer, read back as it asked, is that summons' grant)
 fn QuickChat::ask_focus(self : QuickChat) -> Unit {
+  if self.revealing.untracked() { return }
   let pwid = self.panel_wid
   self.focus_given = if pwid != 0 && (self.ports.focus_no_activate)(pwid) { pwid } else { 0 }
 }
@@ -982,7 +982,7 @@ fn QuickChat::ask_focus(self : QuickChat) -> Unit {
 /// Where the listening its model asked for is: asked and not started yet (`Waiting`), started (`Started`: listening, or
 /// ended on its own, never started again till asked again), or let go only because the session's window was not
 /// granted the keyboard at a summons while the model still listens (`Paused`: a later summons answered yes resumes it).
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum QcMicTurn {
   Waiting
   Started
@@ -990,11 +990,13 @@ pub enum QcMicTurn {
 }
 
 ///|
-/// Whether the session's microphone should be open now, by the state alone: the session is listening (its model's
-/// phase), its window is there, granted (the panel's ask answered yes at this summons; the book's own window is its
-/// own grant) and holds the keyboard read by its id.
+/// QuickChatHost listens while the Windows panel waits for capture (`main.rs` present).
+/// Once revealed, the window must have been granted the keyboard and still hold it.
 pub fn QuickChat::mic_may_start(self : QuickChat) -> Bool {
-  self.mic_asked() && self.granted() && (self.ports.keyboard)(self.session_wid())
+  let wid = self.session_wid()
+  if !self.mic_asked() || wid == 0 { return false }
+  if wid == self.panel_wid && self.revealing.untracked() { return true }
+  self.granted() && (self.ports.keyboard)(wid)
 }
 
 // (its model asks this session to listen now)
@@ -1030,7 +1032,7 @@ pub fn QuickChat::reconcile(self : QuickChat) -> Unit {
     self.mic_turn = QcMicTurn::Started
     let sid = self.mic_wanted
     self.arm_silence(sid, hostapi::now())
-    hostapi::log("quick chat: the dictation is asked to start (window " + self.session_wid().to_string() + ", holding the keyboard)")
+    hostapi::log("quick chat: the dictation is asked to start (window " + self.session_wid().to_string() + ")")
     match self.dictation {
       Some(d) => d.start(sid, existing_text=st.text)
       None => ()
@@ -1088,9 +1090,21 @@ pub fn QuickChat::effect(self : QuickChat, fx : comma_app_state::QuickChatFx) ->
         }
       }
     }
+    comma_app_state::QuickChatFx::FinishMicForEdit(sid, opened_text) => {
+      self.disarm_silence()
+      self.mic_wanted = -1
+      match self.dictation {
+        Some(d) => d.finish_for_edit(sid, opened_text)
+        None => self.bridge.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::SetEditFinishing(sid, false)))
+      }
+    }
     comma_app_state::QuickChatFx::StopMic => {
       self.disarm_silence()
       self.mic_wanted = -1
+      match self.dictation {
+        Some(d) => d.stop(finish=false)
+        None => ()
+      }
       self.reconcile()
     }
     comma_app_state::QuickChatFx::DismissOverlay(sent) => {
@@ -1168,6 +1182,7 @@ pub fn QuickChat::close_now(self : QuickChat) -> Unit {
   if self.panel_wid != 0 {
     let pwid = self.panel_wid
     self.panel_wid = 0
+    ui::window_set_hit_rects(pwid, [])
     (self.ports.ignores_mouse)(pwid, true)
     (self.ports.close)(pwid)
   }
@@ -1177,6 +1192,7 @@ pub fn QuickChat::close_now(self : QuickChat) -> Unit {
     (self.ports.close)(fwid)
   }
   self.book.close(quick_chat_what)
+  self.revealing.set(false)
   self.destroy_screen_target()
   match active_quick_chat.v {
     Some(cur) if cur.fx_wid == 0 && cur.panel_wid == 0 => active_quick_chat.v = None
@@ -1191,11 +1207,6 @@ pub fn QuickChat::close_now(self : QuickChat) -> Unit {
 }
 
 fn QuickChat::handle_external_close(self : QuickChat, closed_wid : Int) -> Unit {
-  // (a window of its own told closed that the host still holds: closed there too, never left on the screen. A stopgap
-  // for the Invar host's id reuse race, removed once Invar's fix comes with a pin bump)
-  if (self.ports.drop_left)(closed_wid) {
-    hostapi::log("quick chat: window " + closed_wid.to_string() + " told closed while the host held it: closed there")
-  }
   if closed_wid == self.fx_wid {
     self.fx_wid = 0
   }
@@ -1209,6 +1220,9 @@ fn QuickChat::handle_external_close(self : QuickChat, closed_wid : Int) -> Unit 
 /// Clean shutdown on app exit: releases global hotkey, stops dictation worker, destroys GPU targets and closes windows.
 pub fn QuickChat::shutdown(self : QuickChat) -> Unit {
   self.close_now()
+  // Invar releases the bound program when the main window unmounts.
+  self.effect_pass = None
+  self.effect_owner = None
   if self.held_global {
     hostapi::hotkey_clear(quick_chat_hotkey)
     self.held_global = false
@@ -1233,6 +1247,84 @@ pub fn QuickChat::send(self : QuickChat, words : String) -> Unit {
   hostapi::window_set_visible(0, true)
   let _ = hostapi::window_front_id(0)
   self.close_now()
+}
+
+///|
+/// Timeout (ms) before Quick Chat ends its click-through reveal phase even if no capture frame arrived
+/// (Electron `main.rs:100` `REVEAL_TIMEOUT = 1.5`).
+pub let QUICK_CHAT_REVEAL_TIMEOUT_MS : Double = 1500.0
+
+fn QuickChat::begin_reveal(self : QuickChat) -> Unit {
+  self.reveal_drawn = 0
+  self.reveal_last_tick = -1
+  if !self.revealing.untracked() {
+    self.revealing.set(true)
+  }
+}
+
+fn QuickChat::end_reveal(self : QuickChat) -> Unit {
+  self.reveal_drawn = 0
+  self.reveal_last_tick = -1
+  if !self.revealing.untracked() { return }
+  self.revealing.set(false)
+  let phase = self.bridge.model.quick_chat.state.untracked().phase
+  if self.panel_wid != 0 && (self.ports.is_open)(self.panel_wid) &&
+     (phase == comma_app_state::QuickChatOverlayPhase::QcListening || phase == comma_app_state::QuickChatOverlayPhase::QcEditing) {
+    self.ask_focus()
+    self.reconcile()
+  }
+}
+
+///|
+/// Invar updates the target on success. A stream can also fail after reveal: drop its last
+/// frame immediately so the desktop stays live. Ignore a late report for a previous display.
+pub fn QuickChat::on_display_stream(self : QuickChat, ev : hostapi::DisplayCaptureResult) -> Unit {
+  if ev.ok || ev.id != self.stream_id || self.stream_id <= 0 { return }
+  guard self.screen_target is Some(t) else { return }
+  if ev.layer_id != t.layer_id() { return }
+  self.destroy_screen_target()
+  self.end_reveal()
+}
+
+///|
+/// Count at most one successful captured draw per FX clock tick. Several reactive
+/// changes within a tick can redraw the canvas before the window presents it.
+pub fn QuickChat::on_fx_frame(self : QuickChat, has_screen : Bool, tick : Int) -> Unit {
+  if !self.revealing.untracked() {
+    return
+  }
+  if self.stream_id <= 0 {
+    self.end_reveal()
+    return
+  }
+  if !has_screen {
+    self.reveal_drawn = 0
+    self.reveal_last_tick = -1
+    return
+  }
+  if tick <= self.reveal_last_tick {
+    return
+  }
+  self.reveal_last_tick = tick
+  self.reveal_drawn = self.reveal_drawn + 1
+  if self.reveal_drawn >= 2 {
+    self.end_reveal()
+  }
+}
+
+///|
+/// Applies Quick Chat's declarative clickable regions to `wid`. Invar treats `[]` as "disable region mode (full
+/// window clickable)" and a zero-sized sentinel rect as "active region mode with 0 valid regions (full pass-through)",
+/// so empty `rects` maps to `[(0.0, 0.0, 0.0, 0.0)]` to keep the window click-through during reveal or leaving.
+pub fn qc_apply_hit_rects(wid : Int, rects : Array[(Double, Double, Double, Double)]) -> Unit {
+  if wid <= 0 {
+    return
+  }
+  if rects.length() == 0 {
+    ui::window_set_hit_rects(wid, [(0.0, 0.0, 0.0, 0.0)])
+  } else {
+    ui::window_set_hit_rects(wid, rects)
+  }
 }
 
 ///|
@@ -1264,15 +1356,34 @@ fn QuickChat::hold_for_failure(self : QuickChat, st : comma_app_state::QuickChat
   hostapi::log("quick chat: the send failed as its words left: its message stands in the box")
 }
 
-fn QuickChat::fx_window_tree(self : QuickChat, root : view::View) -> Unit {
+// The first get binds the shader to its view. A pass remembers a failed compile,
+// so share only a successful one and retry failures on the next summons.
+fn QuickChat::shared_effect_pass(self : QuickChat) -> Option[ui::GpuPass] {
+  guard self.effect_owner is Some(owner) else { return None }
+  if !owner.alive() || !hostapi::layer_supported() { return None }
+  match self.effect_pass {
+    Some(pass) if pass.ready() => return Some(pass)
+    _ => ()
+  }
+  let pass = ui::GpuPass::portable(comma_app::namedrop_shader())
+  if pass.get(owner) is Some(_) { self.effect_pass = Some(pass) }
+  Some(pass)
+}
+
+pub fn QuickChat::fx_window_tree(self : QuickChat, root : view::View) -> Unit {
   let _ = root.fill().points(view::Live::Is(false))
   comma_app::quick_chat_effect_node(
     root,
     self.bridge.model,
+    effect_pass=self.shared_effect_pass(),
+    revealing=fn() { self.revealing.get() },
     screen_target_by=Some(fn() {
       let _ = self.screen_target_gen.get()
       self.screen_target
     }),
+    on_frame=fn(vals, drawn, tick) {
+      self.on_fx_frame(drawn && vals.has_screen > 0.5, tick)
+    },
     // (Windows: the windows go by their time, `leave_due`, never at the wave's end: a send that failed as its words left
     // keeps its message in the box FAILED_SECONDS more, the wave over, as the native host's did)
     on_exit_done=fn() {
@@ -1303,7 +1414,30 @@ pub fn QuickChat::panel_window_tree(self : QuickChat, root : view::View, wid~ : 
   comma_app::set_chat_layer(layer)
   // (its focus read by its own id: `this_window_focused` in this tree reads the main window's)
   let focused = fn() { (self.ports.keyboard)(wid) }
-  comma_app::quick_chat_panel_node(root, self.bridge.model, auto_focus=true, focused~, rise=fn() { self.words_rise })
+  // Separate reveal timeout owned by `root` (automatically cancelled on disposal; no global before-frame hook).
+  root.reacts(fn() { self.revealing.get() }, fn(rev : Bool) {
+    if rev && wid == self.panel_wid {
+      let gen = self.capture_gen
+      let _ = ui::after(root, QUICK_CHAT_REVEAL_TIMEOUT_MS, fn() {
+        if root.alive() && wid == self.panel_wid && self.capture_gen == gen && self.revealing.untracked() {
+          self.end_reveal()
+        }
+      }, later=true)
+    }
+  })
+  comma_app::quick_chat_panel_node(
+    root,
+    self.bridge.model,
+    auto_focus=true,
+    focused~,
+    rise=fn() { self.words_rise },
+    revealing=fn() { self.revealing.get() },
+    on_hit_rects=fn(rects : Array[(Double, Double, Double, Double)]) {
+      if self.words_layer() && wid == self.panel_wid {
+        qc_apply_hit_rects(wid, rects)
+      }
+    },
+  )
   root.reacts(fn() { self.bridge.model.quick_chat.state.get() }, fn(st : comma_app_state::QuickChatState) {
     self.hold_for_failure(st)
   }, at_start=false)

@@ -1,0 +1,92 @@
+import "comma_protocol"
+
+let flags_path : String = "/v1/comma/me/desktop-flags"
+let flags_both : String = "{\"ok\":true,\"proactivity_enabled\":true,\"point_to_ask_enabled\":true}"
+let flags_off : String = "{\"ok\":true,\"proactivity_enabled\":false,\"point_to_ask_enabled\":false}"
+
+test "desktop flags: one PUT at a time, one field per write, both results published without a list read" {
+  let h = qc_host(); let c = h.core
+  debug_assert(c.desktop_flags_ready() && !c.proactivity_enabled() && !c.point_to_ask_enabled(), "missing fields default off")
+  h.cmd(.SetDesktopFlag("proactivity_enabled", true))
+  h.cmd(.SetDesktopFlag("point_to_ask_enabled", true))
+  debug_assert(sa_count(h, "PUT", flags_path) == 1 && pb_body(h, "PUT", flags_path) == "{\"proactivity_enabled\":true}", "second queued")
+  debug_assert(c.desktop_flag_saving("proactivity_enabled") && c.desktop_flag_saving("point_to_ask_enabled"), "both pending")
+  let rev = c.version_account()
+  debug_assert(h.respond("PUT", flags_path, 200, "{\"ok\":true,\"proactivity_enabled\":true,\"point_to_ask_enabled\":false}"), "first")
+  debug_assert(c.version_account() > rev && c.proactivity_enabled() && !c.point_to_ask_enabled(), "immediate")
+  debug_assert(!c.desktop_flag_saving("proactivity_enabled") && pb_body(h, "PUT", flags_path) == "{\"point_to_ask_enabled\":true}", "second")
+  debug_assert(h.respond("PUT", flags_path, 200, flags_both), "second answered")
+  debug_assert(c.proactivity_enabled() && c.point_to_ask_enabled() && !h.has_request("GET", comma_protocol::WORKSPACES_PATH), "no refresh")
+}
+
+test "desktop flags: admin stop and later enable survive both kinds of late read, later reads still govern" {
+  let h = qc_host(); let c = h.core
+  let both = point_list(",\"proactivity_enabled\":true,\"point_to_ask_enabled\":true")
+  c.on_workspaces(both, request=c.fresh_id())
+  debug_assert(c.proactivity_enabled() && c.point_to_ask_enabled(), "list grants both")
+  let cached = comma_protocol::encode(c.kept_json("workspaces").unwrap_or(both))
+  debug_assert(!cached.contains("proactivity_enabled") && !cached.contains("point_to_ask_enabled"), "memory only")
+  h.cmd(.SetDesktopFlag("proactivity_enabled", true))
+  h.cmd(.Extra(.RequestsWatch("missing")))
+  debug_assert(h.respond("PUT", flags_path, 200, flags_off), "admin stop")
+  debug_assert(h.respond("GET", comma_protocol::WORKSPACES_PATH, 200, comma_protocol::encode(both)), "earlier list")
+  debug_assert(!c.proactivity_enabled() && !c.point_to_ask_enabled(), "old list cannot restore either")
+  h.cmd(.SetDesktopFlag("point_to_ask_enabled", true))
+  h.cmd(.Extra(.RequestsWatch("another")))
+  debug_assert(h.respond("PUT", flags_path, 200, flags_both), "enabled")
+  debug_assert(h.fail("GET", comma_protocol::WORKSPACES_PATH, "offline"), "earlier request failed")
+  debug_assert(c.proactivity_enabled() && c.point_to_ask_enabled(), "old failure cannot clear either")
+  c.on_workspaces(comma_protocol::jobj([]), request=c.fresh_id())
+  debug_assert(!c.proactivity_enabled() && !c.point_to_ask_enabled(), "new failure clears both")
+  c.on_workspaces(both, request=c.fresh_id())
+  c.on_workspaces(point_list(""), request=c.fresh_id())
+  debug_assert(!c.proactivity_enabled() && !c.point_to_ask_enabled(), "missing grants revoke both")
+}
+
+test "desktop flags: refused and malformed writes retain the last server values and release the queue" {
+  let h = qc_host(); let c = h.core
+  c.on_workspaces(point_list(",\"point_to_ask_enabled\":true"), request=c.fresh_id())
+  h.cmd(.SetDesktopFlag("proactivity_enabled", true))
+  h.cmd(.SetDesktopFlag("point_to_ask_enabled", false))
+  debug_assert(h.respond("PUT", flags_path, 500, "{}"), "refused")
+  debug_assert(c.desktop_flag_failed("proactivity_enabled"), "failure visible")
+  debug_assert(h.respond("PUT", flags_path, 200, "{\"ok\":true,\"point_to_ask_enabled\":false}"), "incomplete")
+  debug_assert(!c.proactivity_enabled() && c.point_to_ask_enabled() && c.desktop_flag_failed("point_to_ask_enabled"), "no partial update")
+}
+
+test "desktop flags: account switch and sign-out retire queued and in-flight writes" {
+  let h = pb_host(); let c = h.core
+  h.cmd(.Extra(.AddAccount))
+  pb_signed_in(h, "u_2", "kai@example.com", "bearer-2")
+  for switching in [true, false] {
+    c.on_workspaces(point_list(",\"proactivity_enabled\":true,\"point_to_ask_enabled\":true"), request=c.fresh_id())
+    h.cmd(.SetDesktopFlag("proactivity_enabled", false))
+    h.cmd(.SetDesktopFlag("point_to_ask_enabled", false))
+    debug_assert(h.has_request("PUT", flags_path), "write started")
+    if switching { h.cmd(.Extra(.SwitchAccount("u_1"))) } else { h.cmd(.SignOut) }
+    let _ = h.respond("PUT", flags_path, 200, flags_both)
+    debug_assert(!h.has_request("PUT", flags_path) && !c.desktop_flag_saving("point_to_ask_enabled"), "queue dropped")
+    debug_assert(!c.desktop_flags_ready() && !c.proactivity_enabled() && !c.point_to_ask_enabled(), "nothing inherited")
+  }
+}
+
+test "desktop flags: guests cannot write even after the workspace list arrives" {
+  let h = FakeHost::new(web_cookie_host_info())
+  h.now = 1700000000000L
+  h.start()
+  debug_assert(h.respond("GET", "/v1/comma/auth/session", 200, "{\"expires_at\":2000000000,\"session_id\":\"44444444-4444-4444-8444-444444444444\",\"user\":{\"id\":\"g_h\",\"email\":\"guest@example.com\",\"kind\":\"guest\"}}"), "guest")
+  debug_assert(h.respond("GET", comma_protocol::WORKSPACES_PATH, 200, comma_protocol::encode(point_list(""))), "workspace")
+  debug_assert(h.core.desktop_flags_ready() && h.core.is_guest(), "guest list ready")
+  h.cmd(.SetDesktopFlag("proactivity_enabled", true))
+  debug_assert(!h.has_request("PUT", flags_path), "no guest writes")
+}
+
+test "desktop flags: a write without a lease releases both waiting controls" {
+  let c = Core::new(test_host_info())
+  c.desktop_writes.push(("proactivity_enabled", true))
+  c.desktop_writes.push(("point_to_ask_enabled", true))
+  c.send_desktop_flag()
+  for key in ["proactivity_enabled", "point_to_ask_enabled"] {
+    debug_assert(!c.desktop_flag_saving(key) && c.desktop_flag_failed(key), "release and report " + key)
+  }
+}

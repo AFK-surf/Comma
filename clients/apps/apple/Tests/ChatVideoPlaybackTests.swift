@@ -15,9 +15,9 @@ import XCTest
     func testVideoCoverAndPlaybackReadBoundedRangesFromTheMessage() async throws {
         let harness = try StoreHarness()
         await harness.start()
-        let url = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "chat-video", withExtension: "mp4"))
-        let bytes = try Data(contentsOf: url)
+        let bytes = try SyntheticChatVideo.makeData()
         let maximum = ChatVideoAsset.chunkSize
+        XCTAssertGreaterThan(bytes.count, maximum, "Synthetic video must exceed 1 MiB to exercise multi-chunk reads")
         harness.core.on("files.readRange") { params in
             let offset = (params["offset"] as? NSNumber)?.intValue ?? 0
             let length = (params["length"] as? NSNumber)?.intValue ?? 0
@@ -47,7 +47,14 @@ import XCTest
         player.play()
         await fulfillment(of: [played], timeout: 10)
         XCTAssertGreaterThan(player.currentTime().seconds, 0.2)
-        XCTAssertFalse(harness.core.calls("files.readRange").isEmpty)
+        let rangeCalls = harness.core.calls("files.readRange")
+        XCTAssertGreaterThanOrEqual(rangeCalls.count, 2, "Video playback must issue multiple bounded range reads")
+        let readPastFirstChunk = rangeCalls.contains { params in
+            let offset = (params["offset"] as? NSNumber)?.intValue ?? 0
+            let length = (params["length"] as? NSNumber)?.intValue ?? 0
+            return offset >= maximum && offset < bytes.count && length > 0
+        }
+        XCTAssertTrue(readPastFirstChunk, "Video decoding must read ranges past the first 1 MiB chunk")
         XCTAssertTrue(harness.core.calls("files.read").isEmpty, "Video never uses the whole-file image read")
 
         player.pause()

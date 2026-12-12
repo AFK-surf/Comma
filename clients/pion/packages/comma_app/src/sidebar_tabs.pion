@@ -192,7 +192,7 @@ fn side_apps_closed(m : comma_app_state::AppModel, act : () -> Unit) -> Unit {
 
 ///|
 /// How a computer's screen stands in its host's view (ScreenStreamStage.tsx `state`).
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum ScreenNow {
   ScreenConnecting
   ScreenLive

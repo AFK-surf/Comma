@@ -17,7 +17,12 @@ import {
   type ReactNode,
   type WheelEvent as ReactWheelEvent,
 } from "react";
-import { Dialog as RacDialog, Modal, ModalOverlay } from "react-aria-components";
+import {
+  Button as AriaButton,
+  Dialog as RacDialog,
+  Modal,
+  ModalOverlay,
+} from "react-aria-components";
 
 /** One thing the card on screen can be done with, on its key (the card shows its own buttons). */
 export type HomeReelAction = {
@@ -221,14 +226,14 @@ export function HomeReel({
           className="comma-fp-deck-sheet comma-ig-reel"
           data-testid={testId}
         >
-          <button
+          {/* React Aria's keyboard modality draws its ring: a pointer-opened reel shows none. */}
+          <AriaButton
             aria-label={isZh ? "关闭" : "Close"}
             className="comma-ig-reel-close"
-            onClick={onClose}
-            type="button"
+            onPress={onClose}
           >
             <XIcon />
-          </button>
+          </AriaButton>
           {tools ? <div className="comma-ig-reel-tools">{tools}</div> : null}
           <div
             className="comma-ig-reel-stage"

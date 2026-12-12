@@ -100,14 +100,10 @@ theorem anthropic_body_parts {cfg : Term} {msgs tools : List Term} {mode : Strin
   have tailKeys : kk ≠ "stream" ∧ kk ≠ "output_config" := by
     simp only [List.mem_cons, List.not_mem_nil, or_false] at hkk
     rcases hkk with rfl | rfl | rfl <;> decide
-  split at h
-  · simp only [Session.pure_ok_iff, Prod.mk.injEq] at h
-    rw [h.1, pget_put_other _ _ (Ne.symm tailKeys.1)]; rfl
-  · simp only [Session.pure_ok_iff, Prod.mk.injEq] at h
-    rw [h.1]
-    split
-    · rw [pget_put_other _ _ (Ne.symm tailKeys.2)]; rfl
-    · rfl
+  simp only [Session.pure_ok_iff, Prod.mk.injEq] at h
+  rw [h.1]
+  split <;> (try rw [pget_put_other _ _ (Ne.symm tailKeys.1)]) <;>
+    split <;> (try rw [pget_put_other _ _ (Ne.symm tailKeys.2)]) <;> rfl
 
 theorem cache_out_erase {s t e tr mk s' t' : Term} {ms out : List Term}
     (h : Request.cache s t (list ms) e tr mk = .tuple [s', t', list out]) :

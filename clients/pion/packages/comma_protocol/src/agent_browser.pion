@@ -25,7 +25,7 @@ pub fn browser_view_events_path(workspace : String, agent : String, session : St
 }
 
 // `bindingSchema` (session-browsers.ts:18).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct SessionBrowserBinding {
   pub agent_id : String
   pub session_id : String
@@ -39,7 +39,7 @@ pub struct SessionBrowserBinding {
 }
 
 // `BrowserViewTab` (contract.ts:3255).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct BrowserViewTab {
   pub tab_id : String
   pub title : String
@@ -47,7 +47,7 @@ pub struct BrowserViewTab {
 }
 
 // `eventSchema.frame` (browser-views.ts:46).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct BrowserViewFrame {
   pub data : String
   pub tab_id : String
@@ -56,7 +56,7 @@ pub struct BrowserViewFrame {
 }
 
 // `eventSchema` (browser-views.ts:41).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct BrowserViewEvent {
   pub browser : SessionBrowserBinding
   pub can_control : Bool
@@ -64,14 +64,14 @@ pub struct BrowserViewEvent {
 }
 
 // `resultSchema` (browser-views.ts:29).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct BrowserViewCommandResult {
   pub browser : SessionBrowserBinding
   pub tabs : Option[Array[BrowserViewTab]]
 }
 
 // `BrowserViewInput` (contract.ts:3265, browser-views.ts:58).
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum BrowserViewInput {
   Text(String)
   Navigate(String)

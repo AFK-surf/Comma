@@ -32,6 +32,8 @@ pub struct LocalModelsBridge {
   // Desktop local-file snapshot hook (`P1-301`): ready(ws) -> Bool, send(req_id, ws, conv, text, [(path, name, media_type)])
   mut on_local_files_ready : Option[(String) -> Bool]
   mut on_local_files_send : Option[(Int, String, String, String, Array[(String, String, String)]) -> Unit]
+  // (the host told of each committed message's local files: it binds their snapshots, Main's `markBound`)
+  mut on_local_files_committed : Option[(Array[String]) -> Unit]
   // thread -> [(key, path, name, media_type, size)]
   staged_local_files : Map[String, Array[(String, String, String, String, Int64)]]
   // req_id -> (conv, thread, reply_to, [(key, path, name, media_type, size)]) preserved while snapshot/register is in flight
@@ -53,6 +55,7 @@ pub fn LocalModelsBridge::new() -> LocalModelsBridge {
     on_host_rpc: None,
     on_local_files_ready: None,
     on_local_files_send: None,
+    on_local_files_committed: None,
     staged_local_files: Map::new(),
     in_flight_local_files: Map::new(),
     mixed_sends: [],
@@ -275,6 +278,22 @@ pub fn Bridge::local_files_failed(self : Bridge, req_id : Int, _conv : String, r
 
 ///|
 /// Registers the desktop host's local-file snapshot readiness check and send handler (`P1-301`).
+///|
+/// Told the local file refs of each message the core read committed (`chat.follow.onCommitted`).
+pub fn Bridge::on_local_files_committed(self : Bridge, f : (Array[String]) -> Unit) -> Unit {
+  self.extra.local_models.on_local_files_committed = Some(f)
+}
+
+// (each committed message's local files to the host, once; taken and dropped where no host binds them)
+fn Bridge::committed_local_files_from_core(self : Bridge) -> Unit {
+  for refs in self.ports.core.take_committed_local_files() {
+    match self.extra.local_models.on_local_files_committed {
+      Some(f) => f(refs)
+      None => ()
+    }
+  }
+}
+
 pub fn Bridge::on_local_files_send(
   self : Bridge,
   ready : (String) -> Bool,

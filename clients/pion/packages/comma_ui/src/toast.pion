@@ -15,7 +15,7 @@ import "view"
 
 ///|
 /// A toast's intent (ToastIntent): its glyph and colour.
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum Intent {
   Info
   Success
@@ -27,7 +27,7 @@ pub enum Intent {
 /// A toast shown: title, optional description, intent, optional leading person avatar name (`avatar`, 20px circle
 /// replacing the intent glyph), optional file transfer filename (`file_name`), and optional transfer progress fraction
 /// (`progress` in `0.0..1.0`).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct ToastSaid {
   id : Int
   title : String

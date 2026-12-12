@@ -360,10 +360,7 @@ defmodule BridgeForTeams.TriageEngineFixture do
     previous_base_url = SystemsRuntime.get_env(:salix_im, :slack_api_base_url)
     previous_review_ingress = SystemsRuntime.get_env(:salix_im, :slack_triage_review_ingress)
 
-    port =
-      SalixIM.TestSupport.BanditServer.start!(fn port ->
-        {Bandit, plug: SlackLoopback, port: port, startup_log: false}
-      end)
+    port = SalixIM.TestSupport.BanditServer.start_plug!(SlackLoopback)
 
     SystemsRuntime.put_env(:salix_im, :slack_message_mirror_reader_mod, ClickHouseReader)
     SystemsRuntime.put_env(:salix_im, :slack_api_base_url, "http://127.0.0.1:#{port}/api")
@@ -1029,17 +1026,26 @@ defmodule BridgeForTeams.TriageEngineFixture do
 
       value
     else
-      poll_eventually(fun, attempts, 5)
+      poll_eventually(fun, max(attempts, 0) * 25, 4, 1)
     end
   end
 
-  defp poll_eventually(fun, 0, _sleep_ms), do: fun.()
-
-  defp poll_eventually(fun, attempts, sleep_ms) do
+  defp poll_eventually(fun, remaining_ms, yields_left, sleep_ms) do
     case fun.() do
       value when value in [nil, false, []] ->
-        SystemsRuntime.Proc.sleep(sleep_ms)
-        poll_eventually(fun, attempts - 1, min(sleep_ms * 2, 25))
+        cond do
+          yields_left > 0 ->
+            :erlang.yield()
+            poll_eventually(fun, remaining_ms, yields_left - 1, sleep_ms)
+
+          remaining_ms > 0 ->
+            step = min(sleep_ms, remaining_ms)
+            SystemsRuntime.Proc.sleep(step)
+            poll_eventually(fun, remaining_ms - step, 0, min(sleep_ms * 2, 25))
+
+          true ->
+            value
+        end
 
       value ->
         value

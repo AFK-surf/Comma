@@ -1,4 +1,5 @@
 import type { CallFn } from "@comma/core-client";
+import { readBrowserMediaBlob } from "@comma/core/browser-media";
 import type { ChatAttachment } from "@comma/core/chat";
 import { isGroupImagePreviewPath, isTaskFilePath } from "@comma/core/chat";
 import { readFileBlob } from "../../../../../runtime-files/fileSources";
@@ -61,9 +62,8 @@ export async function readAttachmentImage(
       );
   }
   // A file on this device: its preview is all the renderer has.
-  const response = await fetch(previewUrl, {
-    signal: signal ?? null,
+  return readBrowserMediaBlob(previewUrl, {
+    signal,
+    errorMessage: "Image could not be read.",
   });
-  if (!response.ok) throw new Error("Image could not be read.");
-  return response.blob();
 }

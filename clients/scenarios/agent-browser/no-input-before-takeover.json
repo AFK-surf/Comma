@@ -1,0 +1,35 @@
+{
+  "v": 1,
+  "id": "agent-browser.no-input-before-takeover",
+  "surface": "app",
+  "env": {
+    "viewport": [1440, 900],
+    "dpr": 2,
+    "theme": "light",
+    "locale": "en",
+    "motion": "normal",
+    "epochMs": 1700000000000,
+    "seed": 7
+  },
+  "fixture": { "mode": "task_agent_browser", "taskId": "t-smoke" },
+  "reducedMotionCheck": false,
+  "steps": [
+    { "op": "act", "kind": "click", "target": "browser.open" },
+    { "op": "step_frames", "count": 4 },
+    { "op": "act", "kind": "browser_click", "target": "browser.canvas" },
+    {
+      "op": "check",
+      "id": "before_takeover",
+      "nodes": ["browser.panel"],
+      "expect": { "browserInputs": 0, "browserControlling": false }
+    },
+    { "op": "act", "kind": "click", "target": "browser.take_control" },
+    { "op": "act", "kind": "browser_click", "target": "browser.canvas" },
+    {
+      "op": "check",
+      "id": "after_takeover",
+      "nodes": ["browser.panel"],
+      "expect": { "browserInputsMin": 1, "browserControlling": true }
+    }
+  ]
+}

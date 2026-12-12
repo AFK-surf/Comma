@@ -10,6 +10,7 @@ import {
   appPreferencesSchema,
   defaultAppPreferences,
   defaultCommaClientSettings,
+  offProactivityState,
   type AppPreferences,
   type AppPreferencesPatch,
   type NativeStateBridge,
@@ -157,13 +158,10 @@ const dropdownOptions = () =>
 /** Lane F's state as Main reports it, with today's count of suggestions shown. */
 function suggestionState(shownCount: number) {
   return {
+    ...offProactivityState,
     sensorStatus: "running" as const,
     accessibilityGranted: true,
-    filesAndFoldersScope: "electron_main" as const,
-    screenRecordingRequested: false,
-    mutedApps: [],
-    allowlistedPasteApps: [],
-    todayStats: { shownCount, dailyShowLimit: 8, t1Calls: 0, dailyT1Limit: 120 },
+    todayStats: { ...offProactivityState.todayStats, shownCount },
     authEpoch: 1,
   };
 }
@@ -285,6 +283,58 @@ describe("AppSettingsRoute", () => {
     expect(summary).toBeEnabled();
     expect(start).toBeEnabled();
   });
+
+  it("shows only the account's effective desktop flags and keeps them on a failed save", async () => {
+    const refused = vi.spyOn(toast, "error");
+    const saving = Promise.withResolvers<null>();
+    const core = createScriptedCore({
+      calls: (name) =>
+        name === "workspace.updateDesktopFlags" ? saving.promise : null,
+    });
+    const list = { status: "ready", workspaces: [] };
+    core.emit("workspaces", list);
+    renderSettings(undefined, undefined, core);
+    await user.click(screen.getByRole("button", { name: "Debug" }));
+    const ask = () => setting("debug.point-to-ask.enabled").getByRole("switch");
+    const suggest = () => setting("debug.proactivity.enabled").getByRole("switch");
+    expect(ask()).not.toBeChecked();
+    expect(suggest()).not.toBeChecked();
+    await user.click(ask());
+    expect(ask()).toBeDisabled();
+    expect(ask()).not.toBeChecked();
+    expect(suggest()).toBeEnabled();
+    expect(core.sentTo("workspace.updateDesktopFlags")).toEqual([
+      { point_to_ask_enabled: true },
+    ]);
+    saving.reject(new Error("forbidden"));
+    await flush();
+    expect(refused).toHaveBeenCalledOnce();
+    expect(ask()).toBeEnabled();
+    expect(ask()).not.toBeChecked();
+    act(() => core.emit("workspaces", { ...list, proactivityEnabled: true }));
+    await flush();
+    expect(suggest()).toBeChecked();
+    expect(ask()).not.toBeChecked();
+    act(() => core.emit("workspaces", list));
+    await flush();
+    expect(suggest()).not.toBeChecked();
+  });
+
+  it("hides desktop flags from guests even on a Debug link", async () => {
+    window.location.hash = "#/settings?category=debug";
+    try {
+      renderSettings({ ...defaultAuth(), isGuest: true });
+      await flush();
+      expect(screen.queryByRole("button", { name: "Debug" })).toBeNull();
+      expect(screen.queryByRole("switch", { name: "Enable Point to Ask" })).toBeNull();
+      expect(
+        screen.queryByRole("switch", { name: "Enable proactive suggestions" })
+      ).toBeNull();
+    } finally {
+      window.location.hash = "";
+    }
+  });
+
   it("asks for a restart while Reach my computers differs from what the app started with", async () => {
     let preferences = appPreferencesSchema.parse({
       clientSettings: defaultCommaClientSettings,
@@ -1481,42 +1531,87 @@ describe("AppSettingsRoute", () => {
     expect(readStoredClientSettings().openCommaShortcut).toEqual(openCommaShortcut);
   });
 
-  it("offers the Proactivity page only while the server's flag is on for the account", async () => {
-    installNativeBridgeMock({ platform: "electron", os: "macos" });
+  it("keeps Briefing separate and opens Proactive suggestions only when offered", async () => {
+    vi.spyOn(window.navigator, "platform", "get").mockReturnValue("MacIntel");
+    const state = createNativeStateBridgeMock(() => suggestionState(0));
+    const listDrafts = vi.fn(async () => ({ ok: true, drafts: [] }));
+    const pickAuthorizedDocFolder = vi.fn(async () => ({ path: "/Users/lin/Notes" }));
+    const openPrivacySettings = vi.fn(async () => ({ opened: true }));
+    installNativeBridgeMock({
+      platform: "electron",
+      os: "macos",
+      macApps: { openPrivacySettings },
+      proactivity: { pickAuthorizedDocFolder, state, listDrafts },
+    });
     let offered = false;
     const core = createScriptedCore({
-      values: (topic) =>
-        topic.topic === "workspaces"
-          ? {
-              status: "ready",
-              workspaces: [
-                { id: "ws_own", groupId: "grp_own", name: "Own", kind: "standard" },
-              ],
-              ...(offered ? { proactivityEnabled: true } : {}),
-            }
-          : undefined,
+      values: (topic) => {
+        if (topic.topic === "workspace") return resolvedWorkspace("ws_own");
+        if (topic.topic === "workspaces") {
+          return {
+            status: "ready",
+            workspaces: [
+              { id: "ws_own", groupId: "grp_own", name: "Own", kind: "standard" },
+            ],
+            proactivityEnabled: offered,
+          };
+        }
+        return undefined;
+      },
     });
-    raisedOn.category = "recommendations";
+    const name = "Proactive suggestions";
+    raisedOn.category = "proactivity";
     try {
       renderSettings(defaultAuth(), undefined, core);
       await flush();
       expect(
-        screen.queryByRole("button", { name: /^Proactive suggestions$/ })
-      ).not.toBeInTheDocument();
-      expect(
-        document.querySelector('[data-setting-id="proactivity.files.sensor"]')
-      ).toBeNull();
-
+        screen.getByRole("button", { name: "General", current: "page" })
+      ).toBeVisible();
+      expect(screen.queryByRole("button", { name })).toBeNull();
+      const briefing = screen.getByRole("button", { name: "Briefing" });
+      await user.click(briefing);
+      await flush();
+      expect(document.querySelector('[data-setting-id^="proactivity."]')).toBeNull();
       offered = true;
       act(() => core.changed("workspaces"));
       await flush();
-      // Merged into Recommendations: no duplicate standalone Proactivity item in the sidebar.
+      const sidebar = screen.getByRole("navigation", { name: "Settings sections" });
+      const buttons = within(sidebar).getAllByRole("button");
+      const suggestions = within(sidebar).getByRole("button", { name });
+      expect(buttons[buttons.indexOf(briefing) + 1]).toBe(suggestions);
+      expect(screen.getByRole("heading", { name: "Daily briefing" })).toBeVisible();
+      expect(document.querySelector('[data-setting-id^="proactivity."]')).toBeNull();
+      expect(state.subscribe).not.toHaveBeenCalled();
+      expect(listDrafts).not.toHaveBeenCalled();
+
+      await user.click(suggestions);
+      await flush();
+      expect(state.subscribe).toHaveBeenCalledOnce();
+      expect(listDrafts).toHaveBeenCalledWith({ workspaceId: "ws_own" });
+      expect(setting("proactivity.files.sensor").getByRole("switch")).toBeVisible();
+      await user.click(screen.getByRole("button", { name: "Add window" }));
+      const dialog = screen.getByRole("dialog", { name: "Exclude a window" });
+      await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
+      await user.click(screen.getByRole("button", { name: "Add folder" }));
+      await flush();
+      expect(pickAuthorizedDocFolder).toHaveBeenCalledExactlyOnceWith({});
+      expect(screen.getByText("~/Notes")).toBeInTheDocument();
+      await user.click(screen.getByRole("button", { name: "Remove ~/Notes" }));
+      await flush();
+      expect(screen.queryByText("~/Notes")).not.toBeInTheDocument();
+      await user.click(setting("proactivity.permissions.files").getByRole("button"));
+      expect(openPrivacySettings).toHaveBeenCalledExactlyOnceWith({
+        requirement: "files_and_folders",
+      });
+
+      offered = false;
+      act(() => core.changed("workspaces"));
+      await flush();
       expect(
-        screen.queryByRole("button", { name: /^Proactive suggestions$/ })
-      ).not.toBeInTheDocument();
-      expect(
-        document.querySelector('[data-setting-id="proactivity.files.sensor"]')
-      ).not.toBeNull();
+        screen.getByRole("button", { name: "General", current: "page" })
+      ).toBeVisible();
+      expect(screen.queryByRole("button", { name })).toBeNull();
+      expect(document.querySelector('[data-setting-id^="proactivity."]')).toBeNull();
     } finally {
       raisedOn.category = undefined;
     }
@@ -1791,15 +1886,14 @@ describe("AppSettingsRoute", () => {
     });
     // On a Mac, where the page works (jsdom's own user agent names the host's system).
     vi.spyOn(window.navigator, "platform", "get").mockReturnValue("MacIntel");
-    // Legacy deep link "proactivity" normalizes to "recommendations".
     raisedOn.category = "proactivity";
     try {
       renderSettings(undefined, undefined, core);
       await flush();
 
       expect(
-        screen.queryByRole("button", { name: /^Proactive suggestions$/ })
-      ).not.toBeInTheDocument();
+        screen.getByRole("button", { name: "Proactive suggestions", current: "page" })
+      ).toBeVisible();
       expect(proactivity.listDrafts).toHaveBeenCalledWith({ workspaceId: "ws-2" });
       // Opening the page has Main read this Mac's again, for the scope it is in.
       const scope = {
@@ -1809,7 +1903,7 @@ describe("AppSettingsRoute", () => {
         scopeEpoch: 1,
       };
       expect(proactivity.refreshLocalRun).toHaveBeenCalledWith(scope);
-      // Tool switches moved to Devices → This Mac; Recommendations keeps default tool + folder.
+      // Tool switches moved to Devices → This Mac; Proactive suggestions keeps the default tool and folder.
       expect(
         document.querySelector('[data-setting-id="proactivity.local-cli.codex"]')
       ).toBeNull();
@@ -2922,6 +3016,7 @@ describe("AppSettingsRoute", () => {
         if (topic.topic === "workspaces") {
           return {
             status: "ready",
+            proactivityEnabled: true,
             workspaces: [
               {
                 id: "ws_personal",
@@ -2962,7 +3057,14 @@ describe("AppSettingsRoute", () => {
     const sidebar = screen.getByRole("complementary", { name: "Settings sections" });
     expect(within(sidebar).getByText("Account & General")).toBeVisible();
     expect(within(sidebar).getByText("Organization (Acme Corp)")).toBeVisible();
-    expect(within(sidebar).getByText("Your workspace")).toBeVisible();
+    const workspaceHeading = within(sidebar).getByText("Your workspace");
+    expect(workspaceHeading).toBeVisible();
+    const workspace = within(workspaceHeading.parentElement!);
+    const buttons = workspace.getAllByRole("button");
+    const briefing = workspace.getByRole("button", { name: "Briefing" });
+    expect(buttons[buttons.indexOf(briefing) + 1]).toBe(
+      workspace.getByRole("button", { name: "Proactive suggestions" })
+    );
 
     // Routines and public Shared tasks are hidden in Team; Task requests, Apps, and Channels stay.
     expect(within(sidebar).queryByRole("button", { name: "Routines" })).toBeNull();

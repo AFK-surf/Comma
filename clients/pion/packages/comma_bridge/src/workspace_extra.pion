@@ -137,6 +137,7 @@ fn Bridge::settings_effect(self : Bridge, c : comma_app_state::SettingsCmd) -> U
     comma_app_state::SettingsCmd::CreateLabel(n, col, d) => send(extra(comma_core::ExtraCmd::CreateLabel(n, col, d)))
     comma_app_state::SettingsCmd::UpdateLabel(id, n, col, d) => send(extra(comma_core::ExtraCmd::UpdateLabel(id, n, col, d)))
     comma_app_state::SettingsCmd::DeleteLabel(id) => send(extra(comma_core::ExtraCmd::DeleteLabel(id)))
+    comma_app_state::SettingsCmd::SetDesktopFlag(key, on) => send(comma_core::CoreCmd::SetDesktopFlag(key, on))
     comma_app_state::SettingsCmd::SetLabelPolicy(a) => send(extra(comma_core::ExtraCmd::SetLabelPolicy(a)))
     comma_app_state::SettingsCmd::Unarchive(id) => send(extra(comma_core::ExtraCmd::Unarchive(id)))
     comma_app_state::SettingsCmd::ArchiveTask(id) => {
@@ -633,6 +634,10 @@ pub fn settings_feed_of(v : comma_core::ExtraView, tasks~ : Array[comma_protocol
   }
   let has_counts = tasks_loaded
   comma_app_state::SettingsFeed::{
+    desktop_flags_ready: v.desktop_flags_ready,
+    proactivity_enabled: v.proactivity_enabled,
+    point_to_ask_enabled: v.point_to_ask_enabled,
+    desktop_failures: v.desktop_failures,
     sessions: match v.sessions {
       Some(rows) => {
         let out : Array[comma_app_state::DeviceSession] = []

@@ -703,29 +703,46 @@ defmodule SalixIM.GroupTriage.LarkSuite do
 
   @doc false
   def operator_audience(batch, connect, opts) do
-    audience_opts =
-      if is_function(Keyword.get(opts, :provider_call), 5) do
-        [
-          fetch_chat: fn ->
-            call(batch, connect, "get_chat", %{"chat_id" => batch.chat_id}, opts)
-          end,
-          fetch_members: fn ->
-            case call(batch, connect, "list_chat_members", %{"chat_id" => batch.chat_id}, opts) do
-              {:ok, %{"items" => items}} when is_list(items) -> {:ok, items}
-              {:ok, items} when is_list(items) -> {:ok, items}
-              other -> other
-            end
-          end
-        ]
-      else
-        []
-      end
+    sender_ids =
+      batch.messages_json
+      |> List.wrap()
+      |> Enum.map(fn msg -> if is_map(msg), do: text(msg["sender_id"]), else: "" end)
 
-    SalixIM.OperatorAudience.classify_conversation(connect, batch.chat_id, audience_opts)
+    if sender_ids == [] or Enum.any?(sender_ids, &(&1 == "")) do
+      :unknown
+    else
+      results =
+        sender_ids
+        |> Enum.uniq()
+        |> Enum.map(&classify_operator_sender(batch, connect, &1, opts))
+
+      cond do
+        :external in results -> :external
+        Enum.all?(results, &(&1 == :internal_only)) -> :internal_only
+        true -> :unknown
+      end
+    end
   rescue
     _exception -> :unknown
   catch
     _kind, _reason -> :unknown
+  end
+
+  defp classify_operator_sender(batch, connect, open_id, opts) do
+    if is_function(Keyword.get(opts, :provider_call), 5) do
+      case call(batch, connect, "get_user", %{"user_id" => open_id}, opts) do
+        {:ok, %{"user" => %{} = user}} ->
+          SalixIM.OperatorAudience.classify_lark_user_record(user, "open_id", open_id, connect)
+
+        {:error, :external} ->
+          :external
+
+        _other ->
+          :unknown
+      end
+    else
+      SalixIM.OperatorAudience.classify_lark_person(connect, "open_id", open_id, opts)
+    end
   end
 
   @doc false

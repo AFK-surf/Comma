@@ -215,6 +215,12 @@ export default defineConfig({
       "@comma/core/collab-guest": resolve(
         "../../packages/core/src/hosts/collab-guest.ts"
       ),
+      "@comma/core/public-share": resolve(
+        "../../packages/core/src/hosts/public-share.ts"
+      ),
+      "@comma/core/browser-media": resolve(
+        "../../packages/core/src/hosts/browser-media.ts"
+      ),
       "@comma/core/markdown": resolve("../../packages/core/src/markdown/index.ts"),
       "@comma/core/api-schemas": resolve(
         "../../packages/core/src/comma/api-schemas.ts"

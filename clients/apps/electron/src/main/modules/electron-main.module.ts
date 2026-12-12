@@ -4,7 +4,11 @@ import { observeDesktopLaunch } from "../analytics-launch";
 import { clockInterval, realMainClock, type MainClock } from "../clock";
 import { ComputeNodeInstallAuthorization } from "./compute-node/install-authorization";
 import { LocalHostMaintenance } from "./compute-node/host-maintenance";
-import { homedir, hostname } from "node:os";
+import { PointToAskController, type PointToAskDeps } from "../point-to-ask";
+import { pointToAskChangedEvent } from "@comma/native-bridge";
+import type { ChatViewValue } from "@comma/core/contract";
+import type { ChatWorkspaceResolution } from "@comma/chat-contract";
+import { homedir, hostname, tmpdir } from "node:os";
 import { AccountComputeNodeService } from "./compute-node/account-service";
 import { getCommaReleaseConfig } from "../../release-config";
 import {
@@ -68,7 +72,7 @@ import {
   type ProactiveDraftPreviewState,
 } from "@comma/native-bridge";
 import { existsSync } from "node:fs";
-import { mkdir, rename as renameFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rename as renameFile, rm, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute, join } from "node:path";
 import { baseLocale, type CommaLocale } from "@comma/i18n";
 import {
@@ -181,10 +185,6 @@ import {
   type ComputeNodeRuntimeAdapter,
 } from "./compute-node";
 import {
-  RecommendationMediaService,
-  type RecommendationMediaProvider,
-} from "./recommendation-media";
-import {
   AudioCaptureService,
   type AudioCaptureProvider,
   type ScreenAccessStatus,
@@ -223,10 +223,13 @@ import {
   e2eLocalRunProvider,
   type E2eLocalRun,
 } from "../proactivity/e2e-local-run";
-import { createFileDecideClient } from "../proactivity/file-decide-client";
 import type { LocalRunDomain } from "../proactivity/local-run";
-import { createProactiveApi } from "../proactivity/proactive-api";
-import { proposalLabels } from "../proactivity/proposal-labels";
+import {
+  createFileDecideClient,
+  createSlackResolver,
+  createProactiveApi,
+} from "../proactivity/proactive-api";
+import { proactivityLabels, proposalLabels } from "../proactivity/labels";
 import { ProactivityWorkspaceSync } from "../proactivity/workspace-sync";
 import {
   gatedProactiveProposalsProvider,
@@ -236,7 +239,6 @@ import {
   type ProactiveProposalsPlatform,
 } from "../proactivity/tr-orchestrator";
 import { proxyCommaApiRequest } from "../protocol";
-import { proactivityLabels } from "../proactivity/proactivity-labels";
 import {
   createNativeAudioCaptureLoader,
   type NativeAudioLogger,
@@ -254,6 +256,12 @@ import {
 const LOCAL_FILE_CLEANUP_INTERVAL_MS = 60 * 60 * 1_000;
 
 export interface ElectronMainRuntimeDeps {
+  pointToAsk?:
+    | Pick<
+        PointToAskDeps,
+        "pointer" | "openWindow" | "openMain" | "shortcut" | "prewarm" | "destroyWindow"
+      >
+    | undefined;
   /** Main's clock, for every module it constructs; the real one by default. */
   clock?: MainClock | undefined;
   computerUse?: Pick<
@@ -299,6 +307,7 @@ export interface ElectronMainRuntimeDeps {
         | "copyFileFallback"
         | "appearance"
         | "chooseApp"
+        | "pickDocFolder"
         | "previewAnchor"
         | "sampleThumbnail"
         | "machine"
@@ -576,7 +585,6 @@ export interface ElectronMainContext {
   localFilePicker: LocalFilePickerProvider;
   nativeEventBus: NativeEventBus;
   nativeInfo: NativeInfoService;
-  recommendationMedia: RecommendationMediaProvider;
   peers: PeersProvider;
   runtimeDeps: ElectronMainRuntimeDeps;
   secureSessionStore: SecureSessionStore;
@@ -588,6 +596,7 @@ export interface ElectronMainContext {
    * while it is not running (another platform, signed out, or its helper is down).
    */
   startQuickChat(): boolean;
+  pointToAsk: PointToAskController | undefined;
   /** The menu-bar menu opened: its usage is read again when a minute old. */
   statusTrayUsageOpened(): void;
   /** The menu-bar menu's Refresh: its usage is read again now. */
@@ -610,7 +619,9 @@ export interface ElectronMainContext {
 const generatedNativePermissions = generatedNativeCapabilityManifest.map(
   (capability) => capability.permission
 );
-const mainWindowNativePermissions = generatedNativePermissions;
+const mainWindowNativePermissions = generatedNativePermissions.filter(
+  (p) => p !== "point-to-ask.control"
+);
 // The onboarding window reads the session and client settings, opens the
 // browser for plugin authorization, asks for the macOS grants, reads the
 // output volume for its sound, and closes itself; Main records its
@@ -822,6 +833,7 @@ export async function createElectronMainContext(
       ...statusTrayPreferenceContent(statusTrayPreferences),
       inProgressTasks: statusTrayTasks.tasks,
       quickChat: quickChatAvailable,
+      pointToAskEnabled: pointToAsk?.enabled,
       usage: statusTrayUsage?.snapshot,
     });
   }
@@ -830,6 +842,8 @@ export async function createElectronMainContext(
   let mainLocale: CommaLocale = deps.locale ?? baseLocale;
   let chatLocaleChanged: ((locale: CommaLocale) => void) | undefined;
   const currentMainLocale = () => mainLocale;
+  let pointToAsk: PointToAskController | undefined;
+  let activeWorkspaceId: string | undefined;
   let quickChat: QuickChatService | undefined;
   let proactivity: ProactivityService | undefined;
   let proactiveProposals: ProactiveProposalsService | undefined;
@@ -1082,6 +1096,15 @@ export async function createElectronMainContext(
   let stopWorkspacesPartitionWatch: (() => void) | undefined;
   /** The account's workspaces as the core last said them: AirDrop names and checks the one it receives for. */
   let latestWorkspaces: WorkspacesValue | undefined;
+  function syncPointToAsk(value?: WorkspacesValue) {
+    const enabled =
+      value?.status === "ready" &&
+      value.pointToAskEnabled === true &&
+      session.state().phase === "signed_in";
+    if (!pointToAsk || enabled === pointToAsk.enabled) return;
+    pointToAsk.setEnabled(enabled);
+    publishStatusTray();
+  }
   const teamBrowserPartitionsPath = join(
     dirname(deps.secureSessionFilePath),
     "team-browser-partitions.json"
@@ -1103,6 +1126,14 @@ export async function createElectronMainContext(
         state.phase === "signed_in" ? state.session.sessionId : undefined
       );
       quickChat?.sessionChanged(state);
+      if (
+        state.generation !== publishedSessionGeneration ||
+        state.phase !== "signed_in"
+      ) {
+        latestWorkspaces = undefined;
+        syncPointToAsk();
+        activeWorkspaceId = undefined;
+      }
       if (state.generation !== publishedSessionGeneration) {
         publishedSessionGeneration = state.generation;
         airDropReception.reset();
@@ -1249,6 +1280,8 @@ export async function createElectronMainContext(
           parsed?.status === "ready" && typeof parsed.workspace?.id === "string"
             ? parsed.workspace.id
             : undefined;
+        if (nextWorkspaceId !== activeWorkspaceId) pointToAsk?.cancel();
+        activeWorkspaceId = nextWorkspaceId;
         if (nextWorkspaceId) {
           workspaceKinds.set(nextWorkspaceId, kind);
         }
@@ -1287,6 +1320,7 @@ export async function createElectronMainContext(
       { topic: "workspaces" },
       (value) => {
         latestWorkspaces = (value as WorkspacesValue | null) ?? undefined;
+        syncPointToAsk(latestWorkspaces);
         // The server's flag: lanes F, T and R take it with their workspace (also when they are made later).
         proactivityWorkspace.featureChanged(
           proactivityFeatureEnabled(latestWorkspaces)
@@ -1349,7 +1383,10 @@ export async function createElectronMainContext(
           )
           .catch(() => undefined);
       },
-      () => undefined
+      () => {
+        latestWorkspaces = undefined;
+        syncPointToAsk();
+      }
     );
   }
   // The first windows depend on the session (the onboarding hold): wait for the core's startup probe, bounded so a
@@ -1543,8 +1580,68 @@ export async function createElectronMainContext(
     messagePortRegistered: Boolean(deps.createPeerMessageChannel),
     observabilityLocation: deps.observabilityFileLocation,
   });
-  const recommendationMedia = new RecommendationMediaService({ clock });
   const sessionAdmissionGuard = new MainNativeSessionAdmissionGuard(session.authority);
+  function startPointToAskService() {
+    if (!deps.pointToAsk || !coreHost) return;
+    const core = coreHost.client();
+    pointToAsk = new PointToAskController({
+      ...deps.pointToAsk,
+      clock,
+      currentScope: () =>
+        session.state().phase === "signed_in" ? activeWorkspaceId : undefined,
+      publish: (view) => nativeEventBus.emit(pointToAskChangedEvent, view),
+      subscribeHome: async (workspace, update, failed) => {
+        const home = (await sessionAdmissionGuard.runOwned(() =>
+          core.call("chat.resolveWorkspaceChat", { workspaceId: workspace })
+        )) as ChatWorkspaceResolution;
+        if (home.status !== "ready" || home.workspaceId !== workspace) {
+          failed();
+          return () => {};
+        }
+        return core.subscribe(
+          {
+            topic: "chatView",
+            surface: "point-to-ask",
+            workspace,
+            group: home.groupId,
+            conversation: home.conversationId,
+          },
+          (value) => {
+            const state = (value as ChatViewValue | null)?.state;
+            if (state) update(state);
+          },
+          failed
+        );
+      },
+      sendMessage: async (req) =>
+        (await sessionAdmissionGuard.runOwned(() =>
+          core.call("quickChat.sendMessage", req)
+        )) as QuickChatMessage,
+      prepareScreenshotRef: async (workspace, png, check) =>
+        sessionAdmissionGuard.runOwned(async () => {
+          const binding = createCurrentMainSessionApiBinding({ session });
+          const dir = await mkdtemp(join(tmpdir(), "comma-selection-"));
+          try {
+            const path = join(dir, "Selection.png");
+            await writeFile(path, png, { encoding: "base64", mode: 0o600 });
+            check();
+            const file = await localFiles.snapshot(
+              path,
+              getCurrentNativeSessionAdmission().principalUserId
+            );
+            await localFileRegistrar.register(workspace, file, () => {
+              check();
+              binding.assertCurrent();
+            });
+            const { name: displayName, ...ref } = file;
+            return { ...ref, displayName };
+          } finally {
+            await rm(dir, { recursive: true, force: true });
+          }
+        }),
+    });
+    syncPointToAsk(latestWorkspaces);
+  }
   if (deps.quickChat && coreHost) {
     const host = coreHost;
     quickChat = new QuickChatService({
@@ -1738,18 +1835,23 @@ export async function createElectronMainContext(
   });
   if (deps.proactivity) {
     const proactivityDeps = deps.proactivity;
+    const proactivityTransport: Parameters<typeof createSlackResolver>[0] = {
+      lease: () => sessionProductLease(session.state()),
+      send: (request, url) =>
+        proxyCommaApiRequest(request, url, session, undefined, undefined, clock),
+    };
     proactivity = createMacProactivityService({
       ...proactivityDeps,
+      onDocFolderPicked: (path) => appPreferencesService.confirmDocFolder(path),
       clock,
       governanceStatePath: join(
         dirname(deps.appPreferencesFilePath),
         "proactivity-governance.json"
       ),
+      resolveSlack: createSlackResolver(proactivityTransport),
       fileDecide: createFileDecideClient({
-        lease: () => sessionProductLease(session.state()),
+        ...proactivityTransport,
         workspaceId: () => proactivity?.workspaceId,
-        send: (request, url) =>
-          proxyCommaApiRequest(request, url, session, undefined, undefined, clock),
       }),
       publish: (state) => nativeEventBus.emit(proactivityStateChangedEvent, state),
       labels: () => proactivityLabels(currentMainLocale()),
@@ -1760,11 +1862,7 @@ export async function createElectronMainContext(
       let previewWindow: { open(): void; close(): void } | undefined;
       const proposals = new ProactiveProposalsService({
         clock,
-        api: createProactiveApi({
-          lease: () => sessionProductLease(session.state()),
-          send: (request, url) =>
-            proxyCommaApiRequest(request, url, session, undefined, undefined, clock),
-        }),
+        api: createProactiveApi(proactivityTransport),
         // Lanes R and T's rows go to lane F's card host, beside the focused window.
         overlay: {
           setProposalOverlay: (overlay, options) =>
@@ -2253,6 +2351,8 @@ export async function createElectronMainContext(
       };
     },
   });
+  // Register the shortcut and start the prewarm timer only once startup has finished awaiting services.
+  startPointToAskService();
   return {
     appPreferences,
     airdrop,
@@ -2291,13 +2391,13 @@ export async function createElectronMainContext(
     localFilePicker,
     nativeEventBus,
     nativeInfo,
-    recommendationMedia,
     peers,
     runtimeDeps: deps,
     secureSessionStore,
     session,
     sessionAdmissionGuard,
     shell,
+    pointToAsk,
     startQuickChat: () => quickChat?.listen() ?? false,
     statusTrayUsageOpened: () => statusTrayUsage?.opened(),
     refreshStatusTrayUsage: () => statusTrayUsage?.refresh(),
@@ -2308,6 +2408,8 @@ export async function createElectronMainContext(
     windowAppearance: deps.windowAppearance,
     windows,
     async close() {
+      stopWorkspacesPartitionWatch?.();
+      pointToAsk?.setEnabled(false);
       // Seal admission and drain every accepted preference mutation before
       // teardown can complete.
       await appPreferences.close();
@@ -2331,7 +2433,6 @@ export async function createElectronMainContext(
       stopDriveChanges?.();
       stopNetworkRecovery?.();
       stopActiveWorkspaceWatch?.();
-      stopWorkspacesPartitionWatch?.();
       await teamBrowserPartitions.flush();
       await synchronicity.close();
       await clientControlApi.close();
@@ -2434,6 +2535,7 @@ export function registerNativeBridgeHandlersFromContext(context: ElectronMainCon
     ...(context.runtimeDeps.onboardingWindow
       ? { onboardingWindow: context.runtimeDeps.onboardingWindow }
       : {}),
+    pointToAsk: context.pointToAsk,
     chat: createSessionBoundChatProvider(context.chat, context.localFilePicker),
     clipboard: context.clipboard,
     core: context.core,
@@ -2449,7 +2551,6 @@ export function registerNativeBridgeHandlersFromContext(context: ElectronMainCon
     }),
     nativeInfo: context.nativeInfo,
     notch: context.runtimeDeps.notch,
-    recommendationMedia: context.recommendationMedia,
     peers: context.peers,
     session: context.session,
     sessionAdmissionGuard: context.sessionAdmissionGuard,
@@ -2606,6 +2707,7 @@ function toOriginList(url: string | undefined) {
 function grantsByRole() {
   return {
     "main-window": mainWindowNativePermissions,
+    "point-to-ask": ["point-to-ask.control", "app-preferences.read"],
     "site-permission-menu": ["site-permission-menu.control", "app-preferences.read"],
     "meeting-recorder-window": [
       "core.open",

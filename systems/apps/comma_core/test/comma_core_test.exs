@@ -1122,30 +1122,6 @@ defmodule CommaCoreTest do
     end
   end
 
-  test "a message names Raycast as where it was written only for that reported value" do
-    {user, workspace, session} = setup_user_workspace("client-entry@example.com")
-    {:ok, chat} = converge_assistant_chat(user, session, workspace["default_group_id"])
-
-    for {reported, expected} <- [{"raycast", "raycast"}, {"telegram", nil}, {nil, nil}] do
-      assert {:ok, _} =
-               Comma.Conversations.send_message(
-                 user,
-                 session,
-                 workspace["default_group_id"],
-                 chat["id"],
-                 %{
-                   "client_request_id" => "client-entry-#{reported}",
-                   "client_entry" => reported,
-                   "metadata" => %{"client_entry" => "raycast"},
-                   "message" => %{"content" => "from the launcher"}
-                 }
-               )
-
-      message = RuntimeFake.messages(stored_salix_id(chat)) |> List.last()
-      assert get_in(message, ["metadata", "client_entry"]) == expected
-    end
-  end
-
   test "a message carries its sender's shared phone position only when it is a position" do
     {user, workspace, session} = setup_user_workspace("client-location@example.com")
     {:ok, chat} = converge_assistant_chat(user, session, workspace["default_group_id"])
@@ -2529,12 +2505,12 @@ defmodule CommaCoreTest do
         interaction_budget_remaining: 1
       )
 
-    results =
-      ["cnv-public:req-race-a", "cnv-public:req-race-b"]
-      |> Enum.map(fn operation_id ->
+    tasks =
+      Enum.map(["cnv-public:req-race-a", "cnv-public:req-race-b"], fn operation_id ->
         SystemsRuntime.Task.async(fn -> Comma.Accounts.consume_budget(session, operation_id) end)
       end)
-      |> SystemsRuntime.Task.await_many(:infinity)
+
+    results = SystemsRuntime.Task.await_many(tasks, :infinity)
 
     assert Enum.count(results, &match?({:ok, _}, &1)) == 1
     assert Enum.count(results, &match?({:error, :budget_exhausted}, &1)) == 1

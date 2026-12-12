@@ -70,7 +70,7 @@ pub let DRIVE_NODE_RESTART_BACKOFF_MS : Int64 = 5000L
 ///|
 /// One `synch` command run to its end: its exit code (-1: it could not run, or was killed), what it printed, and
 /// whether its deadline ended it or the app's close gave it up.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct SynchRun {
   code : Int
   out : String

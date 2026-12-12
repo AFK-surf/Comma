@@ -72,6 +72,7 @@ const DRIVE_ROOT_META = "comma/driveRoot";
 /** The most events `calendar_list_events` gives in one call. */
 const CALENDAR_EVENTS_LIMIT = 200;
 const PRIVACY_PANES: Record<string, string> = {
+  files_and_folders: "Privacy_FilesAndFolders",
   calendars: "Privacy_Calendars",
   reminders: "Privacy_Reminders",
   contacts: "Privacy_Contacts",
@@ -94,6 +95,7 @@ export function macAppOf(toolName: string): MacAppId | undefined {
 
 export class MacAppsService implements MacAppsProvider {
   readonly #engine: MacAppsEngineClient | undefined;
+  readonly #platform: NodeJS.Platform;
   readonly #switches: MacAppsSwitches;
   readonly #driveRoot: () => Promise<string | undefined>;
   readonly #openExternal: (url: string) => Promise<void>;
@@ -112,6 +114,7 @@ export class MacAppsService implements MacAppsProvider {
   constructor(options: {
     /** Undefined on a Mac without the server (not macOS, or a build without it). */
     engine: MacAppsEngineClient | undefined;
+    platform?: NodeJS.Platform;
     switches: MacAppsSwitches;
     /** The local Comma Drive folder, when Drive is set up. */
     driveRoot: () => Promise<string | undefined>;
@@ -121,6 +124,7 @@ export class MacAppsService implements MacAppsProvider {
     clock?: MainClock;
   }) {
     this.#engine = options.engine;
+    this.#platform = options.platform ?? process.platform;
     this.#switches = options.switches;
     this.#driveRoot = options.driveRoot;
     this.#openExternal = options.openExternal ?? (async () => undefined);
@@ -228,7 +232,9 @@ export class MacAppsService implements MacAppsProvider {
     const pane = requirement.startsWith("automation:")
       ? "Privacy_Automation"
       : PRIVACY_PANES[requirement];
-    if (!this.#engine || !pane) return { opened: false };
+    const filesOnMac =
+      requirement === "files_and_folders" && this.#platform === "darwin";
+    if (!pane || (!this.#engine && !filesOnMac)) return { opened: false };
     if (PROCESS_READ_REQUIREMENTS.has(requirement)) this.#wantGrants([requirement]);
     await this.#openExternal(
       `x-apple.systempreferences:com.apple.preference.security?${pane}`

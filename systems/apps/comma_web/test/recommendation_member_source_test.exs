@@ -3,6 +3,7 @@ defmodule CommaWeb.RecommendationMemberSourceTest do
 
   use SalixAgent.TestSupport.Settle, scope: ["Elixir.CommaWeb", "Elixir.Comma"]
   alias CommaWeb.{RecommendationMemberIdentity, RecommendationOAuthSource}
+  alias CommaWeb.ProactiveAnchorRead.Provider
   alias Salix.Control.OAuthBindings
 
   setup do
@@ -2716,6 +2717,152 @@ defmodule CommaWeb.RecommendationMemberSourceTest do
   end
 
   for provider <- ~w(feishu lark) do
+    test "#{provider} reads the anchored discussion with the member token and keeps only human evidence",
+         ctx do
+      provider = unquote(provider)
+      {scope, anchor} = lark_discussion(ctx, provider)
+      grant = scope.grants[provider]
+      assert grant.subject == "#{provider}:tk:ou_me"
+      root = Comma.ProactiveRootIdentity.root("user", "workspace", grant.subject, anchor)
+      human = im_message("om_a", "user", "@_user_1 ship CSV")
+      bot = im_message("om_b", "app", String.duplicate("log", 2000))
+      deleted = Map.put(human, "deleted", true)
+      page = %{"items" => [bot, human, deleted], "has_more" => false}
+
+      stub_im(provider, fn conn ->
+        assert conn.request_path == "/open-apis/im/v1/messages"
+        query = Plug.Conn.fetch_query_params(conn).query_params
+        assert query["container_id"] == "oc_launch"
+        assert query["container_id_type"] == "chat"
+        assert query["sort_type"] == "ByCreateTimeAsc"
+
+        case query["page_size"] do
+          "1" -> im_data(conn, %{"items" => [human], "has_more" => true})
+          "50" -> im_data(conn, page)
+        end
+      end)
+
+      assert {:ok, %{"subject" => subject} = probe} = Provider.read(:access, anchor, scope)
+      assert subject == grant.subject
+      refute Map.has_key?(probe, "messages")
+      assert {:ok, read} = CommaWeb.ProactiveAnchorRead.read(scope, root, :none, %{})
+      assert read["complete"]
+
+      assert [
+               %{
+                 "id" => "om_a",
+                 "author_id" => "ou_writer",
+                 "text" => "@Ada ship CSV"
+               }
+             ] = read["messages"]
+
+      assert CommaWeb.ProactiveTr.owner_responsible?(read)
+      refute CommaWeb.ProactiveTr.quiet_at?(read, 1_800_000_179_999)
+      assert CommaWeb.ProactiveTr.quiet_at?(read, 1_800_000_180_000)
+      assert {:ok, ^anchor} = SalixStore.ProactiveKernel.anchor(read["url"])
+      assert {:ok, edge} = Provider.read(:edge, anchor, scope)
+      assert edge["content"] == "[om_a] @Ada ship CSV"
+      assert is_binary(edge["content_sha256"])
+      assert [%{"bot" => true}, _] = edge["messages"]
+      assert edge["title"] == "@Ada ship CSV"
+
+      stub_im(provider, &im_data(&1, %{page | "has_more" => true}))
+      assert {:ok, %{"complete" => false}} = Provider.read(:thread, anchor, scope)
+
+      text = String.duplicate("文", 1500)
+      long = im_message("om_a", "user", text)
+      stub_im(provider, &im_data(&1, %{page | "items" => [long]}))
+
+      assert {:ok, %{"complete" => false, "messages" => [cut]}} =
+               Provider.read(:thread, anchor, scope)
+
+      assert byte_size(cut["text"]) == 3999 and String.valid?(cut["text"])
+      assert cut["text_sha256"] == Base.encode16(:crypto.hash(:sha256, text), case: :lower)
+    end
+
+    test "#{provider} reads a topic or exact message without broadening to its chat", ctx do
+      provider = unquote(provider)
+      {scope, _} = lark_discussion(ctx, provider)
+      {:ok, topic} = SalixStore.ProactiveKernel.anchor_from_key(provider, "#{provider}:omt_plan")
+      {:ok, message} = SalixStore.ProactiveKernel.anchor_from_key(provider, "#{provider}:om_a")
+      item = im_message("om_a", "user", "Approve")
+
+      stub_im(provider, fn conn ->
+        case conn.request_path do
+          "/open-apis/im/v1/messages" ->
+            assert %{"container_id_type" => "thread", "container_id" => "omt_plan"} =
+                     Plug.Conn.fetch_query_params(conn).query_params
+
+            im_data(conn, %{"items" => [item], "has_more" => false})
+
+          "/open-apis/im/v1/messages/om_a" ->
+            im_data(conn, %{"items" => [item]})
+        end
+      end)
+
+      for a <- [topic, message] do
+        assert {:ok, %{"complete" => true, "messages" => [%{"id" => "om_a"}], "url" => url}} =
+                 Provider.read(:thread, a, scope)
+
+        assert {:ok, ^a} = SalixStore.ProactiveKernel.anchor(url)
+      end
+
+      stub_im(
+        provider,
+        &im_data(&1, %{
+          "items" => [%{item | "message_id" => "om_other", "thread_id" => "omt_other"}]
+        })
+      )
+
+      for a <- [topic, message], do: assert({:error, :denied} = Provider.read(:access, a, scope))
+    end
+
+    test "#{provider} rejects a different member and distinguishes refusals from retryable reads",
+         ctx do
+      provider = unquote(provider)
+      {scope, anchor} = lark_discussion(ctx, provider)
+      assert {:error, :unsupported} = Provider.read(:thread, anchor, %{scope | grants: %{}})
+
+      for auth <- [
+            %{"open_id" => "ou_other"},
+            %{},
+            %{"open_id" => "ou_me", "tenant_key" => "other"}
+          ] do
+        stub_im(provider, fn _ -> flunk("read after identity mismatch") end, auth)
+        assert {:error, :stale_subject} = Provider.read(:access, anchor, scope)
+      end
+
+      for {status, code, reason} <- [
+            {403, 99_991_679, :denied},
+            {200, 230_002, :denied},
+            {429, 0, :transient},
+            {503, 0, :transient},
+            {400, 230_020, :transient},
+            {200, 99_991_400, :transient},
+            {200, 99_991_503, :transient}
+          ] do
+        stub_im(provider, fn conn ->
+          conn |> Plug.Conn.put_status(status) |> Req.Test.json(%{"code" => code})
+        end)
+
+        assert {:error, ^reason} = Provider.read(:thread, anchor, scope)
+      end
+
+      stub_im(provider, fn conn ->
+        {:ok, binding} = SalixStore.OAuth.get("conn-1")
+
+        :ok =
+          SalixStore.OAuth.put(
+            "conn-1",
+            put_in(binding, ["metadata", "metadata", "open_id"], "ou_other")
+          )
+
+        im_data(conn, %{"items" => [im_message("om_a", "user", "Late response")]})
+      end)
+
+      assert {:error, :stale_subject} = Provider.read(:access, anchor, scope)
+    end
+
     test "#{provider} reads what waits for the member with their own sign-in", ctx do
       provider = unquote(provider)
       source = lark_source(ctx, provider)
@@ -3265,6 +3412,48 @@ defmodule CommaWeb.RecommendationMemberSourceTest do
                member_user_id: "user"
              )
   end
+
+  defp lark_discussion(ctx, provider) do
+    key = :"#{provider}_api_base_url"
+    previous = SystemsRuntime.get_env(:salix_im, key)
+    SystemsRuntime.put_env(:salix_im, key, "https://#{provider}.test/open-apis")
+    on_exit(fn -> SystemsRuntime.put_env(:salix_im, key, previous) end)
+    source = Map.put(lark_source(ctx, provider), "enabled", true)
+    grants = CommaWeb.ProactiveTr.default_grants(ctx.workspace, "user", %{sources: [source]})
+    {:ok, anchor} = SalixStore.ProactiveKernel.anchor_from_key(provider, "#{provider}:oc_launch")
+
+    {%{owner_id: "user", workspace: ctx.workspace, workspace_id: "workspace", grants: grants},
+     anchor}
+  end
+
+  defp im_message(id, kind, text) do
+    %{
+      "message_id" => id,
+      "chat_id" => "oc_launch",
+      "thread_id" => "omt_plan",
+      "msg_type" => "text",
+      "create_time" => "1799999900000",
+      "update_time" => "1800000000000",
+      "sender" => %{"sender_type" => kind, "id" => "ou_writer"},
+      "mentions" => [%{"key" => "@_user_1", "name" => "Ada", "id" => "ou_me"}],
+      "body" => %{"content" => Jason.encode!(%{"text" => text})}
+    }
+  end
+
+  defp stub_im(provider, reply, auth \\ %{"open_id" => "ou_me", "tenant_key" => "tk"}) do
+    Req.Test.stub(__MODULE__, fn conn ->
+      assert conn.method == "GET"
+      assert conn.host == "#{provider}.test"
+      assert Plug.Conn.get_req_header(conn, "authorization") == ["Bearer member-token"]
+
+      case conn.request_path do
+        "/open-apis/authen/v1/user_info" -> im_data(conn, auth)
+        _ -> reply.(conn)
+      end
+    end)
+  end
+
+  defp im_data(conn, data), do: Req.Test.json(conn, %{"code" => 0, "data" => data})
 
   defp lark_source(ctx, provider) do
     connection = %{

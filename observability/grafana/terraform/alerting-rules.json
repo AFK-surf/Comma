@@ -910,5 +910,156 @@
         }
       ]
     }
+  ],
+  "production_rules": [
+    {
+      "uid": "comma-prod-proactive-tr-accept-rate",
+      "name": "[P2][PROD][可用性] Proactive T/R 7 日接受率低于 20%",
+      "condition": "C",
+      "for": "15m",
+      "no_data_state": "OK",
+      "exec_err_state": "KeepLast",
+      "is_paused": false,
+      "labels": {
+        "domain": "可用性",
+        "environment": "production",
+        "priority": "P2",
+        "source": "grafana",
+        "team": "comma"
+      },
+      "annotations": {
+        "summary": "生产环境的 Proactive T/R 提案 7 日滚动接受率持续低于 20%。",
+        "description": "告警语义：桌面主动提案可能存在过多低价值打扰，需要评估是否收紧阈值或触发 Lane T/R 熔断。 判定口径：7 日窗口内 accepted + dismissed + discarded >= 200 且 accepted / (accepted + dismissed + discarded) < 20%，条件连续成立 15 分钟。",
+        "impact": "桌面主动提案可能存在过多低价值打扰，需要评估是否收紧阈值或触发 Lane T/R 熔断。",
+        "evidence": "7 日窗口内已决策样本（accepted + dismissed + discarded）达到最低样本量 200，且 accepted 占比低于 20%。",
+        "unknown": "尚未确认低接受率集中在哪个泳道（t / r_prd / r_image / r_demo）或特定来源。",
+        "action": "在生产项目按 lane 查看 accepted、dismissed 和 discarded 的分布，核对样本量与近期发布。",
+        "criteria": "7 日窗口内 accepted + dismissed + discarded >= 200 且 accepted / (accepted + dismissed + discarded) < 20%，条件连续成立 15 分钟。",
+        "policy_id": "comma_grafana:prod_proactive_tr_accept_rate",
+        "logs_url": "https://console.cloud.google.com/logs/query;query=resource.type%3D%22k8s_container%22%0Aresource.labels.namespace_name%3D%22comma%22?project=${PROD_GCP_PROJECT_ID}",
+        "deployment_url": "https://github.com/AFK-surf/Comma/actions/workflows/comma-deployment.yml?query=branch%3Amain"
+      },
+      "data": [
+        {
+          "ref_id": "A",
+          "query_type": "promQL",
+          "relative_time_range": {
+            "from": 1200,
+            "to": 0
+          },
+          "datasource_uid": "${PROD_GCM_DATASOURCE_UID}",
+          "model": {
+            "datasource": {
+              "type": "stackdriver",
+              "uid": "${PROD_GCM_DATASOURCE_UID}"
+            },
+            "hide": false,
+            "instant": true,
+            "intervalMs": 1000,
+            "maxDataPoints": 43200,
+            "promQLQuery": {
+              "expr": "((((((sum by (workload) (increase(comma_product_proactive_tr_outcomes_total{namespace=\"comma\",workload=\"comma\",outcome=\"accepted\"}[7d]))) or on(workload) (0 * (sum by (workload) (increase(comma_product_proactive_tr_outcomes_total{namespace=\"comma\",workload=\"comma\",outcome=~\"accepted|dismissed|discarded\"}[7d]))))) / (sum by (workload) (increase(comma_product_proactive_tr_outcomes_total{namespace=\"comma\",workload=\"comma\",outcome=~\"accepted|dismissed|discarded\"}[7d])))) < bool 0.2) and on(workload) ((sum by (workload) (increase(comma_product_proactive_tr_outcomes_total{namespace=\"comma\",workload=\"comma\",outcome=~\"accepted|dismissed|discarded\"}[7d]))) >= 200))) or on(workload) (0 * (sum by (workload) (increase(comma_product_proactive_tr_outcomes_total{namespace=\"comma\",workload=\"comma\",outcome=~\"accepted|dismissed|discarded\"}[7d]))))",
+              "projectName": "${PROD_GCP_PROJECT_ID}",
+              "step": "10s"
+            },
+            "queryType": "promQL",
+            "refId": "A",
+            "timeSeriesList": {
+              "filters": [],
+              "instant": true,
+              "projectName": "${PROD_GCP_PROJECT_ID}",
+              "view": "FULL"
+            }
+          }
+        },
+        {
+          "ref_id": "reducer",
+          "query_type": "expression",
+          "relative_time_range": {
+            "from": 0,
+            "to": 0
+          },
+          "datasource_uid": "-100",
+          "model": {
+            "conditions": [
+              {
+                "evaluator": {
+                  "params": [
+                    0,
+                    0
+                  ],
+                  "type": "gt"
+                },
+                "operator": {
+                  "type": "and"
+                },
+                "query": {
+                  "params": []
+                },
+                "reducer": {
+                  "params": [],
+                  "type": "avg"
+                },
+                "type": "query"
+              }
+            ],
+            "datasource": {
+              "name": "Expression",
+              "type": "__expr__",
+              "uid": "-100"
+            },
+            "expression": "A",
+            "intervalMs": 1000,
+            "maxDataPoints": 43200,
+            "reducer": "last",
+            "refId": "reducer",
+            "type": "reduce"
+          }
+        },
+        {
+          "ref_id": "C",
+          "query_type": "expression",
+          "relative_time_range": {
+            "from": 0,
+            "to": 0
+          },
+          "datasource_uid": "-100",
+          "model": {
+            "conditions": [
+              {
+                "evaluator": {
+                  "params": [
+                    0
+                  ],
+                  "type": "gt"
+                },
+                "operator": {
+                  "type": "and"
+                },
+                "query": {
+                  "params": [
+                    "C"
+                  ]
+                },
+                "reducer": {
+                  "params": [],
+                  "type": "last"
+                },
+                "type": "query"
+              }
+            ],
+            "datasource": {
+              "type": "__expr__",
+              "uid": "-100"
+            },
+            "expression": "reducer",
+            "intervalMs": 1000,
+            "maxDataPoints": 43200,
+            "refId": "C",
+            "type": "threshold"
+          }
+        }
+      ]
+    }
   ]
 }

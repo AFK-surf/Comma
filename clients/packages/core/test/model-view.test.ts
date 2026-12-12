@@ -1,6 +1,11 @@
 import { describe, expect, it } from "vitest";
 import type { ModelCatalog, ModelProfile } from "../src/contract.ts";
-import { modelKey, modelsView } from "../src/model-view.ts";
+import {
+  cloudTaskModels,
+  modelKey,
+  modelsView,
+  sandboxTaskRuns,
+} from "../src/model-view.ts";
 
 const catalog: ModelCatalog = {
   sources: {
@@ -67,6 +72,109 @@ describe("which profiles serve a model", () => {
       "gpt-6.1-sol": ["key"],
       "gpt-6.2-sol": ["key"],
     });
+  });
+
+  it("shares a discovered subscription model across agent, cloud task, and sandbox choices", () => {
+    const id = "gpt-7-preview";
+    const account = {
+      ...profile("plan", "codex", [id, "gpt-6.2-sol-20261201"]),
+      model_info: { [id]: { name: "GPT-7 Preview", efforts: ["low", "high"] } },
+    };
+    const custom = {
+      ...profile("key", "custom", [id]),
+      connection: { protocol: "openai_completions" },
+    };
+    const view = modelsView(catalog, [
+      custom,
+      profile("unlisted", "codex"),
+      profile("alias-only", "codex", [`${id}-20261201`]),
+      {
+        ...account,
+        id: "disabled-model",
+        disabled_models: [id],
+        model_info: { [id]: { name: "Disabled listing", efforts: ["low"] } },
+      },
+      account,
+    ]);
+
+    const expected = {
+      id,
+      name: "GPT-7 Preview",
+      vendor: "openai",
+      efforts: ["low", "high"],
+    };
+    expect(view.models.filter((model) => model.id === id)).toMatchObject([
+      { ...expected, listed: true, serving: ["key", "plan"] },
+    ]);
+    expect(view.models.map((model) => model.id)).not.toContain("gpt-6.2-sol-20261201");
+    expect(
+      cloudTaskModels(
+        view.models.filter((model) => model.serving.length > 0),
+        undefined,
+        false
+      )
+    ).toContainEqual(expected);
+    expect(
+      sandboxTaskRuns(view.profiles, view.models, ["codex"]).filter(
+        (run) => run.model === id
+      )
+    ).toMatchObject([
+      {
+        runtime: "codex",
+        accountId: "plan",
+        model: id,
+        modelName: expected.name,
+        efforts: expected.efforts,
+      },
+    ]);
+  });
+
+  it("filters old and aliased discoveries and fills metadata from later active subscriptions", () => {
+    const old = "claude-3-opus-20240229";
+    const alias = "claude-opus-4-1-20250805";
+    const id = "claude-next-preview";
+    const claudeCatalog = {
+      ...catalog,
+      models: [
+        ...catalog.models,
+        {
+          id: "claude-opus-4.1",
+          name: "Opus 4.1",
+          vendor: "anthropic",
+          efforts: [],
+          routes: {},
+          listed: false,
+        },
+      ],
+    };
+    const first: ModelProfile = {
+      ...profile("first", "claude", [old, alias, id]),
+      credential_kind: "subscription_oauth",
+      model_info: { [old]: { listed: false }, [id]: { listed: false } },
+    };
+    const second: ModelProfile = {
+      ...first,
+      id: "second",
+      models: [id],
+      model_info: { [id]: { name: "Claude Next", efforts: ["medium"] } },
+    };
+    const view = modelsView(claudeCatalog, [first, second]);
+
+    expect(view.models.some((model) => model.id === alias)).toBe(false);
+    expect(view.models.find((model) => model.id === old)?.listed).toBe(false);
+    expect(view.models.find((model) => model.id === id)).toMatchObject({
+      name: "Claude Next",
+      vendor: "anthropic",
+      efforts: ["medium"],
+      listed: true,
+      serving: ["first", "second"],
+    });
+    expect(
+      cloudTaskModels(view.models, undefined, false).map((model) => model.id)
+    ).not.toContain(old);
+    expect(
+      sandboxTaskRuns(view.profiles, view.models, ["claude"]).map((run) => run.model)
+    ).not.toContain(old);
   });
 
   it("spells a model as the server's shared logic does", () => {

@@ -30,7 +30,7 @@ defmodule SalixIM.TestSupport.BanditServer do
     table = ensure_plug_table!()
     ensure_plug_adapter!()
     port = next_plug_port!()
-    :ets.insert(table, {port, {plug, plug.init(opts)}})
+    :ets.insert(table, {port, init_plug(plug, opts)})
 
     ExUnit.Callbacks.on_exit(fn ->
       if :ets.whereis(@plug_table) != :undefined do
@@ -70,7 +70,7 @@ defmodule SalixIM.TestSupport.BanditServer do
 
                  _ ->
                    port = next_plug_port!()
-                   :ets.insert(table, {port, {plug, plug.init(opts)}})
+                   :ets.insert(table, {port, init_plug(plug, opts)})
                    url = "http://127.0.0.1:#{port}"
                    SystemsRuntime.PersistentTerm.put(cache_key, {table, url})
                    url
@@ -100,6 +100,12 @@ defmodule SalixIM.TestSupport.BanditServer do
 
   defp run_adapter({module, function, args}, request),
     do: apply(module, function, [request | args])
+
+  defp init_plug(plug, opts) when is_function(plug, 2), do: {plug, opts}
+  defp init_plug(plug, opts) when is_atom(plug), do: {plug, plug.init(opts)}
+
+  defp call_plug(plug, conn, opts) when is_function(plug, 2), do: plug.(conn, opts)
+  defp call_plug(plug, conn, opts) when is_atom(plug), do: plug.call(conn, opts)
 
   defp run_in_process_plug(request, plug, init_opts, host, port) do
     req_body =
@@ -142,7 +148,7 @@ defmodule SalixIM.TestSupport.BanditServer do
 
     {conn, sent_body} =
       try do
-        conn = plug.call(base_conn, init_opts)
+        conn = call_plug(plug, base_conn, init_opts)
 
         unless match?(%Plug.Conn{}, conn) do
           raise ArgumentError, "expected plug to return %Plug.Conn{}, got: #{inspect(conn)}"

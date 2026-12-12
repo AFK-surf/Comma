@@ -22,8 +22,6 @@ defmodule SalixWeb.ConnectorMultinodeTest do
   @moduletag :multinode
 
   alias SalixAgent.{AgentWorkspace, ToolDisclosure, Tools}
-  alias SalixWeb.ComputeProviders.Cloudflare
-  alias SalixWeb.MockCloudflareGateway
   @root "/tmp/salix-mn-connector-#{SystemsClock.system_time(:second)}"
 
   setup_all do
@@ -64,109 +62,6 @@ defmodule SalixWeb.ConnectorMultinodeTest do
 
   test "agent on node A drives a real connector bridged on node B via :erpc", ctx do
     run(ctx)
-  end
-
-  test "idle archive on node A reaches a Cloud VM station connected to node B", ctx do
-    run_remote_idle_archive(ctx.node)
-  end
-
-  defp run_remote_idle_archive(peer_node) do
-    gateway = start_supervised!(MockCloudflareGateway)
-    {:ok, tenant} = Salix.Control.Tenants.create(%{"name" => "MN archive"})
-    tenant_id = tenant["tenant_id"]
-
-    {:ok, group} =
-      Salix.Control.Groups.create(
-        %{
-          "name" => "MN archive",
-          "billing_owner" => %{"surface" => "bridge", "vm_profile_key" => "cf-standard-2"}
-        },
-        tenant_id
-      )
-
-    group_id = group["group_id"]
-
-    {:ok, _} =
-      Salix.Control.Tenants.update(tenant_id, %{
-        "config" =>
-          Jason.encode!(%{
-            "vm" => %{
-              "default_provider" => "cloudflare",
-              "providers" => %{
-                "cloudflare" => %{
-                  "enabled" => true,
-                  "gateway_base_url" => MockCloudflareGateway.base_url(gateway),
-                  "gateway_secret" => "test-secret"
-                }
-              }
-            }
-          })
-      })
-
-    previous_vm = SystemsRuntime.get_env(:salix_web, :sprites)
-    previous_r2 = SystemsRuntime.get_env(:salix_web, :cloud_vm_archive_r2)
-    SystemsRuntime.put_env(:salix_web, :sprites, auto_provision: false)
-
-    # The station exports its archive straight to R2; the Gateway mock stores the parts.
-    SystemsRuntime.put_env(:salix_web, :cloud_vm_archive_r2, %{
-      "endpoint" => "https://0123456789abcdef0123456789abcdef.r2.cloudflarestorage.com",
-      "bucket" => "test-archive",
-      "access_key_id" => "testaccess",
-      "secret_access_key" => "testsecret"
-    })
-
-    # R2 itself is the store the Gateway mock's stations write their parts to.
-    SystemsRuntime.put_env(:salix_web, :cloud_vm_archive_r2_req,
-      plug: &SalixWeb.MockCloudflareGateway.r2/1
-    )
-
-    on_exit(fn -> SystemsRuntime.delete_env(:salix_web, :cloud_vm_archive_r2_req) end)
-
-    on_exit(fn ->
-      if previous_vm,
-        do: SystemsRuntime.put_env(:salix_web, :sprites, previous_vm),
-        else: SystemsRuntime.delete_env(:salix_web, :sprites)
-
-      if previous_r2,
-        do: SystemsRuntime.put_env(:salix_web, :cloud_vm_archive_r2, previous_r2),
-        else: SystemsRuntime.delete_env(:salix_web, :cloud_vm_archive_r2)
-    end)
-
-    {:ok, agent} =
-      SalixAgent.Control.create(
-        %{
-          "group_id" => group_id,
-          "name" => "MN archive agent"
-        },
-        tenant_id
-      )
-
-    assert {:ok, %{"provider_spec" => %{"profile_key" => "cf-standard-2"}}} =
-             Cloudflare.ensure_provisioning(agent)
-
-    assert {:ok, :ready} = Cloudflare.provision_once(group_id, force: true)
-    assert {:ok, rec} = Cloudflare.get_record(group_id)
-    env_id = rec["env_id"]
-    assert Registry.lookup(SalixEnv.Bridges, env_id) != []
-
-    # The VM's station reconnects, to node B.
-    :ok =
-      MockCloudflareGateway.set_station_server(
-        gateway,
-        :erpc.call(peer_node, SalixWeb.Application, :base_url, [])
-      )
-
-    :ok = MockCloudflareGateway.restart_station(gateway, rec["provider_resource_name"])
-
-    assert eventually(fn ->
-             Registry.lookup(SalixEnv.Bridges, env_id) == [] and
-               :erpc.call(peer_node, Registry, :lookup, [SalixEnv.Bridges, env_id]) != []
-           end)
-
-    assert {:ok, %{"status" => "archived"}} = Cloudflare.archive_idle_once(group_id, force: true)
-    assert Enum.any?(MockCloudflareGateway.calls(gateway), &(&1.op == :destroy))
-
-    assert {:ok, %{"status" => "ready"}} = Cloudflare.wake_archived_vm(group_id)
   end
 
   defp run(%{node: node, peer_port: peer_port}) do
@@ -433,10 +328,25 @@ defmodule SalixWeb.ConnectorMultinodeTest do
   end
 
   defp eventually(fun, retries \\ 1500) do
+    do_eventually(fun, max(retries, 0) * 20, 4, 1)
+  end
+
+  defp do_eventually(fun, remaining_ms, yields_left, delay_ms) do
     cond do
-      fun.() -> true
-      retries == 0 -> false
-      true -> SystemsRuntime.Proc.sleep(20) && eventually(fun, retries - 1)
+      fun.() ->
+        true
+
+      yields_left > 0 ->
+        :erlang.yield()
+        do_eventually(fun, remaining_ms, yields_left - 1, delay_ms)
+
+      remaining_ms <= 0 ->
+        false
+
+      true ->
+        step_ms = min(delay_ms, remaining_ms)
+        SystemsRuntime.Proc.sleep(step_ms)
+        do_eventually(fun, remaining_ms - step_ms, 0, min(delay_ms * 2, 20))
     end
   end
 

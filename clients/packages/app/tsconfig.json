@@ -14,6 +14,8 @@
       "@comma/core/task-loop-filter": ["../core/src/task-loop-filter.ts"],
       "@comma/core/repo-snapshot-branch": ["../core/src/repo-snapshot-branch.ts"],
       "@comma/core/chat": ["../core/src/chat/public.ts"],
+      "@comma/core/public-share": ["../core/src/hosts/public-share.ts"],
+      "@comma/core/browser-media": ["../core/src/hosts/browser-media.ts"],
       "@comma/core/markdown": ["../core/src/markdown/index.ts"],
       "@comma/core/api-schemas": ["../core/src/comma/api-schemas.ts"],
       "@comma/core-client": ["../core-client/src/index.tsx"],

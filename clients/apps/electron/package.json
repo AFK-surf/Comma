@@ -66,14 +66,10 @@
     "@electron/notarize": "^3.1.1",
     "@electron/osx-sign": "^2.4.0",
     "@electron/packager": "18.4.4",
-    "@types/node": "^25.9.3",
-    "@types/react": "^19.2.17",
-    "@types/react-dom": "^19.2.3",
     "@types/ws": "^8.18.2",
     "@vitejs/plugin-react": "^6.0.2",
     "electron": "^45.0.0",
     "tsx": "^4.22.4",
-    "typescript": "^6.0.3",
     "vite": "^8.0.16"
   }
 }

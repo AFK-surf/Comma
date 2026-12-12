@@ -153,12 +153,7 @@ defmodule CommaWeb.ProactiveLaneKillswitchesTest do
 
     SystemsRuntime.put_env(:comma_web, :proactive_tr_ports, ports())
 
-    server =
-      start_supervised!(
-        {Bandit, plug: CommaWeb.Router, ip: {127, 0, 0, 1}, port: 0, startup_log: false}
-      )
-
-    {:ok, {_ip, port}} = ThousandIsland.listener_info(server)
+    port = SalixIM.TestSupport.BanditServer.start_plug!(CommaWeb.Router)
 
     %{
       user: user,
@@ -679,13 +674,7 @@ defmodule CommaWeb.ProactiveLaneKillswitchesTest do
       end
     end
 
-    srv =
-      start_supervised!(
-        {Bandit, plug: {R2ImgPlug, img_hits}, port: 0, ip: :loopback, startup_log: false},
-        id: :r2_img_srv
-      )
-
-    {:ok, {_ip, port}} = ThousandIsland.listener_info(srv)
+    port = SalixIM.TestSupport.BanditServer.start_plug!(R2ImgPlug, img_hits)
 
     scope = %{owner_id: ctx.user["id"], workspace_id: ctx.workspace.id, workspace: ws_map}
 
@@ -834,13 +823,7 @@ defmodule CommaWeb.ProactiveLaneKillswitchesTest do
         else: SystemsRuntime.delete_env(:salix_agent, :group_context_mod)
     end)
 
-    srv =
-      start_supervised!(
-        {Bandit, plug: {R3ImgPlug, img_hits}, port: 0, ip: :loopback, startup_log: false},
-        id: :r3_img_srv
-      )
-
-    {:ok, {_ip, port}} = ThousandIsland.listener_info(srv)
+    port = SalixIM.TestSupport.BanditServer.start_plug!(R3ImgPlug, img_hits)
 
     scope = %{
       owner_id: ctx.user["id"],

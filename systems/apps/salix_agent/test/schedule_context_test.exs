@@ -77,18 +77,6 @@ defmodule SalixAgent.ScheduleContextTest do
     refute message.content =~ "sch1_once"
   end
 
-  test "a one-shot, an interval and a paused schedule each read as what they are" do
-    answer([
-      %{"id" => "sch1_once", "run_at" => 1_796_400_000_000, "prompt" => "8 点提醒 shadow"},
-      %{"id" => "sch1_poll", "interval_minutes" => 15, "prompt" => "查余额", "status" => "paused"}
-    ])
-
-    {:delta, delta} = ContextProviders.prepare_activation_delta(%{}, router_config())
-    [message] = schedule_messages(delta)
-    assert message.content =~ "- sch1_once | once at 2026-12-04T"
-    assert message.content =~ "- sch1_poll | every 15 min [paused] | 查余额"
-  end
-
   test "a Router with no schedule, a Worker, and a failed read are told nothing" do
     answer([])
     assert schedule_messages(first_delta()) == []

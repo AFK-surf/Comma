@@ -1074,6 +1074,7 @@ fn Bridge::from_core(self : Bridge) -> Unit {
     self.push_from_core()
     self.home_from_core()
     self.router_notices_from_core()
+    self.committed_local_files_from_core()
     self.inbox_from_core()
     self.drive_from_core()
     self.watch_agent_browser()

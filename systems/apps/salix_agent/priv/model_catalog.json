@@ -1,5 +1,5 @@
 {
- "generated_from": "models.dev snapshot 2026-11-10T04:00:31.433Z",
+ "generated_from": "models.dev snapshot 2026-12-12T03:44:41.333Z",
  "sources": {
   "openai": {
    "name": "OpenAI",
@@ -315,19 +315,23 @@
   },
   "codex": {
    "name": "ChatGPT",
-   "kind": "subscription"
+   "kind": "subscription",
+   "vendor": "openai"
   },
   "claude": {
    "name": "Claude",
-   "kind": "subscription"
+   "kind": "subscription",
+   "vendor": "anthropic"
   },
   "grok": {
    "name": "SuperGrok",
-   "kind": "subscription"
+   "kind": "subscription",
+   "vendor": "xai"
   },
   "kimi-code": {
    "name": "Kimi Code",
-   "kind": "subscription"
+   "kind": "subscription",
+   "vendor": "kimi"
   },
   "github-copilot": {
    "name": "GitHub Copilot",
@@ -506,7 +510,7 @@
    "name": "GPT Astra Latest",
    "family": "GPT Astra",
    "vendor": "openai",
-   "release_date": "2026-11-17",
+   "release_date": "2026-12-11",
    "efforts": [
     "low",
     "medium",
@@ -3415,6 +3419,67 @@
    ]
   },
   {
+   "id": "gpt-6.3-astra",
+   "name": "GPT-6.3 Astra",
+   "family": "GPT Astra",
+   "vendor": "openai",
+   "release_date": "2026-12-11",
+   "efforts": [
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max"
+   ],
+   "images": true,
+   "context_tokens": 200000,
+   "max_tokens": 128000,
+   "routes": {
+    "openai": {
+     "model": "gpt-6.3-astra",
+     "protocol": "responses"
+    },
+    "openrouter": {
+     "model": "openai/gpt-6.3-astra",
+     "protocol": "chat_completions"
+    },
+    "vercel-ai-gateway": {
+     "model": "openai/gpt-6.3-astra",
+     "protocol": "anthropic"
+    },
+    "opencode": {
+     "model": "gpt-6.3-astra",
+     "protocol": "responses"
+    },
+    "cloudflare-ai-gateway": {
+     "model": "gpt-6.3-astra",
+     "protocol": "responses"
+    },
+    "codex": {
+     "model": "gpt-6.3-astra",
+     "protocol": "responses"
+    }
+   },
+   "price": {
+    "input": 8,
+    "output": 40,
+    "cache_read": 0.4,
+    "cache_write": 10
+   },
+   "price_tiers": [
+    {
+     "input": 16,
+     "output": 60,
+     "cache_read": 0.8,
+     "cache_write": 20,
+     "tier": {
+      "type": "context",
+      "size": 272000
+     }
+    }
+   ]
+  },
+  {
    "id": "gpt-audio",
    "name": "GPT-Audio",
    "family": "GPT Audio",
@@ -3994,11 +4059,7 @@
    "family": "Haiku",
    "vendor": "anthropic",
    "release_date": "2025-10-15",
-   "efforts": [
-    "low",
-    "medium",
-    "high"
-   ],
+   "efforts": [],
    "images": true,
    "context_tokens": 200000,
    "max_tokens": 64000,
@@ -4163,11 +4224,7 @@
    "family": "Opus",
    "vendor": "anthropic",
    "release_date": "2025-05-22",
-   "efforts": [
-    "low",
-    "medium",
-    "high"
-   ],
+   "efforts": [],
    "images": true,
    "context_tokens": 200000,
    "max_tokens": 32000,
@@ -4184,11 +4241,7 @@
    "family": "Opus",
    "vendor": "anthropic",
    "release_date": "2025-08-05",
-   "efforts": [
-    "low",
-    "medium",
-    "high"
-   ],
+   "efforts": [],
    "images": true,
    "context_tokens": 200000,
    "max_tokens": 32000,
@@ -4575,11 +4628,7 @@
    "family": "Sonnet",
    "vendor": "anthropic",
    "release_date": "2025-05-22",
-   "efforts": [
-    "low",
-    "medium",
-    "high"
-   ],
+   "efforts": [],
    "images": true,
    "context_tokens": 1000000,
    "max_tokens": 64000,
@@ -4622,11 +4671,7 @@
    "family": "Sonnet",
    "vendor": "anthropic",
    "release_date": "2025-09-29",
-   "efforts": [
-    "low",
-    "medium",
-    "high"
-   ],
+   "efforts": [],
    "images": true,
    "context_tokens": 200000,
    "max_tokens": 64000,

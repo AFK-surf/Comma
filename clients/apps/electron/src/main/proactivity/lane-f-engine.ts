@@ -23,19 +23,23 @@ import {
   spotlightQueryOf,
   type FileMention,
 } from "./file-target";
-import { hasHardRefusal, hasSendOrFileCue, redactOutboundText } from "./scope-and-veto";
+import {
+  BROWSER_BUNDLE_IDS,
+  MAIL_BUNDLE_IDS,
+  laneFEntry,
+  hasSendOrFileCue,
+  redactOutboundText,
+} from "./scope-and-veto";
 import type { WorkingSet } from "./working-set";
 
 export const MAX_CANDIDATES = 8;
-/** A document in front this recently is in the working set's active cluster. */
 export const WORKING_SET_ACTIVE_MS = 10 * 60 * 1000;
-/** How new a trusted file must be to count as freshly created. */
 export const T0A_WINDOW_MS = 180_000;
-/** REQ-F-05: Jev calls per scope. */
 export const MAX_T1_CALLS_PER_SCOPE = 2;
-/** REQ-F-06: the whole T1 budget, measured monotonically from decision entry / settled text. */
+// Match the server's peer-turn horizon and file-thread cache lifetime.
+const THREAD_WINDOW_MS = 15 * 60_000;
+const THREAD_COOLDOWN_MS = 10_000;
 export const T1_BUDGET_MS = 500;
-/** Below this the server skips the model anyway; the client does not spend the call. */
 export const T1_MIN_REMAINING_MS = 150;
 
 // REQ-F-06 release thresholds, in basis points (also parsed by tools/ranker-bench).
@@ -46,7 +50,6 @@ export const T_F_MARGIN_BP = 2_000;
 const MAX_CANDIDATE_NAME_CODE_POINTS = 120;
 const MAX_PRESERVED_EXT_CODE_POINTS = 20;
 
-/** Truncates a T1 candidate filename to `maxCodePoints` while preserving a valid extension (<= 20 code points). */
 export function truncateCandidateFileName(
   fileName: string,
   maxCodePoints = MAX_CANDIDATE_NAME_CODE_POINTS
@@ -70,14 +73,28 @@ export function truncateCandidateFileName(
 
 const pad2 = (value: number) => String(value).padStart(2, "0");
 
-/** This Mac's local calendar date (`YYYY-MM-DD`) of `ms`. */
 export function localDate(ms: number) {
   const date = new Date(ms);
   return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}`;
 }
 
-/** What `POST /v1/comma/proactive/file-decide` receives: redacted text and file metadata, nothing else. */
+export const READABLE_THREAD_TYPES = [
+  "slack",
+  "feishu",
+  "lark",
+  "gmail",
+  "outlook",
+  "github",
+  "linear",
+] as const;
+export type ReadableThreadAnchorType = (typeof READABLE_THREAD_TYPES)[number];
+export interface ThreadAnchor {
+  type: ReadableThreadAnchorType;
+  key: string;
+}
+
 export interface FileDecideRequest {
+  anchor?: ThreadAnchor;
   input_text: string;
   app_category: AppCategory;
   local_date: string;
@@ -108,32 +125,18 @@ export type FileDecidePort = (
 ) => Promise<FileDecideResponse | null>;
 
 export type AppCategory = "chat" | "mail" | "issue" | "doc" | "browser" | "other";
-export type FileDecideIntent =
-  | "screenshot"
-  | "clipboard"
-  | "download"
-  | "comma_attachment"
-  | "document"
-  | "saved"
-  | "recent_doc";
-
+const intents = {
+  screenshot: "screenshot",
+  clipboard_file_url: "clipboard",
+  download_complete: "download",
+  comma_attachment: "comma_attachment",
+  ax_document: "document",
+  spotlight_recent: "recent_doc",
+  user_dir_write: "saved",
+} as const satisfies Record<HotFileSource, string>;
+export type FileDecideIntent = (typeof intents)[HotFileSource];
 export function fileDecideIntent(source: HotFileSource | undefined): FileDecideIntent {
-  switch (source) {
-    case "screenshot":
-      return "screenshot";
-    case "clipboard_file_url":
-      return "clipboard";
-    case "download_complete":
-      return "download";
-    case "comma_attachment":
-      return "comma_attachment";
-    case "ax_document":
-      return "document";
-    case "spotlight_recent":
-      return "recent_doc";
-    default:
-      return "saved";
-  }
+  return intents[source ?? "user_dir_write"];
 }
 
 const ISSUE_APPS = [
@@ -158,11 +161,6 @@ const CHAT_APPS = [
   "com.tencent.qq",
   "com.alibaba.DingTalkMac",
 ];
-const EMAIL_APPS = [
-  "com.apple.mail",
-  "com.microsoft.Outlook",
-  "com.readdle.SparkDesktop",
-];
 const BROWSERS = [
   "com.google.Chrome",
   "com.apple.Safari",
@@ -174,7 +172,7 @@ const BROWSERS = [
 
 export function appCategory(bundleId: string): AppCategory {
   if (CHAT_APPS.includes(bundleId)) return "chat";
-  if (EMAIL_APPS.includes(bundleId)) return "mail";
+  if (MAIL_BUNDLE_IDS.has(bundleId)) return "mail";
   if (ISSUE_APPS.includes(bundleId)) return "issue";
   if (BROWSERS.includes(bundleId)) return "browser";
   if (bundleId.startsWith("com.microsoft.") || bundleId.startsWith("com.apple.iWork"))
@@ -182,34 +180,12 @@ export function appCategory(bundleId: string): AppCategory {
   return "other";
 }
 
-const COMMON_TOKENS = new Set([
-  "screenshot",
-  "screen",
-  "shot",
-  "image",
-  "img",
-  "file",
-  "final",
-  "copy",
-  "untitled",
-  "document",
-  "export",
-  "scan",
-  "photo",
-  "download",
-  "new",
-  "截屏",
-  "截图",
-  "屏幕",
-  "快照",
-  "副本",
-  "未命",
-  "命名",
-  "文件",
-  "图片",
-]);
+const COMMON_TOKENS = new Set(
+  "screenshot screen shot image img file final copy untitled document export scan photo download new 截屏 截图 屏幕 快照 副本 未命 命名 文件 图片".split(
+    " "
+  )
+);
 
-/** Simple token/bigram overlap between input text and a file name stem (for T1 admission & ordering). */
 export function simpleTokenOverlap(text: string, fileName: string): number {
   const haystack = text.normalize("NFKC").toLowerCase();
   const rawStem = fileName
@@ -264,6 +240,7 @@ export interface DecisionGuard {
 }
 
 export interface LaneFInput {
+  anchor?: ThreadAnchor;
   text: string;
   appBundleId: string;
   placeLabels: string[];
@@ -291,9 +268,10 @@ export class LaneFEngine {
   readonly #telemetry: ProactivityTelemetry;
   readonly #homeDirectory: string;
   readonly #realpath: (path: string) => Promise<string | null>;
+  // Keep passive events out of T0. They may inform T1 or explicitly authorized excerpts.
   readonly #recallPool: HotFilePool | undefined;
   readonly #workingSet: Pick<WorkingSet, "frontAgoMs"> | undefined;
-  readonly #t1CallsByScope = new Map<string, number>();
+  readonly #t1CallsByScope = new Map<string, { starts: number[]; readyAt: number }>();
 
   constructor(deps: {
     clock: MainClock;
@@ -343,14 +321,15 @@ export class LaneFEngine {
   async #decide(input: LaneFInput, elapsedMs: () => number): Promise<LaneFDecision> {
     if (!input.localMatchEnabled && !input.cloudRankEnabled)
       return { kind: "abstain", reason: "local_match_off" };
-    if (hasHardRefusal(input.text)) return { kind: "abstain", reason: "hard_refusal" };
+    const entry = laneFEntry(input.text, !!input.anchor && input.cloudRankEnabled);
+    if (entry.kind === "length") return { kind: "abstain", reason: "length" };
+    if (entry.kind === "refused") return { kind: "abstain", reason: "hard_refusal" };
     const mention = parseFileMention(input.text);
     return mention.hasExplicitMention
       ? this.#decideNamed(input, mention, elapsedMs)
       : this.#decideUnnamed(input, elapsedMs);
   }
 
-  /** Step 1: explicit file name with extension -> 0 ms local T0-A fast path when unique. */
   async #decideNamed(
     input: LaneFInput,
     mention: FileMention,
@@ -408,7 +387,6 @@ export class LaneFEngine {
     return this.#rankRemotely(input, candidates, elapsedMs);
   }
 
-  /** Step 2: thin candidate collection (working set + token overlap + recent fallback, up to 8 slots). */
   async #decideUnnamed(
     input: LaneFInput,
     elapsedMs: () => number
@@ -447,6 +425,7 @@ export class LaneFEngine {
     }));
 
     const admitted =
+      !!input.anchor ||
       scored.some((s) => s.fresh) ||
       hasSendOrFileCue(input.text) ||
       scored.some((s) => s.overlap > 0);
@@ -475,6 +454,7 @@ export class LaneFEngine {
     if (candidates.length === 0) return { kind: "abstain", reason: "no_candidates" };
     const postProbeNow = this.#clock.now();
     if (
+      !input.anchor &&
       !hasSendOrFileCue(input.text) &&
       !candidates.some(
         (c) =>
@@ -486,7 +466,6 @@ export class LaneFEngine {
     return this.#rankRemotely(input, candidates, elapsedMs);
   }
 
-  /** Step 3: model decision under end-to-end monotonic 500 ms hard cutoff. */
   async #rankRemotely(
     input: LaneFInput,
     candidates: Candidate[],
@@ -497,8 +476,17 @@ export class LaneFEngine {
     if (candidates.length === 0) return { kind: "abstain", reason: "no_candidates" };
     this.#onT1Candidates?.(candidates);
     if (!this.#fileDecide) return { kind: "abstain", reason: "t1_unavailable" };
-    const calls = this.#t1CallsByScope.get(input.scopeKey) ?? 0;
-    if (calls >= MAX_T1_CALLS_PER_SCOPE)
+    const browser = input.anchor && BROWSER_BUNDLE_IDS.includes(input.appBundleId);
+    const at = browser ? this.#monotonicNow() : 0;
+    const calls = this.#t1CallsByScope.get(input.scopeKey) ?? {
+      starts: [],
+      readyAt: 0,
+    };
+    if (browser) {
+      if (at < calls.readyAt) return { kind: "abstain", reason: "t1_scope_limit" };
+      calls.starts = calls.starts.filter((start) => at - start < THREAD_WINDOW_MS);
+    }
+    if (calls.starts.length >= MAX_T1_CALLS_PER_SCOPE)
       return { kind: "abstain", reason: "t1_scope_limit" };
     const remaining = T1_BUDGET_MS - elapsedMs();
     if (remaining < T1_MIN_REMAINING_MS)
@@ -508,11 +496,16 @@ export class LaneFEngine {
     if (input.signal?.aborted) return { kind: "abstain", reason: "policy_changed" };
     if (!this.#governance.takeT1Call())
       return { kind: "abstain", reason: "t1_daily_limit" };
-    if (this.#t1CallsByScope.size > 512) this.#t1CallsByScope.clear();
-    this.#t1CallsByScope.set(input.scopeKey, calls + 1);
+    calls.starts.push(at);
+    if (browser) calls.readyAt = at + T1_BUDGET_MS + THREAD_COOLDOWN_MS;
+    this.#t1CallsByScope.delete(input.scopeKey);
+    this.#t1CallsByScope.set(input.scopeKey, calls);
+    if (this.#t1CallsByScope.size > 512)
+      this.#t1CallsByScope.delete(this.#t1CallsByScope.keys().next().value!);
 
     const now = this.#clock.now();
     const request: FileDecideRequest = {
+      ...(input.anchor ? { anchor: input.anchor } : {}),
       input_text: redactOutboundText(input.text),
       app_category: appCategory(input.appBundleId),
       local_date: localDate(now),
@@ -550,6 +543,7 @@ export class LaneFEngine {
         controller.abort();
       }
     );
+    if (browser) calls.readyAt = this.#monotonicNow() + THREAD_COOLDOWN_MS;
     input.signal?.removeEventListener("abort", abort);
     this.#telemetry.latency("f_t1_end_to_end", this.#monotonicNow() - started);
     if (input.signal?.aborted) return { kind: "abstain", reason: "policy_changed" };

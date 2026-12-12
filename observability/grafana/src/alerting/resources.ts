@@ -61,10 +61,38 @@ const templateContent = readFileSync(
   "utf8",
 ).trimEnd();
 
-const logsUrl =
-  "https://console.cloud.google.com/logs/query;query=resource.type%3D%22k8s_container%22%0Aresource.labels.namespace_name%3D%22comma%22?project=${GCP_PROJECT_ID}";
+const logsUrl = (project: string) =>
+  `https://console.cloud.google.com/logs/query;query=resource.type%3D%22k8s_container%22%0Aresource.labels.namespace_name%3D%22comma%22?project=${project}`;
 const deploymentUrl =
   "https://github.com/AFK-surf/Comma/actions/workflows/comma-deployment.yml?query=branch%3Amain";
+
+const production = {
+  environment: "production",
+  project: "${PROD_GCP_PROJECT_ID}",
+  datasourceUid: "${PROD_GCM_DATASOURCE_UID}",
+} as const;
+
+const proactiveAcceptance: AlertRuleDefinition = {
+  uid: "comma-stg-proactive-tr-accept-rate",
+  title: "[P2][STG][可用性] Proactive T/R 7 日接受率低于 20%",
+  domain: "可用性",
+  policyId: "comma_grafana:stg_proactive_tr_accept_rate",
+  expression:
+    businessAlertShadowContracts.proactiveTrAcceptance.breachExpression,
+  dashboardUid: "comma-staging-comma-product",
+  panelId: 426,
+  summary: "Staging 的 Proactive T/R 提案 7 日滚动接受率持续低于 20%。",
+  impact:
+    "桌面主动提案可能存在过多低价值打扰，需要评估是否收紧阈值或触发 Lane T/R 熔断。",
+  evidence:
+    "7 日窗口内已决策样本（accepted + dismissed + discarded）达到最低样本量 200，且 accepted 占比低于 20%。",
+  unknown:
+    "尚未确认低接受率集中在哪个泳道（t / r_prd / r_image / r_demo）或特定来源。",
+  action:
+    "先看 Comma Product Operations 面板 426，再按 lane 维度拆解 accepted/dismissed/discarded 分布，必要时配置 comma.proactivity_lane_tr_enabled=false 止血。",
+  criteria:
+    "7 日窗口内 accepted + dismissed + discarded >= 200 且 accepted / (accepted + dismissed + discarded) < 20%，条件连续成立 15 分钟。",
+};
 
 // The IM ingress 5xx condition moved engines on 2026-08-12: it is now the
 // two-environment Cloud Monitoring policy `comma_alerting:im_ingress_5xx`
@@ -170,29 +198,11 @@ const definitions: readonly AlertRuleDefinition[] = [
       "读该会议 delivery 记录的 status、attempt_count 与 error，判断它会收敛还是需要介入。",
     criteria: "30 分钟内投递 error 结局非零，条件连续成立 15 分钟。",
   },
-  {
-    uid: "comma-stg-proactive-tr-accept-rate",
-    title: "[P2][STG][可用性] Proactive T/R 7 日接受率低于 20%",
-    domain: "可用性",
-    policyId: "comma_grafana:stg_proactive_tr_accept_rate",
-    expression:
-      businessAlertShadowContracts.proactiveTrAcceptance.breachExpression,
-    dashboardUid: "comma-staging-comma-product",
-    panelId: 426,
-    summary: "Staging 的 Proactive T/R 提案 7 日滚动接受率持续低于 20%。",
-    impact: "桌面主动提案可能存在过多低价值打扰，需要评估是否收紧阈值或触发 Lane T/R 熔断。",
-    evidence:
-      "7 日窗口内已决策样本（accepted + dismissed + discarded）达到最低样本量 200，且 accepted 占比低于 20%。",
-    unknown: "尚未确认低接受率集中在哪个泳道（t / r_prd / r_image / r_demo）或特定来源。",
-    action:
-      "先看 Comma Product Operations 面板 426，再按 lane 维度拆解 accepted/dismissed/discarded 分布，必要时配置 comma.proactivity_lane_tr_enabled=false 止血。",
-    criteria:
-      "7 日窗口内 accepted + dismissed + discarded >= 200 且 accepted / (accepted + dismissed + discarded) < 20%，条件连续成立 15 分钟。",
-  },
+  proactiveAcceptance,
 ];
 
 export const businessAlertRules: readonly TerraformAlertRule[] =
-  definitions.map(buildAlertRule);
+  definitions.map((rule) => buildAlertRule(rule, grafanaAlertingContract));
 
 export const terraformAlertingProjection = {
   schema_version: 1,
@@ -200,6 +210,20 @@ export const terraformAlertingProjection = {
   rule_group_name: grafanaAlertingContract.ruleGroup,
   interval_seconds: grafanaAlertingContract.intervalSeconds,
   rules: businessAlertRules,
+  production_rules: [
+    buildAlertRule(
+      {
+        ...proactiveAcceptance,
+        uid: "comma-prod-proactive-tr-accept-rate",
+        title: "[P2][PROD][可用性] Proactive T/R 7 日接受率低于 20%",
+        policyId: "comma_grafana:prod_proactive_tr_accept_rate",
+        summary: "生产环境的 Proactive T/R 提案 7 日滚动接受率持续低于 20%。",
+        action:
+          "在生产项目按 lane 查看 accepted、dismissed 和 discarded 的分布，核对样本量与近期发布。",
+      },
+      production,
+    ),
+  ],
 } as const;
 
 export function renderTerraformAlertingProjection(): string {
@@ -269,7 +293,12 @@ export function validateTerraformAlertingProjection(): readonly string[] {
   return errors;
 }
 
-function buildAlertRule(definition: AlertRuleDefinition): TerraformAlertRule {
+type QueryTarget = typeof production | typeof grafanaAlertingContract;
+
+function buildAlertRule(
+  definition: AlertRuleDefinition,
+  target: QueryTarget,
+): TerraformAlertRule {
   return {
     uid: definition.uid,
     name: definition.title,
@@ -280,14 +309,17 @@ function buildAlertRule(definition: AlertRuleDefinition): TerraformAlertRule {
     is_paused: false,
     labels: {
       domain: definition.domain,
-      environment: grafanaAlertingContract.environment,
+      environment: target.environment,
       priority: "P2",
       source: "grafana",
       team: "comma",
     },
     annotations: {
-      __dashboardUid__: definition.dashboardUid,
-      __panelId__: String(definition.panelId),
+      // Only staging has a managed dashboard.
+      ...(target.environment === "staging" && {
+        __dashboardUid__: definition.dashboardUid,
+        __panelId__: String(definition.panelId),
+      }),
       summary: definition.summary,
       description: `告警语义：${definition.impact} 判定口径：${definition.criteria}`,
       impact: definition.impact,
@@ -296,24 +328,27 @@ function buildAlertRule(definition: AlertRuleDefinition): TerraformAlertRule {
       action: definition.action,
       criteria: definition.criteria,
       policy_id: definition.policyId,
-      logs_url: logsUrl,
+      logs_url: logsUrl(target.project),
       deployment_url: deploymentUrl,
     },
-    data: alertQueries(definition.expression),
+    data: alertQueries(definition.expression, target),
   };
 }
 
-function alertQueries(expression: string): readonly TerraformAlertQuery[] {
+function alertQueries(
+  expression: string,
+  target: QueryTarget,
+): readonly TerraformAlertQuery[] {
   return [
     {
       ref_id: "A",
       query_type: "promQL",
       relative_time_range: { from: 1_200, to: 0 },
-      datasource_uid: grafanaAlertingContract.datasourceUid,
+      datasource_uid: target.datasourceUid,
       model: {
         datasource: {
           type: "stackdriver",
-          uid: grafanaAlertingContract.datasourceUid,
+          uid: target.datasourceUid,
         },
         hide: false,
         instant: true,
@@ -321,7 +356,7 @@ function alertQueries(expression: string): readonly TerraformAlertQuery[] {
         maxDataPoints: 43_200,
         promQLQuery: {
           expr: expression,
-          projectName: grafanaAlertingContract.project,
+          projectName: target.project,
           step: "10s",
         },
         queryType: "promQL",
@@ -329,7 +364,7 @@ function alertQueries(expression: string): readonly TerraformAlertQuery[] {
         timeSeriesList: {
           filters: [],
           instant: true,
-          projectName: grafanaAlertingContract.project,
+          projectName: target.project,
           view: "FULL",
         },
       },

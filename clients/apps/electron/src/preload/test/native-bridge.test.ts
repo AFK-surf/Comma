@@ -1094,6 +1094,8 @@ function sampleCommandInput(id: string) {
       };
     case "browserSidebar.importCookies":
       return { profiles: [{ profileDirectory: "Default", source: "arc" }] };
+    case "pointToAsk.act":
+      return { selection: 1, command: { action: "cancel" } };
     case "sitePermissionMenu.act":
       return {
         action: "change",
@@ -1118,8 +1120,6 @@ function sampleCommandInput(id: string) {
     case "files.openDownload":
     case "files.copyDownload":
       return { downloadRef: `dnl1_${"a".repeat(43)}` };
-    case "recommendationMedia.load":
-      return { url: "https://media.example/image.png" };
     case "peers.connect":
       return { target: { windowId: "win_peer" } };
     case "macApps.setEnabled":
@@ -1143,8 +1143,8 @@ function sampleCommandInput(id: string) {
       return { name: "comma-screen:test" };
     case "proactivity.unmuteApp":
       return { bundleId: "com.tinyspeck.slackmacgap" };
-    case "proactivity.resetCooldowns":
     case "proactivity.openAccessibilityPermission":
+    case "proactivity.pickAuthorizedDocFolder":
     case "proactivity.pickExcludedApp":
       return {};
     case "proactivity.previewFileCard":
@@ -1163,8 +1163,6 @@ function sampleCommandInput(id: string) {
         suggestedFileName: "prd.md",
         burnAfterSave: true,
       };
-    case "proactivity.undoDiscardDraft":
-      return { workspaceId: "ws-1", draftId: "draft-1", rowGeneration: 1 };
     case "proactivity.applyProposal":
       return {
         workspaceId: "ws-1",
@@ -1173,8 +1171,6 @@ function sampleCommandInput(id: string) {
         intentEpoch: "ie-1",
         target: { kind: "sandbox" },
       };
-    case "proactivity.dismissProposal":
-      return { workspaceId: "ws-1", mailKey: "mail-1", intentEpoch: "ie-1" };
     case "proactivity.listDrafts":
       return { workspaceId: "ws-1" };
     case "proactivity.refreshLocalRun":

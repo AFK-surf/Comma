@@ -13,7 +13,6 @@ defmodule CommaWeb.RecommendationPreviewCatalog do
 
   @doc "Managed OAuth providers a member's Routine reads, previews or not."
   def member_toolkits, do: @managed_toolkits ++ @member_only_toolkits
-  def member_toolkit?(toolkit), do: toolkit in member_toolkits()
   def member_only?(toolkit), do: toolkit in @member_only_toolkits
 
   @doc """

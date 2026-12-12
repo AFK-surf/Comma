@@ -16,6 +16,7 @@ defmodule SalixMeetNative.GuestSession do
     MediaSession,
     Recorder,
     Rpc,
+    SessionProtocol,
     SyncLoop,
     TokenFactory,
     Transport
@@ -571,17 +572,7 @@ defmodule SalixMeetNative.GuestSession do
     put_attempt(state, md_seq: seq)
   end
 
-  defp observe(%{attempt: a} = state, "dcrpc", data) do
-    with {:ok, req_id, counter} <- Frames.dcrpc_search_response(data),
-         {kind, pending} when kind != nil <- Map.pop(a.dcrpc_pending, req_id) do
-      put_attempt(state,
-        dcrpc_pending: pending,
-        dcrpc_counters: Map.put(a.dcrpc_counters, kind, counter)
-      )
-    else
-      _ -> state
-    end
-  end
+  defp observe(state, "dcrpc", data), do: SessionProtocol.observe_dcrpc(state, data)
 
   defp observe(state, _label, _data), do: state
 
@@ -769,48 +760,9 @@ defmodule SalixMeetNative.GuestSession do
 
   defp timer(state, {:stop, reason}), do: finish(leave_attempt(state), reason)
 
-  defp timer(%{attempt: a} = state, :dcrpc_search) do
-    if Transport.channel_open?(a.transport, "dcrpc") do
-      counters = if rem(a.dcrpc_cycle, 3) == 0, do: %{}, else: a.dcrpc_counters
-      kinds = if rem(a.dcrpc_cycle, 2) == 1, do: [2, 1], else: [1, 2]
-
-      {seq, pending} =
-        Enum.reduce(kinds, {a.dcrpc_seq, a.dcrpc_pending}, fn kind, {seq, pending} ->
-          seq = seq + 1
-
-          frame =
-            Frames.dcrpc_refresh(
-              seq,
-              a.msid,
-              Frames.refresh_client_info(),
-              kind,
-              Map.get(counters, kind)
-            )
-
-          Transport.send_data(a.transport, "dcrpc", frame)
-          {seq, Map.put(pending, seq, kind)}
-        end)
-
-      # Declare the bot's own (muted) send streams so the SFU registers it in the media graph.
-      pub_seq = seq + 1
-
-      Transport.send_data(
-        a.transport,
-        "dcrpc",
-        Frames.publish(pub_seq, a.msid, a.dcrpc_request_id)
-      )
-
-      state =
-        put_attempt(state,
-          dcrpc_seq: pub_seq,
-          dcrpc_pending: pending,
-          dcrpc_cycle: a.dcrpc_cycle + 1
-        )
-
-      {:noreply, schedule(state, :dcrpc_search, 30_000)}
-    else
-      {:noreply, schedule(state, :dcrpc_search, 1_000)}
-    end
+  defp timer(state, :dcrpc_search) do
+    {state, delay_ms} = SessionProtocol.refresh_dcrpc(state)
+    {:noreply, schedule(state, :dcrpc_search, delay_ms)}
   end
 
   defp rejoin_or_finish(%{attempt: %{ending: ending}} = state, _reason) when ending != nil,

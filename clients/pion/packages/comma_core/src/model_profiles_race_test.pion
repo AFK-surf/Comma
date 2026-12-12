@@ -1,0 +1,481 @@
+// Regression tests for concurrent model-profile & agent-model refresh races (`workspace_extra.pion`).
+
+import "comma_protocol"
+
+fn mp_host() -> FakeHost {
+  let h = FakeHost::new(test_host_info())
+  h.seed_credential("tok_mp", "sess_mp", "u1", "lin@example.com")
+  h.start()
+  let _ = h.respond(
+    "GET",
+    "/v1/comma/auth/session",
+    200,
+    "{\"expires_at\":2000000000,\"session_id\":\"sess_mp\",\"user\":{\"id\":\"u1\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}}",
+  )
+  let _ = h.respond(
+    "GET",
+    "/v1/comma/workspaces",
+    200,
+    "{\"data\":[{\"id\":\"ws_1\",\"group_id\":\"g_1\",\"name\":\"One\",\"status\":\"ready\"},{\"id\":\"ws_2\",\"group_id\":\"g_2\",\"name\":\"Two\",\"status\":\"ready\"}]}",
+  )
+  h
+}
+
+fn mp_profile_json(
+  id : String,
+  name : String,
+  version : String,
+  subscription~ : Bool = false,
+  plan~ : String = "",
+  observed_at~ : String = "",
+) -> String {
+  let kind = if subscription { "subscription_oauth" } else { "api_key" }
+  let source = if subscription { "claude" } else { "openai" }
+  let quota_part = if plan != "" || observed_at != "" {
+    ",\"quota\":{\"plan_type\":\"" + plan + "\",\"observed_at\":\"" + observed_at + "\",\"windows\":[]}"
+  } else {
+    ""
+  }
+  "{\"id\":\"" +
+  id +
+  "\",\"name\":\"" +
+  name +
+  "\",\"credential_kind\":\"" +
+  kind +
+  "\",\"source\":\"" +
+  source +
+  "\",\"disabled\":false,\"status\":\"active\",\"version\":\"" +
+  version +
+  "\"" +
+  quota_part +
+  "}"
+}
+
+fn mp_page_json(items : Array[String]) -> String {
+  "{\"accounts\":[" + items.join(",") + "],\"next\":\"\"}"
+}
+
+fn mp_profiles_path(ws : String) -> String {
+  "/v1/comma/workspaces/" + ws + "/subscription-accounts?view=profiles&after="
+}
+
+fn mp_agent_models_json(ws : String, place_kind : String, reply_style : String) -> String {
+  "{\"workspace_id\":\"" +
+  ws +
+  "\",\"agents\":{\"router\":{\"agent_id\":\"ag_r\",\"name\":\"Comma\",\"role\":\"router\",\"reply_style\":\"" +
+  reply_style +
+  "\"}},\"task_model\":{\"selection\":{\"kind\":\"builtin\"}},\"task_place\":{\"place\":{\"kind\":\"" +
+  place_kind +
+  "\"},\"sandbox_runtimes\":[]}}"
+}
+
+fn mp_find_profile(h : FakeHost, id : String) -> Option[comma_protocol::ModelProfile] {
+  for p in h.core.extra().profiles {
+    if p.id == id {
+      return Some(p)
+    }
+  }
+  None
+}
+
+test "model profiles race: stale GET after PATCH, DELETE, AddProfile, and POST /quota never rolls back newer state" {
+  let h = mp_host()
+  // Initial load of ws_1 with two profiles: p_a (api key) and p_b (subscription).
+  h.cmd(CoreCmd::Extra(ExtraCmd::Open("profiles")))
+  let old_a = mp_profile_json("p_a", "Old A", "v1")
+  let old_b = mp_profile_json("p_b", "Sub B", "v1", subscription=true, plan="pro", observed_at="2026-01-01T00:00:00Z")
+  debug_assert(h.respond("GET", mp_profiles_path("ws_1"), 200, mp_page_json([old_a, old_b])), "initial profiles loaded")
+  debug_assert(h.core.extra().profiles_read && h.core.extra().profiles.length() == 2, "two profiles loaded")
+
+  // 1. Start GET profiles (gen 0), then PATCH p_a settles first -> late GET must not roll back p_a's rename.
+  h.cmd(CoreCmd::Extra(ExtraCmd::Open("profiles")))
+  h.cmd(CoreCmd::Extra(ExtraCmd::ChangeProfile("p_a", "name", "New A")))
+  let new_a = mp_profile_json("p_a", "New A", "v2")
+  debug_assert(h.respond("PATCH", "/v1/comma/workspaces/ws_1/subscription-accounts/p_a", 200, new_a), "PATCH p_a ok")
+  debug_assert(h.respond("GET", mp_profiles_path("ws_1"), 200, mp_page_json([old_a, old_b])), "stale GET delivered")
+  match mp_find_profile(h, "p_a") {
+    Some(p) => debug_assert(p.name == "New A" && p.version == "v2", "PATCH p_a preserved over stale GET")
+    None => debug_assert(false, "p_a must still exist")
+  }
+
+  // 2. Start GET profiles (gen 1), then POST /quota on p_b settles first -> late GET must not roll back quota.
+  h.cmd(CoreCmd::Extra(ExtraCmd::Open("profiles")))
+  h.cmd(CoreCmd::Extra(ExtraCmd::CheckProfile("p_b")))
+  let fresh_b = mp_profile_json("p_b", "Sub B", "v1", subscription=true, plan="max", observed_at="2026-12-11T22:00:00Z")
+  debug_assert(
+    h.respond("POST", "/v1/comma/workspaces/ws_1/subscription-accounts/p_b/quota", 200, fresh_b),
+    "POST quota ok",
+  )
+  debug_assert(h.respond("GET", mp_profiles_path("ws_1"), 200, mp_page_json([new_a, old_b])), "stale GET delivered")
+  match mp_find_profile(h, "p_b") {
+    Some(p) =>
+    debug_assert(
+      p.plan == "max" && p.observed_at == "2026-12-11T22:00:00Z",
+      "POST /quota preserved over stale GET",
+    )
+    None => debug_assert(false, "p_b must still exist")
+  }
+
+  // 3. Start GET profiles (gen 2), then AddProfile settles first -> late GET must not drop newly added p_c.
+  h.cmd(CoreCmd::Extra(ExtraCmd::Open("profiles")))
+  h.cmd(CoreCmd::Extra(ExtraCmd::AddProfile("openai", "sk-test-key", "New C")))
+  let new_c = mp_profile_json("p_c", "New C", "v1")
+  debug_assert(h.respond("POST", "/v1/comma/workspaces/ws_1/subscription-accounts", 201, new_c), "AddProfile ok")
+  debug_assert(h.respond("GET", mp_profiles_path("ws_1"), 200, mp_page_json([new_a, fresh_b])), "stale GET delivered")
+  debug_assert(mp_find_profile(h, "p_c").is_some(), "added profile p_c preserved over stale GET")
+
+  // 4. Start GET profiles (gen 3), then DELETE p_a settles first -> late GET must not resurrect deleted p_a.
+  h.cmd(CoreCmd::Extra(ExtraCmd::Open("profiles")))
+  h.cmd(CoreCmd::Extra(ExtraCmd::DeleteProfile("p_a")))
+  debug_assert(h.respond("DELETE", "/v1/comma/workspaces/ws_1/subscription-accounts/p_a", 200, "{\"ok\":true}"), "DELETE p_a ok")
+  debug_assert(h.respond("GET", mp_profiles_path("ws_1"), 200, mp_page_json([new_a, fresh_b, new_c])), "stale GET delivered")
+  debug_assert(mp_find_profile(h, "p_a").is_none(), "deleted profile p_a not resurrected by stale GET")
+  debug_assert(mp_find_profile(h, "p_b").is_some() && mp_find_profile(h, "p_c").is_some(), "other profiles intact")
+}
+
+test "model profiles race: concurrent edits to two different profiles do not clobber each other or lose to stale GET" {
+  let h = mp_host()
+  h.cmd(CoreCmd::Extra(ExtraCmd::Open("profiles")))
+  let a1 = mp_profile_json("p_a", "A1", "v1")
+  let b1 = mp_profile_json("p_b", "B1", "v1")
+  debug_assert(h.respond("GET", mp_profiles_path("ws_1"), 200, mp_page_json([a1, b1])), "initial profiles")
+
+  // Start GET + PATCH A + PATCH B all concurrently.
+  h.cmd(CoreCmd::Extra(ExtraCmd::Open("profiles")))
+  h.cmd(CoreCmd::Extra(ExtraCmd::ChangeProfile("p_a", "name", "A2")))
+  h.cmd(CoreCmd::Extra(ExtraCmd::ChangeProfile("p_b", "name", "B2")))
+  debug_assert(
+    h.respond("PATCH", "/v1/comma/workspaces/ws_1/subscription-accounts/p_a", 200, mp_profile_json("p_a", "A2", "v2")),
+    "PATCH A ok",
+  )
+  // Stale GET lands between PATCH A and PATCH B -> dropped, does not touch A2 or B1's in-flight save.
+  debug_assert(h.respond("GET", mp_profiles_path("ws_1"), 200, mp_page_json([a1, b1])), "stale GET")
+  debug_assert(
+    h.respond("PATCH", "/v1/comma/workspaces/ws_1/subscription-accounts/p_b", 200, mp_profile_json("p_b", "B2", "v2")),
+    "PATCH B ok",
+  )
+  match (mp_find_profile(h, "p_a"), mp_find_profile(h, "p_b")) {
+    (Some(pa), Some(pb)) => debug_assert(pa.name == "A2" && pb.name == "B2", "both concurrent edits preserved")
+    _ => debug_assert(false, "both profiles must exist")
+  }
+}
+
+test "model profiles race: initial unread page (!profiles_read) with concurrent AddProfile re-reads once and settles" {
+  let h = mp_host()
+  debug_assert(!h.core.extra().profiles_read, "initially unread")
+  // First GET profiles starts while profiles_read == false.
+  h.cmd(CoreCmd::Extra(ExtraCmd::Open("profiles")))
+  // Concurrent AddProfile settles before the first GET returns.
+  h.cmd(CoreCmd::Extra(ExtraCmd::AddProfile("openai", "sk-first", "First")))
+  let added = mp_profile_json("p_new", "First", "v1")
+  debug_assert(h.respond("POST", "/v1/comma/workspaces/ws_1/subscription-accounts", 201, added), "AddProfile ok")
+  debug_assert(!h.core.extra().profiles_read && mp_find_profile(h, "p_new").is_some(), "added kept before first GET")
+
+  // Stale first GET returns without p_new -> must preserve p_new AND schedule one fresh GET so profiles_read settles.
+  let existing = mp_profile_json("p_old", "Existing", "v1")
+  debug_assert(h.respond("GET", mp_profiles_path("ws_1"), 200, mp_page_json([existing])), "stale first GET")
+  debug_assert(!h.core.extra().profiles_read, "stale first GET did not mark read")
+  debug_assert(mp_find_profile(h, "p_new").is_some(), "p_new not wiped by stale first GET")
+  debug_assert(h.has_request("GET", mp_profiles_path("ws_1")), "bounded follow-up GET issued")
+
+  // Follow-up fresh GET returns full list -> marks profiles_read = true and does not loop.
+  debug_assert(h.respond("GET", mp_profiles_path("ws_1"), 200, mp_page_json([existing, added])), "fresh GET")
+  debug_assert(h.core.extra().profiles_read && h.core.extra().profiles.length() == 2, "profiles_read settled with both")
+  debug_assert(!h.has_request("GET", mp_profiles_path("ws_1")), "no extra GET loop after settling")
+}
+
+test "model profiles race: workspace switch discards in-flight GET and PATCH from previous workspace" {
+  let h = mp_host()
+  h.cmd(CoreCmd::Extra(ExtraCmd::Open("profiles")))
+  let a1 = mp_profile_json("p_a", "WS1 A", "v1")
+  debug_assert(h.respond("GET", mp_profiles_path("ws_1"), 200, mp_page_json([a1])), "ws_1 profiles loaded")
+
+  // Start GET + PATCH on ws_1, then switch to ws_2 before either answers.
+  h.cmd(CoreCmd::Extra(ExtraCmd::Open("profiles")))
+  h.cmd(CoreCmd::Extra(ExtraCmd::ChangeProfile("p_a", "name", "WS1 Edited")))
+  h.cmd(CoreCmd::SelectWorkspace("ws_2"))
+  h.cmd(CoreCmd::Extra(ExtraCmd::Open("profiles")))
+  let ws2_p = mp_profile_json("p_2", "WS2 Only", "v1")
+  debug_assert(h.respond("GET", mp_profiles_path("ws_2"), 200, mp_page_json([ws2_p])), "ws_2 profiles loaded")
+
+  // Late ws_1 GET and PATCH arrive -> completely ignored.
+  debug_assert(h.respond("GET", mp_profiles_path("ws_1"), 200, mp_page_json([a1])), "late ws_1 GET")
+  debug_assert(
+    h.respond("PATCH", "/v1/comma/workspaces/ws_1/subscription-accounts/p_a", 200, mp_profile_json("p_a", "WS1 Edited", "v2")),
+    "late ws_1 PATCH",
+  )
+  debug_assert(h.core.extra().profiles.length() == 1 && mp_find_profile(h, "p_2").is_some(), "ws_2 profiles untouched")
+}
+
+test "agent models race: stale GET does not roll back optimistic SetTaskPlace/SetReplyStyle, and failed PUT reloads" {
+  let h = mp_host()
+  h.cmd(CoreCmd::Extra(ExtraCmd::Open("models")))
+  debug_assert(
+    h.respond("GET", "/v1/comma/workspaces/ws_1/agent-models", 200, mp_agent_models_json("ws_1", "salix", "default")),
+    "initial agent-models",
+  )
+  let _ = h.respond("GET", mp_profiles_path("ws_1"), 200, mp_page_json([]))
+  let _ = h.respond("GET", "/v1/comma/model-catalog", 200, "{\"sources\":{},\"models\":[]}")
+
+  // Start a refresh GET agent-models, then optimistically change reply_style before GET returns.
+  h.cmd(CoreCmd::Extra(ExtraCmd::Open("general")))
+  h.cmd(CoreCmd::Extra(ExtraCmd::SetReplyStyle("chat")))
+  // Stale GET returns "default" -> must NOT roll back "chat".
+  debug_assert(
+    h.respond("GET", "/v1/comma/workspaces/ws_1/agent-models", 200, mp_agent_models_json("ws_1", "salix", "default")),
+    "stale GET agent-models",
+  )
+  match h.core.extra().models {
+    Some(mm) => debug_assert(mm.reply_style == "chat", "optimistic reply_style preserved over stale GET")
+    None => debug_assert(false, "models must stay loaded")
+  }
+
+  // If the PUT fails, a fresh GET agent-models is triggered and restores server truth.
+  debug_assert(
+    h.respond("PUT", "/v1/comma/workspaces/ws_1/reply-style", 500, "{\"error\":\"internal\"}"),
+    "PUT reply-style failed",
+  )
+  debug_assert(
+    h.respond("GET", "/v1/comma/workspaces/ws_1/agent-models", 200, mp_agent_models_json("ws_1", "salix", "default")),
+    "reload GET agent-models after failed PUT",
+  )
+  match h.core.extra().models {
+    Some(mm) => debug_assert(mm.reply_style == "default", "reloaded server state after failed PUT")
+    None => debug_assert(false, "models loaded")
+  }
+}
+
+test "race: review refresh during successful style save" {
+  let h = mp_host()
+  let path = "/v1/comma/workspaces/ws_1/agent-models"
+  let old = mp_agent_models_json("ws_1", "salix", "default")
+  h.cmd(CoreCmd::Extra(ExtraCmd::Open("general")))
+  debug_assert(h.respond("GET", path, 200, old), "initial")
+  h.cmd(CoreCmd::Extra(ExtraCmd::SetReplyStyle("chat")))
+  h.cmd(CoreCmd::Extra(ExtraCmd::Open("general")))
+  debug_assert(h.respond("PUT", "/v1/comma/workspaces/ws_1/reply-style", 200, "{\"reply_style\":\"chat\"}"), "saved")
+  let _ = h.respond("GET", path, 200, old)
+  match h.core.extra().models {
+    Some(m) => debug_assert(m.reply_style == "chat", "saved chat rolled back to " + m.reply_style)
+    _ => abort("missing models")
+  }
+}
+
+test "race: refresh returning while style PUT is still in flight does not roll back" {
+  let h = mp_host()
+  let path = "/v1/comma/workspaces/ws_1/agent-models"
+  let old = mp_agent_models_json("ws_1", "salix", "default")
+  h.cmd(CoreCmd::Extra(ExtraCmd::Open("general")))
+  debug_assert(h.respond("GET", path, 200, old), "initial")
+  h.cmd(CoreCmd::Extra(ExtraCmd::SetReplyStyle("chat")))
+  h.cmd(CoreCmd::Extra(ExtraCmd::Open("general")))
+  // GET returns BEFORE PUT finishes -> must not roll back optimistic "chat".
+  debug_assert(h.respond("GET", path, 200, old), "in-flight GET returned first")
+  match h.core.extra().models {
+    Some(m) => debug_assert(m.reply_style == "chat", "in-flight GET rolled back chat to " + m.reply_style)
+    _ => abort("missing models")
+  }
+  debug_assert(h.respond("PUT", "/v1/comma/workspaces/ws_1/reply-style", 200, "{\"reply_style\":\"chat\"}"), "PUT ok")
+  match h.core.extra().models {
+    Some(m) => debug_assert(m.reply_style == "chat", "saved chat stays chat")
+    _ => abort("missing models")
+  }
+}
+
+test "race: review old first page fails after add" {
+  let h = mp_host()
+  h.cmd(CoreCmd::Extra(ExtraCmd::Open("profiles")))
+  h.cmd(CoreCmd::Extra(ExtraCmd::AddProfile("openai", "test", "First")))
+  debug_assert(h.respond("POST", "/v1/comma/workspaces/ws_1/subscription-accounts", 201, mp_profile_json("p_new", "First", "v1")), "added")
+  debug_assert(h.respond("GET", mp_profiles_path("ws_1"), 500, "{}"), "first failed")
+  debug_assert(h.has_request("GET", mp_profiles_path("ws_1")) || h.core.extra().models_error.is_some() || h.core.extra().profiles_read, "unread, no retry, no error")
+  // If the follow-up retry also fails with 500, surface a retryable error and stop looping.
+  debug_assert(h.respond("GET", mp_profiles_path("ws_1"), 500, "{}"), "retry failed")
+  debug_assert(h.core.extra().models_error.is_some() && !h.has_request("GET", mp_profiles_path("ws_1")), "error surfaced without loop")
+}
+
+test "race: review A B A old GET after new page" {
+  let h = mp_host()
+  let path = mp_profiles_path("ws_1")
+  h.cmd(CoreCmd::Extra(ExtraCmd::Open("profiles")))
+  h.cmd(CoreCmd::SelectWorkspace("ws_2"))
+  h.cmd(CoreCmd::Extra(ExtraCmd::Open("profiles")))
+  h.cmd(CoreCmd::SelectWorkspace("ws_1"))
+  h.cmd(CoreCmd::Extra(ExtraCmd::Open("profiles")))
+  let ids : Array[Int] = []
+  for r in h.waiting() {
+    if r.req.path == path { ids.push(r.id) }
+  }
+  debug_assert(ids.length() == 2, "expected two calls")
+  h.answer_id(ids[1], 200, [], mp_page_json([mp_profile_json("p", "New", "v2")]).to_bytes())
+  h.answer_id(ids[0], 200, [], mp_page_json([mp_profile_json("p", "Old", "v1")]).to_bytes())
+  match mp_find_profile(h, "p") {
+    Some(p) => debug_assert(p.name == "New", "reopened workspace rolled back to " + p.name)
+    _ => abort("missing profile")
+  }
+}
+
+test "race: recovery of failed style while place is saving" {
+  let h = mp_host()
+  let root = "/v1/comma/workspaces/ws_1/"
+  let path = root + "agent-models"
+  h.cmd(CoreCmd::Extra(ExtraCmd::Open("general")))
+  debug_assert(h.respond("GET", path, 200, mp_agent_models_json("ws_1", "salix", "default")), "initial")
+  h.cmd(CoreCmd::Extra(ExtraCmd::SetReplyStyle("chat")))
+  h.cmd(CoreCmd::Extra(ExtraCmd::SetTaskPlace("cloud_vm")))
+  debug_assert(h.respond("PUT", root + "reply-style", 500, "{}"), "style failed")
+  let _ = h.respond("GET", path, 200, mp_agent_models_json("ws_1", "salix", "default"))
+  debug_assert(h.respond("PUT", root + "task-place", 200, "{}"), "place saved")
+  let _ = h.respond("GET", path, 200, mp_agent_models_json("ws_1", "cloud_vm", "default"))
+  match h.core.extra().models {
+    Some(m) => {
+      debug_assert(m.reply_style == "default", "failed style still shown: " + m.reply_style)
+      debug_assert(m.place == "cloud_vm", "saved place lost: " + m.place)
+    }
+    _ => abort("missing")
+  }
+}
+
+test "race: recovery of failed style after place already succeeded preserves place" {
+  let h = mp_host()
+  let root = "/v1/comma/workspaces/ws_1/"
+  let path = root + "agent-models"
+  h.cmd(CoreCmd::Extra(ExtraCmd::Open("general")))
+  debug_assert(h.respond("GET", path, 200, mp_agent_models_json("ws_1", "salix", "default")), "initial")
+  h.cmd(CoreCmd::Extra(ExtraCmd::SetReplyStyle("chat")))
+  h.cmd(CoreCmd::Extra(ExtraCmd::SetTaskPlace("cloud_vm")))
+  debug_assert(h.respond("PUT", root + "task-place", 200, "{}"), "place saved first")
+  debug_assert(h.respond("PUT", root + "reply-style", 500, "{}"), "style failed second")
+  debug_assert(h.respond("GET", path, 200, mp_agent_models_json("ws_1", "cloud_vm", "default")), "recovery GET issued")
+  match h.core.extra().models {
+    Some(m) => {
+      debug_assert(m.reply_style == "default", "failed style still shown: " + m.reply_style)
+      debug_assert(m.place == "cloud_vm", "saved place lost: " + m.place)
+    }
+    _ => abort("missing")
+  }
+}
+
+test "race: three stale successful first reads" {
+  let h = mp_host()
+  h.cmd(CoreCmd::Extra(ExtraCmd::Open("profiles")))
+  for id in ["a", "b", "c"] {
+    h.cmd(CoreCmd::Extra(ExtraCmd::AddProfile("openai", "test", id)))
+    debug_assert(h.respond("POST", "/v1/comma/workspaces/ws_1/subscription-accounts", 201, mp_profile_json(id, id, "v1")), "added")
+    debug_assert(h.respond("GET", mp_profiles_path("ws_1"), 200, mp_page_json([])), "page")
+  }
+  debug_assert(h.has_request("GET", mp_profiles_path("ws_1")) || h.core.extra().models_error.is_some() || h.core.extra().profiles_read, "unread no retry no error after cap")
+  // Manual retry resets budget and recovers cleanly.
+  h.cmd(CoreCmd::Extra(ExtraCmd::Open("profiles")))
+  debug_assert(h.respond("GET", mp_profiles_path("ws_1"), 200, mp_page_json([mp_profile_json("c", "c", "v1")])), "manual retry")
+  debug_assert(h.core.extra().profiles_read && h.core.extra().models_error.is_none(), "recovered after manual retry")
+}
+
+test "race: catalog failed then profiles succeeded" {
+  let h = mp_host()
+  h.cmd(CoreCmd::Extra(ExtraCmd::Open("models")))
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/agent-models", 200, mp_agent_models_json("ws_1", "salix", "default")), "initial")
+  debug_assert(h.respond("GET", "/v1/comma/model-catalog", 500, "{}"), "catalog failed")
+  debug_assert(h.core.extra().models_error.is_some(), "failure visible")
+  debug_assert(h.respond("GET", mp_profiles_path("ws_1"), 200, mp_page_json([])), "profiles")
+  debug_assert(h.core.extra().models_error.is_some() || h.has_request("GET", "/v1/comma/model-catalog"), "catalog error erased")
+}
+
+test "race: last style selected while saving" {
+  let h = mp_host()
+  let root = "/v1/comma/workspaces/ws_1/"
+  h.cmd(CoreCmd::Extra(ExtraCmd::Open("general")))
+  debug_assert(h.respond("GET", root + "agent-models", 200, mp_agent_models_json("ws_1", "salix", "default")), "initial")
+  h.cmd(CoreCmd::Extra(ExtraCmd::SetReplyStyle("chat")))
+  h.cmd(CoreCmd::Extra(ExtraCmd::SetReplyStyle("default")))
+  debug_assert(h.respond("PUT", root + "reply-style", 200, "{}"), "first saved")
+  debug_assert(h.has_request("PUT", root + "reply-style"), "second choice never sent")
+  debug_assert(h.respond("PUT", root + "reply-style", 200, "{}"), "second saved")
+  match h.core.extra().models {
+    Some(m) => debug_assert(m.reply_style == "default", "final style should be default")
+    _ => abort("missing")
+  }
+}
+
+test "race: refresh during recovery of failed style while place is saving" {
+  let h = mp_host()
+  let root = "/v1/comma/workspaces/ws_1/"
+  let path = root + "agent-models"
+  h.cmd(CoreCmd::Extra(ExtraCmd::Open("general")))
+  debug_assert(h.respond("GET", path, 200, mp_agent_models_json("ws_1", "salix", "default")), "initial")
+  h.cmd(CoreCmd::Extra(ExtraCmd::SetReplyStyle("chat")))
+  h.cmd(CoreCmd::Extra(ExtraCmd::SetTaskPlace("cloud_vm")))
+  debug_assert(h.respond("PUT", root + "reply-style", 500, "{}"), "style failed")
+  h.cmd(CoreCmd::Extra(ExtraCmd::Open("general")))
+  let _ = h.respond("GET", path, 200, mp_agent_models_json("ws_1", "salix", "default"))
+  debug_assert(h.respond("PUT", root + "task-place", 200, "{}"), "place saved")
+  let _ = h.respond("GET", path, 200, mp_agent_models_json("ws_1", "cloud_vm", "default"))
+  match h.core.extra().models {
+    Some(m) => {
+      debug_assert(m.reply_style == "default", "failed style still shown: " + m.reply_style)
+      debug_assert(m.place == "cloud_vm", "saved place lost: " + m.place)
+    }
+    _ => abort("missing")
+  }
+}
+
+test "race: write after recovery starts of failed style while place is saving" {
+  let h = mp_host()
+  let root = "/v1/comma/workspaces/ws_1/"
+  let path = root + "agent-models"
+  h.cmd(CoreCmd::Extra(ExtraCmd::Open("general")))
+  debug_assert(h.respond("GET", path, 200, mp_agent_models_json("ws_1", "salix", "default")), "initial")
+  h.cmd(CoreCmd::Extra(ExtraCmd::SetReplyStyle("chat")))
+  debug_assert(h.respond("PUT", root + "reply-style", 500, "{}"), "style failed")
+  h.cmd(CoreCmd::Extra(ExtraCmd::SetTaskPlace("cloud_vm")))
+  let _ = h.respond("GET", path, 200, mp_agent_models_json("ws_1", "salix", "default"))
+  debug_assert(h.respond("PUT", root + "task-place", 200, "{}"), "place saved")
+  let _ = h.respond("GET", path, 200, mp_agent_models_json("ws_1", "cloud_vm", "default"))
+  match h.core.extra().models {
+    Some(m) => {
+      debug_assert(m.reply_style == "default", "failed style still shown: " + m.reply_style)
+      debug_assert(m.place == "cloud_vm", "saved place lost: " + m.place)
+    }
+    _ => abort("missing")
+  }
+}
+
+test "race: failed recovery GET surfaces error without auto-loop and manual reopen recovers" {
+  let h = mp_host()
+  let root = "/v1/comma/workspaces/ws_1/"
+  let path = root + "agent-models"
+  h.cmd(CoreCmd::Extra(ExtraCmd::Open("general")))
+  debug_assert(h.respond("GET", path, 200, mp_agent_models_json("ws_1", "salix", "default")), "initial")
+  h.cmd(CoreCmd::Extra(ExtraCmd::SetReplyStyle("chat")))
+  debug_assert(h.respond("PUT", root + "reply-style", 500, "{}"), "style failed")
+  debug_assert(h.respond("GET", path, 500, "{}"), "recovery GET failed")
+  debug_assert(!h.has_request("GET", path), "failed recovery GET must not auto-loop")
+  debug_assert(h.core.extra().models_error.is_some(), "failed recovery GET surfaces retryable error")
+  h.cmd(CoreCmd::Extra(ExtraCmd::Open("general")))
+  debug_assert(h.core.extra().models_error.is_none(), "reopen clears models_read_error")
+  debug_assert(h.respond("GET", path, 200, mp_agent_models_json("ws_1", "salix", "default")), "reopen GET succeeded")
+  match h.core.extra().models {
+    Some(m) => debug_assert(m.reply_style == "default", "reopen recovered style: " + m.reply_style)
+    _ => abort("missing")
+  }
+}
+
+test "race: queued style then same account renewal" {
+  let h = mp_host()
+  let root = "/v1/comma/workspaces/ws_1/"
+  let path = root + "agent-models"
+  h.cmd(CoreCmd::Extra(ExtraCmd::Open("general")))
+  debug_assert(h.respond("GET", path, 200, mp_agent_models_json("ws_1", "salix", "default")), "initial")
+  h.cmd(CoreCmd::Extra(ExtraCmd::SetReplyStyle("chat")))
+  h.cmd(CoreCmd::Extra(ExtraCmd::SetReplyStyle("default")))
+  aa_change(h, "u1", "s_2")
+  let _ = h.respond("PUT", root + "reply-style", 200, "{}")
+  h.cmd(CoreCmd::Extra(ExtraCmd::Open("general")))
+  debug_assert(h.respond("GET", path, 200, mp_agent_models_json("ws_1", "cloud_vm", "chat")), "fresh")
+  h.cmd(CoreCmd::Extra(ExtraCmd::Open("general")))
+  debug_assert(h.respond("GET", path, 200, mp_agent_models_json("ws_1", "cloud_vm", "chat")), "second fresh")
+  match h.core.extra().models {
+    Some(m) => debug_assert(m.place == "cloud_vm", "fresh GET discarded: " + m.place)
+    _ => abort("missing")
+  }
+}

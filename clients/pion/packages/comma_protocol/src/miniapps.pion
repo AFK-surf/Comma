@@ -49,7 +49,7 @@ pub fn mini_app_link_path(token : String) -> String {
 }
 
 // How the app is reached: its Workspace, a link's token, or a collaboration (group, task).
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum MiniAppVia {
   ViaWorkspace(String)
   ViaLink(String)
@@ -264,7 +264,7 @@ pub fn decode_mini_app_detail(v : json::Json, path : String) -> Result[(MiniApp,
 }
 
 // `miniAppLinkSchema` (comma/schemas.ts:2415).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct MiniAppLink {
   pub token : String
   pub url : String
@@ -443,7 +443,6 @@ pub fn mini_app_error_code(code : String, status : Option[Int]) -> String {
 
 // `MiniAppInvokeResult`: done with a value; refused with the app's error code; a grant the viewer gives first (once);
 // a confirm the viewer makes for this call (each); or the host's to do (the core allowed it).
-#derive(Debug)
 pub enum MiniAppAnswer {
   Done(json::Json)
   Refused(String, String)

@@ -454,7 +454,7 @@ defmodule SalixAgent.Tools do
   result and later committing the completion notification when the job replies.
   """
   @spec execute_with_async_window([call()], ctx()) :: {[result()], [map()]}
-  def execute_with_async_window(calls, ctx) when is_list(calls) do
+  def execute_with_async_window(calls, ctx, request_session \\ nil) when is_list(calls) do
     session_id = required_session_id!(ctx)
     calls = if Map.get(ctx, :calls_prepared) == true, do: calls, else: prepare_calls(calls, ctx)
     SalixAgent.EventArchive.Emit.tool_calls(ctx, calls)
@@ -465,7 +465,7 @@ defmodule SalixAgent.Tools do
 
     jobs =
       Enum.map(calls, fn call ->
-        prepare_tool_dependency(call, ctx, observability_context)
+        prepare_tool_dependency(call, ctx, observability_context, request_session)
       end)
 
     {results, pending} =
@@ -558,9 +558,12 @@ defmodule SalixAgent.Tools do
     end
   end
 
-  defp prepare_tool_dependency(call, ctx, observability_context) do
+  defp prepare_tool_dependency(call, ctx, observability_context, request_session \\ nil) do
     case SalixAgent.ToolCallProvenance.select(call, ctx) do
       {:ok, call_ctx} ->
+        call_ctx =
+          SalixAgent.Tools.ImRouter.put_task_text_input(call, ctx, call_ctx, request_session)
+
         {call, call_ctx, start_tool_dependency(call, call_ctx, observability_context)}
 
       {:error, "proactive_handoff_not_delegation" = reason} ->

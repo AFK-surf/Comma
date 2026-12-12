@@ -649,7 +649,7 @@ describe("Electron app protocol", () => {
     // The server refuses a bearer on its session endpoints unless the request names the transport.
     await proxyCommaApiRequest(
       commaApiRequest({}, { "x-comma-session-transport": "cookie" }),
-      new URL("assets://./v1/comma/auth/raycast/pairing"),
+      new URL("assets://./v1/comma/auth/watch/pairing"),
       authority,
       electronMocks.fetch
     );

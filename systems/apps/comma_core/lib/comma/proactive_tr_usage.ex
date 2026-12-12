@@ -5,9 +5,9 @@ defmodule Comma.ProactiveTrUsage do
   belong to the owner across all their Workspaces:
 
     * Targeted anchor reads: the same `(anchor_type, anchor_key)` desktop
-      trigger at most once per 5 minutes; per source a token bucket of 3
+      trigger at most once per 5 minutes, file ranking once per root per 10 seconds; per source a token bucket of 3
       that refills one token every 100 seconds (6 per 10 minutes); at most
-      60 reads per owner in 24 hours. Regular reads (desktop triggers and
+      60 reads per owner in 24 hours. Regular reads (file ranking, desktop triggers and
       drafting) stop at 50; the other 10 stay for pre-delivery re-reads,
       Apply rechecks and preview permission probes, which are not held back
       by cooldown or bucket but count toward the 60.
@@ -27,6 +27,7 @@ defmodule Comma.ProactiveTrUsage do
 
   @day_ms 24 * 60 * 60 * 1000
   @cooldown_ms 5 * 60 * 1000
+  @file_cooldown_ms 10_000
   @bucket_capacity 3
   @refill_ms 100_000
   @daily_reads 60
@@ -37,6 +38,8 @@ defmodule Comma.ProactiveTrUsage do
   @daily_demo_drafts 2
   @draft_kinds ~w(draft draft_image draft_demo)
   @retention_ms 2 * @day_ms
+
+  def file_cooldown_ms, do: @file_cooldown_ms
 
   def limits do
     %{
@@ -53,23 +56,31 @@ defmodule Comma.ProactiveTrUsage do
   end
 
   @doc """
-  Admits one targeted read for `purpose` (`:trigger`, `:draft` or
+  Admits one targeted read for `purpose` (`:file`, `:trigger`, `:draft` or
   `:reserved`) of `source_id` at `anchor_key`. Returns `:ok` (and records it)
   or `{:error, :cooldown | :rate_limited | :daily_budget_exhausted}`.
   """
   def admit_read(owner, workspace_id, purpose, source_id, anchor_key, root_key, %DateTime{} = now)
-      when purpose in [:trigger, :draft, :reserved] and is_binary(owner) and
+      when purpose in [:file, :trigger, :draft, :reserved] and is_binary(owner) and
              is_binary(workspace_id) do
+    # File reads share the source and daily caps, with a separate cooldown per account and root.
+    {anchor_key, cooldown} =
+      case purpose do
+        :file -> {"file:" <> root_key, @file_cooldown_ms}
+        :trigger -> {anchor_key, @cooldown_ms}
+        _ -> {anchor_key, 0}
+      end
+
     admit(owner, now, fn rows ->
       reads = Enum.filter(rows, &(&1.kind in ["read", "read_reserved"]))
       regular = Enum.count(reads, &(&1.kind == "read"))
       now_ms = DateTime.to_unix(now, :millisecond)
 
       cond do
-        purpose == :trigger and
+        cooldown > 0 and
             Enum.any?(
               reads,
-              &(&1.anchor_key == anchor_key and now_ms - ms(&1.used_at) < @cooldown_ms)
+              &(&1.anchor_key == anchor_key and now_ms - ms(&1.used_at) < cooldown)
             ) ->
           {:error, :cooldown}
 

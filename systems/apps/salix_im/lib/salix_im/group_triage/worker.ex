@@ -1,13 +1,24 @@
 defmodule SalixIM.GroupTriage.Worker do
+  @interval_ms 2_000
+  @concurrency 4
+  # One batch per concurrency slot: every claimed batch starts at once, so
+  # its time bound ends inside the lease that the claim starts
+  # (`SalixStore.GroupTriage`, 120 s). Due batches not claimed stay unleased
+  # for another node or the next tick.
+  @claim_limit @concurrency
+  @batch_timeout_ms 90_000
+  @investigation_limit 8
+
   @moduledoc """
   Claims the group triage batches whose debounce window closed and processes
   them (`SalixIM.GroupTriage.process_batch/2`), from each store in turn:
   Feishu, Lark and Telegram (`SalixStore.GroupTriage`), then Slack
   (`SalixStore.SlackGroupTriage`).
 
-  One timer per node, every #{2_000} ms. Each tick claims at most
-  #{8} batches of each store (`FOR UPDATE SKIP LOCKED`, so nodes never take
-  the same batch) and processes them with bounded concurrency; a batch whose claim
+  One timer per node, every #{@interval_ms} ms. Each tick claims at most
+  #{@claim_limit} batches of each store (`FOR UPDATE SKIP LOCKED`, so nodes never take
+  the same batch), one per concurrency slot, and processes them at once, each
+  for at most #{@batch_timeout_ms} ms, inside its lease. A batch whose claim
   lapsed (a node stopped mid-batch) is claimed again after its lease.
   The work per tick is bounded by the claim limit, not by the number of
   watched chats. Tests call `process_once/1`.
@@ -20,12 +31,6 @@ defmodule SalixIM.GroupTriage.Worker do
   alias SalixIM.{GroupTriage, GroupTriageTask}
 
   @stores [SalixStore.GroupTriage, SalixStore.SlackGroupTriage]
-
-  @interval_ms 2_000
-  @claim_limit 8
-  @concurrency 4
-  @batch_timeout_ms 90_000
-  @investigation_limit 8
 
   def start_link(opts \\ []),
     do:

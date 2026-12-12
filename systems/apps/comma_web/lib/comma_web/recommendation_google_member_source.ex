@@ -586,7 +586,7 @@ defmodule CommaWeb.RecommendationGoogleMemberSource do
 
   defp sender_name(_from), do: nil
 
-  defp sender_email(from) when is_binary(from) do
+  def sender_email(from) when is_binary(from) do
     raw =
       case Regex.run(~r/<([^<>\s]+@[^<>\s]+)>/u, from) do
         [_, addr] -> addr
@@ -598,7 +598,7 @@ defmodule CommaWeb.RecommendationGoogleMemberSource do
       else: nil
   end
 
-  defp sender_email(_from), do: nil
+  def sender_email(_from), do: nil
 
   defp internal_ms(%{"internalDate" => value}) do
     case Integer.parse(to_string(value)) do

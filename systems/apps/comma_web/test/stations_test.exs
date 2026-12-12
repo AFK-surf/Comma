@@ -671,20 +671,10 @@ defmodule CommaWeb.StationsTest do
     SystemsRuntime.put_env(:salix_store, :s3_backend, SalixStore.S3.Fake)
     start_supervised!(FakePlatform)
 
-    bandit =
-      start_supervised!(
-        {Bandit,
-         plug: FakePlatform,
-         port: 0,
-         ip: {127, 0, 0, 1},
-         startup_log: false,
-         thousand_island_options: [num_acceptors: 2]}
-      )
-
-    {:ok, {_, port}} = ThousandIsland.listener_info(bandit)
-    SystemsRuntime.put_env(:salix_im, :feishu_api_base_url, "http://127.0.0.1:#{port}/open-apis")
-    SystemsRuntime.put_env(:salix_im, :lark_api_base_url, "http://127.0.0.1:#{port}/open-apis")
-    SystemsRuntime.put_env(:salix_im, :slack_api_base_url, "http://127.0.0.1:#{port}/api")
+    base = SalixIM.TestSupport.BanditServer.serve_plug!(FakePlatform)
+    SystemsRuntime.put_env(:salix_im, :feishu_api_base_url, base <> "/open-apis")
+    SystemsRuntime.put_env(:salix_im, :lark_api_base_url, base <> "/open-apis")
+    SystemsRuntime.put_env(:salix_im, :slack_api_base_url, base <> "/api")
     reset_platform_caches()
     members!([Comma.Stations.Members])
 

@@ -227,12 +227,6 @@ defmodule SalixStore.ConfigJsonTest do
     assert {:bridge_for_teams_core, :teams_from_email, "teams@file.test"} in env
     assert {:bridge_for_teams_core, :teams_reply_to_email, "support@file.test"} in env
 
-    assert {:salix_env, :cloudflare_vm_gateway,
-            [
-              base_url: "https://salix-vm-gateway-staging.example.workers.dev",
-              secret: "gateway-secret"
-            ]} in env
-
     assert {:salix_web, :cloud_vm_archive_r2,
             %{
               "endpoint" => "https://0123456789abcdef0123456789abcdef.r2.cloudflarestorage.com",

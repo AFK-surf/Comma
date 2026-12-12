@@ -19,7 +19,7 @@ pub let QUICK_CHAT_MAX_KEPT_SENDS : Int = 64
 
 ///|
 /// Lifecycle state of one Quick Chat send identified by its `client_request_id`.
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum QuickChatSendStatus {
   // Held in Home while the user/voice pipeline finishes preparing final words.
   QuickChatPreparing(String, String)
@@ -33,7 +33,7 @@ pub enum QuickChatSendStatus {
 
 ///|
 /// Lifecycle state of a live dictation ticket request (`quickChat.dictationTicket`).
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum QuickChatTicketStatus {
   TicketPending
   TicketReady(comma_protocol::DictationTicket)
@@ -54,7 +54,7 @@ pub fn Core::quick_chat_send_count(self : Core) -> Int {
 ///|
 /// Per-file outcome snapshot retained for a Quick Chat send (`crid`) so failed sends (including partial upload
 /// failures) can restore the complete ordered attachment list without dropping already-uploaded or failed items.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct QuickChatSendFile {
   pub name : String
   pub upload_key : String
@@ -346,6 +346,12 @@ fn Core::quick_chat_send(self : Core, ws_id : String, crid : String, text : Stri
     }
   }
   self.live.qc_sends.set(crid, QuickChatSendStatus::QuickChatSending(ws.id, clean))
+  // Point requests have no durable PendingSend. Only a confirmed, subscribed Home can receive one.
+  if is_point_request(crid) {
+    self.bump_qc()
+    self.quick_chat_post_message(crid, ws.id, ws.group_id, self.point_home(), clean, 0)
+    return
+  }
   self.hold_in_home(ws.id, crid, clean)
   self.bump_qc()
   match self.known_home_for(ws.id) {
@@ -370,9 +376,24 @@ fn Core::quick_chat_post_message(
   text : String,
   attempt : Int,
 ) -> Unit {
-  let body = comma_protocol::quick_chat_send_body(text, crid, self.info.timezone)
+  let body = if is_point_request(crid) {
+    if attempt > 0 && self.quick_chat_send_status(crid).is_none() { return }
+    match self.point_body(crid, ws_id, conv, text) {
+      Some(b) => b
+      None => {
+        self.live.qc_point_bindings.remove(crid)
+        self.live.qc_sends.set(crid, QuickChatSendStatus::QuickChatFailed(ws_id, "context_lost", ""))
+        self.bump_qc()
+        return
+      }
+    }
+  } else { comma_protocol::quick_chat_send_body(text, crid, self.info.timezone) }
   let path = comma_protocol::send_message_path(group_id, conv)
-  if !self.live_request("POST", path, Some(body), LiveReq::QuickChatSend(crid, ws_id, group_id, conv, text, attempt)) {
+  let pending = LiveReq::QuickChatSend(crid, ws_id, group_id, conv, text, attempt)
+  let req = self.api_request("POST", path, Some(body), Pending::Live(self.lease_gen(), pending))
+  match self.live.qc_point_bindings.get(crid) { Some(b) => b.http = req; None => () }
+  if req.is_none() {
+    self.live.qc_point_bindings.remove(crid)
     self.fail_in_home(ws_id, crid, "signed_out")
     self.live.qc_sends.set(crid, QuickChatSendStatus::QuickChatFailed(ws_id, "signed_out", "The session ended before the send."))
     self.bump_qc()
@@ -434,6 +455,13 @@ fn Core::on_quick_chat_send(
   attempt : Int,
   r : Result[json::Json, comma_protocol::ApiError],
 ) -> Unit {
+  if is_point_request(crid) {
+    if self.live.qc_point_bindings.get(crid).is_none() { return }
+    match r {
+      Err(e) if attempt == 0 && qc_unanswered(e) => ()
+      _ => self.live.qc_point_bindings.remove(crid)
+    }
+  }
   match r {
     Ok(v) =>
       match comma_protocol::decode_conversation(v, "$") {

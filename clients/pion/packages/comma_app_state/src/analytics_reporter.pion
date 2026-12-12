@@ -9,7 +9,7 @@ import "signals"
 ///|
 /// Who an event was made under: an anonymous id of this run (`Anonymous(n)`: the sender names its n-th anonymous id
 /// with a fresh random id it keeps in memory only), or a signed-in, non-guest person by their user id.
-#[derive(Eq, Debug)]
+#[derive(Eq)]
 pub enum AnalyticsWho {
   Anonymous(Int)
   Identified(String)

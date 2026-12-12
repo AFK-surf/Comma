@@ -42,7 +42,6 @@ import { publishCodingTaskFacts } from "../tasks/CodingSession";
 import { useRouter } from "@tanstack/react-router";
 import { acceptedSendPromise } from "./sendAcceptance";
 import type {
-  ChatDraftEntry,
   ChatConversationFile,
   ChatTaskRunChoice,
   ManualTaskStatus,
@@ -283,14 +282,14 @@ export type ConversationViewActions = {
       skills?: { location: string }[];
     }
   ) => unknown;
-  setDraft: (draft: string, entry?: ChatDraftEntry) => unknown;
+  setDraft: (draft: string) => unknown;
   /** Async hosts that hide the channel result record send analytics at that boundary. */
   tracksSendAnalytics?: boolean;
   /** Whether the host re-encodes HEIC/HEIF before upload; browsers cannot. */
   transcodesImages?: boolean;
 };
 
-export type ComposerDraftRequest = { text: string; entry?: ChatDraftEntry | undefined };
+export type ComposerDraftRequest = { text: string };
 
 export type ConversationComposerPresentation = {
   disabled?: boolean | undefined;
@@ -1284,8 +1283,7 @@ export const ConversationView = memo(function ConversationView({
     const next = draft
       ? `${draft}\n\n${composerDraftRequest.text}`
       : composerDraftRequest.text;
-    if (composerDraftRequest.entry) setDraft(next, composerDraftRequest.entry);
-    else setDraft(next);
+    setDraft(next);
     setComposerFill({ draft: next });
   }, [composerDraftRequest, draftSource, setDraft]);
   const expandedSourceUrlsRef = useRef(new Map<string, Set<string>>());

@@ -304,12 +304,16 @@ defmodule Salix.Bindings.AgentConversations do
         %{
           tenant_id: scope.tenant_id,
           group_id: scope.group_id,
-          runs_on: scope[:runs_on]
+          runs_on: scope[:runs_on],
+          account_id: sandbox_account_id(scope)
         },
         choice
       )
     end
   end
+
+  defp sandbox_account_id(%{runs_on: %{"kind" => "sandbox"}} = scope), do: scope[:account_id]
+  defp sandbox_account_id(_scope), do: nil
 
   # A Task that runs on a station takes a model the station's profiles have
   # enabled, as the station last said (`task_models`), or a runtime it has

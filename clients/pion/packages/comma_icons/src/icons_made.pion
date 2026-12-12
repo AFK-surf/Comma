@@ -287,7 +287,7 @@ pub let outlined_airdrop : Icon = Icon::{ view: 24.0, svg: "<svg xmlns=\"http://
 pub let outlined_airplane : Icon = Icon::{ view: 24.0, svg: "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"none\"><path d=\"M16.3284 4.17157L13.5 7L6.18859 4.4195C5.4623 4.16316 4.65335 4.34665 4.10873 4.89127L3 6L9.5 11L7.5 13H6.32843C5.79799 13 5.28929 13.2107 4.91421 13.5858L3 15.5L6.14879 16.6808C6.68964 16.8836 7.11639 17.3104 7.3192 17.8512L8.5 21L10.4142 19.0858C10.7893 18.7107 11 18.202 11 17.6716V16.5L13 14.5L18 21L19.1087 19.8913C19.6533 19.3467 19.8368 18.5377 19.5805 17.8114L17 10.5L19.8284 7.67157C20.5786 6.92143 21 5.90401 21 4.84315V3H19.1569C18.096 3 17.0786 3.42143 16.3284 4.17157Z\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/></svg>" }
 
 ///|
-/// @central-icons-react/round-outlined-radius-2-stroke-2/IconAlignmentCenter (used by iconRegistry.ts, packages/ui/src/components/icons/index.tsx, packages/ui/src/dev/ResizeContainer/ResizeContainer.tsx).
+/// @central-icons-react/round-outlined-radius-2-stroke-2/IconAlignmentCenter (used by iconRegistry.ts, packages/ui/src/components/icons/index.tsx).
 pub let outlined_alignment_center : Icon = Icon::{ view: 24.0, svg: "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"none\"><path d=\"M4 5H20\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><path d=\"M8 12H16\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><path d=\"M4 19H20\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/></svg>" }
 
 ///|
@@ -363,7 +363,7 @@ pub let outlined_arrow_up : Icon = Icon::{ view: 24.0, svg: "<svg xmlns=\"http:/
 pub let outlined_arrow_up_right : Icon = Icon::{ view: 24.0, svg: "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"none\"><path d=\"M18 15V6M18 6H9M18 6L6.25 17.75\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/></svg>" }
 
 ///|
-/// @central-icons-react/round-outlined-radius-2-stroke-2/IconArrowsAllSides (used by iconRegistry.ts, packages/ui/src/dev/ResizeContainer/ResizeContainer.tsx).
+/// @central-icons-react/round-outlined-radius-2-stroke-2/IconArrowsAllSides (used by iconRegistry.ts).
 pub let outlined_arrows_all_sides : Icon = Icon::{ view: 24.0, svg: "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"none\"><path d=\"M9 5.2497L10.5858 3.66391C11.3668 2.88286 12.6332 2.88286 13.4142 3.66391L15 5.2497M5.25 8.9997L3.66422 10.5855C2.88317 11.3665 2.88317 12.6329 3.66422 13.4139L5.25 14.9997M18.75 8.9997L20.3358 10.5855C21.1168 11.3665 21.1168 12.6329 20.3358 13.4139L18.75 14.9997M15 18.7497L13.4142 20.3355C12.6332 21.1165 11.3668 21.1165 10.5858 20.3355L9 18.7497\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/></svg>" }
 
 ///|
@@ -375,7 +375,7 @@ pub let outlined_arrows_repeat : Icon = Icon::{ view: 24.0, svg: "<svg xmlns=\"h
 pub let outlined_atlassian : Icon = Icon::{ view: 24.0, svg: "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"none\"><path d=\"M21.3129 19.8682L12.6017 2.44585C12.4302 2.06859 12.2588 2 12.053 2C11.8815 2 11.6757 2.06859 11.47 2.41155C10.2353 4.36642 9.68654 6.62995 9.68654 8.99637C9.68654 12.2888 11.367 15.3754 13.8364 20.3484C14.1108 20.8971 14.3165 21 14.7966 21H20.8327C21.2786 21 21.5187 20.8285 21.5187 20.4856C21.5187 20.3141 21.4844 20.2112 21.3129 19.8682ZM8.65765 11.6372C7.97171 10.6083 7.76597 10.5397 7.59446 10.5397C7.423 10.5397 7.32013 10.6083 7.01146 11.2256L2.65586 19.9368C2.51867 20.2112 2.48438 20.3141 2.48438 20.4513C2.48438 20.7256 2.72445 21 3.23889 21H9.37787C9.78942 21 10.0981 20.657 10.2695 20.0054C10.4753 19.1823 10.5439 18.4621 10.5439 17.6047C10.5439 15.204 9.48074 12.8719 8.65765 11.6372Z\" fill=\"currentColor\"/></svg>" }
 
 ///|
-/// @central-icons-react/round-outlined-radius-2-stroke-2/IconAudio (used by iconRegistry.ts, packages/ui/.storybook/main.ts, packages/ui/src/components/icons/index.tsx).
+/// @central-icons-react/round-outlined-radius-2-stroke-2/IconAudio (used by iconRegistry.ts, packages/ui/src/components/icons/index.tsx).
 pub let outlined_audio : Icon = Icon::{ view: 24.0, svg: "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"none\"><path d=\"M9.99609 18.5C9.99609 19.8807 8.65295 21 6.99609 21C5.33924 21 3.99609 19.8807 3.99609 18.5C3.99609 17.1193 5.33924 16 6.99609 16C8.65295 16 9.99609 17.1193 9.99609 18.5ZM9.99609 18.5V7.48808C9.99609 6.60486 10.5754 5.82622 11.4214 5.57243L17.4214 3.77243C18.7046 3.38746 19.9961 4.34835 19.9961 5.68808V15.5M19.9961 15.5C19.9961 16.8807 18.6529 18 16.9961 18C15.3392 18 13.9961 16.8807 13.9961 15.5C13.9961 14.1193 15.3392 13 16.9961 13C18.6529 13 19.9961 14.1193 19.9961 15.5Z\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linejoin=\"round\"/></svg>" }
 
 ///|
@@ -563,7 +563,7 @@ pub let outlined_cloud_upload : Icon = Icon::{ view: 24.0, svg: "<svg xmlns=\"ht
 pub let outlined_cloudy_sun : Icon = Icon::{ view: 24.0, svg: "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"none\"><path d=\"M15 2.5V2M10.0489 4.55021L9.69531 4.19666M19.9472 4.55021L20.3008 4.19666M23 9.5H22.5M18.4649 12C18.8052 11.4117 19 10.7286 19 10C19 7.79086 17.2091 6 15 6C13.1362 6 11.5701 7.27477 11.126 9M16.5 12C16.1301 12 15.7706 12.0446 15.4267 12.1288C14.8744 12.2639 14.2597 12.0553 13.936 11.5879C13.2343 10.5747 12.2287 9.78803 11.051 9.35969C10.4111 9.12695 9.72036 9 9 9C5.68629 9 3 11.6863 3 15C3 18.3137 5.68629 21 9 21H16.5C18.9853 21 21 18.9853 21 16.5C21 14.631 19.8606 13.0282 18.2386 12.3482C17.7037 12.1239 17.1163 12 16.5 12Z\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/></svg>" }
 
 ///|
-/// @central-icons-react/round-outlined-radius-2-stroke-2/IconCmd (used by iconRegistry.ts, packages/ui/.storybook/main.ts, packages/ui/src/components/icons/index.tsx).
+/// @central-icons-react/round-outlined-radius-2-stroke-2/IconCmd (used by iconRegistry.ts, packages/ui/src/components/icons/index.tsx).
 pub let outlined_cmd : Icon = Icon::{ view: 24.0, svg: "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"none\"><path d=\"M9 9V6.5C9 5.11929 7.88071 4 6.5 4C5.11929 4 4 5.11929 4 6.5C4 7.88071 5.11929 9 6.5 9H9ZM9 9H15M9 9V15M15 9V6.5C15 5.11929 16.1193 4 17.5 4C18.8807 4 20 5.11929 20 6.5C20 7.88071 18.8807 9 17.5 9H15ZM15 9V15M15 15H9M15 15V17.5C15 18.8807 16.1193 20 17.5 20C18.8807 20 20 18.8807 20 17.5C20 16.1193 18.8807 15 17.5 15H15ZM9 15V17.5C9 18.8807 7.88071 20 6.5 20C5.11929 20 4 18.8807 4 17.5C4 16.1193 5.11929 15 6.5 15H9Z\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"square\"/></svg>" }
 
 ///|
@@ -587,7 +587,7 @@ pub let outlined_column_wide_add : Icon = Icon::{ view: 24.0, svg: "<svg xmlns=\
 pub let outlined_console_simple : Icon = Icon::{ view: 24.0, svg: "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"none\"><path d=\"M5 7L9.29289 11.2929C9.68342 11.6834 9.68342 12.3166 9.29289 12.7071L5 17M13 17H19\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/></svg>" }
 
 ///|
-/// @central-icons-react/round-outlined-radius-2-stroke-2/IconCreditCard2 (used by iconRegistry.ts, packages/ui/.storybook/main.ts, packages/ui/src/components/icons/index.tsx).
+/// @central-icons-react/round-outlined-radius-2-stroke-2/IconCreditCard2 (used by iconRegistry.ts, packages/ui/src/components/icons/index.tsx).
 pub let outlined_credit_card_2 : Icon = Icon::{ view: 24.0, svg: "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"none\"><path d=\"M3 10V17C3 18.1046 3.89543 19 5 19H19C20.1046 19 21 18.1046 21 17V10M3 10V7C3 5.89543 3.89543 5 5 5H19C20.1046 5 21 5.89518 21 6.99975V10M3 10H21M7 14H10\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/></svg>" }
 
 ///|
@@ -603,7 +603,7 @@ pub let outlined_cross_medium : Icon = Icon::{ view: 24.0, svg: "<svg xmlns=\"ht
 pub let outlined_cross_small : Icon = Icon::{ view: 24.0, svg: "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"none\"><path d=\"M8 8L16 16M16 8L8 16\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\"/></svg>" }
 
 ///|
-/// @central-icons-react/round-outlined-radius-2-stroke-2/IconDevices (used by iconRegistry.ts, packages/ui/.storybook/main.ts, packages/ui/src/components/icons/index.tsx).
+/// @central-icons-react/round-outlined-radius-2-stroke-2/IconDevices (used by iconRegistry.ts, packages/ui/src/components/icons/index.tsx).
 pub let outlined_devices : Icon = Icon::{ view: 24.0, svg: "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"none\"><path d=\"M13 11C13 9.89543 13.8954 9 15 9H20C21.1046 9 22 9.89543 22 11V19C22 20.1046 21.1046 21 20 21H15C13.8954 21 13 20.1046 13 19V11Z\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"square\" stroke-linejoin=\"round\"/><path d=\"M20 9V6C20 4.89543 19.1046 4 18 4H6C4.89543 4 4 4.89543 4 6V16H2V18C2 19.1046 2.89543 20 4 20H13\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"square\" stroke-linejoin=\"round\"/><path d=\"M4 16H13\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"square\" stroke-linejoin=\"round\"/><path d=\"M17 18H18\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/></svg>" }
 
 ///|
@@ -831,7 +831,7 @@ pub let outlined_loader : Icon = Icon::{ view: 24.0, svg: "<svg xmlns=\"http://w
 pub let outlined_loading_circle : Icon = Icon::{ view: 24.0, svg: "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"none\"><path d=\"M21 12C21 16.9706 16.9706 21 12 21C7.02944 21 3 16.9706 3 12C3 7.02944 7.02944 3 12 3C16.9706 3 21 7.02944 21 12Z\" stroke=\"currentColor\" stroke-opacity=\"0.3\" stroke-width=\"2\"/><path d=\"M20.9451 13C20.4839 17.1716 17.1716 20.4839 13 20.9451\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\"/></svg>" }
 
 ///|
-/// @central-icons-react/round-outlined-radius-2-stroke-2/IconLock (used by iconRegistry.ts, packages/ui/src/components/icons/index.tsx, packages/ui/src/dev/ResizeContainer/ResizeContainer.tsx).
+/// @central-icons-react/round-outlined-radius-2-stroke-2/IconLock (used by iconRegistry.ts, packages/ui/src/components/icons/index.tsx).
 pub let outlined_lock : Icon = Icon::{ view: 24.0, svg: "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"none\"><path d=\"M5 12C5 10.8954 5.89543 10 7 10H17C18.1046 10 19 10.8954 19 12V19C19 20.1046 18.1046 21 17 21H7C5.89543 21 5 20.1046 5 19V12Z\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><path d=\"M16 9.5V7C16 4.79086 14.2091 3 12 3C9.79086 3 8 4.79086 8 7V9.5\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><path d=\"M12 14V17\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/></svg>" }
 
 ///|
@@ -915,7 +915,7 @@ pub let outlined_nvidia : Icon = Icon::{ view: 24.0, svg: "<svg xmlns=\"http://w
 pub let outlined_open_quote_1 : Icon = Icon::{ view: 24.0, svg: "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"none\"><path d=\"M14.0111 14.5C14.0111 12.567 15.5765 11 17.5075 11C19.4384 11 21.0038 12.567 21.0038 14.5C21.0038 16.433 19.4384 18 17.5075 18C15.5765 18 14.0111 16.433 14.0111 14.5ZM14.0111 14.5C13.7614 9.75 16.009 8 19.0059 6\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><path d=\"M3.01895 14.5C3.01895 12.567 4.58431 11 6.51527 11C8.44623 11 10.0116 12.567 10.0116 14.5C10.0116 16.433 8.44623 18 6.51527 18C4.58431 18 3.01895 16.433 3.01895 14.5ZM3.01895 14.5C2.76922 9.75 5.01685 8 8.01369 6\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><path d=\"M14.0074 14.5C14.0074 12.567 15.5727 11 17.5037 11C19.4346 11 21 12.567 21 14.5C21 16.433 19.4346 18 17.5037 18C15.5727 18 14.0074 16.433 14.0074 14.5ZM14.0074 14.5C13.7576 9.75 16.0053 8 19.0021 6M3.01895 14.5C3.01895 12.567 4.58431 11 6.51527 11C8.44623 11 10.0116 12.567 10.0116 14.5C10.0116 16.433 8.44623 18 6.51527 18C4.58431 18 3.01895 16.433 3.01895 14.5ZM3.01895 14.5C2.76922 9.75 5.01685 8 8.01369 6\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/></svg>" }
 
 ///|
-/// @central-icons-react/round-outlined-radius-2-stroke-2/IconPaintBrush (used by iconRegistry.ts, packages/ui/.storybook/main.ts, packages/ui/src/components/icons/index.tsx).
+/// @central-icons-react/round-outlined-radius-2-stroke-2/IconPaintBrush (used by iconRegistry.ts, packages/ui/src/components/icons/index.tsx).
 pub let outlined_paint_brush : Icon = Icon::{ view: 24.0, svg: "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"none\"><path d=\"M19 12V4C19 3.44772 18.5523 3 18 3H11.5L10 5L8.5 3H6C5.44772 3 5 3.44771 5 4V12C5 13.1046 5.89543 14 7 14H9.5L9.19956 18.5066C9.09156 20.1266 10.3764 21.5 12 21.5C13.6236 21.5 14.9084 20.1266 14.8004 18.5066L14.5 14H17C18.1046 14 19 13.1046 19 12Z\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><path d=\"M5 10H19\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/></svg>" }
 
 ///|
@@ -923,7 +923,7 @@ pub let outlined_paint_brush : Icon = Icon::{ view: 24.0, svg: "<svg xmlns=\"htt
 pub let outlined_paperclip_1 : Icon = Icon::{ view: 24.0, svg: "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"none\"><path d=\"M6 11V15C6 18.3137 8.68629 21 12 21C15.3137 21 18 18.3137 18 15V7C18 4.79086 16.2091 3 14 3C11.7909 3 10 4.79086 10 7V15C10 16.1046 10.8954 17 12 17C13.1046 17 14 16.1046 14 15V7\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\"/></svg>" }
 
 ///|
-/// @central-icons-react/round-outlined-radius-2-stroke-2/IconPeopleCircle (used by iconRegistry.ts, packages/ui/.storybook/main.ts, packages/ui/src/components/icons/index.tsx).
+/// @central-icons-react/round-outlined-radius-2-stroke-2/IconPeopleCircle (used by iconRegistry.ts, packages/ui/src/components/icons/index.tsx).
 pub let outlined_people_circle : Icon = Icon::{ view: 24.0, svg: "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"none\"><path d=\"M15 10C15 11.6569 13.6569 13 12 13C10.3431 13 9 11.6569 9 10C9 8.34315 10.3431 7 12 7C13.6569 7 15 8.34315 15 10Z\" stroke-width=\"2\" stroke-linejoin=\"round\" stroke=\"currentColor\"/><circle cx=\"12\" cy=\"12\" r=\"9\" stroke-width=\"2\" stroke=\"currentColor\"/><path d=\"M5.76183 17.6795C5.38925 18.0871 5.41771 18.7197 5.82539 19.0923C6.23307 19.4648 6.86559 19.4364 7.23817 19.0287L6.5 18.3541L5.76183 17.6795ZM16.7618 19.0287L17.4364 19.7669L18.9128 18.4176L18.2382 17.6795L17.5 18.3541L16.7618 19.0287ZM6.5 18.3541L7.23817 19.0287C8.37439 17.7854 10.0096 17 12 17V16V15C9.45012 15 7.27843 16.02 5.76183 17.6795L6.5 18.3541ZM12 16V17C13.9904 17 15.6256 17.7854 16.7618 19.0287L17.5 18.3541L18.2382 17.6795C16.7216 16.02 14.5499 15 12 15V16Z\" fill=\"currentColor\"/></svg>" }
 
 ///|
@@ -1139,7 +1139,7 @@ pub let outlined_trash_can : Icon = Icon::{ view: 24.0, svg: "<svg xmlns=\"http:
 pub let outlined_twitch : Icon = Icon::{ view: 24.0, svg: "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"none\"><path d=\"M13.5421 6.60715H12.0004V11.2143H13.5421V6.60715Z\" fill=\"currentColor\"/><path d=\"M17.3962 11.2143V6.60715H15.8546V11.2143H17.3962Z\" fill=\"currentColor\"/><path fill-rule=\"evenodd\" clip-rule=\"evenodd\" d=\"M6.60417 2L2.75 5.83929V19.6607H7.375V23.5L11.2292 19.6607H14.3125L21.25 12.75V2H6.60417ZM16.6269 15.0536L19.7103 11.9821V3.53571H7.37693V15.0536H10.4603V18.125L13.5436 15.0536H16.6269Z\" fill=\"currentColor\"/></svg>" }
 
 ///|
-/// @central-icons-react/round-outlined-radius-2-stroke-2/IconUnlocked2 (used by iconRegistry.ts, packages/ui/src/dev/ResizeContainer/ResizeContainer.tsx).
+/// @central-icons-react/round-outlined-radius-2-stroke-2/IconUnlocked2 (used by iconRegistry.ts).
 pub let outlined_unlocked_2 : Icon = Icon::{ view: 24.0, svg: "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"none\"><path d=\"M5 14.5C5 10.634 8.13401 7.5 12 7.5C15.866 7.5 19 10.634 19 14.5C19 18.366 15.866 21.5 12 21.5C8.13401 21.5 5 18.366 5 14.5Z\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><path d=\"M12 13V16\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><path d=\"M8 8.25V6.5C8 4.29086 9.79086 2.5 12 2.5C13.6787 2.5 15.1159 3.53408 15.7092 5\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/></svg>" }
 
 ///|
@@ -1183,7 +1183,7 @@ pub let outlined_whatsapp : Icon = Icon::{ view: 24.0, svg: "<svg xmlns=\"http:/
 pub let outlined_window_app : Icon = Icon::{ view: 24.0, svg: "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"none\"><path d=\"M3 7C3 5.89543 3.89543 5 5 5H19C20.1046 5 21 5.89543 21 7V17C21 18.1046 20.1046 19 19 19H5C3.89543 19 3 18.1046 3 17V7Z\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><path d=\"M3 11H21\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><path d=\"M6 7.25C6.41421 7.25 6.75 7.58579 6.75 8C6.75 8.41421 6.41421 8.75 6 8.75C5.58579 8.75 5.25 8.41421 5.25 8C5.25 7.58579 5.58579 7.25 6 7.25Z\" fill=\"currentColor\" stroke=\"currentColor\" stroke-width=\"0.5\"/><path d=\"M9 7.25C9.41421 7.25 9.75 7.58579 9.75 8C9.75 8.41421 9.41421 8.75 9 8.75C8.58579 8.75 8.25 8.41421 8.25 8C8.25 7.58579 8.58579 7.25 9 7.25Z\" fill=\"currentColor\" stroke=\"currentColor\" stroke-width=\"0.5\"/><path d=\"M12 7.25C12.4142 7.25 12.75 7.58579 12.75 8C12.75 8.41421 12.4142 8.75 12 8.75C11.5858 8.75 11.25 8.41421 11.25 8C11.25 7.58579 11.5858 7.25 12 7.25Z\" fill=\"currentColor\" stroke=\"currentColor\" stroke-width=\"0.5\"/></svg>" }
 
 ///|
-/// @central-icons-react/round-outlined-radius-2-stroke-2/IconWindowCursor (used by iconRegistry.ts, packages/ui/.storybook/main.ts, packages/ui/src/components/icons/index.tsx).
+/// @central-icons-react/round-outlined-radius-2-stroke-2/IconWindowCursor (used by iconRegistry.ts, packages/ui/src/components/icons/index.tsx).
 pub let outlined_window_cursor : Icon = Icon::{ view: 24.0, svg: "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"none\"><path d=\"M21 12.25V7C21 5.89543 20.1046 5 19 5H5C3.89543 5 3 5.89543 3 7V18C3 19.1046 3.89543 20 5 20H12\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><path d=\"M5.875 8.75C5.875 9.23325 6.26675 9.625 6.75 9.625C7.23325 9.625 7.625 9.23325 7.625 8.75C7.625 8.26675 7.23325 7.875 6.75 7.875C6.26675 7.875 5.875 8.26675 5.875 8.75ZM9.375 8.75C9.375 9.23325 9.76675 9.625 10.25 9.625C10.7332 9.625 11.125 9.23325 11.125 8.75C11.125 8.26675 10.7332 7.875 10.25 7.875C9.76675 7.875 9.375 8.26675 9.375 8.75ZM12.875 8.75C12.875 9.23325 13.2668 9.625 13.75 9.625C14.2332 9.625 14.625 9.23325 14.625 8.75C14.625 8.26675 14.2332 7.875 13.75 7.875C13.2668 7.875 12.875 8.26675 12.875 8.75Z\" fill=\"currentColor\" stroke=\"currentColor\" stroke-width=\"0.75\" stroke-linecap=\"square\"/><path d=\"M15.5 15.5L22 17.5L19 19L17.5 22L15.5 15.5Z\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"square\" stroke-linejoin=\"round\"/></svg>" }
 
 ///|

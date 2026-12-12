@@ -245,6 +245,30 @@ defmodule Comma.ProactiveDraftsTest do
     assert {:ok, _} = ProactiveDrafts.claim(row.id, profile.user_id, workspace.id, "mac-b", later)
   end
 
+  test "file reads have independent ten-second cooldowns but share the source bucket" do
+    owner = "usr_" <> Integer.to_string(SystemsRuntime.Proc.unique_integer([:positive]))
+
+    admit = fn purpose, ms ->
+      ProactiveTrUsage.admit_read(
+        owner,
+        "wsp_f",
+        purpose,
+        "ca_slack",
+        "slack:a/C1/1.000001",
+        "rk1:file",
+        DateTime.add(@now, ms, :millisecond)
+      )
+    end
+
+    assert :ok = admit.(:file, 0)
+    assert :ok = admit.(:trigger, 1)
+    assert {:error, :cooldown} = admit.(:file, 9_999)
+    assert :ok = admit.(:file, 10_000)
+    assert {:error, :rate_limited} = admit.(:file, 20_000)
+    assert {:error, :cooldown} = admit.(:trigger, 299_999)
+    assert :ok = admit.(:trigger, 300_001)
+  end
+
   test "targeted reads keep a 5-minute cooldown, a 3-token bucket and a 60/day cap with 10 reserved" do
     owner = "usr_" <> Integer.to_string(SystemsRuntime.Proc.unique_integer([:positive]))
     ws = "wsp_usage"

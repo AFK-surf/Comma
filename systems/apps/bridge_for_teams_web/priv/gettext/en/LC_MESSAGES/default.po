@@ -32,26 +32,15 @@ msgstr "Coverage refresh is unavailable."
 msgid "Group coverage is unavailable."
 msgstr "Group coverage is unavailable."
 
-#: lib/bridge_for_teams_web/dashboard/live/conversation_live/show.ex:416
-#: lib/bridge_for_teams_web/dashboard/live/conversation_session_live/show.ex:135
-#: lib/bridge_for_teams_web/dashboard/live/conversation_session_live/show.ex:266
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:4065
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:4066
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:6103
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:7955
 msgid "Agent"
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:4855
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:4866
 msgid "Agent Swarm is still preparing. Retry shortly."
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:175
 msgid "Agent Swarm not found."
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:1083
 msgid "Agent archived."
 msgstr ""
 
@@ -74,36 +63,19 @@ msgstr ""
 msgid "Can't remove the last owner."
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/components/device_provisioning.ex:57
-#: lib/bridge_for_teams_web/dashboard/components/device_provisioning.ex:83
-#: lib/bridge_for_teams_web/dashboard/components/plugin_components.ex:242
 #: lib/bridge_for_teams_web/dashboard/controllers/impersonation_html/new.html.heex:27
-#: lib/bridge_for_teams_web/dashboard/live/conversation_live/show.ex:1214
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:5070
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:5263
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:5565
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:5710
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:5809
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:5859
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:6116
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:7492
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:7918
 msgid "Cancel"
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:1528
 msgid "Connect deleted."
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:1510
 msgid "Connect disabled."
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:1519
 msgid "Connect enabled."
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:4874
 msgid "Connect is missing required fields: %{fields}."
 msgstr ""
 
@@ -111,7 +83,6 @@ msgstr ""
 msgid "Continue with SSO"
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:1090
 msgid "Could not archive the agent."
 msgstr ""
 
@@ -119,32 +90,24 @@ msgstr ""
 msgid "Could not create the Agent Swarm. Please try again."
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:951
 msgid "Could not create the agent."
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:848
 msgid "Could not remove access."
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:3691
 msgid "Could not save the configuration."
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/live/conversation_live/show.ex:145
-#: lib/bridge_for_teams_web/dashboard/live/new_home_live.ex:1143
 msgid "Could not send the message."
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:818
 msgid "Could not update access role."
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:786
 msgid "Could not update access."
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:4888
 msgid "Could not update the IM connect."
 msgstr ""
 
@@ -194,7 +157,6 @@ msgstr ""
 msgid "Create organization with invite code"
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:758
 msgid "Email can't be blank."
 msgstr ""
 
@@ -206,19 +168,14 @@ msgstr ""
 msgid "Enter your organization to continue with SSO."
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:1329
 msgid "Device disconnected."
 msgstr ""
 
 #: lib/bridge_for_teams_web/dashboard/components/layouts.ex:389
 #: lib/bridge_for_teams_web/dashboard/components/layouts.ex:619
-#: lib/bridge_for_teams_web/dashboard/live/onboarding_live/catalog.ex:320
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:3755
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:7687
 msgid "Devices"
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:2197
 msgid "Feishu webhook connect ready."
 msgstr ""
 
@@ -232,7 +189,6 @@ msgstr ""
 
 #: lib/bridge_for_teams_web/dashboard/components/layouts.ex:396
 #: lib/bridge_for_teams_web/dashboard/components/layouts.ex:617
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:3736
 msgid "Integrations"
 msgstr ""
 
@@ -244,27 +200,13 @@ msgstr ""
 msgid "Member not found."
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/live/conversation_live/show.ex:433
-#: lib/bridge_for_teams_web/dashboard/live/conversation_session_live/show.ex:270
 msgid "Message"
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/components/device_provisioning.ex:35
-#: lib/bridge_for_teams_web/dashboard/components/plugin_components.ex:215
 #: lib/bridge_for_teams_web/dashboard/controllers/auth_html.ex:303
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:5149
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:5154
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:5495
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:5594
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:7465
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:7723
 msgid "Name"
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:732
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:798
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:828
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:858
 msgid "Only Agent Swarm admins can manage access."
 msgstr ""
 
@@ -272,7 +214,6 @@ msgstr ""
 msgid "Organization name"
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/live/home_live.ex:29
 msgid "Organization not found."
 msgstr ""
 
@@ -286,13 +227,9 @@ msgstr ""
 msgid "Plugins are unavailable right now. Retry shortly."
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:4860
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:4886
 msgid "Salix is unavailable. Retry shortly."
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:4861
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:4887
 msgid "Salix timed out. Retry shortly."
 msgstr ""
 
@@ -312,7 +249,6 @@ msgstr ""
 msgid "Skill not found."
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:1476
 msgid ""
 "Slack connect created. Open the install URL to finish the OAuth install."
 msgstr ""
@@ -321,24 +257,16 @@ msgstr ""
 msgid "Switch your dashboard session to another Comma for Teams user."
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:4869
 msgid "That IM provider is not supported."
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:4871
 msgid "That connect no longer exists."
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:4878
 msgid ""
 "The provider rejected the connect setup. Check the app credentials and retry."
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/live/onboarding_live.ex:729
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:3108
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:3181
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:6302
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:6818
 msgid "The runtime is not ready yet. Retry shortly."
 msgstr ""
 
@@ -351,7 +279,6 @@ msgstr ""
 msgid "Work email"
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/live/conversation_live/show.ex:432
 msgid "You"
 msgstr ""
 
@@ -359,28 +286,12 @@ msgstr ""
 msgid "Your name"
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/live/conversation_live/show.ex:534
-#: lib/bridge_for_teams_web/dashboard/live/new_home_live.ex:2080
 msgid "[image]"
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:904
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:919
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:931
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:976
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:999
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:1018
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:1041
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:1052
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:1075
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:1099
 msgid "Only Agent Swarm admins can manage agents."
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:1399
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:1424
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:2130
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:2202
 msgid "Only Agent Swarm admins can manage integrations."
 msgstr ""
 
@@ -412,7 +323,6 @@ msgstr ""
 msgid "Couldn't rotate the runner API key (%{reason})."
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:1009
 msgid "Choose a model from the list before saving."
 msgstr ""
 
@@ -424,21 +334,12 @@ msgstr ""
 msgid "The default model must be one of the allowed models."
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:1579
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:1657
 msgid "Account disconnected."
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/live/onboarding_live.ex:741
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:3123
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:3196
 msgid "Could not connect the account. Please try again."
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:1536
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:1615
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:1846
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:6962
 msgid "Only Agent Swarm admins can connect accounts."
 msgstr ""
 
@@ -447,80 +348,55 @@ msgstr ""
 msgid "Only the lead of this Agent Swarm can connect a Feishu or Lark account."
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:1559
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:1637
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:2230
 msgid "Only Agent Swarm admins can manage connected accounts."
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/live/onboarding_live.ex:738
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:2873
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:3120
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:3193
 msgid "Salix is unavailable right now. Retry shortly."
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:3111
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:3114
 msgid "That platform isn't configured for your organization yet."
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:3117
 msgid "The platform rejected the authorization request."
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:6825
 msgid "The runtime is unavailable right now. Retry shortly."
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/live/onboarding_live.ex:140
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:210
 msgid "We couldn't connect that account. Please try again."
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:1206
 msgid "Could not delete the schedule."
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:1184
 msgid "Only Agent Swarm admins can manage schedules."
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/live/conversation_live/show.ex:383
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:1202
 msgid "That schedule no longer exists."
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:3038
 msgid "Agent Swarm \"%{name}\" archived."
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:3042
 msgid "Could not archive the Agent Swarm."
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:612
 msgid "Could not rename the Agent Swarm."
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:718
 msgid ""
 "Couldn't verify the Agent Swarm state. Salix is unavailable — retry shortly."
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:686
 msgid "Only Agent Swarm admins can archive this Agent Swarm."
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:587
 msgid "Only Agent Swarm admins can rename this Agent Swarm."
 msgstr ""
 
 #: lib/bridge_for_teams_web/controllers/dashboard_triage.ex:1075
 #: lib/bridge_for_teams_web/dashboard/components/layouts.ex:387
 #: lib/bridge_for_teams_web/dashboard/components/layouts.ex:612
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:3727
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:5443
 msgid "Agents"
 msgstr ""
 
@@ -543,24 +419,14 @@ msgstr ""
 msgid "Check local posture"
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:7993
 #: lib/bridge_for_teams_web/controllers/dashboard_settings.ex
 msgid "Checks ran, but Operations could not record them."
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/live/onboarding_live.ex:1124
-#: lib/bridge_for_teams_web/dashboard/live/onboarding_live.ex:1177
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:4620
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:4841
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:7014
 msgid "Connected"
 msgstr ""
 
 #: lib/bridge_for_teams_web/dashboard/controllers/auth_html.ex:206
-#: lib/bridge_for_teams_web/dashboard/live/onboarding_live.ex:823
-#: lib/bridge_for_teams_web/dashboard/live/onboarding_live.ex:827
-#: lib/bridge_for_teams_web/dashboard/live/onboarding_live.ex:834
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:5085
 msgid "Continue"
 msgstr ""
 
@@ -574,7 +440,6 @@ msgid ""
 "for this same Feishu App ID so the bot can reuse that secret."
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:1415
 msgid "Could not run Feishu checks."
 msgstr ""
 
@@ -586,7 +451,6 @@ msgstr ""
 msgid "Could not save the Feishu app. Check the App ID and secret."
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/live/onboarding_live.ex:674
 msgid "Could not save. Please try again."
 msgstr ""
 
@@ -598,7 +462,6 @@ msgstr ""
 msgid "Couldn't remove the Feishu app (%{reason})."
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/live/onboarding_live.ex:204
 msgid "Create an Agent Swarm first to connect accounts."
 msgstr ""
 
@@ -608,7 +471,6 @@ msgstr ""
 msgid "Diagnostic recorded"
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/live/conversation_live/show.ex:425
 msgid "External user"
 msgstr ""
 
@@ -632,9 +494,6 @@ msgstr ""
 msgid "Latest diagnostic: %{summary}"
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/components/plugin_components.ex:115
-#: lib/bridge_for_teams_web/dashboard/components/plugin_components.ex:502
-#: lib/bridge_for_teams_web/dashboard/live/onboarding_live.ex:1159
 msgid "Messaging"
 msgstr ""
 
@@ -648,7 +507,6 @@ msgstr ""
 msgid "No gates recorded"
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/live/conversation_live/show.ex:734
 msgid "Participant"
 msgstr ""
 
@@ -679,7 +537,6 @@ msgstr ""
 msgid "Resource"
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:2192
 msgid ""
 "Reused the existing Feishu connect and refreshed its credentials from the "
 "org app."
@@ -713,7 +570,6 @@ msgstr ""
 msgid "This CLI login was already completed."
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:4882
 msgid ""
 "This Feishu app is already connected to another Agent Swarm. Current "
 "limitation: one Feishu app can serve one Agent Swarm; delete the existing "
@@ -724,7 +580,6 @@ msgstr ""
 msgid "You do not have permission to approve CLI login requests."
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/live/onboarding_live.ex:676
 msgid "You're all set."
 msgstr ""
 
@@ -735,11 +590,9 @@ msgstr ""
 msgid "system"
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/live/conversation_live/show.ex:426
 msgid "user"
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/live/conversation_live/show.ex:624
 msgid "Attachment"
 msgstr ""
 
@@ -748,27 +601,21 @@ msgid ""
 "Org members can create only one Agent Swarm; you have already created yours."
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:1741
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:2085
 msgid "A skill with that name already exists."
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:1598
 msgid "Account disabled."
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:1607
 msgid "Account enabled."
 msgstr ""
 
 msgid "Agent Swarms exist, but no runner is connected."
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:1334
 msgid "Could not disconnect the device."
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:2548
 msgid "Could not rebind the runtime."
 msgstr ""
 
@@ -776,13 +623,9 @@ msgstr ""
 msgid "Couldn't create the runner install command (%{reason})."
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:1337
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:1375
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:1382
 msgid "Device not found."
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:1736
 msgid "Give the skill a name (letters or numbers)."
 msgstr ""
 
@@ -795,12 +638,6 @@ msgstr ""
 msgid "No runner heartbeat observed"
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/live/new_home_live.ex:994
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:641
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:1275
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:1294
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:1307
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:1346
 msgid "Only Agent Swarm admins can manage devices."
 msgstr ""
 
@@ -808,53 +645,39 @@ msgstr ""
 msgid "Only organization admins can manage plugins."
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:2112
 msgid "SKILL.md frontmatter is missing its closing --- delimiter"
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:2115
 msgid "SKILL.md frontmatter needs a non-empty name (letters or numbers)"
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:2101
 msgid "SKILL.md must be smaller than 200 KB."
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:2109
 msgid "SKILL.md must start with YAML frontmatter delimited by ---"
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:2512
 msgid "Select a connected device."
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/live/new_home_live.ex:983
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:1299
 msgid "Select an online runner."
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:1728
 msgid "Skill created."
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:1777
 msgid "Skill deleted."
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:2074
 msgid "Skill uploaded."
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:2118
 msgid "The runtime is unreachable right now. Try again shortly."
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/live/onboarding_live.ex:421
 msgid "%{name}'s Swarm"
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/live/onboarding_live.ex:732
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:3184
 msgid "Composio isn't configured for your organization yet."
 msgstr ""
 
@@ -866,11 +689,9 @@ msgstr ""
 msgid "Couldn't save the Composio settings (%{reason})."
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/live/onboarding_live.ex:424
 msgid "My Swarm"
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/live/onboarding_live.ex:208
 msgid "Only this swarm's owners can connect accounts."
 msgstr ""
 
@@ -879,12 +700,9 @@ msgstr ""
 msgid "Select at least one organization."
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/live/onboarding_live.ex:735
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:3190
 msgid "The platform rejected the connection request."
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:3187
 msgid "Could not start the connection. Please try again."
 msgstr ""
 
@@ -910,8 +728,6 @@ msgid ""
 "instead."
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:1917
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:1980
 #: lib/bridge_for_teams_web/controllers/dashboard_plugins.ex:76
 msgid "Choose a valid setup destination."
 msgstr ""
@@ -920,68 +736,44 @@ msgstr ""
 msgid "Could not load plugins."
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:4863
 msgid "Could not update plugin state."
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:1719
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:2063
 msgid "Create an Agent Swarm agent first."
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/components/plugin_components.ex:370
 msgid "Each capability category must be an array."
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/components/plugin_components.ex:109
-#: lib/bridge_for_teams_web/dashboard/components/plugin_components.ex:498
 msgid "MCP"
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:1823
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:1882
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:1934
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:2005
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:4858
 msgid "Only Agent Swarm admins can manage plugins."
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:1689
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:1715
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:1758
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:2060
 msgid "Only Agent Swarm admins can manage skills."
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:1898
 msgid "Plugin created: %{id}."
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:4862
 #: lib/bridge_for_teams_web/controllers/dashboard_plugins.ex:110
 msgid "Plugin data was not found."
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:2029
 msgid "Plugin disabled."
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:2029
 msgid "Plugin enabled."
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:1957
 msgid "Plugin updated."
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/components/plugin_components.ex:369
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:1909
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:1972
 #: lib/bridge_for_teams_web/controllers/dashboard_plugins.ex:70
 msgid "Refs JSON must be an object."
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:2102
 msgid "Upload a Markdown file with SKILL.md frontmatter."
 msgstr ""
 
@@ -1021,35 +813,27 @@ msgstr ""
 msgid "runtime unavailable"
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:1087
 msgid "Router agents cannot be archived."
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:1173
 msgid "Choose an agent for this task."
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:1170
 msgid "Could not create the task."
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:1141
 msgid "Only Agent Swarm admins can manage tasks."
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/live/conversation_live/show.ex:70
 msgid "Task not found."
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:631
 msgid "Cloud computer disabled for this Agent Swarm."
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:630
 msgid "Cloud computer enabled for this Agent Swarm."
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:637
 msgid "Couldn't update the cloud computer setting."
 msgstr ""
 
@@ -1078,7 +862,6 @@ msgstr ""
 msgid "Custom schedule"
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/live/conversation_live/show.ex:207
 msgid "Enter a valid schedule."
 msgstr ""
 
@@ -1189,64 +972,49 @@ msgstr ""
 msgid "noon"
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/live/conversation_live/show.ex:210
 msgid "Could not save the task schedule."
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/live/conversation_live/show.ex:235
 msgid "Could not update the task schedule."
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:4762
 msgid "Connection disconnected."
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:4653
 msgid "Only Agent Swarm admins can connect plugins."
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:2545
 msgid "Only existing external workers can be rebound."
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:4704
 msgid "Plugin connection was not found."
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:2513
 msgid "Select an external runtime."
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:2539
 msgid ""
 "Selected external runtime is ambiguous. Select the device and runtime again."
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/live/conversation_live/show.ex:169
 msgid "The task changed. Review it again before completing it."
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:672
 msgid "Compute environment updated."
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:1379
 msgid "Could not delete the device."
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:1447
 msgid "Could not run Slack calendar checks."
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:675
 msgid "Could not update Compute environment."
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:1368
 msgid "Device deleted."
 msgstr ""
 
-#: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:679
 msgid "Only Agent Swarm admins can manage Compute."
 msgstr ""
 
@@ -2906,10 +2674,6 @@ msgstr ""
 
 #: lib/bridge_for_teams_web/controllers/dashboard_personal_links.ex
 msgid "This link request is no longer valid. Start again from Comma."
-msgstr ""
-
-#: lib/bridge_for_teams_web/controllers/dashboard_personal_links.ex
-msgid "No personal Comma account is linked here."
 msgstr ""
 
 #: lib/bridge_for_teams_web/controllers/dashboard_personal_links.ex

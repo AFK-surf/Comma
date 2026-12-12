@@ -1,0 +1,983 @@
+{
+  "engine": "pion",
+  "scenarios": [
+    {
+      "id": "chat.stream.once",
+      "engine": "pion",
+      "checkpoints": [
+        {
+          "id": "thinking",
+          "t_ms": 160,
+          "l0": {
+            "sendRequests": 1,
+            "replyCount": 0,
+            "draftVisible": false,
+            "sidebarOpen": false,
+            "headlineRestored": false,
+            "hoverCardVisible": false,
+            "menuOpen": false,
+            "route": "home",
+            "sidebarConversationOpen": false,
+            "browserInputs": 0,
+            "browserControlling": false,
+            "focusActive": true,
+            "revDelta": 12
+          },
+          "l1": {
+            "home.headline": {
+              "x": 0.0,
+              "y": 0.0,
+              "w": 0.0,
+              "h": 0.0,
+              "visible": false
+            },
+            "composer.input": {
+              "x": 499.0,
+              "y": 851.0,
+              "w": 394.0,
+              "h": 20.0,
+              "visible": true
+            },
+            "chat.draft": { "x": 0.0, "y": 0.0, "w": 0.0, "h": 0.0, "visible": false },
+            "chat.reply": { "x": 0.0, "y": 0.0, "w": 0.0, "h": 0.0, "visible": false },
+            "sidebar.panel": {
+              "x": 0.0,
+              "y": 0.0,
+              "w": 0.0,
+              "h": 0.0,
+              "visible": false
+            },
+            "task.chip": { "x": 0.0, "y": 0.0, "w": 0.0, "h": 0.0, "visible": false },
+            "hover.card": { "x": 0.0, "y": 0.0, "w": 0.0, "h": 0.0, "visible": false },
+            "task.row": {
+              "x": 487.0,
+              "y": 806.0,
+              "w": 462.0,
+              "h": 20.0,
+              "visible": true
+            },
+            "task.archive_menu": {
+              "x": 0.0,
+              "y": 0.0,
+              "w": 0.0,
+              "h": 0.0,
+              "visible": false
+            },
+            "browser.panel": {
+              "x": 0.0,
+              "y": 0.0,
+              "w": 0.0,
+              "h": 0.0,
+              "visible": false
+            },
+            "focused.active": {
+              "focusRingVisible": false,
+              "ringWidth": 0.0,
+              "ringAlpha": 0.0
+            }
+          },
+          "l2": {
+            "scrollFaults": 0,
+            "fanoutFaults": 0,
+            "reducedMotion1FrameOk": true,
+            "framesRecorded": 10
+          }
+        },
+        {
+          "id": "streaming",
+          "t_ms": 176,
+          "l0": {
+            "sendRequests": 1,
+            "replyCount": 0,
+            "draftVisible": true,
+            "sidebarOpen": false,
+            "headlineRestored": false,
+            "hoverCardVisible": false,
+            "menuOpen": false,
+            "route": "home",
+            "sidebarConversationOpen": false,
+            "browserInputs": 0,
+            "browserControlling": false,
+            "focusActive": true,
+            "revDelta": 13
+          },
+          "l1": {
+            "home.headline": {
+              "x": 0.0,
+              "y": 0.0,
+              "w": 0.0,
+              "h": 0.0,
+              "visible": false
+            },
+            "composer.input": {
+              "x": 499.0,
+              "y": 851.0,
+              "w": 394.0,
+              "h": 20.0,
+              "visible": true
+            },
+            "chat.draft": {
+              "x": 469.0,
+              "y": 160.0,
+              "w": 91.0,
+              "h": 20.0,
+              "visible": true
+            },
+            "chat.reply": { "x": 0.0, "y": 0.0, "w": 0.0, "h": 0.0, "visible": false },
+            "sidebar.panel": {
+              "x": 0.0,
+              "y": 0.0,
+              "w": 0.0,
+              "h": 0.0,
+              "visible": false
+            },
+            "task.chip": { "x": 0.0, "y": 0.0, "w": 0.0, "h": 0.0, "visible": false },
+            "hover.card": { "x": 0.0, "y": 0.0, "w": 0.0, "h": 0.0, "visible": false },
+            "task.row": {
+              "x": 487.0,
+              "y": 806.0,
+              "w": 462.0,
+              "h": 20.0,
+              "visible": true
+            },
+            "task.archive_menu": {
+              "x": 0.0,
+              "y": 0.0,
+              "w": 0.0,
+              "h": 0.0,
+              "visible": false
+            },
+            "browser.panel": {
+              "x": 0.0,
+              "y": 0.0,
+              "w": 0.0,
+              "h": 0.0,
+              "visible": false
+            },
+            "focused.active": {
+              "focusRingVisible": false,
+              "ringWidth": 0.0,
+              "ringAlpha": 0.0
+            }
+          },
+          "l2": {
+            "scrollFaults": 0,
+            "fanoutFaults": 0,
+            "reducedMotion1FrameOk": true,
+            "framesRecorded": 11
+          }
+        },
+        {
+          "id": "committed",
+          "t_ms": 688,
+          "l0": {
+            "sendRequests": 1,
+            "replyCount": 1,
+            "draftVisible": false,
+            "sidebarOpen": false,
+            "headlineRestored": false,
+            "hoverCardVisible": false,
+            "menuOpen": false,
+            "route": "home",
+            "sidebarConversationOpen": false,
+            "browserInputs": 0,
+            "browserControlling": false,
+            "focusActive": true,
+            "revDelta": 17
+          },
+          "l1": {
+            "home.headline": {
+              "x": 0.0,
+              "y": 0.0,
+              "w": 0.0,
+              "h": 0.0,
+              "visible": false
+            },
+            "composer.input": {
+              "x": 499.0,
+              "y": 851.0,
+              "w": 394.0,
+              "h": 20.0,
+              "visible": true
+            },
+            "chat.draft": { "x": 0.0, "y": 0.0, "w": 0.0, "h": 0.0, "visible": false },
+            "chat.reply": {
+              "x": 469.0,
+              "y": 160.0,
+              "w": 143.0,
+              "h": 20.0,
+              "visible": true
+            },
+            "sidebar.panel": {
+              "x": 0.0,
+              "y": 0.0,
+              "w": 0.0,
+              "h": 0.0,
+              "visible": false
+            },
+            "task.chip": { "x": 0.0, "y": 0.0, "w": 0.0, "h": 0.0, "visible": false },
+            "hover.card": { "x": 0.0, "y": 0.0, "w": 0.0, "h": 0.0, "visible": false },
+            "task.row": {
+              "x": 487.0,
+              "y": 806.0,
+              "w": 462.0,
+              "h": 20.0,
+              "visible": true
+            },
+            "task.archive_menu": {
+              "x": 0.0,
+              "y": 0.0,
+              "w": 0.0,
+              "h": 0.0,
+              "visible": false
+            },
+            "browser.panel": {
+              "x": 0.0,
+              "y": 0.0,
+              "w": 0.0,
+              "h": 0.0,
+              "visible": false
+            },
+            "focused.active": {
+              "focusRingVisible": false,
+              "ringWidth": 0.0,
+              "ringAlpha": 0.0
+            }
+          },
+          "l2": {
+            "scrollFaults": 0,
+            "fanoutFaults": 0,
+            "reducedMotion1FrameOk": true,
+            "framesRecorded": 43
+          }
+        }
+      ]
+    },
+    {
+      "id": "sidebar.reverse",
+      "engine": "pion",
+      "checkpoints": [
+        {
+          "id": "rest",
+          "t_ms": 0,
+          "l0": {
+            "sendRequests": 0,
+            "replyCount": 0,
+            "draftVisible": false,
+            "sidebarOpen": false,
+            "headlineRestored": true,
+            "hoverCardVisible": false,
+            "menuOpen": false,
+            "route": "home",
+            "sidebarConversationOpen": false,
+            "browserInputs": 0,
+            "browserControlling": false,
+            "focusActive": false,
+            "revDelta": 0
+          },
+          "l1": {
+            "home.headline": {
+              "x": 565.29,
+              "y": 437.0,
+              "w": 273.42,
+              "h": 28.0,
+              "visible": true
+            },
+            "composer.input": {
+              "x": 499.0,
+              "y": 851.0,
+              "w": 394.0,
+              "h": 20.0,
+              "visible": true
+            },
+            "chat.draft": { "x": 0.0, "y": 0.0, "w": 0.0, "h": 0.0, "visible": false },
+            "chat.reply": { "x": 0.0, "y": 0.0, "w": 0.0, "h": 0.0, "visible": false },
+            "sidebar.panel": {
+              "x": 0.0,
+              "y": 0.0,
+              "w": 0.0,
+              "h": 0.0,
+              "visible": false
+            },
+            "task.chip": { "x": 0.0, "y": 0.0, "w": 0.0, "h": 0.0, "visible": false },
+            "hover.card": { "x": 0.0, "y": 0.0, "w": 0.0, "h": 0.0, "visible": false },
+            "task.row": {
+              "x": 487.0,
+              "y": 806.0,
+              "w": 462.0,
+              "h": 20.0,
+              "visible": true
+            },
+            "task.archive_menu": {
+              "x": 0.0,
+              "y": 0.0,
+              "w": 0.0,
+              "h": 0.0,
+              "visible": false
+            },
+            "browser.panel": {
+              "x": 0.0,
+              "y": 0.0,
+              "w": 0.0,
+              "h": 0.0,
+              "visible": false
+            },
+            "focused.active": {
+              "focusRingVisible": false,
+              "ringWidth": 0.0,
+              "ringAlpha": 0.0
+            }
+          },
+          "l2": {
+            "scrollFaults": 0,
+            "fanoutFaults": 0,
+            "reducedMotion1FrameOk": true,
+            "framesRecorded": 0
+          }
+        },
+        {
+          "id": "mid_open",
+          "t_ms": 112,
+          "l0": {
+            "sendRequests": 0,
+            "replyCount": 0,
+            "draftVisible": false,
+            "sidebarOpen": true,
+            "headlineRestored": false,
+            "hoverCardVisible": false,
+            "menuOpen": false,
+            "route": "home",
+            "sidebarConversationOpen": true,
+            "browserInputs": 0,
+            "browserControlling": false,
+            "focusActive": false,
+            "revDelta": 1
+          },
+          "l1": {
+            "home.headline": {
+              "x": 183.29,
+              "y": 437.0,
+              "w": 273.42,
+              "h": 28.0,
+              "visible": true
+            },
+            "composer.input": {
+              "x": 143.0,
+              "y": 851.0,
+              "w": 310.0,
+              "h": 20.0,
+              "visible": true
+            },
+            "chat.draft": { "x": 0.0, "y": 0.0, "w": 0.0, "h": 0.0, "visible": false },
+            "chat.reply": { "x": 0.0, "y": 0.0, "w": 0.0, "h": 0.0, "visible": false },
+            "sidebar.panel": {
+              "x": 997.46,
+              "y": 42.0,
+              "w": 440.0,
+              "h": 854.0,
+              "visible": true
+            },
+            "task.chip": { "x": 0.0, "y": 0.0, "w": 0.0, "h": 0.0, "visible": false },
+            "hover.card": { "x": 0.0, "y": 0.0, "w": 0.0, "h": 0.0, "visible": false },
+            "task.row": {
+              "x": 131.0,
+              "y": 806.0,
+              "w": 378.0,
+              "h": 20.0,
+              "visible": true
+            },
+            "task.archive_menu": {
+              "x": 0.0,
+              "y": 0.0,
+              "w": 0.0,
+              "h": 0.0,
+              "visible": false
+            },
+            "browser.panel": {
+              "x": 0.0,
+              "y": 0.0,
+              "w": 0.0,
+              "h": 0.0,
+              "visible": false
+            },
+            "focused.active": {
+              "focusRingVisible": false,
+              "ringWidth": 0.0,
+              "ringAlpha": 0.0
+            }
+          },
+          "l2": {
+            "scrollFaults": 0,
+            "fanoutFaults": 0,
+            "reducedMotion1FrameOk": true,
+            "framesRecorded": 7
+          }
+        },
+        {
+          "id": "reversed",
+          "t_ms": 192,
+          "l0": {
+            "sendRequests": 0,
+            "replyCount": 0,
+            "draftVisible": false,
+            "sidebarOpen": false,
+            "headlineRestored": true,
+            "hoverCardVisible": false,
+            "menuOpen": false,
+            "route": "home",
+            "sidebarConversationOpen": false,
+            "browserInputs": 0,
+            "browserControlling": false,
+            "focusActive": false,
+            "revDelta": 2
+          },
+          "l1": {
+            "home.headline": {
+              "x": 565.29,
+              "y": 437.0,
+              "w": 273.42,
+              "h": 28.0,
+              "visible": true
+            },
+            "composer.input": {
+              "x": 499.0,
+              "y": 851.0,
+              "w": 394.0,
+              "h": 20.0,
+              "visible": true
+            },
+            "chat.draft": { "x": 0.0, "y": 0.0, "w": 0.0, "h": 0.0, "visible": false },
+            "chat.reply": { "x": 0.0, "y": 0.0, "w": 0.0, "h": 0.0, "visible": false },
+            "sidebar.panel": {
+              "x": 0.0,
+              "y": 0.0,
+              "w": 0.0,
+              "h": 0.0,
+              "visible": false
+            },
+            "task.chip": { "x": 0.0, "y": 0.0, "w": 0.0, "h": 0.0, "visible": false },
+            "hover.card": { "x": 0.0, "y": 0.0, "w": 0.0, "h": 0.0, "visible": false },
+            "task.row": {
+              "x": 487.0,
+              "y": 806.0,
+              "w": 462.0,
+              "h": 20.0,
+              "visible": true
+            },
+            "task.archive_menu": {
+              "x": 0.0,
+              "y": 0.0,
+              "w": 0.0,
+              "h": 0.0,
+              "visible": false
+            },
+            "browser.panel": {
+              "x": 0.0,
+              "y": 0.0,
+              "w": 0.0,
+              "h": 0.0,
+              "visible": false
+            },
+            "focused.active": {
+              "focusRingVisible": false,
+              "ringWidth": 0.0,
+              "ringAlpha": 0.0
+            }
+          },
+          "l2": {
+            "scrollFaults": 0,
+            "fanoutFaults": 0,
+            "reducedMotion1FrameOk": true,
+            "framesRecorded": 12
+          }
+        },
+        {
+          "id": "settled",
+          "t_ms": 704,
+          "l0": {
+            "sendRequests": 0,
+            "replyCount": 0,
+            "draftVisible": false,
+            "sidebarOpen": false,
+            "headlineRestored": true,
+            "hoverCardVisible": false,
+            "menuOpen": false,
+            "route": "home",
+            "sidebarConversationOpen": false,
+            "browserInputs": 0,
+            "browserControlling": false,
+            "focusActive": false,
+            "revDelta": 3
+          },
+          "l1": {
+            "home.headline": {
+              "x": 565.29,
+              "y": 437.0,
+              "w": 273.42,
+              "h": 28.0,
+              "visible": true
+            },
+            "composer.input": {
+              "x": 499.0,
+              "y": 851.0,
+              "w": 394.0,
+              "h": 20.0,
+              "visible": true
+            },
+            "chat.draft": { "x": 0.0, "y": 0.0, "w": 0.0, "h": 0.0, "visible": false },
+            "chat.reply": { "x": 0.0, "y": 0.0, "w": 0.0, "h": 0.0, "visible": false },
+            "sidebar.panel": {
+              "x": 0.0,
+              "y": 0.0,
+              "w": 0.0,
+              "h": 0.0,
+              "visible": false
+            },
+            "task.chip": { "x": 0.0, "y": 0.0, "w": 0.0, "h": 0.0, "visible": false },
+            "hover.card": { "x": 0.0, "y": 0.0, "w": 0.0, "h": 0.0, "visible": false },
+            "task.row": {
+              "x": 487.0,
+              "y": 806.0,
+              "w": 462.0,
+              "h": 20.0,
+              "visible": true
+            },
+            "task.archive_menu": {
+              "x": 0.0,
+              "y": 0.0,
+              "w": 0.0,
+              "h": 0.0,
+              "visible": false
+            },
+            "browser.panel": {
+              "x": 0.0,
+              "y": 0.0,
+              "w": 0.0,
+              "h": 0.0,
+              "visible": false
+            },
+            "focused.active": {
+              "focusRingVisible": false,
+              "ringWidth": 0.0,
+              "ringAlpha": 0.0
+            }
+          },
+          "l2": {
+            "scrollFaults": 0,
+            "fanoutFaults": 0,
+            "reducedMotion1FrameOk": true,
+            "framesRecorded": 44
+          }
+        }
+      ]
+    },
+    {
+      "id": "hover-card.anchor",
+      "engine": "pion",
+      "checkpoints": [
+        {
+          "id": "card_open",
+          "t_ms": 464,
+          "l0": {
+            "sendRequests": 0,
+            "replyCount": 0,
+            "draftVisible": false,
+            "sidebarOpen": false,
+            "headlineRestored": true,
+            "hoverCardVisible": true,
+            "menuOpen": false,
+            "route": "tasks",
+            "sidebarConversationOpen": false,
+            "browserInputs": 0,
+            "browserControlling": false,
+            "focusActive": false,
+            "revDelta": 1
+          },
+          "l1": {
+            "home.headline": {
+              "x": 0.0,
+              "y": 0.0,
+              "w": 0.0,
+              "h": 0.0,
+              "visible": false
+            },
+            "composer.input": {
+              "x": 0.0,
+              "y": 0.0,
+              "w": 0.0,
+              "h": 0.0,
+              "visible": false
+            },
+            "chat.draft": { "x": 0.0, "y": 0.0, "w": 0.0, "h": 0.0, "visible": false },
+            "chat.reply": { "x": 0.0, "y": 0.0, "w": 0.0, "h": 0.0, "visible": false },
+            "sidebar.panel": {
+              "x": 0.0,
+              "y": 0.0,
+              "w": 0.0,
+              "h": 0.0,
+              "visible": false
+            },
+            "task.chip": {
+              "x": 100.0,
+              "y": 210.0,
+              "w": 54.0,
+              "h": 18.0,
+              "visible": true
+            },
+            "hover.card": {
+              "x": 100.0,
+              "y": 236.0,
+              "w": 192.0,
+              "h": 158.0,
+              "visible": true
+            },
+            "task.row": { "x": 0.0, "y": 0.0, "w": 0.0, "h": 0.0, "visible": false },
+            "task.archive_menu": {
+              "x": 0.0,
+              "y": 0.0,
+              "w": 0.0,
+              "h": 0.0,
+              "visible": false
+            },
+            "browser.panel": {
+              "x": 0.0,
+              "y": 0.0,
+              "w": 0.0,
+              "h": 0.0,
+              "visible": false
+            },
+            "focused.active": {
+              "focusRingVisible": false,
+              "ringWidth": 0.0,
+              "ringAlpha": 0.0
+            }
+          },
+          "l2": {
+            "scrollFaults": 0,
+            "fanoutFaults": 0,
+            "reducedMotion1FrameOk": true,
+            "framesRecorded": 29
+          }
+        }
+      ]
+    },
+    {
+      "id": "archive-menu.no-open",
+      "engine": "pion",
+      "checkpoints": [
+        {
+          "id": "menu_open",
+          "t_ms": 256,
+          "l0": {
+            "sendRequests": 0,
+            "replyCount": 0,
+            "draftVisible": false,
+            "sidebarOpen": false,
+            "headlineRestored": true,
+            "hoverCardVisible": false,
+            "menuOpen": true,
+            "route": "inbox",
+            "sidebarConversationOpen": false,
+            "browserInputs": 0,
+            "browserControlling": false,
+            "focusActive": true,
+            "revDelta": 0
+          },
+          "l1": {
+            "home.headline": {
+              "x": 0.0,
+              "y": 0.0,
+              "w": 0.0,
+              "h": 0.0,
+              "visible": false
+            },
+            "composer.input": {
+              "x": 0.0,
+              "y": 0.0,
+              "w": 0.0,
+              "h": 0.0,
+              "visible": false
+            },
+            "chat.draft": { "x": 0.0, "y": 0.0, "w": 0.0, "h": 0.0, "visible": false },
+            "chat.reply": { "x": 0.0, "y": 0.0, "w": 0.0, "h": 0.0, "visible": false },
+            "sidebar.panel": {
+              "x": 0.0,
+              "y": 0.0,
+              "w": 0.0,
+              "h": 0.0,
+              "visible": false
+            },
+            "task.chip": { "x": 0.0, "y": 0.0, "w": 0.0, "h": 0.0, "visible": false },
+            "hover.card": { "x": 0.0, "y": 0.0, "w": 0.0, "h": 0.0, "visible": false },
+            "task.row": {
+              "x": 148.0,
+              "y": 136.0,
+              "w": 220.0,
+              "h": 20.0,
+              "visible": true
+            },
+            "task.archive_menu": {
+              "x": 268.0,
+              "y": 184.0,
+              "w": 196.0,
+              "h": 32.0,
+              "visible": true
+            },
+            "browser.panel": {
+              "x": 0.0,
+              "y": 0.0,
+              "w": 0.0,
+              "h": 0.0,
+              "visible": false
+            },
+            "focused.active": {
+              "focusRingVisible": false,
+              "ringWidth": 0.0,
+              "ringAlpha": 0.0
+            }
+          },
+          "l2": {
+            "scrollFaults": 0,
+            "fanoutFaults": 0,
+            "reducedMotion1FrameOk": true,
+            "framesRecorded": 16
+          }
+        }
+      ]
+    },
+    {
+      "id": "agent-browser.no-input-before-takeover",
+      "engine": "pion",
+      "checkpoints": [
+        {
+          "id": "before_takeover",
+          "t_ms": 224,
+          "l0": {
+            "sendRequests": 0,
+            "replyCount": 0,
+            "draftVisible": false,
+            "sidebarOpen": false,
+            "headlineRestored": true,
+            "hoverCardVisible": false,
+            "menuOpen": false,
+            "route": "tasks",
+            "sidebarConversationOpen": false,
+            "browserInputs": 0,
+            "browserControlling": false,
+            "focusActive": false,
+            "revDelta": 2
+          },
+          "l1": {
+            "home.headline": {
+              "x": 0.0,
+              "y": 0.0,
+              "w": 0.0,
+              "h": 0.0,
+              "visible": false
+            },
+            "composer.input": {
+              "x": 455.0,
+              "y": 851.0,
+              "w": 582.0,
+              "h": 20.0,
+              "visible": true
+            },
+            "chat.draft": { "x": 0.0, "y": 0.0, "w": 0.0, "h": 0.0, "visible": false },
+            "chat.reply": { "x": 0.0, "y": 0.0, "w": 0.0, "h": 0.0, "visible": false },
+            "sidebar.panel": {
+              "x": 0.0,
+              "y": 0.0,
+              "w": 0.0,
+              "h": 0.0,
+              "visible": false
+            },
+            "task.chip": { "x": 0.0, "y": 0.0, "w": 0.0, "h": 0.0, "visible": false },
+            "hover.card": { "x": 0.0, "y": 0.0, "w": 0.0, "h": 0.0, "visible": false },
+            "task.row": { "x": 0.0, "y": 0.0, "w": 0.0, "h": 0.0, "visible": false },
+            "task.archive_menu": {
+              "x": 0.0,
+              "y": 0.0,
+              "w": 0.0,
+              "h": 0.0,
+              "visible": false
+            },
+            "browser.panel": {
+              "x": 700.0,
+              "y": 102.0,
+              "w": 720.0,
+              "h": 449.0,
+              "visible": true
+            },
+            "focused.active": {
+              "focusRingVisible": false,
+              "ringWidth": 0.0,
+              "ringAlpha": 0.0
+            }
+          },
+          "l2": {
+            "scrollFaults": 0,
+            "fanoutFaults": 0,
+            "reducedMotion1FrameOk": true,
+            "framesRecorded": 14
+          }
+        },
+        {
+          "id": "after_takeover",
+          "t_ms": 384,
+          "l0": {
+            "sendRequests": 0,
+            "replyCount": 0,
+            "draftVisible": false,
+            "sidebarOpen": false,
+            "headlineRestored": true,
+            "hoverCardVisible": false,
+            "menuOpen": false,
+            "route": "tasks",
+            "sidebarConversationOpen": false,
+            "browserInputs": 1,
+            "browserControlling": true,
+            "focusActive": true,
+            "revDelta": 6
+          },
+          "l1": {
+            "home.headline": {
+              "x": 0.0,
+              "y": 0.0,
+              "w": 0.0,
+              "h": 0.0,
+              "visible": false
+            },
+            "composer.input": {
+              "x": 455.0,
+              "y": 851.0,
+              "w": 582.0,
+              "h": 20.0,
+              "visible": true
+            },
+            "chat.draft": { "x": 0.0, "y": 0.0, "w": 0.0, "h": 0.0, "visible": false },
+            "chat.reply": { "x": 0.0, "y": 0.0, "w": 0.0, "h": 0.0, "visible": false },
+            "sidebar.panel": {
+              "x": 0.0,
+              "y": 0.0,
+              "w": 0.0,
+              "h": 0.0,
+              "visible": false
+            },
+            "task.chip": { "x": 0.0, "y": 0.0, "w": 0.0, "h": 0.0, "visible": false },
+            "hover.card": { "x": 0.0, "y": 0.0, "w": 0.0, "h": 0.0, "visible": false },
+            "task.row": { "x": 0.0, "y": 0.0, "w": 0.0, "h": 0.0, "visible": false },
+            "task.archive_menu": {
+              "x": 0.0,
+              "y": 0.0,
+              "w": 0.0,
+              "h": 0.0,
+              "visible": false
+            },
+            "browser.panel": {
+              "x": 700.0,
+              "y": 102.0,
+              "w": 720.0,
+              "h": 491.73,
+              "visible": true
+            },
+            "focused.active": {
+              "focusRingVisible": false,
+              "ringWidth": 0.0,
+              "ringAlpha": 0.0
+            }
+          },
+          "l2": {
+            "scrollFaults": 0,
+            "fanoutFaults": 0,
+            "reducedMotion1FrameOk": true,
+            "framesRecorded": 24
+          }
+        }
+      ]
+    },
+    {
+      "id": "focus-ring.keyboard",
+      "engine": "pion",
+      "checkpoints": [
+        {
+          "id": "focused",
+          "t_ms": 112,
+          "l0": {
+            "sendRequests": 0,
+            "replyCount": 0,
+            "draftVisible": false,
+            "sidebarOpen": false,
+            "headlineRestored": true,
+            "hoverCardVisible": false,
+            "menuOpen": false,
+            "route": "home",
+            "sidebarConversationOpen": false,
+            "browserInputs": 0,
+            "browserControlling": false,
+            "focusActive": true,
+            "revDelta": 0
+          },
+          "l1": {
+            "home.headline": {
+              "x": 565.29,
+              "y": 437.0,
+              "w": 273.42,
+              "h": 28.0,
+              "visible": true
+            },
+            "composer.input": {
+              "x": 499.0,
+              "y": 851.0,
+              "w": 394.0,
+              "h": 20.0,
+              "visible": true
+            },
+            "chat.draft": { "x": 0.0, "y": 0.0, "w": 0.0, "h": 0.0, "visible": false },
+            "chat.reply": { "x": 0.0, "y": 0.0, "w": 0.0, "h": 0.0, "visible": false },
+            "sidebar.panel": {
+              "x": 0.0,
+              "y": 0.0,
+              "w": 0.0,
+              "h": 0.0,
+              "visible": false
+            },
+            "task.chip": { "x": 0.0, "y": 0.0, "w": 0.0, "h": 0.0, "visible": false },
+            "hover.card": { "x": 0.0, "y": 0.0, "w": 0.0, "h": 0.0, "visible": false },
+            "task.row": {
+              "x": 487.0,
+              "y": 806.0,
+              "w": 462.0,
+              "h": 20.0,
+              "visible": true
+            },
+            "task.archive_menu": {
+              "x": 0.0,
+              "y": 0.0,
+              "w": 0.0,
+              "h": 0.0,
+              "visible": false
+            },
+            "browser.panel": {
+              "x": 0.0,
+              "y": 0.0,
+              "w": 0.0,
+              "h": 0.0,
+              "visible": false
+            },
+            "focused.active": {
+              "focusRingVisible": true,
+              "ringWidth": 4.0,
+              "ringAlpha": 0.14
+            }
+          },
+          "l2": {
+            "scrollFaults": 0,
+            "fanoutFaults": 0,
+            "reducedMotion1FrameOk": true,
+            "framesRecorded": 7
+          }
+        }
+      ]
+    }
+  ]
+}

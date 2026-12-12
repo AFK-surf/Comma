@@ -3,6 +3,7 @@
 @import "katex/dist/katex.min.css";
 @plugin "tailwindcss-animate";
 @import "./styles/theme.css";
+@import "../../../shared/tokens/component-vars.css";
 @import "./styles/icon-press-motion.css";
 @import "./components/ai-activity/ai-activity.css";
 @import "./components/meeting-recorder/meeting-recorder.css";
@@ -14,7 +15,6 @@
 @import "./components/inline-task/inline-task.css";
 @import "./components/choice-list/choice-list.css";
 @import "./components/selection-action-bar/selection-action-bar.css";
-@import "./components/side-chat/side-chat.css";
 @import "./components/chat-panel/chat-panel-media.css";
 @import "./components/file-type-icon/file-type-icon.css";
 @import "./components/chat-panel/chat-panel-image-group.css";
@@ -33,7 +33,6 @@
 @import "./components/proactivity/LocalCliConsentDialog.css";
 @import "./components/settings/SettingsSliderField.css";
 @import "./components/settings/CreatedSecretPanel.css";
-@import "./components/home-tasks/home-tasks.css";
 @import "./components/task-board/task-board.css";
 @import "./components/task-feed/task-feed.css";
 @import "./components/right-sidebar/right-sidebar-browser-toolbar.css";
@@ -900,168 +899,6 @@
 }
 
 @layer components {
-  :root {
-    --button-state-duration: var(--motion-duration-state-change);
-    --button-state-easing: var(--motion-easing-smooth-out);
-    --button-press-in-duration: var(--motion-duration-press-travel);
-    --button-press-out-duration: var(--motion-duration-press-recoil);
-    --button-press-in-easing: var(--motion-easing-press-travel);
-    --button-press-easing: var(--motion-easing-press-recoil);
-    --button-press-scale: var(--motion-scale-pressed);
-    --icon-swap-dur: var(--motion-duration-icon-swap);
-    --icon-swap-blur: var(--spacing-xxs);
-    --icon-swap-start-scale: var(--motion-scale-action-pressed);
-    --icon-swap-ease: var(--motion-easing-icon-swap);
-    --collapse-container-duration: 180ms;
-    --collapse-container-bezier-x1: 0.006;
-    --collapse-container-bezier-y1: 0.522;
-    --collapse-container-bezier-x2: 0.252;
-    --collapse-container-bezier-y2: 0.968;
-    --collapse-content-duration: 200ms;
-    --collapse-content-bezier-x1: 0.004;
-    --collapse-content-bezier-y1: 0.505;
-    --collapse-content-bezier-x2: 0.202;
-    --collapse-content-bezier-y2: 0.918;
-    --collapse-content-opacity-hidden: 0;
-    --collapse-content-scale-hidden: 0.985;
-    --collapse-content-translate-x-hidden: 0px;
-    --collapse-content-translate-y-hidden: -4px;
-    --task-list-item-icon-duration: 220ms;
-    --task-list-item-icon-blur: 5px;
-    --task-list-item-icon-travel: 14px;
-    --task-list-item-icon-easing: cubic-bezier(0.16, 1, 0.3, 1);
-    --task-list-item-dot-duration: 180ms;
-    --task-list-item-dot-width: 16px;
-    --task-list-item-dot-easing: cubic-bezier(0.16, 1, 0.3, 1);
-    --scroll-area-scrollbar-size: 8px;
-    --scroll-area-scrollbar-inset: 2px;
-    --scroll-area-v-thumb-size: 0px;
-    --scroll-area-v-thumb-offset: 0px;
-    --scroll-area-h-thumb-size: 0px;
-    --scroll-area-h-thumb-offset: 0px;
-    --scroll-area-edge-mask-start: 0px;
-    --scroll-area-edge-mask-end: 0px;
-    --scroll-area-edge-blur-start-size: 0px;
-    --scroll-area-edge-blur-end-size: 0px;
-    --scroll-area-edge-blur-target-start-size: 0px;
-    --scroll-area-edge-blur-target-end-size: 0px;
-    --scroll-area-edge-transition-duration: 450ms;
-    --scroll-area-edge-transition-easing: cubic-bezier(0.16, 1, 0.3, 1);
-
-    /* Low-chroma translucent badge & label washes: blend with any underlying
-       surface (resting, hovered, or selected rows) without heavy outlines. */
-    --comma-badge-gray-bg: color-mix(in srgb, var(--color-fg-primary) 6%, transparent);
-    --comma-badge-brand-bg: color-mix(
-      in srgb,
-      var(--color-brand-400) 8.5%,
-      transparent
-    );
-    --comma-badge-brand-fg: #1849d6;
-    --comma-badge-brand-border: color-mix(
-      in srgb,
-      var(--color-brand-400) 22%,
-      var(--color-border-primary)
-    );
-    --comma-badge-error-bg: color-mix(in srgb, var(--color-error-500) 9%, transparent);
-    --comma-badge-warning-bg: color-mix(
-      in srgb,
-      var(--color-warning-500) 11%,
-      transparent
-    );
-    --comma-badge-warning-border: color-mix(
-      in srgb,
-      var(--color-utility-warning-700) 22%,
-      var(--color-border-primary)
-    );
-    --comma-badge-success-bg: color-mix(
-      in srgb,
-      var(--color-utility-success-700) 9%,
-      transparent
-    );
-    --comma-badge-blue-bg: color-mix(
-      in srgb,
-      var(--color-utility-blue-700) 9%,
-      transparent
-    );
-    --comma-badge-indigo-bg: color-mix(
-      in srgb,
-      var(--color-utility-indigo-700) 9%,
-      transparent
-    );
-    --comma-badge-purple-bg: color-mix(
-      in srgb,
-      var(--color-utility-purple-700) 9%,
-      transparent
-    );
-    --comma-badge-pink-bg: color-mix(
-      in srgb,
-      var(--color-utility-pink-700) 9%,
-      transparent
-    );
-    --comma-badge-orange-bg: color-mix(
-      in srgb,
-      var(--color-utility-orange-700) 10%,
-      transparent
-    );
-  }
-
-  .dark,
-  [data-theme="Dark mode"] {
-    --comma-badge-gray-bg: color-mix(in srgb, var(--color-fg-primary) 9%, transparent);
-    --comma-badge-brand-bg: color-mix(in srgb, var(--color-brand-300) 15%, transparent);
-    --comma-badge-brand-fg: #84b5ff;
-    --comma-badge-brand-border: color-mix(
-      in srgb,
-      var(--color-brand-300) 28%,
-      var(--color-border-primary)
-    );
-    --comma-badge-error-bg: color-mix(
-      in srgb,
-      var(--color-utility-error-700) 13%,
-      transparent
-    );
-    --comma-badge-warning-bg: color-mix(
-      in srgb,
-      var(--color-utility-warning-700) 13%,
-      transparent
-    );
-    --comma-badge-warning-border: color-mix(
-      in srgb,
-      var(--color-utility-warning-700) 28%,
-      var(--color-border-primary)
-    );
-    --comma-badge-success-bg: color-mix(
-      in srgb,
-      var(--color-utility-success-700) 13%,
-      transparent
-    );
-    --comma-badge-blue-bg: color-mix(
-      in srgb,
-      var(--color-utility-blue-700) 13%,
-      transparent
-    );
-    --comma-badge-indigo-bg: color-mix(
-      in srgb,
-      var(--color-utility-indigo-700) 13%,
-      transparent
-    );
-    --comma-badge-purple-bg: color-mix(
-      in srgb,
-      var(--color-utility-purple-700) 13%,
-      transparent
-    );
-    --comma-badge-pink-bg: color-mix(
-      in srgb,
-      var(--color-utility-pink-700) 13%,
-      transparent
-    );
-    --comma-badge-orange-bg: color-mix(
-      in srgb,
-      var(--color-utility-orange-700) 13%,
-      transparent
-    );
-  }
-
   /* Tactile button surfaces: a whisper-thin top specular rim plus subtle
      vertical luminance depth so buttons read as physical keycaps rather than
      flat fills, settling flush into the plane while pressed. */

@@ -50,11 +50,12 @@ defmodule SalixIM.GroupTriage do
 
   An AI colleague's Group (`operator` on the Group record; `SalixIM.Ports.CmftVoice`
   answers `:lead` on probation, `:operator` once confirmed, or `:router` on full
-  CMFT) participates only in chats proven `:internal_only` by
-  `SalixIM.OperatorAudience`. Before reading recent chat context, coordination
+  CMFT) wakes only for batches whose triggering human senders all prove
+  `:internal_only` under `SalixIM.OperatorAudience` (bot-only batches fail
+  closed as `:unknown`). Before reading recent chat context, coordination
   state, or calling the evaluator (and before handing off to a full-CMFT
-  `:router`), an `:external` chat settles `state: "applied", decision_kind:
-  "silence", reason_code: "external_chat"`, and an `:unknown` chat settles
+  `:router`), an `:external` sender settles `state: "applied", decision_kind:
+  "silence", reason_code: "external_chat"`, and an `:unknown` sender settles
   `reason_code: "audience_unknown"`, with zero evaluator calls and zero Router
   input. For cloud `:lead` and `:operator` Groups, group triage only listens:
   the evaluator answers `silence` or `wake` (`"mode" => "operator_wake"`), with
@@ -70,9 +71,9 @@ defmodule SalixIM.GroupTriage do
   unaddressed input (`assigned: false`: no Feishu or Lark receipt reaction or
   progress card) with the batch's messages and the facts read at the hand-off:
   probation (`:lead`) and the state of a still.fail session on the thread. The
-  Router decides whether to answer, and asks its lead first on probation under
-  its own instructions (`BridgeForTeams.Operators`); outbound IM writes are
-  additionally gated by `SalixIM.Provider`.
+  Router decides whether to answer under its own instructions
+  (`BridgeForTeams.Operators`), on probation and once confirmed; outbound IM
+  writes are additionally gated by `SalixIM.Provider`.
 
   A batch of a Group that speaks through group triage (`:triage`) reads the
   voice again before each write to the chat (`grant/2`), before an
@@ -84,8 +85,11 @@ defmodule SalixIM.GroupTriage do
   run the settled batch again.
 
   An adapter may keep a batch silent before evaluation, or tell the evaluator
-  of other work on the thread, only in a chat without outside members
-  (`coordination/3`: a still.fail session on a Slack thread).
+  of other work on the thread (`coordination/3`: a still.fail session on a
+  Slack thread): for ordinary `:triage`, only in a chat without outside
+  members; for an AI colleague (`:lead`/`:operator`), whenever all triggering
+  human senders in the batch prove `:internal_only` (internal evaluation and
+  Router-handoff input only, never posted directly to the chat).
 
   The evaluator is `SalixIM.Ports.GroupTriageEvaluator`
   (`:group_triage_evaluator`); the release binds the model call, which
@@ -257,9 +261,10 @@ defmodule SalixIM.GroupTriage do
   end
 
   # An AI colleague's Group (`:lead` on probation, `:operator` confirmed) has
-  # one brain: the Router, and works only in chats proven `:internal_only`.
-  # Audience is checked before reading context or calling the evaluator, and
-  # checked again before handing off to the Router.
+  # one brain: the Router, and wakes only when every triggering sender in the
+  # batch is proven `:internal_only`. Sender audience is checked before reading
+  # context or calling the evaluator, and checked again before handing off to
+  # the Router.
   defp process_operator_batch(adapter, batch, connect, opts) do
     with :ok <- require_operator_internal_before_eval(adapter, batch, connect, opts),
          {:ok, session} <- coordination(adapter, batch, connect, opts),
@@ -646,7 +651,7 @@ defmodule SalixIM.GroupTriage do
     facts =
       [
         current_voice == :lead &&
-          "Status from CFT at handoff: you are currently on probation (an earlier confirmed status does not authorize posting on your own; follow your probation rules).",
+          "Status from CFT at handoff: you are currently on probation (follow your probation rules).",
         if(is_map(session), do: session_fact(session))
       ]
       |> Enum.filter(&is_binary/1)

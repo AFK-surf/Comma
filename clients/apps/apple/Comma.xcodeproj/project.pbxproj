@@ -352,7 +352,6 @@
 		AD31B6F17EF7A879C0D5AC18 /* mini-app-icon.png in Resources */ = {isa = PBXBuildFile; fileRef = 130C80700E390C0B18E1F4B7 /* mini-app-icon.png */; };
 		AEA64C4C5DF98F82EF78942C /* WatchPairingEnvelope.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2CA3DAC51C9A793F80723160 /* WatchPairingEnvelope.swift */; };
 		AF37A532B3EFB09F91C9D9AB /* CommaLogoAnimationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 65C57D69719B6E1FC769C8B1 /* CommaLogoAnimationTests.swift */; };
-		AF4C1618771B1660A1546ACC /* chat-video.mp4 in Resources */ = {isa = PBXBuildFile; fileRef = EC247148E22BDE407332406D /* chat-video.mp4 */; };
 		B034F4F2E605D19ED1FDB088 /* MiniAppsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 458B8C87B87D3DBAA8D5BCBF /* MiniAppsView.swift */; };
 		B056762C2E25DF3779EA903E /* ChatTaskPresentationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3CFFB28ED324F6CB9A99D2AD /* ChatTaskPresentationTests.swift */; };
 		B14C7D2FCE1222C6AA75D362 /* TaskListFilterOptionsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 32D898719170142C479EC19A /* TaskListFilterOptionsTests.swift */; };
@@ -366,7 +365,7 @@
 		B7049482AEEE257AECA8A439 /* InboxModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = BE826204CF1AC8FC88625620 /* InboxModel.swift */; };
 		B7FA797FC9185791764C2919 /* ProfileView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 128E45F638A908B8B0F749CC /* ProfileView.swift */; };
 		B804319D94EC379B4422F4B9 /* HostSQL.swift in Sources */ = {isa = PBXBuildFile; fileRef = 56E68D3D2966973676710DFD /* HostSQL.swift */; };
-		B89EBE5EDCDD86E9FF9373B8 /* iphone-duo-black.usdz in Resources */ = {isa = PBXBuildFile; fileRef = 82FFA7AAD4EA2590DCA7A949 /* iphone-duo-black.usdz */; };
+		B8F12874408CBFBDBC2EA8E8 /* SyntheticChatVideo.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2578C30BD86596037F454FB0 /* SyntheticChatVideo.swift */; };
 		B9031CAEC66B0552DD3CCFA3 /* HomeHeader.swift in Sources */ = {isa = PBXBuildFile; fileRef = 20C051FE6182BBF244F4E9D2 /* HomeHeader.swift */; };
 		B95263FF68E7017A81C90F3C /* CommaCore in Frameworks */ = {isa = PBXBuildFile; productRef = 25B37A8C3BC93280764D479E /* CommaCore */; };
 		B95398B38AF2ED5773CF47E8 /* FakeCore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8F912309E0D76178227FF188 /* FakeCore.swift */; };
@@ -671,6 +670,7 @@
 		22C3995BF8777F111D92F7BB /* ChatMediaImageGroupState.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChatMediaImageGroupState.swift; sourceTree = "<group>"; };
 		236D9297CF658EF9BA9D8C41 /* Glass.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Glass.swift; sourceTree = "<group>"; };
 		24C7562C883020CE0682D527 /* MiniAppLinkTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MiniAppLinkTests.swift; sourceTree = "<group>"; };
+		2578C30BD86596037F454FB0 /* SyntheticChatVideo.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SyntheticChatVideo.swift; sourceTree = "<group>"; };
 		258E3BFB457D73C2767C06CA /* BackendEnvironmentTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BackendEnvironmentTests.swift; sourceTree = "<group>"; };
 		263A5176F02BD8525515BE7E /* TaskDockViewController+Interaction.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "TaskDockViewController+Interaction.swift"; sourceTree = "<group>"; };
 		2734770383694A3B86D8974D /* PhoneUpcomingMeetingsModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhoneUpcomingMeetingsModel.swift; sourceTree = "<group>"; };
@@ -844,7 +844,6 @@
 		8203CAD443D8584D9BFAD67C /* CommaDeviceRowTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CommaDeviceRowTests.swift; sourceTree = "<group>"; };
 		8204B0A80109713C2B3CD8BE /* CentralIcon.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CentralIcon.swift; sourceTree = "<group>"; };
 		827366D881D805BF97D4214D /* CommaStore+Workspace.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "CommaStore+Workspace.swift"; sourceTree = "<group>"; };
-		82FFA7AAD4EA2590DCA7A949 /* iphone-duo-black.usdz */ = {isa = PBXFileReference; lastKnownFileType = file.usdz; path = "iphone-duo-black.usdz"; sourceTree = "<group>"; };
 		84EF91A84ECB040AE2432941 /* PhoneCodingModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhoneCodingModel.swift; sourceTree = "<group>"; };
 		85770157C34B3277354F7B11 /* TriggerMenuSourcesTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TriggerMenuSourcesTests.swift; sourceTree = "<group>"; };
 		85800215622B94A234ECB5D4 /* PhoneDesktopFeatureScreenshotTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhoneDesktopFeatureScreenshotTests.swift; sourceTree = "<group>"; };
@@ -1019,7 +1018,6 @@
 		E8F7EF7B634F9D045149963A /* MiniAppsModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MiniAppsModel.swift; sourceTree = "<group>"; };
 		EA7A232E314E4A6F47E08A24 /* AgentRequestTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AgentRequestTests.swift; sourceTree = "<group>"; };
 		EAA4CC8E8B47F0ED326460E5 /* CallActivityIntentTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CallActivityIntentTests.swift; sourceTree = "<group>"; };
-		EC247148E22BDE407332406D /* chat-video.mp4 */ = {isa = PBXFileReference; path = "chat-video.mp4"; sourceTree = "<group>"; };
 		ED0180617BBF2B3417B81CA4 /* AttachmentCard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AttachmentCard.swift; sourceTree = "<group>"; };
 		ED39A73A1FA88EC0B043378B /* HomeTaskPager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HomeTaskPager.swift; sourceTree = "<group>"; };
 		EF417787CBC6E7614C5B1ED7 /* CommaPerfMetrics.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = CommaPerfMetrics.h; sourceTree = "<group>"; };
@@ -1798,7 +1796,6 @@
 		B0944941B3F3D18CF6B5F594 /* Devices */ = {
 			isa = PBXGroup;
 			children = (
-				82FFA7AAD4EA2590DCA7A949 /* iphone-duo-black.usdz */,
 				35E7EFA0FEC9256D9504E827 /* iphone-duo.rig.json */,
 				18D7CE89A0A243DB60CA7E3F /* iphone-duo.usdz */,
 			);
@@ -2025,9 +2022,9 @@
 		D98C6A9586CBA02467ECCDAF /* Fixtures */ = {
 			isa = PBXGroup;
 			children = (
-				EC247148E22BDE407332406D /* chat-video.mp4 */,
 				679E96B2D58CEDAB00474F6F /* mini-app-cover.png */,
 				130C80700E390C0B18E1F4B7 /* mini-app-icon.png */,
+				2578C30BD86596037F454FB0 /* SyntheticChatVideo.swift */,
 			);
 			path = Fixtures;
 			sourceTree = "<group>";
@@ -2503,7 +2500,6 @@
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
-				AF4C1618771B1660A1546ACC /* chat-video.mp4 in Resources */,
 				53F0FFF4F12D4104831A7BDA /* mini-app-cover.png in Resources */,
 				AD31B6F17EF7A879C0D5AC18 /* mini-app-icon.png in Resources */,
 			);
@@ -2546,7 +2542,6 @@
 				74D79CF4991AD6C0E43E539E /* Assets.xcassets in Resources */,
 				28DBB72FED1641A57E4523ED /* Localizable.xcstrings in Resources */,
 				194FDEA7C957633852F7382A /* PrivacyInfo.xcprivacy in Resources */,
-				B89EBE5EDCDD86E9FF9373B8 /* iphone-duo-black.usdz in Resources */,
 				657CABE0F64B60DFB7C7DD12 /* iphone-duo.rig.json in Resources */,
 				2A3401068FA1C2854E2D1AD0 /* iphone-duo.usdz in Resources */,
 				0C1A23009D40C72ACAE64445 /* ringback.wav in Resources */,
@@ -3055,6 +3050,7 @@
 				70568C95E8D9574724ACC8B6 /* ShareExtensionTests.swift in Sources */,
 				BADBEC475E35ECC12AE8A07D /* ShareScreenshotTests.swift in Sources */,
 				921328692F82FE7B396AF2C7 /* SourceRevealTests.swift in Sources */,
+				B8F12874408CBFBDBC2EA8E8 /* SyntheticChatVideo.swift in Sources */,
 				5831AC57828034CE6360966A /* TaskAlertsScreenshotFixtures.swift in Sources */,
 				B14C7D2FCE1222C6AA75D362 /* TaskListFilterOptionsTests.swift in Sources */,
 				7970455BDF4BB42FD9B36E29 /* TaskListFilterTests.swift in Sources */,

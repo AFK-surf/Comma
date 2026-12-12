@@ -310,13 +310,14 @@ defmodule BridgeForTeamsWeb.DashboardSwarmTasks do
   # The swarm's default Task model first (key "": the Task names no model),
   # then the platform model and the org's offered models.
   defp salix_models(org, project) do
-    offered = offered(org)
+    served = Models.servable(org)
+    offered = Models.offered(org, Models.catalog(), served, &paid_label/1)
 
     default_label =
       case Projects.default_task_model(project) do
         {:ok, nil} -> platform_label()
         {:ok, @platform_task_model} -> platform_label()
-        {:ok, choice} -> Models.option(choice, offered)["label"]
+        {:ok, choice} -> Models.option(choice, offered, served)["label"]
         {:error, _reason} -> nil
       end
 
@@ -338,7 +339,7 @@ defmodule BridgeForTeamsWeb.DashboardSwarmTasks do
     }
 
     [default, platform] ++
-      Enum.map(offered, &%{"key" => &1["key"], "choice" => &1["choice"], "label" => &1["label"]})
+      Enum.map(offered, &Map.take(&1, ~w(key choice label vendor)))
   end
 
   defp platform_label do
@@ -348,12 +349,8 @@ defmodule BridgeForTeamsWeb.DashboardSwarmTasks do
     end
   end
 
-  defp offered(org) do
-    case Models.allowed(org, Models.catalog()) do
-      {:ok, options} -> options
-      {:error, _reason} -> []
-    end
-  end
+  defp paid_label(option),
+    do: gettext("%{model} (pay-per-use)", model: option["label"])
 
   @doc """
   One page of the swarm's schedules and Background Loops in one list (agent

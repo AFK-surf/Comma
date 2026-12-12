@@ -144,3 +144,14 @@ test "legacy settings: staged for the core as what was taken, or as nothing for 
   }
   debug_assert(legacy_settings_staged(legacy_settings("[]")) == "{\"valid\":false,\"prefs\":[],\"locale\":null}", "nothing")
 }
+
+test "legacy settings: draft folders are optional strings" {
+  match json::parse("{\"authorizedDocRoots\":[\"/Users/lin/Notes\"]}") {
+    Ok(v) => debug_assert(ls_proactivity(Some(v)), "accept selected folders")
+    Err(_) => debug_assert(false, "folder fixture")
+  }
+  match json::parse("{\"authorizedDocRoots\":[true]}") {
+    Ok(v) => debug_assert(!ls_proactivity(Some(v)), "reject non-string folders")
+    Err(_) => debug_assert(false, "invalid folder fixture")
+  }
+}

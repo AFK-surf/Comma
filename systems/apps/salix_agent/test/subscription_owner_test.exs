@@ -672,10 +672,19 @@ defmodule SalixAgent.SubscriptionOwnerTest do
               "data" => [
                 %{
                   "id" => "gpt-6.2-sol",
+                  "name" => "  GPT-6.2 Sol  ",
+                  "release_date" => "2024-02-29",
+                  "context_tokens" => 1_050_000,
+                  "max_tokens" => 128_000,
                   "supports_images" => true,
                   "reasoning_efforts" => ["high"]
                 },
-                %{"id" => "gpt-6.1-sol"}
+                %{
+                  "id" => "gpt-6.1-sol",
+                  "name" => String.duplicate("x", 121),
+                  "max_tokens" => 0,
+                  "release_date" => "2026-02-30"
+                }
               ],
               "truncated" => false
             }
@@ -701,12 +710,28 @@ defmodule SalixAgent.SubscriptionOwnerTest do
     assert AccountPool.models_due?(a)
     assert {:ok, saved} = AccountPool.refresh_models(tenant, a["id"])
     assert saved["models"] == ["gpt-6.2-sol", "gpt-6.1-sol"]
-    assert saved["model_info"] == %{"gpt-6.2-sol" => %{"images" => true, "efforts" => ["high"]}}
+
+    assert saved["model_info"] == %{
+             "gpt-6.2-sol" => %{
+               "name" => "GPT-6.2 Sol",
+               "release_date" => "2024-02-29",
+               "context_tokens" => 1_050_000,
+               "max_tokens" => 128_000,
+               "images" => true,
+               "efforts" => ["high"]
+             }
+           }
+
     refute AccountPool.models_due?(saved)
     assert :ok = AccountPool.refresh_due_models(tenant, a["id"])
 
     # Public projection hides internal discovery metadata.
     public = Store.public(saved)
+
+    assert public["model_info"] ==
+             put_in(saved["model_info"], ["gpt-6.2-sol", "listed"], false)
+
+    refute Map.has_key?(public, "credentials")
     refute Map.has_key?(public, "models_checked_at")
     refute Map.has_key?(public, "models_revision")
 

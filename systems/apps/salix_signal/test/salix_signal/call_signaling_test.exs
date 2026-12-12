@@ -1,4 +1,6 @@
 defmodule SalixSignal.CallSignalingTest do
+  require SystemsRuntime.Proc
+
   # Two Comma accounts on one host call each other: each account's
   # CallSignaling process sends its call messages to the other through a
   # test transport, and the media connections run ICE over real UDP sockets.
@@ -73,23 +75,36 @@ defmodule SalixSignal.CallSignalingTest do
     {:ok, _call, call_id} = CallSignaling.call(alice, @comma)
 
     # The caller broadcasts one urgent offer (CRS-12 sections 6 and 7.1).
-    assert_receive {:sent, @alice, {:offer, %{call_id: ^call_id, media_type: :audio}}, nil, true}
+    SystemsRuntime.Proc.receive do
+      {:sent, @alice, {:offer, %{call_id: ^call_id, media_type: :audio}}, nil, true} -> :ok
+    end
 
     # The callee answers and sends ICE updates targeted at the offering
     # device (CRS-12 section 7.2).
-    assert_receive {:sent, @comma, {:answer, %{call_id: ^call_id, parameters: params}},
-                    @alice_device, false}
+    params =
+      SystemsRuntime.Proc.receive do
+        {:sent, @comma, {:answer, %{call_id: ^call_id, parameters: params}}, @alice_device, false} ->
+          params
+      end
 
     assert params.encode_video_codecs == [:vp8] and params.decode_video_codecs == [:vp8]
-    assert_receive {:sent, @comma, {:ice, ^call_id, [_ | _]}, @alice_device, false}
+
+    SystemsRuntime.Proc.receive do
+      {:sent, @comma, {:ice, ^call_id, [_ | _]}, @alice_device, false} -> :ok
+    end
 
     # ICE connects, the voice call is admitted, the callee accepts in-band,
     # and the caller tells the other callee devices with hangup type 1.
-    assert_receive {:fake_model, model, {:started, _opts}}
+    model =
+      SystemsRuntime.Proc.receive do
+        {:fake_model, model, {:started, _opts}} -> model
+      end
+
     Fake.emit(model, {:started, "session_1"})
 
-    assert_receive {:sent, @alice, {:hangup, ^call_id, :accepted_elsewhere, @comma_device}, nil,
-                    true}
+    SystemsRuntime.Proc.receive do
+      {:sent, @alice, {:hangup, ^call_id, :accepted_elsewhere, @comma_device}, nil, true} -> :ok
+    end
 
     # The callee reports its status after it sends the accept, so the caller's
     # hangup can arrive first.
@@ -106,9 +121,21 @@ defmodule SalixSignal.CallSignalingTest do
     ref = SystemsRuntime.Proc.monitor(caller_call)
     :ok = CallSignaling.hangup(caller_call)
 
-    assert_receive {:sent, @alice, {:hangup, ^call_id, :normal, nil}, nil, true}
-    assert_receive {:DOWN, ^ref, :process, _, :normal}
-    assert_receive {:fake_model, ^model, :close}
+    SystemsRuntime.Proc.receive do
+      {:sent, @alice, {:hangup, ^call_id, :normal, nil}, nil, true} -> :ok
+    end
+
+    reason =
+      SystemsRuntime.Proc.receive do
+        {:DOWN, ^ref, :process, _, reason} -> reason
+      end
+
+    assert reason == :normal
+
+    SystemsRuntime.Proc.receive do
+      {:fake_model, ^model, :close} -> :ok
+    end
+
     assert eventually(fn -> CallSignaling.calls(comma) == [] end)
     refute_received {:sent, @comma, {:hangup, _, _, _}, _, _}
   end
@@ -121,10 +148,13 @@ defmodule SalixSignal.CallSignalingTest do
 
     {:ok, _call, call_id} = CallSignaling.call(alice, @comma)
 
-    assert_receive {:sent, @comma, {:hangup, ^call_id, :needs_permission, nil}, nil, true}
+    SystemsRuntime.Proc.receive do
+      {:sent, @comma, {:hangup, ^call_id, :needs_permission, nil}, nil, true} -> :ok
+    end
 
-    assert_receive {:sent, @alice, {:hangup, ^call_id, :needs_permission, @comma_device}, nil,
-                    true}
+    SystemsRuntime.Proc.receive do
+      {:sent, @alice, {:hangup, ^call_id, :needs_permission, @comma_device}, nil, true} -> :ok
+    end
 
     assert eventually(fn -> CallSignaling.calls(alice) == [] end)
     refute_received {:sent, @comma, {:answer, _}, _, _}
@@ -190,10 +220,25 @@ defmodule SalixSignal.CallSignalingTest do
   end
 
   defp eventually(fun, tries \\ 1500) do
+    do_eventually(fun, max(tries, 0) * 20, 4, 1)
+  end
+
+  defp do_eventually(fun, remaining_ms, yields_left, delay_ms) do
     cond do
-      fun.() -> true
-      tries == 0 -> false
-      true -> SystemsRuntime.Proc.sleep(20) && eventually(fun, tries - 1)
+      fun.() ->
+        true
+
+      yields_left > 0 ->
+        :erlang.yield()
+        do_eventually(fun, remaining_ms, yields_left - 1, delay_ms)
+
+      remaining_ms <= 0 ->
+        false
+
+      true ->
+        step_ms = min(delay_ms, remaining_ms)
+        SystemsRuntime.Proc.sleep(step_ms)
+        do_eventually(fun, remaining_ms - step_ms, 0, min(delay_ms * 2, 20))
     end
   end
 

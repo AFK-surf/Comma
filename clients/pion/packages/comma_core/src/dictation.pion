@@ -21,7 +21,7 @@ pub let DICTATION_TIMEOUT_MS : Int64 = 10000L
 ///|
 /// Where a dictation's transcription is: on its way, its words, or why there are none (`too_large`, `busy`, `timeout`,
 /// `unavailable`, `unexpected`, `interrupted`, `server`, `signed_out`; the server's reason after a `:` where it gave one).
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum DictationTranscript {
   Transcribing
   Transcribed(String)

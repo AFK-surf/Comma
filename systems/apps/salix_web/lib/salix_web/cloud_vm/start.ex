@@ -17,7 +17,7 @@ defmodule SalixWeb.CloudVM.Start do
   `failed`, or another status the provider gives.
   """
 
-  alias SalixWeb.ComputeProviders.Cloudflare
+  alias SalixWeb.GroupStationLifecycle
 
   @step_ms 1_000
 
@@ -91,7 +91,7 @@ defmodule SalixWeb.CloudVM.Start do
 
   defp state(run) do
     status =
-      case Cloudflare.get_record(run.group) do
+      case GroupStationLifecycle.get_record(run.group) do
         {:ok, %{"status" => status}} when is_binary(status) -> status
         {:error, :not_found} -> "none"
         _other -> "unknown"
@@ -117,14 +117,14 @@ defmodule SalixWeb.CloudVM.Start do
   # What the VM needs next: created (once), or woken. A VM on its way is left
   # to come up.
   defp ask(%{created?: false} = run, state) when state in ~w(none failed) do
-    case Cloudflare.ensure_provisioning(run.agent) do
+    case GroupStationLifecycle.ensure_provisioning(run.agent) do
       {:ok, _record} -> {:ok, %{run | created?: true}}
       {:error, reason} -> {:error, reason}
     end
   end
 
   defp ask(run, state) when state in ~w(archived ready) do
-    case Cloudflare.wake_if_archived(run.group) do
+    case GroupStationLifecycle.wake_if_archived(run.group) do
       {:error, %{"error_class" => _} = error} -> {:error, error}
       _waking_or_ready -> {:ok, run}
     end

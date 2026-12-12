@@ -1,4 +1,6 @@
 defmodule CommaLog.FormatterTest do
+  require SystemsRuntime.Proc
+
   use SystemsClock.Case, async: true
   require OpenTelemetry.Tracer, as: Tracer
 
@@ -160,7 +162,10 @@ defmodule CommaLog.FormatterTest do
 
         ref = SystemsRuntime.Proc.monitor(pid)
         GenServer.cast(pid, :load)
-        assert_receive {:DOWN, ^ref, :process, ^pid, _}
+
+        SystemsRuntime.Proc.receive do
+          {:DOWN, ^ref, :process, ^pid, _} -> :ok
+        end
       end)
 
     crash =
@@ -203,7 +208,10 @@ defmodule CommaLog.FormatterTest do
 
           ref = SystemsRuntime.Proc.monitor(pid)
           GenServer.cast(pid, unquote(operation))
-          assert_receive {:DOWN, ^ref, :process, ^pid, _}
+
+          SystemsRuntime.Proc.receive do
+            {:DOWN, ^ref, :process, ^pid, _} -> :ok
+          end
         end)
 
       crash =

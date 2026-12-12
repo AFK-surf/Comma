@@ -208,15 +208,15 @@ defmodule SalixWeb.CloudVMCutoverTest do
     assert length(messages(cloud, active)) == 2
   end
 
-  test "where the deployment does not retire the Cloud VM, the release's page does nothing and records nothing" do
+  test "after_rollout_page runs the cutover by default and records the marker even without cloud_vm_retired env" do
     SalixStore.Repo.query!("DELETE FROM salix_cutover_markers WHERE name = 'cloud_vm_cutover_v1'")
 
-    # Sandboxes set up alone do not retire it.
     SystemsRuntime.put_env(:salix_agent, :sandboxes_mod, SandboxesOn)
+    SystemsRuntime.delete_env(:salix_agent, :cloud_vm_retired)
 
-    assert {:ok, %{processed: 0, done: true}} = CloudVMCutover.after_rollout_page()
+    assert {:ok, %{done: false}} = CloudVMCutover.after_rollout_page()
 
-    assert %{rows: []} =
+    assert %{rows: [[1]]} =
              SalixStore.Repo.query!(
                "SELECT 1 FROM salix_cutover_markers WHERE name = 'cloud_vm_cutover_v1'"
              )

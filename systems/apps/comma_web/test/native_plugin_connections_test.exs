@@ -568,18 +568,7 @@ defmodule CommaWeb.NativePluginConnectionsTest do
     SystemsRuntime.put_env(:salix_web, :composio_settings_mod, LegacyComposio)
     SystemsRuntime.put_env(:salix_web, :composio_client_mod, LegacyComposio)
 
-    bandit =
-      start_supervised!(
-        {Bandit,
-         plug: Provider,
-         port: 0,
-         ip: {127, 0, 0, 1},
-         startup_log: false,
-         thousand_island_options: [num_acceptors: 2]}
-      )
-
-    {:ok, {_, port}} = ThousandIsland.listener_info(bandit)
-    base = "http://127.0.0.1:#{port}"
+    base = SalixIM.TestSupport.BanditServer.serve_plug!(Provider)
     SystemsRuntime.put_env(:salix_web, :public_base_url, base)
     SystemsRuntime.put_env(:salix_web, :local_oauth_mock, true)
 
@@ -2716,15 +2705,25 @@ defmodule CommaWeb.NativePluginConnectionsTest do
     binding
   end
 
-  defp eventually(predicate, remaining \\ 3000)
-  defp eventually(predicate, 0), do: predicate.()
+  defp eventually(predicate, remaining \\ 3000),
+    do: do_eventually(predicate, max(remaining, 0) * 10, 4, 1)
 
-  defp eventually(predicate, remaining) do
-    if predicate.() do
-      true
-    else
-      SystemsRuntime.Proc.sleep(10)
-      eventually(predicate, remaining - 1)
+  defp do_eventually(predicate, remaining_ms, yields_left, sleep_ms) do
+    cond do
+      predicate.() ->
+        true
+
+      yields_left > 0 ->
+        :erlang.yield()
+        do_eventually(predicate, remaining_ms, yields_left - 1, sleep_ms)
+
+      remaining_ms > 0 ->
+        step = min(sleep_ms, remaining_ms)
+        SystemsRuntime.Proc.sleep(step)
+        do_eventually(predicate, remaining_ms - step, 0, min(sleep_ms * 2, 10))
+
+      true ->
+        false
     end
   end
 end

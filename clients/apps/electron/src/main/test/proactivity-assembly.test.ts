@@ -75,6 +75,7 @@ import {
   type ElectronMainRuntimeDeps,
 } from "../modules/electron-main.module";
 import { ManualMainClock } from "../test-clock";
+import * as docContext from "../proactivity/companion-context";
 import { IDLE_PAUSE_MS } from "../proactivity/anchor-trigger";
 import type { FileCardHostProcess } from "../proactivity/file-card-host-bridge";
 import type { SensorLink } from "../proactivity/sensor-bridge";
@@ -483,6 +484,7 @@ async function assembled({ reportMac = true }: { reportMac?: boolean } = {}) {
     proactivity: {
       prepareHelperApp: async () => "/Applications/Comma Computer Use.app",
       cardHostPath: "/x/ProactiveFileCardHost",
+      pickDocFolder: async () => "/",
       createThumbnail: async () => ({
         isEmpty: () => true,
         toPNG: () => Buffer.alloc(0),
@@ -742,6 +744,47 @@ async function confirmedRun(
 }
 
 describe("lanes T and R, assembled", () => {
+  it("saves a confirmed native selection and prevents re-adding it after removal", async () => {
+    const t = await assembled();
+    const path = "/Users/lin/Notes";
+    const selection = vi
+      .spyOn(docContext, "authorizedDocFolder")
+      .mockResolvedValueOnce(path);
+    const saveFolders = (authorizedDocRoots: string[]) =>
+      t.invoke("comma:app-preferences:update", t.main, {
+        clientSettings: { proactivity: { authorizedDocRoots } },
+      });
+    try {
+      expect(
+        await t.invoke("comma:proactivity:pick-authorized-doc-folder", t.main, {})
+      ).toEqual({ path });
+      await expect(saveFolders([path])).resolves.toMatchObject({
+        clientSettings: { proactivity: { authorizedDocRoots: [path] } },
+      });
+      await saveFolders([]);
+      await expect(saveFolders([path])).rejects.toThrow();
+    } finally {
+      selection.mockRestore();
+      await t.app.close();
+    }
+  });
+
+  it("refuses the disk root through the native picker and a direct preference patch", async () => {
+    const t = await assembled();
+    try {
+      expect(
+        await t.invoke("comma:proactivity:pick-authorized-doc-folder", t.main, {})
+      ).toBeNull();
+      await expect(
+        t.invoke("comma:app-preferences:update", t.main, {
+          clientSettings: { proactivity: { authorizedDocRoots: ["/"] } },
+        })
+      ).rejects.toThrow();
+    } finally {
+      await t.app.close();
+    }
+  });
+
   it("T: a GitHub issue left in Safari proposes a Task; Create Task makes it in the sandbox, and Open opens it", async () => {
     const t = await assembled({ reportMac: false });
     try {

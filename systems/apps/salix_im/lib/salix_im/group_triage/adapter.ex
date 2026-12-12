@@ -73,7 +73,11 @@ defmodule SalixIM.GroupTriage.Adapter do
   Other work that already answers the batch's thread, read before
   evaluation: `{:silence, reason}` keeps the batch silent with no
   evaluation; `{:ok, state}` gives the evaluator that work's state (`nil`
-  for none), only for a chat without outside members.
+  for none) — for ordinary `:triage`, only in a chat without outside
+  members; for an AI colleague (`:lead`/`:operator`), whenever all
+  triggering human senders in the batch prove `:internal_only` (internal
+  evaluation and Router-handoff input only, never posted directly to the
+  chat).
   """
   @callback coordination(batch(), connect(), keyword()) ::
               {:silence, String.t()} | {:ok, map() | nil}

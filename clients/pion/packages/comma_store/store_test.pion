@@ -1,10 +1,36 @@
-extern "C" fn remove(path : Ptr) -> Int
+extern "C" fn comma_store_test_pid() -> Int64
+extern "C" fn comma_store_test_mkdir_exclusive(path : Ptr) -> Int
+extern "C" fn comma_store_test_unlink(path : Ptr) -> Int
+extern "C" fn comma_store_test_rmdir(path : Ptr) -> Int
 
 fn cleanup_sqlite(path : String) -> Unit {
   for p in [path, path + "-wal", path + "-shm"] {
-    let _ = remove(p.as_cstr())
+    let _ = comma_store_test_unlink(p.as_cstr())
     let _ = p.length()
   }
+}
+
+fn scratch_dir(prefix : String) -> String {
+  let base = temp_dir()
+  let pid = comma_store_test_pid().to_string()
+  for i in 0..<10000 {
+    let dir = base + "/" + prefix + "_" + pid + "_" + i.to_string()
+    let rc = comma_store_test_mkdir_exclusive(dir.as_cstr())
+    let _ = dir.length()
+    if rc == 0 {
+      return dir
+    }
+    if rc != 1 {
+      abort("cannot create scratch dir: " + dir)
+    }
+  }
+  abort("exhausted scratch dir slots for: " + prefix)
+}
+
+fn remove_scratch_dir(path : String) -> Bool {
+  let rc = comma_store_test_rmdir(path.as_cstr())
+  let _ = path.length()
+  rc == 0
 }
 
 fn exercise(s : dyn KvStore) -> Unit {
@@ -29,7 +55,8 @@ test "store: memory store applies the core's writes in order" {
 }
 
 test "store: SQLite store applies the same writes and survives reopening" {
-  let path = temp_dir() + "/comma_store_test_" + clock_monotonic_us().to_string() + ".sqlite"
+  let dir = scratch_dir("comma_store_test")
+  let path = dir + "/store.sqlite"
   match SqliteStore::open(path) {
     Ok(s) => {
       exercise(s)
@@ -49,6 +76,7 @@ test "store: SQLite store applies the same writes and survives reopening" {
     }
     Err(e) => debug_assert(false, e)
   }
+  let _ = remove_scratch_dir(dir)
 }
 
 struct FailingStore {
@@ -139,7 +167,8 @@ test "store: batch commits atomically and PutIfExists never resurrects absent ke
     debug_assert(s.get("seq_k") == Some("second"), "hot read sees second")
   }
   check_batch(MemoryStore::new())
-  let path = temp_dir() + "/comma_store_batch_" + clock_monotonic_us().to_string() + ".sqlite"
+  let dir = scratch_dir("comma_store_batch")
+  let path = dir + "/batch.sqlite"
   match SqliteStore::open(path) {
     Ok(s) => {
       check_batch(s)
@@ -158,6 +187,7 @@ test "store: batch commits atomically and PutIfExists never resurrects absent ke
     }
     Err(e) => debug_assert(false, e)
   }
+  let _ = remove_scratch_dir(dir)
 }
 
 test "store: empty values, large values, LIKE wildcards and UTF-8 prefixes in SQLite and Memory" {
@@ -196,7 +226,8 @@ test "store: empty values, large values, LIKE wildcards and UTF-8 prefixes in SQ
     debug_assert(all_of(s).length() == 0, "all entries cleared")
   }
   check_edges(MemoryStore::new())
-  let path = temp_dir() + "/comma_store_edges_" + clock_monotonic_us().to_string() + ".sqlite"
+  let dir = scratch_dir("comma_store_edges")
+  let path = dir + "/edges.sqlite"
   match SqliteStore::open(path) {
     Ok(s) => {
       check_edges(s)
@@ -205,12 +236,13 @@ test "store: empty values, large values, LIKE wildcards and UTF-8 prefixes in SQ
     }
     Err(e) => debug_assert(false, e)
   }
+  let _ = remove_scratch_dir(dir)
 }
 
 test "store: SQLite slot reuse bumps generation so stale handle never touches new DB" {
-  let ts = clock_monotonic_us().to_string()
-  let p1 = temp_dir() + "/comma_store_gen1_" + ts + ".sqlite"
-  let p2 = temp_dir() + "/comma_store_gen2_" + ts + ".sqlite"
+  let dir = scratch_dir("comma_store_gen")
+  let p1 = dir + "/gen1.sqlite"
+  let p2 = dir + "/gen2.sqlite"
   match SqliteStore::open(p1) {
     Ok(s1) => {
       debug_assert(s1.put("k", "v1").is_ok(), "put s1")
@@ -235,6 +267,7 @@ test "store: SQLite slot reuse bumps generation so stale handle never touches ne
     }
     Err(e) => debug_assert(false, e)
   }
+  let _ = remove_scratch_dir(dir)
 }
 
 test "store: decode_dump_entries rejects 32-bit Int overflow lengths (0x7FFFFFFC) without panic" {
@@ -267,25 +300,33 @@ test "store: decode_dump_entries rejects 32-bit Int overflow lengths (0x7FFFFFFC
 }
 
 test "store: SQLite refuses unwritable path cleanly" {
-  let bad_path = temp_dir() + "/nonexistent_dir_w12a_" + clock_monotonic_us().to_string() + "/sub/cache.sqlite"
+  let dir = scratch_dir("comma_store_unwritable")
+  let bad_path = dir + "/sub/cache.sqlite"
   debug_assert(SqliteStore::open(bad_path).is_err(), "unwritable path returns Err")
+  let _ = remove_scratch_dir(dir)
 }
 
 // Old: a cache whose file did not open was replaced by a plain memory store, whose cold read and writes all answered
 // Ok, so an empty memory was taken for the cache and its writes for kept ones. New: it says neither.
 test "store: a cache that does not open says its read is not whole and keeps nothing, launch after launch" {
-  let bad = temp_dir() + "/comma_store_unkept_" + clock_monotonic_us().to_string() + "/missing/cache.sqlite"
+  let dir = scratch_dir("comma_store_unkept")
+  let bad = dir + "/missing/cache.sqlite"
   for _i in 0..<2 {
     let s = open_cache(bad)
     debug_assert(s.entries().is_err(), "its cold read is not the cache's whole")
     debug_assert(s.batch([StoreWrite::Put("review", "1")]).is_err(), "a batch is not kept on the device")
     debug_assert(s.put("review", "2").is_err() && s.get("review") == Some("2"), "kept in memory for this run only")
   }
-  let good = temp_dir() + "/comma_store_kept_" + clock_monotonic_us().to_string() + ".sqlite"
+  let good = dir + "/kept.sqlite"
   let first = open_cache(good)
+  debug_assert(first.get("review").is_none(), "starts empty")
   debug_assert(first.entries() is Ok(_) && first.batch([StoreWrite::Put("review", "1")]) is Ok(_), "a cache that opens keeps the batch")
   let second = open_cache(good)
   debug_assert(all_of(second).contains(("review", "1")), "and has it at the next launch")
+  // Best-effort cleanup: on POSIX this removes the file and scratch dir immediately; on Windows open_cache's dyn
+  // KvStore handles close at process exit, and dir's exclusive allocation prevents collisions with other runs.
+  cleanup_sqlite(good)
+  let _ = remove_scratch_dir(dir)
 }
 
 fn all_of(s : dyn KvStore) -> Array[(String, String)] {
@@ -299,7 +340,8 @@ fn all_of(s : dyn KvStore) -> Array[(String, String)] {
 // or temporary (empty name) database was answered kept though it was gone on reopening. New: as SQLite says of the
 // database it opened; a file is on the device, the others are not.
 test "store: a SQLite store says it is on the device only for a file, as reopening shows" {
-  let file = temp_dir() + "/comma_store_on_device_" + clock_monotonic_us().to_string() + ".sqlite"
+  let dir = scratch_dir("comma_store_on_device")
+  let file = dir + "/on_device.sqlite"
   for path in [file, ":memory:", ""] {
     match SqliteStore::open(path) {
       Ok(s) => {
@@ -319,4 +361,6 @@ test "store: a SQLite store says it is on the device only for a file, as reopeni
       Err(e) => debug_assert(false, "'" + path + "' opens: " + e)
     }
   }
+  cleanup_sqlite(file)
+  let _ = remove_scratch_dir(dir)
 }

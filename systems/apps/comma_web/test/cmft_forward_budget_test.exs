@@ -82,16 +82,18 @@ defmodule CommaWeb.CmftForwardBudgetTest do
 
   defp frame(id), do: %{"id" => id, "thread_key" => nil, "metadata" => %{}}
 
-  defp forward(id),
+  defp forward(id, opts \\ []),
     do:
-      ChannelBridge.forward(@project, @identity, frame(id),
-        dispatch_budget_ms: 3_500,
-        online_station_ids: []
+      ChannelBridge.forward(
+        @project,
+        @identity,
+        frame(id),
+        Keyword.merge([dispatch_budget_ms: 3_500, online_station_ids: []], opts)
       )
 
   defp queued do
     Comma.Repo.all(from(j in Oban.Job, where: j.worker == "CommaWeb.CmftDispatchWorker"))
-    |> Enum.map(& &1.args["dedupe_id"])
+    |> Enum.map(&{&1.args["dedupe_id"], &1.args["first_error"]})
   end
 
   # A station that takes the frame at once and never acks.
@@ -115,14 +117,14 @@ defmodule CommaWeb.CmftForwardBudgetTest do
   end
 
   test "a forward that outlasts its budget queues the frame once, the target lookups included" do
-    # The device lookup takes 2.6 s in the target list and again in the
-    # dispatch; the workspace would answer after 2.5 s more.
-    Workspace.set(2_600, 2_500)
+    # Target lookup takes 110 ms and workspace dispatch would take 100 ms more;
+    # together they exceed the 150 ms budget (the eligible target reuses its run_id).
+    Workspace.set(110, 100)
     started = now()
 
-    assert {:ok, %{"queued" => true}} = forward("frame-budget")
-    assert now() - started < 4_000
-    assert queued() == ["frame-budget"]
+    assert {:ok, %{"queued" => true}} = forward("frame-budget", dispatch_budget_ms: 150)
+    assert now() - started < 1_000
+    assert queued() == [{"frame-budget", "timeout"}]
   end
 
   test "an exit inside the forward queues the frame once and leaves the caller running" do
@@ -130,12 +132,12 @@ defmodule CommaWeb.CmftForwardBudgetTest do
     SystemsRuntime.put_env(:comma_web, :cmft_connector, GoneConnector)
 
     assert {:ok, %{"queued" => true}} = forward("frame-gone")
-    assert queued() == ["frame-gone"]
+    assert queued() == [{"frame-gone", "station_disconnected"}]
     assert Process.alive?(self())
   end
 
   test "a healthy workspace after a station that never acks takes the frame" do
-    Workspace.set(0, 200)
+    Workspace.set(0, 20)
 
     assert {:ok, %{"ok" => true}} =
              ChannelBridge.dispatch_first(
@@ -143,7 +145,7 @@ defmodule CommaWeb.CmftForwardBudgetTest do
                @project,
                @identity,
                frame("frame-next"),
-               []
+               ack_timeout_ms: 80
              )
 
     assert queued() == []

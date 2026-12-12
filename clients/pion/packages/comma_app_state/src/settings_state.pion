@@ -10,7 +10,7 @@ import "signals"
 
 ///|
 /// One open session of the account (Settings › Privacy › Signed-in devices).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct DeviceSession {
   id : String
   label : String
@@ -22,7 +22,7 @@ pub struct DeviceSession {
 ///|
 /// A plan Usage & billing offers (`billingPlanSchema`): a subscription's or a one-time credit pack's (`mode` payment),
 /// its price in the currency's minor unit, the credits it grants and its period ("" none).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct BillingPlanRow {
   key : String
   name : String
@@ -42,7 +42,7 @@ pub struct BillingPlanRow {
 /// ms); the balance (`credits`), the credits for sandboxes and storage and when they end (ms, 0 never), what is left of
 /// the active grants (percent, the credits they started with; None unknown), when the subscription's credits end (ms,
 /// 0 none), when bought credit packs end (`YYYY-MM-DD`), and the workspace's name.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct BillingView {
   plan : String
   status : String
@@ -98,7 +98,7 @@ pub let billing_view_none : BillingView = BillingView::{
 ///|
 /// A plan change quoted and waiting to be confirmed (`billingChangePreviewSchema`): the plan, its effect (upgrade,
 /// downgrade, keep_current), what is due now and in what currency, and when the next bill is (ms).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct PlanQuote {
   plan : String
   effect : String
@@ -109,7 +109,7 @@ pub struct PlanQuote {
 
 ///|
 /// A Task label of the Group's catalog (`task_count`: `Some(n)` when known from the Task list, `None` while unknown).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct LabelRow {
   id : String
   name : String
@@ -122,7 +122,7 @@ pub struct LabelRow {
 ///|
 /// An Agent's label proposal waiting in Settings › Labels (LabelProposalList.tsx): what it would do (`create`,
 /// `update`, `delete`, `apply`), the labels it names, its Task's title ("" none) and the Agent's summary.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct LabelProposalRow {
   pub id : String
   pub op : String
@@ -135,7 +135,7 @@ pub struct LabelProposalRow {
 /// A link pasted in Settings › Task requests › Enter invite (useTaskRequestsCategory.tsx `detail`): an invite
 /// (`invite`: the inviter's name, whether it is the person's own) or a chat account link (`link`: the chat app and the
 /// account's name); `ready` once its preview was read, `accepted` once taken.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct EnteredLink {
   pub kind : String
   pub ready : Bool
@@ -159,7 +159,7 @@ pub struct EnteredLink {
 /// whose it is (the owner's name, else the workspace's; their email), whether it is the person's own and the workspace
 /// accepting it gives them back to ("" none); `unreadable` when it could not be read; once accepted, whether they may
 /// send back (`reciprocal`); `accept_failed` when accepting did not go through.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct NearbyInviteRead {
   pub token : String
   pub ready : Bool
@@ -175,7 +175,7 @@ pub struct NearbyInviteRead {
 ///|
 /// A chat account linked to the person (Settings › Task requests › Chat accounts): its id, the chat app, the account's
 /// name, email, organization and bot (each "" unknown), which tell two links of one person on one chat app apart.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct LinkedAccountRow {
   pub id : String
   pub provider : String
@@ -187,7 +187,7 @@ pub struct LinkedAccountRow {
 
 ///|
 /// A statement in Settings › Condensed Workspace.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct CondensedStatementRow {
   pub id : String
   pub text : String
@@ -195,7 +195,7 @@ pub struct CondensedStatementRow {
 
 ///|
 /// Settings › Condensed Workspace state.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct CondensedView {
   pub enabled : Bool
   pub statements : Array[CondensedStatementRow]
@@ -205,7 +205,7 @@ pub struct CondensedView {
 
 ///|
 /// Settings › Devices › Add device enrollment result.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct DeviceEnrollmentView {
   pub command : String
   pub expires_at : Int64
@@ -213,7 +213,7 @@ pub struct DeviceEnrollmentView {
 
 ///|
 /// An archived Task.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct ArchivedRow {
   id : String
   title : String
@@ -223,7 +223,7 @@ pub struct ArchivedRow {
 
 ///|
 /// A Task with a public link.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct SharedRow {
   id : String
   title : String
@@ -233,7 +233,7 @@ pub struct SharedRow {
 
 ///|
 /// The briefing's settings.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct BriefingView {
   member : Bool
   auto_sources : Bool
@@ -247,7 +247,7 @@ pub struct BriefingView {
 
 ///|
 /// The voice line, preferences, readiness and the voice API keys.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct VoiceView {
   lines : Array[String]
   // (number, verified, PIN set)
@@ -296,7 +296,7 @@ pub let voice_preview_audio : String = "voice_preview_audio"
 ///|
 /// A plan's quota window: its period ("5h", "week" or the provider's own), the one model it is of ("" none), what is
 /// left (-1 unknown) and when it resets ("" unknown).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct QuotaRow {
   period : String
   model : String
@@ -308,7 +308,7 @@ pub struct QuotaRow {
 /// A provider profile: its id, name, source and the source's name, the models it lists (none while it is off),
 /// whether it is a signed-in plan, off, how it stands (`active`, `checking`, a refusal), its key's last characters,
 /// its plan and windows.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct ProfileRow {
   id : String
   name : String
@@ -326,7 +326,7 @@ pub struct ProfileRow {
 
 ///|
 /// A model the Agents may run: its id, name, family ("" its name), maker, efforts and the usable profiles serving it.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct PickModel {
   id : String
   name : String
@@ -340,7 +340,7 @@ pub struct PickModel {
 /// Model & API: the Router's and the Tasks' model (model "" Comma's built-in, profile "" the system's choice, effort ""
 /// its default, whether pay-per-use keys may run it), where Tasks run, how the Router writes, the provider profiles, the
 /// models to choose from, and whether the profiles and the catalog were read (`listed`).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct ModelsView {
   router : (String, String, String, Bool)
   task : (String, String, String, Bool)
@@ -354,7 +354,7 @@ pub struct ModelsView {
 
 ///|
 /// A model of the platform's catalog: its id, name, family, maker and whether it is still offered (`listed`).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct CatalogRow {
   pub id : String
   pub name : String
@@ -374,7 +374,7 @@ pub let models_view_empty : ModelsView = ModelsView::{ router: ("", "", "", fals
 ///|
 /// One person of People: the grant they hold from this workspace and whether it auto-accepts, the grant of theirs the
 /// person may ask through ("" none), blocked in a Team workspace.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct PersonRow {
   id : String
   name : String
@@ -388,7 +388,7 @@ pub struct PersonRow {
 
 ///|
 /// An incoming task request sent by another person to this workspace (`TaskRequestIncoming`).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct IncomingRequestRow {
   pub id : String
   // The sender's User id ("" not said) and the request's Task once accepted (its id, "" none).
@@ -411,7 +411,7 @@ pub struct IncomingRequestRow {
 ///|
 /// Where a Comma for Teams request came from (`CftRequestSource`): its organization and Swarm ("" unknown), the chat
 /// its reply goes back to (provider, chat, thread) and the reply held for the owner's review.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct CftView {
   pub org : String
   pub swarm : String
@@ -422,7 +422,7 @@ pub struct CftView {
 ///|
 /// A Comma for Teams request's reply: its status (pending_review | publishing | published | published_confirmed |
 /// suppressed | publish_uncertain), its draft, what was published (None: nothing yet) and when (0: not).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct CftReplyView {
   pub status : String
   pub draft : String
@@ -434,7 +434,7 @@ pub struct CftReplyView {
 /// A request the person sent (`TaskRequestSent`): whom it went to, what came of it (pending | accepted | declined |
 /// withdrawn | expired), its Task's status and reply as the Task last reported them ("" none), and when it last
 /// changed.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct SentRequestRow {
   pub id : String
   // The recipient workspace owner's User id ("" not said).
@@ -456,7 +456,7 @@ pub struct SentRequestRow {
 ///|
 /// Where an accepted request's Task runs: where the workspace's default puts it, or in Comma's cloud on a model (a
 /// catalog model's id; "" Comma's built-in one).
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum RequestPlace {
   RequestDefault
   RequestCloudImplicit
@@ -466,7 +466,7 @@ pub enum RequestPlace {
 ///|
 /// What a Comma for Teams request's held reply is answered with: published (with the draft as edited; None as it
 /// stands), kept back, or a publish of unknown arrival confirmed.
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum CftAnswer {
   CftPublish(Option[String])
   CftKeep
@@ -477,7 +477,7 @@ pub enum CftAnswer {
 /// A workspace whose invite the person accepted, where a request can go (`TaskRequestTarget`): its grant, its owner
 /// (User id and name as People says them), its name, what was sent through it today of its daily limit, and whether it
 /// takes no request now (`targetFull`: its daily or waiting limit reached).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct TargetRow {
   pub grant : String
   pub owner_id : String
@@ -491,7 +491,7 @@ pub struct TargetRow {
 ///|
 /// A grant this workspace gave (`TaskRequestGrant`): a person's (their User id and name) or an invite link not taken yet
 /// (its link and when it ends, ms; 0 never said), whether it auto-accepts, and how many requests a day it takes.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct GrantRow {
   pub id : String
   pub person : String
@@ -507,7 +507,7 @@ pub struct GrantRow {
 /// A Task together another person hosts (`Collaboration`): its row, invited or active, title, Task (id, Group,
 /// workspace), host (User id, name, avatar_id), the User ids of its active people, its active/invited member people
 /// `(id, name, avatar_id)`, and when it was offered (ms).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct CollabRow {
   pub id : String
   pub invited : Bool
@@ -525,7 +525,7 @@ pub struct CollabRow {
 
 ///|
 /// Active subscription OAuth sign-in attempt (models.ts `SubscriptionSignIn`).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct SubscriptionSignInView {
   pub id : String
   pub url : String
@@ -536,7 +536,7 @@ pub struct SubscriptionSignInView {
 
 ///|
 /// Per-profile completion record for `CheckProfile` / profile mutations, isolated by profile `id`.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct ProfileResultRow {
   pub id : String
   pub seq : Int
@@ -547,7 +547,7 @@ pub struct ProfileResultRow {
 ///|
 /// A Requests page as the core last published it for a view of its own workspace (task_requests.pion
 /// `RequestsPage`): the workspace it read (None: none resolved) and its people (None: not read yet; empty: nobody).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct RequestsPageView {
   pub workspace : Option[String]
   pub people : Option[Array[PersonRow]]
@@ -555,8 +555,12 @@ pub struct RequestsPageView {
 
 ///|
 /// What the host read for Settings and People (None: not read yet; a `*_failed` the server's code, "" none).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct SettingsFeed {
+  desktop_flags_ready : Bool
+  proactivity_enabled : Bool
+  point_to_ask_enabled : Bool
+  desktop_failures : Array[String]
   sessions : Option[Array[DeviceSession]]
   sessions_failed : Bool
   deletion_sent : Bool
@@ -674,6 +678,10 @@ pub struct RequestResultRow {
 ///|
 /// Nothing read yet.
 pub let settings_feed_empty : SettingsFeed = SettingsFeed::{
+  desktop_flags_ready: false,
+  proactivity_enabled: false,
+  point_to_ask_enabled: false,
+  desktop_failures: [],
   sessions: None,
   sessions_failed: false,
   deletion_sent: false,
@@ -749,7 +757,7 @@ pub let settings_feed_empty : SettingsFeed = SettingsFeed::{
 
 ///|
 /// What the pages ask the host for (one per `CoreCmd::Extra`, plus the language).
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum SettingsCmd {
   // A Requests change asked from one view (its name, the change): its `busy` and its result are that view's.
   RequestFrom(String, SettingsCmd)
@@ -790,6 +798,7 @@ pub enum SettingsCmd {
   UpdateLabel(String, String, String, String)
   DeleteLabel(String)
   SetLabelPolicy(Bool)
+  SetDesktopFlag(String, Bool)
   // A label proposal approved (true) or rejected.
   ResolveLabelProposal(String, Bool)
   Unarchive(String)
@@ -917,7 +926,7 @@ pub enum SettingsCmd {
 
 ///|
 /// A local model endpoint configured on this machine's local Station (`local-station/index.ts`).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct LocalModelEndpointView {
   pub base_url : String
   pub has_api_key : Bool
@@ -929,7 +938,7 @@ pub struct LocalModelEndpointView {
 
 ///|
 /// One local model runtime (`codex` or `claude_code`) as reported by local Station admin IPC.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct LocalModelRuntimeView {
   pub runtime : String
   // "none" | "subscription" | "local"
@@ -939,7 +948,7 @@ pub struct LocalModelRuntimeView {
 
 ///|
 /// Settings › Models › Local model servers feed (desktop-only when local Station IPC is available).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct LocalModelsFeed {
   pub available : Bool
   pub loading : Bool
@@ -963,7 +972,7 @@ pub let local_models_feed_empty : LocalModelsFeed = LocalModelsFeed::{
 /// `disabled idle starting needs_login needs_approval running error`), the login link while it waits for a tailnet
 /// admin ("" none), the tailnet and node ("" unknown), its addresses, when its key ends (ISO 8601, "" never), the
 /// error's code ("" none) and the settings it runs with (tags, accept routes, the expected tailnet, "" none).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct TailnetNode {
   pub enabled : Bool
   pub state : String
@@ -981,7 +990,7 @@ pub struct TailnetNode {
 ///|
 /// A device of the tailnet (tailnet.ts `peers`): its name, DNS name ("" none), addresses, system ("" unknown), whether
 /// it is online, and the subnets it routes.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct TailnetPeerRow {
   pub name : String
   pub dns_name : String
@@ -994,7 +1003,7 @@ pub struct TailnetPeerRow {
 ///|
 /// An app of the workspace as Settings › Apps lists it (useMiniAppsSettingsCategory.tsx): the capabilities granted
 /// to it, whether it was added from elsewhere (`installed`), and who made it.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct AppAccessRow {
   pub id : String
   pub name : String
@@ -1007,7 +1016,7 @@ pub struct AppAccessRow {
 /// Settings › Tailscale and Settings › Apps as the core read them: the node (None: not read), its devices, whether its
 /// read failed, whether a change is under way and whether the last one was refused; the workspace's apps (None: not read yet), whether their read failed,
 /// the apps whose change is under way, and how many changes asked here the server refused (each said once).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct SettingsNet {
   pub tailnet : Option[TailnetNode]
   pub peers : Array[TailnetPeerRow]
@@ -1028,7 +1037,7 @@ pub let settings_net_empty : SettingsNet = SettingsNet::{ tailnet: None, peers: 
 
 ///|
 /// A dialog over Settings or People.
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum SettingsDialog {
   NoDialog
   EditName
@@ -1066,7 +1075,7 @@ pub enum SettingsDialog {
 
 ///|
 /// What changes Settings' part of the model.
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum SettingsAction {
   // The host's read (whole).
   Loaded(SettingsFeed)
@@ -1264,7 +1273,9 @@ pub fn AppModel::settings_busy(self : AppModel, key : String) -> Bool {
 ///|
 /// Whether the change `key` failed last.
 pub fn AppModel::settings_failed(self : AppModel, key : String) -> Bool {
-  match self.settings_feed.get().failed {
+  let f = self.settings_feed.get()
+  if f.desktop_failures.contains(key) { return true }
+  match f.failed {
     Some((k, _)) if k == key => true
     _ => self.request_failed(key) != ""
   }
@@ -1844,7 +1855,7 @@ fn AppModel::keep_appearance(self : AppModel) -> Array[Effect] {
 ///|
 /// One row Settings' search finds: its category, its section's heading ("" none), its title, its description and the
 /// words it is found by beside them.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct SettingsItem {
   pub tab : SettingsTab
   pub section : String

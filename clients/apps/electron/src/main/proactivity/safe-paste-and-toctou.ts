@@ -10,27 +10,16 @@ import type { StatProbe } from "./file-probes";
 import type { HotFileStat } from "./hot-file-pool";
 import type { SensorFocus, SensorToMain } from "./sensor-protocol";
 
-/** REQ-F-08: how long the paste may take to show in the draft before the clipboard is left as it is. */
 export const DRAFT_CONFIRM_WINDOW_MS = 1_500;
 export const DRAFT_CONFIRM_POLL_MS = 250;
 
 export interface PasteAdapter {
   bundleId: string;
   appName: string;
-  /**
-   * P0 verified on this app that ⌘V of a file only adds it to the unsent draft. Only verified adapters get the
-   * Attach button; the rest are listed so Settings shows what is pending verification.
-   */
   verified: boolean;
-  /**
-   * The app versions the verification covers (inclusive, dotted). With either bound set, an app whose version the
-   * sensor did not report is not covered either.
-   */
   minVersion?: string;
   maxVersion?: string;
-  /** The composer role the verification was made in (`AXTextArea`); another role is not covered. */
   verifiedComposerRole: string;
-  /** The adapter's draft rule: `after` shows the pasted file in the draft that `before` did not have. */
   draftConfirmed(before: SensorFocus, after: SensorFocus, fileName: string): boolean;
 }
 
@@ -38,10 +27,6 @@ const OBJECT_REPLACEMENT = "￼";
 function count(text: string, part: string) {
   return text.split(part).length - 1;
 }
-/**
- * The default draft rule: the same window and field, and the field's text gained an attachment character or the
- * file's name. A field whose attachment shows outside its text never confirms, so the clipboard stays as it is.
- */
 export function attachmentAppeared(
   before: SensorFocus,
   after: SensorFocus,
@@ -62,10 +47,6 @@ export function attachmentAppeared(
   );
 }
 
-/**
- * The P1 allowlist: conservative. No app is verified until P0 has tested its version on a real Mac; until then every
- * target gets drag and Copy only.
- */
 export const DEFAULT_PASTE_ADAPTERS: readonly PasteAdapter[] = [
   {
     bundleId: "com.apple.MobileSMS",
@@ -125,10 +106,6 @@ function compareVersions(a: string, b: string) {
   return 0;
 }
 
-/**
- * The verified adapter covering this exact target: the app, a version inside the verified range, and the composer
- * role the verification used. Anything else gets drag and Copy only.
- */
 export function verifiedPasteAdapter(
   adapters: readonly PasteAdapter[],
   target: { bundleId: string; role: string | null; version?: string | null }
@@ -147,7 +124,6 @@ export function verifiedPasteAdapter(
   });
 }
 
-/** What a shown card is bound to. */
 export interface ShownCardBinding {
   cardId: string;
   path: string;
@@ -157,9 +133,7 @@ export interface ShownCardBinding {
   windowId: number;
   pid: number;
   appBundleId: string;
-  /** The focused element's in-process identity when the card showed; the paste re-checks it. */
   elementHash: number | null;
-  /** The pasteboard's change count when the card showed; null when the sensor had not reported one. */
   clipboardChangeCount: number | null;
   focusAtShow: SensorFocus;
 }
@@ -172,7 +146,6 @@ export type LivenessFailure =
   | "file_changed"
   | "clipboard_changed";
 
-/** REQ-F-08's five checks. Empty means every one passed. */
 export function livenessFailures({
   card,
   fresh,
@@ -208,7 +181,6 @@ export function livenessFailures({
 
 type PasteResult = Extract<SensorToMain, { type: "paste_result" }>;
 
-/** The sensor commands the paste uses. */
 export interface PasteSensor {
   sample(): Promise<SensorFocus | null>;
   pasteFile(args: {
@@ -219,10 +191,8 @@ export interface PasteSensor {
     expectedFocusChangeEpoch: number;
     expectedChangeCount: number;
   }): Promise<PasteResult | null>;
-  /** Restores the snapshot the paste kept; a new command with its own id. */
   restoreClipboard(snapshotId: string): Promise<boolean>;
   discardClipboard(snapshotId: string): void;
-  /** The pasteboard's change count as the sensor last reported it. */
   clipboardChangeCount(): number | null;
 }
 
@@ -245,7 +215,6 @@ export class SafePaster {
     clock: MainClock;
     sensor: PasteSensor;
     statProbe: StatProbe;
-    /** The scope key `focus` has now (current auth and context epochs). */
     scopeKeyOf: (focus: SensorFocus) => string;
   }) {
     this.#clock = clock;

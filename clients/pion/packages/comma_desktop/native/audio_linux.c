@@ -1107,3 +1107,8 @@ void comma_audio_out_close(int h) {
 char *comma_audio_out_devices(long long *len) {
   return comma_audio_dup((load_simple() && pa_write) ? "default" : "", len);
 }
+
+int comma_audio_play_wav(const char *path) {
+  (void)path;
+  return 0;
+}

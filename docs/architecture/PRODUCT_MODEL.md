@@ -75,7 +75,7 @@ Comma Workspace 与 BFT Agent Swarm 是 Compute Environment 唯一的产品 owne
 
 ## Comma Center Recommendation
 
-`Member × Workspace` 的产品 projection（`Comma.Recommendations`），不是 Conversation Message。`send_to_comma` 与 `open_task_form` 只把文本暂存到 composer，用户手动发送才进入 Assistant Chat。客户端只注册 `text-list@1` 和 `media-list@1`；远程图片只经 Electron Main 的 `recommendationMedia.load`（credential-free HTTPS、DNS pin、重编码 PNG），Web 不做远程图片 fallback。
+`Member × Workspace` 的产品 projection（`Comma.Recommendations`），不是 Conversation Message。`send_to_comma` 与 `open_task_form` 只把文本暂存到 composer，用户手动发送才进入 Assistant Chat。客户端只注册 `text-list@1` 和 `media-list@1`。
 
 ## 维护
 

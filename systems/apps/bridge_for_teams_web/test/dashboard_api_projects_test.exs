@@ -1,6 +1,4 @@
 defmodule BridgeForTeamsWeb.DashboardAPIProjectsTest do
-  require SystemsRuntime.Proc
-
   @moduledoc """
   The Agent Swarms API behind the React list at `/orgs/:org/projects`: the
   paged and filtered list of visible Agent Swarms, creation with field errors
@@ -278,36 +276,5 @@ defmodule BridgeForTeamsWeb.DashboardAPIProjectsTest do
     user = user_fixture()
     {:ok, _} = Memberships.put_org_member(org.id, user.id, "member")
     user
-  end
-
-  defp query_count(conn, path) do
-    test_pid = SystemsRuntime.Proc.self()
-    handler = "projects-query-count-#{SystemsRuntime.Proc.unique_integer([:positive])}"
-
-    :ok =
-      SystemsRuntime.Telemetry.attach(
-        handler,
-        [:bridge_for_teams, :repo, :query],
-        fn _event, _measurements, _metadata, _config ->
-          if SystemsRuntime.Proc.self() == test_pid,
-            do: SystemsRuntime.Proc.send(test_pid, :repo_query)
-        end,
-        nil
-      )
-
-    try do
-      conn |> get(path) |> json_response(200)
-      count_messages(0)
-    after
-      SystemsRuntime.Telemetry.detach(handler)
-    end
-  end
-
-  defp count_messages(count) do
-    SystemsRuntime.Proc.receive do
-      :repo_query -> count_messages(count + 1)
-    after
-      0 -> count
-    end
   end
 end

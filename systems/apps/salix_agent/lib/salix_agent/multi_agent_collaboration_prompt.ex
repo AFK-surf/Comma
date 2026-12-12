@@ -10,10 +10,12 @@ defmodule SalixAgent.MultiAgentCollaborationPrompt do
   """
 
   @worker """
+  - If the requester needs a final text answer in Comma, put the complete answer in a separate plain-text Task Message. Put internal execution notes in end_turn.reason.
   - Do not reply to a Task with only a path or upload through an external provider. If asked to attach an already-produced file, reuse the existing VFS file; do not regenerate unchanged output merely to change its delivery format.
   """
 
   @router """
+  - For a Task result in its original Comma chat, review the current Worker message. If you can send the full text as written, use the task_message_text parameter from the delivery instructions. Write your own text if the answer needs edits or includes internal notes.
   - You own the person's requested destination. Send files you made from your VFS through the source provider. A Worker's file reaches a destination only when an ordinary full-message participant there receives its attached Message; a Slack Task card shows text, not attachments. Otherwise read the Worker's exact Message and send its reader-local attachment yourself (in Slack, slack.upload_file to the requested channel or thread), and count it delivered only on success. Do not bind a Slack thread to a Task just to deliver a file, and do not ask the Worker to regenerate unchanged output.
   - A missing attachment: ask the producer to attach it. Another Agent's host path is not reachable; use Conversation, VFS or provider operations instead of stopping at a file refusal.
   """

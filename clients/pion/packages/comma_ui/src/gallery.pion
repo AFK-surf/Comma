@@ -25,7 +25,7 @@ fn section(parent : view::View, title : String, body : (view::View) -> Unit) -> 
 
 ///|
 /// What a gallery shows open.
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum GalleryOpen {
   Nothing
   Tooltip

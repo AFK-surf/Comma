@@ -338,7 +338,7 @@ pub fn clock_in_text(text : String) -> Option[(String, Int)] {
 ///|
 /// A meeting today (HomeDailyMeetingReminder): its title, the channel or app it is in, its time ("" none) and minute
 /// for the order, its address ("" none) and the app it comes from.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct DailyMeeting {
   id : String
   title : String
@@ -520,7 +520,7 @@ fn task_is_together(metas : Array[comma_app_state::TaskMeta], id : String) -> Bo
 ///|
 /// A collaborator face shown on a Home daily collaboration row: their user id, display label, and avatar media key
 /// (`person-avatar:…` or `collab-avatar:…`; "" none, falls back to initials).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct DailyCollabFace {
   id : String
   name : String
@@ -530,7 +530,7 @@ pub struct DailyCollabFace {
 ///|
 /// A People collaboration row in Home's left rail (HomeDailyReminders.tsx `HomeDailyCollabReminder`): either an
 /// active collaborative Task hosted in this workspace, or an active/invited collaboration hosted by another person.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct DailyCollab {
   id : String
   title : String
@@ -961,7 +961,7 @@ fn greeting_node(col : view::View, f : Frame, one : Bool, rw : () -> Double, dec
 pub fn greeting_subtitle(m : comma_app_state::AppModel) -> String {
   let n = deck_count(m)
   if n > 0 {
-    return comma_i18n::plural(locale(), comma_i18n::m_home_greeting_pending, n, [("count", n.to_string())])
+    return comma_i18n::plural(locale(), comma_i18n::require_key("home_greeting_pending"), n, [("count", n.to_string())])
   }
   // (a Team Workspace reads its briefing as a personal one does since #6904: no Team special case)
   let feed = m.recommendations.get()

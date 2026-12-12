@@ -28,7 +28,7 @@ fn mv_catalog() -> ModelCatalog {
     Ok(c) => c
     Err(e) => {
       debug_assert(false, e.to_string())
-      ModelCatalog::{ models: [], names: [], endpoint_required: [] }
+      ModelCatalog::{ models: [], names: [], vendors: [], endpoint_required: [] }
     }
   }
 }
@@ -39,7 +39,7 @@ fn mv_profile(id : String, source : String, models : Array[String]) -> ModelProf
   } else {
     ",\"models\":[\"" + models.join("\",\"") + "\"]"
   }
-  let kind = if source == "codex" { "subscription_oauth" } else { "provider_api_key" }
+  let kind = if source == "codex" || source == "claude" { "subscription_oauth" } else { "provider_api_key" }
   let v = mv_json(
     "{\"id\":\"" + id + "\",\"credential_kind\":\"" + kind + "\",\"source\":\"" + source +
     "\",\"disabled\":false,\"status\":\"active\",\"version\":\"1\"" + listed + "}",
@@ -48,7 +48,7 @@ fn mv_profile(id : String, source : String, models : Array[String]) -> ModelProf
     Ok(p) => p
     Err(e) => {
       debug_assert(false, e.to_string())
-      ModelProfile::{ id, name: id, source, key_hint: None, models, disabled: true, subscription: false, status: "", version: "", disabled_models: [], protocol: "", plan: "", observed_at: "", windows: [] }
+      ModelProfile::{ id, name: id, source, key_hint: None, models, model_info: [], disabled: true, subscription: false, status: "", version: "", disabled_models: [], protocol: "", plan: "", observed_at: "", windows: [] }
     }
   }
 }
@@ -77,6 +77,75 @@ test "model view: a plan's listing adds its listed-only models and keeps its bas
   debug_assert(mv_serving([mv_profile("plan", "codex", ["gpt-6.2-sol-20261201"])]) == [("gpt-6.1-sol", ["plan"]), ("gpt-6.2-sol", ["plan"])], "dated spelling")
   // (an API key is not filtered by a listing)
   debug_assert(mv_serving([mv_profile("key", "openrouter", ["openai/gpt-6.1-sol"])]) == [("gpt-6.1-sol", ["key"]), ("gpt-6.2-sol", ["key"])], "api key")
+}
+
+test "model view: subscription discoveries keep their vendor and serve cloud tasks and sandboxes" {
+  let c = mv_catalog()
+  let id = "gpt-7-preview"
+  let plan = match decode_model_profile(mv_json(
+    "{\"id\":\"plan\",\"source\":\"codex\",\"status\":\"active\",\"version\":\"1\",\"disabled\":false," +
+    "\"credential_kind\":\"subscription_oauth\",\"models\":[\"gpt-7-preview\",\"gpt-6.2-sol-20261201\"]," +
+    "\"model_info\":{\"gpt-7-preview\":{\"name\":\"GPT-7 Preview\",\"efforts\":[\"high\"],\"listed\":true}}}",
+  ), "$") {
+    Ok(p) => p
+    Err(e) => {
+      debug_assert(false, e.to_string())
+      mv_profile("plan", "codex", [])
+    }
+  }
+  let custom = ModelProfile::{ ..mv_profile("key", "custom", [id]), protocol: "openai_completions" }
+  let other = mv_profile("other", "codex", [])
+  let disabled = ModelProfile::{ ..plan, id: "disabled", disabled_models: [id], model_info: [(id, "Disabled listing", ["low"], true)] }
+  let profiles = [custom, other, disabled, plan]
+  let models = choosable(c, profiles)
+  debug_assert(models.length() == 3, "one new model, with the subscription metadata")
+  let m = models[2]
+  debug_assert(m.id == id && m.name == "GPT-7 Preview" && m.vendor == "openai" && m.efforts == ["high"], "actual model metadata")
+  debug_assert(servable(m, plan, c) && servable(m, custom, c) && !servable(m, other, c), "only Profiles that list it")
+
+  let mut cloud_found = false
+  for choice in cloud_task_models(c, profiles, TaskAgents::{ selection: ModelChoice::Builtin, platform_ids: None }) {
+    if choice.id == id {
+      cloud_found = choice.name == m.name && choice.vendor == m.vendor && choice.efforts == m.efforts
+    }
+  }
+  debug_assert(cloud_found, "cloud task choice keeps metadata")
+
+  let mut sandbox_accounts : Array[String] = []
+  for run in sandbox_task_runs(Some(c), profiles, Some(["codex"])) {
+    if run.model == id && run.model_name == m.name {
+      sandbox_accounts.push(run.account_id)
+    }
+  }
+  debug_assert(sandbox_accounts == ["plan"], "sandbox offers the selected subscription")
+}
+
+test "model view: old Claude discoveries stay hidden and active listings fill missing metadata" {
+  let base = mv_catalog()
+  let dotted = CatalogModel::{ ..base.models[0], id: "claude-opus-4.1", listed: false }
+  let c = ModelCatalog::{ ..base, models: [dotted] }
+  let old = "claude-3-opus-20240229"
+  let alias_id = "claude-opus-4-1-20250805"
+  let id = "claude-next-preview"
+  let first = ModelProfile::{
+    ..mv_profile("first", "claude", [old, alias_id, id]),
+    model_info: [(old, old, [], false), (id, id, [], false)],
+  }
+  let second = ModelProfile::{
+    ..mv_profile("second", "claude", [id]),
+    model_info: [(id, "Claude Next", ["medium"], true)],
+  }
+
+  let profiles = [first, second]
+  let models = choosable(c, profiles)
+  debug_assert(models.length() == 3 && models[1].id == old && !models[1].listed, "omit the alias and hide the old model")
+  let m = models[2]
+  debug_assert(m.id == id && m.listed && m.name == "Claude Next" && m.efforts == ["medium"], "later active metadata")
+  let cloud = cloud_task_models(c, profiles, TaskAgents::{ selection: ModelChoice::Builtin, platform_ids: None })
+  debug_assert(cloud.length() == 2 && cloud[1].id == id, "cloud task keeps the recent discovery")
+  for run in sandbox_task_runs(Some(c), profiles, Some(["claude"])) {
+    debug_assert(run.model != old, "the sandbox hides the old discovery")
+  }
 }
 
 test "model view: a model's spellings are one model, as the server's model_key says" {

@@ -5,7 +5,7 @@
 
 ///|
 /// A shortcut's id (appShortcutRegistry.ts AppShortcutId).
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum Shortcut {
   GoSettings
   GoCommaAssistant
@@ -31,7 +31,7 @@ pub let sequence_timeout_ms : Double = 1000.0
 ///|
 /// A key as the window gives it: its physical code (KeyboardEvent.code: "KeyK", "Comma", "BracketLeft", "Escape") and
 /// the modifiers held.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct KeyPress {
   code : String
   meta : Bool
@@ -48,7 +48,7 @@ pub fn key(code : String, mods~ : String = "") -> KeyPress {
 
 ///|
 /// The platform a binding is read on (appKeybinding.ts AppKeybindingPlatform).
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum Platform {
   MacOS
   Windows
@@ -57,7 +57,7 @@ pub enum Platform {
 
 ///|
 /// Where a pending sequence is: its first key and when it came (None: nothing pending).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct KeyState {
   pending : Option[(String, Double)]
 }
@@ -133,7 +133,7 @@ pub fn keycaps(s : Shortcut, platform : Platform) -> Array[String] {
 ///|
 /// A shortcut's keys (appKeybinding.ts AppKeybinding): a chord (a key with the modifiers held, at least one of ⌘, ⌃
 /// or ⌥), a sequence of two plain keys, or none.
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum Binding {
   Chord(KeyPress)
   Sequence(String, String)
@@ -364,7 +364,7 @@ pub fn bindable_code(code : String) -> Bool {
 
 ///|
 /// A key of the Chat Sidebar's tabs.
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum SidebarKey {
   KeyCloseTab
   KeyNextTab

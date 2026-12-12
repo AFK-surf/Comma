@@ -10,6 +10,7 @@ import {
 export interface RendererWindowIdentityOptions {
   windowId: string;
   windowRole:
+    | "point-to-ask"
     | "site-permission-menu"
     | "meeting-recorder-window"
     | "main-window"
@@ -191,7 +192,7 @@ export function createOnboardingWindowOptions({
   };
 }
 
-function createRendererWindowIdentityArguments({
+export function createRendererWindowIdentityArguments({
   windowId,
   windowRole,
 }: RendererWindowIdentityOptions) {

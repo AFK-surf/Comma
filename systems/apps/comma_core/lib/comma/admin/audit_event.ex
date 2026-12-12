@@ -33,6 +33,7 @@ defmodule Comma.Admin.AuditEvent do
     create_shell_workload
     update_workspace_agent_model
     update_guest_policy
+    update_desktop_flags
     create_guest_tenant
     disable_mini_app
     enable_mini_app

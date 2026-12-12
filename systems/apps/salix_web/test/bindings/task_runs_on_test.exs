@@ -114,6 +114,29 @@ defmodule Salix.Bindings.TaskRunsOnTest do
              AgentConversations.session_model(scope, choice)
   end
 
+  test "a sandbox Task can name a discovered model only on the selected subscription", %{
+    scope: scope
+  } do
+    alias SalixAgent.SubscriptionStore, as: Store
+
+    tenant = scope.tenant_id
+    id = "gpt-7-preview"
+    other = SalixAgent.TestSupport.subscription!(tenant, "codex")
+    plan = SalixAgent.TestSupport.subscription!(tenant, "codex")
+
+    assert {:ok, _} =
+             Store.update(tenant, Map.put(plan, "models", [id]), plan["version"])
+
+    scope = Map.put(scope, :runs_on, %{"kind" => "sandbox"})
+    choice = %{"kind" => "runtime", "provider" => "codex", "model" => id}
+
+    assert {:error, :invalid_model_configuration} =
+             AgentConversations.session_model(Map.put(scope, :account_id, other["id"]), choice)
+
+    assert {:ok, ^choice} =
+             AgentConversations.session_model(Map.put(scope, :account_id, plan["id"]), choice)
+  end
+
   test "a Task's model on a station must be one its profiles enable, as the station said", %{
     scope: scope
   } do
@@ -317,32 +340,102 @@ defmodule Salix.Bindings.TaskRunsOnTest do
                {:error, :cloud_vm_disabled}
     end
 
-    {:ok, _} =
-      Salix.Control.Tenants.update(scope.tenant_id, %{
-        "config" =>
-          Jason.encode!(%{
-            "vm" => %{
-              "default_provider" => "cloudflare",
-              "providers" => %{"cloudflare" => %{"enabled" => true}}
-            }
-          })
-      })
-
-    # The provider passes admission for every Worker, with no VM made or
-    # running yet: the Task's station gives the VM its wake (cloud_vm_test).
     place = %{"kind" => "cloud_vm", "device_id" => RuntimeIds.cloud_vm_device_id(scope.group_id)}
 
-    for agent_id <- [scope.agent_id, bound["agent_id"]] do
-      assert AgentConversations.runs_on(%{scope | agent_id: agent_id}, %{"kind" => "cloud_vm"}) ==
-               {:ok, place}
-    end
-
-    # The Cloud VM's station named as a desktop station is the Cloud VM.
+    # Without an Agent VMM Host, naming the Group's Cloud VM device as a desktop station is refused.
     assert AgentConversations.runs_on(scope, %{
              "kind" => "station",
              "device_id" => place["device_id"]
            }) ==
              {:error, :use_cloud_vm_kind}
+
+    ensure_vmm_cloud_vm!(scope.tenant_id, scope.group_id)
+
+    # The Agent VMM Cloud VM passes admission for every Worker.
+    for agent_id <- [scope.agent_id, bound["agent_id"]] do
+      assert AgentConversations.runs_on(%{scope | agent_id: agent_id}, %{"kind" => "cloud_vm"}) ==
+               {:ok, place}
+    end
+
+    # On an Agent VMM Host, the Group's VM may also be named as that Host's station.
+    assert AgentConversations.runs_on(scope, %{
+             "kind" => "station",
+             "device_id" => place["device_id"]
+           }) ==
+             {:ok, %{"kind" => "station", "device_id" => place["device_id"]}}
+  end
+
+  defp ensure_vmm_cloud_vm!(tenant_id, group_id) do
+    registration_id =
+      "host-" <> Integer.to_string(SystemsRuntime.Proc.unique_integer([:positive]))
+
+    {:ok, registration} =
+      SalixStore.AgentVMMFixtures.registration(%{
+        id: registration_id,
+        tenant_id: tenant_id,
+        group_id: group_id,
+        device_id: "host-device-#{registration_id}",
+        credential: String.duplicate("h", 32)
+      })
+
+    {:ok, pool} =
+      SalixStore.Compute.create_pool(%{
+        id: "host-pool-" <> registration_id,
+        tenant_id: tenant_id,
+        name: "Host",
+        region: "local",
+        provider_policy: %{"providers" => ["agent_vmm"]},
+        capabilities: ["runtime_exec"]
+      })
+
+    {:ok, environment} =
+      SalixStore.Compute.create_environment(%{
+        id: "host-project-" <> registration_id,
+        tenant_id: tenant_id,
+        owner_type: "project",
+        owner_id: "project-" <> registration_id,
+        pool_id: pool.id
+      })
+
+    {:ok, _binding} =
+      SalixStore.Compute.create_provider_binding(%{
+        id: "host-binding-" <> registration_id,
+        pool_id: pool.id,
+        environment_id: environment.id,
+        provider: "agent_vmm",
+        provider_ref: registration_id
+      })
+
+    Ecto.Changeset.change(registration, status: "ready", desired_enabled: true)
+    |> SalixStore.Repo.update!()
+
+    assert {:ok, :ok} =
+             SalixStore.AgentVMM.observe_registration(registration_id, "gateway-test", %{
+               "connectionEpoch" => "7",
+               "inventoryWatermark" => 0,
+               "inventory" => []
+             })
+
+    {:ok, vm, :created} =
+      SalixStore.Compute.ensure_group_workload(%{
+        "tenant_id" => tenant_id,
+        "group_id" => group_id,
+        "provider" => "agent_vmm",
+        "provider_resource_id" => registration_id,
+        "provider_resource_name" => RuntimeIds.cloud_vm_provider_resource_name(group_id),
+        "env_id" => RuntimeIds.cloud_vm_env_id(group_id),
+        "device_id" => RuntimeIds.cloud_vm_device_id(group_id),
+        "connector_id" => RuntimeIds.cloud_vm_connector_id(group_id),
+        "alias" => "cloud-vm",
+        "status" => "ready",
+        "created_at" => SystemsClock.system_time(:millisecond)
+      })
+
+    workload = SalixStore.Repo.get!(SalixStore.Compute.Workload, vm["workload_id"])
+
+    SalixStore.Repo.get!(SalixStore.Compute.Allocation, workload.allocation_id)
+    |> Ecto.Changeset.change(status: "ready")
+    |> SalixStore.Repo.update!()
   end
 
   defp connect!(scope, prefix, capabilities),

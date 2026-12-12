@@ -77,12 +77,15 @@ const LEASE: SessionProductLease = {
 };
 
 function lanes({
+  companionContextEnabled,
   requestTimeoutMs,
   glanceMs,
   savePath = null,
   devices = { "ws-1": "dev-1" },
   applyTransport,
+  httpTransport,
 }: {
+  companionContextEnabled?: boolean;
   requestTimeoutMs?: number;
   glanceMs?: number;
   savePath?: string | null;
@@ -96,6 +99,11 @@ function lanes({
     lease?: () => SessionProductLease | undefined;
     send: (request: Request) => Promise<Response>;
   };
+  /** Route all ProactiveApi calls through the real `createProactiveApi` over this HTTP transport. */
+  httpTransport?: {
+    lease?: () => SessionProductLease | undefined;
+    send: (request: Request) => Promise<Response>;
+  };
 } = {}) {
   const clock = new ManualMainClock();
   const fake = new FakeProactiveApi();
@@ -105,14 +113,19 @@ function lanes({
         send: (request) => applyTransport.send(request),
       }).applyTask
     : undefined;
-  const api: typeof fake.api = realApply
-    ? new Proxy(fake.api, {
-        get: (target, property, receiver) =>
-          property === "applyTask"
-            ? realApply
-            : Reflect.get(target, property, receiver),
+  const api: typeof fake.api = httpTransport
+    ? createProactiveApi({
+        lease: httpTransport.lease ?? (() => LEASE),
+        send: (request) => httpTransport.send(request),
       })
-    : fake.api;
+    : realApply
+      ? new Proxy(fake.api, {
+          get: (target, property, receiver) =>
+            property === "applyTask"
+              ? realApply
+              : Reflect.get(target, property, receiver),
+        })
+      : fake.api;
   const slots: (ProposalOverlay | undefined)[] = [];
   const previews: ProactiveDraftPreviewState[] = [];
   const drops: DropReason[] = [];
@@ -235,6 +248,7 @@ function lanes({
   const openTask = vi.fn();
   const closePreviewWindow = vi.fn();
   const service = new ProactiveProposalsService({
+    ...(companionContextEnabled === undefined ? {} : { companionContextEnabled }),
     clock,
     api,
     overlay: { setProposalOverlay: (overlay) => slots.push(overlay ?? undefined) },
@@ -309,6 +323,111 @@ function lanes({
 }
 
 describe("what a breakpoint sends", () => {
+  it("does not consult the file source or add fields when disabled", async () => {
+    const t = lanes({ companionContextEnabled: false });
+    const source = vi.fn(async () => [{ name: "one.txt", excerpt: "text" }]);
+    t.service.setDocSource(source);
+    await t.leave(ISSUE);
+    await t.leave(ISSUE + "8");
+    expect(source).not.toHaveBeenCalled();
+    expect(
+      Object.keys(t.fake.called("anchorTrigger")[1]!.args[0] as object)
+    ).toHaveLength(7);
+  });
+
+  it("includes recent strong anchors by default and only reads from an authorized source", async () => {
+    const t = lanes();
+    await t.leave("https://github.com/acme/api/actions/runs/9");
+    await t.leave(ISSUE + "?private=omitted");
+    expect(t.fake.called("anchorTrigger").at(-1)!.args[0]).toMatchObject({
+      companion_anchors: [
+        { anchor_type: "github_run", anchor_key: "github_run:acme/api/9" },
+      ],
+    });
+    expect(t.fake.called("anchorTrigger").at(-1)!.args[0]).not.toHaveProperty(
+      "local_docs"
+    );
+    await t.leave("https://mail.google.com/mail/u/1/#inbox/Abc123_z");
+    await t.leave("https://outlook.live.com/mail/0/id/a%2BCD12%3D%3D");
+    await t.leave(SPEC);
+    await t.leave("https://other.example/weak");
+    t.service.setDocSource(async () => [{ name: "one.txt", excerpt: "text" }]);
+    await t.pause("https://linear.app/acme/issue/TASK-8");
+    const body = t.fake.called("anchorTrigger").at(-1)!.args[0];
+    expect(body).toMatchObject({
+      anchor_type: "linear",
+      companion_anchors: [
+        { anchor_type: "outlook", anchor_key: "outlook:a+CD12==" },
+        { anchor_type: "gmail", anchor_key: "gmail:Abc123_z" },
+        { anchor_type: "github", anchor_key: "github:acme/api/issues/7" },
+      ],
+      local_docs: [{ name: "one.txt", excerpt: "text" }],
+    });
+    expect(JSON.stringify(body)).not.toContain("private");
+    expect(t.fake.called("claim")[0]!.args[0]).not.toHaveProperty("local_docs");
+    expect(t.fake.called("claim")[0]!.args[0]).not.toHaveProperty("companion_anchors");
+  });
+
+  it.each(["switch", "signout", "workspace", "veto"])(
+    "drops pending reads and clears history on %s",
+    async (change) => {
+      const t = lanes({
+        companionContextEnabled: true,
+        devices: { "ws-1": "d", "ws-2": "e" },
+      });
+      const pending = Promise.withResolvers<{ name: string; excerpt: string }[]>();
+      const source = vi.fn((_signal: AbortSignal) => pending.promise);
+      t.service.setDocSource(source);
+      await t.leave(ISSUE);
+      expect(source).toHaveBeenCalledTimes(1);
+      if (change === "veto") t.service.privacyVeto();
+      else
+        t.service.setAuthorization({
+          sessionId:
+            change === "signout"
+              ? undefined
+              : change === "switch"
+                ? "session-2"
+                : "session-1",
+          workspaceId: change === "workspace" ? "ws-2" : "ws-1",
+        });
+      expect(source.mock.calls[0]![0].aborted).toBe(true);
+      pending.resolve([{ name: "one.md", excerpt: "old" }]);
+      await t.settle();
+      expect(t.fake.called("anchorTrigger")).toHaveLength(0);
+      t.service.setDocSource(undefined);
+      if (change === "signout")
+        t.service.setAuthorization({ sessionId: "session-1", workspaceId: "ws-1" });
+      t.service.setEligibility({ soleMemberPersonal: true, automaticMessages: true });
+      await t.leave(ISSUE + "8");
+      expect(t.fake.called("anchorTrigger")[0]!.args[0]).not.toHaveProperty(
+        "companion_anchors"
+      );
+    }
+  );
+
+  it("sends a plain trigger if the file source times out", async () => {
+    const t = lanes({ companionContextEnabled: true });
+    const source = vi.fn((_signal: AbortSignal) => new Promise<never>(() => {}));
+    t.service.setDocSource(source);
+    await t.leave(ISSUE);
+    await t.clock.advanceTo(t.clock.now() + 200);
+    expect(source.mock.calls[0]![0].aborted).toBe(true);
+    expect(t.fake.called("anchorTrigger")[0]!.args[0]).not.toHaveProperty("local_docs");
+  });
+
+  it("claims and triggers the same Lark thread without sending its URL", async () => {
+    const t = lanes();
+    t.fake.queue("claim", triggered({ ok: false, skippedReason: "no_draft" }));
+    t.fake.queue("anchorTrigger", triggered());
+    await t.pause("https://team.larksuite.com/messenger/thread/omt_topic");
+    for (const method of ["claim", "anchorTrigger"] as const)
+      expect(t.fake.called(method)[0]?.args[0]).toMatchObject({
+        anchor_type: "lark",
+        anchor_key: "lark:omt_topic",
+      });
+  });
+
   it("sends nothing outside a personal workspace whose owner has automatic messages on", async () => {
     const t = lanes();
     t.service.setEligibility({ soleMemberPersonal: false, automaticMessages: true });
@@ -2776,5 +2895,295 @@ describe("Astra 2b R3: a request goes out only while what it stands for stands; 
       status: "error",
       errorCode: "draft_rev_changed",
     });
+  });
+
+  it("same-visit R follow-up: stays on anchor after async lane R enqueue, auto-claims once ready, and caps at 5 attempts", async () => {
+    const t = lanes();
+    const rProp = proposal({
+      key: "mail-r-1",
+      lane: "R",
+      draftId: "draft-r-1",
+      draftRev: 1,
+    });
+    // Initial empty claim before trigger, then anchorTrigger enqueues async R (proposal: null),
+    // then 1st follow-up claim still pending, 2nd follow-up claim delivers the ready R draft.
+    t.fake.queue("claim", triggered(), triggered(), triggered({ proposal: rProp }));
+    t.fake.queue(
+      "anchorTrigger",
+      triggered({ lane: "R", rootKey: rProp.rootKey, proposal: null })
+    );
+
+    t.service.focus(at(1, ISSUE));
+    await t.clock.advanceTo(t.clock.now() + IDLE_PAUSE_MS);
+    expect(t.fake.called("anchorTrigger")).toHaveLength(1);
+    expect(t.fake.called("claim")).toHaveLength(1);
+    expect(t.service.shownProposals).toHaveLength(0);
+
+    // 1st follow-up (+4s): still pending.
+    await t.clock.advanceTo(t.clock.now() + 4_000);
+    expect(t.fake.called("claim")).toHaveLength(2);
+    expect(t.service.shownProposals).toHaveLength(0);
+
+    // 2nd follow-up (+8s): draft ready -> floats once, no further follow-up claims.
+    await t.clock.advanceTo(t.clock.now() + 8_000);
+    expect(t.fake.called("claim")).toHaveLength(3);
+    expect(t.service.shownProposals).toHaveLength(1);
+    expect(t.service.shownProposals[0]?.draftId).toBe("draft-r-1");
+
+    await t.clock.advanceTo(t.clock.now() + 120_000);
+    expect(t.fake.called("claim")).toHaveLength(3);
+
+    // When draft never becomes ready, follow-up stops after 5 attempts (1 initial + 5 follow-ups = 6).
+    const tCap = lanes();
+    tCap.fake.queue(
+      "claim",
+      triggered(),
+      triggered(),
+      triggered(),
+      triggered(),
+      triggered(),
+      triggered(),
+      triggered()
+    );
+    tCap.fake.queue(
+      "anchorTrigger",
+      triggered({ lane: "R", rootKey: "rk-cap", proposal: null })
+    );
+    tCap.service.focus(at(1, ISSUE));
+    await tCap.clock.advanceTo(tCap.clock.now() + IDLE_PAUSE_MS);
+    for (const delay of [4_000, 8_000, 15_000, 25_000, 35_000, 60_000, 60_000]) {
+      await tCap.clock.advanceTo(tCap.clock.now() + delay);
+    }
+    expect(tCap.fake.called("claim")).toHaveLength(6);
+  });
+
+  it("same-visit R follow-up: leaving or switching window immediately cancels follow-up claims with 0 wrong-window float", async () => {
+    const t = lanes();
+    t.fake.queue("claim", triggered(), triggered());
+    t.fake.queue(
+      "anchorTrigger",
+      triggered({ lane: "R", rootKey: "rk-leave", proposal: null })
+    );
+
+    t.service.focus(at(1, ISSUE));
+    await t.clock.advanceTo(t.clock.now() + IDLE_PAUSE_MS);
+    expect(t.fake.called("claim")).toHaveLength(1);
+
+    // Switch to another window before 1st follow-up fires.
+    t.service.focus(at(2, null));
+    await t.clock.advanceTo(t.clock.now() + 120_000);
+    expect(t.fake.called("claim")).toHaveLength(1);
+    expect(t.service.shownProposals).toHaveLength(0);
+
+    // Leaving while a follow-up claim is already in flight aborts its AbortSignal immediately.
+    const tFlight = lanes();
+    tFlight.fake.queue("claim", triggered(), PENDING);
+    tFlight.fake.queue(
+      "anchorTrigger",
+      triggered({ lane: "R", rootKey: "rk-inflight", proposal: null })
+    );
+    tFlight.service.focus(at(1, ISSUE));
+    await tFlight.clock.advanceTo(tFlight.clock.now() + IDLE_PAUSE_MS);
+    await tFlight.clock.advanceTo(tFlight.clock.now() + 4_000);
+    const inFlightClaim = tFlight.fake.called("claim")[1]!;
+    expect(inFlightClaim.signal.aborted).toBe(false);
+    tFlight.service.focus(at(2, null));
+    expect(inFlightClaim.signal.aborted).toBe(true);
+    await tFlight.clock.advanceTo(tFlight.clock.now() + 120_000);
+    expect(tFlight.fake.called("claim")).toHaveLength(2);
+  });
+
+  it("same-visit R follow-up: terminal skippedReason (already_accepted) stops further follow-up claims immediately", async () => {
+    const t = lanes();
+    t.fake.queue(
+      "claim",
+      triggered(),
+      triggered({ skippedReason: "already_accepted" })
+    );
+    t.fake.queue(
+      "anchorTrigger",
+      triggered({ lane: "R", rootKey: "rk-term", proposal: null })
+    );
+    t.service.focus(at(1, ISSUE));
+    await t.clock.advanceTo(t.clock.now() + IDLE_PAUSE_MS);
+    await t.clock.advanceTo(t.clock.now() + 4_000);
+    expect(t.fake.called("claim")).toHaveLength(2);
+    await t.clock.advanceTo(t.clock.now() + 120_000);
+    expect(t.fake.called("claim")).toHaveLength(2);
+  });
+
+  it("same-visit R follow-up: privacy veto or authEpoch change immediately cancels follow-up claims", async () => {
+    const t = lanes();
+    t.fake.queue("claim", triggered());
+    t.fake.queue(
+      "anchorTrigger",
+      triggered({ lane: "R", rootKey: "rk-priv", proposal: null })
+    );
+
+    t.service.focus(at(1, ISSUE));
+    await t.clock.advanceTo(t.clock.now() + IDLE_PAUSE_MS);
+    expect(t.fake.called("claim")).toHaveLength(1);
+
+    t.service.privacyVeto();
+    await t.clock.advanceTo(t.clock.now() + 120_000);
+    expect(t.fake.called("claim")).toHaveLength(1);
+
+    // Auth epoch change also cancels follow-up.
+    const t2 = lanes();
+    t2.fake.queue("claim", triggered());
+    t2.fake.queue(
+      "anchorTrigger",
+      triggered({ lane: "R", rootKey: "rk-auth", proposal: null })
+    );
+    t2.service.focus(at(1, ISSUE));
+    await t2.clock.advanceTo(t2.clock.now() + IDLE_PAUSE_MS);
+    expect(t2.fake.called("claim")).toHaveLength(1);
+
+    t2.service.setAuthorization({ sessionId: "session-2", workspaceId: "ws-1" });
+    await t2.clock.advanceTo(t2.clock.now() + 120_000);
+    expect(t2.fake.called("claim")).toHaveLength(1);
+  });
+
+  it("same-visit R follow-up: skippedReason abstain or lane T schedules no follow-up claim", async () => {
+    const t1 = lanes();
+    t1.fake.queue("claim", triggered());
+    t1.fake.queue(
+      "anchorTrigger",
+      triggered({ skippedReason: "abstain", lane: "R", proposal: null })
+    );
+    t1.service.focus(at(1, ISSUE));
+    await t1.clock.advanceTo(t1.clock.now() + IDLE_PAUSE_MS);
+    await t1.clock.advanceTo(t1.clock.now() + 120_000);
+    expect(t1.fake.called("claim")).toHaveLength(1);
+
+    const t2 = lanes();
+    t2.fake.queue("claim", triggered());
+    t2.fake.queue(
+      "anchorTrigger",
+      triggered({ skippedReason: null, lane: "T", proposal: null })
+    );
+    t2.service.focus(at(1, ISSUE));
+    await t2.clock.advanceTo(t2.clock.now() + IDLE_PAUSE_MS);
+    await t2.clock.advanceTo(t2.clock.now() + 120_000);
+    expect(t2.fake.called("claim")).toHaveLength(1);
+  });
+
+  it("same-visit R follow-up (real HTTP): {ok:false, skipped_reason:'abstain'} at +4s keeps retrying and floats once at +12s", async () => {
+    let claimCount = 0;
+    const t = lanes({
+      httpTransport: {
+        send: async (request) => {
+          const url = new URL(request.url);
+          if (url.pathname.endsWith("/anchor-trigger")) {
+            return json(200, {
+              ok: true,
+              skipped_reason: null,
+              lane: "R",
+              root_key: "github:acme/api#7",
+              claimed: false,
+              proposal: null,
+            });
+          }
+          if (url.pathname.endsWith("/proposals/claim")) {
+            claimCount++;
+            if (claimCount <= 2) {
+              return json(200, {
+                ok: false,
+                skipped_reason: "abstain",
+                claimed: false,
+                proposal: null,
+              });
+            }
+            return json(200, {
+              ok: true,
+              skipped_reason: null,
+              claimed: true,
+              proposal: {
+                key: "mail-http-r",
+                lane: "R",
+                root_key: "github:acme/api#7",
+                intent_epoch: "ie-1",
+                draft_id: "draft-http-r",
+                draft_rev: 1,
+                title: "Draft PRD",
+                expires_at_ms: t.clock.now() + 60_000,
+              },
+            });
+          }
+          return json(404, { error: "not_found" });
+        },
+      },
+    });
+    t.service.focus(at(1, ISSUE));
+    await t.clock.advanceTo(t.clock.now() + IDLE_PAUSE_MS);
+    expect(claimCount).toBe(1);
+    expect(t.service.shownProposals).toHaveLength(0);
+
+    // +4s: real server returns {ok: false, skipped_reason: "abstain"} -> must continue backoff.
+    await t.clock.advanceTo(t.clock.now() + 4_000);
+    expect(claimCount).toBe(2);
+    expect(t.service.shownProposals).toHaveLength(0);
+
+    // +8s (+12s total): draft ready -> floats once, no more claims after.
+    await t.clock.advanceTo(t.clock.now() + 8_000);
+    expect(claimCount).toBe(3);
+    expect(t.service.shownProposals).toHaveLength(1);
+    expect(t.service.shownProposals[0]?.draftId).toBe("draft-http-r");
+
+    await t.clock.advanceTo(t.clock.now() + 120_000);
+    expect(claimCount).toBe(3);
+  });
+
+  it("same-visit R follow-up: arbiter suppression skips +4s claim without HTTP call and claims at +12s once unsuppressed", async () => {
+    const t = lanes();
+    const rProp = proposal({
+      key: "mail-r-arb",
+      lane: "R",
+      draftId: "draft-r-arb",
+      draftRev: 1,
+    });
+    t.fake.queue("claim", triggered(), triggered({ proposal: rProp }));
+    t.fake.queue(
+      "anchorTrigger",
+      triggered({ lane: "R", rootKey: rProp.rootKey, proposal: null })
+    );
+    t.service.focus(at(1, ISSUE));
+    await t.clock.advanceTo(t.clock.now() + IDLE_PAUSE_MS);
+    expect(t.fake.called("claim")).toHaveLength(1);
+
+    t.arbiter.setExplicit("settings_preview", true);
+    await t.clock.advanceTo(t.clock.now() + 4_000);
+    // Suppressed at +4s: 0 follow-up HTTP claim sent.
+    expect(t.fake.called("claim")).toHaveLength(1);
+    expect(t.service.shownProposals).toHaveLength(0);
+
+    t.arbiter.setExplicit("settings_preview", false);
+    await t.clock.advanceTo(t.clock.now() + 8_000);
+    expect(t.fake.called("claim")).toHaveLength(2);
+    expect(t.service.shownProposals).toHaveLength(1);
+    expect(t.service.shownProposals[0]?.draftId).toBe("draft-r-arb");
+  });
+
+  it("same-visit R follow-up: switching to another window with the same URL aborts in-flight claim and stops follow-up", async () => {
+    const t = lanes();
+    t.fake.queue("claim", triggered(), PENDING);
+    t.fake.queue(
+      "anchorTrigger",
+      triggered({ lane: "R", rootKey: "rk-same-url", proposal: null }),
+      triggered()
+    );
+    t.service.focus(at(1, ISSUE));
+    await t.clock.advanceTo(t.clock.now() + IDLE_PAUSE_MS);
+    await t.clock.advanceTo(t.clock.now() + 4_000);
+    const inFlight = t.fake.called("claim")[1]!;
+    expect(inFlight.signal.aborted).toBe(false);
+
+    // Switch to window 2 showing the exact same ISSUE URL.
+    t.service.focus(at(2, ISSUE));
+    expect(inFlight.signal.aborted).toBe(true);
+    // Before window 2's own idle pause (45s), no further follow-up claims fire and nothing floats.
+    await t.clock.advanceTo(t.clock.now() + 40_000);
+    expect(t.fake.called("claim")).toHaveLength(2);
+    expect(t.service.shownProposals).toHaveLength(0);
   });
 });

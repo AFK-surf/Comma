@@ -1,0 +1,134 @@
+// The person's presence at this computer, told to the server (`/v1/comma/auth/session/activity`), as
+// `clients/packages/core/src/activity.ts` tells it: while they use the computer and Comma can show them a Router reply
+// in Home, proactive reminders stay in the App instead of also reaching their chats. The server counts the owner as
+// present for three minutes after a report (`Sessions.present?`, the user's desktop sessions), so a report each minute
+// of use keeps them present without a request per input. Only a host that has a presence reports (the desktop's:
+// `set_presence_host`); the Web and the phones have none.
+//
+// One loop per signed-in account (`account_key`, activity.ts `accountKey`): it reports at once and then each minute,
+// one round at a time; another account, or none, ends it and what it waited on (a late reading, a late timer, a late
+// answer is dropped), and a new lease of the same account goes on in the same loop. A round reads the system's idle
+// seconds first (`Effect::ReadIdle`, the host's: off the render thread) and then asks, under the lease open then, with
+// no body, given up after 10 s: only when the reading is a number of seconds under two minutes and Home replies reach
+// the person (`set_home_replies_shown`, the host's: its main window not put away by its person, notifications that
+// can show). A reading the host cannot tell (-1) is no presence: nothing is asked. A refusal of the request's lease (a
+// 401, a session 409) tells the session (`on_product_alive`); any other failure ends the round, the next minute asking
+// again. Nothing is said as the app quits: the server lets the presence lapse.
+
+import "comma_protocol"
+import "json"
+
+pub let ACTIVITY_REPORT_MS : Int64 = 60000L
+pub let ACTIVITY_IDLE_LIMIT_SECONDS : Double = 120.0
+let ACTIVITY_REPORT_TIMEOUT_MS : Int64 = 10000L
+
+struct Activity {
+  // (the host has a presence: the desktop's)
+  mut host : Bool
+  // (whether a Router reply in Home reaches the person now, as the host says it)
+  mut shown : Bool
+  // (the account the loop is for, "" none; its loop's number, so what an ended loop waited on is dropped)
+  mut key : String
+  mut gen : Int
+  mut tick : Int
+  // (the reading and the request of the round under way, 0 none)
+  mut reading : Int
+  mut posting : Int
+}
+
+fn Activity::new() -> Activity {
+  Activity::{ host: false, shown: false, key: "", gen: 0, tick: 0, reading: 0, posting: 0 }
+}
+
+///|
+/// The host has a presence to report (the desktop: activity.ts `ctx.host.desktop`); said once as the host starts.
+pub fn Core::set_presence_host(self : Core, on : Bool) -> Unit {
+  self.activity.host = on
+}
+
+///|
+/// Whether a Router reply in Home reaches the person now (activity.ts `homeRepliesShown`: the host's main window not put
+/// away by its person, notifications on and able to show), as the host says it whenever that changes.
+pub fn Core::set_home_replies_shown(self : Core, shown : Bool) -> Unit {
+  self.activity.shown = shown
+}
+
+// (the loop follows the account: started for one signed in, ended as another is or none; after each publish)
+fn Core::activity_follow(self : Core) -> Unit {
+  let a = self.activity
+  let key = if a.host { self.account_key } else { "" }
+  if key == a.key {
+    return
+  }
+  self.activity_end()
+  a.key = key
+  if key != "" {
+    self.activity_tick()
+  }
+}
+
+// (the loop ended: its timer let go, its round's reading dropped as it comes, its request given up)
+fn Core::activity_end(self : Core) -> Unit {
+  let a = self.activity
+  a.gen = a.gen + 1
+  if a.tick != 0 {
+    self.cancel_timer(a.tick)
+    a.tick = 0
+  }
+  a.reading = 0
+  if a.posting != 0 {
+    self.cancel_request(a.posting)
+    a.posting = 0
+  }
+  a.key = ""
+}
+
+// (a minute's tick: a round unless one is under way or Home replies cannot reach the person, and the next tick)
+fn Core::activity_tick(self : Core) -> Unit {
+  let a = self.activity
+  a.tick = self.set_timer(Timer::Activity(a.gen), ACTIVITY_REPORT_MS)
+  if a.reading != 0 || a.posting != 0 || !a.shown {
+    return
+  }
+  a.reading = self.fresh_id()
+  self.emit(Effect::ReadIdle(a.reading))
+}
+
+fn Core::on_activity_timer(self : Core, gen : Int) -> Unit {
+  let a = self.activity
+  if gen != a.gen || a.key == "" {
+    return
+  }
+  a.tick = 0
+  self.activity_tick()
+}
+
+// (the host's reading of the system's idle seconds for round `id`: asked when it says the person is here)
+fn Core::on_idle_read(self : Core, id : Int, idle : Double) -> Unit {
+  let a = self.activity
+  if id != a.reading || a.reading == 0 {
+    return
+  }
+  a.reading = 0
+  // (a number of seconds under two minutes, else no presence: -1, a NaN or anything negative is a reading not told)
+  if !(idle >= 0.0 && idle < ACTIVITY_IDLE_LIMIT_SECONDS) || !a.shown {
+    return
+  }
+  let mark = match self.lease() {
+    Some(l) => self.request_mark(l)
+    None => return
+  }
+  match self.api_request_within("POST", comma_protocol::SESSION_ACTIVITY_PATH, None, Pending::Activity(a.gen, mark), ACTIVITY_REPORT_TIMEOUT_MS) {
+    Some(rid) => a.posting = rid
+    None => ()
+  }
+}
+
+// (the round's answer: the round ends; a refusal of its lease tells the session)
+fn Core::on_activity_http(self : Core, gen : Int, mark : RequestMark, r : HttpResult, timed_out : Bool) -> Unit {
+  let a = self.activity
+  if gen == a.gen {
+    a.posting = 0
+  }
+  self.on_product_alive(mark, r, timed_out, fn(_v : json::Json) { () }, fn(_e : comma_protocol::ApiError) { () })
+}

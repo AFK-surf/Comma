@@ -63,3 +63,14 @@ test "Router reply: two replies one read brings are one batch, a later one its o
   }
   debug_assert(comma_app_state::router_notice_workspace(opens) is Some(_), "it opens the Router's chat")
 }
+
+test "committed local files: a user message's local files reach the host once, to bind their snapshots" {
+  let r = signed_in()
+  let told : Array[Array[String]] = []
+  r.b.on_local_files_committed(fn(refs : Array[String]) { told.push(refs) })
+  let ref_id = "lfi1_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+  let sent = "{\"message_id\":\"u-9\",\"kind\":\"message\",\"actor_type\":\"user\",\"seq\":1,\"content\":[{\"type\":\"local_file\",\"local_file_ref\":\"" + ref_id + "\",\"display_name\":\"a.txt\",\"media_type\":\"text/plain\",\"size\":12}]}"
+  reply_snapshot(r, [sent])
+  reply_snapshot(r, [sent])
+  debug_assert(told.length() == 1 && told[0] == [ref_id], "told once: " + told.length().to_string())
+}

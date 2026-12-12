@@ -11,7 +11,7 @@ import "signals"
 
 ///|
 /// A pull request's checks: how many passed (the skipped among them), failed, were skipped, of all.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct PullChecks {
   passed : Int
   failed : Int
@@ -23,7 +23,7 @@ pub struct PullChecks {
 /// A coding Task's pull request (`CodingPullRequest`): its number (0 not said), title, description and head commit (""
 /// not said), `state` open, draft, merged or closed, `mergeable` mergeable, conflicting or unknown, its checks, and
 /// whether the branch moved past a merged one.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct PullView {
   url : String
   number : Int64
@@ -39,7 +39,7 @@ pub struct PullView {
 ///|
 /// A file a branch or a change holds: its path, `status` (added, deleted, removed, renamed, else modified), its lines
 /// added and removed (-1 not counted), whether it is binary or cut, and its diff (None too long, or binary).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct ChangedFile {
   path : String
   status : String
@@ -52,7 +52,7 @@ pub struct ChangedFile {
 
 ///|
 /// A commit of the branch: its sha, first line, author ("" not said) and when (Unix ms, 0 not said).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct ChangeCommit {
   sha : String
   title : String
@@ -62,7 +62,7 @@ pub struct ChangeCommit {
 
 ///|
 /// The branch's changes (`CodingChanges`): `github` where the sandbox is gone and they come from what it pushed.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct ChangesView {
   github : Bool
   base : String
@@ -92,7 +92,7 @@ pub fn changed_lines(files : Array[ChangedFile]) -> (Int, Int) {
 /// A Task's sandbox (`ChatTaskRun` `place {kind: sandbox}`, with its `facts`): its repository ("" none), the branch it
 /// starts from and its own, its state (starting, ready, stopped, lost, failed, ended) and why, who may see its screen
 /// ("" none), and what the server kept of its changes (files, lines added, removed) and pull request.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct SandboxView {
   owner : String
   name : String
@@ -116,7 +116,7 @@ pub fn SandboxView::repo(self : SandboxView) -> String {
 /// branch's changes (None not read) and whether the last read of them failed, the changes of the scope read beside them,
 /// the scope whose read failed ("-" none) and the one gone ("" none), its pull request once known, whether a request
 /// about it is on its way, and what of it is being opened (`terminal`, `screen`, "" nothing).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct CodingTask {
   task : String
   sandbox : Option[SandboxView]
@@ -186,7 +186,7 @@ pub fn PullView::standing_key(self : PullView) -> String {
 ///|
 /// A line of a diff: what it is (`hunk`, `meta`, `add`, `del`, `context`), its words, and its number in the file (the
 /// old file's for a removed line; 0 none).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct DiffRow {
   kind : String
   text : String
@@ -301,7 +301,7 @@ pub fn changes_address(pull : Option[PullView], repo : String, base : String, br
 /// A file of a Task as its Files list it: its preview's key (a message's attachment `att:<message>:<index>`, a Task
 /// together's own `file:<path>`), its message and index ("" and -1 for a folder's), its name, type ("" not said), whether
 /// it is a picture, its size and when it came (Unix ms, 0 not said).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct TaskFileRow {
   key : String
   message : String
@@ -315,7 +315,7 @@ pub struct TaskFileRow {
 
 ///|
 /// A GitHub repository's snapshot in a Task together (`RepoSnapshot`).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct RepoSnapshotRow {
   slug : String
   owner : String
@@ -335,7 +335,7 @@ pub fn RepoSnapshotRow::name(self : RepoSnapshotRow) -> String {
 
 ///|
 /// A Feishu or Lark document's snapshot (`TaskDocSnapshot`): its title and where it lives "" where not said.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct DocSnapshotRow {
   slug : String
   provider : String
@@ -349,7 +349,7 @@ pub struct DocSnapshotRow {
 /// A Task's files: whether they were read, being indexed or failed (`status` ready, indexing, error, "" not read yet),
 /// the files, and, in a Team Workspace's Task together (`team`), its snapshots, the sandbox changes to them (with their
 /// deleted list, "" none) and the slugs being refreshed or removed. A Task together keeps its files in its own folder.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct TaskFilesView {
   task : String
   status : String
@@ -451,7 +451,7 @@ pub fn snapshot_branch_problem(branch : String, base : String) -> String {
 ///|
 /// A sandbox's change to a snapshot under review (`PreviewState`): what it is of, being read, read (what names it, the
 /// base it goes into, its files), or refused.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct ChangeReview {
   task : String
   slug : String
@@ -479,7 +479,7 @@ pub fn ChangeReview::unshown(self : ChangeReview) -> Array[String] {
 ///|
 /// The repositories an import chooses from: `status` loading, ready, failed or `unconnected` (no GitHub account), each
 /// by owner, name and default branch; and the chosen one's branches (None being read).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct RepoChoices {
   status : String
   repos : Array[(String, String, String)]
@@ -493,7 +493,7 @@ pub struct RepoChoices {
 /// Someone in a Task together (TaskMembers.tsx `Row`): who (their User id, else their seat's address), by name, the
 /// address of a guest who joined by name ("" none), the host's seat a fresh link is sent for ("" none), whether their
 /// face is an "@" (not on Comma yet), whether they joined by the emailed link, and their part: host, invited, active.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct TaskPerson {
   id : String
   name : String
@@ -507,7 +507,7 @@ pub struct TaskPerson {
 ///|
 /// A Task together's people: the account's part (`host`, `member`), its membership ("" the host's), who is in it, and,
 /// where the host can add people after it started (`open`), how many it takes and has.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct TaskPeople {
   task : String
   role : String
@@ -532,7 +532,7 @@ pub let task_people_added_most : Int = 20
 
 ///|
 /// A run of a mail's line: its words, and where they go ("" words alone).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct MailRun {
   text : String
   href : String
@@ -540,7 +540,7 @@ pub struct MailRun {
 
 ///|
 /// An email as the sidebar reads it (MailPreviewPanel.tsx): its paragraphs of lines, each a list item or not.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct MailView {
   href : String
   title : String
@@ -553,7 +553,7 @@ pub struct MailView {
 ///|
 /// A still.fail chat's message: its number, whether a person wrote it, its words, when, and its card: what was chosen,
 /// whether it is closed, its options.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct StillfailRow {
   seq : Int64
   person : Bool
@@ -564,7 +564,7 @@ pub struct StillfailRow {
 
 ///|
 /// A still.fail chat (StillfailPreviewPanel.tsx): `status` need, running, done or failed.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct StillfailView {
   href : String
   title : String
@@ -577,7 +577,7 @@ pub struct StillfailView {
 
 ///|
 /// What a link tab shows: read, an email, a still.fail chat, or nothing it can show.
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum LinkView {
   LinkLoading
   LinkMail(MailView)
@@ -621,7 +621,7 @@ pub fn mail_provider(href : String) -> (String, String) {
 
 ///|
 /// What the Task's details and the sidebar's tabs ask of the host. A Task is its conversation's id.
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum WorkCmd {
   ReadTask(String)
   // (the scope: "" the whole branch, `uncommitted`, or a commit's sha)
@@ -664,7 +664,7 @@ pub enum WorkCmd {
 /// The end of something asked (comma_core `WorkDone`): what it was, its Task and what of it, whether it was done, the
 /// server's code and status where not, what the answer says of it, and words for what went wrong where the model says
 /// it ("" none).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct WorkEnd {
   op : String
   task : String
@@ -689,7 +689,7 @@ pub fn WorkEnd::said(self : WorkEnd, key : String) -> String {
 
 ///|
 /// What the bridge tells of a Task's work.
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum WorkFeed {
   // (the account's User id)
   Me(String)
@@ -784,6 +784,13 @@ pub fn AppModel::task_detail_of(self : AppModel, task : String) -> Option[TaskDe
     }
   }
   None
+}
+
+///|
+/// Whether Task `task`'s bound Worker is actively working now (`task_participant_statuses`: `bound_worker` listed with
+/// `state == "active"`, matching `activityFocus.ts` `task.worker?.active === true`).
+pub fn AppModel::worker_active(self : AppModel, task : String) -> Bool {
+  self.more.active_workers.get().contains(task)
 }
 
 ///|

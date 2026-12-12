@@ -19,6 +19,75 @@ defmodule SalixAgent.TailnetTestPeer do
   alias SalixAgent.Tailnet
   alias SalixAgent.Tailnet.{Gateway, Owner}
 
+  defmodule PortOwner do
+    @moduledoc false
+    use GenServer
+
+    def start(exe, args), do: GenServer.start(__MODULE__, {exe, args})
+
+    def control_url(pid), do: GenServer.call(pid, :control_url, :infinity)
+
+    def approve(pid, url), do: GenServer.call(pid, {:approve, url}, :infinity)
+
+    @impl true
+    def init({exe, args}) do
+      port =
+        Port.open({:spawn_executable, exe}, [
+          :binary,
+          :exit_status,
+          {:line, 65_536},
+          args: args
+        ])
+
+      {:ok, %{port: port, control_url: nil, waiters: [], pending_approve: nil, exited: nil}}
+    end
+
+    @impl true
+    def handle_call(:control_url, _from, %{control_url: url} = state) when is_binary(url),
+      do: {:reply, {:ok, url}, state}
+
+    def handle_call(:control_url, _from, %{exited: status} = state) when not is_nil(status),
+      do: {:reply, {:error, {:exited, status}}, state}
+
+    def handle_call(:control_url, from, state),
+      do: {:noreply, %{state | waiters: [from | state.waiters]}}
+
+    def handle_call({:approve, _url}, _from, %{exited: status} = state) when not is_nil(status),
+      do: {:reply, {:error, {:exited, status}}, state}
+
+    def handle_call({:approve, url}, from, %{port: port, pending_approve: nil} = state) do
+      true = Port.command(port, "approve " <> url <> "\n")
+      {:noreply, %{state | pending_approve: from}}
+    end
+
+    @impl true
+    def handle_info({port, {:data, {:eol, line}}}, %{port: port, control_url: nil} = state) do
+      url = Jason.decode!(line)["control_url"]
+      Enum.each(state.waiters, &GenServer.reply(&1, {:ok, url}))
+      {:noreply, %{state | control_url: url, waiters: []}}
+    end
+
+    def handle_info({port, {:data, {:eol, line}}}, %{port: port, pending_approve: from} = state)
+        when not is_nil(from) do
+      GenServer.reply(from, {:ok, line})
+      {:noreply, %{state | pending_approve: nil}}
+    end
+
+    def handle_info({port, {:exit_status, status}}, %{port: port} = state) do
+      Enum.each(state.waiters, &GenServer.reply(&1, {:error, {:exited, status}}))
+      if from = state.pending_approve, do: GenServer.reply(from, {:error, {:exited, status}})
+      {:noreply, %{state | waiters: [], pending_approve: nil, exited: status}}
+    end
+
+    def handle_info(_msg, state), do: {:noreply, state}
+
+    @impl true
+    def terminate(_reason, %{port: port}) do
+      if Port.info(port), do: Port.close(port)
+      :ok
+    end
+  end
+
   @doc "Start the tailnet; `target` receives the device's port 22."
   def start!(target \\ nil) do
     exe = Path.join(:code.priv_dir(:salix_agent), "tailnet_testpeer")
@@ -38,7 +107,45 @@ defmodule SalixAgent.TailnetTestPeer do
     %{port: port, control_url: control_url}
   end
 
+  @doc """
+  Start one tailnet peer process for an ExUnit `setup_all` block so serial
+  tests that do not assert a singleton peer list can share a single Go `tsnet`
+  boot. Each test binds its supervised gateway via `use_shared!/1`.
+  """
+  def start_shared_peer!(target \\ nil) do
+    exe = Path.join(:code.priv_dir(:salix_agent), "tailnet_testpeer")
+    source = Path.expand("../../../../tailnet-gateway", __DIR__)
+    ensure_testpeer_built!(exe, source)
+
+    args = if target, do: ["--target", target], else: []
+    {:ok, owner} = PortOwner.start(exe, args)
+
+    on_exit(fn ->
+      if Process.alive?(owner) do
+        try do
+          GenServer.stop(owner, :normal, 5_000)
+        catch
+          :exit, _ -> :ok
+        end
+      end
+    end)
+
+    {:ok, control_url} = PortOwner.control_url(owner)
+    %{owner: owner, control_url: control_url}
+  end
+
+  @doc "Point this test's supervised tailnet gateway at a shared `start_shared_peer!/1` peer."
+  def use_shared!(%{owner: _owner, control_url: control_url} = peer) do
+    use_gateway!(control_url)
+    peer
+  end
+
   @doc "Approve a node's login link, as a tailnet admin does."
+  def approve!(%{owner: owner}, url) do
+    {:ok, line} = PortOwner.approve(owner, url)
+    assert %{"ok" => true} = Jason.decode!(line)
+  end
+
   def approve!(%{port: port}, url) do
     true = Port.command(port, "approve " <> url <> "\n")
 

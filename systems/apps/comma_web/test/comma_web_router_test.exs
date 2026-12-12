@@ -1495,6 +1495,7 @@ defmodule CommaWeb.RouterTest do
     for {method, path, body} <- [
           {:get, "/v1/comma/me/profile", nil},
           {:patch, "/v1/comma/me/profile", %{"name" => "Mutated"}},
+          {:put, "/v1/comma/me/desktop-flags", %{"proactivity_enabled" => true}},
           {:put, "/v1/comma/me/avatar", %{}},
           {:get, "/v1/comma/me/avatar/avt_restricted", nil},
           {:delete, "/v1/comma/me/avatar", nil}
@@ -3537,18 +3538,8 @@ defmodule CommaWeb.RouterTest do
     prev_verify_base_url = SystemsRuntime.get_env(:salix_web, :twilio_verify_base_url)
     SystemsRuntime.Test.put_env(:salix_web, :public_base_url, "https://api.comma.example/")
 
-    twilio =
-      start_supervised!(
-        {Bandit,
-         plug: TwilioVerifyStub,
-         ip: {127, 0, 0, 1},
-         port: 0,
-         startup_log: false,
-         thousand_island_options: [num_acceptors: 2]}
-      )
-
-    {:ok, {_, twilio_port}} = ThousandIsland.listener_info(twilio)
-    SystemsRuntime.put_env(:salix_web, :twilio_verify_base_url, "http://127.0.0.1:#{twilio_port}")
+    twilio_base = SalixIM.TestSupport.BanditServer.serve_plug!(TwilioVerifyStub)
+    SystemsRuntime.put_env(:salix_web, :twilio_verify_base_url, twilio_base)
     SystemsRuntime.PersistentTerm.put({TwilioVerifyStub, :test_pid}, SystemsRuntime.Proc.self())
 
     on_exit(fn ->
@@ -3845,18 +3836,8 @@ defmodule CommaWeb.RouterTest do
   test "Comma user session sets the call voice, a custom voice and Router calls" do
     prev_base_url = SystemsRuntime.get_env(:salix_web, :openai_api_base_url)
 
-    openai =
-      start_supervised!(
-        {Bandit,
-         plug: OpenAIVoicesStub,
-         ip: {127, 0, 0, 1},
-         port: 0,
-         startup_log: false,
-         thousand_island_options: [num_acceptors: 2]}
-      )
-
-    {:ok, {_, openai_port}} = ThousandIsland.listener_info(openai)
-    SystemsRuntime.put_env(:salix_web, :openai_api_base_url, "http://127.0.0.1:#{openai_port}")
+    openai_base = SalixIM.TestSupport.BanditServer.serve_plug!(OpenAIVoicesStub)
+    SystemsRuntime.put_env(:salix_web, :openai_api_base_url, openai_base)
     SystemsRuntime.PersistentTerm.put({OpenAIVoicesStub, :test_pid}, SystemsRuntime.Proc.self())
 
     on_exit(fn ->
@@ -6163,18 +6144,73 @@ defmodule CommaWeb.RouterTest do
              "cloud_vm_station" => nil
            }
 
-    # The Cloud VM only once the Workspace's tenant has a VM provider.
+    # The Cloud VM only once the Workspace's Group has an Agent VMM Cloud VM.
     assert %{"kind" => "cloud_vm"} |> put.(token) |> expect_json(400)
 
-    {:ok, _} =
-      Salix.Control.Tenants.update(workspace["salix_tenant_id"], %{
-        "config" =>
-          Jason.encode!(%{
-            "vm" => %{
-              "default_provider" => "cloudflare",
-              "providers" => %{"cloudflare" => %{"enabled" => true}}
-            }
-          })
+    registration_id =
+      "host-" <> Integer.to_string(SystemsRuntime.Proc.unique_integer([:positive]))
+
+    {:ok, registration} =
+      SalixStore.AgentVMMFixtures.registration(%{
+        id: registration_id,
+        tenant_id: workspace["salix_tenant_id"],
+        group_id: group_id,
+        device_id: "host-device-#{registration_id}",
+        credential: String.duplicate("h", 32)
+      })
+
+    {:ok, pool} =
+      SalixStore.Compute.create_pool(%{
+        id: "host-pool-" <> registration_id,
+        tenant_id: workspace["salix_tenant_id"],
+        name: "Host",
+        region: "local",
+        provider_policy: %{"providers" => ["agent_vmm"]},
+        capabilities: ["runtime_exec"]
+      })
+
+    {:ok, environment} =
+      SalixStore.Compute.create_environment(%{
+        id: "host-project-" <> registration_id,
+        tenant_id: workspace["salix_tenant_id"],
+        owner_type: "project",
+        owner_id: "project-" <> registration_id,
+        pool_id: pool.id
+      })
+
+    {:ok, _binding} =
+      SalixStore.Compute.create_provider_binding(%{
+        id: "host-binding-" <> registration_id,
+        pool_id: pool.id,
+        environment_id: environment.id,
+        provider: "agent_vmm",
+        provider_ref: registration_id
+      })
+
+    Ecto.Changeset.change(registration, status: "ready", desired_enabled: true)
+    |> SalixStore.Repo.update!()
+
+    assert {:ok, :ok} =
+             SalixStore.AgentVMM.observe_registration(registration_id, "gateway-test", %{
+               "connectionEpoch" => "7",
+               "inventoryWatermark" => 0,
+               "inventory" => []
+             })
+
+    {:ok, _vm, :created} =
+      SalixStore.Compute.ensure_group_workload(%{
+        "tenant_id" => workspace["salix_tenant_id"],
+        "group_id" => group_id,
+        "provider" => "agent_vmm",
+        "provider_resource_id" => registration_id,
+        "provider_resource_name" =>
+          SalixStore.RuntimeIds.cloud_vm_provider_resource_name(group_id),
+        "env_id" => SalixStore.RuntimeIds.cloud_vm_env_id(group_id),
+        "device_id" => SalixStore.RuntimeIds.cloud_vm_device_id(group_id),
+        "connector_id" => SalixStore.RuntimeIds.cloud_vm_connector_id(group_id),
+        "alias" => "cloud-vm",
+        "status" => "ready",
+        "created_at" => SystemsClock.system_time(:millisecond)
       })
 
     assert %{"kind" => "cloud_vm"} |> put.(token) |> expect_json(200) ==
@@ -6205,7 +6241,7 @@ defmodule CommaWeb.RouterTest do
              "place" => station,
              "sandboxes" => false,
              "cloud_vm_retired" => false,
-             "cloud_vm_station" => nil
+             "cloud_vm_station" => SalixStore.RuntimeIds.cloud_vm_device_id(group_id)
            }
 
     other = email_login!("other-task-place@example.com")
@@ -6461,23 +6497,13 @@ defmodule CommaWeb.RouterTest do
     |> call()
     |> expect_json(403)
 
-    server =
-      start_supervised!(
-        {Bandit,
-         plug: DiscoveryProvider,
-         ip: {127, 0, 0, 1},
-         port: 0,
-         startup_log: false,
-         thousand_island_options: [num_acceptors: 2]}
-      )
-
-    {:ok, {_, port}} = ThousandIsland.listener_info(server)
+    provider_base = SalixIM.TestSupport.BanditServer.serve_plug!(DiscoveryProvider)
 
     response =
       :post
       |> json_conn(discovery_path, %{
         discovery_input
-        | "base_url" => "http://127.0.0.1:#{port}/v1"
+        | "base_url" => provider_base <> "/v1"
       })
       |> user_auth(token)
       |> call()
@@ -6733,6 +6759,174 @@ defmodule CommaWeb.RouterTest do
     assert SalixWeb.L4ES.max_sandboxes(tenant_id) == 5
   end
 
+  test "desktop flags apply only committed overrides and audit the revision" do
+    alias Comma.Proactivity.Availability, as: Proactivity
+    alias Comma.PointToAsk.Availability, as: Ask
+    path = "/v1/comma/admin/desktop-flags"
+    {session, token} = browser_cookie_login!("flags-admin@comma.surf", @admin_origin)
+    admin = &cookie_auth(&1, token, @admin_origin, session["session_id"])
+    get = fn -> :get |> conn(path) |> admin.() |> call() |> expect_json(200) end
+
+    put = fn attrs, status ->
+      :put |> json_conn(path, attrs) |> admin.() |> call() |> expect_json(status)
+    end
+
+    SystemsRuntime.Test.put_env(:comma_core, :proactivity_enabled, false)
+    SystemsRuntime.Test.put_env(:comma_core, :proactivity_user_ids, ["configured"])
+    SystemsRuntime.Test.put_env(:comma_core, :point_to_ask_enabled, false)
+    SystemsRuntime.Test.put_env(:comma_core, :point_to_ask_user_ids, [])
+    on_exit(&Comma.DesktopFeatureFlags.invalidate/0)
+    initial = get.()
+    assert map_size(initial["overrides"]) == 11
+    assert Enum.all?(initial["overrides"], fn {_, v} -> is_nil(v) end)
+    assert initial["config_defaults"] == initial["effective"]
+    assert initial["revision"] == 0
+    assert is_nil(initial["updated_at"])
+    assert Proactivity.enabled_for?("configured")
+    refute Ask.enabled_for?("configured")
+    refute Proactivity.enabled_for?("other")
+
+    attrs = %{
+      "confirmation" => "update-desktop-flags:comma",
+      "idempotency_key" => "desktop-initial",
+      "reason" => "Pause desktop ranking",
+      "expected_revision" => 0,
+      "overrides" => %{
+        "proactivity_enabled" => true,
+        "proactivity_lane_f_enabled" => false,
+        "proactivity_lane_tr_enabled" => true,
+        "point_to_ask_user_ids" => ["allowed"],
+        "proactive_image_enabled" => nil,
+        "proactive_image_user_ids" => ["allowed"],
+        "proactive_demo_enabled" => true,
+        "proactive_image_allow_tenant_pool" => true
+      }
+    }
+
+    saved = put.(attrs, 200)
+    assert saved == get.()
+    assert saved["revision"] == 1
+    assert {:ok, _, 0} = DateTime.from_iso8601(saved["updated_at"])
+    assert saved["effective"]["proactivity_lane_f_enabled"] == false
+    assert Proactivity.enabled_for?("other")
+    refute Proactivity.lane_f_enabled_for?("other")
+    assert Proactivity.lane_tr_enabled_for?("other")
+    assert Proactivity.image_enabled_for?("allowed")
+    refute Proactivity.image_enabled_for?("other")
+    assert Proactivity.demo_enabled_for?("other")
+    assert Proactivity.image_tenant_pool_allowed?()
+    assert Ask.enabled_for?("allowed")
+    refute Ask.enabled_for?("other")
+
+    event = Repo.get_by!(Comma.Admin.AuditEvent, idempotency_key: "desktop-initial")
+    assert event.outcome == "succeeded" and event.reason == attrs["reason"]
+    assert event.evidence["before"] == initial["overrides"]
+    assert event.evidence["after"] == saved["overrides"]
+
+    assert %{"error" => "revision_conflict"} =
+             put.(%{attrs | "idempotency_key" => "desktop-stale"}, 409)
+
+    next = %{
+      attrs
+      | "expected_revision" => 1,
+        "idempotency_key" => "desktop-second",
+        "overrides" => %{
+          "point_to_ask_enabled" => true,
+          "proactivity_lane_tr_enabled" => false,
+          "proactivity_enabled" => false,
+          "proactivity_user_ids" => []
+        }
+    }
+
+    assert %{"revision" => 2} = put.(next, 200)
+    assert Ask.enabled_for?("other")
+    refute Proactivity.enabled_for?("configured")
+    SystemsRuntime.Test.put_env(:comma_core, :proactivity_enabled, true)
+    refute Proactivity.enabled_for?("other")
+
+    saved =
+      put.(
+        %{
+          next
+          | "expected_revision" => 2,
+            "idempotency_key" => "desktop-third",
+            "overrides" => %{"proactivity_enabled" => nil}
+        },
+        200
+      )
+
+    assert saved["effective"]["proactivity_enabled"]
+    assert Proactivity.enabled_for?("other")
+    refute Proactivity.lane_tr_enabled_for?("other")
+    refute Proactivity.demo_enabled_for?("other")
+    refute Proactivity.lane_f_enabled_for?("other")
+    assert Ask.enabled_for?("other")
+
+    cleared =
+      put.(
+        %{
+          next
+          | "expected_revision" => 3,
+            "idempotency_key" => "desktop-clear",
+            "overrides" => initial["overrides"]
+        },
+        200
+      )
+
+    assert cleared["effective"] == cleared["config_defaults"]
+    refute Ask.enabled_for?("allowed")
+    assert Proactivity.lane_tr_enabled_for?("other")
+  end
+
+  test "desktop flags reject non-admin access, unknown fields and malformed commands" do
+    path = "/v1/comma/admin/desktop-flags"
+    {session, token} = browser_cookie_login!("flags-reader@example.com", @web_origin)
+    regular = &cookie_auth(&1, token, @web_origin, session["session_id"])
+
+    attrs = %{
+      "confirmation" => "update-desktop-flags:comma",
+      "idempotency_key" => "desktop-check",
+      "reason" => "Pause suggestions",
+      "expected_revision" => 0,
+      "overrides" => %{"proactivity_enabled" => false}
+    }
+
+    :get |> conn(path) |> regular.() |> call() |> expect_json(403)
+    :put |> json_conn(path, attrs) |> regular.() |> call() |> expect_json(403)
+
+    for {body, n} <-
+          Enum.with_index([
+            Map.put(attrs, "unexpected", true),
+            Map.put(attrs, "admin_command_id", "fake"),
+            Map.delete(attrs, "reason"),
+            Map.put(attrs, "confirmation", "wrong"),
+            Map.delete(attrs, "expected_revision"),
+            Map.put(attrs, "expected_revision", "0"),
+            Map.put(attrs, "overrides", %{}),
+            Map.put(attrs, "overrides", %{"bad" => nil}),
+            Map.put(attrs, "overrides", %{"proactivity_enabled" => "false"}),
+            Map.put(attrs, "overrides", %{"point_to_ask_user_ids" => ["", 2]})
+          ]) do
+      :put
+      |> json_conn(path, Map.put(body, "idempotency_key", "desktop-bad-#{n}"))
+      |> admin_auth()
+      |> call()
+      |> expect_json(400)
+    end
+
+    assert %{"revision" => 0} = :get |> conn(path) |> admin_auth() |> call() |> expect_json(200)
+
+    on_exit(&Comma.DesktopFeatureFlags.invalidate/0)
+
+    assert %{"revision" => 1} =
+             :put |> json_conn(path, attrs) |> admin_auth() |> call() |> expect_json(200)
+
+    audit = Repo.get_by!(Comma.Admin.AuditEvent, idempotency_key: "desktop-check")
+    assert audit.actor_type == "ops" and audit.outcome == "succeeded"
+    assert audit.action == "update_desktop_flags"
+    :put |> json_conn(path, attrs) |> admin_auth() |> call() |> expect_json(409)
+  end
+
   test "guest mode: admin enables it, guests reach only their Router chat, and sign-up redeems the claim" do
     {admin_session, admin_token} = browser_cookie_login!("guest-admin@comma.surf", @admin_origin)
 
@@ -6831,6 +7025,7 @@ defmodule CommaWeb.RouterTest do
     for {method, path} <- [
           {:get, "/v1/comma/auth/sessions"},
           {:get, "/v1/comma/billing/summary"},
+          {:put, "/v1/comma/me/desktop-flags"},
           {:post, "/v1/comma/guest-imports"}
         ] do
       assert %{"error" => "guest_signup_required"} =
@@ -8730,11 +8925,25 @@ defmodule CommaWeb.RouterTest do
   end
 
   # The device-connect observer runs apart from the connection.
-  defp nearby_eventually(predicate, attempts \\ 50) do
+  defp nearby_eventually(predicate, attempts \\ 50),
+    do: do_nearby_eventually(predicate, max(attempts, 0) * 20, 4, 1)
+
+  defp do_nearby_eventually(predicate, remaining_ms, yields_left, sleep_ms) do
     cond do
-      predicate.() -> true
-      attempts == 0 -> false
-      true -> SystemsRuntime.Proc.sleep(20) && nearby_eventually(predicate, attempts - 1)
+      predicate.() ->
+        true
+
+      yields_left > 0 ->
+        :erlang.yield()
+        do_nearby_eventually(predicate, remaining_ms, yields_left - 1, sleep_ms)
+
+      remaining_ms > 0 ->
+        step = min(sleep_ms, remaining_ms)
+        SystemsRuntime.Proc.sleep(step)
+        do_nearby_eventually(predicate, remaining_ms - step, 0, min(sleep_ms * 2, 20))
+
+      true ->
+        false
     end
   end
 

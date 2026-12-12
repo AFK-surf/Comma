@@ -56,7 +56,7 @@ pub fn revoke_others_body() -> json::Json {
 }
 
 // One open session (`AccountSession`, contract.ts).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct AccountSession {
   pub id : String
   pub device_label : Option[String]
@@ -306,7 +306,7 @@ pub fn billing_redeem_body(code : String, request_id : String) -> json::Json {
 }
 
 // `billingPlanSchema`.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct BillingPlan {
   pub plan_key : String
   // The package it grants (`package_code`, `package_version`): what the active subscription and a grant name it by.
@@ -381,7 +381,7 @@ fn credits(v : json::Json, key : String, path : String) -> Result[Option[Int64],
   }
 }
 
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct BillingSubscription {
   pub package_code : String
   pub package_version : String
@@ -398,7 +398,7 @@ pub struct BillingSubscription {
 /// One of the summary's `active_grants` (the fields the page reads): its package (None: no plan's), the credits it
 /// started with and has left, when it ends (ISO, "" never) and where it came from (`subscription_cycle`,
 /// `redeem_subscription_cycle`, `stripe_checkout`, …).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct BillingGrant {
   pub id : String
   pub package_code : Option[String]
@@ -414,7 +414,7 @@ pub struct BillingGrant {
 /// Monthly subscription credit usage (`billing.ts` `planUsage`): how much of the active cycle grant(s) has been used,
 /// credits left outside the cycle grant(s), and when the cycle ends (`ends_kind`: `"resets"`, `"ends"`, `"expires"`,
 /// or `""`; `ends_epoch_sec` or `ends_iso`).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct PlanUsage {
   pub used_percent : Int
   pub other_credits : Int64
@@ -424,7 +424,7 @@ pub struct PlanUsage {
 }
 
 // `billingSummarySchema` (the fields Settings › Usage & billing and credit warnings show).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct BillingSummary {
   pub billing_account_id : String
   pub current_credits : Int64
@@ -664,7 +664,7 @@ pub fn plan_usage(s : BillingSummary) -> Option[PlanUsage] {
 ///|
 /// A workspace's credit warning (`billing.ts` `CreditWarning`): `threshold` in `{50, 10, 5, 0}` (`0` = exhausted),
 /// `percent` remaining (0..100), and `exhaustion_scope` (`""` personal, `"team_member_cap"`, or `"team_pool_exhausted"`).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct CreditWarning {
   pub threshold : Int
   pub percent : Int
@@ -743,7 +743,7 @@ pub fn billing_cancel_path(workspace : String) -> String {
 ///|
 /// `billingChangePreviewSchema`: what a plan change would cost now, the quote the change is then made under, and its
 /// effect (upgrade, downgrade or keep_current).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct BillingPreview {
   pub amount_minor : Int64
   pub currency : String
@@ -825,7 +825,7 @@ pub fn label_policy_body(auto : Bool) -> json::Json {
   jobj([("approval_policy", jstr(if auto { "auto" } else { "ask" }))])
 }
 
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct TaskLabel {
   pub id : String
   pub name : String
@@ -834,7 +834,7 @@ pub struct TaskLabel {
   pub created_at : Option[Double]
 }
 
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct LabelCatalog {
   pub auto : Bool
   pub labels : Array[TaskLabel]
@@ -851,7 +851,7 @@ pub struct LabelCatalog {
 /// An Agent's label proposal (`TaskLabelProposal`, contract.ts): what it would change (`op`: create | update | delete |
 /// apply), the labels it names (a batch, or the older single label's `name`, `color` and `description`), the label it
 /// targets (`label_id`), its Task (`conversation_id`, `conversation_title`), the Agent's summary, and where it stands.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct LabelProposal {
   pub id : String
   pub op : String
@@ -986,7 +986,7 @@ pub fn unarchive_body(version : Double) -> json::Json {
   jobj([("expected_updated_at", if version == version.floor() { jint(version.to_int64()) } else { json::Json::Float(version) })])
 }
 
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct ArchivedTask {
   pub id : String
   pub group_id : String
@@ -1020,7 +1020,7 @@ pub fn task_share_path(group : String, conversation : String) -> String {
   conversation_path(group, conversation) + "/share"
 }
 
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct SharedTask {
   pub id : String
   pub title : String
@@ -1068,7 +1068,7 @@ pub fn proactive_body(enabled : Bool, request_id : String) -> json::Json {
   jobj([("enabled", json::Json::Bool(enabled)), ("request_id", jstr(request_id))])
 }
 
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct BriefingSource {
   pub connection_id : String
   pub app_name : String
@@ -1076,7 +1076,7 @@ pub struct BriefingSource {
   pub enabled : Bool
 }
 
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct BriefingSettings {
   pub member_mode : Bool
   pub auto_sources : Bool
@@ -1246,14 +1246,14 @@ pub fn voice_update_key_body(name : Option[String], active : Option[Bool]) -> js
   jobj(fs)
 }
 
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct VoiceNumber {
   pub e164 : String
   pub verified : Bool
   pub pin_set : Bool
 }
 
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct VoiceLine {
   pub lines : Array[String]
   pub numbers : Array[VoiceNumber]
@@ -1370,7 +1370,7 @@ pub fn decode_voice_line(v : json::Json, path : String) -> Result[VoiceLine, Dec
   Ok(VoiceLine::{ lines, numbers, ready, readiness_reason, call_ready, voice_kind, voice_name, custom_voice_name, custom_voice_desc, router_calls, voices })
 }
 
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct VoicePreview {
   pub content_type : String
   pub audio : String
@@ -1384,7 +1384,7 @@ pub fn decode_voice_preview(v : json::Json, path : String) -> Result[VoicePrevie
   })
 }
 
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct VoiceKey {
   pub key_id : String
   pub name : String
@@ -1394,7 +1394,7 @@ pub struct VoiceKey {
   pub last_used_at : Option[Double]
 }
 
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct VoiceKeyCreated {
   pub key_id : String
   pub name : String
@@ -1514,7 +1514,7 @@ pub fn decline_task_request_body(reason : String) -> json::Json {
   if r == "" { jobj([]) } else { jobj([("reason", jstr(r))]) }
 }
 
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct IncomingTaskRequest {
   pub id : String
   // The sender's User id ("" not said): People's person's Tasks match it (PersonTasks.tsx:251).
@@ -1538,7 +1538,7 @@ pub struct IncomingTaskRequest {
 
 // `cftSourceSchema` (task-requests.ts:82): the organization and Swarm a Comma for Teams request came from, the chat its
 // reply goes back to (provider, chat, thread), and the reply's draft while it waits for the owner.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct CftSource {
   pub kind : String
   pub org_name : Option[String]
@@ -1549,7 +1549,7 @@ pub struct CftSource {
 
 // A reply's status is pending_review | publishing | published | published_confirmed | suppressed | publish_uncertain;
 // `published_at` Unix seconds.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct CftReply {
   pub status : String
   pub draft : Option[String]
@@ -1651,7 +1651,7 @@ pub fn cft_reply_path(workspace : String, request : String, endpoint : String) -
 }
 
 // What a held reply is answered with (CftReplyReview.tsx `perform`).
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum CftReplyAction {
   // Published: with the draft as the owner edited it (None: as it stands).
   Publish(Option[String])
@@ -1679,7 +1679,7 @@ pub fn cft_reply_body(a : CftReplyAction) -> json::Json {
 // Where an accepted request's Task runs (task-requests.ts:292 `placement`): where the workspace's default puts it, or
 // in Comma's cloud on a model (a catalog model's id; "" Comma's built-in one). `allow_paid` goes with a catalog model
 // where the workspace bills the person.
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum AcceptPlace {
   PlaceDefault
   // Implicit Comma built-in in a personal workspace (`explicit == false`): omits `model`, sends `runs_on: {kind: salix}`.
@@ -1713,7 +1713,7 @@ pub fn accept_task_request_body_on(place : AcceptPlace, personal_billing : Bool)
 
 // The requests the person sent (`sentSchema`, task-requests.ts:156): the workspace each went to and its owner, what
 // came of it, its Task's status and reply as the Task last reported them. Times are Unix seconds.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct SentTaskRequest {
   pub id : String
   pub workspace_name : String
@@ -1816,7 +1816,7 @@ pub fn send_request_body(content : String, key : String, workspace : String) -> 
   jobj(pairs)
 }
 
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct RequestPerson {
   pub id : String
   pub name : Option[String]
@@ -1841,7 +1841,7 @@ fn opt_person(v : json::Json, key : String, path : String) -> Result[Option[Requ
   }
 }
 
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct RequestGrant {
   pub id : String
   pub active : Bool
@@ -1887,7 +1887,7 @@ pub fn decode_request_grants(v : json::Json, path : String) -> Result[Array[Requ
   Ok(out)
 }
 
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct RequestTarget {
   pub grant_id : String
   pub workspace_name : Option[String]
@@ -1951,7 +1951,7 @@ pub fn decode_request_people(v : json::Json, path : String) -> Result[Array[Requ
 
 // One person of People (`TaskRequestContact`): the grant they hold from this workspace (they send requests here) and
 // its mode, the grant of theirs the person may ask through, blocked in a Team workspace.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct Contact {
   pub id : String
   pub name : String
@@ -2057,7 +2057,7 @@ pub fn contacts_of(workspace : String, grants : Array[RequestGrant], targets : A
 /// A Task together another person hosts that the account was invited to or is in (`GET /v1/comma/collaborations
 /// ?workspace_id=`, collaborations.ex:876): its row, its status (invited | active), title, Task, host, its people's
 /// User ids and statuses, and when it was offered (seconds).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct PersonCollab {
   pub id : String
   pub status : String
@@ -2173,7 +2173,7 @@ pub fn router_instructions_path(group : String) -> String {
 }
 
 // A model an agent or a Task runs: Comma's own, or a catalog model through a profile (`catalogSelectionSchema`).
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum ModelChoice {
   Builtin
   // (model, reasoning_effort (None its default), profile_id (None the system's choice), allow_paid)
@@ -2210,7 +2210,7 @@ fn decode_choice(v : Option[json::Json], path : String) -> Result[ModelChoice, D
   }
 }
 
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct AgentModels {
   pub router_agent : String
   // The Router Agent's stored name (`settingsAgentSchema.name`): what chat rows call it (routerDisplayName.ts).
@@ -2255,7 +2255,7 @@ pub fn decode_agent_models(v : json::Json, path : String) -> Result[AgentModels,
 
 // A plan's window of its quota (`modelProfileSchema.quota.windows`): its period, what is left (None unknown), when it
 // resets, the one model it is of.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct QuotaWindow {
   pub period : String
   pub remaining : Option[Double]
@@ -2264,13 +2264,14 @@ pub struct QuotaWindow {
 }
 
 // A profile (`modelProfileSchema`): a signed-in subscription or a provider API key.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct ModelProfile {
   pub id : String
   pub name : String
   pub source : String
   pub key_hint : Option[String]
   pub models : Array[String]
+  pub model_info : Array[(String, String, Array[String], Bool)]
   pub disabled : Bool
   // credential_kind is subscription_oauth
   pub subscription : Bool
@@ -2308,6 +2309,7 @@ pub fn decode_model_profile(v : json::Json, path : String) -> Result[ModelProfil
     source,
     key_hint: nullish_str(v, "key_hint", path)?,
     models: match v.get("models") { Some(json::Json::Array(_)) => opt_str_array(v, "models", path)?.unwrap_or([]); _ => [] },
+    model_info: decode_profile_model_info(v, path),
     disabled: req_bool(v, "disabled", path)?,
     subscription: req_str(v, "credential_kind", path)? == "subscription_oauth",
     status: req_str(v, "status", path)?,
@@ -2318,6 +2320,27 @@ pub fn decode_model_profile(v : json::Json, path : String) -> Result[ModelProfil
     observed_at: match quota { Some(q) => q.get_str("observed_at").unwrap_or(""); None => "" },
     windows,
   })
+}
+
+fn decode_profile_model_info(v : json::Json, path : String) -> Array[(String, String, Array[String], Bool)] {
+  let info : Array[(String, String, Array[String], Bool)] = []
+  match v.get("model_info") {
+    Some(json::Json::Object(entries)) => {
+      for entry in entries.entries() {
+        let mp = path + ".model_info." + entry.0
+        if !(entry.1 is json::Json::Object(_)) {
+          return []
+        }
+        match (opt_str(entry.1, "name", mp), opt_str_array(entry.1, "efforts", mp), opt_bool(entry.1, "listed", mp)) {
+          (Ok(name), Ok(efforts), Ok(listed)) =>
+            info.push((entry.0, name.unwrap_or(entry.0), efforts.unwrap_or([]), listed.unwrap_or(true)))
+          _ => return []
+        }
+      }
+    }
+    _ => ()
+  }
+  info
 }
 
 // A page of profiles (`profilePageSchema`): its accounts and the next page's cursor ("" none).
@@ -2336,7 +2359,7 @@ pub fn profile_change_body(version : String, field : String, value : json::Json)
 }
 
 // A catalog model (`modelCatalogSchema.models`): its routes, each the protocol a source serves it over.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct CatalogModel {
   pub id : String
   pub name : String
@@ -2344,17 +2367,19 @@ pub struct CatalogModel {
   pub vendor : String
   pub listed : Bool
   pub efforts : Array[String]
-  pub routes : Array[(String, String)]
+  pub in_catalog : Bool
+  pub routes : Array[(String, String, String)]
   // (`listed_routes`: per plan source, the request id and protocol of a route only a subscription that lists the model
   // among its `models` serves)
   pub listed_routes : Array[(String, String, String)]
 }
 
 // Every model Comma can route, each source's name and the sources that need an endpoint of their own.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct ModelCatalog {
   pub models : Array[CatalogModel]
   pub names : Array[(String, String)]
+  pub vendors : Array[(String, String)]
   pub endpoint_required : Array[String]
 }
 
@@ -2362,10 +2387,15 @@ pub fn decode_model_catalog(v : json::Json, path : String) -> Result[ModelCatalo
   let _ = obj_of(v, path)?
   let required : Array[String] = []
   let names : Array[(String, String)] = []
+  let vendors : Array[(String, String)] = []
   match v.get("sources") {
     Some(json::Json::Object(o)) => {
       for e in o.entries() {
         names.push((e.0, req_str(e.1, "name", path + ".sources." + e.0)?))
+        match e.1.get_str("vendor") {
+          Some(vendor) => vendors.push((e.0, vendor))
+          None => ()
+        }
         if e.1.get_bool("endpoint_required").unwrap_or(false) {
           required.push(e.0)
         }
@@ -2376,9 +2406,14 @@ pub fn decode_model_catalog(v : json::Json, path : String) -> Result[ModelCatalo
   let models : Array[CatalogModel] = []
   for i, m in req_array(v, "models", path)? {
     let mp = path + ".models[" + i.to_string() + "]"
-    let routes : Array[(String, String)] = []
+    let routes : Array[(String, String, String)] = []
     match m.get("routes") {
-      Some(json::Json::Object(o)) => { for e in o.entries() { routes.push((e.0, catalog_protocol(e.1, mp + ".routes." + e.0)?)) } }
+      Some(json::Json::Object(o)) => {
+        for e in o.entries() {
+          let rp = mp + ".routes." + e.0
+          routes.push((e.0, e.1.get_str("model").unwrap_or(""), catalog_protocol(e.1, rp)?))
+        }
+      }
       _ => return Err(DecodeError::new(mp + ".routes", "expected object"))
     }
     let listed_routes : Array[(String, String, String)] = []
@@ -2393,9 +2428,9 @@ pub fn decode_model_catalog(v : json::Json, path : String) -> Result[ModelCatalo
       _ => return Err(DecodeError::new(mp + ".listed_routes", "expected object"))
     }
     let listed = m.get_bool("listed").unwrap_or(true)
-    models.push(CatalogModel::{ id: req_str(m, "id", mp)?, name: req_str(m, "name", mp)?, family: opt_str(m, "family", mp)?.unwrap_or(""), vendor: req_str(m, "vendor", mp)?, listed, efforts: opt_str_array(m, "efforts", mp)?.unwrap_or([]), routes, listed_routes })
+    models.push(CatalogModel::{ id: req_str(m, "id", mp)?, name: req_str(m, "name", mp)?, family: opt_str(m, "family", mp)?.unwrap_or(""), vendor: req_str(m, "vendor", mp)?, listed, efforts: opt_str_array(m, "efforts", mp)?.unwrap_or([]), in_catalog: true, routes, listed_routes })
   }
-  Ok(ModelCatalog::{ models, names, endpoint_required: required })
+  Ok(ModelCatalog::{ models, names, vendors, endpoint_required: required })
 }
 
 // (a route's protocol, one of schemas.ts's `modelProtocolSchema`)
@@ -2430,7 +2465,7 @@ pub fn servable(m : CatalogModel, p : ModelProfile, c : ModelCatalog) -> Bool {
   let mut listed_as = ""
   for r in m.routes {
     if protocol == "" && r.0 == p.source {
-      protocol = r.1
+      protocol = r.2
     }
   }
   if protocol == "" {
@@ -2456,6 +2491,9 @@ pub fn servable(m : CatalogModel, p : ModelProfile, c : ModelCatalog) -> Bool {
   }
   if !p.subscription {
     return false
+  }
+  if !m.in_catalog {
+    return p.models.contains(listed_as)
   }
   let key = model_key(listed_as)
   for id in p.models {
@@ -2545,20 +2583,139 @@ pub fn profile_usable(p : ModelProfile) -> Bool {
   !p.disabled && (!p.subscription || p.status == "active" || p.status == "connected")
 }
 
-// The models to choose from (model-view.ts `choosable`): the catalog's, then what Custom endpoints list that it does
-// not know (no efforts, vendor `custom`).
+// The fixed wire protocol of each subscription pool and its vendor in older catalogs.
+fn plan_protocol(source : String) -> String {
+  match source {
+    "codex" | "grok" => "responses"
+    "claude" | "kimi-code" => "anthropic"
+    "github-copilot" => "chat_completions"
+    _ => ""
+  }
+}
+
+fn plan_vendor(c : ModelCatalog, source : String) -> String {
+  for entry in c.vendors {
+    if entry.0 == source {
+      return entry.1
+    }
+  }
+  match source {
+    "codex" => "openai"
+    "claude" => "anthropic"
+    "grok" => "xai"
+    "kimi-code" => "kimi"
+    "github-copilot" => "github-copilot"
+    _ => "custom"
+  }
+}
+
+fn add_catalog_model_key(keys : Map[String, Bool], id : String) -> Unit {
+  let key = model_key(id)
+  keys.set(key, true)
+  let alias_key = StringBuilder::new()
+  let mut start = 0
+  for i in 1..<key.length() {
+    if i + 1 < key.length() && key.code_unit_at(i).to_int() == 46 &&
+      model_key_digit(key.code_unit_at(i - 1).to_int()) && model_key_digit(key.code_unit_at(i + 1).to_int()) {
+      alias_key.write_string(key.slice(start, i).to_string())
+      alias_key.write_string("-")
+      start = i + 1
+    }
+  }
+  if start > 0 {
+    alias_key.write_string(key.slice(start, key.length()).to_string())
+    keys.set(alias_key.to_string(), true)
+  }
+}
+
+fn model_listing(p : ModelProfile, id : String) -> (String, Array[String], Bool) {
+  for info in p.model_info {
+    if info.0 == id {
+      return (info.1, info.2, info.3)
+    }
+  }
+  (id, [], true)
+}
+
+fn catalog_model_keys(c : ModelCatalog, source : String) -> Map[String, Bool] {
+  let keys : Map[String, Bool] = Map::new()
+  for m in c.models {
+    add_catalog_model_key(keys, m.id)
+    for r in m.routes {
+      if r.0 == source && r.1 != "" {
+        add_catalog_model_key(keys, r.1)
+      }
+    }
+    for r in m.listed_routes {
+      if r.0 == source {
+        add_catalog_model_key(keys, r.1)
+      }
+    }
+  }
+  keys
+}
+
+// The catalog's models and the additional ids that Profiles list (model-view.ts `choosable`).
 pub fn choosable(c : ModelCatalog, profiles : Array[ModelProfile]) -> Array[CatalogModel] {
   let out = c.models.copy()
-  let known : Array[String] = []
-  for m in c.models {
-    known.push(m.id)
+  let known : Map[String, Int] = Map::new()
+  for i, m in c.models {
+    known.set(m.id, i)
+  }
+  let keys_by_source : Map[String, Map[String, Bool]] = Map::new()
+  for active in [true, false] {
+    for p in profiles {
+      let protocol = plan_protocol(p.source)
+      if !p.subscription || protocol == "" || p.models.length() == 0 {
+        continue
+      }
+      let keys = match keys_by_source.get(p.source) {
+        Some(keys) => keys
+        None => {
+          let keys = catalog_model_keys(c, p.source)
+          keys_by_source.set(p.source, keys)
+          keys
+        }
+      }
+      let vendor = plan_vendor(c, p.source)
+      let ready = profile_usable(p)
+      for id in p.models {
+        if (ready && !p.disabled_models.contains(id)) != active {
+          continue
+        }
+        if keys.get(model_key(id)) is Some(_) {
+          continue
+        }
+        let (name, efforts, listed) = model_listing(p, id)
+        match known.get(id) {
+          Some(i) => {
+            let model = out[i]
+            let routes = model.listed_routes.copy()
+            if !routes.contains((p.source, id, protocol)) {
+              routes.push((p.source, id, protocol))
+            }
+            out[i] = CatalogModel::{
+              ..model,
+              name: if active && model.name == id && name != "" { name } else { model.name },
+              efforts: if active && model.efforts.length() == 0 { efforts } else { model.efforts },
+              listed: model.listed || (active && listed),
+              listed_routes: routes,
+            }
+          }
+          None => {
+            known.set(id, out.length())
+            out.push(CatalogModel::{ id, name, family: "", vendor, listed, efforts, in_catalog: false, routes: [], listed_routes: [(p.source, id, protocol)] })
+          }
+        }
+      }
+    }
   }
   for p in profiles {
     if p.source == "custom" {
       for id in p.models {
-        if !known.contains(id) {
-          known.push(id)
-          out.push(CatalogModel::{ id, name: id, family: "", vendor: "custom", listed: true, efforts: [], routes: [], listed_routes: [] })
+        if known.get(id) is None {
+          known.set(id, out.length())
+          out.push(CatalogModel::{ id, name: id, family: "", vendor: "custom", listed: true, efforts: [], in_catalog: false, routes: [], listed_routes: [] })
         }
       }
     }
@@ -2609,13 +2766,13 @@ pub fn condensed_workspace_ops_path(group : String) -> String {
   condensed_workspace_path(group) + "/operations"
 }
 
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct CondensedStatement {
   pub id : String
   pub text : String
 }
 
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct CondensedWorkspace {
   pub enabled : Bool
   pub revision : Int64
@@ -2666,7 +2823,7 @@ pub fn station_enrollments_path(workspace : String) -> String {
   "/v1/comma/workspaces/" + enc(workspace) + "/stations/enrollments"
 }
 
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct StationEnrollment {
   pub token : String
   pub command : String
@@ -2687,7 +2844,7 @@ pub fn decode_station_enrollment(v : json::Json, path : String) -> Result[Statio
 ///|
 /// An invite of the workspace's not yet used (`grantSchema` with status `invited`): its id, its link, and when it ends
 /// (seconds, None never said).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct RequestInvite {
   pub id : String
   pub url : String
@@ -2785,7 +2942,7 @@ pub fn invite_accept_body(workspace : String) -> json::Json {
 /// Whose invite a link is (`taskRequests.invitePreview`): the inviter's workspace and its owner, whether it is the
 /// person's own, the workspace the inviter may send back to and how its requests run there (id, name, auto), and when
 /// it ends.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct InvitePreview {
   pub workspace_name : String
   pub owner_name : String
@@ -2834,7 +2991,7 @@ pub fn decode_invite_accepted(v : json::Json, path : String) -> Result[Bool, Dec
 ///|
 /// A chat account linked to the person (`linkSchema`): its id, the chat app, the account's name, email, organization
 /// and bot (each "" unknown).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct ProviderLink {
   pub id : String
   pub provider : String
@@ -2897,7 +3054,7 @@ pub fn decode_own_mode(v : json::Json, path : String) -> Result[Bool, DecodeErro
 
 ///|
 /// An organization linked to the person's own Comma (`personalLinkSchema`): its id and name.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct CftPersonalLink {
   pub org_id : String
   pub org_name : String
@@ -2966,7 +3123,7 @@ pub fn model_profiles_oauth_attempt_path(workspace : String, attempt : String) -
   model_profiles_oauth_path(workspace) + "/" + enc(attempt)
 }
 
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct SubscriptionSignIn {
   pub id : String
   pub url : String
@@ -3002,7 +3159,7 @@ pub fn subscription_sign_in_complete_body(code : String) -> json::Json {
   jobj([("code", jstr(code))])
 }
 
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum SubscriptionSignInPoll {
   PollPending(Int)
   PollDone(ModelProfile)
@@ -3055,7 +3212,7 @@ pub fn provisioning_wait_ms(v : json::Json) -> Option[Int] {
 
 ///|
 /// A request sent to an organization's Swarm (task-requests.ts `swarmRequestSchema` :221-243).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct SwarmRequest {
   pub id : String
   pub title : String
@@ -3070,7 +3227,7 @@ pub struct SwarmRequest {
 
 ///|
 /// A page of the Swarm requests the workspace sent (`swarmSentSchema`): its rows and the cursor of the next ("" none).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct SwarmSentPage {
   pub data : Array[SwarmRequest]
   pub next_cursor : String
@@ -3078,7 +3235,7 @@ pub struct SwarmSentPage {
 
 ///|
 /// An organization whose Swarms the workspace may ask (`swarmTargetsSchema`): its id, name and Swarms (id, name).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct SwarmTargetOrg {
   pub org_id : String
   pub org_name : String

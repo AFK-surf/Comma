@@ -863,9 +863,9 @@ pub fn choose_language(m : comma_app_state::AppModel, id : String) -> Unit {
 }
 
 // (a toggle that shows the model's value and changes it through an action)
-fn model_toggle(parent : view::View, on : () -> Bool, turn : (Bool) -> Unit, label : String) -> Unit {
+fn model_toggle(parent : view::View, on : () -> Bool, turn : (Bool) -> Unit, label : String, disabled~ : () -> Bool = fn() { false }) -> Unit {
   // (SettingsPanel.tsx: `<Toggle size="md" slim>`)
-  let _ = comma_ui::toggle_node(parent, on, turn, fn() { label }, size=comma_ui::ControlSize::ControlMd, slim=true, under=fn() { comma_ui::colors().main_panel_item_bg })
+  let _ = comma_ui::toggle_node(parent, on, turn, fn() { label }, disabled~, size=comma_ui::ControlSize::ControlMd, slim=true, under=fn() { comma_ui::colors().main_panel_item_bg })
 }
 
 fn appearance_category(c : view::View, f : Frame, studio_open : signals::Signal[Bool]) -> Unit {
@@ -1637,7 +1637,7 @@ let dialog_from : Double = 0.97
 
 ///|
 /// A second-level page pushed inside a Settings category (shared by Tailscale, Team Plugins, Team General edit).
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum SettingsSubpage {
   TailscaleEdit
   TeamPluginDetail(String)

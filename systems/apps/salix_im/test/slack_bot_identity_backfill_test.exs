@@ -229,11 +229,7 @@ defmodule SalixIM.SlackBotIdentityBackfillTest do
   test "apply failure does not advance the page cursor after an earlier success" do
     {first_key, _first} = seed_connect("group-a", "connect-1")
     {second_key, _second} = seed_connect("group-a", "connect-2")
-    port = free_port()
-
-    start_supervised!(
-      {Bandit, plug: MockSlackAPI, port: port, thousand_island_options: [num_acceptors: 2]}
-    )
+    port = SalixIM.TestSupport.BanditServer.start_plug!(MockSlackAPI)
 
     SystemsRuntime.put_env(:salix_im, :slack_api_base_url, "http://127.0.0.1:#{port}/api")
 
@@ -294,13 +290,6 @@ defmodule SalixIM.SlackBotIdentityBackfillTest do
     after
       20 -> Enum.reverse(messages)
     end
-  end
-
-  defp free_port do
-    {:ok, socket} = :gen_tcp.listen(0, [:binary, active: false, reuseaddr: true])
-    {:ok, {_address, port}} = :inet.sockname(socket)
-    :ok = :gen_tcp.close(socket)
-    port
   end
 
   defp restore_env(app, key, nil), do: SystemsRuntime.delete_env(app, key)

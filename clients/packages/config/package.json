@@ -8,8 +8,5 @@
       "types": "./src/index.ts",
       "default": "./src/index.ts"
     }
-  },
-  "devDependencies": {
-    "typescript": "^6.0.3"
   }
 }

@@ -26,6 +26,8 @@ import "signals"
 import "ui"
 import "utf16"
 
+extern "C" fn comma_audio_play_wav(path : Ptr) -> Int
+
 ///|
 /// The files the desktop keeps in its data directory beside the core's cache and vault (and its recordings,
 /// `recording-<n>.wav`; `mac-apps` holds the Mac apps' switches, mac_apps_host.pion): what a reset removes.
@@ -299,7 +301,14 @@ pub fn desk_step_with(w : World, cmd : DeskCmd, emit : (DeskEv) -> Unit, sleep_g
     }
     DeskCmd::Play(file) =>
       if file != "" && fs_exists(w, file) {
-        let _ = proc_exec_capture(w, play_command(desktop_os(), file))
+        if desktop_os() == DesktopOs::Windows {
+          let _ = comma_audio_play_wav(file.as_cstr())
+        } else {
+          let cmd = play_command(desktop_os(), file)
+          if cmd.length() > 0 {
+            let _ = proc_exec_capture(w, cmd)
+          }
+        }
       }
     DeskCmd::Rpc(program, args, method, params) => {
       let p = match json::parse(params) {
@@ -1193,19 +1202,12 @@ pub fn DeskHost::reveal_download(self : DeskHost) -> Bool {
 
 ///|
 /// How `os` plays a sound file (notificationSound.ts's `new Audio(...).play()`), on the desk's thread, never the
-/// window's: afplay on macOS and PulseAudio's paplay (else ALSA's aplay) on Linux, started in the background; on
-/// Windows PowerShell's SoundPlayer, whose sample the desk's thread waits out (a second or two).
+/// window's: afplay on macOS and PulseAudio's paplay (else ALSA's aplay) on Linux, started in the background; Windows
+/// plays directly via WinMM `PlaySoundW` (`comma_audio_play_wav`) with no subprocess or console window, so
+/// `play_command` returns `[]` on Windows.
 pub fn play_command(os : DesktopOs, file : String) -> Array[String] {
   match os {
-    DesktopOs::Windows => {
-      // (a PowerShell literal: its quotes doubled)
-      let sb = StringBuilder::new()
-      for i in 0..<file.length() {
-        let ch = file.slice(i, i + 1)
-        sb.write_string(if ch == "'" { "''" } else { ch })
-      }
-      ["powershell.exe", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", "(New-Object Media.SoundPlayer '" + sb.to_string() + "').PlaySync()"]
-    }
+    DesktopOs::Windows => []
     DesktopOs::MacOS => ["/bin/sh", "-c", "afplay " + sh_quote(file) + " >/dev/null 2>&1 &"]
     _ => ["/bin/sh", "-c", "(paplay " + sh_quote(file) + " || aplay -q " + sh_quote(file) + ") >/dev/null 2>&1 &"]
   }

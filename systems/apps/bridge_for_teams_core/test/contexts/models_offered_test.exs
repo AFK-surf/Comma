@@ -41,7 +41,8 @@ defmodule BridgeForTeams.ModelsOfferedTest do
              "team-model" => %{
                "served_by" => "api_key",
                "key_sources" => ["Team gateway"],
-               "label" => "Team model"
+               "label" => "Team model",
+               "in_catalog" => false
              }
            }}
 
@@ -116,6 +117,32 @@ defmodule BridgeForTeams.ModelsOfferedTest do
     refute Models.allowed?(org, choice("glm-5", true), catalog())
   end
 
+  test "allowed subscription discoveries keep their label, vendor and effort" do
+    id = "gpt-7-preview"
+    selected = Map.put(choice(id), "reasoning_effort", "medium")
+    org = %Organization{allowed_models: [selected]}
+
+    served =
+      {:ok,
+       %{
+         id => %{
+           "in_catalog" => false,
+           "served_by" => "subscription",
+           "label" => "GPT-7 Preview",
+           "vendor" => "openai",
+           "efforts" => ["medium"]
+         }
+       }}
+
+    assert [
+             %{
+               "label" => "GPT-7 Preview · medium",
+               "vendor" => "openai",
+               "choice" => ^selected
+             }
+           ] = offered(org, served)
+  end
+
   test "offers every allowed choice when what serves each model is unknown" do
     org = %Organization{allowed_models: []}
     {:ok, options} = catalog()
@@ -134,19 +161,39 @@ defmodule BridgeForTeams.ModelsOfferedTest do
     assert [%{"key" => "catalog:gpt-5.5+paid"}] = offered(org)
   end
 
-  test "without an allowed list, served catalog models hidden from the catalog are not re-added" do
+  test "the Swarm picker offers subscription discoveries and keeps older catalog models hidden" do
     org = %Organization{allowed_models: []}
 
     served =
-      {:ok,
-       Map.put(elem(@served, 1), "gpt-4o", %{
-         "served_by" => "api_key",
-         "key_sources" => ["OpenAI"],
-         "label" => "GPT-4o",
-         "vendor" => "openai"
-       })}
+      Map.merge(elem(@served, 1), %{
+        "gpt-7-preview" => %{
+          "served_by" => "subscription",
+          "key_sources" => ["Team gateway"],
+          "label" => "GPT-7 Preview",
+          "vendor" => "openai",
+          "in_catalog" => false
+        },
+        "gpt-4o" => %{
+          "served_by" => "api_key",
+          "key_sources" => ["OpenAI"],
+          "label" => "GPT-4o",
+          "vendor" => "openai",
+          "in_catalog" => true
+        }
+      })
 
-    refute Enum.any?(offered(org, served), &(&1["choice"]["model"] == "gpt-4o"))
-    assert Enum.any?(offered(org, served), &(&1["choice"]["model"] == "team-model"))
+    options = offered(org, {:ok, served})
+
+    assert [
+             %{
+               "key" => "catalog:gpt-7-preview",
+               "label" => "GPT-7 Preview",
+               "vendor" => "openai",
+               "choice" => %{"allow_paid" => false}
+             }
+           ] = Enum.filter(options, &(&1["choice"]["model"] == "gpt-7-preview"))
+
+    refute Enum.any?(options, &(&1["choice"]["model"] == "gpt-4o"))
+    assert Enum.any?(options, &(&1["choice"]["model"] == "team-model"))
   end
 end

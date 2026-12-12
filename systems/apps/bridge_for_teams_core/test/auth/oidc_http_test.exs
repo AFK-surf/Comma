@@ -13,6 +13,12 @@ defmodule BridgeForTeams.Auth.OIDC.HTTPTest do
   @issuer "https://idp.example.test"
   @client_id "client-abc"
 
+  setup_all do
+    {jwk, pub} = rsa_keypair()
+    {attacker, _} = rsa_keypair()
+    {:ok, jwk: jwk, pub: pub, attacker: attacker}
+  end
+
   setup do
     # The Cache GenServer is started by BridgeForTeams.Application; ensure it's up.
     case SystemsRuntime.Proc.whereis(Cache) do
@@ -62,9 +68,11 @@ defmodule BridgeForTeams.Auth.OIDC.HTTPTest do
     refute String.contains?(url, verifier)
   end
 
-  test "verify_id_token accepts a correctly-signed token and returns claims" do
+  test "verify_id_token accepts a correctly-signed token and returns claims", %{
+    jwk: jwk,
+    pub: pub
+  } do
     seed_discovery()
-    {jwk, pub} = rsa_keypair()
     Cache.put({:oidc_jwks, @issuer}, [pub])
 
     now = SystemsClock.system_time(:second)
@@ -84,12 +92,13 @@ defmodule BridgeForTeams.Auth.OIDC.HTTPTest do
     assert claims["sub"] == "user-1"
   end
 
-  test "verify_id_token rejects a token signed by a different key" do
+  test "verify_id_token rejects a token signed by a different key", %{
+    pub: pub,
+    attacker: attacker
+  } do
     seed_discovery()
-    {_jwk, pub} = rsa_keypair()
     Cache.put({:oidc_jwks, @issuer}, [pub])
 
-    {attacker, _} = rsa_keypair()
     now = SystemsClock.system_time(:second)
     forged = sign(attacker, %{"iss" => @issuer, "aud" => @client_id, "exp" => now + 3600})
 
@@ -97,9 +106,8 @@ defmodule BridgeForTeams.Auth.OIDC.HTTPTest do
     assert {:error, :signature_verification_failed} = HTTP.verify_id_token(sso, forged)
   end
 
-  test "verify_id_token rejects issuer / audience / expiry mismatches" do
+  test "verify_id_token rejects issuer / audience / expiry mismatches", %{jwk: jwk, pub: pub} do
     seed_discovery()
-    {jwk, pub} = rsa_keypair()
     Cache.put({:oidc_jwks, @issuer}, [pub])
     now = SystemsClock.system_time(:second)
     sso = %{issuer: @issuer, client_id: @client_id}

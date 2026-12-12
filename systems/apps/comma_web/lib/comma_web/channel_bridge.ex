@@ -259,7 +259,10 @@ defmodule CommaWeb.ChannelBridge do
   defp prepare_cmft_forward(project_ctx, group_id, identity, entry, payload, source_id, opts) do
     conversation_id = extract_conversation_id(entry, payload, source_id)
     source_message_id = extract_source_message_id(payload, source_id)
-    trusted_origin = extract_trusted_origin(payload)
+
+    {session_retention, trusted_origin} =
+      payload |> extract_trusted_origin() |> Map.pop("session_retention")
+
     external_target = extract_external_reply_target(trusted_origin, payload, source_message_id)
     channel_name = (external_target && external_target["provider"]) || "cft"
     text = extract_text(payload)
@@ -280,6 +283,7 @@ defmodule CommaWeb.ChannelBridge do
       extract_sender_string(sender_map, payload, trusted_origin, text, event_kind, channel_name)
 
     trusted_attachments = extract_trusted_attachments(payload)
+    attachments = normalize_attachments(trusted_attachments)
 
     metadata =
       %{
@@ -296,6 +300,7 @@ defmodule CommaWeb.ChannelBridge do
         "trusted_origin" => trusted_origin,
         "trusted_attachment_refs" => trusted_attachments
       }
+      |> put_worker_retention(identity.role, session_retention, trusted_attachments, attachments)
       |> put_present("platform", present_string(payload[:platform] || payload["platform"]))
       |> put_present("source_role", source_role(payload))
       |> put_present("reply_target", external_target)
@@ -317,7 +322,7 @@ defmodule CommaWeb.ChannelBridge do
       "title" => frame_title(project_ctx, identity),
       "sender" => sender_str,
       "text" => text,
-      "attachments" => normalize_attachments(trusted_attachments),
+      "attachments" => attachments,
       "outbound_mode" => "mcp_only",
       "metadata" => metadata
     }
@@ -327,6 +332,17 @@ defmodule CommaWeb.ChannelBridge do
     opts = Keyword.put_new(opts, :dispatch_budget_ms, @inbound_dispatch_budget_ms)
     {:cmft_forward, fn -> forward(project_ctx, identity, frame, opts) end}
   end
+
+  defp put_worker_retention(metadata, "worker", retention, trusted_attachments, attachments) do
+    Map.put(
+      metadata,
+      "ephemeral",
+      retention == "short" and trusted_attachments == [] and attachments == []
+    )
+  end
+
+  defp put_worker_retention(metadata, _role, _retention, _trusted_attachments, _attachments),
+    do: metadata
 
   @doc """
   Sends one v2 frame to the first target that takes it. A target that

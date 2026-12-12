@@ -6,6 +6,7 @@ import {
   MeetingRecorderWindowApp,
   OnboardingWindowApp,
   ProactivePreviewWindow,
+  PointToAskWindow,
   SitePermissionMenuApp,
   BrowserInspectionComposer,
   CommaClientSettingsI18nProvider,
@@ -41,10 +42,12 @@ if (isBrowserInspectionComposer) {
   document.documentElement.dataset.commaWindowRole = "browser-inspection-composer";
   document.body.dataset.commaWindowRole = "browser-inspection-composer";
 }
+const isPointToAsk = rendererRole === "point-to-ask";
 const isSitePermissionMenu = rendererRole === "site-permission-menu";
-if (isSitePermissionMenu) {
-  document.documentElement.dataset.commaWindowRole = "site-permission-menu";
-  document.body.dataset.commaWindowRole = "site-permission-menu";
+const isAccessory = isPointToAsk || isSitePermissionMenu;
+if (isAccessory) {
+  document.documentElement.dataset.commaWindowRole = rendererRole;
+  document.body.dataset.commaWindowRole = rendererRole;
 }
 const isMeetingRecorderWindow = rendererRole === "meeting-recorder-window";
 if (isMeetingRecorderWindow) {
@@ -81,7 +84,7 @@ const RendererApp = isBrowserInspectionComposer
 // <Toaster />, so a toast raised from a shared chat component here would be
 // retained forever in these long-lived accessory windows.
 setToastsEnabled(
-  !isSitePermissionMenu &&
+  !isAccessory &&
     !isMeetingRecorderWindow &&
     !isBrowserInspectionComposer &&
     !isProactivePreviewWindow
@@ -92,7 +95,7 @@ async function renderComma() {
   // Start opening the utility-process core channel concurrently with reading
   // preferences so main/onboarding/recorder windows do not serialize both IPCs.
   const core =
-    isSitePermissionMenu || isProactivePreviewWindow
+    isAccessory || isProactivePreviewWindow
       ? null
       : new CoreClient(
           electronCoreOpener(() => bridge.core.open()),
@@ -111,15 +114,15 @@ async function renderComma() {
     defaultCommaClientSettings;
   const locale = resolveLocalePreference(initialClientSettings.localePreference);
   initializeCommaI18n([locale]);
-  if (isMeetingRecorderWindow || isSitePermissionMenu || isProactivePreviewWindow) {
+  if (isMeetingRecorderWindow || isAccessory || isProactivePreviewWindow) {
     createRoot(root!).render(
       <StrictMode>
         <CommaElectronClientSettingsProvider initialPreferences={initialPreferences}>
           <CommaClientSettingsI18nProvider>
             <CommaReducedMotionRootSync>
-              {isSitePermissionMenu ? (
+              {isAccessory ? (
                 <CommaAppearanceProvider syncNativeAppearance={false}>
-                  <SitePermissionMenuApp />
+                  {isPointToAsk ? <PointToAskWindow /> : <SitePermissionMenuApp />}
                 </CommaAppearanceProvider>
               ) : isProactivePreviewWindow ? (
                 // Only the draft Main holds and its actions (`proactivity.proposals`): no core, no session.

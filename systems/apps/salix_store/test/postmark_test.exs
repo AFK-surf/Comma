@@ -113,18 +113,18 @@ defmodule SalixStore.PostmarkTest do
   setup do
     start_supervised!(MockPostmark)
 
-    port =
-      Enum.find_value(1..10, fn _ ->
-        p = 40000 + :erlang.phash2(SystemsRuntime.Proc.make_ref(), 20000)
+    server =
+      start_supervised!(
+        {Bandit,
+         plug: MockPostmark,
+         port: 0,
+         ip: {127, 0, 0, 1},
+         startup_log: false,
+         thousand_island_options: [num_acceptors: 2]},
+        id: {:bandit, SystemsRuntime.Proc.make_ref()}
+      )
 
-        case start_supervised(
-               {Bandit, plug: MockPostmark, port: p, thousand_island_options: [num_acceptors: 2]},
-               id: {:bandit, p}
-             ) do
-          {:ok, _pid} -> p
-          {:error, _} -> nil
-        end
-      end)
+    {:ok, {_ip, port}} = ThousandIsland.listener_info(server)
 
     prev = %{
       base: SystemsRuntime.get_env(:salix_store, :postmark_base_url),

@@ -94,19 +94,7 @@ defmodule SalixWeb.OAuthFlowTest do
 
     start_supervised!(MockProvider.state_child_spec())
 
-    bandit =
-      start_supervised!(
-        {Bandit,
-         plug: MockProvider,
-         scheme: :http,
-         ip: {127, 0, 0, 1},
-         port: 0,
-         startup_log: false,
-         thousand_island_options: [num_acceptors: 2]}
-      )
-
-    {:ok, {_ip, port}} = ThousandIsland.listener_info(bandit)
-    mock_base = "http://127.0.0.1:#{port}"
+    mock_base = SalixIM.TestSupport.BanditServer.serve_plug!(MockProvider)
 
     SystemsRuntime.put_env(:salix_store, :oauth_endpoint_overrides, %{
       "github" => %{

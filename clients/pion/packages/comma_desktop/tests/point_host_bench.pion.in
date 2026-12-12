@@ -1,0 +1,84 @@
+// Copied beside the desktop tests on macOS only. CLOCK_UPTIME_RAW = 8 on Darwin.
+import "comma_app"
+import "comma_bridge"
+import "comma_core"
+import "comma_protocol"
+import "ui"
+
+extern "C" fn puts(s : Ptr) -> Int
+extern "C" fn clock_gettime_nsec_np(id : Int) -> Int64
+fn point_ns() -> Int64 { clock_gettime_nsec_np(8) }
+
+test "point_host_benchmark" {
+  for i in 0..<305 {
+    let app = comma_bridge::DemoApp::new(host_info(comma_protocol::CommaChannel::Staging, 7L), fn(_) { () })
+    let b = comma_bridge::Bridge::new(app.ports(fn(_) { () },platform_now(),false))
+    app.on_step(fn() { b.sync() }); app.start()
+    b.act(.TypeEmail("lin@example.com")); b.act(.SubmitEmail); b.act(.TypeCode("424242"))
+    app.host.cmd(.Extra(.RequestsWatch("refresh")))
+    debug_assert(app.host.respond("GET","/v1/comma/workspaces",200,
+      "{\"data\":[{\"group_id\":\"g_demo\",\"id\":\"ws_demo\",\"name\":\"Smoke Workspace\",\"status\":\"ready\"}],\"point_to_ask_enabled\":true}"),"workspace grant")
+    let queue : Array[PointCmd] = []
+    let worker : ui::Worker[PointCmd,PointEv] = ui::Worker::inline(fn(cmd,_) { queue.push(cmd) })
+    let hosts : Array[PointAskHost] = []
+    let home_start = point_ns()
+    app.dispatch(.OpenHomeChat)
+    let home_ns = point_ns()-home_start
+    let mut dispatches = 0
+    let mut checks = 0
+    let t = ui::Tester::tree(fn(root) {
+      let _ = root.fill()
+      let h = install_point_ask(b,app.host.core,fn(cmd) {
+        match cmd {
+          comma_core::CoreCmd::OpenHomeChat => {
+            app.dispatch(cmd)
+          }
+          _ => { dispatches = dispatches+1; app.host.cmd(cmd) }
+        }
+      },worker,AtomicInt::new(0),"Alt+Shift+Space")
+      // Include system query time in both versions. Only simulated events see the fixed result.
+      h.locked = fn() { checks = checks+1; let _ = comma_point_is_screen_locked(); false }
+      h.revoked = fn() { let _ = comma_point_revoked(); false }
+      h.cursor = fn() { Some((120.0,80.0)) }; h.full = fn() { (0.0,0.0,900.0,680.0) }
+      hosts.push(h)
+    })
+    t.set_windows_in_process(true); t.frame(ms=16.0)
+    let h = hosts[0]
+    let start = point_ns()
+    h.enter_selection()
+    let overlay = point_ns()-start
+    let enter_checks = checks
+    let hover = "{\"pid\":12,\"window_id\":34,\"app_name\":\"Charts\",\"summary\":\"Sales\",\"protected\":false,\"window_only\":false,\"bounds\":{\"x\":60,\"y\":60,\"w\":160,\"h\":40}}"
+    let snapshot = "{\"app\":{\"bundle_id\":\"app.charts\",\"name\":\"Charts\"},\"window\":{},\"target\":{\"bounds\":{\"x\":60,\"y\":60,\"w\":160,\"h\":40}},\"siblings\":[]}"
+    let hover_start = point_ns()
+    h.accept(PointEv::{gen: queue[0].gen,picking:false,raw:hover})
+    let hover_cost = point_ns()-hover_start
+    let hover_checks = checks
+    t.run_for(32.0)
+    let click = point_ns()
+    h.read(true)
+    let opened = h.panel > 0
+    let show = point_ns()
+    let pick = point_ns()
+    let click_checks = checks
+    h.accept(PointEv::{gen: queue[queue.length()-1].gen,picking:true,raw:snapshot})
+    let accepted = point_ns()
+    let accept_checks = checks
+    t.frame(ms=16.0)
+    t.in_window(h.panel,fn() { debug_assert(t.focused().is_some(),"focused") })
+    let focus = point_ns()-click
+    let panel = if opened { show-click } else { accepted-click }
+    t.in_window(h.panel,fn() { t.type_text("why") })
+    let enter = point_ns()
+    t.in_window(h.panel,fn() { t.key(ui::key_enter) })
+    let send = point_ns()-enter
+    debug_assert(dispatches == 1 && h.request != "" && h.context.is_some(),"dispatched with context")
+    if i >= 5 {
+      let _ = puts(("POINT,"+overlay.to_string()+","+(pick-click).to_string()+","+(accepted-pick).to_string()+","+
+        focus.to_string()+","+home_ns.to_string()+","+send.to_string()+","+hover_cost.to_string()+","+panel.to_string()+","+
+        enter_checks.to_string()+","+(hover_checks-enter_checks).to_string()+","+(click_checks-hover_checks).to_string()+","+
+        (accept_checks-click_checks).to_string()+","+(checks-accept_checks).to_string()+","+(if opened { "1" } else { "0" })).as_cstr())
+    }
+    h.shutdown(); t.dispose()
+  }
+}

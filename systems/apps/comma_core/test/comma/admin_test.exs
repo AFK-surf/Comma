@@ -307,8 +307,6 @@ defmodule Comma.AdminTest do
 
             SystemsRuntime.Proc.receive do
               :release_first_effect -> :ok
-            after
-              5_000 -> raise "timed out waiting to release the first Admin effect"
             end
 
             Comma.Admin.create_support_session(target["id"], attrs)
@@ -316,7 +314,9 @@ defmodule Comma.AdminTest do
         )
       end)
 
-    assert_receive :first_effect_started
+    SystemsRuntime.Proc.receive do
+      :first_effect_started -> :ok
+    end
 
     second =
       SystemsRuntime.Task.async(fn ->

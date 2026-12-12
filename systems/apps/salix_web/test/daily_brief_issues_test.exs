@@ -121,18 +121,7 @@ defmodule Salix.Bindings.DailyBriefIssuesTest do
     SystemsRuntime.put_env(:salix_agent, :oauth_store_mod, OAuthStore)
     SystemsRuntime.put_env(:salix_web, :daily_brief_issues_test_owner, SystemsRuntime.Proc.self())
 
-    bandit =
-      start_supervised!(
-        {Bandit,
-         plug: GitHubStub,
-         scheme: :http,
-         ip: {127, 0, 0, 1},
-         port: 0,
-         startup_log: false,
-         thousand_island_options: [num_acceptors: 2]}
-      )
-
-    {:ok, {_ip, port}} = ThousandIsland.listener_info(bandit)
+    port = SalixIM.TestSupport.BanditServer.start_plug!(GitHubStub)
 
     SystemsRuntime.put_env(:salix_store, :oauth_endpoint_overrides, %{
       "github" => %{"api_url" => "http://127.0.0.1:#{port}"}

@@ -12,6 +12,8 @@
       "@comma/core/markdown": ["../../packages/core/src/markdown/index.ts"],
       "@comma/core/api-schemas": ["../../packages/core/src/comma/api-schemas.ts"],
       "@comma/core/web": ["../../packages/core/src/hosts/web.ts"],
+      "@comma/core/public-share": ["../../packages/core/src/hosts/public-share.ts"],
+      "@comma/core/browser-media": ["../../packages/core/src/hosts/browser-media.ts"],
       "@comma/core-client": ["../../packages/core-client/src/index.tsx"],
       "@comma/i18n": ["../../packages/i18n/src/index.ts"],
       "@comma/i18n/react": ["../../packages/i18n/src/react.tsx"],

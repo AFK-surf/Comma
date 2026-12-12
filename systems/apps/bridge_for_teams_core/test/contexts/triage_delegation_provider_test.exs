@@ -509,7 +509,11 @@ defmodule BridgeForTeams.TriageDelegationProviderTest do
     assert {[early_a], [pending_a]} =
              Tools.execute_with_async_window([call.("source-a", a)], ctx_a)
 
-    assert_receive {:paused_provider, pid_a, args_a}
+    {pid_a, args_a} =
+      SystemsRuntime.Proc.receive do
+        {:paused_provider, pid_a, args_a} -> {pid_a, args_a}
+      end
+
     assert args_a["tool_context"]["acting"]["origin"] == origin_a
 
     Fixture.put_thread([source_b])
@@ -525,7 +529,11 @@ defmodule BridgeForTeams.TriageDelegationProviderTest do
     assert {[early_b], [pending_b]} =
              Tools.execute_with_async_window([call.("source-b", b)], ctx_ab)
 
-    assert_receive {:paused_provider, pid_b, args_b}
+    {pid_b, args_b} =
+      SystemsRuntime.Proc.receive do
+        {:paused_provider, pid_b, args_b} -> {pid_b, args_b}
+      end
+
     assert args_b["tool_context"]["acting"]["origin"] == origin_b
     SystemsRuntime.Proc.send(pid_b, :continue_provider)
     assert {:ok, result_b} = DependencyJob.yield(pending_b.dependency_job, wait_limit())
@@ -743,7 +751,11 @@ defmodule BridgeForTeams.TriageDelegationProviderTest do
 
     paused =
       for _ <- 1..2 do
-        assert_receive {:paused_provider, pid, args}
+        {pid, args} =
+          SystemsRuntime.Proc.receive do
+            {:paused_provider, pid, args} -> {pid, args}
+          end
+
         {args["tool_context"]["acting"]["source_message_id"], {pid, args}}
       end
       |> Map.new()

@@ -3,7 +3,7 @@ defmodule BridgeForTeams.Auth.SessionsTest do
 
   alias BridgeForTeams.CLI.Login, as: CLILogin
   alias BridgeForTeams.Auth.Sessions
-  alias BridgeForTeams.Schema.User
+  alias BridgeForTeams.Schema.{AuthSession, User}
 
   defp user! do
     %User{}
@@ -39,11 +39,15 @@ defmodule BridgeForTeams.Auth.SessionsTest do
   test "fetch resolves a valid token and touches last_seen_at" do
     user = user!()
     {:ok, %{token: token, session: created}} = Sessions.create(user)
-    SystemsRuntime.Proc.sleep(2)
+    earlier = DateTime.add(created.last_seen_at, -10, :second)
+
+    {1, nil} =
+      from(s in AuthSession, where: s.id == ^created.id)
+      |> Repo.update_all(set: [last_seen_at: earlier])
 
     assert {:ok, fetched} = Sessions.fetch(token)
     assert fetched.id == created.id
-    assert DateTime.compare(fetched.last_seen_at, created.last_seen_at) in [:gt, :eq]
+    assert DateTime.compare(fetched.last_seen_at, earlier) == :gt
   end
 
   test "fetch rejects unknown tokens" do

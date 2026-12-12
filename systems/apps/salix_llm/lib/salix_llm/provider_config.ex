@@ -50,6 +50,7 @@ defmodule SalixLlm.ProviderConfig do
           include: [String.t()] | nil,
           context_management: [map()] | nil,
           reasoning: map() | nil,
+          anthropic_stream_efforts: [String.t()] | nil,
           thinking: map() | nil,
           response_format: map() | nil,
           prompt_cache_key: String.t() | nil,
@@ -61,12 +62,38 @@ defmodule SalixLlm.ProviderConfig do
   def resolve(overrides \\ nil) do
     o = normalize(overrides)
 
-    data = Map.take(o, ~w(protocol model base_url max_tokens prompt_caching store include
-      context_management reasoning reasoning_effort thinking response_format prompt_cache_key
-      thinking_replay_after default_headers))
+    data =
+      o
+      |> Map.take(~w(protocol model base_url max_tokens prompt_caching store include
+        context_management reasoning reasoning_effort anthropic_stream_efforts thinking
+        response_format prompt_cache_key thinking_replay_after default_headers))
+      |> put_anthropic_stream_efforts()
 
     SalixVerifiedKernel.Provider.call(:config, {data, resolve_key(o), resolve_auth_token(o)})
     |> Map.put(:transport, if(is_function(o["transport"], 2), do: o["transport"]))
+  end
+
+  defp put_anthropic_stream_efforts(%{"protocol" => protocol} = data)
+       when protocol not in [nil, "anthropic"],
+       do: data
+
+  defp put_anthropic_stream_efforts(data) do
+    effort =
+      case data["reasoning"] do
+        reasoning when is_map(reasoning) ->
+          Map.get(reasoning, "effort") || Map.get(reasoning, :effort)
+
+        _ ->
+          data["reasoning_effort"]
+      end
+
+    if is_binary(effort) and effort != "" do
+      Map.put_new_lazy(data, "anthropic_stream_efforts", fn ->
+        SalixAgent.Models.anthropic_stream_efforts(data["model"])
+      end)
+    else
+      data
+    end
   end
 
   @doc """

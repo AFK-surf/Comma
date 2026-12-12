@@ -13,12 +13,12 @@ defmodule SalixAnalytics.Sink.Memory do
   alias SalixAnalytics.Sink
 
   def start_link(_opts \\ []) do
-    Agent.start_link(fn -> %{order: [], by_key: %{}} end, name: __MODULE__)
+    SystemsRuntime.Agent.start_link(fn -> %{order: [], by_key: %{}} end, name: __MODULE__)
   end
 
   @impl true
   def insert(rows) when is_list(rows) do
-    Agent.update(__MODULE__, fn state ->
+    SystemsRuntime.Agent.update(__MODULE__, fn state ->
       Enum.reduce(rows, state, fn row, acc ->
         key = Sink.dedup_key(row)
 
@@ -36,16 +36,17 @@ defmodule SalixAnalytics.Sink.Memory do
   @doc "All deduped rows, in insertion order."
   @spec rows() :: [Sink.row()]
   def rows do
-    Agent.get(__MODULE__, fn %{order: order, by_key: by_key} ->
+    SystemsRuntime.Agent.get(__MODULE__, fn %{order: order, by_key: by_key} ->
       order |> Enum.reverse() |> Enum.map(&Map.fetch!(by_key, &1))
     end)
   end
 
   @doc "Number of distinct (deduped) rows held."
   @spec count() :: non_neg_integer()
-  def count, do: Agent.get(__MODULE__, fn %{by_key: by_key} -> map_size(by_key) end)
+  def count,
+    do: SystemsRuntime.Agent.get(__MODULE__, fn %{by_key: by_key} -> map_size(by_key) end)
 
   @doc "Drop everything (test reset)."
   @spec reset() :: :ok
-  def reset, do: Agent.update(__MODULE__, fn _ -> %{order: [], by_key: %{}} end)
+  def reset, do: SystemsRuntime.Agent.update(__MODULE__, fn _ -> %{order: [], by_key: %{}} end)
 end

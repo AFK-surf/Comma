@@ -322,6 +322,8 @@ export function servableRoute(
     if (!isSubscription(account)) return undefined;
     const listed = account.models ?? [];
     if (listed.length === 0) return undefined;
+    if (model.in_catalog === false)
+      return listed.includes(route.model) ? route : undefined;
     const key = modelKey(route.model);
     return listed.some((id) => id === route.model || modelKey(id) === key)
       ? route
@@ -375,23 +377,110 @@ const isTokenDance = (account: ModelProfile) =>
   account.source === "custom" &&
   !!account.connection?.endpoint?.startsWith("https://tokendance.space/");
 
-/** The catalog's models, then those Custom endpoints list that the catalog does not know (one `custom` group). */
+/** The fixed protocol of each subscription pool and the vendor for older catalogs. */
+const planProtocols: Readonly<Record<string, ModelProtocol>> = {
+  codex: "responses",
+  claude: "anthropic",
+  grok: "responses",
+  "kimi-code": "anthropic",
+  "github-copilot": "chat_completions",
+};
+
+const planVendors: Readonly<Record<string, string>> = {
+  codex: "openai",
+  claude: "anthropic",
+  grok: "xai",
+  "kimi-code": "kimi",
+  "github-copilot": "github-copilot",
+};
+
+function addCatalogModelKey(keys: Set<string>, id: string): void {
+  const key = modelKey(id);
+  keys.add(key);
+  keys.add(key.replace(/(?<=\d)\.(?=\d)/g, "-"));
+}
+
+/** The catalog's models and the additional model ids that Profiles list. */
 function choosable(
   catalog: ModelCatalog | null,
   profiles: readonly ModelProfile[]
 ): CatalogModel[] {
-  const known = new Set((catalog?.models ?? []).map((model) => model.id));
-  const listed = [
-    ...new Set(
-      profiles
-        .filter((account) => account.source === "custom")
-        .flatMap((account) => account.models ?? [])
-        .filter((id) => !known.has(id))
-    ),
-  ];
+  const models = catalog?.models ?? [];
+  const known = new Set(models.map((model) => model.id));
+  const knownKeys = new Set<string>();
+  for (const model of models) addCatalogModelKey(knownKeys, model.id);
+  const keysBySource = new Map<string, Set<string>>();
+  const own = new Map<
+    string,
+    CatalogModel & { listed_routes: NonNullable<CatalogModel["listed_routes"]> }
+  >();
+
+  for (const active of [true, false]) {
+    for (const account of profiles) {
+      if (!isSubscription(account) || !account.models?.length) continue;
+      const protocol = Object.hasOwn(planProtocols, account.source)
+        ? planProtocols[account.source]
+        : undefined;
+      if (!protocol) continue;
+      let keys = keysBySource.get(account.source);
+      if (!keys) {
+        keys = new Set(knownKeys);
+        for (const model of models) {
+          for (const route of [
+            model.routes[account.source],
+            model.listed_routes?.[account.source],
+          ]) {
+            if (route) addCatalogModelKey(keys, route.model);
+          }
+        }
+        keysBySource.set(account.source, keys);
+      }
+
+      const ready = usable(account);
+      for (const id of account.models) {
+        if ((ready && !account.disabled_models?.includes(id)) !== active) continue;
+        if (keys.has(modelKey(id))) continue;
+        const route = { model: id, protocol };
+        const existing = own.get(id);
+        const info = account.model_info?.[id];
+        if (existing) {
+          existing.listed_routes[account.source] = route;
+          if (active) {
+            if (existing.name === id && info?.name) existing.name = info.name;
+            if (existing.efforts.length === 0 && info?.efforts?.length) {
+              existing.efforts = info.efforts;
+            }
+            existing.listed ||= info?.listed !== false;
+          }
+          continue;
+        }
+        own.set(id, {
+          id,
+          name: info?.name ?? id,
+          vendor:
+            catalog?.sources[account.source]?.vendor ??
+            planVendors[account.source] ??
+            "custom",
+          efforts: info?.efforts ?? [],
+          listed: info?.listed !== false,
+          in_catalog: false,
+          routes: {},
+          listed_routes: { [account.source]: route },
+        });
+      }
+    }
+  }
+
+  const custom = new Set(
+    profiles
+      .filter((account) => account.source === "custom")
+      .flatMap((account) => account.models ?? [])
+      .filter((id) => !known.has(id) && !own.has(id))
+  );
   return [
-    ...(catalog?.models ?? []),
-    ...listed.map((id) => ({
+    ...models,
+    ...own.values(),
+    ...Array.from(custom, (id) => ({
       id,
       name: id,
       vendor: "custom",

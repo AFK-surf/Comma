@@ -25,7 +25,7 @@ import "view"
 ///|
 /// One Chromium browser profile discovered on this machine (BrowserImportProfile in native-bridge).
 /// `status` is `"ready"` or `"permission-required"`.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct BrowserImportProfile {
   pub source : String
   pub app_name : String
@@ -38,7 +38,7 @@ pub struct BrowserImportProfile {
 
 ///|
 /// A reference to one browser profile selected for import (`BrowserImportProfileRef`).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct BrowserImportProfileRef {
   pub source : String
   pub profile_directory : String
@@ -46,7 +46,7 @@ pub struct BrowserImportProfileRef {
 
 ///|
 /// Per-profile import result row shown after an import finishes (`ProfileOutcome` in BrowserImportDialog.tsx).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct BrowserImportProfileOutcome {
   pub read : Bool
   pub source : String
@@ -61,7 +61,7 @@ pub struct BrowserImportProfileOutcome {
 /// Aggregate outcome of an import run (`BrowserCookieImportResult` in browser-import.ts).
 /// `status` is one of `"imported"`, `"keychain-denied"`, `"permission-required"`, `"not-found"`, `"busy"`, `"failed"`,
 /// or `"unavailable"`.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct BrowserImportResult {
   pub status : String
   pub imported : Int

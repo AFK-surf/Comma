@@ -366,6 +366,8 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole) -> Int {
   app.core.set_station_mesh(reaches_stations)
   // (the desktop stays on: the stations hosting its unfinished Tasks are followed whether shown or not, `alwaysLinked`)
   app.core.set_stations_always(reaches_stations)
+  // (the person's presence at this computer told each minute: presence.pion)
+  app.core.set_presence_host(true)
   let bridge = comma_bridge::Bridge::new(app.ports(fn(u : String) { let _ = hostapi::open_url(u) }, platform_now(), desktop_os() == DesktopOs::MacOS))
   // (a plugin's sign-in page refused at once lets its attempt go and says so: `Bridge::on_open_page`)
   bridge.on_open_page(fn(u : String) { hostapi::open_url(u) })
@@ -394,8 +396,13 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole) -> Int {
     let _ = bridge.model.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::LocalHold(local_hold_shown(station_hold, handoff_retrying), local_hold_shown(drive_hold, handoff_retrying), clock_now_ms(w).to_string())))
   }
   app.on_step(fn() { bridge.sync() })
+  let quit = QuitFlow::new()
   // The worker's results reach the core before each frame, all of one frame's in one batch.
-  let _ = ui::on_before_frame(fn() { let _ = queue.drain(fn(ev : comma_net::NetEvent) { app.receive(ev) }) })
+  let _ = ui::on_before_frame(fn() {
+    // (whether a Router reply in Home reaches the person, as it stands when a presence reading comes in: presence.pion)
+    app.core.set_home_replies_shown(desktop_home_replies_shown(bridge.model, os=desktop_os(), quitting=quit.quitting()))
+    let _ = queue.drain(fn(ev : comma_net::NetEvent) { app.receive(ev) })
+  })
   // The shell (links, the tray, the global shortcut, notifications, login items, updates: shell.pion), its update
   // checks on a thread of their own.
   let (updates, update_ctx) : (ui::Worker[UpdateCmd, UpdateEv], ui::WorkerCtx[UpdateCmd, UpdateEv]) = ui::Worker::pair()
@@ -518,7 +525,6 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole) -> Int {
   let quit_ready = AtomicInt::new(0)
   // (told to the station worker before its Shutdown is sent: a tick that comes first starts no launcher)
   let station_quit = AtomicInt::new(0)
-  let quit = QuitFlow::new()
   let update_at_quit = UpdateAtQuit::new()
   let apply_at_quit = fn() { update_at_quit.apply_once(fn(v : String) { hostapi::update_apply("Comma " + v) }) }
   let begin_quit = fn() -> Bool { quit.begin(fn() {
@@ -531,6 +537,7 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole) -> Int {
     hostapi::window_set_visible(0, false)
     shell.enter_quitting()
     quick.shutdown()
+    match shell.point_ask { Some(pa) => pa.shutdown(); None => () }
     quick.leave_clock.stop()
     meeting_wake.stop()
     shell.voice_call.stop_session()
@@ -561,6 +568,11 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole) -> Int {
   let os_sys = install_os_system(bridge, defer_location=true)
   let (loc_worker, loc_ctx) : (ui::Worker[LocCmd, LocEv], ui::WorkerCtx[LocCmd, LocEv]) = ui::Worker::pair()
   os_sys.attach_location(loc_worker)
+  let (point_worker, point_ctx) : (ui::Worker[PointCmd, PointEv], ui::WorkerCtx[PointCmd, PointEv]) = ui::Worker::pair()
+  let point_hover_gen = AtomicInt::new(0)
+  let point_ask = install_point_ask(bridge, app.core, fn(cmd : comma_core::CoreCmd) { app.dispatch(cmd) }, point_worker, point_hover_gen, if mac { env_get(w, "COMMA_POINT_ASK").unwrap_or("Alt+Shift+Space") } else { "off" })
+  shell.point_ask = Some(point_ask)
+  let _ = ui::on_before_frame(fn() { point_ask.sync_from_core() })
   bridge.on_shell(fn(e : comma_app_state::Effect) { if !os_sys.effect(e) { shell.effect(e) } })
   let (sound_worker, sound_ctx) : (ui::Worker[SoundCmd, SoundEv], ui::WorkerCtx[SoundCmd, SoundEv]) = ui::Worker::pair()
   let player = SoundPlayer::new(sound_worker, if res == "" { "" } else { res + "/sounds" })
@@ -621,7 +633,8 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole) -> Int {
   scope(w, fn(s : Scope) -> Unit {
     spawn(s, fn() -> Unit {
       if window_up.recv() == Some(true) {
-        comma_host::run_net(w, calls, comma_host::Sink::Frames(queue), place, downloads=downloads_dir(w), mesh_lib=mesh_library_path(w, resources_dir(w)))
+        let idle_reader = if router_notices_on(desktop_os()) { presence_idle_reader() } else { fn() { -1.0 } }
+        comma_host::run_net(w, calls, comma_host::Sink::Frames(queue), place, downloads=downloads_dir(w), mesh_lib=mesh_library_path(w, resources_dir(w)), idle=idle_reader)
       }
     })
     spawn(s, fn() -> Unit { voice_audio_core.run_loop(w, s, voice_audio_ch) })
@@ -700,6 +713,7 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole) -> Int {
     spawn(s, fn() -> Unit { qc_ws_ctx.run_loop(fn(cmd : QcWsCmd, emit : (QcDictEv) -> Unit) { qc_ws_step(w, cmd, emit) }) })
     spawn(s, fn() -> Unit { sound_ctx.run_loop(fn(cmd : SoundCmd, emit : (SoundEv) -> Unit) { sound_step(w, cmd, emit) }) })
     spawn(s, fn() -> Unit { loc_ctx.run_loop(fn(cmd : LocCmd, emit : (LocEv) -> Unit) { loc_step(w, cmd, emit) }) })
+    spawn(s, fn() -> Unit { run_point_worker(point_ctx, point_hover_gen) })
     spawn(s, fn() -> Unit {
       let env = real_browser_import_env(w, desktop_os())
       browser_import_ctx.run_loop(fn(cmd : BrowserImportCmd, emit : (BrowserImportEv) -> Unit) { browser_import_step(env, cmd, emit) })
@@ -823,6 +837,7 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole) -> Int {
     audio_probe_worker.close()
     player.stop()
     sound_worker.close()
+    point_worker.close()
     loc_worker.close()
     browser_import_worker.close()
     update_clock.stop()

@@ -13,8 +13,5 @@
   },
   "scripts": {
     "sync:template": "node ./scripts/sync-template.mjs"
-  },
-  "devDependencies": {
-    "typescript": "^6.0.3"
   }
 }

@@ -386,6 +386,38 @@ static int ow_open(const char *path, const char *app) {
   return opened;
 }
 
+static char *ow_pick_folder_win(int64_t *out_len) {
+  *out_len = 0;
+  HRESULT hr_com = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+  if (FAILED(hr_com)) return NULL;
+  char *picked = NULL;
+  IFileOpenDialog *dlg = NULL;
+  if (SUCCEEDED(CoCreateInstance(&CLSID_FileOpenDialog, NULL, CLSCTX_INPROC_SERVER, &IID_IFileOpenDialog, (void **)&dlg)) && dlg) {
+    FILEOPENDIALOGOPTIONS opts = 0;
+    if (SUCCEEDED(IFileOpenDialog_GetOptions(dlg, &opts)) &&
+        SUCCEEDED(IFileOpenDialog_SetOptions(
+            dlg, (opts & ~(FOS_ALLOWMULTISELECT | FOS_FILEMUSTEXIST)) | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST)) &&
+        SUCCEEDED(IFileOpenDialog_Show(dlg, NULL))) {
+      IShellItem *item = NULL;
+      if (SUCCEEDED(IFileOpenDialog_GetResult(dlg, &item)) && item) {
+        LPWSTR wpath = NULL;
+        if (SUCCEEDED(IShellItem_GetDisplayName(item, SIGDN_FILESYSPATH, &wpath)) && wpath) {
+          DWORD attrs = GetFileAttributesW(wpath);
+          if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+            picked = ow_narrow(wpath);
+            if (picked) *out_len = (int64_t)strlen(picked);
+          }
+          CoTaskMemFree(wpath);
+        }
+        IShellItem_Release(item);
+      }
+    }
+    IFileOpenDialog_Release(dlg);
+  }
+  CoUninitialize();
+  return picked;
+}
+
 #else
 
 static void ow_list_file(ow_out *o, const char *path) { (void)o; (void)path; }
@@ -393,6 +425,16 @@ static void ow_list_name(ow_out *o, const char *name) { (void)o; (void)name; }
 static int ow_open(const char *path, const char *app) { (void)path; (void)app; return 0; }
 
 #endif
+
+char *comma_pick_folder_win(int64_t *out_len) {
+  if (!out_len) return NULL;
+#ifdef _WIN32
+  return ow_pick_folder_win(out_len);
+#else
+  *out_len = 0;
+  return NULL;
+#endif
+}
 
 /* The applications that open a file named `name_or_path` (`is_path`: a saved file, read for what it is), as lines;
  * `*out_len` their length, -1 where the system lists none at all (no Launch Services, GIO or shell handlers here). */

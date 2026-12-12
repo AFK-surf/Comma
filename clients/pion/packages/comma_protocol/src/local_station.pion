@@ -39,7 +39,7 @@ pub fn connector_token_revoke_body(token : String) -> json::Json {
   jobj([("token", jstr(token))])
 }
 
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct ConnectorToken {
   pub token : String
   pub server : String
@@ -110,7 +110,7 @@ pub fn local_file_register_body(
 
 ///|
 /// A registered local-file snapshot attached to a chat message (`chat/http.ts:558-564`).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct LocalFileBlock {
   pub local_file_ref : String
   pub display_name : String

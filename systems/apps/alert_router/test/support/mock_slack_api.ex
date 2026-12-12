@@ -83,12 +83,16 @@ defmodule AlertRouter.MockSlackAPI do
        when path in ["/api/chat.postMessage", "/api/chat.update"] and
               SystemsRuntime.Proc.is_process(notify_pid) do
     {response_body, state} = commit_mutation(path, body, state)
+    owner_ref = SystemsRuntime.Proc.monitor(notify_pid)
     SystemsRuntime.Proc.send(notify_pid, {:mock_slack_gate, ref, SystemsRuntime.Proc.self()})
 
     SystemsRuntime.Proc.receive do
-      {:release_mock_slack_gate, ^ref} -> {{200, response_body, []}, state}
-    after
-      2_000 -> {{500, %{"ok" => false, "error" => "gate_timeout"}, []}, state}
+      {:release_mock_slack_gate, ^ref} ->
+        SystemsRuntime.Proc.demonitor(owner_ref, [:flush])
+        {{200, response_body, []}, state}
+
+      {:DOWN, ^owner_ref, :process, ^notify_pid, _reason} ->
+        {{500, %{"ok" => false, "error" => "gate_timeout"}, []}, state}
     end
   end
 

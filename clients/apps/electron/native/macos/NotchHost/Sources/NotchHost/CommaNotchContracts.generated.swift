@@ -580,6 +580,7 @@ public struct CommaNotchScenePayloadTask: Codable, Equatable, Sendable {
     public let conversationId: String
     public let groupId: String
     public let id: String
+    public let progressText: String?
     public let runStartedAt: Int?
     public let status: CommaNotchScenePayloadTaskStatus
     public let subtitle: String
@@ -591,6 +592,7 @@ public struct CommaNotchScenePayloadTask: Codable, Equatable, Sendable {
         conversationId: String,
         groupId: String,
         id: String,
+        progressText: String? = nil,
         runStartedAt: Int? = nil,
         status: CommaNotchScenePayloadTaskStatus,
         subtitle: String,
@@ -601,6 +603,7 @@ public struct CommaNotchScenePayloadTask: Codable, Equatable, Sendable {
         self.conversationId = conversationId
         self.groupId = groupId
         self.id = id
+        self.progressText = progressText
         self.runStartedAt = runStartedAt
         self.status = status
         self.subtitle = subtitle
@@ -614,6 +617,7 @@ public struct CommaNotchScenePayloadTask: Codable, Equatable, Sendable {
         self.conversationId = try CommaNativeContractValidation.decodeString(String.self, from: container, forKey: .conversationId, minimumLength: 1, maximumLength: 256)
         self.groupId = try CommaNativeContractValidation.decodeString(String.self, from: container, forKey: .groupId, minimumLength: 1, maximumLength: 256)
         self.id = try CommaNativeContractValidation.decodeString(String.self, from: container, forKey: .id, minimumLength: 1, maximumLength: 256)
+        self.progressText = try CommaNativeContractValidation.decodeOptionalString(String.self, from: container, forKey: .progressText, minimumLength: nil, maximumLength: 2048)
         self.runStartedAt = try CommaNativeContractValidation.decodeOptionalInteger(Int.self, from: container, forKey: .runStartedAt, minimum: 1, maximum: 9007199254740991)
         self.status = try container.decode(CommaNotchScenePayloadTaskStatus.self, forKey: .status)
         self.subtitle = try CommaNativeContractValidation.decodeString(String.self, from: container, forKey: .subtitle, minimumLength: nil, maximumLength: 2048)
@@ -630,6 +634,10 @@ public struct CommaNotchScenePayloadTask: Codable, Equatable, Sendable {
         try container.encode(self.groupId, forKey: .groupId)
         try CommaNativeContractValidation.validateStringForEncoding(id, minimumLength: 1, maximumLength: 256, codingPath: container.codingPath + [CodingKeys.id])
         try container.encode(self.id, forKey: .id)
+        if let value = progressText {
+            try CommaNativeContractValidation.validateStringForEncoding(value, minimumLength: nil, maximumLength: 2048, codingPath: container.codingPath + [CodingKeys.progressText])
+        }
+        try container.encodeIfPresent(self.progressText, forKey: .progressText)
         if let value = runStartedAt {
             try CommaNativeContractValidation.validateIntegerForEncoding(value, minimum: 1, maximum: 9007199254740991, codingPath: container.codingPath + [CodingKeys.runStartedAt])
         }
@@ -648,6 +656,7 @@ public struct CommaNotchScenePayloadTask: Codable, Equatable, Sendable {
         case conversationId = "conversationId"
         case groupId = "groupId"
         case id = "id"
+        case progressText = "progressText"
         case runStartedAt = "runStartedAt"
         case status = "status"
         case subtitle = "subtitle"

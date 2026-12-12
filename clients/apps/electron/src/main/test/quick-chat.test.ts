@@ -64,26 +64,39 @@ function list(
     id: string;
     status: string;
     title: string;
+    latestAgentText?: string;
     parentMessageId?: string;
     statusBucket?: "in_progress" | "done";
+    workspaceId?: string;
   }>
 ): ProductInboxListResult {
   return {
     activeWorkspaceId: "workspace-1",
-    items: items.map(({ id, status, title, parentMessageId, statusBucket }) => ({
-      ...(parentMessageId ? { parentMessageId } : {}),
-      ...(statusBucket ? { statusBucket } : {}),
-      conversationId: id.split(":")[1]!,
-      groupId: id.split(":")[0]!,
-      id,
-      kind: "agent_task",
-      source: "salix.conversation",
-      status,
-      title,
-      updatedAt: 1,
-      workspaceId: "workspace-1",
-      workspaceName: "Ada",
-    })),
+    items: items.map(
+      ({
+        id,
+        status,
+        title,
+        latestAgentText,
+        parentMessageId,
+        statusBucket,
+        workspaceId,
+      }) => ({
+        ...(latestAgentText !== undefined ? { latestAgentText } : {}),
+        ...(parentMessageId ? { parentMessageId } : {}),
+        ...(statusBucket ? { statusBucket } : {}),
+        conversationId: id.split(":")[1]!,
+        groupId: id.split(":")[0]!,
+        id,
+        kind: "agent_task",
+        source: "salix.conversation",
+        status,
+        title,
+        updatedAt: 1,
+        workspaceId: workspaceId ?? "workspace-1",
+        workspaceName: "Ada",
+      })
+    ),
     source: "live-sync",
     workspaces: [{ group_id: "group-1", id: "workspace-1", name: "Ada" }],
   };
@@ -419,13 +432,40 @@ describe("QuickChatService", () => {
         conversationId: "task-1",
         groupId: "group-1",
         status: "in_progress",
-        subtitle: "In progress",
+        subtitle: "",
         title: "Design review",
       }),
     ]);
-    fixture.publishList(list([{ ...task, title: "Friday design review" }]));
+    expect(fixture.lastShown()?.items[0]?.progressText).toBeUndefined();
+
+    // Latest agent text updates the bound Task row with normalized progress and survives locale changes.
+    fixture.publishList(
+      list([
+        {
+          ...task,
+          latestAgentText: "  Drafting\nagenda   for Friday  ",
+          title: "Friday design review",
+        },
+      ])
+    );
     expect(fixture.lastShown()?.items).toEqual([
-      expect.objectContaining({ id, title: "Friday design review" }),
+      expect.objectContaining({
+        id,
+        progressText: "Drafting agenda for Friday",
+        subtitle: "Drafting agenda for Friday",
+        title: "Friday design review",
+      }),
+    ]);
+
+    fixture.setLocale("zh-CN");
+    fixture.service.localeChanged();
+    expect(fixture.lastShown()?.items).toEqual([
+      expect.objectContaining({
+        id,
+        progressText: "Drafting agenda for Friday",
+        subtitle: "Drafting agenda for Friday",
+        title: "Friday design review",
+      }),
     ]);
 
     // The row is that Task now: a click makes its workspace the app's, then opens the Task's chat, not Home.
@@ -439,6 +479,163 @@ describe("QuickChatService", () => {
     // A Task that stops running leaves the Notch, as the renderer's rows do.
     fixture.publishList(list([{ ...task, status: "done", statusBucket: "done" }]));
     expect(fixture.lastShown()?.items).toEqual([]);
+    fixture.service.close();
+  });
+
+  it("omits personal prefix on bound Task rows and keeps team workspace names without shimmering bare names", async () => {
+    const fixture = createFixture();
+    const workspaces: WorkspacesValue = {
+      status: "ready",
+      activeWorkspaceId: "workspace-1",
+      workspaces: [
+        { id: "workspace-1", groupId: "group-1", name: "Ada", kind: "standard" },
+        {
+          id: "workspace-2",
+          groupId: "group-2",
+          name: "Team",
+          kind: "team",
+          orgName: "Acme",
+        },
+      ],
+    };
+    fixture.sendMessage
+      .mockResolvedValueOnce({
+        workspace_id: "workspace-1",
+        group_id: "group-1",
+        conversation_id: "home-1",
+        message_id: "msg-personal",
+      })
+      .mockResolvedValueOnce({
+        workspace_id: "workspace-2",
+        group_id: "group-2",
+        conversation_id: "home-2",
+        message_id: "msg-team",
+      });
+    const host = await readyHost(fixture, { list: false });
+    fixture.publishWorkspaces(workspaces);
+
+    const personalReq = nthRequest(1);
+    host.emitEvent({ requestId: personalReq, text: "Check alerts", type: "submit" });
+    await expect(host.nextCommand()).resolves.toMatchObject({
+      type: "result",
+      ok: true,
+    });
+    // Before binding to a Task, delivery feedback still shows the personal workspace label.
+    expect(fixture.lastShown()?.items).toEqual([
+      expect.objectContaining({
+        id: `quick-chat:${personalReq}`,
+        status: "sent",
+        subtitle: "Personal · Sent",
+      }),
+    ]);
+
+    fixture.publishWorkspaces({ ...workspaces, activeWorkspaceId: "workspace-2" });
+    const teamReq = nthRequest(2);
+    host.emitEvent({ requestId: teamReq, text: "Sync roadmap", type: "submit" });
+    await expect(host.nextCommand()).resolves.toMatchObject({
+      type: "result",
+      ok: true,
+    });
+
+    // Bind both rows to running Tasks: personal has progress (no "Personal · "), team has no progress ("Acme" alone, no hasProgress).
+    fixture.publishList(
+      list([
+        {
+          id: "group-1:task-p",
+          latestAgentText: "Inspecting alert logs",
+          parentMessageId: "msg-personal",
+          status: "active",
+          statusBucket: "in_progress",
+          title: "Check alerts",
+          workspaceId: "workspace-1",
+        },
+        {
+          id: "group-2:task-t",
+          parentMessageId: "msg-team",
+          status: "active",
+          statusBucket: "in_progress",
+          title: "Sync roadmap",
+          workspaceId: "workspace-2",
+        },
+      ])
+    );
+    fixture.publishWorkspaces(workspaces);
+    const items = fixture.lastShown()?.items ?? [];
+    const personalRow = items.find((i) => i.id === `quick-chat:${personalReq}`);
+    const teamRow = items.find((i) => i.id === `quick-chat:${teamReq}`);
+    expect(personalRow).toMatchObject({
+      progressText: "Inspecting alert logs",
+      subtitle: "Inspecting alert logs",
+    });
+    expect(teamRow).toMatchObject({ subtitle: "Acme" });
+    expect(teamRow?.progressText).toBeUndefined();
+
+    // Once the team Task gets progress, it shows "Acme · <progress>" with progressText set to the raw step.
+    fixture.publishList(
+      list([
+        {
+          id: "group-1:task-p",
+          latestAgentText: "Inspecting alert logs",
+          parentMessageId: "msg-personal",
+          status: "active",
+          statusBucket: "in_progress",
+          title: "Check alerts",
+          workspaceId: "workspace-1",
+        },
+        {
+          id: "group-2:task-t",
+          latestAgentText: "Comparing milestone dates",
+          parentMessageId: "msg-team",
+          status: "active",
+          statusBucket: "in_progress",
+          title: "Sync roadmap",
+          workspaceId: "workspace-2",
+        },
+      ])
+    );
+    fixture.publishWorkspaces(workspaces);
+    const updatedTeam = fixture
+      .lastShown()
+      ?.items.find((i) => i.id === `quick-chat:${teamReq}`);
+    expect(updatedTeam).toMatchObject({
+      progressText: "Comparing milestone dates",
+      subtitle: "Acme · Comparing milestone dates",
+    });
+
+    // When a team Task's progress equals its team name, it collapses to the bare team name with progressText cleared,
+    // and counts a lost team workspace the same way workspace-label does.
+    fixture.publishList(
+      list([
+        {
+          id: "group-2:task-t",
+          latestAgentText: "Acme",
+          parentMessageId: "msg-team",
+          status: "active",
+          statusBucket: "in_progress",
+          title: "Sync roadmap",
+          workspaceId: "workspace-2",
+        },
+      ])
+    );
+    fixture.publishWorkspaces({
+      status: "ready",
+      activeWorkspaceId: "workspace-1",
+      workspaces: [
+        { id: "workspace-1", groupId: "group-1", name: "Ada", kind: "standard" },
+      ],
+      lost: {
+        id: "workspace-2",
+        groupId: "group-2",
+        name: "Team",
+        kind: "team",
+        orgName: "Acme",
+      },
+    });
+    const collapsedTeam = fixture
+      .lastShown()
+      ?.items.find((i) => i.id === `quick-chat:${teamReq}`);
+    expect(collapsedTeam).toMatchObject({ subtitle: "Acme" });
+    expect(collapsedTeam?.progressText).toBeUndefined();
     fixture.service.close();
   });
 

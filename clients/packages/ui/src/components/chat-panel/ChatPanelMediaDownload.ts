@@ -1,3 +1,4 @@
+import { readBrowserMediaBlob } from "@comma/core/browser-media";
 import { uiClock } from "../../clock";
 export interface DownloadMediaSourceOptions {
   fileName?: string;
@@ -99,12 +100,11 @@ export const downloadMediaSource = async ({
   fileName,
   source,
 }: DownloadMediaSourceOptions) => {
-  const response = await fetch(source);
-  if (!response.ok) {
-    throw new Error(`Media download failed with status ${response.status}.`);
-  }
+  const blob = await readBrowserMediaBlob(source, {
+    errorMessage: (status) => `Media download failed with status ${status}.`,
+  });
 
-  const objectUrl = URL.createObjectURL(await response.blob());
+  const objectUrl = URL.createObjectURL(blob);
   const anchor = document.createElement("a");
   anchor.download = resolveDownloadFileName(source, fileName);
   anchor.href = objectUrl;

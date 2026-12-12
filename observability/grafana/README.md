@@ -1,4 +1,4 @@
-# Comma Grafana dashboards and staging alerting
+# Comma Grafana dashboards and alerting
 
 `src/` is the only editable Dashboard semantic source. The JSON files under
 `dashboards/` are deterministic generated projections consumed by the single
@@ -76,9 +76,11 @@ bucket with `-backend-config="bucket=..."`, and `pnpm smoke` reads
 `GCP_PROJECT_ID_STAGING`. The `projects` query variable is not yet verified against
 the live stack; check that the dashboards resolve after the first Git Sync.
 
-Only staging is generated and managed. Production application telemetry is
-present in GCP, but production remains disabled here until a separate decision,
-datasource installation, and required query smoke gates pass. See
+Terraform manages six staging rules by default. After production datasource
+installation and query checks, set `production` with a distinct `gcp_project_id`
+and `gcm_datasource_uid` to add only the production Proactive T/R alert.
+It fires after 15 minutes below 20% acceptance with at least 200 decisions
+in seven days. Dashboards and the automated smoke check cover staging only. See
 [`grafana-installation.md`](../../docs/observability.md)
 for external datasource/Git Sync ownership and future production steps.
 

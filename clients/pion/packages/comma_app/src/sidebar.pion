@@ -391,7 +391,7 @@ fn workers_tab(parent : view::View, m : comma_app_state::AppModel, host : String
 ///|
 /// Where a web page is, as its host's web view says it: its address and title, whether it can go back and forward,
 /// whether it is loading and how far that has come (0 to 1), and why its last load failed ("" it did not).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct BrowserNow {
   url : String
   title : String
@@ -405,7 +405,7 @@ pub struct BrowserNow {
 
 ///|
 /// A step of a page's own history, its load again, or its load under way stopped.
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum BrowserGo {
   GoBack
   GoForward
@@ -416,7 +416,7 @@ pub enum BrowserGo {
 ///|
 /// What a site may use, as the host keeps it for its origin: each of the microphone and the camera "ask", "allow" or
 /// "block".
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct SiteNow {
   origin : String
   microphone : String
@@ -819,9 +819,13 @@ pub fn chat_sidebar_node(parent : view::View, f : Frame) -> Unit {
       let step = comma_ui::tw(7.0) + comma_tokens::space_sm
       width.get() - comma_tokens::space_lg * 2.0 - step - (if about_task() { step } else { 0.0 })
     }
+    // A new tab changes the space left for the add button at once. Use the
+    // target width so the glide on close is still checked frame by frame.
+    let span = signals::signal(0.0)
+    head.lays_anew(fn() { room() - span.get() })
     head.show(fn() { shown.get().items.length() > 0 }, at_once=true, fn(strip : view::View) -> Unit {
       let _ = strip.shrink(view::Live::Is(0.0))
-      sidebar_strip(strip, f, shown, room)
+      sidebar_strip(strip, f, shown, room, span)
     })
     sidebar_add_tab(head, fn() { m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::OpenBrowserTab(""))) })
     let _ = head.box(fn(rule : view::View) -> Unit {
@@ -1006,7 +1010,7 @@ fn strip_moves(was : Array[StripTab], next : Array[StripTab]) -> Bool {
 // (the strip: the tabs sharing `room()`, scrolling across past their least, its ends fading where more goes on, the one
 // shown always in sight; as a tab closes the others glide to their places (tabCloseMotion.ts: spatial-move on
 // smooth-out); ← and → go round them, Home and End to its ends)
-fn sidebar_strip(strip : view::View, f : Frame, shown : signals::Signal[comma_app_state::SidebarView], room : () -> Double) -> Unit {
+fn sidebar_strip(strip : view::View, f : Frame, shown : signals::Signal[comma_app_state::SidebarView], room : () -> Double, span : signals::Signal[Double]) -> Unit {
   let m = f.model
   let act = fn(a : comma_app_state::SidebarAct) { side_apps_closed(m, fn() { m.act(comma_app_state::AppAction::Sidebar(a)) }) }
   let laid = fn() { strip_tabs(m, shown.get(), room()) }
@@ -1029,6 +1033,8 @@ fn sidebar_strip(strip : view::View, f : Frame, shown : signals::Signal[comma_ap
   // (how wide all of them are, and how much of that shows)
   let wide = fn() { let all = tabs.get(); if all.length() == 0 { 0.0 } else { let t = all[all.length() - 1]; t.x + t.w } }
   let seen_wide = fn() { let r = room(); let w = wide(); if r <= 0.0 { 0.0 } else if w < r { w } else { r } }
+  strip.reacts(seen_wide, fn(w) { span.set(w) })
+  strip.owns(fn() { span.set(0.0) })
   // (a number that glides where `glide` says so, else is there at once: one opened, the room changed)
   let gliding = fn(n : view::View, at : () -> Double, glide : () -> Int) -> () -> Double {
     let way : signals::Ref[comma_ui::Eased] = signals::ref_new(comma_ui::Eased::new(signals::untracked(at)))

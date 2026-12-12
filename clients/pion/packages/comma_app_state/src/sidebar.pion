@@ -18,7 +18,7 @@ pub let sidebar_histories_kept : Int = 24
 ///|
 /// A participant's session history open in the sidebar (ChatSidebarHistoryPage): whose, in which conversation, by the
 /// name its tab has.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct HistoryTab {
   pub conversation : String
   pub participant : String
@@ -28,7 +28,7 @@ pub struct HistoryTab {
 ///|
 /// A Task's conversation open in the sidebar (ChatSidebarConversationTarget): its id and the title it was opened by (""
 /// none: the list names it).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct TaskTab {
   task : String
   title : String
@@ -38,7 +38,7 @@ pub struct TaskTab {
 /// A coding Task's changes (ChatSidebarChangesPage): its session branch and the one it starts from, its repository
 /// (`owner/name`), each "" where not said, the file shown first ("" none), and how many times it was opened (each reads
 /// the changes again).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct ChangesTab {
   task : String
   branch : String
@@ -50,7 +50,7 @@ pub struct ChangesTab {
 
 ///|
 /// A computer's screen (ChatSidebarScreenPage): its Device, and the Task whose sandbox it is ("" a computer's own).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct ScreenTab {
   device : String
   task : String
@@ -59,7 +59,7 @@ pub struct ScreenTab {
 ///|
 /// A link read in the sidebar: a still.fail chat's or an email's (`kind`: `link_tab_kind`), by its address and its title
 /// once read ("" not yet).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct LinkTab {
   kind : String
   href : String
@@ -68,7 +68,7 @@ pub struct LinkTab {
 
 ///|
 /// A Mini App run beside the chat (ChatSidebarAppPage): the app, its workspace ("" the one worked in), its name.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct AppTab {
   app : String
   workspace : String
@@ -78,7 +78,7 @@ pub struct AppTab {
 ///|
 /// A tab that is no file, session history or web page. `Drive` a Drive file previewed (ChatSidebarDrivePreview: the
 /// file's id), opened from Drive and kept beside the browser's pages until closed.
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum SideTab {
   Task(TaskTab)
   Drive(String)
@@ -128,7 +128,7 @@ fn SideTab::most(self : SideTab) -> Int {
 
 ///|
 /// What a tab of the strip shows.
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum SidebarItem {
   SideFile(String)
   SideHistory(HistoryTab)
@@ -150,7 +150,7 @@ pub fn SidebarItem::id(self : SidebarItem) -> String {
 ///|
 /// What the sidebar shows under its strip: a tab's, the Task's context, its files or the workers running, or nothing
 /// open (ChatSidebarEmptyState).
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum SidebarPanel {
   PanelItem(SidebarItem)
   PanelContext
@@ -161,7 +161,7 @@ pub enum SidebarPanel {
 
 ///|
 /// The sidebar as it is drawn: whose it is, its tabs in the strip's order, the ids pinned, and what it shows.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct SidebarView {
   pub host : String
   pub items : Array[SidebarItem]
@@ -180,7 +180,7 @@ pub fn SidebarView::active(self : SidebarView) -> String {
 
 ///|
 /// What is done to the sidebar's tabs, each by its id.
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum SidebarAct {
   SelectTab(String)
   CloseTab(String)
@@ -215,13 +215,13 @@ pub enum SidebarAct {
 ///|
 /// Who drives a web page an Agent works in (RightSidebarBrowserControlToolbar.tsx `agentControl`): the Agent, or the
 /// person who took it over.
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum BrowserControl {
   ByAgent
   ByHuman
 }
 
-#derive(Eq, Debug)
+#derive(Eq)
 struct SidebarSession {
   open : Bool
   tab : SidebarTab

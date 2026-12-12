@@ -18,7 +18,6 @@ import type {
 import type {
   ChatCommandReceipt,
   ChatDeviceSetupOffer,
-  ChatDraftEntry,
   ChatLeasedAttachInput,
   ChatLeasedAttachLocalFilesInput,
   ChatLeasedAttachLocalPathsInput,
@@ -367,8 +366,6 @@ export const TOPICS = {
     conversation: ["string", "req"],
     read: ["string", "def"],
   },
-  /** The local server's recommendation mock (a dev app debug setting), read when shown. */
-  recommendationMock: {},
   taskPreview: {
     group: ["string", "req"],
     conversation: ["string", "req"],
@@ -3367,19 +3364,6 @@ export interface BrowserViewValue {
 /** `sessionBrowser`'s value: the ready browser, or none (`browser: null`); null before the first read answered. */
 export type SessionBrowserValue = { browser: SessionBrowserBinding | null } | null;
 
-/** The local server's recommendation mock: `syncError`, it was set but the workspace's routines did not follow. */
-export interface RecommendationMockStatus {
-  available: boolean;
-  enabled: boolean;
-  syncError?: boolean | undefined;
-}
-
-/** `recommendationMock`'s value: null while read; `failed`, it could not be read. */
-export type RecommendationMockValue =
-  | null
-  | ({ status: "ready" } & RecommendationMockStatus)
-  | { status: "failed" };
-
 /** A Task in the Task panel's list; `updatedAt` as the server gave it (0 when it gave none). */
 export interface GroupTask {
   id: string;
@@ -3542,6 +3526,43 @@ export function workspaceFundedLabel(
   return workspace.kind === "team" ? `${label} · ${companyFunded}` : label;
 }
 
+// The native Notch contract allows 2048 characters; one truncated line shows far fewer.
+export const MAX_NOTCH_PROGRESS_LENGTH = 200;
+
+/**
+ * Picks the single-line progress shown under a running Task's title in the
+ * Notch: a live Worker step when valid, otherwise the Task's latest agent text,
+ * or "" when neither adds anything beyond the title.
+ */
+export function selectNotchProgress({
+  latestAgentText,
+  step,
+  title,
+}: {
+  latestAgentText?: string | undefined;
+  step?: string | undefined;
+  title: string;
+}): string {
+  return (
+    normalizeNotchProgress(step, title) ||
+    normalizeNotchProgress(latestAgentText, title)
+  );
+}
+
+function normalizeNotchProgress(text: string | undefined, title: string): string {
+  if (!text) return "";
+  const singleLine = text.replace(/\s+/g, " ").trim();
+  if (!singleLine) return "";
+  const normalizedTitle = title.replace(/\s+/g, " ").trim();
+  if (normalizedTitle && singleLine.toLowerCase() === normalizedTitle.toLowerCase()) {
+    return "";
+  }
+  const codePoints = Array.from(singleLine);
+  return codePoints.length > MAX_NOTCH_PROGRESS_LENGTH
+    ? codePoints.slice(0, MAX_NOTCH_PROGRESS_LENGTH).join("").trimEnd()
+    : singleLine;
+}
+
 /** `workspace`: null when the account has none. */
 export interface ResolvedWorkspace {
   status: "loading" | "ready" | "error";
@@ -3569,12 +3590,9 @@ export interface WorkspacesValue {
    * list was read; a server that does not say lets it not.
    */
   canCreateTeamWorkspace?: boolean;
-  /**
-   * Whether the server offers this account Proactivity (the Proactivity feature flag): Settings › Proactivity and the
-   * desktop app's sensor, card and proposals. Present (true) only once a list this run of the core read says so, never
-   * from a stored copy; absent is off.
-   */
+  /** Effective account flags from the workspace list or the last successful desktop settings update. */
   proactivityEnabled?: true;
+  pointToAskEnabled?: true;
 }
 
 export interface TeamWorkspaceInvitation {
@@ -3988,6 +4006,7 @@ export type ModelProtocol = "anthropic" | "chat_completions" | "responses";
 /** A source in the model catalog: a provider API, or a consumer subscription. */
 export interface ModelSource {
   name: string;
+  vendor?: string | undefined;
   kind: "api_key" | "subscription";
   base_url?: string | null | undefined;
   /** The profile names its own endpoint, as Azure and custom ones do. */
@@ -4004,6 +4023,7 @@ export interface CatalogModel {
   vendor: string;
   release_date?: string | undefined;
   listed?: boolean | undefined;
+  in_catalog?: boolean | undefined;
   efforts: string[];
   images?: boolean | undefined;
   context_tokens?: number | undefined;
@@ -4312,9 +4332,23 @@ export interface ModelProfile {
   version: string;
   /**
    * Model ids the profile serves, as its source spells them: those a Custom endpoint listed when connected, or those
-   * a ChatGPT/Claude subscription last listed (hourly) for additive `listed_routes` discovery.
+   * a ChatGPT or Claude subscription last listed (hourly).
    */
   models?: string[] | null | undefined;
+  /** Metadata the Profile's source supplies for its listed models. */
+  model_info?:
+    | Record<
+        string,
+        {
+          name?: string | undefined;
+          listed?: boolean | undefined;
+          efforts?: string[] | undefined;
+          images?: boolean | undefined;
+          context_tokens?: number | undefined;
+          max_tokens?: number | undefined;
+        }
+      >
+    | undefined;
   /** Model ids turned off for this profile; it serves none of them. */
   disabled_models?: string[] | undefined;
   /** A ChatGPT plan goes on with its credits once a window is used up. */
@@ -4915,7 +4949,6 @@ export interface TopicValues {
   dynamicUiState: DynamicUiStateValue;
   groupTasks: GroupTasksValue;
   groupTask: GroupTaskValue;
-  recommendationMock: RecommendationMockValue;
   taskPreview: TaskPreviewValue;
   taskConversation: TaskConversationValue;
   profile: ProfileValue;
@@ -5507,13 +5540,6 @@ export interface Calls {
   };
   /** Reads the next page of the Task panel's list `groupTasks {group, read}`, unless one is read now. */
   "groupTasks.more": { params: { group: string; read?: string }; result: null };
-  /** Turns the local recommendation mock on or off for the account's first workspace (as read now). */
-  "recommendationMock.set": {
-    params: { enabled: boolean };
-    result: RecommendationMockStatus;
-  };
-  /** Asks the account's first workspace's recommendations again (as read now). */
-  "recommendationMock.refresh": { params: Record<string, never>; result: null };
   /**
    * Shows a task with the status a person just chose (`archived`, or a manual end status) before the server has it;
    * the change's own request settles it (`tasks.stage.settle`). It ends once the server reports that status or a
@@ -5550,7 +5576,14 @@ export interface Calls {
    * Router to answer or create a Task. A 5xx, timeout or network failure retries once with the same Home and request.
    */
   "quickChat.sendMessage": {
-    params: { client_request_id: string; text: string; workspace?: string };
+    params: {
+      client_request_id: string;
+      text: string;
+      workspace?: string;
+      screen_context?: import("@comma/chat-contract").ScreenContext;
+      local_files?: import("./chat/api.ts").CommaLocalFileRef[];
+      reply_to_message_id?: string;
+    };
     result: QuickChatMessage;
   };
   /**
@@ -5766,6 +5799,10 @@ export interface Calls {
    * `minIntervalMs`, not when the last read began that recently.
    */
   "workspace.refresh": { params: { minIntervalMs?: number }; result: null };
+  "workspace.updateDesktopFlags": {
+    params: { proactivity_enabled: boolean } | { point_to_ask_enabled: boolean };
+    result: null;
+  };
   /** Re-reads pending team workspace invitations. */
   "teamWorkspaceInvitations.refresh": {
     params: { minIntervalMs?: number };
@@ -6451,15 +6488,6 @@ export interface Calls {
    */
   "accountSessions.pairWatch": {
     params: Record<string, never>;
-    result: { pairingId: string; pairingSecret: string; expiresAt: number };
-  };
-  /**
-   * A one-time pairing the desktop app hands the Raycast extension that asked to be connected, which the extension
-   * exchanges for a session of its own. `challenge` is the SHA-256 of a verifier only that extension holds, so the
-   * pairing is of no use to anything else that reads it.
-   */
-  "accountSessions.pairRaycast": {
-    params: { challenge: string };
     result: { pairingId: string; pairingSecret: string; expiresAt: number };
   };
   "recommendations.visit": { params: { workspace: string }; result: null };
@@ -7711,12 +7739,9 @@ export interface Calls {
    * Reads a page of a session history: its first 3 records (`preview`, once), its latest 50 (`latest`), or the 50
    * before what is shown (`older`). Answers once the history shows the page, or (its `status` and `error`) why not.
    */
-  /**
-   * Replaces the view's draft. `entry` marks the draft as written outside this app (`ChatDraftEntry`): the message sent
-   * from it reports that. Later edits keep the mark until the draft is sent or emptied.
-   */
+  /** Replaces the view’s draft. */
   "chatView.setDraft": {
-    params: ChatViewTarget & { draft: string; entry?: ChatDraftEntry };
+    params: ChatViewTarget & { draft: string };
     result: ChatCommandReceipt;
   };
   /** As `chat.prefillDraft`, for the view. */

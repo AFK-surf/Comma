@@ -27,10 +27,7 @@ defmodule SalixWeb.Migrations.CloudVMCutover do
       stay. A page closes at most 100 Tasks, and a Group with more goes on in
       the next page after its last Task.
     * `workloads`: each Cloudflare Group Workload that is not archived is asked
-      to stop (`SalixStore.Compute.request_group_stop/1`). The Compute
-      reconciler of every node then archives a running VM, releases one with
-      no container, and retires the Workload
-      (`SalixWeb.ComputeProviders.Cloudflare.teardown/2`).
+      to stop (`SalixStore.Compute.request_group_stop/1`).
 
   A Group whose VM is on an Agent VMM Host (its Group Workload's provider,
   `SalixStore.ComputeGroupStation.group_vm_on_vmm_host/1`) keeps that VM:
@@ -84,13 +81,13 @@ defmodule SalixWeb.Migrations.CloudVMCutover do
   }
 
   @doc """
-  One page of the cutover after the rollout, where the deployment retires
-  the Cloud VM; elsewhere none. Answers `{:ok, %{processed: n, done: boolean}}`.
+  One page of the cutover after the rollout. The legacy Cloudflare Cloud VM is
+  unconditionally retired, so every release runs this idempotent cutover once
+  (tracked by `#{@marker}`); Agent VMM Host groups keep their VM as a station.
+  Answers `{:ok, %{processed: n, done: boolean}}`.
   """
   def after_rollout_page do
-    if Sandboxes.cloud_vm_retired?(nil),
-      do: CutoverMarkers.page(@marker, &page/1),
-      else: {:ok, %{processed: 0, done: true}}
+    CutoverMarkers.page(@marker, &page/1)
   end
 
   @doc """

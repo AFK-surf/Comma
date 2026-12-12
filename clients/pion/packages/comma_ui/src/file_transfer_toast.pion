@@ -18,7 +18,7 @@ import "view"
 ///|
 /// A file of a transfer as the toast shows it: its kind (image, video, document, archive, folder, file), its name, and
 /// its preview where one was rendered (an image source, its width and height; "" none).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct TransferFile {
   pub kind : String
   pub name : String
@@ -30,7 +30,7 @@ pub struct TransferFile {
 ///|
 /// What a transfer's toast says (FileTransferToastProps): its status (`offer`, `progress`, `success`, `error`), title,
 /// description ("" none), files, the fraction arrived while in progress (when known), whether it has a close button.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct TransferSaid {
   pub status : String
   pub title : String

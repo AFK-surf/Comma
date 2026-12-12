@@ -466,8 +466,6 @@ defmodule SalixAgent.TestSupport do
 
         SystemsRuntime.Proc.receive do
           {:DOWN, ^ref, :process, ^pid, _reason} -> :ok
-        after
-          1_000 -> SystemsRuntime.Proc.demonitor(ref, [:flush])
         end
       end
     end
@@ -508,7 +506,11 @@ defmodule SalixAgent.TestSupport do
 
       :ok
     else
-      do_await_session_quiet(key, SystemsClock.monotonic_time(:millisecond) + timeout_ms)
+      do_await_session_quiet(
+        key,
+        SystemsClock.monotonic_time(:millisecond) + timeout_ms,
+        timeout_ms
+      )
     end
   end
 
@@ -519,18 +521,27 @@ defmodule SalixAgent.TestSupport do
     end
   end
 
-  defp do_await_session_quiet(key, deadline) do
+  defp do_await_session_quiet(key, deadline, remaining_ms),
+    do: do_await_session_quiet(key, deadline, remaining_ms, 8, 1)
+
+  defp do_await_session_quiet(key, deadline, remaining_ms, yields_left, sleep_ms) do
     case SystemsRuntime.Registry.lookup(SalixAgent.Registry, key) do
       [{pid, _}] ->
-        if session_in_flight?(pid) do
-          if SystemsClock.monotonic_time(:millisecond) >= deadline do
+        cond do
+          not session_in_flight?(pid) ->
+            :ok
+
+          SystemsClock.monotonic_time(:millisecond) >= deadline or remaining_ms <= 0 ->
             {:error, :timeout}
-          else
-            SystemsRuntime.Proc.sleep(20)
-            do_await_session_quiet(key, deadline)
-          end
-        else
-          :ok
+
+          yields_left > 0 ->
+            :erlang.yield()
+            do_await_session_quiet(key, deadline, remaining_ms, yields_left - 1, sleep_ms)
+
+          true ->
+            step = min(sleep_ms, remaining_ms)
+            SystemsRuntime.Proc.sleep(step)
+            do_await_session_quiet(key, deadline, remaining_ms - step, 0, min(sleep_ms * 2, 10))
         end
 
       _ ->

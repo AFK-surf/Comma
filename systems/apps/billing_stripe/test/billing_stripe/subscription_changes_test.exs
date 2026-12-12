@@ -130,7 +130,11 @@ defmodule BillingStripe.SubscriptionChangesTest do
               end)
             end)
 
-          assert_receive {:backend, pid}
+          pid =
+            SystemsRuntime.Proc.receive do
+              {:backend, pid} -> pid
+            end
+
           assert wait_for_owner_lock(repo, pid, 100)
 
           Ecto.Adapters.SQL.query!(

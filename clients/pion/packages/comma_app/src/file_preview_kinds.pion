@@ -350,7 +350,7 @@ fn json_text(v : Option[JsonValue]) -> String {
 ///|
 /// A notebook's cell: its kind ("markdown", "code", "raw"), its source, its run's number ("" never run) and its text
 /// outputs (a stream's text, a result's `text/plain`, an error's name and value).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct NotebookCell {
   kind : String
   source : String
@@ -410,7 +410,7 @@ pub fn notebook_read(text : String) -> Option[(Array[NotebookCell], Int, String)
 
 ///|
 /// An archive's entry: its path, its size once taken out, whether it is a folder.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct ArchiveEntry {
   path : String
   size : Int64

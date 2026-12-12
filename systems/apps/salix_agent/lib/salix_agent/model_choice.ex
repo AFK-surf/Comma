@@ -9,7 +9,7 @@ defmodule SalixAgent.ModelChoice do
 
   Three kinds exist:
 
-    * `catalog`: a catalog or Custom Profile model id, an optional reasoning
+    * `catalog`: a catalog or Profile-listed model id, an optional reasoning
       effort, whether pay-per-use Profiles may serve it, and an optional pinned
       Profile. It names no endpoint or credential; each request picks a Profile
       (`SalixAgent.AccountPool`).
@@ -33,7 +33,7 @@ defmodule SalixAgent.ModelChoice do
   stored. `llm_config/1`, `media/2` and `public_json/1` read it.
   """
 
-  alias SalixAgent.{LLMProvider, PlatformModels}
+  alias SalixAgent.{AccountPool, LLMProvider, Models, PlatformModels}
 
   @catalog_keys ~w(kind model reasoning_effort allow_paid profile_id)
   @runtime_keys ~w(kind provider model reasoning_effort)
@@ -105,14 +105,15 @@ defmodule SalixAgent.ModelChoice do
   def choose(
         %{"kind" => "runtime", "provider" => provider, "model" => model_id} = choice,
         tenant_id,
-        _opts
+        opts
       )
       when provider in @runtime_providers and is_binary(model_id) do
     effort = choice["reasoning_effort"]
 
     with true <- Enum.all?(Map.keys(choice), &(&1 in @runtime_keys)),
          true <- optional_text?(effort),
-         {:ok, _record} <- runtime_record(provider, model_id, effort, tenant_id) do
+         {:ok, _record} <-
+           runtime_record(provider, model_id, effort, tenant_id, opts[:account_id]) do
       {:ok,
        compact(%{
          "kind" => "runtime",
@@ -185,11 +186,19 @@ defmodule SalixAgent.ModelChoice do
   @doc "The model record a stored choice stands for, owned by `tenant_id`."
   @spec record(map(), String.t() | nil) :: {:ok, map()} | {:error, term()}
   def record(%{"kind" => "catalog", "model" => model_id} = value, tenant_id) do
-    effort = value["reasoning_effort"]
     platform? = platform?(value)
 
     with :ok <- validate_tenant(tenant_id),
-         {:ok, model} <- stored_model(model_id, tenant_id, platform?) do
+         {:ok, model} <- stored_model(model_id, tenant_id, platform?, value["profile_id"]) do
+      effort = Models.stored_effort(model, value["reasoning_effort"])
+
+      allow_paid =
+        case value["allow_paid"] do
+          true -> true
+          nil -> model["custom_only"] == true and not platform?
+          _ -> false
+        end
+
       {:ok,
        %{
          "name" => Enum.join([model["name"], effort || "default"], " · "),
@@ -200,7 +209,7 @@ defmodule SalixAgent.ModelChoice do
          "provider_config" =>
            %{
              "catalog_model" => model_id,
-             "allow_paid" => value["allow_paid"] == true or (custom?(model_id) and not platform?),
+             "allow_paid" => allow_paid,
              "profile_id" => value["profile_id"],
              "reasoning_effort" => effort
            }
@@ -213,8 +222,21 @@ defmodule SalixAgent.ModelChoice do
     end
   end
 
-  def record(%{"kind" => "runtime"} = value, tenant_id),
-    do: runtime_record(value["provider"], value["model"], value["reasoning_effort"], tenant_id)
+  def record(%{"kind" => "runtime"} = value, tenant_id) do
+    provider = value["provider"]
+    model_id = value["model"]
+    effort = value["reasoning_effort"]
+
+    case runtime_record(provider, model_id, effort, tenant_id) do
+      :unlisted_runtime_model ->
+        # Keep a stored choice readable when its subscription no longer lists it.
+        view = runtime_view_record(provider, model_id, model_id, %{}, effort, tenant_id)
+        {:ok, Map.put(view, "read_only", true)}
+
+      result ->
+        result
+    end
+  end
 
   # A platform-served catalog model for an Agent tier (chosen by the org or
   # returned by the platform route table for the `worker` tier).
@@ -246,6 +268,8 @@ defmodule SalixAgent.ModelChoice do
   it (`SalixAgent.AccountPool.resolve_config/2`).
   """
   @spec llm_config(map()) :: {:ok, map() | list()} | {:error, term()}
+  def llm_config(%{"read_only" => true}), do: {:error, :invalid_model_configuration}
+
   def llm_config(record) when is_map(record) do
     model = LLMProvider.canonical_model(record["model"])
     provider = provider(record)
@@ -371,21 +395,18 @@ defmodule SalixAgent.ModelChoice do
 
   defp runtime_view(_config), do: %{}
 
-  # Check a catalog choice against the tenant: the model is in the catalog or
-  # a Custom Profile, the effort is one of its efforts, and a pinned Profile
+  # Check that the catalog or a tenant Profile lists the model and effort and that a pinned Profile
   # serves it. Answers the model and the effective `allow_paid`.
   defp check_catalog(model_id, effort, allow_paid, tenant_id, profile_id) do
     with :ok <- validate_tenant(tenant_id),
-         {:ok, model} <- catalog_or_custom(model_id, tenant_id),
+         {:ok, model} <- catalog_or_custom(model_id, tenant_id, profile_id),
          true <- is_nil(effort) or effort in model["efforts"],
          true <-
            is_nil(profile_id) or
              SalixAgent.AccountPool.profile_serves?(tenant_id, profile_id, model_id) do
-      # Pinning an API key is choosing to pay for it, and so is a Custom
-      # model, which only its endpoint's key serves: such a choice is stored
-      # and reported with allow_paid true, whatever the request said.
+      # A key pin or a model exclusive to Custom endpoints requires pay-per-use.
       allow_paid =
-        allow_paid or custom?(model_id) or
+        allow_paid or model["custom_only"] == true or
           (is_binary(profile_id) and SalixAgent.AccountPool.key_profile?(tenant_id, profile_id))
 
       {:ok, model, allow_paid}
@@ -404,24 +425,17 @@ defmodule SalixAgent.ModelChoice do
 
   defp check_served(_model_id, _allow_paid, _tenant_id, _profile_id, _opts), do: :ok
 
-  # A model the catalog does not know is a Custom endpoint's: no subscription
-  # serves it. `record/2` applies the same rule to a stored choice.
-  defp custom?(model_id), do: not match?({:ok, _}, SalixAgent.Models.get(model_id))
-
-  # A stored choice keeps naming a Custom model after its endpoint's Profile is
-  # removed. It still reads as that model id, so the Agent, its Tasks and the
-  # settings page keep working; no Profile serves it at dispatch, and the input
-  # stops as `model_unavailable` (`SalixAgent.AccountPool`).
+  # Keep stored choices readable after the Profile that listed the model is removed.
   # A marked choice names a model the platform's keys serve: the catalog's,
   # else the platform Custom endpoint's (`PlatformModels.model_info/1`), else
   # one the Tenant's own Custom endpoint lists.
-  defp stored_model(model_id, tenant_id, true) do
+  defp stored_model(model_id, tenant_id, true, profile_id) do
     with {:error, _} <- PlatformModels.model_info(model_id),
-         do: stored_model(model_id, tenant_id, false)
+         do: stored_model(model_id, tenant_id, false, profile_id)
   end
 
-  defp stored_model(model_id, tenant_id, false) do
-    case catalog_or_custom(model_id, tenant_id) do
+  defp stored_model(model_id, tenant_id, false, profile_id) do
+    case catalog_or_custom(model_id, tenant_id, profile_id) do
       {:ok, model} ->
         {:ok, model}
 
@@ -433,17 +447,19 @@ defmodule SalixAgent.ModelChoice do
     end
   end
 
-  defp catalog_or_custom(model_id, tenant_id) do
+  defp catalog_or_custom(model_id, tenant_id, profile_id) do
     case SalixAgent.Models.get(model_id) do
       {:ok, model} -> {:ok, model}
-      _ -> SalixAgent.AccountPool.custom_model(tenant_id, model_id)
+      _ -> AccountPool.custom_model(tenant_id, model_id, profile_id)
     end
   end
+
+  defp runtime_record(provider, model_id, effort, tenant_id, account_id \\ nil)
 
   # Station-local runtimes run what the computer's own CLI offers: ids the catalog
   # may not list. The station refuses a model its CLI does not offer; the catalog
   # only names the model where it knows it.
-  defp runtime_record(provider, model_id, effort, tenant_id)
+  defp runtime_record(provider, model_id, effort, tenant_id, _account_id)
        when provider in @station_only_providers and is_binary(model_id) and
               byte_size(model_id) in 1..256 do
     with :ok <- validate_tenant(tenant_id),
@@ -454,63 +470,65 @@ defmodule SalixAgent.ModelChoice do
           :error -> %{}
         end
 
-      name = model["name"] || model_id
-      vendor = model["vendor"] || default_vendor(provider)
-
-      {:ok,
-       %{
-         "name" => Enum.join([name, effort || "default"], " · "),
-         "model" => model_id,
-         "model_display_name" => name,
-         "model_vendor" => vendor,
-         "provider" => vendor,
-         "provider_config" => %{
-           "runtime_provider" => provider,
-           "runtime_model" => model_id,
-           "reasoning_effort" => effort
-         },
-         "max_tokens" => min(model["max_tokens"] || 32_000, 128_000),
-         "context_tokens" => model["context_tokens"] || 0,
-         "supports_images" => model["images"] == true,
-         "tenant_id" => tenant_id
-       }}
+      {:ok, runtime_view_record(provider, model_id, model_id, model, effort, tenant_id)}
     else
       {:error, _} = error -> error
       _ -> {:error, :invalid_model_configuration}
     end
   end
 
-  defp runtime_record(runtime_provider, model_id, effort, tenant_id)
-       when runtime_provider in @runtime_providers and is_binary(model_id) do
+  defp runtime_record(provider, model_id, effort, tenant_id, account_id)
+       when provider in ["codex", "claude"] and is_binary(model_id) and
+              byte_size(model_id) in 1..256 do
     with :ok <- validate_tenant(tenant_id),
-         {:ok, model} <- SalixAgent.Models.get(model_id),
-         {:ok, request_model} <- runtime_request_model(runtime_provider, model),
+         {:ok, model, request} <- runtime_model(tenant_id, provider, model_id, account_id),
          true <- is_nil(effort) or effort in (model["efforts"] || []) do
-      {:ok,
-       %{
-         "name" => Enum.join([model["name"], effort || "default"], " · "),
-         "model" => request_model,
-         "model_display_name" => model["name"],
-         "model_vendor" => model["vendor"],
-         "provider" => model["vendor"],
-         "provider_config" => %{
-           "runtime_provider" => runtime_provider,
-           "runtime_model" => model_id,
-           "reasoning_effort" => effort
-         },
-         "max_tokens" => min(model["max_tokens"] || 32_000, 128_000),
-         "context_tokens" => model["context_tokens"] || 0,
-         "supports_images" => model["images"] == true,
-         "tenant_id" => tenant_id
-       }}
+      {:ok, runtime_view_record(provider, model_id, request, model, effort, tenant_id)}
     else
       {:error, _} = error -> error
+      :unlisted_runtime_model -> :unlisted_runtime_model
       _ -> {:error, :invalid_model_configuration}
     end
   end
 
-  defp runtime_record(_provider, _model_id, _effort, _tenant_id),
+  defp runtime_record(_provider, _model_id, _effort, _tenant_id, _account_id),
     do: {:error, :invalid_model_configuration}
+
+  defp runtime_model(tenant_id, provider, model_id, account_id) do
+    case SalixAgent.Models.get(model_id) do
+      {:ok, model} ->
+        with {:ok, request} <- runtime_request_model(provider, model),
+             do: {:ok, model, request}
+
+      :error ->
+        case AccountPool.plan_listed_model(tenant_id, provider, model_id, account_id) do
+          {:ok, model} -> {:ok, model, model_id}
+          :error -> :unlisted_runtime_model
+        end
+    end
+  end
+
+  defp runtime_view_record(provider, model_id, request, model, effort, tenant_id) do
+    name = model["name"] || model_id
+    vendor = model["vendor"] || default_vendor(provider)
+
+    %{
+      "name" => Enum.join([name, effort || "default"], " · "),
+      "model" => request,
+      "model_display_name" => name,
+      "model_vendor" => vendor,
+      "provider" => vendor,
+      "provider_config" => %{
+        "runtime_provider" => provider,
+        "runtime_model" => model_id,
+        "reasoning_effort" => effort
+      },
+      "max_tokens" => min(model["max_tokens"] || 32_000, 128_000),
+      "context_tokens" => model["context_tokens"] || 0,
+      "supports_images" => model["images"] == true,
+      "tenant_id" => tenant_id
+    }
+  end
 
   # Codex and Claude Code run only models their own subscription serves; send
   # the id that source uses.
@@ -557,6 +575,8 @@ defmodule SalixAgent.ModelChoice do
   defp station_runtime_efforts("dsh"), do: @dsh_efforts
   defp station_runtime_efforts(_provider), do: @station_runtime_efforts
 
+  defp default_vendor("codex"), do: "openai"
+  defp default_vendor("claude"), do: "anthropic"
   defp default_vendor("agy"), do: "google"
   defp default_vendor("grok"), do: "xai"
   defp default_vendor("devin"), do: "cognition"

@@ -15,7 +15,7 @@
 ///|
 /// One page open Settings showed: a category, or a second-level page inside it (its owner, its page, the state it was
 /// left in).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct TrailEntry {
   pub category : String
   pub owner : String
@@ -25,7 +25,7 @@ pub struct TrailEntry {
 
 ///|
 /// The pages open Settings has shown and where it is among them.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct SettingsTrail {
   pub entries : Array[TrailEntry]
   pub at : Int
@@ -246,7 +246,7 @@ pub fn adopt_link_location(pathname : String) -> Option[String] {
 
 ///|
 /// A route of the web's hash beyond the shell's places.
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum WebRoute {
   // An IM guest claim: a signed-out person may preview it.
   ImClaim(String)
@@ -393,7 +393,7 @@ pub fn document_window_version(versions : Int, chosen : Option[(Int, Int)]) -> I
 /// At most this many files stay open as tabs: one more drops the oldest.
 pub let PREVIEW_TABS_MAX : Int = 32
 
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct PreviewTabs {
   // Each tab by its file's key, oldest first.
   pub tabs : Array[String]
@@ -449,7 +449,7 @@ pub fn PreviewTabs::close(self : PreviewTabs, key : String) -> PreviewTabs {
 
 ///|
 /// A workspace the account has, as the notice needs it.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct WorkspaceChoice {
   pub id : String
   pub name : String
@@ -461,7 +461,7 @@ pub struct WorkspaceChoice {
 ///|
 /// The team workspace the app worked in left the account: shown until the person chooses another (or closes it when no
 /// other is left).
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum LostWorkspace {
   Clear
   // the workspace lost, the one offered instead (None: none left), a switch under way
@@ -540,7 +540,7 @@ pub fn lost_workspace_action(state : LostWorkspace) -> Option[(String, String)] 
 ///|
 /// Clearing this device's data and starting again (`app.reset`): asked, confirmed, the core stopped and the session
 /// released, the host's data cleared, then the app restarted; a host without a reset answers `unavailable`.
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum AppReset {
   Idle
   Confirming
@@ -550,7 +550,7 @@ pub enum AppReset {
   ResetFailed(String)
 }
 
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum ResetEvent {
   Ask
   Cancel
@@ -628,7 +628,7 @@ pub fn onboarding_items(permissions : Bool) -> Array[String] {
 
 ///|
 /// What an item came to (`OnboardingItemResult`).
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum OnboardingResult {
   // the apps connected (none: a skip), whether the catalog offered any
   Apps(Array[String], Bool)
@@ -659,7 +659,7 @@ pub fn OnboardingResult::done(self : OnboardingResult) -> Bool {
 ///|
 /// The onboarding's phase: the intro, the conversation (one exchange per item), the Open Comma shortcut (the macOS app
 /// with that shortcut set), the welcome page, and its exit.
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum OnboardingPhase {
   Intro
   Conversation
@@ -668,7 +668,7 @@ pub enum OnboardingPhase {
   Exit
 }
 
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct Onboarding {
   pub items : Array[String]
   pub phase : OnboardingPhase
@@ -839,7 +839,7 @@ pub fn Onboarding::progress(self : Onboarding) -> (Int, Int) {
 ///|
 /// Quick Chat (the floating window): a draft sent to the Router chat; a send under way holds the draft until it is
 /// taken; a failed one keeps it to send again.
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum QuickChatPhase {
   Closed
   Open
@@ -848,7 +848,7 @@ pub enum QuickChatPhase {
   SendFailed(String)
 }
 
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct QuickChat {
   pub phase : QuickChatPhase
   pub draft : String
@@ -906,7 +906,7 @@ pub fn QuickChat::sent(self : QuickChat, failed : Option[String]) -> QuickChat {
 /// finishing, the recording transcribed where nothing was heard live (dictationController.ts `phase: "transcribing"`),
 /// then the text given to the composer once; a failure says why (`transcribe:<kind>` the transcription's, else the
 /// microphone's words).
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum Dictation {
   DictationIdle
   Requesting
@@ -917,7 +917,7 @@ pub enum Dictation {
   DictationFailed(String)
 }
 
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum DictationEvent {
   Start
   // the ticket came: the capture starts
@@ -974,7 +974,7 @@ pub fn dictation_step(s : Dictation, e : DictationEvent) -> (Dictation, Option[S
 ///|
 /// A call with the Router: connecting, in the call (muted or not, how long), ending, ended (why); a team workspace's
 /// call needs its permission and a personal one the person's own (`DesktopCall`).
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum VoiceCall {
   NoCall
   Connecting(Int64)
@@ -985,7 +985,7 @@ pub enum VoiceCall {
   CallEnded(String)
 }
 
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum CallEvent {
   // at
   Dial(Int64)
@@ -1025,7 +1025,7 @@ pub fn voice_call_elapsed(s : VoiceCall, now : Int64) -> Int64 {
 ///|
 /// A meeting detected or started by hand, recorded, its audio uploaded to a Task; a microphone that drops is warned of
 /// while the recording goes on; a failed upload keeps the recording to send again or discard.
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum MeetingRecorder {
   NotRecording
   // the meeting app detected, offered to record
@@ -1052,7 +1052,7 @@ pub fn recorder_window_shows(r : MeetingRecorder, hide_recorder : Bool) -> Bool 
   }
 }
 
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum MeetingEvent {
   // a meeting app (its name) came up, or went
   MeetingFound(String)
@@ -1113,7 +1113,7 @@ pub fn meeting_step(s : MeetingRecorder, e : MeetingEvent) -> MeetingRecorder {
 pub let ATTACHMENTS_MAX : Int = 50
 pub let ATTACHMENT_MAX_BYTES : Int64 = 536870912L
 
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum AttachmentStatus {
   // waiting for its turn to upload
   Queued
@@ -1125,7 +1125,7 @@ pub enum AttachmentStatus {
   AttachFailed(String)
 }
 
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct DraftAttachment {
   // The host's key for its bytes (one per paste or dropped file).
   pub key : String
@@ -1136,7 +1136,7 @@ pub struct DraftAttachment {
   pub status : AttachmentStatus
 }
 
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct Attachments {
   pub items : Array[DraftAttachment]
   // What was refused last: too_many | too_large | empty.
@@ -1264,7 +1264,7 @@ pub fn Attachments::paths(self : Attachments) -> Array[String] {
 
 ///|
 /// The desktop voice call's phase (`comma_core::VoiceCallPhase`, UI-shaped).
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum DesktopCallPhase {
   CallIdle
   CallCalling
@@ -1274,7 +1274,7 @@ pub enum DesktopCallPhase {
 
 ///|
 /// One delegated Task created or updated during a desktop voice call (`DesktopCall.tsx` `WorkRow`).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct DesktopCallDelegation {
   pub id : String
   // "started" | "progress" | "done" | "failed"
@@ -1286,7 +1286,7 @@ pub struct DesktopCallDelegation {
 
 ///|
 /// One live caption turn during a desktop voice call (`DesktopCall.tsx` `CaptionTurn`).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct DesktopCallTranscript {
   pub id : Int
   // "caller" | "agent"
@@ -1297,7 +1297,7 @@ pub struct DesktopCallTranscript {
 
 ///|
 /// Complete UI projection of the desktop Router voice call (zero credentials).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct DesktopCallState {
   // Whether this host can place desktop Router calls (true on desktop; false on web/mobile).
   pub available : Bool
@@ -1377,7 +1377,7 @@ pub fn format_call_elapsed(ms : Int64) -> String {
 
 ///|
 /// Commands emitted from the desktop voice call UI to the bridge and desktop audio host.
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum DesktopCallCmd {
   StartCall(String)
   HangUpCall
@@ -1391,7 +1391,7 @@ pub enum DesktopCallCmd {
 
 ///|
 /// Actions updating `MoreState.desktop_call`.
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum DesktopCallAct {
   Start(String)
   HangUp

@@ -22,6 +22,8 @@ pub let MAX_REVOCATIONS_PER_PASS : Int = 32
 // stays open carries a `RequestMark` instead, and hands the answer to `on_product_alive`.
 enum Pending {
   Probe(Int, String)
+  // The person's presence told (activity.pion): its loop's number, the lease it went out under.
+  Activity(Int, RequestMark)
   EmailLogin(Int)
   EmailVerify(Int)
   GoogleAttemptReq(Int)
@@ -36,6 +38,7 @@ enum Pending {
   GuestImport(Int)
   Profile(Int)
   Workspaces(Int)
+  DesktopFlag(Int)
   Bootstrap(Int)
   Messages(Int, String, Bool)
   // A joined Task's conversation read again after it changed (conversationChannel.ts `pollDetail`).
@@ -106,6 +109,8 @@ enum VaultPending {
 
 enum Timer {
   RequestTimeout(Int)
+  // The presence's minute (activity.pion): its loop's number.
+  Activity(Int)
   // A station chat's periodic read: its conversation, the opening it is for.
   StationChatPoll(String, Int)
   // A held workspace's station events open again (station_list.pion): the workspace, its record.
@@ -372,6 +377,8 @@ pub struct Core {
   // switch_failed | sign_out_failed, the email it is about).
   mut account_note : (Int, String, String)
   mut gate_open : Bool
+  // The person's presence told each minute (activity.pion).
+  activity : Activity
   mut last_auth_error : Option[String]
   // Moves on every sign-in error told (the same code twice is two refusals) and every code asked for or gone back to.
   mut auth_error_rev : Int
@@ -406,6 +413,12 @@ pub struct Core {
   mut workspaces_error : Option[String]
   // The lease generation the workspace list was last answered under (-1 none: `workspaces_answered`).
   mut workspaces_answered : Int
+  mut point_to_ask_enabled : Bool
+  mut proactivity_enabled : Bool
+  mut desktop_flags_request : Int
+  mut desktop_request : Option[Int]
+  desktop_writes : Array[(String, Bool)]
+  desktop_failures : Array[String]
   mut current_workspace : Option[String]
   mut bootstrap : BootstrapStatus
   // Whether the store's cold read at start read it all (`STORE_UNREAD_ENTRY` says it did not); the batches whose answer
@@ -578,6 +591,7 @@ pub fn Core::new(info : HostInfo) -> Core {
     kept_accounts: [],
     account_note: (0, "", ""),
     gate_open: false,
+    activity: Activity::new(),
     last_auth_error: None,
     auth_error_rev: 0,
     challenge_rev: 0,
@@ -602,6 +616,12 @@ pub fn Core::new(info : HostInfo) -> Core {
     workspaces: [],
     workspaces_error: None,
     workspaces_answered: -1,
+    point_to_ask_enabled: false,
+    proactivity_enabled: false,
+    desktop_flags_request: -1,
+    desktop_request: None,
+    desktop_writes: [],
+    desktop_failures: [],
     current_workspace: None,
     bootstrap: BootstrapStatus::Preparing(false),
     store_whole: false,
@@ -942,6 +962,7 @@ pub fn Core::step(self : Core, now : Int64, input : Input) -> Array[Effect] {
     Input::MeshChunk(id, bytes) => self.on_mesh_chunk(id, bytes)
     Input::MeshCarried(id, r) => self.on_mesh_carried(id, r)
     Input::MeshCarryEnded(id) => self.on_mesh_carry_ended(id)
+    Input::IdleRead(id, s) => self.on_idle_read(id, s)
   }
   self.legacy_settings_settle()
   // (the shown suggestions follow their conversation's tail and busy state, whatever moved it)
@@ -974,6 +995,7 @@ fn Core::on_cmd(self : Core, cmd : CoreCmd) -> Unit {
     CoreCmd::CheckGuestAvailability => self.check_guest_availability()
     CoreCmd::StartGuestSession => self.start_guest_session()
     CoreCmd::BeginGuestSignUp => self.begin_guest_sign_up()
+    CoreCmd::SetDesktopFlag(key, on) => self.set_desktop_flag(key, on)
     CoreCmd::SelectWorkspace(id) => self.select_workspace(id)
     CoreCmd::OpenChat(group, conv) => self.open_chat(group, conv)
     CoreCmd::CloseChat(conv) => self.close_chat(conv)
@@ -1003,6 +1025,7 @@ fn Core::on_cmd(self : Core, cmd : CoreCmd) -> Unit {
     CoreCmd::Connector(x) => self.on_conn_cmd(x)
     CoreCmd::ChatMore(x) => self.on_chatx_cmd(x)
     CoreCmd::FollowWorkers(asks) => self.follow_workers(asks.to_array())
+    CoreCmd::FollowFocus(asks) => self.follow_focus(asks.to_array())
     CoreCmd::WatchActiveTaskWorker(conv) => self.watch_active_task_worker(conv)
     CoreCmd::Team(x) => self.on_team_cmd(x)
     CoreCmd::TaskFeed(x) => self.on_task_feed_cmd(x)
@@ -1043,6 +1066,7 @@ fn Core::on_timer(self : Core, id : Int) -> Unit {
         None => ()
       }
     }
+    Timer::Activity(gen) => self.on_activity_timer(gen)
     Timer::Reprobe(epoch, idx) => self.on_reprobe(epoch, idx)
     Timer::BootstrapRetry(gen) => if gen == self.lease_gen() { self.request_bootstrap() }
     Timer::ChatWait(conv, round) => self.on_chat_wait(conv, round, id)
@@ -1117,7 +1141,10 @@ fn Core::on_http_result(self : Core, id : Int, r : HttpResult, timed_out : Bool)
     Pending::GuestHandoff(epoch) => self.on_guest_handoff(epoch, r)
     Pending::GuestImport(gen) => self.on_guest_import(gen, r)
     Pending::Profile(gen) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_profile(v) }, fn(_e : comma_protocol::ApiError) { () })
-    Pending::Workspaces(gen) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_workspaces(v) }, fn(e : comma_protocol::ApiError) { self.on_workspaces_error(e) })
+    Pending::DesktopFlag(gen) => self.on_product(gen, r, timed_out,
+      fn(v : json::Json) { self.desktop_flag_answer(id, v) },
+      fn(_e : comma_protocol::ApiError) { self.desktop_flag_answer(id, json::Json::Null) })
+    Pending::Workspaces(gen) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_workspaces(v, request=id) }, fn(e : comma_protocol::ApiError) { self.on_workspaces_error(e, request=id) })
     Pending::Bootstrap(gen) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_bootstrap(v) }, fn(e : comma_protocol::ApiError) { self.on_bootstrap_error(e) })
     Pending::Detail(gen, conv, round) => self.on_detail(gen, conv, round, id, r, timed_out)
     Pending::GapPage(gen, conv, round, pages) => self.on_gap_page(gen, conv, round, id, pages, r, timed_out)
@@ -1144,6 +1171,7 @@ fn Core::on_http_result(self : Core, id : Int, r : HttpResult, timed_out : Bool)
     Pending::Meeting(gen, req) => self.on_meeting_http(gen, req, r, timed_out)
     Pending::VoiceCall(gen, req) => self.on_voice_call_http(gen, req, r, timed_out)
     Pending::HostRpc(gen, req) => self.on_host_rpc_http(gen, req, r, timed_out)
+    Pending::Activity(gen, mark) => self.on_activity_http(gen, mark, r, timed_out)
   }
 }
 

@@ -1402,11 +1402,62 @@ defmodule SalixWeb.StationTasksTest do
       group = group["group_id"]
       device = SalixStore.RuntimeIds.cloud_vm_device_id(group)
 
-      {:ok, _vm, :created} =
+      registration_id =
+        "host-" <> Integer.to_string(SystemsRuntime.Proc.unique_integer([:positive]))
+
+      {:ok, registration} =
+        SalixStore.AgentVMMFixtures.registration(%{
+          id: registration_id,
+          tenant_id: context.view.tenant_id,
+          group_id: group,
+          device_id: "host-device-#{registration_id}",
+          credential: String.duplicate("h", 32)
+        })
+
+      {:ok, pool} =
+        GroupCompute.create_pool(%{
+          id: "host-pool-" <> registration_id,
+          tenant_id: context.view.tenant_id,
+          name: "Host",
+          region: "local",
+          provider_policy: %{"providers" => ["agent_vmm"]},
+          capabilities: ["runtime_exec"]
+        })
+
+      {:ok, environment} =
+        GroupCompute.create_environment(%{
+          id: "host-project-" <> registration_id,
+          tenant_id: context.view.tenant_id,
+          owner_type: "project",
+          owner_id: "project-" <> registration_id,
+          pool_id: pool.id
+        })
+
+      {:ok, _binding} =
+        GroupCompute.create_provider_binding(%{
+          id: "host-binding-" <> registration_id,
+          pool_id: pool.id,
+          environment_id: environment.id,
+          provider: "agent_vmm",
+          provider_ref: registration_id
+        })
+
+      Ecto.Changeset.change(registration, status: "ready", desired_enabled: true)
+      |> SalixStore.Repo.update!()
+
+      assert {:ok, :ok} =
+               SalixStore.AgentVMM.observe_registration(registration_id, "gateway-test", %{
+                 "connectionEpoch" => "7",
+                 "inventoryWatermark" => 0,
+                 "inventory" => []
+               })
+
+      {:ok, vm, :created} =
         GroupCompute.ensure_group_workload(%{
           "tenant_id" => context.view.tenant_id,
           "group_id" => group,
-          "provider" => "cloudflare",
+          "provider" => "agent_vmm",
+          "provider_resource_id" => registration_id,
           "provider_resource_name" =>
             SalixStore.RuntimeIds.cloud_vm_provider_resource_name(group),
           "env_id" => SalixStore.RuntimeIds.cloud_vm_env_id(group),
@@ -1416,6 +1467,12 @@ defmodule SalixWeb.StationTasksTest do
           "status" => "creating",
           "created_at" => SystemsClock.system_time(:millisecond)
         })
+
+      workload = SalixStore.Repo.get!(GroupCompute.Workload, vm["workload_id"])
+
+      SalixStore.Repo.get!(GroupCompute.Allocation, workload.allocation_id)
+      |> Ecto.Changeset.change(status: "ready")
+      |> SalixStore.Repo.update!()
 
       vm!(group, &Map.merge(&1, %{"status" => "archived", "archived_at" => 1}))
 
@@ -1452,13 +1509,10 @@ defmodule SalixWeb.StationTasksTest do
       assert :ok = StationTasks.joined(context.row)
 
       # Not connected, so nothing is asked of it: its VM's wake is asked for.
-      settle_receive({:billing_asked, group})
-      assert group == context.group
       assert_wake_requested(context.group)
 
       # Asked once: nothing asks again while the VM is on its way.
-      settle_refute_receive({:billing_asked, _}, @no_retry_ms)
-      refute_received {:asked, _, _, _}
+      settle_refute_receive({:asked, _, _, _}, @no_retry_ms)
       assert_sent(context.row, 0)
 
       # The VM is up; its station connects and says hello.
@@ -1497,18 +1551,46 @@ defmodule SalixWeb.StationTasksTest do
          context do
       retire_cloud_vm!()
 
+      {:ok, cf_group} =
+        Salix.Control.Groups.create(
+          %{"name" => "Station tasks, legacy CF"},
+          context.view.tenant_id
+        )
+
+      cf_group = cf_group["group_id"]
+      cf_device = SalixStore.RuntimeIds.cloud_vm_device_id(cf_group)
+
+      {:ok, _vm, :created} =
+        GroupCompute.ensure_group_workload(%{
+          "tenant_id" => context.view.tenant_id,
+          "group_id" => cf_group,
+          "provider" => "cloudflare",
+          "provider_resource_id" => "cf-retired-" <> cf_group,
+          "provider_resource_name" =>
+            SalixStore.RuntimeIds.cloud_vm_provider_resource_name(cf_group),
+          "env_id" => SalixStore.RuntimeIds.cloud_vm_env_id(cf_group),
+          "device_id" => cf_device,
+          "connector_id" => SalixStore.RuntimeIds.cloud_vm_connector_id(cf_group),
+          "alias" => "cloud-vm",
+          "status" => "archived",
+          "archived_at" => 1,
+          "created_at" => SystemsClock.system_time(:millisecond)
+        })
+
+      cf_row = %{context.row | group_id: cf_group, device_id: cf_device}
+
       log =
         capture_log(fn ->
-          assert :ok = StationTasks.joined(context.row)
+          assert :ok = StationTasks.joined(cf_row)
           settle_refute_receive({:billing_asked, _}, @no_retry_ms)
         end)
 
-      # Before the cutover the same Message asked for the VM's wake (the test above).
+      # Legacy Cloudflare Cloud VMs are retired and never woken again.
       assert log =~ "was not woken"
       assert log =~ "cloud_vm_retired"
-      assert %{"status" => "archived"} = vm = vm(context.group)
+      assert %{"status" => "archived"} = vm = vm(cf_group)
       refute Map.has_key?(vm, "wake_requested_at")
-      assert_sent(context.row, 0)
+      assert_sent(cf_row, 0)
 
       # A Group whose VM was never made: none is made.
       {:ok, group} =
@@ -1545,7 +1627,6 @@ defmodule SalixWeb.StationTasksTest do
 
     test "a second Message while the VM wakes is part of the same wake", context do
       assert :ok = StationTasks.joined(context.row)
-      settle_receive({:billing_asked, _})
       assert_wake_requested(context.group)
 
       # The wake is under way, as the Compute reconciler leaves it.
@@ -1569,8 +1650,7 @@ defmodule SalixWeb.StationTasksTest do
       })
 
       StationTasks.appended(context.group, "cnv_task")
-      settle_receive({:billing_asked, _})
-      settle_refute_receive({:billing_asked, _}, @no_retry_ms)
+      settle_refute_receive({:asked, _, _, _}, @no_retry_ms)
 
       # The same wake: no second one was asked for.
       keys = ~w(status wake_operation_id last_wake_at wake_requested_at generation)
@@ -1609,7 +1689,6 @@ defmodule SalixWeb.StationTasksTest do
       assert {:ok, [row]} = StationTaskSessions.of_task(context.group, "cnv_task")
       assert StationTaskSessions.awaited?(row)
       assert %{sent: 0, start: %{"model" => "gpt-5.4-mini"}} = row
-      settle_receive({:billing_asked, _})
       assert_wake_requested(context.group)
 
       assert {:ok, %{place: :cloud_vm, connected?: false, sent: 0, vm_status: "archived"}} =
@@ -1621,7 +1700,6 @@ defmodule SalixWeb.StationTasksTest do
       waking = vm(context.group)
       assert {:ok, :when_connected} = StationTasks.invite(invitation)
       assert :ok = StationTasks.joined(Map.put(invitation, :session, nil))
-      settle_receive({:billing_asked, _})
       assert {:ok, [^row]} = StationTaskSessions.of_task(context.group, "cnv_task")
 
       assert Map.take(vm(context.group), ~w(status wake_requested_at)) ==
@@ -1671,7 +1749,6 @@ defmodule SalixWeb.StationTasksTest do
 
       assert {:ok, :when_connected} = StationTasks.invite(invitation)
       assert :ok = StationTasks.joined(Map.put(invitation, :session, nil))
-      settle_receive({:billing_asked, _})
       assert_wake_requested(context.group)
 
       # The wake is under way. A station connects and says hello (the Container
@@ -1725,7 +1802,7 @@ defmodule SalixWeb.StationTasksTest do
 
       assert {:ok, :when_connected} = StationTasks.invite(invitation)
       assert :ok = StationTasks.joined(Map.put(invitation, :session, nil))
-      settle_receive({:billing_asked, _})
+      assert_wake_requested(context.group)
 
       vm!(context.group, &(&1 |> Map.put("status", "ready") |> Map.delete("wake_requested_at")))
       run_id = connect!(context.view)
@@ -1790,40 +1867,6 @@ defmodule SalixWeb.StationTasksTest do
       settle_refute_receive({:billing_asked, _}, @no_retry_ms)
       refute_received {:asked, _, _, _}
       refute Map.has_key?(vm(context.group), "wake_requested_at")
-    end
-
-    test "a wake that cannot be made is said once and leaves the Message to give; the next Message asks again",
-         context do
-      Billing.answer({:error, :billing_ledger_down})
-
-      log =
-        capture_log(fn ->
-          assert :ok = StationTasks.joined(context.row)
-          settle_receive({:billing_asked, _})
-          # Not asked again by itself.
-          settle_refute_receive({:billing_asked, _}, @no_retry_ms)
-        end)
-
-      assert [_, said] = String.split(log, "was not woken")
-      assert said =~ "billing_ledger_down"
-      assert %{"status" => "archived"} = vm = vm(context.group)
-      refute Map.has_key?(vm, "wake_requested_at")
-      refute_received {:asked, _, _, _}
-      assert_sent(context.row, 0)
-
-      # Billing answers again: the next Message for the station wakes its VM.
-      Billing.answer(:ok)
-
-      FakeTask.add(%{
-        "actor_type" => "user",
-        "user_id" => "usr_ann",
-        "content" => "said later",
-        "created_at" => 3
-      })
-
-      StationTasks.appended(context.group, "cnv_task")
-      settle_receive({:billing_asked, _})
-      assert_wake_requested(context.group)
     end
   end
 

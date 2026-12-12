@@ -2535,16 +2535,57 @@ defmodule SalixIM.MultiSessionTaskTest do
 
       conv_id = created["conversation_id"]
 
-      for i <- 1..105 do
+      ensure_pad = fn i ->
         uid = "usr_pad_#{String.pad_leading(Integer.to_string(i), 3, "0")}"
 
-        assert {:ok, _} =
+        assert {:ok, part} =
                  ConversationServer.ensure_group_conversation_user_participant(
                    f.group,
                    conv_id,
                    %{"user_id" => uid, "display_name" => "Pad #{i}"}
                  )
+
+        part
       end
+
+      # Keep the first and last padding participants on the full ConversationServer path and
+      # bulk-seed the 103 interior user participants so monotonic participant IDs still place
+      # `reviewer` strictly on page 2 (`has_more: true`).
+      first_pad = ensure_pad.(1)
+
+      %{rows: [[raw_pad_payload]]} =
+        SalixStore.Repo.query!(
+          "SELECT payload FROM salix_conversation_participants WHERE group_id = $1 AND conversation_id = $2 AND participant_id = $3",
+          [f.group, conv_id, first_pad["participant_id"]]
+        )
+
+      pad_template = :erlang.binary_to_term(raw_pad_payload, [:safe])
+      part_scope = SalixIM.ConversationPGStore.new(f.group, conv_id)
+
+      interior_pads =
+        for i <- 2..104 do
+          uid = "usr_pad_#{String.pad_leading(Integer.to_string(i), 3, "0")}"
+          pid = Ids.new_participant_id()
+
+          record =
+            pad_template
+            |> Map.put("participant_id", pid)
+            |> Map.put("user_id", uid)
+
+          %{record: record, revision: 1}
+        end
+
+      :ok = SalixIM.ConversationParticipantPGStore.import_participants!(part_scope, interior_pads)
+
+      SalixStore.Repo.query!(
+        "UPDATE salix_conversations SET membership_revision = membership_revision + $3, revision = revision + 1 WHERE group_id = $1 AND conversation_id = $2",
+        [f.group, conv_id, length(interior_pads)]
+      )
+
+      assert {:ok, owner} = ConversationPlacement.ensure_started(f.group, conv_id)
+      :ok = GenServer.stop(owner, :normal)
+
+      ensure_pad.(105)
 
       assert {:ok, %{"added" => true, "participant_id" => reviewer_pid}} =
                call_router(f, "internal.task.add_session", %{

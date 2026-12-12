@@ -1895,12 +1895,74 @@ defmodule CommaWeb.CommaEventsContractTest do
 
     # More newer pending requests than one page of the Group's requests holds.
     # A chat shows one card per plugin, so each of them is in its own chat.
+    # Run the first and last through `PluginInstall.request_install/2` and bulk-insert
+    # the 99 interior rows from the first row's persisted shape.
     SystemsClock.advance(2_000)
 
-    for n <- 1..101 do
-      assert {_content, _events} =
-               ask.(sheets, "call-sheets-#{n}", SalixStore.Ids.new_conversation_id())
-    end
+    assert {_content, _events} =
+             ask.(sheets, "call-sheets-1", SalixStore.Ids.new_conversation_id())
+
+    {:ok, initial_pending} =
+      SalixAgent.CapabilityRequests.list_group(group, tenant, status: "pending")
+
+    [template] = Enum.reject(initial_pending, &(&1["request_id"] == waiting["request_id"]))
+
+    seeded_rows =
+      for n <- 2..100 do
+        session_id = SalixStore.Ids.new_session_id()
+        tool_call_id = "call-sheets-#{n}"
+        conversation_id = SalixStore.Ids.new_conversation_id()
+
+        request_id =
+          "cap-" <>
+            (:crypto.hash(
+               :sha256,
+               Enum.join(
+                 [
+                   template["source_agent_id"],
+                   session_id,
+                   tool_call_id,
+                   template["request_type"]
+                 ],
+                 "\u001F"
+               )
+             )
+             |> Base.url_encode64(padding: false))
+
+        surface_ref = Map.put(template["surface_ref"] || %{}, "conversation_id", conversation_id)
+
+        record =
+          template
+          |> Map.put("request_id", request_id)
+          |> Map.put("source_session_id", session_id)
+          |> Map.put("tool_call_id", tool_call_id)
+          |> Map.put("surface_ref", surface_ref)
+
+        %{
+          group_id: record["group_id"],
+          request_id: request_id,
+          revision: 1,
+          tenant_id: record["tenant_id"],
+          request_type: record["request_type"],
+          status: record["status"],
+          expires_at: DateTime.from_unix!(record["expires_at"], :second),
+          source_agent_id: record["source_agent_id"],
+          source_session_id: session_id,
+          tool_call_id: tool_call_id,
+          surface_kind: record["surface_kind"],
+          surface_ref: surface_ref,
+          payload: SalixStore.Codec.encode_snapshot(record),
+          created_at: record["created_at"],
+          updated_at: record["updated_at"],
+          result_delivery_due_at: nil,
+          result_delivered_at: nil
+        }
+      end
+
+    {99, nil} = SalixStore.Repo.insert_all("salix_capability_requests", seeded_rows)
+
+    assert {_content, _events} =
+             ask.(sheets, "call-sheets-101", SalixStore.Ids.new_conversation_id())
 
     user_req(
       session["token"],
@@ -2608,7 +2670,14 @@ defmodule CommaWeb.CommaEventsContractTest do
     {:ok, task} = SalixClientFake.create_group_conversation(workspace, %{"kind" => "agent_task"})
     task_id = task["conversation_id"]
     worker_id = SalixStore.Ids.new_participant_id()
-    worker_owner = spawn_link(fn -> receive do _ -> :ok end end)
+
+    worker_owner =
+      spawn_link(fn ->
+        receive do
+          _ -> :ok
+        end
+      end)
+
     account_id = SalixAgent.SubscriptionStore.id()
 
     {:ok, expired} =

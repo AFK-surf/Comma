@@ -1100,6 +1100,14 @@ config :comma_core,
     |> List.wrap()
     |> Enum.filter(&(is_binary(&1) and &1 != ""))
 
+config :comma_core,
+  point_to_ask_enabled:
+    SalixStore.ConfigJson.boolean(salix_config, ~w(comma point_to_ask_enabled)) == true,
+  point_to_ask_user_ids:
+    SalixStore.ConfigJson.get(salix_config, ~w(comma point_to_ask_user_ids))
+    |> List.wrap()
+    |> Enum.filter(&(is_binary(&1) and &1 != ""))
+
 # The Proactivity feature flag (`Comma.Proactivity.Availability`): off in every
 # environment unless `comma.proactivity_enabled` turns it on for every User or
 # `comma.proactivity_user_ids` names the User.

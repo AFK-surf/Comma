@@ -25,11 +25,7 @@
   },
   "scripts": {
     "generate:css": "tsx ./scripts/generate-css.ts",
-    "export:provider-marks": "tsx ./scripts/export-provider-marks.tsx",
-    "storybook": "pnpm generate:css && storybook dev -p 6006",
-    "build-storybook": "pnpm generate:css && storybook build",
-    "deploy:storybook:preview": "wrangler versions upload --config wrangler.jsonc --name \"$CLOUDFLARE_STORYBOOK_WORKER_NAME\"",
-    "test-storybook": "pnpm generate:css && vitest run --project=storybook"
+    "export:provider-marks": "tsx ./scripts/export-provider-marks.tsx"
   },
   "dependencies": {
     "@central-icons-react/round-filled-radius-2-stroke-2": "^1.2.68",
@@ -51,22 +47,8 @@
     "tailwindcss-animate": "^1.0.7"
   },
   "devDependencies": {
-    "@storybook/addon-a11y": "^10.4.6",
-    "@storybook/addon-docs": "^10.4.6",
-    "@storybook/addon-vitest": "^10.4.6",
-    "@storybook/react-vite": "^10.4.6",
-    "@tailwindcss/vite": "^4.3.1",
-    "@tweakpane/core": "2.0.5",
-    "@types/react": "^19.2.17",
-    "@types/react-dom": "^19.2.3",
-    "@vitest/browser-playwright": "^4.1.11",
+    "axe-core": "4.12.1",
     "react-dom": "^19.2.7",
-    "storybook": "^10.4.6",
-    "status-indicator": "github:zanwei/status-indicator-web-component#5dc7d9db6d04fee85b9376e2fb6575fdc079e5e9",
-    "tailwindcss": "^4.3.1",
-    "tsx": "^4.22.4",
-    "tweakpane": "^4.0.5",
-    "typescript": "^6.0.3",
-    "wrangler": "^4.101.0"
+    "tsx": "^4.22.4"
   }
 }

@@ -330,7 +330,7 @@ defmodule SalixWeb.EnvDispatch do
               %__MODULE__.OperationStream{
                 stream: stream,
                 on_finish: fn state, finish_result ->
-                  SalixWeb.ComputeProviders.Cloudflare.finish_operation(
+                  SalixWeb.GroupStationLifecycle.finish_operation(
                     group_id,
                     operation_id,
                     state,
@@ -346,7 +346,7 @@ defmodule SalixWeb.EnvDispatch do
         end
       rescue
         exception ->
-          SalixWeb.ComputeProviders.Cloudflare.finish_operation(
+          SalixWeb.GroupStationLifecycle.finish_operation(
             group_id,
             operation_id,
             "failed",
@@ -356,7 +356,7 @@ defmodule SalixWeb.EnvDispatch do
           reraise exception, __STACKTRACE__
       catch
         kind, reason ->
-          SalixWeb.ComputeProviders.Cloudflare.finish_operation(
+          SalixWeb.GroupStationLifecycle.finish_operation(
             group_id,
             operation_id,
             "failed",
@@ -504,12 +504,12 @@ defmodule SalixWeb.EnvDispatch do
   defp vm_creating?(group) do
     match?(
       {:ok, %{"status" => "creating"}},
-      SalixWeb.ComputeProviders.Cloudflare.get_record(group)
+      SalixWeb.GroupStationLifecycle.get_record(group)
     )
   end
 
   defp pending_exec_connection?({:error, :no_environment}, group) do
-    case SalixWeb.ComputeProviders.Cloudflare.get_record(group) do
+    case SalixWeb.GroupStationLifecycle.get_record(group) do
       {:ok, %{"status" => status}} when status in ~w(creating archived waking ready) -> true
       _ -> false
     end
@@ -527,7 +527,7 @@ defmodule SalixWeb.EnvDispatch do
         finish_result(group_id, operation_id, result)
       rescue
         exception ->
-          SalixWeb.ComputeProviders.Cloudflare.finish_operation(
+          SalixWeb.GroupStationLifecycle.finish_operation(
             group_id,
             operation_id,
             "failed",
@@ -537,7 +537,7 @@ defmodule SalixWeb.EnvDispatch do
           reraise exception, __STACKTRACE__
       catch
         kind, reason ->
-          SalixWeb.ComputeProviders.Cloudflare.finish_operation(
+          SalixWeb.GroupStationLifecycle.finish_operation(
             group_id,
             operation_id,
             "failed",
@@ -581,7 +581,7 @@ defmodule SalixWeb.EnvDispatch do
         finish_result(group_id, operation_id, fun.(target, policy, entry))
       rescue
         exception ->
-          SalixWeb.ComputeProviders.Cloudflare.finish_operation(
+          SalixWeb.GroupStationLifecycle.finish_operation(
             group_id,
             operation_id,
             "failed",
@@ -591,7 +591,7 @@ defmodule SalixWeb.EnvDispatch do
           reraise exception, __STACKTRACE__
       catch
         kind, reason ->
-          SalixWeb.ComputeProviders.Cloudflare.finish_operation(
+          SalixWeb.GroupStationLifecycle.finish_operation(
             group_id,
             operation_id,
             "failed",
@@ -622,7 +622,7 @@ defmodule SalixWeb.EnvDispatch do
         finish_result(group_id, operation_id, fun.(target))
       rescue
         exception ->
-          SalixWeb.ComputeProviders.Cloudflare.finish_operation(
+          SalixWeb.GroupStationLifecycle.finish_operation(
             group_id,
             operation_id,
             "failed",
@@ -747,17 +747,17 @@ defmodule SalixWeb.EnvDispatch do
       SalixStore.RuntimeIds.device_environment_id(expected_device, "connector", "default")
 
     if device_id == expected_device and environment_id == expected_environment do
-      case SalixWeb.ComputeProviders.Cloudflare.get_record(group_id) do
+      case SalixWeb.GroupStationLifecycle.get_record(group_id) do
         {:ok, %{"device_id" => ^device_id, "status" => "failed"}} ->
           request_cloud_vm_start(agent_id, group_id, environment_id)
 
         {:ok, %{"device_id" => ^device_id}} ->
-          case SalixWeb.ComputeProviders.Cloudflare.wake_if_archived(group_id) do
+          case SalixWeb.GroupStationLifecycle.wake_if_archived(group_id) do
             {:error, _} = error ->
               error
 
             :no_environment ->
-              {:error, SalixWeb.ComputeProviders.Cloudflare.unavailable_error(group_id)}
+              {:error, SalixWeb.GroupStationLifecycle.unavailable_error(group_id)}
           end
 
         {:error, :not_found} ->
@@ -778,17 +778,17 @@ defmodule SalixWeb.EnvDispatch do
          {:ok, %{"group_id" => ^group_id} = agent} <- SalixAgent.Control.get_record(agent_id),
          true <- SalixAgent.CloudVM.allowed?(agent),
          {:ok, %{"status" => "creating"}} <-
-           SalixWeb.ComputeProviders.Cloudflare.ensure_provisioning(agent) do
+           SalixWeb.GroupStationLifecycle.ensure_provisioning(agent) do
       {:error, {:vm_waking, %{"retry_after_ms" => 1_000, "env_id" => environment_id}}}
     else
       {:ok, true} ->
         {:error, SalixWeb.GroupStationLifecycle.retired_error(environment_id)}
 
       {:ok, _} ->
-        {:error, SalixWeb.ComputeProviders.Cloudflare.unavailable_error(group_id)}
+        {:error, SalixWeb.GroupStationLifecycle.unavailable_error(group_id)}
 
       {:error, :unavailable} ->
-        {:error, SalixWeb.ComputeProviders.Cloudflare.unavailable_error(group_id)}
+        {:error, SalixWeb.GroupStationLifecycle.unavailable_error(group_id)}
 
       {:error, %{"error_class" => _}} = error ->
         error
@@ -800,7 +800,7 @@ defmodule SalixWeb.EnvDispatch do
 
   defp begin_vm_operation(group_id, entry, kind, agent_id) do
     if cloud_vm_entry?(entry) do
-      case SalixWeb.ComputeProviders.Cloudflare.begin_operation(group_id, kind,
+      case SalixWeb.GroupStationLifecycle.begin_operation(group_id, kind,
              mutating?: mutating_operation?(kind),
              agent_id: agent_id
            ) do
@@ -823,7 +823,7 @@ defmodule SalixWeb.EnvDispatch do
   defp operation_state(_result), do: "completed"
 
   defp finish_result(group_id, operation_id, result) do
-    case SalixWeb.ComputeProviders.Cloudflare.finish_operation(
+    case SalixWeb.GroupStationLifecycle.finish_operation(
            group_id,
            operation_id,
            operation_state(result),
@@ -922,15 +922,12 @@ defmodule SalixWeb.EnvDispatch do
   end
 
   # The Workload owns the stable VM identity even while its Connector has no
-  # Registry row. Project only this Group's VM; never probe or create a Device.
-  # A retired Cloudflare VM (`SalixAgent.Sandboxes.cloud_vm_retired?/1`) that
-  # is not running is not offered: it is not started again.
+  # Registry row. Project only this Group's Agent VMM Cloud VM; never probe or
+  # create a Device. Legacy Cloudflare Cloud VMs are retired and never offered.
   defp cloud_vm_device(group_id, tenant_id, agent_id) do
-    case SalixWeb.ComputeProviders.Cloudflare.get_record(group_id) do
-      {:ok, %{"provider" => "cloudflare", "status" => status}} = found when status != "ready" ->
-        if SalixAgent.Sandboxes.cloud_vm_retired?(group_id),
-          do: nil,
-          else: cloud_vm_device(found, group_id, tenant_id, agent_id)
+    case SalixWeb.GroupStationLifecycle.get_record(group_id) do
+      {:ok, %{"provider" => "cloudflare"}} ->
+        nil
 
       found ->
         cloud_vm_device(found, group_id, tenant_id, agent_id)
@@ -939,8 +936,9 @@ defmodule SalixWeb.EnvDispatch do
 
   defp cloud_vm_device(found, group_id, tenant_id, agent_id) do
     case found do
-      {:ok, %{"provider" => provider, "tenant_id" => ^tenant_id, "device_id" => device_id} = rec}
-      when provider in ["cloudflare", "agent_vmm"] and is_binary(device_id) ->
+      {:ok,
+       %{"provider" => "agent_vmm", "tenant_id" => ^tenant_id, "device_id" => device_id} = rec}
+      when is_binary(device_id) ->
         status = if rec["status"] in ~w(archived waking), do: rec["status"], else: "disconnected"
         env_id = SalixStore.RuntimeIds.device_environment_id(device_id, "connector", "default")
 
@@ -949,7 +947,8 @@ defmodule SalixWeb.EnvDispatch do
           "environment_id" => env_id,
           "alias" => "cloud-vm",
           "name" => "Cloud Workspace",
-          "description" => "Group Cloud VM; run a command to wake a sleeping VM",
+          "description" =>
+            "Group Agent VMM Cloud VM; run a command to wake a sleeping Host container",
           "status" => status,
           "capabilities" => %{},
           "environments" => [

@@ -1,4 +1,6 @@
 defmodule SalixEnv.FrameStreamTest do
+  require SystemsRuntime.Proc
+
   use SystemsClock.Case, async: true
 
   alias SalixEnv.FrameStream
@@ -11,7 +13,13 @@ defmodule SalixEnv.FrameStreamTest do
         assert :ok = FrameStream.chunk(receiver, "chunk-#{index}")
         assert :ok = FrameStream.eof(receiver)
         assert Enum.to_list(FrameStream.stream(receiver)) == ["chunk-#{index}"]
-        assert_receive {:DOWN, ^monitor, :process, ^receiver, :normal}
+
+        reason =
+          SystemsRuntime.Proc.receive do
+            {:DOWN, ^monitor, :process, ^receiver, reason} -> reason
+          end
+
+        assert reason == :normal
         receiver
       end
 

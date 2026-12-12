@@ -1,0 +1,342 @@
+// Wave 3-1 Programmable Verification Harness — Pion Executor (<= 350L).
+// Zero fake state or synthetic rects: every observation comes from real FakeHost, AppModel,
+// Effect streams, Invar semantics tree, and Tester::drawn() with set_frame_period(16.0) + check_looks(true).
+
+import "comma_app"
+import "comma_app_state"
+import "comma_bridge"
+import "comma_core"
+import "comma_i18n"
+import "comma_protocol"
+import "comma_ui"
+import "json"
+import "signals"
+import "ui"
+import "view"
+
+fn j_str(v : json::Json, k : String, def : String) -> String {
+  match v.get(k) { Some(json::Json::Str(s)) => s; _ => def }
+}
+fn j_num(v : json::Json, def : Double) -> Double {
+  match v { json::Json::Float(n) => n; json::Json::Int(n) => n.to_double(); _ => def }
+}
+fn j_int(v : json::Json, k : String, def : Int) -> Int {
+  match v.get(k) { Some(json::Json::Int(n)) => n.to_int(); Some(json::Json::Float(n)) => n.to_int(); _ => def }
+}
+fn j_bool(v : json::Json, k : String, def : Bool) -> Bool {
+  match v.get(k) { Some(json::Json::Bool(b)) => b; _ => def }
+}
+fn j_arr(v : json::Json, k : String) -> Array[json::Json] {
+  match v.get(k) { Some(json::Json::Array(a)) => a; _ => [] }
+}
+fn j_esc(s : String) -> String { comma_protocol::encode(comma_protocol::jstr(s)) }
+
+fn f2(x : Double) -> String {
+  let n = (x * 100.0).round().to_int()
+  let a = if n < 0 { -n } else { n }
+  (if n < 0 { "-" } else { "" }) + (a / 100).to_string() + "." + (if a % 100 < 10 { "0" } else { "" }) + (a % 100).to_string()
+}
+
+fn host_info(seed : Int64) -> comma_core::HostInfo {
+  comma_core::HostInfo::{ channel: comma_protocol::CommaChannel::Staging, client: comma_protocol::ClientIdentity::{ kind: "electron", platform: "linux", version: Some("0.1.0-harness") }, client_kind: comma_protocol::ClientKind::Electron, seed, google: true, timezone: Some("UTC") }
+}
+fn drawn_rect(t : ui::Tester, words : String) -> (Double, Double, Double, Double, Bool) {
+  for d in t.drawn() { if d.words == words && d.alpha > 0.05 { return (d.x, d.y, d.w, d.h, true) } }
+  (0.0, 0.0, 0.0, 0.0, false)
+}
+fn count_drawn_exact(t : ui::Tester, words : String) -> Int {
+  let mut n = 0
+  for d in t.drawn() { if d.words == words && d.alpha > 0.5 { n = n + 1 } }
+  n
+}
+fn count_req(app : comma_bridge::DemoApp, method : String, sub : String) -> Int {
+  let mut n = 0
+  for s in app.host.sent { if s.req.method == method && s.req.path.contains(sub) { n = n + 1 } }
+  n
+}
+
+fn route_name(r : comma_app_state::Route) -> String {
+  match r { comma_app_state::Route::Home => "home"; comma_app_state::Route::Chat(_) => "chat"; comma_app_state::Route::Tasks(_, _, _) => "tasks"; comma_app_state::Route::Place(comma_app_state::Nav::Inbox) => "inbox"; _ => "other" }
+}
+
+fn make_signed_in(seed : Int64) -> (comma_bridge::DemoApp, comma_bridge::Bridge) {
+  let app = comma_bridge::DemoApp::new(host_info(seed), fn(_s : comma_core::Settings) { () })
+  app.router_quiet = true
+  let ports = app.ports(fn(_u : String) { () }, comma_app_state::Platform::Linux, false)
+  let b = comma_bridge::Bridge::new(ports)
+  app.on_step(fn() { b.sync() })
+  app.start()
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  b.act(comma_app_state::AppAction::TypeCode("424242"))
+  (app, b)
+}
+
+fn run_reduced_motion_check(w : Double, h : Double, epoch_ms : Double) -> Bool {
+  ui::set_reduced_motion(Some(true))
+  let m = comma_app_state::AppModel::new(w=w, h=h, tasks=[])
+  let t = ui::Tester::tree(fn(root : view::View) { comma_app::app_root(root, m) }, w=w, h=h, theme=comma_ui::ui_theme, platform=0)
+  t.set_frame_period(16.0)
+  t.check_looks(true)
+  t.set_wall(epoch_ms)
+  t.run_shown(160.0)
+  let x0 = drawn_rect(t, comma_app::msg("chat_empty_title")).0
+  m.act(comma_app_state::AppAction::ToggleRightSidebar)
+  t.run_shown(16.0)
+  let x1 = drawn_rect(t, comma_app::msg("chat_empty_title")).0
+  m.act(comma_app_state::AppAction::ToggleRightSidebar)
+  t.run_shown(16.0)
+  let x2 = drawn_rect(t, comma_app::msg("chat_empty_title")).0
+  t.dispose()
+  ui::set_reduced_motion(Some(false))
+  (x2 - x0).abs() < 0.01 && (x1 - x0).abs() > 1.0
+}
+
+fn make_direct_model(mode : String, task_id : String, w : Double, h : Double) -> comma_app_state::AppModel {
+  let now = comma_app_state::fixture_now_ms
+  if mode == "home_inline_task" {
+    let m = comma_app_state::AppModel::new(w=w, h=h, clock=now, tasks=[
+      comma_app_state::TaskItem::{ id: "t-collab", title: "Collab task", state: comma_app_state::TaskState::InProgress, assignee: "Lin", priority: 1, updated_ms: now, report: "" },
+    ])
+    m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None)))
+    let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Team(comma_app_state::TeamFeed::{
+      ..comma_app_state::team_none,
+      members: [
+        comma_app_state::TeamMemberRow::{ ..comma_app_state::team_member_none, id: "u-ann", name: "Ann Lee", email: "ann@example.com" },
+        comma_app_state::TeamMemberRow::{ ..comma_app_state::team_member_none, id: "u-bo", name: "Bo Chen", email: "bo@example.com" },
+        comma_app_state::TeamMemberRow::{ ..comma_app_state::team_member_none, id: "u-cy", name: "Cy Park", email: "cy@example.com" },
+        comma_app_state::TeamMemberRow::{ ..comma_app_state::team_member_none, id: "u-da", name: "Da Kim", email: "da@example.com" },
+      ],
+    }))))
+    let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskMeta([comma_app_state::TaskMeta::{
+      requested_by_avatar: "", host: None, id: "t-collab", activity: "", labels: [], origin: "", pull: None, repeats: None,
+      together: ["u-ann", "u-bo", "u-cy", "u-da"], together_count: 4, runs_on: None, requested_by: "", requested_by_id: "", created_ms: 0L, client_platform: "",
+    }]))))
+    m
+  } else if mode == "home_settled_task" {
+    let m = comma_app_state::AppModel::new(w=w, h=h, route=comma_app_state::Route::Place(comma_app_state::Nav::Inbox), clock=now)
+    m.act(comma_app_state::AppAction::InboxLoaded(comma_app_state::InboxFeed::{
+      rows: [comma_app_state::TaskItem::{ id: task_id, title: "冒烟任务", state: comma_app_state::TaskState::NeedsReview, assignee: "Lin", priority: 1, updated_ms: now - 60000L, report: "" }],
+      unread: [task_id], has_more: false, loading_more: false, more_error: "",
+    }))
+    m
+  } else {
+    let m = comma_app_state::AppModel::new(w=w, h=h, clock=now, tasks=[
+      comma_app_state::TaskItem::{ id: task_id, title: "Browser task", state: comma_app_state::TaskState::InProgress, assignee: "Lin", priority: 1, updated_ms: now, report: "" },
+    ])
+    m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::List, None, Some(task_id))))
+    m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::SetBinding(Some(comma_app_state::AgentBrowserBinding::{
+      workspace_id: "ws_demo", agent_id: "ag_1", session_id: "s_1", conversation_id: task_id, participant_id: "p_1", shared_storage: true,
+    }))))
+    m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::ViewUpdated(comma_app_state::AgentBrowserState::{
+      ..m.agent_browser.get(),
+      tabs: [comma_app_state::AgentBrowserTab::{ tab_id: "t1", title: "Example", url: "https://example.com" }],
+      tab: "t1", status: comma_app_state::AgentBrowserStatus::Agent, controlling: false, has_frame: true,
+    })))
+    m
+  }
+}
+
+fn rect_json(r : (Double, Double, Double, Double, Bool)) -> String {
+  "{\"x\":" + f2(r.0) + ",\"y\":" + f2(r.1) + ",\"w\":" + f2(r.2) + ",\"h\":" + f2(r.3) + ",\"visible\":" + (if r.4 { "true" } else { "false" }) + "}"
+}
+
+fn run_scenario(spec : json::Json) -> String {
+  let id = j_str(spec, "id", "unknown")
+  let env = match spec.get("env") { Some(e) => e; None => json::Json::Null }
+  let fix = match spec.get("fixture") { Some(f) => f; None => json::Json::Null }
+  let vp = j_arr(env, "viewport")
+  let w = if vp.length() >= 1 { j_num(vp[0], 1440.0) } else { 1440.0 }
+  let h = if vp.length() >= 2 { j_num(vp[1], 900.0) } else { 900.0 }
+  let dark = j_str(env, "theme", "light") == "dark"
+  let epoch_ms = match env.get("epochMs") { Some(x) => j_num(x, 1700000000000.0); None => 1700000000000.0 }
+  let seed = j_int(env, "seed", 7).to_int64()
+  let mode = j_str(fix, "mode", "home_empty")
+  let draft_txt = j_str(fix, "assistantDraft", "STREAMING_E2E_")
+  let reply_txt = j_str(fix, "assistantReply", "STREAMING_E2E_COMPLETE")
+  let task_id = j_str(fix, "taskId", "t-smoke")
+  let use_direct = mode == "home_inline_task" || mode == "home_settled_task" || mode == "task_agent_browser"
+
+  comma_app::set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(dark))
+  ui::set_reduced_motion(Some(false))
+
+  let (app, b) = make_signed_in(seed)
+  let m = if use_direct { make_direct_model(mode, task_id, w, h) } else { b.model }
+  let fx : Array[comma_app_state::Effect] = []
+  if use_direct { m.on_effect(fn(e : comma_app_state::Effect) { fx.push(e) }) }
+
+  let t = ui::Tester::tree(fn(root : view::View) {
+    if use_direct { comma_app::app_root(root, m) } else { comma_bridge::render_app(root, b) }
+  }, w=w, h=h, dark=dark, theme=comma_ui::ui_theme, platform=0)
+  t.set_frame_period(16.0)
+  t.check_looks(true)
+  t.set_wall(epoch_ms)
+  ui::sizes_across_known([("", 2)])
+  ui::words_over_known([("", 4)])
+  t.run_shown(320.0)
+
+  let mut t_ms = 0
+  let mut baseline_headline_x = drawn_rect(t, comma_app::msg("chat_empty_title")).0
+  let rev0 = m.rev.get()
+  let cps : Array[String] = []
+  let mut frames_recorded = 0
+  let stack_lbl = comma_app::msg("people_together_with", args=[("names", "Ann Lee, Bo Chen, Cy Park, Da Kim")])
+
+  let step_16 = fn(frames : Int) -> Unit {
+    for _ in 0..<frames { t.run_shown(16.0); if !use_direct { b.sync() }; t_ms = t_ms + 16; frames_recorded = frames_recorded + 1 }
+  }
+
+  for st in j_arr(spec, "steps") {
+    let op = j_str(st, "op", "")
+    if op == "act" {
+      let kind = j_str(st, "kind", "")
+      let target = j_str(st, "target", "")
+      let v_str = j_str(st, "value", "")
+      if kind == "type" && target == "composer.input" {
+        t.click(view::Role::TextField, label=comma_app::msg("chat_composer_placeholder"))
+        t.type_text(v_str)
+      } else if kind == "click" && target == "composer.send" {
+        t.click(view::Role::Button, label=comma_app::msg("ui_ai_send_message"))
+      } else if kind == "toggle_sidebar" {
+        m.act(comma_app_state::AppAction::ToggleRightSidebar)
+      } else if kind == "hover" && target == "task.chip" {
+        match t.query(view::Role::Group, label=stack_lbl) {
+          Some(n) => t.move_to(n.rect.0 + n.rect.2 * 0.5, n.rect.1 + n.rect.3 * 0.5)
+          None => ()
+        }
+      } else if kind == "hover" && target == "task.row" {
+        let rr = drawn_rect(t, "冒烟任务")
+        t.move_to(rr.0 + rr.2 * 0.5, rr.1 + rr.3 * 0.5)
+      } else if kind == "click" && target == "task.archive_trigger" {
+        let rr = drawn_rect(t, "冒烟任务")
+        t.right_click(rr.0 + rr.2 * 0.5, rr.1 + rr.3 * 0.5)
+      } else if kind == "click" && target == "browser.open" {
+        let before = fx.length()
+        t.click(view::Role::Button, label=comma_app::msg("chat_browser_open"))
+        for i in before..<fx.length() {
+          if fx[i] is comma_app_state::Effect::AgentBrowser(comma_app_state::AgentBrowserFx::OpenView(_, _, _)) {
+            m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::ViewUpdated(comma_app_state::AgentBrowserState::{ ..m.agent_browser.get(), tabs: [comma_app_state::AgentBrowserTab::{ tab_id: "t1", title: "Example", url: "https://example.com" }], tab: "t1", status: comma_app_state::AgentBrowserStatus::Agent, controlling: false, has_frame: true })))
+          }
+        }
+      } else if kind == "click" && target == "browser.take_control" {
+        let before = fx.length()
+        t.click(view::Role::Button, label=comma_app::msg("chat_browser_take_control"))
+        let mut requested = false
+        for i in before..<fx.length() {
+          if fx[i] == comma_app_state::Effect::AgentBrowser(comma_app_state::AgentBrowserFx::Command("take_control")) { requested = true }
+        }
+        if requested {
+          m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::ViewUpdated(comma_app_state::AgentBrowserState::{
+            ..m.agent_browser.get(), controlling: true,
+          })))
+        }
+      } else if kind == "browser_click" {
+        match t.query(view::Role::Region, label=comma_app::msg("chat_browser_panel")) {
+          Some(p) => t.tap(p.rect.0 + p.rect.2 * 0.5, p.rect.1 + p.rect.3 * 0.6)
+          None => ()
+        }
+      } else if kind == "key" && v_str == "Tab" {
+        t.key(ui::key_tab)
+      }
+      step_16(5)
+    } else if op == "deliver" {
+      let ev = j_str(st, "event", "")
+      let ev_path = "/v1/comma/groups/g_demo/conversations/r-demo/events"
+      if ev == "stream_start" {
+        let _ = app.host.stream_push(ev_path, "event: message_draft_started\ndata: {\"type\":\"message_draft_started\",\"draft_id\":\"d1\",\"response_key\":\"k1\",\"revision\":0,\"source_message_ids\":[\"u12\"],\"text\":" + j_esc(draft_txt) + "}\n\n")
+      } else if ev == "stream_complete" {
+        let m1 = "{\"message_id\":\"a-1\",\"seq\":20,\"kind\":\"message\",\"actor_type\":\"agent\",\"agent_id\":\"ag_demo\",\"created_at\":1720000001,\"content\":[{\"type\":\"text\",\"text\":" + j_esc(reply_txt) + "}]}"
+        let _ = app.host.stream_push(ev_path, "event: snapshot\ndata: {\"type\":\"snapshot\",\"messages\":[" + m1 + "]}\n\n")
+      }
+      if !use_direct { b.sync() }
+    } else if op == "step_frames" {
+      step_16(j_int(st, "count", 1))
+    } else if op == "settle" {
+      let lim = j_int(st, "maxFrames", 32)
+      step_16(if lim > 1000 { 1000 } else { lim })
+    } else if op == "check" {
+      let cp_id = j_str(st, "id", "cp")
+      let hl = drawn_rect(t, comma_app::msg("chat_empty_title"))
+      if cp_id == "rest" { baseline_headline_x = hl.0 }
+      let stacks = t.all(view::Role::Group, label=stack_lbl)
+      let chip = if stacks.length() >= 1 { let r = stacks[0].rect; (r.0, r.1, r.2, r.3, true) } else { (0.0, 0.0, 0.0, 0.0, false) }
+      let hcard = if stacks.length() >= 2 { let r = stacks[stacks.length() - 1].rect; (r.0, r.1, r.2, r.3, true) } else { (0.0, 0.0, 0.0, 0.0, false) }
+      let menu = match t.query(view::Role::MenuItem, label=comma_app::msg("tasks_archive")) { Some(n) => (n.rect.0, n.rect.1, n.rect.2, n.rect.3, true); None => (0.0, 0.0, 0.0, 0.0, false) }
+      let comp = match t.query(view::Role::TextField, label=comma_app::msg("chat_composer_placeholder")) { Some(n) => (n.rect.0, n.rect.1, n.rect.2, n.rect.3, true); None => (0.0, 0.0, 0.0, 0.0, false) }
+      let bpanel = match t.query(view::Role::Region, label=comma_app::msg("chat_browser_panel")) { Some(n) => (n.rect.0, n.rect.1, n.rect.2, n.rect.3, true); None => (0.0, 0.0, 0.0, 0.0, false) }
+      let sbar = match t.query(view::Role::Group, label=comma_app::msg("settings_toggle_right_sidebar")) { Some(n) => (n.rect.0, n.rect.1, n.rect.2, n.rect.3, m.right_sidebar_open.get() && n.rect.2 > 0.0); None => (0.0, 0.0, 0.0, 0.0, false) }
+      let trow = drawn_rect(t, "冒烟任务")
+      let cdraft = drawn_rect(t, draft_txt)
+      let creply = drawn_rect(t, reply_txt)
+      let mut ab_inputs = 0
+      for e in fx {
+        match e { comma_app_state::Effect::AgentBrowser(comma_app_state::AgentBrowserFx::Mouse("down", _, _, _)) => ab_inputs = ab_inputs + 1; _ => () }
+      }
+      let foc_id = match ui::view_tree() { Some(vt) => vt.focused_now().0; None => None }
+      let focus_active = foc_id is Some(_)
+      let mut ring_w = 0.0
+      let mut ring_a = 0.0
+      match foc_id {
+        Some(fid) => {
+          for d in t.drawn() {
+            if d.id == fid {
+              let a = ((d.ring.2 & 0xFFL).to_double() / 255.0) * d.alpha
+              if d.ring.0 > ring_w || (d.ring.0 == ring_w && a > ring_a) { ring_w = d.ring.0; ring_a = a }
+            }
+          }
+        }
+        None => ()
+      }
+      let focus_ring = ring_w >= 1.0 && ring_a > 0.05
+      let sf = t.scroll_faults().length()
+      let ff = t.fanout_faults().length()
+      let draft_vis = count_drawn_exact(t, draft_txt) > 0
+      let reply_cnt = count_drawn_exact(t, reply_txt)
+      let rm_ok = if j_bool(spec, "reducedMotionCheck", false) && cp_id == "settled" { run_reduced_motion_check(w, h, epoch_ms) } else { true }
+      let l0 = "{\"sendRequests\":" + count_req(app, "POST", "/conversations/r-demo/messages").to_string() +
+        ",\"replyCount\":" + reply_cnt.to_string() +
+        ",\"draftVisible\":" + (if draft_vis { "true" } else { "false" }) +
+        ",\"sidebarOpen\":" + (if m.right_sidebar_open.get() { "true" } else { "false" }) +
+        ",\"headlineRestored\":" + (if (hl.0 - baseline_headline_x).abs() < 0.01 { "true" } else { "false" }) +
+        ",\"hoverCardVisible\":" + (if hcard.4 { "true" } else { "false" }) +
+        ",\"menuOpen\":" + (if menu.4 { "true" } else { "false" }) +
+        ",\"route\":" + j_esc(route_name(m.route.get())) +
+        ",\"sidebarConversationOpen\":" + (if m.right_sidebar_open.get() { "true" } else { "false" }) +
+        ",\"browserInputs\":" + ab_inputs.to_string() +
+        ",\"browserControlling\":" + (if m.agent_browser.get().controlling { "true" } else { "false" }) +
+        ",\"focusActive\":" + (if focus_active { "true" } else { "false" }) +
+        ",\"revDelta\":" + (m.rev.get() - rev0).to_string() + "}"
+      let l1 = "{\"home.headline\":" + rect_json(hl) + ",\"composer.input\":" + rect_json(comp) + ",\"chat.draft\":" + rect_json(cdraft) + ",\"chat.reply\":" + rect_json(creply) + ",\"sidebar.panel\":" + rect_json(sbar) + ",\"task.chip\":" + rect_json(chip) + ",\"hover.card\":" + rect_json(hcard) + ",\"task.row\":" + rect_json(trow) + ",\"task.archive_menu\":" + rect_json(menu) + ",\"browser.panel\":" + rect_json(bpanel) + ",\"focused.active\":{\"focusRingVisible\":" + (if focus_ring { "true" } else { "false" }) + ",\"ringWidth\":" + f2(ring_w) + ",\"ringAlpha\":" + f2(ring_a) + "}}"
+      let l2 = "{\"scrollFaults\":" + sf.to_string() + ",\"fanoutFaults\":" + ff.to_string() + ",\"reducedMotion1FrameOk\":" + (if rm_ok { "true" } else { "false" }) + ",\"framesRecorded\":" + frames_recorded.to_string() + "}"
+      cps.push("{\"id\":" + j_esc(cp_id) + ",\"t_ms\":" + t_ms.to_string() + ",\"l0\":" + l0 + ",\"l1\":" + l1 + ",\"l2\":" + l2 + "}")
+    }
+  }
+  t.dispose()
+  let mut out = "{\"id\":" + j_esc(id) + ",\"engine\":\"pion\",\"checkpoints\":["
+  for i, cp in cps { out = out + (if i > 0 { "," } else { "" }) + cp }
+  out + "]}"
+}
+
+pub fn main(world : World) -> Int {
+  let paths_env = env_get(world, "COMMA_SCENARIOS").unwrap_or("")
+  let out_path = env_get(world, "COMMA_HARNESS_OUT").unwrap_or("")
+  if paths_env == "" { io_println("{\"error\":\"COMMA_SCENARIOS env required\"}"); return 1 }
+  let results : Array[String] = []
+  for raw_p in paths_env.split(",") {
+    let p = raw_p.trim()
+    if p == "" { continue }
+    match fs_read_bytes(world, p) {
+      Ok(b) => match json::parse(b.to_string()) {
+        Ok(spec) => results.push(run_scenario(spec))
+        Err(_) => { io_println("{\"error\":\"invalid json: " + p + "\"}"); return 1 }
+      }
+      Err(_) => { io_println("{\"error\":\"cannot read: " + p + "\"}"); return 1 }
+    }
+  }
+  let mut payload = "{\"engine\":\"pion\",\"scenarios\":["
+  for i, r in results { payload = payload + (if i > 0 { "," } else { "" }) + r }
+  payload = payload + "]}"
+  if out_path != "" { let _ = fs_write_bytes(world, out_path, payload.to_bytes()) } else { io_println(payload) }
+  0
+}

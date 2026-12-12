@@ -20,6 +20,16 @@ defmodule SalixAgent.ModelsTest do
     assert Models.served_by([]) == []
   end
 
+  test "GPT-6.3 Astra has a Codex route and appears among recent models" do
+    assert {:ok, %{"release_date" => "2026-12-11"} = model} = Models.get("gpt-6.3-astra")
+
+    assert {:ok, %{"model" => "gpt-6.3-astra", "protocol" => "responses"}} =
+             Models.route("gpt-6.3-astra", "codex")
+
+    assert Models.recent?(model, ~D[2026-12-12])
+    assert model in Models.listed(~D[2026-12-12])
+  end
+
   test "every route names a source and a protocol Salix speaks" do
     for model <- Models.list(), {source, route} <- model["routes"] do
       assert {:ok, _} = Models.source(source), "#{model["id"]} routes to unknown #{source}"

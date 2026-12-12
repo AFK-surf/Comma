@@ -933,6 +933,7 @@ defmodule SalixAgent.Tools.ImRouter do
         "tool_context",
         provider_tool_context(ctx)
         |> maybe_put_own_work(provider, api, params)
+        |> put_task_text_provider_context(provider, api, ctx[:task_text_input])
         |> maybe_put_egress_archive_broker(broker)
       )
 
@@ -943,13 +944,19 @@ defmodule SalixAgent.Tools.ImRouter do
 
         {:ok, %{} = result} ->
           {reservation, result} = Map.pop(result, @egress_archive_reservation_key)
+          {resolved_task_content, result} = Map.pop(result, :resolved_task_content)
+
+          archive_params =
+            if is_list(resolved_task_content),
+              do: Map.put(params, "content", resolved_task_content),
+              else: params
 
           maybe_archive_committed_egress(
             ctx,
             provider,
             api,
             connect_id,
-            params,
+            archive_params,
             result,
             reservation
           )
@@ -978,6 +985,55 @@ defmodule SalixAgent.Tools.ImRouter do
       SalixAgent.EventArchive.EgressReservationBroker.stop(broker)
     end
   end
+
+  require SalixAgent.InternalSession
+
+  @doc false
+  def put_task_text_input(
+        %{
+          name: "im_api.internal.send_message",
+          args: %{"task_message_text" => %{"message_id" => id}}
+        },
+        activation,
+        call_ctx,
+        session
+      )
+      when SalixAgent.InternalSession.is_session(session) do
+    group_id = activation[:group_id]
+    sources = List.wrap(activation[:source_message_ids])
+    passive = List.wrap(activation[:passive_source_message_ids])
+
+    origin =
+      Enum.find(List.wrap(activation[:trusted_origins]), fn
+        %{
+          "provider" => "internal",
+          "agent_group_id" => ^group_id,
+          "conversation_kind" => "agent_task",
+          "source_actor_type" => "agent",
+          "message_id" => ^id,
+          "source_message_id" => source
+        } ->
+          source in sources and source not in passive
+
+        _ ->
+          false
+      end)
+
+    with %{"source_message_id" => source} <- origin,
+         text when is_binary(text) <-
+           SalixAgent.InternalSession.query(session, :provider_request_input_text, source) do
+      Map.put(call_ctx, :task_text_input, %{"origin" => origin, "text" => text})
+    else
+      _ -> call_ctx
+    end
+  end
+
+  def put_task_text_input(_call, _activation, call_ctx, _session), do: call_ctx
+
+  defp put_task_text_provider_context(context, "internal", "internal.send_message", %{} = input),
+    do: Map.put(context, "task_text_input", input)
+
+  defp put_task_text_provider_context(context, _provider, _api, _input), do: context
 
   # The provider confirmed the send: its egress fact (where it went, the call
   # that sent it) rides with the result, so the ledger settles by where a

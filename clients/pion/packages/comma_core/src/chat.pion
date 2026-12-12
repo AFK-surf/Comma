@@ -154,9 +154,11 @@ fn Core::decode_kept_sends_into(self : Core, c : ChatState, rows : Array[json::J
     match r {
       // ([request id, words, at], optionally [.., reply_to], [.., reply_to, files], [.., reply_to, files, intent])
       json::Json::Array(f) =>
-        if f.length() >= 3 && f.length() <= 6 {
+        if f.length() >= 3 && f.length() <= 7 {
           match (f[0], f[1], f[2]) {
             (json::Json::Str(crid), json::Json::Str(text), at) => {
+              let point = is_point_request(crid)
+              if f.length() == 7 && !point { continue }
               let mut known = false
               for m in c.messages {
                 if m.client_request_id == Some(crid) {
@@ -181,6 +183,13 @@ fn Core::decode_kept_sends_into(self : Core, c : ChatState, rows : Array[json::J
                 json::Json::Int(i) => i
                 json::Json::Float(d) => d.to_int64()
                 _ => 0L
+              }
+              if point {
+                if !known {
+                  c.sends.push(PendingSend::{ client_request_id: crid, text, status: SendStatus::Failed("context_lost"), created_at, message_type: None })
+                  added = true
+                }
+                continue
               }
               let files : Array[HeldAttachment] = []
               if f.length() >= 5 {
@@ -325,6 +334,7 @@ pub let RETURNED_FOR_EDIT : String = "returned_for_edit"
 fn Core::encode_kept_sends_rows(self : Core, c : ChatState) -> Array[json::Json] {
   let rows : Array[json::Json] = []
   for s in c.sends {
+    if is_point_request(s.client_request_id) { continue }
     // (a send the thread already shows as a message is taken, whatever its answer said)
     let mut shown = false
     for m in c.messages {
@@ -1006,6 +1016,7 @@ fn Core::merge_canonical(self : Core, c : ChatState, incoming : Array[comma_prot
   if c.sync_warning == "suspect-empty" {
     c.sync_warning = ""
   }
+  self.note_committed_local_files(incoming)
   let shown : Map[String, Bool] = Map::new()
   let mut newest : Option[Int64] = None
   for m in c.messages {
@@ -1176,6 +1187,60 @@ fn Core::chat_kind(self : Core, c : ChatState) -> String {
 
 ///|
 /// The Router's messages that arrived since this was last asked, each read's together, oldest first, each once.
+// (conversationChannel.ts `notifyCommittedLocalFiles`, `canonicalLocalFiles`: a canonical read's user messages, each
+// one's `local_file` blocks with a ref, a display name, a media type and a size, the ref once a message; a ref not told
+// before is seen committed (a history read cold, or read again, included): told to the host, which binds its snapshot
+// (Main's `markBound`, which binds a registered one once and leaves any other as it is, so telling one again after it
+// fell out of the newest 1000 changes nothing))
+fn Core::note_committed_local_files(self : Core, incoming : Array[comma_protocol::SalixMessage]) -> Unit {
+  let l = self.live
+  for m in incoming {
+    if m.actor_type != "user" {
+      continue
+    }
+    let refs : Array[String] = []
+    for p in m.content {
+      match p {
+        comma_protocol::ContentPart::Attachment("local_file", b) => {
+          let r = b.get_str("local_file_ref").unwrap_or("")
+          let name = b.get_str("display_name").unwrap_or("")
+          let media = b.get_str("media_type").unwrap_or("")
+          let sized = match b.get("size") {
+            Some(json::Json::Int(_)) | Some(json::Json::Float(_)) => true
+            _ => false
+          }
+          if r == "" || name == "" || media == "" || !sized || refs.contains(r) || l.committed_local_refs.contains(r) {
+            continue
+          }
+          refs.push(r)
+        }
+        _ => ()
+      }
+    }
+    if refs.length() == 0 {
+      continue
+    }
+    for r in refs {
+      l.committed_local_refs.set(r, true)
+      l.committed_local_order.push(r)
+    }
+    while l.committed_local_order.length() > 1000 {
+      let gone = l.committed_local_order.remove(0)
+      l.committed_local_refs.remove(gone)
+    }
+    // (kept until taken, every one: a ref noted as told is never dropped untold)
+    l.committed_local_files.push(refs)
+  }
+}
+
+///|
+/// The local files committed messages carried, each message's together, since the last take (`chatCommittedFiles`).
+pub fn Core::take_committed_local_files(self : Core) -> Array[Array[String]] {
+  let out = self.live.committed_local_files
+  self.live.committed_local_files = []
+  out
+}
+
 pub fn Core::take_chat_notices(self : Core) -> Array[Array[ChatNotice]] {
   let out = self.live.chat_notices
   self.live.chat_notices = []
@@ -1355,6 +1420,11 @@ fn Core::send(self : Core, conv : String) -> Unit {
 }
 
 fn Core::post_send(self : Core, c : ChatState, crid : String, text : String) -> Unit {
+  // A legacy disk row has no screen context. Never retry it as text.
+  if is_point_request(crid) {
+    self.set_send_status(c, crid, SendStatus::Failed("context_lost"))
+    return
+  }
   if comma_protocol::is_station_hosted_task_id(c.conversation_id) {
     self.station_chat_add(c, crid, text)
     return

@@ -25,6 +25,14 @@ const iconComposer = resolve(
 );
 const temporaryDir = await mkdtemp(join(tmpdir(), "comma-app-icons-"));
 
+const devStagingPngOptions = {
+  palette: true,
+  quality: 85,
+  dither: 0.5,
+  compressionLevel: 9,
+  effort: 10,
+};
+
 async function renderIcon(flavor) {
   if (flavor === "prod") {
     const rendered = join(temporaryDir, "prod.png");
@@ -74,7 +82,7 @@ async function renderIcon(flavor) {
       { input: artwork, left: 100, top: 100 },
       { input: join(sourceDir, "macos-mask.svg"), blend: "dest-in" },
     ])
-    .png()
+    .png(devStagingPngOptions)
     .toBuffer();
 }
 
@@ -91,7 +99,7 @@ try {
         const suffix = scale === 2 ? "@2x" : "";
         await sharp(icon)
           .resize(size * scale, size * scale)
-          .png()
+          .png(flavor === "prod" ? {} : devStagingPngOptions)
           .toFile(join(iconset, `icon_${size}x${size}${suffix}.png`));
       }
     }

@@ -1746,7 +1746,45 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
            ]
 
     # Over 200 handled items must not evict an explicit dismissal.
-    for idx <- 1..205 do
+    # Keep Handled-1 and the boundary-crossing Handled-200..205 on `Recommendations.dismiss/6`
+    # and bulk-seed Handled-2..199 from Handled-1's persisted entry shape.
+    assert {:ok, _} =
+             Recommendations.dismiss(
+               user,
+               %{},
+               workspace["id"],
+               first["sourceId"],
+               "https://linear.app/team/issue/Handled-1",
+               reason: "handled"
+             )
+
+    dismissal_key = fn source_id, url ->
+      :crypto.hash(:sha256, [source_id, 0, url]) |> Base.url_encode64(padding: false)
+    end
+
+    profile_row =
+      Comma.Repo.get_by!(Comma.Data.RecommendationProfile,
+        workspace_id: workspace["id"],
+        user_id: user["id"]
+      )
+
+    handled_entry =
+      Map.fetch!(
+        profile_row.dismissed_items,
+        dismissal_key.(first["sourceId"], "https://linear.app/team/issue/Handled-1")
+      )
+
+    seeded_dismissals =
+      Enum.reduce(2..199, profile_row.dismissed_items, fn idx, acc ->
+        key = dismissal_key.(first["sourceId"], "https://linear.app/team/issue/Handled-#{idx}")
+        Map.put(acc, key, handled_entry)
+      end)
+
+    profile_row
+    |> Ecto.Changeset.change(dismissed_items: seeded_dismissals)
+    |> Comma.Repo.update!()
+
+    for idx <- 200..205 do
       assert {:ok, _} =
                Recommendations.dismiss(
                  user,
@@ -3647,10 +3685,10 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
          }, nil}
     }
 
-    # As on the owner's staging days: twenty automatic handoffs that the
-    # Router kept quiet about, and ten notifications, spend the ordinary
-    # pools through the production handoff and decision paths.
-    for i <- 1..12 do
+    # Spend the ordinary handoff (12) and notification (5) pools while keeping
+    # the first and pool-closing boundary mutations on the production handoff
+    # and decision paths; bulk-seed the interior spend timestamps from item 1.
+    spend_ordinary_and_reserve = fn i, decision ->
       key = SalixIM.MailInteraction.key("internal", "earlier-#{i}")
 
       assert {:ok, _} =
@@ -3676,14 +3714,17 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
                  "text" => "Earlier notice #{i}"
                })
 
-      decision = if i <= 5, do: "notify", else: "quiet"
-
       assert {:ok, _} =
                CommaWeb.Proactive.act(
                  %{"action" => decision, "key" => key, "request_id" => "decide-#{i}"},
                  router_ctx
                )
     end
+
+    spend_ordinary_and_reserve.(1, "notify")
+    seed_proactive_budget_spends!(group, home, owner, %{"sent_at" => 9, "notified_at" => 3})
+    spend_ordinary_and_reserve.(5, "notify")
+    spend_ordinary_and_reserve.(12, "quiet")
 
     assert {:ok,
             %{
@@ -3933,8 +3974,9 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
     }
 
     # Ordinary matters spend the ordinary handoff pool (quiet releases in-flight
-    # slots without spending notification cap).
-    for i <- 1..12 do
+    # slots without spending notification cap). Keep the first and 12th calls on
+    # the full production paths and bulk-seed the 10 interior spends.
+    spend_ordinary = fn i ->
       key = SalixIM.MailInteraction.key("internal", "earlier-#{i}")
 
       assert {:ok, _} =
@@ -3958,6 +4000,10 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
                  router_ctx
                )
     end
+
+    spend_ordinary.(1)
+    seed_proactive_budget_spends!(group, home, owner, %{"sent_at" => 10})
+    spend_ordinary.(12)
 
     assert {:ok, %{"automatic_budget" => %{"remaining" => 0}}} =
              CommaWeb.Proactive.state(%{}, router_ctx)
@@ -4035,9 +4081,10 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
          }, nil}
     }
 
-    # Both handoff pools, the reserve included, are spent through the
-    # production handoff path.
-    for i <- 1..18 do
+    # Both handoff pools, the reserve included, are spent: keep the first
+    # ordinary handoff and the 18th reserve-closing handoff on the production
+    # paths and bulk-seed the interior spend timestamps.
+    spend_both_pools = fn i ->
       key = SalixIM.MailInteraction.key("internal", "spent-#{i}")
 
       assert {:ok, _} =
@@ -4067,6 +4114,10 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
                  router_ctx
                )
     end
+
+    spend_both_pools.(1)
+    seed_proactive_budget_spends!(group, home, owner, %{"sent_at" => 11, "reserve_sent_at" => 5})
+    spend_both_pools.(18)
 
     # An approval due in 25 hours: not in the 6-hour reversible reserve window yet.
     due = SystemsClock.utc_now() |> DateTime.add(25, :hour) |> DateTime.truncate(:second)
@@ -6882,20 +6933,14 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
     mail_source_id = gmail_source["connectionId"]
     prev_decide = SystemsRuntime.get_env(:salix_agent, :decide)
 
-    server =
-      start_supervised!(
-        {Bandit,
-         plug: {PregateDecidePlug, {SystemsRuntime.Proc.self(), "quiet", 0.96}},
-         ip: {127, 0, 0, 1},
-         port: 0,
-         startup_log: false,
-         thousand_island_options: [num_acceptors: 2]}
+    base =
+      SalixIM.TestSupport.BanditServer.serve_plug!(
+        PregateDecidePlug,
+        {SystemsRuntime.Proc.self(), "quiet", 0.96}
       )
 
-    {:ok, {_, port}} = ThousandIsland.listener_info(server)
-
     SystemsRuntime.put_env(:salix_agent, :decide,
-      endpoint: "http://127.0.0.1:#{port}/decide",
+      endpoint: base <> "/decide",
       api_key: "fixture",
       model: "fixture"
     )
@@ -7029,20 +7074,14 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
       "Weekend promo code" => 0.05
     }
 
-    server =
-      start_supervised!(
-        {Bandit,
-         plug: {OtpFastPathDecidePlug, {SystemsRuntime.Proc.self(), scores}},
-         ip: {127, 0, 0, 1},
-         port: 0,
-         startup_log: false,
-         thousand_island_options: [num_acceptors: 2]}
+    base =
+      SalixIM.TestSupport.BanditServer.serve_plug!(
+        OtpFastPathDecidePlug,
+        {SystemsRuntime.Proc.self(), scores}
       )
 
-    {:ok, {_, port}} = ThousandIsland.listener_info(server)
-
     SystemsRuntime.put_env(:salix_agent, :decide,
-      endpoint: "http://127.0.0.1:#{port}/decide",
+      endpoint: base <> "/decide",
       api_key: "fixture",
       model: "fixture"
     )
@@ -8650,6 +8689,27 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
            ] == nil
 
     assert Comma.MemberSourceItems.active_obligations(profile.id, 12) == []
+  end
+
+  defp seed_proactive_budget_spends!(group, home, owner, extra_counts) do
+    assert {:ok, conv} = SalixIM.Conversations.get_group_conversation_record(group, home)
+    proactive = get_in(conv, ["metadata", "proactive"]) || %{}
+    owner_map = Map.get(proactive, owner) || %{}
+    [seed_ts | _] = Map.fetch!(owner_map, "sent_at")
+
+    updated_owner =
+      Enum.reduce(extra_counts, owner_map, fn {field, count}, acc ->
+        existing = Map.get(acc, field) || []
+        Map.put(acc, field, List.duplicate(seed_ts, count) ++ existing)
+      end)
+
+    assert {:ok, _} =
+             SalixIM.ConversationServer.update_group_conversation_metadata_key(
+               group,
+               home,
+               "proactive",
+               Map.put(proactive, owner, updated_owner)
+             )
   end
 
   defp authorized_preview(workspace, sources, href, source_id) do

@@ -71,6 +71,29 @@ defmodule BridgeForTeams.ModelsRouterChoiceTest do
     assert {:ok, ^platform} = Models.router_choice(p.id, platform)
   end
 
+  test "a Router defaults to medium for a discovered model that supports it", %{
+    org: org,
+    project: project
+  } do
+    alias SalixAgent.SubscriptionStore, as: Store
+
+    id = "gpt-7-preview"
+
+    assert {:ok, _} =
+             Store.create(org.salix_tenant_id, %{
+               "id" => Store.id(),
+               "credential" => "subscription",
+               "source" => "codex",
+               "status" => "ok",
+               "disabled" => false,
+               "models" => [id],
+               "model_info" => %{id => %{"efforts" => ["medium", "high"]}}
+             })
+
+    assert {:ok, %{"model" => ^id, "reasoning_effort" => "medium"}} =
+             Models.router_choice(project.id, %{"kind" => "catalog", "model" => id})
+  end
+
   test "a Router lists only the models it may choose", %{org: org, project: p} do
     sub = %{"served_by" => "subscription", "requires_allow_paid" => false}
     key = %{"served_by" => "api_key", "requires_allow_paid" => true}

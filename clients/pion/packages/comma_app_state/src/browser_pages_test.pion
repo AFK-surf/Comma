@@ -104,3 +104,21 @@ test "browser P1-193, P2-278: the partitions kept by name: the latest 64, a work
   debug_assert(browser_partitions_gone(all, ["w1", "personal"]) == ["comma-browser-ws-w10", "comma-browser-ws-w2.task-t-3"], "the Teams the account no longer has; the shared one never")
   debug_assert(browser_partitions_gone(all, ["w1", "w10", "w2"]).length() == 0, "none lost")
 }
+
+test "browser team accounts reconcile isolates per-account ownership and protects shared-device co-members" {
+  let (t1, r1) = browser_team_accounts_reconcile("", "u_1", ["team_a", "team_shared"])
+  debug_assert(r1.length() == 0, "initial record removes nothing")
+  let t2 = browser_team_accounts_record(t1, "u_2", "team_shared")
+  debug_assert(browser_team_accounts_all_ids(t2) == ["team_a", "team_shared"], "all recorded ids deduplicated")
+  // u_2 empty list removes nothing of u_1's (and drops u_2's team_shared only if u_1 doesn't still hold it)
+  let (t3, r3) = browser_team_accounts_reconcile(t2, "u_2", [])
+  debug_assert(r3.length() == 0, "team_shared still held by u_1 is protected")
+  // Now u_1 loses both team_a and team_shared -> both reported removed
+  let (t4, r4) = browser_team_accounts_reconcile(t3, "u_1", [])
+  debug_assert(t4 == "" && r4 == ["team_a", "team_shared"], "u_1 losing last teams reports them removed")
+  let parts = ["comma-browser", "comma-browser-ws-team_a.task-t1", "comma-browser-ws-other"]
+  debug_assert(
+    browser_partitions_for_teams(parts, ["team_a"]) == ["comma-browser-ws-team_a", "comma-browser-ws-team_a.task-t1"],
+    "includes base partition and matching task sub-partitions only",
+  )
+}

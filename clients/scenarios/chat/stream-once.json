@@ -1,0 +1,51 @@
+{
+  "v": 1,
+  "id": "chat.stream.once",
+  "surface": "app",
+  "env": {
+    "viewport": [1440, 900],
+    "dpr": 2,
+    "theme": "light",
+    "locale": "en",
+    "motion": "normal",
+    "epochMs": 1700000000000,
+    "seed": 7
+  },
+  "fixture": {
+    "mode": "home_stream",
+    "assistantDraft": "STREAMING_E2E_",
+    "assistantReply": "STREAMING_E2E_COMPLETE"
+  },
+  "reducedMotionCheck": false,
+  "steps": [
+    {
+      "op": "act",
+      "kind": "type",
+      "target": "composer.input",
+      "value": "Verify streamed completion state"
+    },
+    { "op": "act", "kind": "click", "target": "composer.send" },
+    {
+      "op": "check",
+      "id": "thinking",
+      "nodes": ["composer.input"],
+      "expect": { "sendRequests": 1, "replyCount": 0 }
+    },
+    { "op": "deliver", "event": "stream_start" },
+    { "op": "step_frames", "count": 1 },
+    {
+      "op": "check",
+      "id": "streaming",
+      "nodes": ["chat.draft"],
+      "expect": { "sendRequests": 1, "draftVisible": true, "replyCount": 0 }
+    },
+    { "op": "deliver", "event": "stream_complete" },
+    { "op": "settle", "maxFrames": 32 },
+    {
+      "op": "check",
+      "id": "committed",
+      "nodes": ["chat.reply"],
+      "expect": { "sendRequests": 1, "draftVisible": false, "replyCount": 1 }
+    }
+  ]
+}

@@ -18,6 +18,29 @@ defmodule AlertRouter.Catalog do
   @cloud_vm_runbook "https://github.com/AFK-surf/Comma/blob/main/.codex/skills/cf-vm-ops/SKILL.md"
   @sandbox_runbook "https://github.com/AFK-surf/Comma/blob/main/docs/observability.md"
 
+  @proactive_acceptance %{
+    source: "grafana",
+    source_accounts: ["https://afksurf.grafana.net"],
+    environments: ~w(staging),
+    priority: "P2",
+    team: "comma",
+    service: "proactivity",
+    family: "availability",
+    summary: "Proactive T/R 提案 7 日接受率偏低",
+    impact: "桌面主动提案可能带来过多低价值打扰。",
+    firing_latest: "7 日滚动接受率在达到最低样本量后持续低于 20%。",
+    evidence_values: %{
+      "threshold" => "< 20%",
+      "duration" => "15 分钟",
+      "sample_count" => ">= 200 条已决策提案"
+    },
+    first_checks: [
+      "在告警对应环境查看 7 日接受率和样本量",
+      "按 lane 查看 accepted、dismissed 和 discarded 的分布"
+    ],
+    runbook: @grafana_runbook
+  }
+
   @catalog %{
     ["gcp_monitoring", "comma_alerting", "gke_oom_kill"] => %{
       source: "gcp_monitoring",
@@ -815,6 +838,11 @@ defmodule AlertRouter.Catalog do
         "按会议查总结投递日志里的错误"
       ],
       runbook: @grafana_runbook
+    },
+    ["grafana", "comma_grafana:stg_proactive_tr_accept_rate"] => @proactive_acceptance,
+    ["grafana", "comma_grafana:prod_proactive_tr_accept_rate"] => %{
+      @proactive_acceptance
+      | environments: ~w(production)
     }
   }
 

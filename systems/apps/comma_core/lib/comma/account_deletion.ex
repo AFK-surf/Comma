@@ -91,6 +91,7 @@ defmodule Comma.AccountDeletion do
     {"comma_task_panel_dismissals", :user_id},
     {"comma_assistant_chat_bindings", :user_id},
     {"comma_admin_access_overrides", :user_id},
+    {"comma_user_desktop_flags", :user_id},
     {"comma_personal_meeting_settings", :user_id}
   ]
 

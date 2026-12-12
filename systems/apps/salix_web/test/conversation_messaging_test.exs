@@ -2605,10 +2605,7 @@ defmodule SalixWeb.ConversationMessagingTest do
 
     start_supervised!(RecordingSlackAPI)
 
-    port =
-      start_bandit_retry!(fn port ->
-        {Bandit, plug: RecordingSlackAPI, port: port, thousand_island_options: [num_acceptors: 2]}
-      end)
+    port = SalixIM.TestSupport.BanditServer.start_plug!(RecordingSlackAPI)
 
     previous_slack_api_base = SystemsRuntime.get_env(:salix_im, :slack_api_base_url)
     SystemsRuntime.put_env(:salix_im, :slack_api_base_url, "http://127.0.0.1:#{port}")
@@ -3130,7 +3127,7 @@ defmodule SalixWeb.ConversationMessagingTest do
 
         SystemsRuntime.Proc.send(
           owner,
-          {:streaming_internal_send_started, SystemsRuntime.Proc.self()}
+          {:streaming_internal_send_started, conversation_id, SystemsRuntime.Proc.self()}
         )
 
         SystemsRuntime.Proc.receive do
@@ -3489,6 +3486,7 @@ defmodule SalixWeb.ConversationMessagingTest do
     StreamingInternalSendLLM.configure(SystemsRuntime.Proc.self())
 
     on_exit(fn ->
+      SalixAgent.TestSupport.stop_all_agents()
       StreamingInternalSendLLM.clear()
       SystemsRuntime.put_env(:salix_agent, :llm, previous_llm)
     end)
@@ -3516,7 +3514,7 @@ defmodule SalixWeb.ConversationMessagingTest do
       )
 
     assert sent.status == 201
-    settle_receive({:streaming_internal_send_started, llm_pid})
+    settle_receive({:streaming_internal_send_started, ^conversation_id, llm_pid})
 
     assert {:ok, %{"owner_pid" => _owner, "status" => initial_status}} =
              ConversationServer.subscribe_group_conversation_participant(
@@ -3634,6 +3632,7 @@ defmodule SalixWeb.ConversationMessagingTest do
     StreamingInternalSendLLM.configure(SystemsRuntime.Proc.self())
 
     on_exit(fn ->
+      SalixAgent.TestSupport.stop_all_agents()
       StreamingInternalSendLLM.clear()
       SystemsRuntime.put_env(:salix_agent, :llm, previous_llm)
     end)
@@ -3658,8 +3657,15 @@ defmodule SalixWeb.ConversationMessagingTest do
            ).status == 201
 
     # The round holds while the test decides what the reply reached.
-    settle_receive({:streaming_internal_send_started, _llm_pid})
-    {:ok, session} = SalixAgent.InternalSessionStore.read(agent_id, session_id)
+    settle_receive({:streaming_internal_send_started, ^conversation_id, _llm_pid})
+
+    {:ok, session} =
+      eventually(fn ->
+        case SalixAgent.InternalSessionStore.read(agent_id, session_id) do
+          {:ok, _} = ok -> ok
+          _ -> nil
+        end
+      end)
 
     # The real delivery seals who wrote the input apart from the receiving Agent.
     [input] =
@@ -3736,6 +3742,7 @@ defmodule SalixWeb.ConversationMessagingTest do
     StreamingInternalSendLLM.configure(SystemsRuntime.Proc.self(), :rejected)
 
     on_exit(fn ->
+      SalixAgent.TestSupport.stop_all_agents()
       StreamingInternalSendLLM.clear()
       SystemsRuntime.put_env(:salix_agent, :llm, previous_llm)
     end)
@@ -3763,7 +3770,7 @@ defmodule SalixWeb.ConversationMessagingTest do
                }
              )
 
-    settle_receive({:streaming_internal_send_started, llm_pid})
+    settle_receive({:streaming_internal_send_started, ^conversation_id, llm_pid})
 
     assert {:ok, %{"status" => _initial_status}} =
              ConversationServer.subscribe_group_conversation_participant(
@@ -4239,17 +4246,6 @@ defmodule SalixWeb.ConversationMessagingTest do
     end
 
     %{st | sse: remainder}
-  end
-
-  defp start_bandit_retry!(spec_fun) do
-    Enum.find_value(1..10, fn _ ->
-      port = 40_000 + :erlang.phash2(SystemsRuntime.Proc.make_ref(), 20_000)
-
-      case start_supervised(spec_fun.(port), id: {:recording_slack_api, port}) do
-        {:ok, _pid} -> port
-        {:error, _reason} -> nil
-      end
-    end) || raise "could not bind a test port after 10 attempts"
   end
 
   # Settles until the condition holds; it fails on clock time if it never does.

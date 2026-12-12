@@ -336,6 +336,38 @@ test "electron handoff: the device identity the Electron app kept is read, and t
   debug_assert(write_stable_device_id(tmp, "ws_1", "dev-new") && read_stable_device_id(tmp, "ws_1") == Some("dev-new"), "written as before")
 }
 
+test "electron handoff: write_stable_device_id writes both Electron deviceId and stable_device_id" {
+  let tmp = "/tmp/comma-handoff-devid-parity-" + comma_net::os_random_i64().abs().to_string()
+  let dir = connector_workspace_state_dir(tmp, "ws_1")
+  let path = dir + "/device.json"
+  let _ = fs_mkdir_private(tmp)
+  let _ = fs_mkdir_private(tmp + "/connectors")
+  let _ = fs_mkdir_private(dir)
+  // Seed an Electron-format device.json, then overwrite via write_stable_device_id with the same inherited id.
+  let _ = fs_write_atomic(path, "{\"deviceId\":\"dev-drill\"}\n", mode_0600=true)
+  let inherited = read_stable_device_id(tmp, "ws_1").unwrap_or("")
+  debug_assert(inherited == "dev-drill", "read inherited Electron deviceId")
+  debug_assert(write_stable_device_id(tmp, "ws_1", inherited), "write_stable_device_id succeeds")
+  let raw = ls_fs_read_text(path).unwrap_or("")
+  match json::parse(raw) {
+    Ok(v) => {
+      debug_assert(v.get_str("deviceId") == Some("dev-drill"), "Electron deviceId preserved on disk: " + raw)
+      debug_assert(v.get_str("stable_device_id") == Some("dev-drill"), "stable_device_id written on disk: " + raw)
+    }
+    Err(_) => debug_assert(false, "device.json must be valid JSON: " + raw)
+  }
+  // Fresh write with a new id also emits both fields.
+  debug_assert(write_stable_device_id(tmp, "ws_1", "dev-fresh"), "write fresh id succeeds")
+  let raw2 = ls_fs_read_text(path).unwrap_or("")
+  match json::parse(raw2) {
+    Ok(v) => {
+      debug_assert(v.get_str("deviceId") == Some("dev-fresh"), "fresh deviceId: " + raw2)
+      debug_assert(v.get_str("stable_device_id") == Some("dev-fresh"), "fresh stable_device_id: " + raw2)
+    }
+    Err(_) => debug_assert(false, "fresh device.json must be valid JSON: " + raw2)
+  }
+}
+
 test "electron handoff: the moved connectors folders keep the names the Electron app gave them, for any id" {
   // (connector-runtime/index.ts workspaceStateDirName run under Node on these ids: JavaScript's replace and slice go by
   // UTF-16 code unit, the hash over UTF-8)

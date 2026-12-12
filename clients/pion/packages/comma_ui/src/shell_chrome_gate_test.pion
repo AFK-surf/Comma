@@ -49,8 +49,8 @@ test "window bar: full screen gives up the traffic lights' slot; back and forwar
   // (a Mac's window as it opens: its buttons over the window's top-left)
   t.set_window_inset(true)
   t.run_shown(200.0)
-  let back = comma_i18n::format(comma_i18n::Locale::ZhCn, comma_i18n::m_shell_back, [])
-  let forward = comma_i18n::format(comma_i18n::Locale::ZhCn, comma_i18n::m_shell_forward, [])
+  let back = comma_i18n::format(comma_i18n::Locale::ZhCn, comma_i18n::require_key("shell_back"), [])
+  let forward = comma_i18n::format(comma_i18n::Locale::ZhCn, comma_i18n::require_key("shell_forward"), [])
   debug_assert(back != "Back" && t.query(view::Role::Button, label=forward) is Some(_), "back and forward named in the app's language")
   let x0 = rect_of(t, view::Role::Button, back).0
   t.ctx().set_full_screen(true)

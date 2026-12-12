@@ -42,7 +42,7 @@ pub fn task_accept_body(review_version : Int64) -> json::Json {
 }
 
 // Why a member no longer needs to see an item.
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum DismissReason {
   // Acted on from Home: hidden until the item changes again.
   Handled
@@ -62,7 +62,7 @@ pub fn recommendation_dismiss_body(source_id : String, source_url : String, reas
 }
 
 // `recommendationActionSchema`: open a page, open the New task form with a prompt, or send a prompt to Comma.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct RecommendationAction {
   // open_url | open_task_form | send_to_comma
   pub kind : String
@@ -80,7 +80,7 @@ pub struct RecommendationAction {
 // One run of a quote line (`recommendationQuoteRunSchema`): words, a Slack mention or channel, or a link; `href` only
 // where it may open (an http(s) URL without credentials, or a Slack id in the link's own Slack workspace); a link
 // whose label is a shortened URL keeps the whole address as its `title`.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct RecommendationQuoteRun {
   // text | mention | channel | link
   pub kind : String
@@ -90,14 +90,14 @@ pub struct RecommendationQuoteRun {
 }
 
 // One line of a quote (`recommendationQuoteLineSchema`): a list item when its source line began "• ".
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct RecommendationQuoteLine {
   pub list_item : Bool
   pub runs : Array[RecommendationQuoteRun]
 }
 
 // Where an item's words came from (`recommendationOriginSchema`), each part as the collector verified it.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct RecommendationOrigin {
   pub author : Option[String]
   // The author's picture, read through the link-preview avatar route (never a URL to fetch as it is).
@@ -112,7 +112,7 @@ pub struct RecommendationOrigin {
 
 // One way the member can decide (`recommendationBriefOptionSchema`): its words, the reply or note it proposes, and
 // whether it answers the source (`reply`) or asks Comma for work (`task`).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct RecommendationBriefOption {
   pub label : String
   pub draft : Option[String]
@@ -122,7 +122,7 @@ pub struct RecommendationBriefOption {
 
 // The decision brief (`recommendationBriefSchema`): what Comma understood, how a reply would go out (the server
 // verified it: send | send_as_bot | draft | prepare) and one to three options.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct RecommendationBrief {
   pub delivery_mode : String
   pub understanding : String
@@ -130,7 +130,7 @@ pub struct RecommendationBrief {
 }
 
 // An inline link of a row's words (`recommendationInlineLinkSchema`, its prompt expanded).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct RecommendationLink {
   pub label : String
   pub href : String
@@ -145,7 +145,7 @@ pub struct RecommendationLink {
 }
 
 // One row of a card.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct RecommendationItem {
   pub id : String
   // What the row says first: a lone link's objective, else its words, else its action's label (homeReviewModels.ts).
@@ -186,7 +186,7 @@ pub fn RecommendationItem::dismiss_source(self : RecommendationItem) -> Option[(
   }
 }
 
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct RecommendationCard {
   pub id : String
   pub title : String
@@ -198,7 +198,7 @@ pub struct RecommendationCard {
   pub footer_action : Option[RecommendationAction]
 }
 
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct RecommendationSnapshot {
   pub generation : Int64
   pub generated_at : Int64
@@ -211,14 +211,14 @@ pub struct RecommendationSnapshot {
 
 // A source of the briefing by its connection (`recommendationSourceSchema`): the app it is (`appId`, e.g. gmail,
 // linear, slack) and that app's name.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct RecommendationSourceApp {
   pub connection_id : String
   pub app_id : String
   pub app_name : String
 }
 
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct RecommendationEnvelope {
   // empty | fresh | refreshing | stale | error
   pub state : String

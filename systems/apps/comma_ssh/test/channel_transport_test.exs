@@ -113,7 +113,7 @@ defmodule CommaSSH.ChannelTransportTest do
 
   test "real PTY remains responsive after a wheel burst over a full transcript" do
     {ssh, channel} = connect(:long_navigation)
-    read_until(ssh, channel, "Enter send", "", 30_000)
+    read_until(ssh, channel, "Enter send")
 
     :ok =
       :ssh_connection.send(ssh, channel, String.duplicate("\e[<64;10;5M", 120) <> "responsive")
@@ -229,18 +229,16 @@ defmodule CommaSSH.ChannelTransportTest do
     {ssh, channel}
   end
 
-  defp read_until(ssh, channel, expected, output \\ "", timeout \\ 30_000) do
+  defp read_until(ssh, channel, expected, output \\ "") do
     if String.contains?(output, expected) do
       output
     else
       SystemsRuntime.Proc.receive do
         {:ssh_cm, ^ssh, {:data, ^channel, _, bytes}} ->
-          read_until(ssh, channel, expected, output <> bytes, timeout)
+          read_until(ssh, channel, expected, output <> bytes)
 
         {:ssh_cm, ^ssh, {:closed, ^channel}} ->
           flunk("SSH closed before #{inspect(expected)}: #{inspect(output)}")
-      after
-        timeout -> flunk("Missing #{inspect(expected)}: #{inspect(output)}")
       end
     end
   end

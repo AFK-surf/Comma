@@ -10,7 +10,7 @@ Rules only here, under 16 KB: every rules file a session touches is handed to it
 said in its own sources' head comments; read them there. Never add a per-file inventory, a feature list or progress
 to this file.
 
-- `comma_tokens`, `comma_icons`, `comma_i18n`: design tokens, icons and logos, message catalogs. Their `*_made.pion` files are generated from `clients/packages/ui` and `clients/packages/i18n` (see Rules and Commands).
+- `comma_tokens`, `comma_icons`, `comma_i18n`: design tokens, icons and logos, message catalogs. Their `*_made.pion` files are generated from `clients/shared/tokens`, `clients/shared/i18n`, and the icon/logo sources in `clients/packages/ui` (see Rules and Commands).
 - `comma_ui`: the component library: Comma's look over Invar's headless controls, view tree and motion.
 - `comma_app_state`: the app's state without IO. `AppModel` (signals) changes only through `AppModel::dispatch(AppAction)`, which returns the `Effect`s the host carries out; a capability the host lacks (`MoreFeed::Abilities`) is said, never waited on. Fixture data is made up (`lin@example.com`).
 - `comma_app`: the pages, command palette, Chat Sidebar and cards over `comma_ui` and `AppModel`; `app_root` is the whole app. Web views (PDF, Mini Apps, security check, the sidebar's browser) are the host's, mounted in their slots.
@@ -27,7 +27,7 @@ to this file.
 
 - No design number is typed by hand. A token comes from `comma_tokens`. A Tailwind step is `tw(n)` (`src/tw.pion`). A
   component's arbitrary value (`px-[14px]`, `rounded-[5px]`) is written where it is used, with the class it comes from
-  in a comment. If a value is missing from Comma's tokens, add it in `clients/packages/ui` first, then regenerate.
+  in a comment. If a value is missing from Comma's tokens, add it in `clients/shared/tokens` first, then regenerate.
 - Never edit a `*_made.pion` file. Change the source and run the generator. CI runs every generator with `--check`.
 - A component takes its look from the React component of the same name in `clients/packages/ui` (its `styles.ts`, its
   classes, `styles.css`). Read the source; do not estimate from screenshots.

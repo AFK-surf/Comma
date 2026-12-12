@@ -292,8 +292,9 @@ defmodule SalixAnalytics.SlackMessageSearchTest do
 
     owners =
       for _ <- 1..6 do
-        assert_receive {:embedding_request, owner}
-        owner
+        SystemsRuntime.Proc.receive do
+          {:embedding_request, owner} -> owner
+        end
       end
 
     Enum.each(owners, &send(&1, :complete_embedding))

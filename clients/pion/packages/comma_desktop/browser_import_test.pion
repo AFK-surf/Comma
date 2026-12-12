@@ -509,7 +509,7 @@ test "browser import P1 #2 & P1 #5 & P2 #3 & P2 #4: workspace fail-closed, clear
   bi_insert_cookie(db, "acme.example", "sid", "", encrypt_chromium_cbc_cookie("team-token", key, "acme.example", 24))
 
   let env = bi_make_env(DesktopOs::MacOS, root, temp_iso)
-  let rig = browser_rig()
+  let rig = browser_rig(bridge=bh_signed_in_bridge([bh_ws("w_personal", "Personal", "standard"), bh_ws("w_team_a", "Team A", "team")]))
   let (calls, commit_spy) = bi_spy_commit_batch()
   let worker_list_runs : Array[Int] = [0]
   let pending_ev : Array[BrowserImportEv] = []
@@ -1104,7 +1104,7 @@ test "browser import R3: pre-write task partition registration (4-step cancel->c
 
   // 3. P1 #1 (4-step regression): first-time task partition with 0 open WebViews -> batch 1 writes 64 real cookies
   //    -> user cancels before batch 2 -> user clicks Clear Browser Logins -> reopen same task -> 0 cookies remain!
-  let rig = browser_rig()
+  let rig = browser_rig(bridge=bh_signed_in_bridge([bh_ws("ws-r3", "Personal", "standard"), bh_ws("ws-team-r3", "Team R3", "team")]))
   rig.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded([
     comma_app_state::WorkspaceRef::{ id: "ws-r3", name: "Personal", kind: "standard", org_name: "", icon_hash: "", status: "", org_status: None },
     comma_app_state::WorkspaceRef::{ id: "ws-team-r3", name: "Team R3", kind: "team", org_name: "Acme", icon_hash: "", status: "", org_status: None },

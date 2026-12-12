@@ -85,6 +85,8 @@ pub enum HostCall {
   // and the consent turned off, its new generation: what is queued or under way of an older one is dropped.
   AnalyticsCapture(Int, String, String)
   AnalyticsStop(Int)
+  // The system's idle seconds read for the core (`Effect::ReadIdle`), on this thread: never the render thread's.
+  ReadIdle(Int)
 }
 
 pub fn host_call(base : String, e : comma_core::Effect) -> HostCall {
@@ -121,6 +123,7 @@ pub fn host_call(base : String, e : comma_core::Effect) -> HostCall {
     comma_core::Effect::MeshReset => HostCall::MeshReset
     comma_core::Effect::MeshCarry(id, url, ticket) => HostCall::MeshCarry(id, url, ticket)
     comma_core::Effect::MeshUncarry(id) => HostCall::MeshUncarry(id)
+    comma_core::Effect::ReadIdle(id) => HostCall::ReadIdle(id)
   }
 }
 
@@ -232,6 +235,8 @@ pub enum NetEvent {
   MeshCarryEnded(Int)
   // A usage analytics event's end (analytics_send.pion): its generation and status (0 not sent: dropped or failed).
   AnalyticsDone(Int, Int)
+  // The system's idle seconds (`HostCall::ReadIdle`): -1 where it cannot be told.
+  IdleRead(Int, Double)
   Quit
 }
 
@@ -264,6 +269,7 @@ pub fn to_input(ev : NetEvent) -> Option[comma_core::Input] {
     NetEvent::VoiceCallOpened(id) => Some(comma_core::Input::VoiceCallOpened(id))
     NetEvent::VoiceCallMessage(id, text) => Some(comma_core::Input::VoiceCallMessage(id, text))
     NetEvent::VoiceCallClosed(id, code, reason) => Some(comma_core::Input::VoiceCallClosed(id, code, reason))
+    NetEvent::IdleRead(id, s) => Some(comma_core::Input::IdleRead(id, s))
     NetEvent::MeshOpened(id, ok, endpoint, key, why) => Some(comma_core::Input::MeshOpened(id, if ok { Ok((endpoint, key)) } else { Err(why) }))
     NetEvent::MeshDone(id, kind, status, hs, body, code, words) =>
     Some(comma_core::Input::MeshDone(id, if kind == 0 {
@@ -315,6 +321,9 @@ pub struct NetHost {
   analytics : AnalyticsSends
   // An end-to-end run's capture server (`set_analytics_fixture`): where events go whatever host they name.
   mut analytics_fixture : Option[Origin]
+  // How the system's idle seconds are read here (`set_idle_reader`: the desktop's hostapi::system_idle_seconds); -1
+  // where none is given (the phones).
+  mut idle_reader : () -> Double
 }
 
 // `events` is the host's one inbox: the calls sent to it and the results its threads post.
@@ -339,6 +348,7 @@ pub fn NetHost::new(events : Channel[NetEvent], secrets : dyn SecretStore, store
     web_dials: AtomicInt::new(0),
     analytics: AnalyticsSends::new(),
     analytics_fixture: None,
+    idle_reader: fn() { -1.0 },
   }
 }
 
@@ -347,6 +357,13 @@ pub fn NetHost::new(events : Channel[NetEvent], secrets : dyn SecretStore, store
 /// and body as for the host it names.
 pub fn NetHost::set_analytics_fixture(self : NetHost, origin : Origin) -> Unit {
   self.analytics_fixture = Some(origin)
+}
+
+///|
+/// How this host reads the system's idle seconds for the core (`HostCall::ReadIdle`), on its own thread: -1 where it
+/// cannot tell.
+pub fn NetHost::set_idle_reader(self : NetHost, f : () -> Double) -> Unit {
+  self.idle_reader = f
 }
 
 ///|
@@ -562,6 +579,7 @@ pub fn NetHost::call(self : NetHost, w : World, s : Scope, c : HostCall) -> Unit
     }
     HostCall::AnalyticsCapture(gen, base, body) => self.analytics_capture(w, s, gen, base, body)
     HostCall::AnalyticsStop(gen) => self.analytics_stop(gen)
+    HostCall::ReadIdle(id) => { let _ = self.events.send(NetEvent::IdleRead(id, (self.idle_reader)())) }
   }
 }
 

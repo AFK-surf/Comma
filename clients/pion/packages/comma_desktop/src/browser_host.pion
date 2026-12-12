@@ -203,6 +203,11 @@ fn browser_views_changed() -> Unit {
 /// This device's `browserPartitions`: the partitions the browser keeps data under.
 pub let browser_partitions_pref : String = "browserPartitions"
 
+/// This device's per-account Team workspace history (`<user_id>\t<team_id>...` per line), matching Electron's
+/// `TeamBrowserPartitionStore` (`byAccount`) so one account's confirmed empty list never purges another account's
+/// Team partitions.
+pub let browser_team_accounts_pref : String = "browserTeamPartitionsByAccount"
+
 fn partitions_kept(bridge : comma_bridge::Bridge) -> Array[String] {
   comma_app_state::browser_partitions_read(signals::untracked(fn() { bridge.model.pref(browser_partitions_pref, "") }))
 }
@@ -280,6 +285,10 @@ pub fn drop_all_browser_partitions(bridge : comma_bridge::Bridge) -> Unit {
   for p in browser_import_partitions_open() {
     add(p)
   }
+  let recorded_teams = comma_app_state::browser_team_accounts_all_ids(signals::untracked(fn() { bridge.model.pref(browser_team_accounts_pref, "") }))
+  for p in comma_app_state::browser_partitions_for_teams([], recorded_teams) {
+    add(p)
+  }
   browser_import_forget_partitions(all)
   for v in browser_views {
     browser_close(v)
@@ -290,6 +299,9 @@ pub fn drop_all_browser_partitions(bridge : comma_bridge::Bridge) -> Unit {
     ui::browser_drop_partition(p)
   }
   partitions_keep(bridge, [])
+  if signals::untracked(fn() { bridge.model.pref(browser_team_accounts_pref, "") }) != "" {
+    bridge.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(browser_team_accounts_pref, ""))))
+  }
 }
 
 // (a link out of the web: only mail and phone links a person's own click set off go to the system)
@@ -372,6 +384,19 @@ fn browser_view_at(bridge : comma_bridge::Bridge, tab : Int, url : String) -> Op
     ui::browser_drop_partition(p)
   }
   partitions_keep(bridge, kept)
+  if partition.starts_with(comma_app_state::browser_partition_team) {
+    match bridge.confirmed_team_workspaces() {
+      Some((account, _)) => {
+        let ws_id = signals::untracked(fn() { bridge.model.ui.workspace_id.get() })
+        let prev = signals::untracked(fn() { bridge.model.pref(browser_team_accounts_pref, "") })
+        let next = comma_app_state::browser_team_accounts_record(prev, account, ws_id)
+        if next != prev {
+          bridge.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(browser_team_accounts_pref, next))))
+        }
+      }
+      None => ()
+    }
+  }
   let made = BrowserView::{ tab, view, partition, title_before: None, load_seen: false }
   browser_views.push(made)
   browser_views_changed()
@@ -404,18 +429,60 @@ fn browser_tidy(bridge : comma_bridge::Bridge) -> Unit {
       browser_views_changed()
     }
   }
-  // (only while a Team's partition is kept by name, and only once the account's workspaces are known: signed out or
-  // not read yet, none is judged lost)
-  let kept = signals::untracked(fn() { m.pref(browser_partitions_pref, "") })
-  if !kept.contains(comma_app_state::browser_partition_team) {
-    return
-  }
-  let ids : Array[String] = []
-  for w in signals::untracked(fn() { m.ui.workspaces.get() }) {
-    ids.push(w.id)
-  }
-  if ids.length() > 0 {
-    drop_browser_partitions(bridge, comma_app_state::browser_partitions_gone(comma_app_state::browser_partitions_read(kept), ids))
+  // Reconcile the current signed-in account's confirmed live Team workspace ids against its own persisted history
+  // (1:1 with Electron `TeamBrowserPartitionStore.reconcile`): only Team workspaces this account previously held and
+  // has now lost are purged, so another account's confirmed empty list or legacy unattributed partitions are never
+  // mis-deleted.
+  match bridge.confirmed_team_workspaces() {
+    None => ()
+    Some((account, team_ids)) => {
+      let prev_accounts = signals::untracked(fn() { m.pref(browser_team_accounts_pref, "") })
+      let (next_accounts, removed_teams) = comma_app_state::browser_team_accounts_reconcile(prev_accounts, account, team_ids)
+      if next_accounts != prev_accounts {
+        bridge.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(browser_team_accounts_pref, next_accounts))))
+      }
+      if removed_teams.length() == 0 {
+        return
+      }
+      let kept = signals::untracked(fn() { m.pref(browser_partitions_pref, "") })
+      let candidates = comma_app_state::browser_partitions_read(kept)
+      for v in browser_views {
+        if !candidates.contains(v.partition) {
+          candidates.push(v.partition)
+        }
+      }
+      for p in browser_import_partitions_open() {
+        if !candidates.contains(p) {
+          candidates.push(p)
+        }
+      }
+      let gone = comma_app_state::browser_partitions_for_teams(candidates, removed_teams)
+      if gone.length() > 0 {
+        // Close any still-open WebViews belonging to removed Team partitions before dropping storage so they do not
+        // reload and recreate cookies/storage in a removed partition.
+        if browser_views.length() > 0 {
+          let stay : Array[BrowserView] = []
+          for v in browser_views {
+            if gone.contains(v.partition) {
+              browser_close(v)
+              if browser_front[0] == v.tab {
+                browser_front[0] = 0
+              }
+            } else {
+              stay.push(v)
+            }
+          }
+          if stay.length() != browser_views.length() {
+            browser_views.clear()
+            for v in stay {
+              browser_views.push(v)
+            }
+            browser_views_changed()
+          }
+        }
+        drop_browser_partitions(bridge, gone)
+      }
+    }
   }
 }
 

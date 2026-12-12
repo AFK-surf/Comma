@@ -174,10 +174,8 @@ defmodule BridgeForTeamsWeb.DashboardRouter do
     )
 
     # The signed-in user's personal Comma links (`BridgeForTeams.PersonalBridge`).
-    get("/personal-links", DashboardAPIController, :personal_links)
     post("/personal-links/describe", DashboardAPIController, :describe_personal_link)
     post("/orgs/:org/personal-link/approve", DashboardAPIController, :approve_personal_link)
-    delete("/orgs/:org/personal-link", DashboardAPIController, :unlink_personal_link)
 
     # The Data policy page's recent inbound blocks: metadata of refused
     # Feishu and Lark events, for an org owner or admin in a browser only.

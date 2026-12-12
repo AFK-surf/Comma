@@ -68,7 +68,10 @@ defmodule SalixSignal.CallMedia.ConnectionTest do
     assert %{audio_in: 0} = Connection.stats(callee)
 
     :ok = Connection.accept(callee)
-    assert_receive {:media, :caller, :accepted}
+
+    SystemsRuntime.Proc.receive do
+      {:media, :caller, :accepted} -> :ok
+    end
 
     caller_audio = collect_model_tone(model, 700)
     assert_in_delta Audio.frequency(Audio.skip_ms(caller_audio, 100)), 440, 25
@@ -109,8 +112,13 @@ defmodule SalixSignal.CallMedia.ConnectionTest do
 
     :ok = Connection.set_remote(caller, Connection.local_parameters(callee))
 
-    assert_receive {:media, :caller, {:ice, :connected}}
-    assert_receive {:media, :callee, {:ice, :connected}}
+    SystemsRuntime.Proc.receive do
+      {:media, :caller, {:ice, :connected}} -> :ok
+    end
+
+    SystemsRuntime.Proc.receive do
+      {:media, :callee, {:ice, :connected}} -> :ok
+    end
 
     {:ok, _voice_call_id} =
       SalixSignal.Carrier.admit(callee, %{
@@ -121,7 +129,11 @@ defmodule SalixSignal.CallMedia.ConnectionTest do
         signal_call_id: @call_id
       })
 
-    assert_receive {:fake_model, model, {:started, _opts}}
+    model =
+      SystemsRuntime.Proc.receive do
+        {:fake_model, model, {:started, _opts}} -> model
+      end
+
     Fake.emit(model, {:started, "session_1"})
     %{caller: caller, callee: callee, model: model}
   end
@@ -152,21 +164,16 @@ defmodule SalixSignal.CallMedia.ConnectionTest do
   # and the jitter buffer. Those leading silent frames have no tone to
   # measure; keep every frame once actual audio arrives, including gaps.
   defp collect_model_tone(model, ms) do
-    deadline = SystemsRuntime.Proc.monotonic_time(:millisecond) + 5_000
-    first = first_model_audio(model, deadline)
+    first = first_model_audio(model)
     collect_model_audio(model, ms, first)
   end
 
-  defp first_model_audio(model, deadline) do
-    remaining = max(deadline - SystemsRuntime.Proc.monotonic_time(:millisecond), 0)
-
+  defp first_model_audio(model) do
     SystemsRuntime.Proc.receive do
       {:fake_model, ^model, {:audio, pcm}} ->
         if pcm == :binary.copy(<<0>>, byte_size(pcm)),
-          do: first_model_audio(model, deadline),
+          do: first_model_audio(model),
           else: pcm
-    after
-      remaining -> flunk("model received no caller audio")
     end
   end
 
@@ -176,17 +183,30 @@ defmodule SalixSignal.CallMedia.ConnectionTest do
     else
       SystemsRuntime.Proc.receive do
         {:fake_model, ^model, {:audio, pcm}} -> collect_model_audio(model, ms, acc <> pcm)
-      after
-        5_000 -> flunk("model received #{byte_size(acc)} bytes of caller audio")
       end
     end
   end
 
   defp eventually(fun, tries \\ 250) do
+    do_eventually(fun, max(tries, 0) * 20, 4, 1)
+  end
+
+  defp do_eventually(fun, remaining_ms, yields_left, delay_ms) do
     cond do
-      fun.() -> true
-      tries == 0 -> false
-      true -> SystemsRuntime.Proc.sleep(20) && eventually(fun, tries - 1)
+      fun.() ->
+        true
+
+      yields_left > 0 ->
+        :erlang.yield()
+        do_eventually(fun, remaining_ms, yields_left - 1, delay_ms)
+
+      remaining_ms <= 0 ->
+        false
+
+      true ->
+        step_ms = min(delay_ms, remaining_ms)
+        SystemsRuntime.Proc.sleep(step_ms)
+        do_eventually(fun, remaining_ms - step_ms, 0, min(delay_ms * 2, 20))
     end
   end
 

@@ -55,19 +55,20 @@ defmodule Comma.OauthIdp.KeyRotationConcurrencyTest do
   end
 
   defp concurrently(funs) do
-    funs
-    |> Enum.map(fn fun ->
-      SystemsRuntime.Task.async(fn ->
-        Ecto.Adapters.SQL.Sandbox.unboxed_run(Comma.Repo, fn ->
-          try do
-            {:ok, fun.()}
-          rescue
-            error -> {:error, error}
-          end
+    tasks =
+      Enum.map(funs, fn fun ->
+        SystemsRuntime.Task.async(fn ->
+          Ecto.Adapters.SQL.Sandbox.unboxed_run(Comma.Repo, fn ->
+            try do
+              {:ok, fun.()}
+            rescue
+              error -> {:error, error}
+            end
+          end)
         end)
       end)
-    end)
-    |> SystemsRuntime.Task.await_many(:infinity)
+
+    SystemsRuntime.Task.await_many(tasks, :infinity)
   end
 
   test "two concurrent pre-publish commands: exactly one wins" do

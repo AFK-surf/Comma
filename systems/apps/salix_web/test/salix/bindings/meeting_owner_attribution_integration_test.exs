@@ -186,18 +186,7 @@ defmodule Salix.Bindings.MeetingOwnerAttributionIntegrationTest do
       _pid -> SalixStore.S3.Fake.reset()
     end
 
-    start_supervised!(
-      {Bandit,
-       plug: Provider,
-       port: 0,
-       startup_log: false,
-       thousand_island_options: [
-         num_acceptors: 2,
-         supervisor_options: [name: __MODULE__.ProviderServer]
-       ]}
-    )
-
-    {:ok, {_address, port}} = ThousandIsland.listener_info(__MODULE__.ProviderServer)
+    port = SalixIM.TestSupport.BanditServer.start_plug!(Provider)
     base_url = "http://127.0.0.1:#{port}"
     SystemsRuntime.put_env(:salix_im, :slack_api_base_url, base_url)
 

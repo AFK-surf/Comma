@@ -7,7 +7,6 @@ import {
   useSyncExternalStore,
 } from "react";
 import type {
-  ChatDraftEntry,
   ChatConversationFile,
   ChatTaskRunChoice,
   ManualTaskStatus,
@@ -33,7 +32,6 @@ type PendingDraft = {
   groupId: string;
   conversationId: string;
   draft: string;
-  entry?: ChatDraftEntry;
 };
 
 export function useConversation(
@@ -104,11 +102,7 @@ export function useConversation(
       pending.groupId === groupId &&
       pending.conversationId === conversationId
     ) {
-      ignoreStaleSession(() =>
-        pending.entry
-          ? lease.channel.setDraft(pending.draft, pending.entry)
-          : lease.channel.setDraft(pending.draft)
-      );
+      ignoreStaleSession(() => lease.channel.setDraft(pending.draft));
     }
     setRetained({
       registry,
@@ -237,7 +231,7 @@ export function useConversation(
       answerQuestion: (answer: QuestionCardAnswer) =>
         channel?.answerQuestion?.(answer) ?? Promise.resolve(undefined),
       send: (text: string, options?: ChatSendOptions) => channel?.send(text, options),
-      setDraft: (draft: string, entry?: ChatDraftEntry) => {
+      setDraft: (draft: string) => {
         const targetChannel =
           channel ??
           (activeLeaseRef.current &&
@@ -248,9 +242,7 @@ export function useConversation(
             ? activeLeaseRef.current.channel
             : null);
         if (targetChannel) {
-          return ignoreStaleSession(() =>
-            entry ? targetChannel.setDraft(draft, entry) : targetChannel.setDraft(draft)
-          );
+          return ignoreStaleSession(() => targetChannel.setDraft(draft));
         }
         if (sessionStale || !workspaceId || !groupId || !conversationId) {
           return undefined;
@@ -261,7 +253,6 @@ export function useConversation(
           groupId,
           conversationId,
           draft,
-          ...(entry ? { entry } : {}),
         };
         pendingDraftListenersRef.current.forEach((listener) => listener());
         return undefined;

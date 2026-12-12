@@ -7,6 +7,8 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -19,14 +21,36 @@ const (
 	maxModelResponseBytes = 2 * 1024 * 1024
 	maxDiscoveredModels   = 1000
 	maxModelPages         = 5
+	maxModelTokens        = 10_000_000
 	// The provider selects the Codex catalog by client version; older versions
 	// omit newer models. Inference keeps the SDK executor's own User-Agent.
-	codexDiscoveryClientVersion = "0.174.0"
+	codexDiscoveryClientVersion = "0.177.1"
 )
 
+var codexDiscoveryVersionPattern = regexp.MustCompile(`^\d+\.\d+\.\d+$`)
+
+func discoveryClientVersion() string {
+	version := os.Getenv("COMMA_CODEX_DISCOVERY_CLIENT_VERSION")
+	if codexDiscoveryVersionPattern.MatchString(version) {
+		return version
+	}
+	return codexDiscoveryClientVersion
+}
+
+func modelTokenLimit(raw json.RawMessage) int {
+	var tokens int
+	if json.Unmarshal(raw, &tokens) != nil || tokens < 1 || tokens > maxModelTokens {
+		return 0
+	}
+	return tokens
+}
+
 type discoveredModel struct {
-	ID   string `json:"id"`
-	Name string `json:"name"`
+	ID            string `json:"id"`
+	Name          string `json:"name"`
+	ContextTokens int    `json:"context_tokens,omitempty"`
+	MaxTokens     int    `json:"max_tokens,omitempty"`
+	ReleaseDate   string `json:"release_date,omitempty"`
 	// Provider-declared capability. Missing metadata does not enable image input.
 	SupportsImages         bool     `json:"supports_images"`
 	ReasoningEfforts       []string `json:"reasoning_efforts,omitempty"`
@@ -67,8 +91,9 @@ func queryModelsWithRequester(ctx context.Context, a *auth.Auth, request modelRe
 	cursor := ""
 	cursors := map[string]bool{}
 	seen := map[string]bool{}
+	version := discoveryClientVersion()
 	for page := 0; page < maxModelPages; page++ {
-		endpoint := "https://chatgpt.com/backend-api/codex/models?client_version=" + codexDiscoveryClientVersion
+		endpoint := "https://chatgpt.com/backend-api/codex/models?client_version=" + version
 		if a.Provider == "claude" {
 			params := url.Values{"limit": {"1000"}}
 			if cursor != "" {
@@ -86,7 +111,7 @@ func queryModelsWithRequester(ctx context.Context, a *auth.Auth, request modelRe
 			req.Header.Set("anthropic-version", "2023-06-01")
 		} else {
 			req.Header.Set("Originator", "codex_cli_rs")
-			req.Header.Set("User-Agent", "codex_cli_rs/"+codexDiscoveryClientVersion)
+			req.Header.Set("User-Agent", "codex_cli_rs/"+version)
 			if id, ok := a.Metadata["account_id"].(string); ok {
 				req.Header.Set("Chatgpt-Account-Id", id)
 			}
@@ -110,20 +135,25 @@ func queryModelsWithRequester(ctx context.Context, a *auth.Auth, request modelRe
 		remaining -= int64(len(raw))
 		var payload struct {
 			Models []struct {
-				Slug                     string   `json:"slug"`
-				Name                     string   `json:"display_name"`
-				Visibility               string   `json:"visibility"`
-				Available                *bool    `json:"available"`
-				InputModalities          []string `json:"input_modalities"`
-				DefaultReasoningLevel    string   `json:"default_reasoning_level"`
+				ContextWindow            json.RawMessage `json:"context_window"`
+				MaxOutputTokens          json.RawMessage `json:"max_output_tokens"`
+				Slug                     string          `json:"slug"`
+				Name                     string          `json:"display_name"`
+				Visibility               string          `json:"visibility"`
+				Available                *bool           `json:"available"`
+				InputModalities          []string        `json:"input_modalities"`
+				DefaultReasoningLevel    string          `json:"default_reasoning_level"`
 				SupportedReasoningLevels []struct {
 					Effort string `json:"effort"`
 				} `json:"supported_reasoning_levels"`
 			} `json:"models"`
 			Data []struct {
-				ID           string `json:"id"`
-				Name         string `json:"display_name"`
-				Capabilities struct {
+				CreatedAt      string          `json:"created_at"`
+				MaxInputTokens json.RawMessage `json:"max_input_tokens"`
+				MaxTokens      json.RawMessage `json:"max_tokens"`
+				ID             string          `json:"id"`
+				Name           string          `json:"display_name"`
+				Capabilities   struct {
 					ImageInput struct {
 						Supported bool `json:"supported"`
 					} `json:"image_input"`
@@ -159,14 +189,30 @@ func queryModelsWithRequester(ctx context.Context, a *auth.Auth, request modelRe
 				if !slices.Contains(efforts, defaultEffort) {
 					defaultEffort = ""
 				}
-				models = append(models, discoveredModel{ID: m.Slug, Name: m.Name, SupportsImages: slices.Contains(m.InputModalities, "image"), ReasoningEfforts: efforts, DefaultReasoningEffort: defaultEffort})
+				models = append(models, discoveredModel{
+					ID: m.Slug, Name: m.Name,
+					ContextTokens:    modelTokenLimit(m.ContextWindow),
+					MaxTokens:        modelTokenLimit(m.MaxOutputTokens),
+					SupportsImages:   slices.Contains(m.InputModalities, "image"),
+					ReasoningEfforts: efforts, DefaultReasoningEffort: defaultEffort,
+				})
 			}
 		} else {
 			if payload.Data == nil {
 				return modelListing{}, unavailable
 			}
 			for _, m := range payload.Data {
-				models = append(models, discoveredModel{ID: m.ID, Name: m.Name, SupportsImages: m.Capabilities.ImageInput.Supported})
+				releaseDate := ""
+				if released, err := time.Parse(time.RFC3339, m.CreatedAt); err == nil {
+					releaseDate = released.UTC().Format("2006-01-02")
+				}
+				models = append(models, discoveredModel{
+					ID: m.ID, Name: m.Name,
+					ContextTokens:  modelTokenLimit(m.MaxInputTokens),
+					MaxTokens:      modelTokenLimit(m.MaxTokens),
+					ReleaseDate:    releaseDate,
+					SupportsImages: m.Capabilities.ImageInput.Supported,
+				})
 			}
 		}
 		for _, m := range models {

@@ -87,11 +87,8 @@ defmodule SalixWeb.Application do
        name: Salix.Control.RemoteMCPDeviceSignIn.Supervisor, strategy: :one_for_one},
       {SystemsRuntime.TaskSupervisor,
        name: Salix.TaskRoutingLearning.Supervisor, max_children: 16},
-      {SystemsRuntime.TaskSupervisor,
-       name: SalixWeb.CloudVM.ImageArchiveSupervisor, max_children: 4},
       {SystemsRuntime.TaskSupervisor, name: SalixWeb.SiteOgImage.Supervisor, max_children: 8},
       {SystemsRuntime.TaskSupervisor, name: Salix.Drive.Files.StreamSupervisor},
-      background(SalixWeb.CloudVM.ArchiveGC, :cloud_vm_archive_gc),
       # What this node recently made true in L4ES workspaces.
       background(SalixWeb.L4ESRecent, :l4es_recent),
       # Coding Tasks' sandboxes: a bounded check of the due ones on a timer.

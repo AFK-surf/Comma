@@ -18,7 +18,7 @@ import "signals"
 ///|
 /// A grant or confirm a running app waits on: its session and call, grant (once) or confirm (each), the capability,
 /// the op and its args, the app's name.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct MiniPrompt {
   pub key : String
   pub call : String

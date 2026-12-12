@@ -264,7 +264,7 @@ pub fn channel_subtitle(r : comma_app_state::ChannelRow, expired : Bool, form : 
 
 ///|
 /// The control at the end of a channel's head.
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum ChannelControl {
   Connect
   Cancel

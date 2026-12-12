@@ -2224,9 +2224,6 @@ defmodule BridgeForTeamsWeb.DashboardAPIController do
     end)
   end
 
-  def personal_links(conn, _params),
-    do: cli_login_reply(conn, DashboardPersonalLinks.list(conn.assigns.current_user))
-
   def describe_personal_link(conn, params),
     do:
       cli_login_reply(
@@ -2238,12 +2235,6 @@ defmodule BridgeForTeamsWeb.DashboardAPIController do
     do:
       org_action(conn, slug, 200, fn org, user, _role ->
         DashboardPersonalLinks.approve(org, user, params)
-      end)
-
-  def unlink_personal_link(conn, %{"org" => slug}),
-    do:
-      org_action(conn, slug, 200, fn org, user, _role ->
-        DashboardPersonalLinks.unlink(org, user)
       end)
 
   # ---- BFT CLI device login (outside any organization) ----

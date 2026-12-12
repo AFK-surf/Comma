@@ -1131,7 +1131,11 @@ defmodule SalixAnalytics.SlackSemanticIndexTest do
     })
 
     start_queue!()
-    assert_receive {:attachment_waiting, file_worker}
+
+    file_worker =
+      SystemsRuntime.Proc.receive do
+        {:attachment_waiting, file_worker} -> file_worker
+      end
 
     try do
       live_message!(timestamp + 1, "new text during long attachment")
@@ -1160,7 +1164,10 @@ defmodule SalixAnalytics.SlackSemanticIndexTest do
     end
 
     start_queue!()
-    assert_receive :gpu_started
+
+    SystemsRuntime.Proc.receive do
+      :gpu_started -> :ok
+    end
 
     for number <- 1..4 do
       started = SystemsClock.monotonic_time(:millisecond)
@@ -1223,7 +1230,10 @@ defmodule SalixAnalytics.SlackSemanticIndexTest do
     end)
 
     start_queue!(initialization: :pending)
-    assert_receive :gpu_started
+
+    SystemsRuntime.Proc.receive do
+      :gpu_started -> :ok
+    end
 
     # Initialization may enqueue the same source beside its live dispatch.
     # Exercise that overlap, then follow the accepted live job by identity.
@@ -1288,7 +1298,11 @@ defmodule SalixAnalytics.SlackSemanticIndexTest do
     start_queue!()
     ts = SystemsClock.system_time(:microsecond) - 1_000_000
     live_message!(ts, "healthy long-running work")
-    assert_receive {:held_encode, encoder}
+
+    encoder =
+      SystemsRuntime.Proc.receive do
+        {:held_encode, encoder} -> encoder
+      end
 
     try do
       # Advance the persisted attempt age, not wall time. Exercise the actual
@@ -1336,7 +1350,11 @@ defmodule SalixAnalytics.SlackSemanticIndexTest do
     start_queue!(plugins: [{Oban.Plugins.Lifeline, rescue_after: 100, interval: 100}])
     ts = SystemsClock.system_time(:microsecond) - 1_000_000
     live_message!(ts, "old observation")
-    assert_receive {:held_encode, encoder}
+
+    encoder =
+      SystemsRuntime.Proc.receive do
+        {:held_encode, encoder} -> encoder
+      end
 
     try do
       eventually(
@@ -1385,12 +1403,24 @@ defmodule SalixAnalytics.SlackSemanticIndexTest do
     })
 
     start_queue!()
-    assert_receive {:file_path, path}
-    assert_receive :media_started
+
+    path =
+      SystemsRuntime.Proc.receive do
+        {:file_path, path} -> path
+      end
+
+    SystemsRuntime.Proc.receive do
+      :media_started -> :ok
+    end
+
     assert File.exists?(path)
     started = SystemsClock.monotonic_time(:millisecond)
     live_message!(ts + 1, "preempt historical attachment")
-    assert_receive {:held_live_encode, encoder}
+
+    encoder =
+      SystemsRuntime.Proc.receive do
+        {:held_live_encode, encoder} -> encoder
+      end
 
     try do
       eventually(fn -> refute File.exists?(path) end, 300)
@@ -1579,7 +1609,10 @@ defmodule SalixAnalytics.SlackSemanticIndexTest do
         )
       end)
 
-    assert_receive {:held_channel_check, request}
+    request =
+      SystemsRuntime.Proc.receive do
+        {:held_channel_check, request} -> request
+      end
 
     try do
       assert {:ok, %{"messages" => [hit]}} = tool()

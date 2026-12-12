@@ -5,7 +5,22 @@ import { selectorShape } from "./catalog-shape.mjs";
 import { ensureCompiled, hostCache, viteIsServer } from "./compiled-catalogs.mjs";
 
 const require = createRequire(import.meta.url);
-const locales = ["en", "zh-CN"];
+const sharedLocales = JSON.parse(
+  await readFile(new URL("../../../shared/i18n/locales.json", import.meta.url), "utf8")
+);
+const inlangSettings = JSON.parse(
+  await readFile(new URL("../project.inlang/settings.json", import.meta.url), "utf8")
+);
+if (
+  sharedLocales.baseLocale !== inlangSettings.baseLocale ||
+  JSON.stringify(sharedLocales.locales) !== JSON.stringify(inlangSettings.locales)
+) {
+  throw new Error(
+    `clients/shared/i18n/locales.json (${JSON.stringify(sharedLocales)}) differs from ` +
+      `clients/packages/i18n/project.inlang/settings.json (baseLocale=${JSON.stringify(inlangSettings.baseLocale)}, locales=${JSON.stringify(inlangSettings.locales)}).`
+  );
+}
+const locales = sharedLocales.locales;
 const pluginUrls = [
   pathToFileURL(require.resolve("@inlang/plugin-message-format")),
   pathToFileURL(require.resolve("@inlang/plugin-m-function-matcher")),
@@ -14,7 +29,10 @@ await Promise.all(pluginUrls.map((url) => access(url)));
 const catalogs = await Promise.all(
   locales.map(async (locale) =>
     JSON.parse(
-      await readFile(new URL(`../messages/${locale}.json`, import.meta.url), "utf8")
+      await readFile(
+        new URL(`../../../shared/i18n/messages/${locale}.json`, import.meta.url),
+        "utf8"
+      )
     )
   )
 );

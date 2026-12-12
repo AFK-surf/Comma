@@ -1,0 +1,97 @@
+import "comma_protocol"
+import "json"
+
+pub fn Core::desktop_flags_ready(self : Core) -> Bool {
+  self.phase_is("signed_in") && self.workspaces_answered()
+}
+
+pub fn Core::proactivity_enabled(self : Core) -> Bool {
+  self.desktop_flags_ready() && self.proactivity_enabled
+}
+
+pub fn Core::desktop_flag_saving(self : Core, key : String) -> Bool {
+  for change in self.desktop_writes {
+    if change.0 == key { return true }
+  }
+  false
+}
+
+pub fn Core::desktop_flag_failed(self : Core, key : String) -> Bool {
+  self.desktop_failures.contains(key)
+}
+
+fn Core::reset_desktop_flags(self : Core) -> Unit {
+  match self.desktop_request { Some(id) => self.cancel_request(id); None => () }
+  self.desktop_request = None
+  self.desktop_writes.clear()
+  self.desktop_failures.clear()
+  self.proactivity_enabled = false
+  self.point_to_ask_enabled = false
+  self.bump_extra()
+}
+
+// Both answers replace both flags. Keep at most one change per switch, including the one in flight.
+fn Core::set_desktop_flag(self : Core, key : String, on : Bool) -> Unit {
+  if !self.desktop_flags_ready() || self.is_guest() || self.desktop_flag_saving(key) { return }
+  if key != "proactivity_enabled" && key != "point_to_ask_enabled" { return }
+  for i in 0..<self.desktop_failures.length() {
+    if self.desktop_failures[i] == key {
+      let _ = self.desktop_failures.remove(i)
+      break
+    }
+  }
+  self.desktop_writes.push((key, on))
+  self.bump_extra()
+  if self.desktop_writes.length() == 1 { self.send_desktop_flag() }
+}
+
+fn Core::send_desktop_flag(self : Core) -> Unit {
+  let (key, on) = self.desktop_writes[0]
+  let body = comma_protocol::jobj([(key, json::Json::Bool(on))])
+  match self.api_request("PUT", "/v1/comma/me/desktop-flags", Some(body), Pending::DesktopFlag(self.lease_gen())) {
+    Some(id) => self.desktop_request = Some(id)
+    None => self.finish_desktop_flag(json::Json::Null)
+  }
+}
+
+fn Core::desktop_flag_answer(self : Core, id : Int, v : json::Json) -> Unit {
+  // A refusal can close the lease before this callback runs.
+  if self.desktop_request != Some(id) { return }
+  self.desktop_request = None
+  self.finish_desktop_flag(v)
+}
+
+fn Core::finish_desktop_flag(self : Core, v : json::Json) -> Unit {
+  let (key, _) = self.desktop_writes.remove(0)
+  if v.get_bool("ok") == Some(true) && v.get_bool("proactivity_enabled").is_some() && v.get_bool("point_to_ask_enabled").is_some() {
+    // Take the next request number now, after every list read begun before this answer.
+    self.apply_desktop_flags(self.fresh_id(), v)
+    self.ver_account = self.ver_account + 1
+  } else {
+    if !self.desktop_failures.contains(key) { self.desktop_failures.push(key) }
+    self.bump_extra()
+  }
+  if self.desktop_writes.length() > 0 { self.send_desktop_flag() }
+}
+
+fn Core::apply_desktop_flags(self : Core, request : Int, v : json::Json) -> Unit {
+  if request < self.desktop_flags_request { return }
+  self.desktop_flags_request = request
+  self.proactivity_enabled = v.get_bool("proactivity_enabled").unwrap_or(false)
+  self.point_to_ask_enabled = v.get_bool("point_to_ask_enabled").unwrap_or(false)
+  self.bump_extra()
+}
+
+// The account cache restores workspace names and metadata, never desktop grants.
+fn cacheable_workspaces(v : json::Json) -> json::Json {
+  let pairs : Array[(String, json::Json)] = []
+  match v {
+    json::Json::Object(o) => {
+      for kv in o.entries() {
+        if kv.0 != "proactivity_enabled" && kv.0 != "point_to_ask_enabled" { pairs.push(kv) }
+      }
+    }
+    _ => return v
+  }
+  comma_protocol::jobj(pairs)
+}

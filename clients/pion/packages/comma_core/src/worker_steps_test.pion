@@ -373,3 +373,70 @@ test "worker steps: the open Task's participant feed snapshot lists who takes pa
   debug_assert(h.stream_push(feed, "event: task_participant_statuses\ndata: {\"type\":\"task_participant_statuses\",\"group_id\":\"g1\",\"conversation_id\":\"t1\",\"bound_worker\":null,\"participants\":[]}\n\n"), "an empty snapshot")
   debug_assert(h.core.task_participants("t1").length() == 0, "none listed now")
 }
+
+test "worker steps: active_worker_tasks derives from live subscribers, clears when the last subscriber drops, and ignores unfollowed group events" {
+  let h = ws_host()
+  h.core.ensure_tasks_stream("g1")
+  // Dual subscription: Notch FollowWorkers + foreground WatchActiveTaskWorker on t1.
+  h.cmd(CoreCmd::FollowWorkers([ws_ask("t1")].to_imm()))
+  h.cmd(CoreCmd::WatchActiveTaskWorker("t1"))
+  ws_bind(h, "t1", "w1")
+  debug_assert(h.core.active_worker_tasks() == ["t1"], "t1 active while subscribed")
+  // Drop FollowWorkers while foreground still holds t1 -> t1 remains active.
+  h.cmd(CoreCmd::FollowWorkers([].to_imm()))
+  debug_assert(h.core.active_worker_tasks() == ["t1"], "t1 stays active while foreground holds it")
+  // Switch foreground to t2 -> t1 immediately drops from active_worker_tasks.
+  h.cmd(CoreCmd::WatchActiveTaskWorker("t2"))
+  debug_assert(h.core.active_worker_tasks().is_empty(), "switching foreground drops stale t1 active state")
+  ws_bind(h, "t2", "w2")
+  debug_assert(h.core.active_worker_tasks() == ["t2"], "t2 active on foreground feed")
+  // Leave foreground completely -> stream closes and active_worker_tasks clears immediately.
+  h.cmd(CoreCmd::WatchActiveTaskWorker(""))
+  debug_assert(!h.stream_open(ws_feed_path("t2")), "foreground feed closed")
+  debug_assert(h.core.active_worker_tasks().is_empty(), "dropping last foreground subscriber clears active_worker_tasks")
+  // Group SSE task_participant_statuses for an unfollowed task must NOT insert into active_worker_tasks.
+  match json::parse("{\"type\":\"task_participant_statuses\",\"group_id\":\"g1\",\"conversation_id\":\"t-unfollowed\",\"bound_worker\":{\"participant_id\":\"w9\",\"name\":\"Kai\"},\"participants\":[{\"conversation_id\":\"t-unfollowed\",\"participant_id\":\"w9\",\"name\":\"Kai\",\"actor_role\":\"worker\",\"state\":\"active\",\"status\":\"\",\"updated_at\":1}]}") {
+    Ok(v) => h.core.took_participant_statuses(v)
+    Err(_) => debug_assert(false, "valid json")
+  }
+  debug_assert(h.core.active_worker_tasks().is_empty(), "unfollowed group event does not leak into active_worker_tasks")
+}
+
+test "worker steps: web lease close stops both active_feed and normal feeds and recovery reopens both" {
+  let h = ws_web_host()
+  h.core.ensure_tasks_stream("g1")
+  h.cmd(CoreCmd::WatchActiveTaskWorker("t2"))
+  ws_bind(h, "t2", "w2")
+  h.cmd(CoreCmd::FollowWorkers([ws_ask("t1")].to_imm()))
+  debug_assert(h.core.active_worker_tasks() == ["t2"], "foreground t2 active before lease close")
+  debug_assert(h.stream_accept(ws_feed_path("t1"), 409, "{\"error\":{\"code\":\"session_changed\"}}"), "409 closes web lease")
+  debug_assert(h.core.lease().is_none(), "lease closed")
+  debug_assert(!h.stream_open(ws_feed_path("t1")), "normal feed closed on lease close")
+  debug_assert(!h.stream_open(ws_feed_path("t2")), "foreground active_feed closed on lease close")
+  // Snapshot is retained over brief disconnect while subscriber still holds t2.
+  debug_assert(h.core.active_worker_tasks() == ["t2"], "snapshot retained across brief reconnect")
+  debug_assert(h.respond("GET", "/v1/comma/auth/session", 200, "{\"expires_at\":2000000000,\"session_id\":\"s2\",\"user\":{\"id\":\"u1\",\"email\":\"lin@example.com\"}}"), "new lease")
+  debug_assert(h.stream_open(ws_feed_path("t1")), "normal feed reopened under new lease")
+  debug_assert(h.stream_open(ws_feed_path("t2")), "foreground active_feed reopened under new lease")
+}
+
+test "worker steps: FollowFocus shares open Notch feeds, never opens Worker histories, and leaves worker_asks intact" {
+  let h = ws_host()
+  h.cmd(CoreCmd::FollowWorkers([ws_ask("t1"), ws_ask("t2")].to_imm()))
+  h.cmd(CoreCmd::FollowFocus([("t2", "g1"), ("t3", "g1")].to_imm()))
+  debug_assert(h.core.worker_asks().length() == 2 && h.core.worker_asks()[0].task == "t1" && h.core.worker_asks()[1].task == "t2", "FollowFocus does not alter Notch worker_asks")
+  // Only one participant feed opened for overlapping t2, plus t1 and t3.
+  let mut t2_opens = 0
+  for id in h.streams.keys() {
+    if h.streams.get(id) == Some(ws_feed_path("t2")) { t2_opens = t2_opens + 1 }
+  }
+  debug_assert(t2_opens == 1, "overlapping t2 shares a single participant feed")
+  debug_assert(h.stream_open(ws_feed_path("t1")) && h.stream_open(ws_feed_path("t2")) && h.stream_open(ws_feed_path("t3")), "all three participant feeds open")
+  ws_bind(h, "t3", "w3")
+  debug_assert(h.core.active_worker_tasks() == ["t3"], "t3 active via FollowFocus")
+  debug_assert(!h.has_request("GET", "/v1/comma/groups/g1/conversations/t3/participants/w3/history?limit=50") && !h.stream_open("/v1/comma/groups/g1/conversations/t3/participants/w3/history/events"), "FollowFocus never opens Worker history")
+  // Leaving FollowFocus closes t3, keeps shared t2 for Notch, and clears t3 active status.
+  h.cmd(CoreCmd::FollowFocus([].to_imm()))
+  debug_assert(!h.stream_open(ws_feed_path("t3")) && h.stream_open(ws_feed_path("t2")), "t3 closed while shared t2 stays open for Notch")
+  debug_assert(h.core.active_worker_tasks().is_empty(), "t3 active cleared when FollowFocus clears")
+}

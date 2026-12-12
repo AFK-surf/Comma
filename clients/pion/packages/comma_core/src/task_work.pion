@@ -91,7 +91,7 @@ enum WorkReq {
 /// `leave`, `store_file`), its Task, what of it (a slug, a file's key), whether it was done, the server's code and
 /// status where not (0 none), and what the answer says of it (`url`, `number`, `path`, `name`, `branch`, `message`,
 /// `scope`, `limit_files`, `limit_bytes`).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct WorkDone {
   pub serial : Int
   pub op : String
@@ -108,7 +108,7 @@ pub struct WorkDone {
 /// read of them failed, one under way; the changes of the scope last read beside it, the scope whose read failed ("-"
 /// none) and the one gone from the branch ("" none); its pull request (`pull_known` once any read answered), and
 /// whether a request about it is on its way.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct CodingWork {
   pub changes : Option[comma_protocol::CodingChanges]
   pub failed : Bool
@@ -130,7 +130,7 @@ pub let coding_work_none : CodingWork = CodingWork::{ changes: None, failed: fal
 /// A Task together's folder: whether it was read, the last read failed, its files with the snapshots taken out, the
 /// snapshots, the sandbox changes to them (with their deleted list, "" none), whether they can be imported here (a Team
 /// Workspace's), whether the account hosts the Task, and the slugs being refreshed or removed.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct TaskFolder {
   pub read : Bool
   pub failed : Bool
@@ -146,7 +146,7 @@ pub struct TaskFolder {
 ///|
 /// A sandbox's change to a snapshot as the server diffs it, for its review: the Task, the snapshot and the change it is
 /// of, being read, read, or refused (the server's code, status and words).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct ChangePreview {
   pub task : String
   pub slug : String
@@ -160,7 +160,7 @@ pub struct ChangePreview {
 
 ///|
 /// A link's preview: being read, read, or none (it previews as nothing a tab shows, or could not be read).
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum LinkTabState {
   LinkReading
   LinkReady(comma_protocol::LinkTabPreview)

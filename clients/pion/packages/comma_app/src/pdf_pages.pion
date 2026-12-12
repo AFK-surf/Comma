@@ -36,7 +36,7 @@ pub fn PdfDoc::of_pdf(pdf : ui::Pdf) -> PdfDoc {
 ///|
 /// What a person asked about one area of a page (pdfRegionEdit.ts PdfRegionEdit): the request, the page (from 1) of
 /// how many, the page's size and the area on it in points from its top-left corner as it shows.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct PdfAsk {
   prompt : String
   page : Int
@@ -47,7 +47,7 @@ pub struct PdfAsk {
 
 ///|
 /// The reader's zoom: the page as wide as the view (less its gutters), or a step of its printed size.
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum PdfZoom {
   ZoomFit
   ZoomStep(Double)
@@ -192,7 +192,7 @@ pub struct PdfReader {
 }
 
 // (an area being chosen: its page (from 0) and its two corners in points)
-#derive(Eq, Debug)
+#derive(Eq)
 struct PdfPick {
   page : Int
   from : (Double, Double)

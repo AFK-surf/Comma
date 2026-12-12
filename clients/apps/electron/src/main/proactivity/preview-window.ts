@@ -1,13 +1,7 @@
-// The memory-only preview window of a silent PRD (D6, REQ-R-03): its own in-memory Electron session (a partition
-// without `persist:`, so no cookie, cache, storage or service worker reaches the disk), a sandboxed renderer without
-// Node, and a network that reaches only the app's own renderer origin. A remote image or link in the Markdown
-// (`![](https://attacker.example/pixel.png)`) is refused before any request leaves; downloads, new windows, navigation
-// away, webviews and every permission are refused. A source link opens in the default browser only through
-// `proactivity.openExternalSource`, on the person's click.
+// Keep the preview session ephemeral and isolate untrusted demo content from native capabilities.
 import { htmlPreviewRuntimeUrl } from "@comma/chat-contract/html-preview-runtime";
 import type { BrowserWindow, Session, WebContents, WebPreferences } from "electron";
 
-/** The in-memory partition of one preview window (never `persist:`). */
 export function previewPartition(seq: number): string {
   return `proactive-preview-${seq}`;
 }
@@ -37,10 +31,6 @@ export function previewWebPreferences({
   };
 }
 
-/**
- * Whether the preview window may make this request: only the app's own renderer (its origins, and the inline
- * `data:`/`blob:` it makes itself). Every `http(s)`, `ws(s)` or other URL elsewhere is refused.
- */
 export function isPreviewRequestAllowed(
   raw: string,
   allowedOrigins: readonly string[]
@@ -59,7 +49,6 @@ export function isPreviewRequestAllowed(
   return origin !== "null" && allowedOrigins.includes(origin);
 }
 
-/** The part of an Electron session the preview hardens (a test gives a stand-in). */
 export type PreviewSession = Pick<
   Session,
   "setPermissionRequestHandler" | "setPermissionCheckHandler" | "on"
@@ -98,7 +87,6 @@ export function hardenPreviewSession(
   session.on("will-download", (event) => event.preventDefault());
 }
 
-/** The part of a preview's WebContents it hardens. */
 export type PreviewContents = Pick<WebContents, "setWindowOpenHandler" | "on">;
 
 export function hardenPreviewContents(contents: PreviewContents, loadUrl: string) {
@@ -113,28 +101,18 @@ export function hardenPreviewContents(contents: PreviewContents, loadUrl: string
 
 export interface PreviewWindowDeps {
   preloadPath: string;
-  /** The renderer route of the preview (the app's own origin). */
   loadUrl: string;
-  /** The app renderer's origins, the only ones the window may reach. */
   allowedOrigins: readonly string[];
-  /** Makes the window (`new BrowserWindow`) with these web preferences. */
   createWindow: (webPreferences: WebPreferences) => BrowserWindow;
-  /** The session of a partition (`session.fromPartition`). */
   sessionOf: (partition: string) => PreviewSession & {
     clearStorageData(): Promise<void>;
     clearCache(): Promise<void>;
   };
-  /**
-   * Gives the window its place among Main's windows (registry, role, permissions, window security) and loads it;
-   * absent, it is loaded as it is.
-   */
   load?: (window: BrowserWindow) => Promise<void>;
-  /** The person closed it: the preview closes without Apply. */
   onClosed: () => void;
   onRefused?: (url: string) => void;
 }
 
-/** One preview window at a time; each opens in a fresh in-memory partition, cleared when it closes. */
 export class ProactivePreviewWindow {
   readonly #deps: PreviewWindowDeps;
   #window: BrowserWindow | undefined;
@@ -176,7 +154,6 @@ export class ProactivePreviewWindow {
     else await window.loadURL(this.#deps.loadUrl);
   }
 
-  /** Closes it from Main (applied, saved and burned, or another epoch): not a close without Apply. */
   close() {
     const window = this.#window;
     this.#window = undefined;

@@ -35,10 +35,11 @@ let TRAY_CAPSULE_HEIGHT : Double = comma_tokens::space_xl
 
 ///|
 /// Actions emitted when the user activates an item or dismisses the custom tray menu.
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum TrayMenuAction {
   OpenComma
   QuickChat
+  PointAsk
   OpenTask(String)
   MoreTasks
   RefreshUsage
@@ -51,9 +52,10 @@ pub enum TrayMenuAction {
 
 ///|
 /// Desktop host inputs the pure tray menu reads alongside `AppModel`.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct TrayMenuExtras {
   pub open_keys : String
+  pub point_to_ask_enabled : Bool
   pub quick_chat_enabled : Bool
   pub quick_chat_hint : String
   pub usage_refreshing : Bool
@@ -65,6 +67,7 @@ pub struct TrayMenuExtras {
 /// Default host extras (no desktop-only extras attached).
 pub let tray_menu_extras_default : TrayMenuExtras = TrayMenuExtras::{
   open_keys: "",
+  point_to_ask_enabled: false,
   quick_chat_enabled: false,
   quick_chat_hint: "",
   usage_refreshing: false,
@@ -74,7 +77,7 @@ pub let tray_menu_extras_default : TrayMenuExtras = TrayMenuExtras::{
 
 ///|
 /// One rendered row inside the tray menu snapshot.
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum TrayRowKind {
   // Thin horizontal separator between sections (never doubled or dangling)
   Separator
@@ -89,7 +92,7 @@ pub enum TrayRowKind {
 ///|
 /// Pure snapshot of every visible row in the custom tray menu, paired with stable Electron-parity row IDs
 /// (`status-tray.ts:595-617`) used for in-place open-menu updates without shifting row heights or order.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct TrayMenuSnapshot {
   pub rows : Array[TrayRowKind]
   pub row_ids : Array[String]
@@ -533,6 +536,10 @@ pub fn tray_menu_snapshot(m : comma_app_state::AppModel, extras : TrayMenuExtras
   if signed_in && extras.quick_chat_enabled {
     push_row(rows, row_ids, "action:quick-chat", TrayRowKind::ActionRow(msg("electron_tray_quick_chat"), extras.quick_chat_hint, TrayMenuAction::QuickChat, false, false, false, false, "", false))
   }
+  if mac && signed_in && extras.point_to_ask_enabled {
+    push_row(rows, row_ids, "action:point-ask", TrayRowKind::ActionRow(en_zh("Point to Ask", "点选问答"), "", TrayMenuAction::PointAsk, false, false, false, false, "", false))
+  }
+
 
   // 3. In progress Tasks (signed in & non-empty)
   if signed_in {

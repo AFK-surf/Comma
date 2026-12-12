@@ -28,11 +28,12 @@ const mobileCoreSources = [
   "clients/packages/recommendation-contract/",
   "clients/packages/mesh/",
   "clients/packages/i18n/",
+  "clients/shared/i18n/",
 ];
 // The messages change only the text in that bundle. Unit Test starts the bundle in
 // Hermes (packages/core/scripts/mobile-check.ts), so a pull request that changes only
 // messages does not build the phone apps. On main they still build and publish.
-const mobileMessages = "clients/packages/i18n/messages/";
+const mobileMessages = "clients/shared/i18n/messages/";
 
 function mobileCoreChanged(path, { pullRequest }) {
   return (
@@ -140,20 +141,6 @@ export function synchCiChanged(paths) {
   );
 }
 
-// The Raycast extension is its own npm project. Its build type-checks the command files, which import
-// @raycast/api and are in no project of the clients' type check (scripts/check-typecheck-coverage.ts).
-const raycastRoot = "clients/apps/raycast/";
-
-export function raycastCiChanged(paths) {
-  return paths.some(
-    (path) =>
-      path === ".github/workflows/client-checks.yml" ||
-      path === "clients/scripts/client-ci.mjs" ||
-      path === "clients/scripts/client-ci-lib.mjs" ||
-      (path.startsWith(raycastRoot) && !path.endsWith(".md"))
-  );
-}
-
 export function appleCiChanged(paths, { pullRequest = false } = {}) {
   return paths.some(
     (path) =>
@@ -224,7 +211,7 @@ export function clientBuildChanged(paths) {
 // released model catalog (website/models-catalog.ts).
 const websiteClientInputs = [
   "clients/packages/analytics/",
-  "clients/packages/i18n/messages/",
+  "clients/shared/i18n/messages/",
   "clients/packages/ui/src/styles/theme.css",
   "clients/tsconfig.base.json",
   "clients/tsconfig.node.json",
@@ -243,20 +230,6 @@ export function websiteChanged(paths) {
       path === "clients/scripts/client-ci.mjs" ||
       path === "clients/scripts/client-ci-lib.mjs" ||
       (exactClientFiles.has(path) && !path.startsWith("systems/"))
-  );
-}
-
-// The Storybook jobs build and test the stories of packages/ui and packages/app,
-// which import packages only; the one app they read is the web app's sources,
-// which packages/app/src/styles.css scans for Tailwind classes.
-export function storybookChanged(paths) {
-  return paths.some(
-    (path) =>
-      isClientCiPath(path) &&
-      !isComputerUseCiPath(path) &&
-      !path.endsWith(".md") &&
-      (!path.startsWith("clients/apps/") || path.startsWith("clients/apps/web/src/")) &&
-      !path.startsWith("clients/packages/apple-core/")
   );
 }
 
@@ -296,9 +269,6 @@ export function clientCiOutputs(
     outputs.computer_use = all || full || computerUseCiChanged(files);
     outputs.electron = all || full || electronCiChanged(files);
     outputs.synch = all || full || synchCiChanged(files);
-    // The extension builds apart from the clients: only its own inputs run its job, on main too.
-    outputs.raycast = all || raycastCiChanged(files);
-    outputs.storybook = all || full || storybookChanged(files);
     outputs.workflows = all || workflowCiChanged(files);
   }
   outputs.website = all || websiteChanged(files);
@@ -326,8 +296,6 @@ const gateOutputs = {
   "e2e-test": "electron",
   "e2e-electron-shell": "electron",
   "synch-binary-smoke": "synch",
-  "raycast-extension": "raycast",
-  storybook: "storybook",
   "website-smoke": "website",
   "build-website": "website",
   "build-electron": "electron",

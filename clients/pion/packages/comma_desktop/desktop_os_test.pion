@@ -2775,3 +2775,14 @@ test "P1-148 R5: missing helper after probe and nonexistent/early-exit helper fa
   w2.close()
   t.dispose()
 }
+
+test "Windows sound playback uses native WinMM PlaySoundW instead of spawning PowerShell" {
+  let win_cmd = play_command(DesktopOs::Windows, "C:\\Users\\test\\notification.wav")
+  debug_assert(win_cmd.length() == 0, "Windows play_command must not spawn powershell.exe")
+  let mac_cmd = play_command(DesktopOs::MacOS, "/tmp/notification.wav")
+  debug_assert(mac_cmd.length() == 3 && mac_cmd[0] == "/bin/sh" && mac_cmd[2].contains("afplay"), "macOS play_command uses afplay")
+  let linux_cmd = play_command(DesktopOs::Linux, "/tmp/notification.wav")
+  debug_assert(linux_cmd.length() == 3 && linux_cmd[0] == "/bin/sh" && linux_cmd[2].contains("paplay"), "Linux play_command uses paplay")
+  debug_assert(comma_audio_play_wav("".as_cstr()) == 0, "empty path returns 0 safely")
+  debug_assert(comma_audio_play_wav("C:\\nonexistent\\comma_missing_sound.wav".as_cstr()) == 0, "missing WAV returns 0 without default beep or crash")
+}

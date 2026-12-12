@@ -6,6 +6,8 @@ import log from "electron-log/main";
 import { messages } from "@comma/i18n";
 import {
   QUICK_CHAT_TEXT_MAX_BYTES,
+  selectNotchProgress,
+  workspaceLabel,
   type ProductInboxListResult,
   type QuickChatMessage,
   type WorkspacesValue,
@@ -1198,20 +1200,29 @@ export class QuickChatService {
         changed = true;
         continue;
       }
+      const subtitle = selectNotchProgress({
+        latestAgentText: task.latestAgentText,
+        title: task.title,
+      });
+      const progressText = subtitle || undefined;
       if (
         row.taskId === task.id &&
         row.item.title === task.title &&
-        row.item.status === "in_progress"
+        row.item.status === "in_progress" &&
+        row.item.subtitle === subtitle &&
+        row.item.progressText === progressText
       )
         continue;
       row.taskId = task.id;
+      const { progressText: _prev, ...itemRest } = row.item;
       row.item = {
-        ...row.item,
+        ...itemRest,
+        ...(progressText ? { progressText } : {}),
         conversationId: task.conversationId,
         groupId: task.groupId,
         workspaceId: task.workspaceId,
         status: "in_progress",
-        subtitle: this.#subtitle(row),
+        subtitle,
         title: task.title,
         updatedAt: Math.max(row.item.updatedAt, task.updatedAt),
       };
@@ -1225,13 +1236,32 @@ export class QuickChatService {
     const locale = readMainLocale(this.#locale);
     this.#notch.setMainTasks(
       [...this.#tasks.values()].map((task) => {
-        // With several workspaces, each row says which one it went to.
-        const label = mainWorkspaceLabel(
-          this.#workspaces,
+        const wsId =
           task.workspace ??
-            (task.failed?.reason === "lost" ? this.#workspaces?.lost?.id : undefined),
-          locale
-        );
+          (task.failed?.reason === "lost" ? this.#workspaces?.lost?.id : undefined);
+        if (task.taskId && !task.provisional && !task.failed) {
+          const wsCount =
+            this.#workspaces?.status === "ready"
+              ? this.#workspaces.workspaces.length + (this.#workspaces.lost ? 1 : 0)
+              : 0;
+          const ws = wsCount >= 2 ? workspaceIn(this.#workspaces, wsId) : undefined;
+          const name = ws ? workspaceLabel(ws, "").trim() : "";
+          if (!name) return { ...task.item, standsFor: task.taskId };
+          if (!task.item.subtitle) {
+            return { ...task.item, standsFor: task.taskId, subtitle: name };
+          }
+          if (task.item.subtitle === name) {
+            const { progressText: _prev, ...itemRest } = task.item;
+            return { ...itemRest, standsFor: task.taskId, subtitle: name };
+          }
+          return {
+            ...task.item,
+            standsFor: task.taskId,
+            subtitle: labeled(name, task.item.subtitle, locale),
+          };
+        }
+        // With several workspaces, each row says which one it went to.
+        const label = mainWorkspaceLabel(this.#workspaces, wsId, locale);
         const item = label
           ? { ...task.item, subtitle: labeled(label, task.item.subtitle, locale) }
           : task.item;
@@ -1286,7 +1316,7 @@ export class QuickChatService {
         return messages.quick_chat_task_workspace_lost({}, locale);
       case undefined:
         if (task.provisional) return this.#sendingLabel();
-        if (task.taskId) return messages.tasks_in_progress({}, locale);
+        if (task.taskId) return task.item.subtitle;
         return task.messageId ? messages.quick_chat_sent({}, locale) : "";
     }
   }

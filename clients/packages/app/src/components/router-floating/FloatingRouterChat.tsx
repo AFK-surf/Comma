@@ -1,4 +1,3 @@
-import type { ChatDraftEntry } from "@comma/chat-contract";
 import type { CommaSkill } from "@comma/core/api-schemas";
 import {
   idleConversationChannelState,
@@ -157,9 +156,8 @@ function FloatingRouterResolutionFeedback({
 export interface FloatingRouterChatHostProps {
   /** Workspace forced by the current Home URL search param, if any. */
   workspaceId?: string | undefined;
-  /** Hand-over draft from a URL or Raycast link. */
+  /** Hand-over draft from a link. */
   requestedDraft?: string | undefined;
-  requestedDraftEntry?: ChatDraftEntry | undefined;
   onRequestedDraftTaken?: (() => void) | undefined;
 }
 
@@ -173,7 +171,6 @@ const FloatingRouterChatSession = memo(function FloatingRouterChatSession({
   isOpen,
   onRequestedDraftTaken,
   requestedDraft,
-  requestedDraftEntry,
   routeWorkspaceId,
   settingsOpen,
 }: {
@@ -181,7 +178,6 @@ const FloatingRouterChatSession = memo(function FloatingRouterChatSession({
   isOpen: boolean;
   onRequestedDraftTaken?: (() => void) | undefined;
   requestedDraft?: string | undefined;
-  requestedDraftEntry?: ChatDraftEntry | undefined;
   routeWorkspaceId?: string | undefined;
   settingsOpen: boolean;
 }) {
@@ -211,7 +207,6 @@ const FloatingRouterChatSession = memo(function FloatingRouterChatSession({
       : undefined;
 
   const [pendingDraft, setPendingDraft] = useState("");
-  const [pendingDraftEntry, setPendingDraftEntry] = useState<ChatDraftEntry>();
   const [pendingError, setPendingError] = useState<string | undefined>();
   const [pendingSend, setPendingSend] = useState(false);
   const workspaceBusy = chat.state.status === "provisioning" || workspaceUndetermined;
@@ -238,8 +233,6 @@ const FloatingRouterChatSession = memo(function FloatingRouterChatSession({
     setPendingSend(true);
     setPendingError(undefined);
     setPendingDraft("");
-    const draftEntry = pendingDraftEntry;
-    setPendingDraftEntry(undefined);
     const attempt = registry.beginAttempt();
     let sendAccepted = false;
     let observableSend = false;
@@ -278,7 +271,6 @@ const FloatingRouterChatSession = memo(function FloatingRouterChatSession({
         );
         try {
           boundary = "dispatch";
-          if (draftEntry) await lease.channel.setDraft(text, draftEntry);
           const send = lease.channel.send(text);
           const admission = acceptedSendPromise(send);
           boundary = admission ? "runtime" : "server";
@@ -303,7 +295,6 @@ const FloatingRouterChatSession = memo(function FloatingRouterChatSession({
         finishAnalytics("failed", boundary, error);
       if (attempt.isCurrent() && !sendAccepted && !isStaleChatSessionError(error)) {
         setPendingDraft(text);
-        setPendingDraftEntry(draftEntry);
         setPendingError(
           error instanceof Error && error.message === noWorkspaceMessage
             ? noWorkspaceMessage
@@ -323,10 +314,9 @@ const FloatingRouterChatSession = memo(function FloatingRouterChatSession({
     (value: string) => sendPendingDraftRef.current(value),
     []
   );
-  const handleDraftChange = useCallback((draft: string, entry?: ChatDraftEntry) => {
+  const handleDraftChange = useCallback((draft: string) => {
     setPendingError(undefined);
     setPendingDraft(draft);
-    setPendingDraftEntry((before) => (draft.trim() ? (entry ?? before) : undefined));
   }, []);
   const handlePendingErrorClear = useCallback(() => setPendingError(undefined), []);
 
@@ -419,12 +409,9 @@ const FloatingRouterChatSession = memo(function FloatingRouterChatSession({
 
   useEffect(() => {
     if (!requestedDraft) return;
-    setComposerDraftRequest({
-      text: requestedDraft,
-      ...(requestedDraftEntry ? { entry: requestedDraftEntry } : {}),
-    });
+    setComposerDraftRequest({ text: requestedDraft });
     onRequestedDraftTaken?.();
-  }, [onRequestedDraftTaken, requestedDraft, requestedDraftEntry]);
+  }, [onRequestedDraftTaken, requestedDraft]);
 
   const handleOpenConversationRef = useCallback(
     (conversationRef: ChatConversationRef) => {
@@ -509,12 +496,9 @@ const FloatingRouterChatSession = memo(function FloatingRouterChatSession({
   );
 
   const handleSetDraftText = useCallback(
-    (text: string, entry?: ChatDraftEntry) => {
+    (text: string) => {
       handlePendingErrorClear();
-      setComposerDraftRequest({
-        text,
-        ...(entry ? { entry } : {}),
-      });
+      setComposerDraftRequest({ text });
       setLocalFocusRequest((count) => count + 1);
     },
     [handlePendingErrorClear]
@@ -533,18 +517,9 @@ const FloatingRouterChatSession = memo(function FloatingRouterChatSession({
     ) {
       return;
     }
-    if (pendingDraftEntry)
-      conversation.channel.setDraft(pendingDraft, pendingDraftEntry);
-    else conversation.channel.setDraft(pendingDraft);
+    conversation.channel.setDraft(pendingDraft);
     setPendingDraft("");
-    setPendingDraftEntry(undefined);
-  }, [
-    channelHasDraft,
-    conversation.channel,
-    conversationTarget,
-    pendingDraft,
-    pendingDraftEntry,
-  ]);
+  }, [channelHasDraft, conversation.channel, conversationTarget, pendingDraft]);
 
   const isBound = Boolean(conversationTarget);
   const {
@@ -580,9 +555,9 @@ const FloatingRouterChatSession = memo(function FloatingRouterChatSession({
               handlePendingErrorClear();
               return send(text, options);
             },
-            setDraft: (draft, entry) => {
+            setDraft: (draft) => {
               handlePendingErrorClear();
-              return entry ? setDraft(draft, entry) : setDraft(draft);
+              return setDraft(draft);
             },
           }
         : {
@@ -733,7 +708,6 @@ const ROUTER_WINDOW_SETTLE_MS = 220;
 export const FloatingRouterChatHost = memo(function FloatingRouterChatHost({
   onRequestedDraftTaken,
   requestedDraft,
-  requestedDraftEntry,
   workspaceId: routeWorkspaceId,
 }: FloatingRouterChatHostProps) {
   const actions = useOptionalRouterChatFloatingActions();
@@ -1022,7 +996,6 @@ export const FloatingRouterChatHost = memo(function FloatingRouterChatHost({
                 isOpen={isOpen}
                 onRequestedDraftTaken={onRequestedDraftTaken}
                 requestedDraft={requestedDraft}
-                requestedDraftEntry={requestedDraftEntry}
                 routeWorkspaceId={routeWorkspaceId}
                 settingsOpen={settingsOpen}
               />

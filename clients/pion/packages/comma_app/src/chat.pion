@@ -2887,7 +2887,7 @@ fn reply_excerpt_plain(raw : String) -> String {
 // `questionAnswerTargetId`); `target` what the preview or the citation shows (a preview its thread's root); `source` the
 // row the line leaves from (the reply's run's last, which holds its face); `anchor` the row it runs to (the thread's
 // last run before the reply); `member` a person's reply, whose line turns into its bubble.
-#derive(Eq, Debug)
+#derive(Eq)
 struct ReplyPres {
   kind : String
   target : String
@@ -3619,7 +3619,7 @@ pub fn thread_stamp_keys(rows : Array[(String, comma_app_state::Message)]) -> Ar
 // (what a row shows of who wrote it: the name over it ("" none) and whether it is a guest's own, its face (0 none, 1 the
 // Router's Comma mark, 2 a Worker's model's maker `vendor`, 3 a person's `person` by their initials), and whether it is
 // another person's in a Task together)
-#derive(Eq, Debug)
+#derive(Eq)
 struct RowIdent {
   label : String
   guest : Bool
@@ -5616,8 +5616,7 @@ pub fn compact_composer(parent : view::View, field : ui::Field, send : (String) 
   .max_width(view::Live::Is(Some(chat_column_max_width - chat_avatar_gutter)))
   // (`px-xs` inside its 1px border)
   .padding(view::Live::Is((comma_tokens::space_xs + comma_tokens::border_width_default, comma_tokens::border_width_default, comma_tokens::space_xs + comma_tokens::border_width_default, comma_tokens::border_width_default)))
-  // (`rounded-[19px]` the pill, `rounded-3xl` with files or more lines)
-  comma_ui::face(shell, fn() { if tall() || staged() { comma_tokens::radius_3xl } else { 19.0 } }, fn() { comma_ui::colors().ai_input_panel_bg_input }, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
+  composer_face(shell,fn() { tall() || staged() })
   // (the layer this composer's menu and preview float in: its own window's, as its page told it)
   let told_layer = chat_layer()
   let layer = fn() { layer_over(shell, told_layer) }
@@ -5918,7 +5917,7 @@ pub fn compact_composer(parent : view::View, field : ui::Field, send : (String) 
       let _ = round_button(v, ic("MicrophoneFilledIcon"), fn() { msg("ui_ai_voice_input") }, start_voice, fn() { comma_ui::colors().button_primary_bg }, fn() { comma_ui::colors().button_primary_bg_hover }, fn() { comma_ui::colors().ai_input_panel_icon_fg }, layer~, tip=voice_tip, keys=["⌃", "D"])
     } else if k == 2 {
       // (`bg-ai-input-panel-bg-disabled text-ai-input-panel-icon-disabled` while it cannot go)
-      let _ = round_button(v, ic("ArrowUpIcon"), fn() { msg("ui_ai_send_message") }, fn() { submit(signals::untracked(fn() { typed.get() })) }, fn() { let c = comma_ui::colors(); if has_failed() { c.ai_input_panel_bg_disabled } else { c.button_primary_bg } }, fn() { let c = comma_ui::colors(); if has_failed() { c.ai_input_panel_bg_disabled } else { c.button_primary_bg_hover } }, fn() { let c = comma_ui::colors(); if has_failed() { c.ai_input_panel_icon_disabled } else { c.ai_input_panel_icon_fg } }, layer~, tip=fn() { msg("ui_ai_send") }, keys=["↩"], disabled=has_failed)
+      composer_send(v,fn() { msg("ui_ai_send_message") },fn() { submit(signals::untracked(fn() { typed.get() })) },has_failed,layer~)
     }
   })
   if model.is_some() {
@@ -5943,6 +5942,20 @@ pub fn compact_composer(parent : view::View, field : ui::Field, send : (String) 
     }
   }
   f
+}
+
+fn composer_face(shell : view::View, tall : () -> Bool) -> Unit {
+  // (`rounded-[19px]` the pill, `rounded-3xl` with files or more lines)
+  comma_ui::face(shell, fn() { if tall() { comma_tokens::radius_3xl } else { 19.0 } }, fn() { comma_ui::colors().ai_input_panel_bg_input }, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
+}
+
+fn composer_send(v : view::View, label : () -> String, submit : () -> Unit, disabled : () -> Bool,
+  layer~ : () -> Option[comma_ui::Layer] = fn() { None }) -> Unit {
+  let _ = round_button(v, ic("ArrowUpIcon"), label, submit,
+    fn() { let c = comma_ui::colors(); if disabled() { c.ai_input_panel_bg_disabled } else { c.button_primary_bg } },
+    fn() { let c = comma_ui::colors(); if disabled() { c.ai_input_panel_bg_disabled } else { c.button_primary_bg_hover } },
+    fn() { let c = comma_ui::colors(); if disabled() { c.ai_input_panel_icon_disabled } else { c.ai_input_panel_icon_fg } },
+    layer~, tip=fn() { msg("ui_ai_send") }, keys=["↩"], disabled~)
 }
 
 // The card over a token the pointer rests on (TokenTooltipOverlay.tsx, styles.ts `aiInputRichTokenTooltip*`): 300 wide,
@@ -6326,7 +6339,7 @@ pub fn composer_zone(parent : view::View, send : (String) -> Unit, above~ : (vie
 ///|
 /// A card in a conversation waiting for the person (useChatAttentionCards.ts ChatAttentionCard), as the dock over its
 /// composer names it: an open question (`question:<card id>`), the message holding it, and its prompt.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct AttentionCard {
   id : String
   message : String
@@ -6577,6 +6590,8 @@ pub fn running_bar(parent : view::View, tasks : () -> Array[comma_app_state::Tas
           match top {
             Some((tid, st, title, total)) => {
               let _ = slot.box(fn(b : view::View) -> Unit {
+                // The review bar takes the space released by the running pill.
+                b.lays_anew(fn() { b.laid_size_told().unwrap_or((0.0, 0.0)).0 })
                 let focus_hot = signals::signal(false)
                 let hand = comma_ui::eased_by(b, fn() { focus_hot.get() || comma_ui::lit(b, fn() { true }) || attention_open.get() }, comma_tokens::ms_feedback_out, comma_tokens::ease_smooth_out)
                 let _ = b.min_height(view::Live::Is(Some(comma_tokens::space_3xl + comma_tokens::space_lg))).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm))
@@ -8648,7 +8663,7 @@ fn stop_notice(m : comma_app_state::AppModel, ps : comma_app_state::ParticipantS
 
 // (what the status line shows: nothing, the work going on (its words, and the Task it names on Home), or a stop (its
 // words, and whether its participant's status says what to do about it: its notice is that status's))
-#derive(Eq, Debug)
+#derive(Eq)
 enum SlotLine {
   SlotNone
   SlotActive(String, String, String)
@@ -8748,11 +8763,43 @@ fn slot_line(m : comma_app_state::AppModel, thread : String, messages : Array[co
     return SlotLine::SlotWaiting(msg("chat_timeout"))
   }
   if thread == "home" && state != "error" {
-    // (useActivityFocus `working`: the Router idle, a Task this chat made run by its Worker)
-    for t in home_dock_tasks(m.tasks.get(), messages) {
-      if t.state == comma_app_state::TaskState::InProgress && t.title != "" {
-        let w = msg("chat_activity_worker_task", args=[("title", cut_words(t.title, 36))])
-        return SlotLine::SlotActive(w, t.id, w)
+    // (useChatCreatedTasks.ts:122-144 + activityFocus.ts:141,175-179: Router idle, the last 2 server-backed
+    // in-progress Tasks announced in this chat's transcript order whose bound Worker works now)
+    let by_id : Map[String, comma_app_state::TaskItem] = Map::new()
+    for t in m.tasks.get() {
+      if t.state == comma_app_state::TaskState::InProgress && !t.id.starts_with("station:") {
+        by_id.set(t.id, t)
+      }
+    }
+    if by_id.length() > 0 {
+      let seen : Map[String, Bool] = Map::new()
+      let running : Array[comma_app_state::TaskItem] = []
+      let record = fn(id : String) {
+        if id != "" && !seen.contains(id) {
+          seen.set(id, true)
+          match by_id.get(id) {
+            Some(t) => running.push(t)
+            None => ()
+          }
+        }
+      }
+      for said in messages {
+        let agent = said.from != ""
+        for p in said.parts {
+          match p {
+            comma_app_state::Part::TaskCard(id) => record(id)
+            comma_app_state::Part::TaskMention(_, id, _) => if agent { record(id) }
+            _ => ()
+          }
+        }
+      }
+      let start = if running.length() > 2 { running.length() - 2 } else { 0 }
+      for i in start..<running.length() {
+        let t = running[i]
+        if t.title != "" && m.worker_active(t.id) {
+          let w = msg("chat_activity_worker_task", args=[("title", cut_words(t.title, 36))])
+          return SlotLine::SlotActive(w, t.id, w)
+        }
       }
     }
   } else if ps.is_none() && messages.length() == 1 && !mine(messages[0]) {
@@ -8772,7 +8819,7 @@ fn slot_line(m : comma_app_state::AppModel, thread : String, messages : Array[co
 // readable through the swap: ai-activity.css `.comma-ai-activity-text-layer`, enter over state-change, exit over
 // reveal-item, on smooth-out); while work runs a band of light sweeps the new ones (shine_band, shine_glyph), on the
 // resident clock; still with motion reduced)
-fn slot_words(parent : view::View, words : () -> String, key : () -> String, shimmer : () -> Bool, scroll : view::Scroll) -> Unit {
+fn slot_words(parent : view::View, words : () -> String, key : () -> String, working : Bool, scroll : view::Scroll, breath : view::StepCycle) -> Unit {
   let _ = parent.box(fn(cell : view::View) -> Unit {
     let _ = cell.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
     let now = signals::signal(signals::untracked(words))
@@ -8780,43 +8827,6 @@ fn slot_words(parent : view::View, words : () -> String, key : () -> String, shi
     let turn = signals::signal(0)
     let come : signals::Ref[comma_ui::Eased] = signals::ref_new(comma_ui::Eased::new(1.0))
     let gone : signals::Ref[comma_ui::Eased] = signals::ref_new(comma_ui::Eased::new(0.0))
-    // (the sweep's origin on the 2300 ms resident cycle, last active phase, resume phase, and scroll-pause state:
-    // useGradientShimmer.ts:54-115, AiActivity.tsx:139-144 `contentIdentity: snapshot.key`; only `cycle_resident` is
-    // read, never `drawn_at`, so Invar's clock-read gate holds)
-    let origin : signals::Ref[Double] = signals::ref_new(-1.0)
-    let last_elapsed : signals::Ref[Double] = signals::ref_new(0.0)
-    let resume_from : signals::Ref[Double] = signals::ref_new(0.0)
-    let scroll_paused = signals::signal(false)
-    let scroll_timer : signals::Ref[() -> Unit] = signals::ref_new(fn() { () })
-    let _ = cell.owns(fn() { (scroll_timer.v)() })
-    cell.reacts(key, fn(_) -> Unit {
-      // (a new activity restarts the sweep from 0 ms; elapsed-second ticks under the same key keep the phase)
-      (scroll_timer.v)()
-      scroll_timer.v = fn() { () }
-      origin.v = -1.0
-      last_elapsed.v = 0.0
-      resume_from.v = 0.0
-      if signals::untracked(fn() { scroll_paused.get() }) {
-        scroll_paused.set(false)
-      }
-    }, at_start=false)
-    cell.reacts(fn() { scroll.drawn(cell.tree) }, fn(_) -> Unit {
-      if origin.v < 0.0 || !signals::untracked(shimmer) || ui::reduced_motion() {
-        return
-      }
-      (scroll_timer.v)()
-      if !signals::untracked(fn() { scroll_paused.get() }) {
-        resume_from.v = last_elapsed.v
-        scroll_paused.set(true)
-      }
-      // (gradientShimmerBand.ts:14 `scrollIdleMs: 120`: resume from the held phase 120 ms after the last scroll)
-      scroll_timer.v = ui::after(cell, 120.0, fn() {
-        if signals::untracked(fn() { scroll_paused.get() }) {
-          origin.v = -1.0
-          scroll_paused.set(false)
-        }
-      })
-    }, at_start=false)
     cell.reacts(words, fn(next : String) -> Unit {
       let cur = signals::untracked(fn() { now.get() })
       if next == cur {
@@ -8844,47 +8854,63 @@ fn slot_words(parent : view::View, words : () -> String, key : () -> String, shi
       .offset(view::Live::By(fn() { (0.0, if ui::reduced_motion() { 0.0 } else { -rise * (1.0 - share()) }) }))
     })
     let _ = cell.box(fn(line : view::View) -> Unit {
+      // gradientShimmerBand.ts and useGradientShimmer.ts start each activity at zero.
+      let sweep = line.cycle_step(2300.0, active_ms=2000.0)
+      let spread = line.memo(fn() { shine_spread(now.get()) })
+      let inks = line.memo(fn() {
+        let base = quaternary()
+        (base, color::mix_rgba_oklab(base, 0.42, comma_tokens::palette_brand_300), color::mix_rgba_oklab(base, 0.42, comma_tokens::palette_brand_50))
+      })
+      let ease = comma_ui::curve(comma_tokens::Bezier::{ x1: 0.76, y1: 0.0, x2: 0.24, y2: 1.0 })
+      if working {
+        let cancel : signals::Ref[() -> Unit] = signals::ref_new(fn() {})
+        let paused = signals::ref_new(false)
+        let resume = fn() {
+          paused.v = false
+          sweep.resume()
+          breath.resume()
+        }
+        line.owns(fn() { (cancel.v)() })
+        line.reacts(key, fn(_) {
+          sweep.restart()
+          if paused.v { sweep.pause() }
+        }, at_start=false)
+        line.reacts(fn() { ui::reduced_motion() }, fn(reduced) {
+          if reduced && paused.v {
+            (cancel.v)()
+            resume()
+          }
+        }, at_start=false)
+        line.reacts(fn() { scroll.drawn(line.tree) }, fn(_) {
+          if ui::reduced_motion() { return }
+          (cancel.v)()
+          paused.v = true
+          sweep.pause()
+          breath.pause()
+          cancel.v = ui::after(line, 120.0, resume)
+        }, at_start=false)
+      }
       let share = fn() { let _ = turn.get(); come.v.shown(line) }
       let _ = line
       .words(view::Live::By(fn() { now.get() }), look=look)
       .ink(view::Live::By(quaternary))
       .alpha(view::Live::By(share))
       .offset(view::Live::By(fn() { (0.0, if ui::reduced_motion() { 0.0 } else { rise * (1.0 - share()) }) }))
-      .glyphs_by(view::Live::By(fn() { let _ = key(); shine_band(line, now.get(), shimmer(), scroll_paused.get(), origin, last_elapsed, resume_from) }), shine_glyph)
+      .glyphs_by(view::Live::By(fn() -> Option[(Double, Double, (Int64, Int64, Int64))] {
+        if !working || ui::reduced_motion() { return None }
+        let phase = sweep.phase()
+        if phase >= 2000.0 / 2300.0 { return None }
+        let radius = spread()
+        let (_, _, w, _) = line.rect()
+        let k = ease(phase * 2300.0 / 2000.0)
+        Some((-radius + k * (w + 2.0 * radius), radius, inks()))
+      }), shine_glyph)
     })
   })
 }
 
-// (where the band of light over a working line is (gradientShimmerBand.ts measureShimmerBand): its spread five
-// pixels a character up to 48, both at the words' size over 14 (:39-42); its middle from `spread` before the words to
-// `spread` past their end (:49, :55), sweeping immediately from 0..2000 ms on cubic-bezier(0.76, 0, 0.24, 1) (:10,
-// :17), then still 300 ms (:12, useGradientShimmer.ts:73), read on the line itself so no step is woken where it is not
-// drawn (View::cycle_resident); frozen at `resume_from` while scrolling and resumed 120 ms after the last scroll. Its
-// middle, spread and the words' own colour, (0, 0, 0) where there is none: not working, paused in the 300 ms idle
-// interval, or motion reduced (useGradientShimmer.ts:50))
-fn shine_band(line : view::View, words : String, on : Bool, scroll_paused : Bool, origin : signals::Ref[Double], last_elapsed : signals::Ref[Double], resume_from : signals::Ref[Double]) -> (Double, Double, Int64) {
-  if !on || ui::reduced_motion() {
-    return (0.0, 0.0, 0L)
-  }
-  let sweep = 2000.0
-  let pause = 300.0
-  let period = sweep + pause
-  let elapsed = if scroll_paused {
-    resume_from.v
-  } else {
-    let cyc = line.cycle_resident(period) * period
-    if origin.v < 0.0 {
-      let o = cyc - resume_from.v
-      origin.v = o - (o / period).floor() * period
-    }
-    let raw = cyc - origin.v
-    let e = raw - (raw / period).floor() * period
-    last_elapsed.v = e
-    e
-  }
-  if elapsed >= sweep {
-    return (0.0, 0.0, 0L)
-  }
+// gradientShimmerBand.ts scales the spread with the font and caps it at 48px.
+fn shine_spread(words : String) -> Double {
   let mut n = 0
   for i in 0..<words.length() {
     // (a character's first byte: not a continuation `10xxxxxx`)
@@ -8893,10 +8919,7 @@ fn shine_band(line : view::View, words : String, on : Bool, scroll_paused : Bool
     }
   }
   let scale = comma_tokens::type_small.size / 14.0
-  let spread = if n.to_double() * 5.0 < 48.0 { n.to_double() * 5.0 * scale } else { 48.0 * scale }
-  let k = comma_ui::curve(comma_tokens::Bezier::{ x1: 0.76, y1: 0.0, x2: 0.24, y2: 1.0 })(elapsed / sweep)
-  let (_x, _y, w, _h) = line.rect()
-  (-spread + k * (w + 2.0 * spread), spread, comma_ui::colors().text_quaternary)
+  if n.to_double() * 5.0 < 48.0 { n.to_double() * 5.0 * scale } else { 48.0 * scale }
 }
 
 // (a glyph's colour under the band (ai-activity.css `.comma-ai-activity-text-summary[data-shimmer-ready]::after`): the
@@ -8904,11 +8927,9 @@ fn shine_band(line : view::View, words : String, on : Bool, scroll_paused : Bool
 // the brand-300 (brand-50 after the middle) at 0.72 of it, brand-300 and brand-50 at 0.44 of that, brand-200 and
 // brand-100 a third of that in; taken where the glyph's middle is, along the gradient's line at the line's middle
 // (its x by sin 105deg))
-fn shine_glyph(band : (Double, Double, Int64), at : view::GlyphAt) -> view::GlyphLook {
-  let (middle, spread, base) = band
-  if spread <= 0.0 || at.line < 0 {
-    return view::GlyphLook::still()
-  }
+fn shine_glyph(band : Option[(Double, Double, (Int64, Int64, Int64))], at : view::GlyphAt) -> view::GlyphLook {
+  guard band is Some((middle, spread, (base, left, right))) else { return view::GlyphLook::still() }
+  if at.line < 0 { return view::GlyphLook::still() }
   let d = (at.cx - middle) * 0.9659258262890683
   if d <= -spread || d >= spread {
     return view::GlyphLook::still()
@@ -8916,24 +8937,22 @@ fn shine_glyph(band : (Double, Double, Int64), at : view::GlyphAt) -> view::Glyp
   let mid = spread * 0.72
   let core = mid * 0.44
   let inner = core / 3.0
-  let stops : Array[(Double, Int64)] = [
-    (-spread, 0L),
-    (-mid, color::mix_rgba_oklab(base, 0.42, comma_tokens::palette_brand_300)),
-    (-core, comma_tokens::palette_brand_300),
-    (-inner, comma_tokens::palette_brand_200),
-    (inner, comma_tokens::palette_brand_100),
-    (core, comma_tokens::palette_brand_50),
-    (mid, color::mix_rgba_oklab(base, 0.42, comma_tokens::palette_brand_50)),
-    (spread, 0L),
-  ]
-  let mut i = 1
-  while i < stops.length() - 1 && d > stops[i].0 {
-    i += 1
+  // Preserve premultiplied interpolation through the transparent endpoints.
+  let c = if d <= -mid {
+    comma_ui::mix(left, (d + spread) / (spread - mid), 0L)
+  } else if d <= -core {
+    comma_ui::mix(comma_tokens::palette_brand_300, (d + mid) / (mid - core), left)
+  } else if d <= -inner {
+    comma_ui::mix(comma_tokens::palette_brand_200, (d + core) / (core - inner), comma_tokens::palette_brand_300)
+  } else if d <= inner {
+    comma_ui::mix(comma_tokens::palette_brand_100, (d + inner) / (2.0 * inner), comma_tokens::palette_brand_200)
+  } else if d <= core {
+    comma_ui::mix(comma_tokens::palette_brand_50, (d - inner) / (core - inner), comma_tokens::palette_brand_100)
+  } else if d <= mid {
+    comma_ui::mix(right, (d - core) / (mid - core), comma_tokens::palette_brand_50)
+  } else {
+    comma_ui::mix(0L, (d - mid) / (spread - mid), right)
   }
-  let (x0, c0) = stops[i - 1]
-  let (x1, c1) = stops[i]
-  // (premultiplied between stops, as a gradient through transparent is; then over the words' colour)
-  let c = comma_ui::mix(c1, (d - x0) / (x1 - x0), c0)
   let a = (c & 0xFFL).to_double() / 255.0
   view::GlyphLook::of(color=comma_ui::mix(c | 0xFFL, a, base))
 }
@@ -9217,15 +9236,24 @@ fn activity_slot(parent : view::View, m : comma_app_state::AppModel, thread : St
           let ground = fn() { comma_ui::colors().markdown_bg_message }
           let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).height(view::Live::Is(Some(comma_tokens::space_5xl))).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).padding(view::Live::Is((13.0, 10.0, 13.0, 10.0)))
           // (its ground and tail breathing: `scale(-1, 1)` to `scale(-1.025, 1.025)` and back over 3.6s)
-          let _ = b.box(fn(g : view::View) -> Unit {
-            let breath = fn() { if ui::reduced_motion() { 1.0 } else { let s = g.cycle_resident(3600.0); 1.0 + 0.0125 * (1.0 - (s * 6.283185307179586).cos()) } }
-            let _ = g.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0))).points(view::Live::Is(false)).radius(view::Live::Is(20.0)).ground(view::Live::By(ground)).scale(view::Live::By(breath))
+          let ground_view = b.box(fn(g : view::View) -> Unit {
+            let _ = g.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0))).points(view::Live::Is(false)).radius(view::Live::Is(20.0)).ground(view::Live::By(ground))
             let _ = comma_ui::bubble_tail_node(g, comma_ui::BubbleSide::Others, ground)
           })
+          let breath = ground_view.cycle_step(3600.0)
+          if working {
+            // The label sets a new intrinsic width at once. Only the background's
+            // transform breathes between those layout changes.
+            b.lays_anew(fn() { b.laid_size_told().unwrap_or((0.0, 0.0)).0 })
+            ground_view.scale(view::Live::By(fn() {
+              if ui::reduced_motion() { return 1.0 }
+              1.0 + 0.0125 * (1.0 - (breath.phase() * 6.283185307179586).cos())
+            }))
+          }
           if !in_task {
             let _ = comma_ui::product_mark_node(b, side=comma_tokens::space_xl, ink=fn() { comma_ui::colors().text_primary })
           }
-          slot_words(b, words, activity_key, fn() { working }, scroll)
+          slot_words(b, words, activity_key, working, scroll, breath)
         }
         if link == "" {
           let _ = row.box(fn(b : view::View) -> Unit {

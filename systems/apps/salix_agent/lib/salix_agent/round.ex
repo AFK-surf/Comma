@@ -858,6 +858,7 @@ defmodule SalixAgent.Round do
             phase_activation_key: activation_key,
             stream_progress: stream_progress,
             request_input: request_input,
+            request_session: session,
             specs: specs
           }
 
@@ -1191,6 +1192,7 @@ defmodule SalixAgent.Round do
       trace_ctx: Map.put(pending.trace_ctx, :execution_timing, meter_meta[:execution_timing]),
       meter_ctx: meter_ctx,
       activation_delta: pending[:activation_delta],
+      request_session: pending[:request_session],
       source_message_ids: pending[:source_message_ids] || [],
       guard_tool_config: pending_guard_config(pending),
       response: response,
@@ -1399,7 +1401,7 @@ defmodule SalixAgent.Round do
       # admission still runs at the Tools seam. Results wait for this revision.
       executed =
         try do
-          execute_internal_tool_calls(host.calls, host.ctx)
+          execute_internal_tool_calls(host.calls, host.ctx, host[:request_session])
         catch
           kind, reason ->
             InternalSessionStore.await_durable_fence(task)
@@ -1889,7 +1891,9 @@ defmodule SalixAgent.Round do
     started = SalixAgent.PhaseTelemetry.now_ms()
     # A speculative batch started its check before it ran.
     if is_nil(host.speculative), do: start_workspace_check(host, calls)
-    {results, pending} = host.speculative || execute_internal_tool_calls(calls, host.ctx)
+
+    {results, pending} =
+      host.speculative || execute_internal_tool_calls(calls, host.ctx, host[:request_session])
 
     SalixAgent.PhaseTelemetry.emit(
       :tool_batch,
@@ -2155,7 +2159,7 @@ defmodule SalixAgent.Round do
     end
   end
 
-  defp execute_internal_tool_calls(tool_calls, ctx) do
+  defp execute_internal_tool_calls(tool_calls, ctx, request_session) do
     {wait_results, executable_calls} =
       tool_calls
       |> Enum.with_index()
@@ -2171,7 +2175,9 @@ defmodule SalixAgent.Round do
 
     wait_results = Enum.reverse(wait_results)
     executable_calls = Enum.reverse(executable_calls)
-    {executed_results, pending} = execute_internal_tool_group(executable_calls, ctx)
+
+    {executed_results, pending} =
+      execute_internal_tool_group(executable_calls, ctx, request_session)
 
     results =
       (wait_results ++ executed_results)
@@ -2185,22 +2191,22 @@ defmodule SalixAgent.Round do
     {ordered_results, pending}
   end
 
-  defp execute_internal_tool_group([], _ctx), do: {[], []}
+  defp execute_internal_tool_group([], _ctx, _request_session), do: {[], []}
 
   # Archive boundaries 4 and 5 are emitted inside `SalixAgent.Tools`, so every
   # tool path is covered — this one, the scheduled-task path above, and
   # SessionToolExecution — rather than only the ones remembered here.
-  defp execute_internal_tool_group(calls, ctx) do
+  defp execute_internal_tool_group(calls, ctx, request_session) do
     case VisibleReplyPolicy.sanitize_scheduled_task_failure_calls(calls, ctx) do
       {:ok, sanitized} ->
         {results, pending} =
-          SessionToolDispatch.execute_with_async_window(sanitized, ctx)
+          SessionToolDispatch.execute_with_async_window(sanitized, ctx, request_session)
 
         results = Enum.map(results, &VisibleReplyPolicy.mark_scheduled_task_failure_result/1)
         {results, VisibleReplyPolicy.stamp_pending_origin(pending, ctx.visible_reply_phase)}
 
       :not_scheduled_task_failure ->
-        SessionToolDispatch.execute_with_async_window(calls, ctx)
+        SessionToolDispatch.execute_with_async_window(calls, ctx, request_session)
     end
   end
 

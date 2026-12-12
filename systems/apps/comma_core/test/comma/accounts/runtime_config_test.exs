@@ -462,8 +462,17 @@ defmodule Comma.Accounts.RuntimeConfigTest do
     File.write!(#{inspect(output)}, :erlang.term_to_binary(results))
     """
 
+    paths =
+      :code.get_path()
+      |> Enum.map(&(&1 |> List.to_string() |> Path.expand()))
+      |> Enum.uniq()
+      |> Enum.reverse()
+      |> Enum.flat_map(&["-pa", &1])
+
     {log, status} =
-      System.cmd("mix", ["run", "--no-start", "--no-compile", "--no-deps-check", "-e", script],
+      System.cmd(
+        System.find_executable("elixir"),
+        ["--erl", "+S 2:2"] ++ paths ++ ["-e", script],
         cd: Path.expand("../../../../..", __DIR__),
         # Boot with an ordinary production case; each case then applies its own.
         env:

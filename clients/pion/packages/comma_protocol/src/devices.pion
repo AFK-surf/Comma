@@ -27,7 +27,7 @@ pub fn is_comma_device_source(source : String) -> Bool {
 ///|
 /// An Agent runtime a computer reported (`device_runtimes[]`): its id, provider, status and issue ("" none), what it
 /// said of itself, its version, and until when its readiness holds (seconds; 0 not said).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct DeviceRuntime {
   pub id : String
   pub provider : String
@@ -45,7 +45,7 @@ pub struct DeviceRuntime {
 /// takes Tasks (`tasks_readiness`, "" not said), the models its station runs Tasks with (by runtime), its system
 /// (`os`, else `system_info.os_type`), what it reported of itself (`system_info`: source, host name, chip, memory in
 /// bytes, system version), when it went offline (seconds; 0 not said) and its runtimes.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct DeviceRecord {
   pub id : String
   pub name : String
@@ -69,7 +69,7 @@ pub struct DeviceRecord {
 
 ///|
 /// A page of the Devices list: its computers, the Cloud VM (with the first page) and the next page's cursor ("" none).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct DevicesPage {
   pub devices : Array[DeviceRecord]
   pub cloud : Option[DeviceRecord]

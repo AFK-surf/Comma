@@ -19,7 +19,7 @@ pub let VOICE_METRICS_EVERY_MS : Int64 = 10000L
 
 pub let VOICE_RESUME_BACKOFF_MS : FixedArray[Int64] = [500L, 1500L, 3000L]
 
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum VoiceCallPhase {
   Idle
   Calling
@@ -27,7 +27,7 @@ pub enum VoiceCallPhase {
   Reconnecting
 }
 
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct VoiceCallTranscript {
   pub id : Int
   // "caller" | "agent"
@@ -36,7 +36,7 @@ pub struct VoiceCallTranscript {
   pub final_ : Bool
 }
 
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct VoiceCallDelegation {
   pub id : String
   // "started" | "progress" | "done" | "failed"
@@ -46,7 +46,7 @@ pub struct VoiceCallDelegation {
   pub task_title : Option[String]
 }
 
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct VoiceCallLastEnd {
   pub id : Int
   // "calling" | "connected"
@@ -57,7 +57,7 @@ pub struct VoiceCallLastEnd {
 ///|
 /// Public reactive snapshot of the desktop voice call (`VoiceCallValue` in `contract.ts`).
 /// Contains NO secrets (`key`, `key_id`, `sessions_url`, `resume_token` are strictly private to `Core`).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct VoiceCallView {
   pub available : Bool
   pub call_gen : Int

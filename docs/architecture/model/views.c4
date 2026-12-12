@@ -205,14 +205,13 @@ views '03 · 概念到实现' {
   }
 
   view recommendation_client_contract {
-    title '07F · Recommendation 客户端 Contract 与媒体'
-    description '版本化 schema 限制 card/action；Electron Main 单独拥有远程媒体 intake，Web 与失败路径保留 text/action。'
+    title '07F · Recommendation 客户端 Contract'
+    description '版本化 schema 限制 card/action。'
     autoLayout TopBottom
 
     include product_recommendation
     include product_recommendation_action
     include impl_recommendation_contract
-    include impl_recommendation_media
   }
 
   view product_authority of comma_platform.product_authority {
@@ -371,16 +370,6 @@ views '05 · 关键动态路径' {
     comma_platform.systems.comma_product.recommendations -> comma_platform.data.comma_db '行锁结算；新 generation/source revision 使迟到结果 superseded'
     comma_platform.systems.comma_product.comma_web -> comma_platform.systems.comma_product.recommendations '读取 member-scoped current projection'
     comma_platform.systems.comma_product.comma_web -> comma_platform.clients.shared_react '返回 current/stale/refreshing/failed projection'
-  }
-
-  dynamic view recommendation_media_flow {
-    title '16C · Recommendation 远程媒体安全边界'
-    description '远程图片只在 Electron 作为 progressive enhancement；Web 与失败路径都保留相同 text/action，不改变 projection。'
-
-    comma_platform.clients.electron.renderer -> comma_platform.clients.electron.ipc_gateway 'recommendationMedia.load；Web 不发起远程图片请求'
-    comma_platform.clients.electron.ipc_gateway -> comma_platform.clients.electron.native_hosts '生成式 leaf 调用 Main owner'
-    comma_platform.clients.electron.native_hosts -> runtime_providers 'HTTPS + public DNS pin；redirect 重验；5s 总 deadline'
-    comma_platform.clients.electron.native_hosts -> comma_platform.clients.electron.renderer 'bounded re-encoded PNG；失败退化为 text/action'
   }
 
   dynamic view bft_reconcile_flow {

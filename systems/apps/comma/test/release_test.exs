@@ -133,14 +133,23 @@ defmodule Comma.ReleaseTest do
     assert %{"processed" => 0, "next_cursor" => cutover_cursor} = Jason.decode!(body)
     assert %{"stage" => "cloud_vm_cutover"} = decode_transfer_cursor(cutover_cursor)
 
-    # The deployment does not retire the Cloud VM: the cutover changes nothing.
-    output =
-      capture_io(fn ->
-        assert :ok = Comma.Release.transfer_agent_configuration_page(cutover_cursor)
+    # The Cloud VM cutover drains its stages on the empty test database and advances.
+    directory_cursor =
+      Enum.reduce_while(1..10, cutover_cursor, fn _, cursor ->
+        output =
+          capture_io(fn ->
+            assert :ok = Comma.Release.transfer_agent_configuration_page(cursor)
+          end)
+
+        [_, body] = Regex.run(~r/COMMA_AGENT_TRANSFER_RESULT:(\{[^\n]+\})/, output)
+        assert %{"processed" => 0, "next_cursor" => next_cursor} = Jason.decode!(body)
+
+        case decode_transfer_cursor(next_cursor) do
+          %{"stage" => "cloud_vm_cutover"} -> {:cont, next_cursor}
+          _ -> {:halt, next_cursor}
+        end
       end)
 
-    [_, body] = Regex.run(~r/COMMA_AGENT_TRANSFER_RESULT:(\{[^\n]+\})/, output)
-    assert %{"processed" => 0, "next_cursor" => directory_cursor} = Jason.decode!(body)
     assert %{"stage" => "tenant_directory"} = decode_transfer_cursor(directory_cursor)
 
     # The Tenant directory backfill ran in the first pass: it runs no page.

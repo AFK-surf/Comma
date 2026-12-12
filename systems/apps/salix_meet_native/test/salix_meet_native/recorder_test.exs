@@ -36,8 +36,8 @@ defmodule SalixMeetNative.RecorderTest do
     Recorder.set_audio_source(recorder, "4242", "spaces/s/devices/1")
     Recorder.set_participant_name(recorder, "spaces/s/devices/1", "Alice")
 
-    a = opus_packets(tone(440, 1.0, 2), 2)
-    b = opus_packets(tone(660, 1.0, 1), 1)
+    a = fixture_packets(:tone_440_stereo, 440, 1.0, 2)
+    b = fixture_packets(:tone_660_mono, 660, 1.0, 1)
 
     SystemsClock.advance(300)
     stream(recorder, [{:first, 1111, a, 0, [4242]}, {:first, 2222, b, 25, []}])
@@ -82,7 +82,7 @@ defmodule SalixMeetNative.RecorderTest do
   @tag :tmp_dir
   test "packets reordered by the network are recorded in timestamp order", %{tmp_dir: dir} do
     {:ok, recorder} = Recorder.start_link(dir, meeting_code: "abc-defg-hij")
-    packets = opus_packets(tone(440, 1.0, 2), 2)
+    packets = fixture_packets(:tone_440_stereo, 440, 1.0, 2)
 
     arrival =
       packets
@@ -165,10 +165,38 @@ defmodule SalixMeetNative.RecorderTest do
     SystemsClock.advance(20)
   end
 
+  defp fixture_packets(key, freq, seconds, channels) do
+    cache_key = {__MODULE__, :fixture_packets, key}
+
+    case SystemsRuntime.PersistentTerm.get(cache_key, nil) do
+      nil ->
+        packets = opus_packets(tone(freq, seconds, channels), channels)
+        SystemsRuntime.PersistentTerm.put(cache_key, packets)
+        packets
+
+      packets ->
+        packets
+    end
+  end
+
   defp tone(freq, seconds, channels) do
-    for i <- 0..(round(seconds * 48_000) - 1), into: <<>> do
-      s = round(:math.sin(2 * :math.pi() * freq * i / 48_000) * 8_000)
-      :binary.copy(<<s::signed-little-16>>, channels)
+    total = round(seconds * 48_000)
+
+    if total <= 0 do
+      <<>>
+    else
+      period = div(48_000, Integer.gcd(freq, 48_000))
+      tile_samples = min(total, period)
+
+      tile =
+        for i <- 0..(tile_samples - 1), into: <<>> do
+          s = round(:math.sin(2 * :math.pi() * freq * i / 48_000) * 8_000)
+          :binary.copy(<<s::signed-little-16>>, channels)
+        end
+
+      repeats = div(total, tile_samples)
+      tail_bytes = rem(total, tile_samples) * 2 * channels
+      :binary.copy(tile, repeats) <> binary_part(tile, 0, tail_bytes)
     end
   end
 

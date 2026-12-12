@@ -59,11 +59,9 @@ defmodule BridgeForTeams.PersonalBridge do
   personal links must be kept, this release is the rollback floor: turn the
   switch off and keep the code.
 
-  Each change advances `personal_link_version`: a link, an unlink by the
-  person on either side (`unlink_personal_link/1`,
-  `unlink_member_personal_link/3`) and erasure with the Comma account
-  (`erase_personal_links/1`). Removing the member deletes the row. A Team
-  Workspace that stops does not touch the personal link.
+  A link, unlink, or account erasure advances personal_link_version.
+  Removing the member deletes the row. A Team Workspace that stops leaves
+  the personal link in place.
 
   ## Live reads
 
@@ -300,23 +298,6 @@ defmodule BridgeForTeams.PersonalBridge do
   end
 
   def unlink_personal_link(_params), do: {:error, :invalid_params}
-
-  @doc """
-  From the dashboard: the signed-in member ends their own personal link in
-  `org`. `{:error, :not_found}` when they have none. Audited.
-  """
-  @spec unlink_member_personal_link(Organization.t(), User.t(), keyword()) ::
-          {:ok, link()} | {:error, :not_found}
-  def unlink_member_personal_link(%Organization{} = org, %User{} = user, opts \\ []) do
-    locked_unlink(org.id, "dashboard", opts, fn ->
-      from(m in OrgMembership,
-        where:
-          m.org_id == ^org.id and m.user_id == ^user.id and not is_nil(m.personal_comma_user_id),
-        lock: "FOR UPDATE"
-      )
-      |> Repo.one()
-    end)
-  end
 
   defp locked_unlink(org_id, source, opts, find) do
     now = SystemsClock.utc_now()

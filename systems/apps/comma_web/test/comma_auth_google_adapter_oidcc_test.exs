@@ -86,12 +86,24 @@ defmodule Comma.Auth.GoogleAdapter.OidccIntegrationTest do
     end
   end
 
-  setup do
+  setup_all do
+    {signing_key, public_key} = rsa_keypair("initial-kid")
+    {attacker_key, _attacker_public_key} = rsa_keypair("attacker-kid")
+    {rotated_key, rotated_public_key} = rsa_keypair("rotated-kid")
+
+    {:ok,
+     signing_key: signing_key,
+     public_key: public_key,
+     attacker_key: attacker_key,
+     rotated_key: rotated_key,
+     rotated_public_key: rotated_public_key}
+  end
+
+  setup %{signing_key: signing_key, public_key: public_key} do
     if :ets.whereis(Bandit.Clock) == :undefined do
       start_supervised!(Bandit.Clock)
     end
 
-    {signing_key, public_key} = rsa_keypair("initial-kid")
     test_pid = SystemsRuntime.Proc.self()
 
     state =
@@ -199,8 +211,7 @@ defmodule Comma.Auth.GoogleAdapter.OidccIntegrationTest do
   end
 
   test "rejects an ID token with a bad signature", context do
-    {attacker_key, _public_key} = rsa_keypair("attacker-kid")
-    forged = token(attacker_key, "initial-kid", claims(context.issuer))
+    forged = token(context.attacker_key, "initial-kid", claims(context.issuer))
 
     assert {:error, :invalid_google_credential} = verify(forged)
   end
@@ -227,14 +238,13 @@ defmodule Comma.Auth.GoogleAdapter.OidccIntegrationTest do
   end
 
   test "refreshes JWKS once and accepts a token with a newly published kid", context do
-    {rotated_key, rotated_public_key} = rsa_keypair("rotated-kid")
     requests_before = Agent.get(context.state, & &1.jwks_requests)
 
     Agent.update(context.state, fn state ->
-      %{state | keys: state.keys ++ [rotated_public_key]}
+      %{state | keys: state.keys ++ [context.rotated_public_key]}
     end)
 
-    rotated_token = token(rotated_key, "rotated-kid", claims(context.issuer))
+    rotated_token = token(context.rotated_key, "rotated-kid", claims(context.issuer))
 
     assert {:ok, %{"sub" => "google-user-1"}} = verify(rotated_token)
     assert Agent.get(context.state, & &1.jwks_requests) == requests_before + 1

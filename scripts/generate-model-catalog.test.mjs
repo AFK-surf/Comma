@@ -69,6 +69,17 @@ test("DeepSeek V4.1 Flash 1017 takes images on every route", () => {
   assert.equal(model.images, true);
 });
 
+test("the Claude catalog lists only declared effort levels", () => {
+  const snapshot = JSON.parse(readFileSync(new URL("./models-dev.snapshot.json", import.meta.url), "utf8"));
+  const { catalog } = buildCatalog(snapshot);
+  const efforts = (id) => catalog.models.find((model) => model.id === id).efforts;
+
+  assert.deepEqual(efforts("claude-haiku-4-5"), []);
+  assert.deepEqual(efforts("claude-sonnet-4-5"), []);
+  assert.deepEqual(efforts("claude-opus-4-5"), ["low", "medium", "high"]);
+  assert.deepEqual(efforts("claude-sonnet-5-5"), ["low", "medium", "high", "xhigh", "max"]);
+});
+
 test("a model or route the previous catalog offered is lost unless restored or removed", () => {
   const before = buildCatalog(input(), {}).catalog;
   const snapshot = input();

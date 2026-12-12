@@ -26,3 +26,6 @@ c_sources = ["native/kv_android.c"]
 [link.windows]
 c_sources = ["native/comma_kv.c"]
 libs = ["winsqlite3"]
+
+[link.test]
+c_sources = ["native/test_scratch.c"]

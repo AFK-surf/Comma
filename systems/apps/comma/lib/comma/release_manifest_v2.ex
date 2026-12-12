@@ -25,6 +25,27 @@ defmodule Comma.ReleaseManifestV2 do
               end)
             end)
             |> Map.delete("stepDefaults")
+  @manifest_digest (
+                     canonicalize = fn
+                       rec, value when is_map(value) ->
+                         value
+                         |> Enum.sort_by(fn {key, _} -> to_string(key) end)
+                         |> Map.new(fn {key, child} -> {key, rec.(rec, child)} end)
+
+                       rec, value when is_list(value) ->
+                         Enum.map(value, &rec.(rec, &1))
+
+                       _rec, value ->
+                         value
+                     end
+
+                     body =
+                       canonicalize.(canonicalize, @manifest)
+                       |> :json.encode()
+                       |> IO.iodata_to_binary()
+
+                     "sha256:" <> (:crypto.hash(:sha256, body) |> Base.encode16(case: :lower))
+                   )
   # Anchor discovery at the systems umbrella, whose location is stable both in
   # a repository checkout (`<repo>/systems`) and in the image builder (`/app`).
   # The repository root is not stable because Docker copies `systems/` to
@@ -219,7 +240,9 @@ defmodule Comma.ReleaseManifestV2 do
 
   def manifest, do: @manifest
 
-  def manifest_digest(manifest \\ @manifest) do
+  def manifest_digest, do: @manifest_digest
+
+  def manifest_digest(manifest) do
     body = manifest |> canonicalize() |> :json.encode() |> IO.iodata_to_binary()
     "sha256:" <> (:crypto.hash(:sha256, body) |> Base.encode16(case: :lower))
   end
@@ -304,7 +327,7 @@ defmodule Comma.ReleaseManifestV2 do
         &(MapSet.member?(ids, &1["before"]) and MapSet.member?(ids, &1["after"]))
       )
 
-    order_steps(steps, constraints, [])
+    do_order_steps(steps, constraints)
   end
 
   def source_inventory, do: @source_inventory
@@ -453,7 +476,7 @@ defmodule Comma.ReleaseManifestV2 do
         end) ->
           {:error, :infeasible_phase_ordering_constraint}
 
-        length(order_steps(steps, constraints, [])) != length(steps) ->
+        length(do_order_steps(steps, constraints)) != length(steps) ->
           {:error, :cyclic_ordering_constraints}
 
         true ->
@@ -475,31 +498,54 @@ defmodule Comma.ReleaseManifestV2 do
   defp ordering_stage(phase) when phase in ["exclusive", "legacy"], do: 1
   defp ordering_stage("contract"), do: 2
 
-  defp order_steps([], _constraints, ordered), do: Enum.reverse(ordered)
+  defp do_order_steps([], _constraints), do: []
 
-  defp order_steps(remaining, constraints, ordered) do
-    remaining_ids = MapSet.new(remaining, & &1["id"])
+  defp do_order_steps(steps, constraints) do
+    step_by_id = Enum.reduce(steps, %{}, fn step, acc -> Map.put_new(acc, step["id"], step) end)
+
+    {in_degree, dependents} =
+      Enum.reduce(constraints, {%{}, %{}}, fn %{"before" => before_id, "after" => after_id},
+                                              {deg, deps} ->
+        if Map.has_key?(step_by_id, before_id) and Map.has_key?(step_by_id, after_id) do
+          existing = Map.get(deps, before_id, MapSet.new())
+
+          if MapSet.member?(existing, after_id) do
+            {deg, deps}
+          else
+            {
+              Map.update(deg, after_id, 1, &(&1 + 1)),
+              Map.put(deps, before_id, MapSet.put(existing, after_id))
+            }
+          end
+        else
+          {deg, deps}
+        end
+      end)
 
     ready =
-      remaining
-      |> Enum.reject(fn step ->
-        Enum.any?(constraints, fn constraint ->
-          constraint["after"] == step["id"] and
-            MapSet.member?(remaining_ids, constraint["before"])
-        end)
+      Enum.reduce(step_by_id, :gb_sets.empty(), fn {id, _step}, set ->
+        if Map.get(in_degree, id, 0) == 0, do: :gb_sets.add(id, set), else: set
       end)
-      |> Enum.min_by(& &1["id"], fn -> nil end)
 
-    case ready do
-      nil ->
-        Enum.reverse(ordered)
+    pop_ready_steps(ready, in_degree, dependents, step_by_id, [])
+  end
 
-      step ->
-        order_steps(
-          Enum.reject(remaining, &(&1["id"] == step["id"])),
-          constraints,
-          [step | ordered]
-        )
+  defp pop_ready_steps(ready, in_degree, dependents, step_by_id, ordered) do
+    if :gb_sets.is_empty(ready) do
+      Enum.reverse(ordered)
+    else
+      {id, ready} = :gb_sets.take_smallest(ready)
+      step = Map.fetch!(step_by_id, id)
+
+      {ready, in_degree} =
+        Enum.reduce(Map.get(dependents, id, []), {ready, in_degree}, fn dep_id, {r, d} ->
+          next = Map.fetch!(d, dep_id) - 1
+          d = Map.put(d, dep_id, next)
+          r = if next == 0, do: :gb_sets.add(dep_id, r), else: r
+          {r, d}
+        end)
+
+      pop_ready_steps(ready, in_degree, dependents, step_by_id, [step | ordered])
     end
   end
 

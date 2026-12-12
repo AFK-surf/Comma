@@ -483,17 +483,6 @@ defmodule SalixWeb.RouterTest do
     assert content =~ "secret-token-value"
   end
 
-  defp put_vm_record(group_id, record) do
-    defaults = %{
-      "device_id" => SalixStore.Ids.new_device_id(),
-      "connector_id" => "connector-" <> group_id,
-      "env_id" => "env-" <> group_id,
-      "provider_resource_name" => record["provider_resource_id"]
-    }
-
-    {:ok, _, :created} = SalixStore.Compute.ensure_group_workload(Map.merge(defaults, record))
-  end
-
   defp site_req("http" <> _ = url) do
     uri = URI.parse(url)
     path = (uri.path || "/") <> if(uri.query, do: "?" <> uri.query, else: "")
@@ -634,17 +623,6 @@ defmodule SalixWeb.RouterTest do
 
   defp restore_env(app, key, nil), do: SystemsRuntime.delete_env(app, key)
   defp restore_env(app, key, value), do: SystemsRuntime.put_env(app, key, value)
-
-  defp start_bandit_retry!(spec_fun) do
-    Enum.find_value(1..10, fn _ ->
-      p = 40_000 + :erlang.phash2(SystemsRuntime.Proc.make_ref(), 20_000)
-
-      case ExUnit.Callbacks.start_supervised(spec_fun.(p), id: {:bandit_retry, p}) do
-        {:ok, _pid} -> p
-        {:error, _} -> nil
-      end
-    end) || raise "could not bind a test port after 10 attempts"
-  end
 
   defp slack_sig(secret, timestamp, raw_body) do
     mac =
@@ -900,7 +878,7 @@ defmodule SalixWeb.RouterTest do
 
   test "v1 CORS preflight succeeds before auth" do
     resp =
-      SalixWeb.TestSupport.EndpointClient.request!(:options, "/v1/admin/vm/worker-release",
+      SalixWeb.TestSupport.EndpointClient.request!(:options, "/v1/admin/tenants",
         headers: [
           {"origin", "http://127.0.0.1:5173"},
           {"access-control-request-method", "GET"},
@@ -1043,10 +1021,7 @@ defmodule SalixWeb.RouterTest do
   test "Slack Connect OAuth and Events verify exact raw body before routing" do
     start_supervised!(MockSlackOAuth)
 
-    port =
-      start_bandit_retry!(fn p ->
-        {Bandit, plug: MockSlackOAuth, port: p, thousand_island_options: [num_acceptors: 2]}
-      end)
+    port = SalixIM.TestSupport.BanditServer.start_plug!(MockSlackOAuth)
 
     api_base = "http://127.0.0.1:#{port}/api"
     secret = "slack-signing-secret"
@@ -1193,10 +1168,7 @@ defmodule SalixWeb.RouterTest do
   test "Telegram and Feishu provider connects support Commaboard installation lifecycle" do
     start_supervised!(MockIMProviderAPI)
 
-    port =
-      start_bandit_retry!(fn p ->
-        {Bandit, plug: MockIMProviderAPI, port: p, thousand_island_options: [num_acceptors: 2]}
-      end)
+    port = SalixIM.TestSupport.BanditServer.start_plug!(MockIMProviderAPI)
 
     SystemsRuntime.put_env(:salix_im, :telegram_api_base_url, "http://127.0.0.1:#{port}/telegram")
     SystemsRuntime.put_env(:salix_im, :feishu_api_base_url, "http://127.0.0.1:#{port}/open-apis")
@@ -1357,10 +1329,7 @@ defmodule SalixWeb.RouterTest do
   test "two Feishu apps of one tenant each verify and sign in with their own secrets" do
     start_supervised!(MockIMProviderAPI)
 
-    port =
-      start_bandit_retry!(fn p ->
-        {Bandit, plug: MockIMProviderAPI, port: p, thousand_island_options: [num_acceptors: 2]}
-      end)
+    port = SalixIM.TestSupport.BanditServer.start_plug!(MockIMProviderAPI)
 
     SystemsRuntime.put_env(:salix_im, :feishu_api_base_url, "http://127.0.0.1:#{port}/open-apis")
     SalixIM.Provider.Feishu.API.reset_token_cache()
@@ -1469,10 +1438,7 @@ defmodule SalixWeb.RouterTest do
   test "Feishu provider webhook verifies, routes, and dedupes into the group router session" do
     start_supervised!(MockIMProviderAPI)
 
-    port =
-      start_bandit_retry!(fn p ->
-        {Bandit, plug: MockIMProviderAPI, port: p, thousand_island_options: [num_acceptors: 2]}
-      end)
+    port = SalixIM.TestSupport.BanditServer.start_plug!(MockIMProviderAPI)
 
     SystemsRuntime.put_env(:salix_im, :feishu_api_base_url, "http://127.0.0.1:#{port}/open-apis")
 
@@ -4369,179 +4335,6 @@ defmodule SalixWeb.RouterTest do
            ).status == 412
   end
 
-  test "vm default-config: admin CRUD, write-only secrets, tenant-key denied" do
-    on_exit(fn -> SalixWeb.CloudVM.delete_default_vm_config() end)
-
-    assert treq(:get, "/v1/admin/vm/default-config").status == 401
-    assert req(:get, "/v1/admin/vm/default-config").body == %{}
-
-    put =
-      req(:put, "/v1/admin/vm/default-config",
-        json: %{
-          default_provider: "cloudflare",
-          providers: %{
-            cloudflare: %{
-              enabled: true,
-              gateway_base_url: "https://gateway.example.test",
-              gateway_secret: "admin-vm-secret"
-            }
-          }
-        }
-      )
-
-    assert put.status == 200
-    assert put.body["providers"]["cloudflare"]["gateway_secret_configured"] == true
-    refute Map.has_key?(put.body["providers"]["cloudflare"], "gateway_secret")
-
-    assert req(:put, "/v1/admin/vm/default-config", json: %{default_provider: "nope"}).status ==
-             400
-
-    {:ok, default_tenant} = Salix.Control.Tenants.create(%{})
-    assert {:ok, cfg} = SalixWeb.CloudVM.cloudflare_config(default_tenant["tenant_id"])
-    assert cfg.secret == "admin-vm-secret"
-
-    {:ok, platform_tenant} =
-      Salix.Control.Tenants.create(%{
-        "config" => Jason.encode!(%{"vm" => %{"config_source" => "platform"}})
-      })
-
-    assert {:ok, cfg} = SalixWeb.CloudVM.cloudflare_config(platform_tenant["tenant_id"])
-    assert cfg.secret == "admin-vm-secret"
-
-    assert req(:delete, "/v1/admin/vm/default-config").body["status"] == "deleted"
-    assert req(:get, "/v1/admin/vm/default-config").body == %{}
-  end
-
-  test "image release API fences managed starts and reports active Group claims" do
-    maintenance_id = "image-release-test"
-    on_exit(fn -> S3.delete(Keys.ctl_vm_maintenance()) end)
-
-    cloud_group = SalixStore.Ids.new_group_id(tenant_id())
-    source_group = SalixStore.Ids.new_group_id(tenant_id())
-    archived_group = SalixStore.Ids.new_group_id(tenant_id())
-
-    put_vm_record(cloud_group, %{
-      "tenant_id" => tenant_id(),
-      "group_id" => cloud_group,
-      "provider" => "cloudflare",
-      "provider_resource_id" => "sandbox-image-release",
-      "status" => "ready"
-    })
-
-    put_vm_record(source_group, %{
-      "tenant_id" => tenant_id(),
-      "group_id" => source_group,
-      "provider" => "cloudflare",
-      "provider_resource_id" => "sandbox-source",
-      "status" => "ready"
-    })
-
-    put_vm_record(archived_group, %{
-      "tenant_id" => tenant_id(),
-      "group_id" => archived_group,
-      "provider" => "cloudflare",
-      "provider_resource_id" => "sandbox-archived-image-release",
-      "status" => "archived",
-      "archive" => %{
-        "type" => "connector_tar_gz_chunks",
-        "storage" => "r2",
-        "operation" => "archive-recorded",
-        "byte_size" => 4,
-        "chunk_size" => 4 * 1024 * 1024,
-        "chunk_count" => 1,
-        "sessions" => 0
-      },
-      "connector_archive" => %{
-        "type" => "connector_tar_gz_chunks",
-        "storage" => "r2",
-        "operation" => "archive-recorded",
-        "byte_size" => 4,
-        "chunk_count" => 1,
-        "archived_at" => 1
-      }
-    })
-
-    assert treq(:post, "/v1/admin/vm/image-release/prepare",
-             json: %{maintenance_id: maintenance_id}
-           ).status == 401
-
-    assert {:ok, "direct-probe"} =
-             Compute.begin_cloudflare_direct_gateway_attempt("direct-probe")
-
-    assert {:ok, "group-start"} =
-             Compute.begin_cloudflare_gateway_attempt(source_group, "group-start")
-
-    assert req(:post, "/v1/admin/vm/image-release/prepare",
-             json: %{maintenance_id: maintenance_id}
-           ).body["maintenance_id"] == maintenance_id
-
-    assert req(
-             :get,
-             "/v1/admin/vm/image-release/workloads?maintenance_id=#{maintenance_id}&limit=100"
-           ).status == 503
-
-    assert :ok = Compute.finish_cloudflare_direct_gateway_attempt("direct-probe")
-
-    page =
-      req(
-        :get,
-        "/v1/admin/vm/image-release/workloads?maintenance_id=#{maintenance_id}&limit=100"
-      ).body
-
-    assert Enum.any?(page["data"], &(&1["group_id"] == cloud_group))
-
-    assert Enum.find(page["data"], &(&1["group_id"] == archived_group))[
-             "archive_recorded"
-           ] == true
-
-    assert Enum.find(page["data"], &(&1["group_id"] == cloud_group))[
-             "gateway_attempt_count"
-           ] == 0
-
-    assert Enum.find(page["data"], &(&1["group_id"] == source_group))[
-             "gateway_attempt_count"
-           ] == 1
-
-    assert :ok = Compute.finish_cloudflare_gateway_attempt(source_group, "group-start")
-
-    assert {:error, {:vm_service_upgrading, _}} =
-             Compute.begin_cloudflare_gateway_attempt(cloud_group, "late-image-release-call")
-
-    assert req(:post, "/v1/admin/vm/image-release/finish",
-             json: %{maintenance_id: "other-release"}
-           ).status == 409
-
-    assert req(:post, "/v1/admin/vm/image-release/finish",
-             json: %{maintenance_id: maintenance_id}
-           ).body["error"] == "vm_maintenance_phase_mismatch"
-
-    assert req(:post, "/v1/admin/vm/image-release/deploying",
-             json: %{maintenance_id: maintenance_id}
-           ).body["phase"] == "deploying"
-
-    assert req(:get, "/v1/admin/vm/image-release/status").body["maintenance"]["phase"] ==
-             "deploying"
-
-    assert req(:post, "/v1/admin/vm/image-release/prepare",
-             json: %{maintenance_id: maintenance_id}
-           ).body["phase"] == "deploying"
-
-    assert req(
-             :get,
-             "/v1/admin/vm/image-release/workloads?maintenance_id=#{maintenance_id}&limit=100"
-           ).status == 200
-
-    assert req(:post, "/v1/admin/vm/image-release/cancel",
-             json: %{maintenance_id: maintenance_id}
-           ).body["error"] == "vm_maintenance_phase_mismatch"
-
-    assert req(:post, "/v1/admin/vm/image-release/finish",
-             json: %{maintenance_id: maintenance_id}
-           ).body["status"] == "released"
-
-    assert req(:get, "/v1/admin/vm/image-release/status").body["maintenance"] == nil
-  end
-
   test "a known app_id resolves at the route level in two point reads", %{
     tenant_id: tenant_id
   } do
@@ -4611,10 +4404,7 @@ defmodule SalixWeb.RouterTest do
     setup %{tenant_id: tenant_id} do
       start_supervised!(MockSlackOAuth)
 
-      port =
-        start_bandit_retry!(fn p ->
-          {Bandit, plug: MockSlackOAuth, port: p, thousand_island_options: [num_acceptors: 2]}
-        end)
+      port = SalixIM.TestSupport.BanditServer.start_plug!(MockSlackOAuth)
 
       SystemsRuntime.put_env(:salix_im, :slack_api_base_url, "http://127.0.0.1:#{port}/api")
       MockSlackOAuth.respond(&slash_slack_response/1)
@@ -4965,12 +4755,12 @@ defmodule SalixWeb.RouterTest do
       owner = SystemsRuntime.Proc.self()
 
       MockSlackOAuth.respond(fn
-        %{method: "conversations.members"} ->
-          SystemsRuntime.Proc.send(owner, {:slow_members_pid, SystemsRuntime.Proc.self()})
+        %{method: "users.info"} ->
+          SystemsRuntime.Proc.send(owner, {:slow_user_pid, SystemsRuntime.Proc.self()})
 
           SystemsRuntime.Proc.receive do
-            :release_slow_members ->
-              %{"ok" => true, "members" => ["U-OWNER", "U-SLASH"]}
+            :release_slow_user ->
+              %{"ok" => true, "user" => %{"id" => "U-SLASH", "team_id" => "T1"}}
           end
 
         req ->
@@ -4979,7 +4769,7 @@ defmodule SalixWeb.RouterTest do
 
       on_exit(fn ->
         receive do
-          {:slow_members_pid, pid} -> SystemsRuntime.Proc.send(pid, :release_slow_members)
+          {:slow_user_pid, pid} -> SystemsRuntime.Proc.send(pid, :release_slow_user)
         after
           0 -> :ok
         end
@@ -5072,10 +4862,7 @@ defmodule SalixWeb.RouterTest do
          %{tenant_id: tenant_id} do
       prev_qq_api = SystemsRuntime.get_env(:salix_im, :qq_api_base_url)
 
-      qq_port =
-        start_bandit_retry!(fn p ->
-          {Bandit, plug: MockQQAPI, port: p, thousand_island_options: [num_acceptors: 2]}
-        end)
+      qq_port = SalixIM.TestSupport.BanditServer.start_plug!(MockQQAPI)
 
       SystemsRuntime.put_env(:salix_im, :qq_api_base_url, "http://127.0.0.1:#{qq_port}")
       SalixIM.Provider.QQ.API.reset_token_cache()
@@ -5210,10 +4997,7 @@ defmodule SalixWeb.RouterTest do
          %{tenant_id: tenant_id} do
       prev_lark_api = SystemsRuntime.get_env(:salix_im, :lark_api_base_url)
 
-      lark_port =
-        start_bandit_retry!(fn p ->
-          {Bandit, plug: MockLarkWebhookAPI, port: p, thousand_island_options: [num_acceptors: 2]}
-        end)
+      lark_port = SalixIM.TestSupport.BanditServer.start_plug!(MockLarkWebhookAPI)
 
       SystemsRuntime.put_env(
         :salix_im,
@@ -5372,10 +5156,7 @@ defmodule SalixWeb.RouterTest do
        %{tenant_id: tenant_id} do
     start_supervised!(MockSlackOAuth)
 
-    port =
-      start_bandit_retry!(fn p ->
-        {Bandit, plug: MockSlackOAuth, port: p, thousand_island_options: [num_acceptors: 2]}
-      end)
+    port = SalixIM.TestSupport.BanditServer.start_plug!(MockSlackOAuth)
 
     SystemsRuntime.put_env(:salix_im, :slack_api_base_url, "http://127.0.0.1:#{port}/api")
 

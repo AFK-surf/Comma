@@ -311,7 +311,7 @@ defmodule BridgeForTeamsWeb.DashboardSettings do
   keys, beside the plain choice when a subscription serves it too (whose
   `key_sources` then say it is also available pay-per-use). `catalog` also
   holds allowed and default choices that the catalog does not name, and the
-  models a custom endpoint lists. `servable_status` is `"unavailable"` when
+  models that subscriptions or Custom endpoints list. `servable_status` is `"unavailable"` when
   what serves each model could not be read.
 
   `platform_router` is the org's platform Router (`%{"model", "label"}`,
@@ -380,12 +380,12 @@ defmodule BridgeForTeamsWeb.DashboardSettings do
 
   # The plain choice of each catalog model that a subscription serves or
   # nothing serves, and the pay-per-use choice of each model a key serves,
-  # then the pay-per-use choices of the models a custom endpoint lists.
+  # including models that subscriptions or Custom endpoints list outside the catalog.
   defp offered_choices(catalog, served) do
     names = MapSet.new(catalog, & &1["choice"]["model"])
 
     listed =
-      for {id, model} <- served, is_nil(model["vendor"]), not MapSet.member?(names, id) do
+      for {id, model} <- served, model["in_catalog"] == false, not MapSet.member?(names, id) do
         choice = Models.normalize(%{"kind" => "catalog", "model" => id})
 
         %{"key" => Models.key(choice), "choice" => choice, "label" => model["label"]}

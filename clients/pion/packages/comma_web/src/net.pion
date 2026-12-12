@@ -450,6 +450,8 @@ fn WebApp::run(self : WebApp, e : comma_core::Effect) -> Unit {
     comma_core::Effect::MeshCancel(_) | comma_core::Effect::MeshReset | comma_core::Effect::MeshUncarry(_) => ()
     // (no mesh in the browser: no socket through Salix either)
     comma_core::Effect::MeshCarry(id, _, _) => self.inputs.push(comma_core::Input::MeshCarried(id, Err("unsupported")))
+    // (a page cannot read the system's idle time: no presence)
+    comma_core::Effect::ReadIdle(id) => self.inputs.push(comma_core::Input::IdleRead(id, -1.0))
   }
 }
 

@@ -4,15 +4,22 @@ import {
   type ProactivitySettings,
   type ProactivityState,
 } from "@comma/native-bridge";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import * as context from "../companion-context";
 
 import sensorConfigureFixture from "./fixtures/sensor-configure.json";
 
-import type { PersistedGovernance } from "../arbiter-and-governance";
+import { ProactiveProposalsService } from "../tr-orchestrator";
+import { FakeProactiveApi } from "./proactive-fakes";
+import { createSlackResolver } from "../proactive-api";
+import {
+  ActiveProposalArbiter,
+  type PersistedGovernance,
+} from "../arbiter-and-governance";
 import type { FileCardHostEvent, FileCardShow } from "../file-card-host-bridge";
 import type { FileDecideRequest, FileDecideResponse } from "../lane-f-engine";
 import type { PrewarmedFile } from "../spotlight-prewarm";
-import { proactivityLabels } from "../proactivity-labels";
+import { proactivityLabels } from "../labels";
 import {
   cardFitsText,
   gatedProactivityProvider,
@@ -24,6 +31,7 @@ import {
   type SensorHandle,
   configureMessage,
 } from "../proactivity-service";
+import { BROWSER_BUNDLE_IDS } from "../scope-and-veto";
 import { UNREADABLE_FOCUS, type SensorEvents } from "../sensor-bridge";
 import type { MainToSensor, SensorFocus } from "../sensor-protocol";
 import { focus, HOME, testClock } from "./fakes";
@@ -56,9 +64,12 @@ const SURE: FileDecideResponse = {
 };
 
 function setup({
+  authorizedDocRoots,
+  pickDocFolder,
   autoShown = true,
   feature = true,
   fileDecide,
+  resolveSlack,
   stored,
   realpath,
   load,
@@ -69,6 +80,8 @@ function setup({
   thumbnail,
   monotonic,
 }: {
+  authorizedDocRoots?: ProactivityServiceDeps["authorizedDocRoots"];
+  pickDocFolder?: ProactivityServiceDeps["pickDocFolder"];
   /** Makes each sensor stop wait for this promise. */
   holdStop?: () => Promise<void>;
   /** One inode for every path unless given. */
@@ -86,7 +99,8 @@ function setup({
   autoShown?: boolean;
   /** The server's Proactivity flag for the account (on unless a test turns it off). */
   feature?: boolean;
-  fileDecide?: (request: FileDecideRequest) => Promise<FileDecideResponse | null>;
+  fileDecide?: ProactivityServiceDeps["fileDecide"];
+  resolveSlack?: ProactivityServiceDeps["resolveSlack"];
   stored?: PersistedGovernance;
 } = {}) {
   const clock = testClock();
@@ -137,7 +151,9 @@ function setup({
   });
   const service = new ProactivityService({
     clock: serviceClock,
+    resolveSlack,
     homeDirectory: HOME,
+    ...(pickDocFolder ? { pickDocFolder } : {}),
     createSensor: (sensorEvents) => {
       events = sensorEvents;
       return makeSensor();
@@ -171,14 +187,15 @@ function setup({
     spotlight: async () => ({ paths: [], truncated: false }),
     thumbnail: thumbnail ?? (async () => "iVBORw0KGgo="),
     sampleThumbnail: () => "c2FtcGxl",
+    ...(authorizedDocRoots ? { authorizedDocRoots } : {}),
     ...(realpath ? { realpath } : {}),
     ...(watchFiles ? { watchFiles } : {}),
     ...(prewarmFiles ? { prewarmFiles } : {}),
     ...(fileDecide
       ? {
-          fileDecide: async (request: FileDecideRequest) => {
+          fileDecide: async (request: FileDecideRequest, signal: AbortSignal) => {
             decideCalls.push(request);
-            return fileDecide(request);
+            return fileDecide(request, signal);
           },
         }
       : {}),
@@ -229,6 +246,8 @@ type T = ReturnType<typeof setup>;
 /** Sends `value` and lets it settle (250 ms). */
 async function type(t: T, value: SensorFocus, settleMs = 250) {
   t.events().focus(value);
+  if (value.window?.anchorUrl?.startsWith("https://app.slack.com/client/"))
+    await t.clock.advanceTo(t.clock.now());
   await t.clock.advanceTo(t.clock.now() + settleMs);
   await t.clock.advanceTo(t.clock.now());
 }
@@ -256,7 +275,513 @@ async function withScreenshot(t: T, settings?: ProactivitySettings) {
   await copied(t, SHOT);
 }
 
+const THREAD = "https://team.slack.com/archives/C123456/p1700000000123456";
+const WEB =
+  "https://app.slack.com/client/T123456/C123456/thread/C123456-1700000000.123456";
+const VISIBLE = { team: "T123456", host: "team", channel: "C123456" };
+const ISSUE = "https://github.com/acme/api/issues/7";
+function discussion(
+  bundleId: string,
+  text: string,
+  url: string | null = null
+): SensorFocus {
+  const browser = BROWSER_BUNDLE_IDS.includes(bundleId);
+  const sample = browser
+    ? focus("", { bundleId, veto: "not_allowlisted", elementHash: null })
+    : focus(text, { bundleId });
+  return {
+    ...sample,
+    window: { ...sample.window!, anchorUrl: browser ? url : null },
+    element: browser ? null : sample.element,
+  };
+}
+
+const browserPage = (url: string | null) => discussion("com.google.Chrome", "", url);
+const nativeReply = (text: string) => discussion("com.tinyspeck.slackmacgap", text);
+
+async function withDiscussion(
+  fileDecide: NonNullable<ProactivityServiceDeps["fileDecide"]> = async () => SURE,
+  resolveSlack: ProactivityServiceDeps["resolveSlack"] = async () => VISIBLE
+) {
+  const t = setup({ fileDecide, resolveSlack });
+  await t.enable({ ...t.on, fileCloudRankEnabled: true });
+  await copied(t, HOME + "/Downloads/budget.pdf");
+  // No fresh file and no lexical cue. The thread alone admits these decisions.
+  await t.clock.advanceTo(t.clock.now() + 181_000);
+  return t;
+}
+
+describe("Lane F thread references", () => {
+  it("keeps copy_then_switch while resolving Slack and shares one history and cooldown with archives", async () => {
+    const result = Promise.withResolvers<typeof VISIBLE>();
+    const lookup = vi.fn(() => result.promise);
+    const t = await withDiscussion(async () => null, lookup);
+    const fake = new FakeProactiveApi();
+    const proposals = new ProactiveProposalsService({
+      clock: t.clock,
+      api: fake.api,
+      overlay: { setProposalOverlay: vi.fn() },
+      arbiter: new ActiveProposalArbiter({ hideFileCard: vi.fn() }),
+      deviceId: () => "mac",
+      userId: () => "owner",
+      publishPreview: vi.fn(),
+      fallbackRect: () => ({ x: 0, y: 0, width: 1000, height: 800 }),
+      chooseSavePath: async () => null,
+      openExternal: async () => undefined,
+      station: {
+        state: vi.fn(),
+        setPreference: vi.fn(),
+        setChoice: vi.fn(),
+        clearChoice: vi.fn(),
+        recordConfirmation: vi.fn(),
+      },
+    });
+    proposals.setAuthorization({ sessionId: "s1", workspaceId: "w1" });
+    proposals.setFeatureEnabled(true);
+    proposals.sensorRunning(true);
+    proposals.setEligibility({ soleMemberPersonal: true, automaticMessages: true });
+    t.service.setAnchorObserver(proposals);
+    await type(t, browserPage(ISSUE));
+    t.events().clipboard({ type: "clipboard", changeCount: 35, filePaths: [] });
+    await type(t, browserPage(WEB));
+    const triggers = () => fake.called("anchorTrigger").map((call) => call.args[0]);
+    expect(triggers()).toMatchObject([
+      { anchor_key: "github:acme/api/issues/7", breakpoint_kind: "copy_then_switch" },
+    ]);
+    result.resolve(VISIBLE);
+    await t.clock.advanceTo(t.clock.now());
+    await t.clock.advanceTo(t.clock.now() + 250);
+    const reply = THREAD.replace(
+      "p1700000000123456",
+      "p1700000000999999?thread_ts=1700000000.123456"
+    );
+    for (const url of [THREAD, reply, WEB]) {
+      await type(t, browserPage(null));
+      await type(t, browserPage(url));
+    }
+    await type(t, browserPage(ISSUE + "8"));
+    await type(t, browserPage(null));
+    const key = "slack:team/C123456/1700000000.123456";
+    expect(lookup).toHaveBeenCalledTimes(1);
+    expect(triggers()).toMatchObject([
+      {},
+      { anchor_key: key },
+      {
+        companion_anchors: expect.arrayContaining([
+          { anchor_type: "slack", anchor_key: key },
+        ]),
+      },
+    ]);
+    expect(t.decideCalls.filter((c) => c.anchor?.key === key)).toHaveLength(1);
+  });
+
+  it("ranks an archive directly even after a denied web lookup", async () => {
+    const lookup = vi.fn(async () => "denied" as const);
+    const t = await withDiscussion(async () => null, lookup);
+    await type(t, browserPage(WEB));
+    await type(t, browserPage(THREAD));
+    expect(lookup).toHaveBeenCalledTimes(1);
+    expect(t.decideCalls).toMatchObject([
+      { anchor: { key: "slack:team/C123456/1700000000.123456" } },
+    ]);
+  });
+
+  it("discards a revoked lookup when the new session is resolving the same channel", async () => {
+    const old = Promise.withResolvers<typeof VISIBLE>();
+    const current = Promise.withResolvers<typeof VISIBLE>();
+    const lookup = vi
+      .fn(() => current.promise)
+      .mockImplementationOnce(() => old.promise);
+    const t = await withDiscussion(undefined, lookup);
+    const seen: string[] = [];
+    t.service.setAnchorObserver({
+      focus: ({ url }) => {
+        if (url) seen.push(url);
+      },
+      privacyVeto: vi.fn(),
+      clipboard: vi.fn(),
+      sensorRunning: vi.fn(),
+    });
+    await type(t, browserPage(WEB));
+    t.service.setAuthorization({ sessionId: "s2", workspaceId: "w1" });
+    await type(t, browserPage(WEB));
+    expect(lookup).toHaveBeenCalledTimes(2);
+    old.resolve(VISIBLE);
+    await t.clock.advanceTo(t.clock.now());
+    expect(seen).toEqual([]);
+    current.resolve({ ...VISIBLE, host: "current" });
+    await t.clock.advanceTo(t.clock.now());
+    expect(seen).toEqual([THREAD.replace("team.", "current.")]);
+  });
+
+  it("coalesces Slack lookup and ignores an answer after a window change but caches the channel", async () => {
+    for (const change of ["other app", "same channel in another window"]) {
+      const result = Promise.withResolvers<typeof VISIBLE>();
+      const lookup = vi.fn(() => result.promise);
+      const t = await withDiscussion(undefined, lookup);
+      const seen: string[] = [];
+      t.service.setAnchorObserver({
+        focus: ({ url }) => {
+          if (url) seen.push(url);
+        },
+        privacyVeto: () => undefined,
+        clipboard: () => undefined,
+        sensorRunning: () => undefined,
+      });
+      await type(t, browserPage(WEB));
+      await type(t, browserPage(WEB));
+      expect(lookup).toHaveBeenCalledTimes(1);
+      if (change === "other app") await type(t, focus("", { windowId: 43 }));
+      else {
+        const next = browserPage(WEB);
+        await type(t, { ...next, window: { ...next.window!, windowId: 43 } });
+      }
+      result.resolve(VISIBLE);
+      await t.clock.advanceTo(t.clock.now());
+      await t.clock.advanceTo(t.clock.now() + 500);
+      expect(seen).toEqual([]);
+      expect(t.decideCalls).toEqual([]);
+      expect(t.shown).toEqual([]);
+      await type(t, browserPage(WEB));
+      expect(lookup).toHaveBeenCalledTimes(1);
+      expect(seen).toEqual([THREAD]);
+    }
+  });
+
+  it("only ranks the latest Slack channel when lookups resolve in reverse order", async () => {
+    const first = Promise.withResolvers<typeof VISIBLE>();
+    const second = Promise.withResolvers<typeof VISIBLE>();
+    const t = await withDiscussion(
+      async () => null,
+      (_, __, channel) => (channel === VISIBLE.channel ? first.promise : second.promise)
+    );
+    await type(t, browserPage(WEB));
+    await type(t, browserPage(WEB.replaceAll(VISIBLE.channel, "C999999")));
+    second.resolve({ ...VISIBLE, channel: "C999999" });
+    await t.clock.advanceTo(t.clock.now());
+    first.resolve(VISIBLE);
+    await t.clock.advanceTo(t.clock.now() + 500);
+    expect(t.decideCalls).toMatchObject([
+      { anchor: { key: "slack:team/C999999/1700000000.123456" } },
+    ]);
+  });
+
+  it("evicts the least recently used channel when the lookup cache is full", async () => {
+    const lookup = vi.fn(async () => "denied" as const);
+    const t = await withDiscussion(undefined, lookup);
+    const visit = (n: number) =>
+      type(t, browserPage(WEB.replaceAll(VISIBLE.channel, "C" + (100000 + n))), 0);
+    for (let i = 0; i < 512; i++) await visit(i);
+    await visit(0);
+    await visit(512);
+    await visit(0);
+    expect(lookup).toHaveBeenCalledTimes(513);
+    await visit(1);
+    expect(lookup).toHaveBeenCalledTimes(514);
+  });
+
+  it("retries only on focus after ten minutes for refusals or thirty seconds for transient failures", async () => {
+    for (const status of [403, 503, 0]) {
+      const send = vi
+        .fn(async () => Response.json(VISIBLE))
+        .mockImplementationOnce(() =>
+          status
+            ? Promise.resolve(Response.json({}, { status }))
+            : Promise.withResolvers<Response>().promise
+        );
+      const lookup = createSlackResolver({
+        lease: () => ({
+          authorityInstanceId: "a",
+          audience: "comma-api",
+          sessionId: "s1",
+          generation: 1,
+        }),
+        send,
+      });
+      const t = await withDiscussion(undefined, lookup);
+      const retryAt =
+        t.clock.now() + (status === 403 ? 600_000 : status === 503 ? 30_000 : 33_000);
+      await type(t, browserPage(WEB));
+      await t.clock.advanceTo(retryAt - 1);
+      await type(t, browserPage(WEB), 0);
+      expect(t.decideCalls).toEqual([]);
+      expect(t.shown).toEqual([]);
+      await t.clock.advanceTo(retryAt);
+      expect(send).toHaveBeenCalledTimes(1);
+      await type(t, browserPage(WEB));
+      expect(send).toHaveBeenCalledTimes(2);
+      expect(t.decideCalls).toMatchObject([
+        { anchor: { key: "slack:team/C123456/1700000000.123456" } },
+      ]);
+    }
+  });
+
+  it("does not rank or show a card for a short native reply without an anchor", async () => {
+    const t = await withDiscussion();
+    for (const text of ["", "好", ""]) await type(t, nativeReply(text));
+    expect(t.decideCalls).toEqual([]);
+    expect(t.shown).toEqual([]);
+  });
+
+  it.each([
+    [THREAD, "slack:team/C123456/1700000000.123456"],
+    [ISSUE, "github:acme/api/issues/7"],
+    ["https://team.feishu.cn/messenger/chat/oc_ab", "feishu:oc_ab"],
+    ["https://team.larksuite.com/messenger/thread/omt_abc", "lark:omt_abc"],
+    ["https://linear.app/team/issue/API-2", "linear:team/API-2"],
+    ["https://mail.google.com/mail/u/0/#inbox/abcdefgh", "gmail:abcdefgh"],
+    ["https://outlook.live.com/mail/id/abcdefgh%3D", "outlook:abcdefgh="],
+  ])(
+    "uses the window alone for %s and follows it until a private focus",
+    async (url, key) => {
+      const t = await withDiscussion();
+      const page = browserPage(url);
+      await type(t, page);
+      expect(t.decideCalls).toMatchObject([
+        { input_text: "", anchor: { type: key.split(":")[0], key } },
+      ]);
+      expect(t.shown).toMatchObject([
+        {
+          actionMode: "copy_or_drag",
+          anchorRect: page.window!.frame,
+          placement: { kind: "inside", avoidRect: null },
+          targetWindowNumber: 42,
+        },
+      ]);
+      page.window!.frame = { ...page.window!.frame!, height: 660 };
+      await type(t, page);
+      expect(t.decideCalls).toHaveLength(1);
+      expect(t.host.at(-1)).toContain(":660:inside");
+      t.events().focus(focus("", { veto: "secure_field" }));
+      expect(t.host.at(-1)).toBe("hide:" + t.shown[0]!.cardId + ":immediate");
+    }
+  );
+
+  it("never accesses the browser field even when the sensor supplies one", async () => {
+    const t = await withDiscussion();
+    const page = browserPage(ISSUE);
+    const element = focus("private").element!;
+    const read = vi.fn(() => "private");
+    Object.defineProperty(element, "value", { get: read });
+    await type(t, { ...page, element });
+    expect(read).not.toHaveBeenCalled();
+    expect(t.decideCalls).toMatchObject([{ input_text: "" }]);
+    t.events().focus(focus("", { windowId: 43 }));
+    expect(t.host.at(-1)).toBe("hide:" + t.shown[0]!.cardId + ":immediate");
+  });
+
+  it("cancels on a same-title tab change or privacy veto and drops late answers", async () => {
+    const signals: AbortSignal[] = [];
+    const answer = Promise.withResolvers<FileDecideResponse>();
+    const t = await withDiscussion(async (_, signal) => {
+      signals.push(signal);
+      return answer.promise;
+    });
+    await type(t, browserPage(ISSUE));
+    const page = browserPage(THREAD);
+    t.events().focus(page);
+    expect(signals[0]?.aborted).toBe(true);
+    await type(t, page);
+    expect(signals[1]?.aborted).toBe(false);
+    t.events().focus({ ...browserPage(null), veto: "blocked_window" });
+    expect(signals[1]?.aborted).toBe(true);
+    answer.resolve(SURE);
+    await t.clock.advanceTo(t.clock.now());
+    expect(t.shown).toEqual([]);
+  });
+
+  it("withdraws a thread card when ranking stops even if local matching stays on", async () => {
+    const t = await withDiscussion();
+    await type(t, browserPage(ISSUE));
+    expect(t.shown).toHaveLength(1);
+    await t.service.applySettings({
+      ...t.on,
+      fileCloudRankEnabled: false,
+      fileLocalMatchEnabled: true,
+    });
+    expect(t.host.at(-1)).toBe("hide:" + t.shown[0]!.cardId + ":immediate");
+  });
+
+  it("aborts on a window switch before the server answers", async () => {
+    const answer = Promise.withResolvers<FileDecideResponse>();
+    const signals: AbortSignal[] = [];
+    const t = await withDiscussion(async (_, signal) => {
+      signals.push(signal);
+      return answer.promise;
+    });
+    await type(t, browserPage(THREAD));
+    t.events().focus(focus("", { windowId: 43 }));
+    expect(signals[0]?.aborted).toBe(true);
+    answer.resolve(SURE);
+    await t.clock.advanceTo(t.clock.now());
+    expect(t.shown).toEqual([]);
+  });
+
+  it("shows at the latest window bounds if the tab moves during ranking", async () => {
+    const answer = Promise.withResolvers<FileDecideResponse>();
+    const t = await withDiscussion(() => answer.promise);
+    const page = browserPage(ISSUE);
+    await type(t, page);
+    const frame = { x: 320, y: 150, width: 1200, height: 850 };
+    t.events().focus({ ...page, window: { ...page.window!, frame } });
+    answer.resolve(SURE);
+    await t.clock.advanceTo(t.clock.now());
+    expect(t.shown[0]?.anchorRect).toEqual(frame);
+    expect(t.decideCalls).toHaveLength(1);
+  });
+
+  it("shares two calls per rolling 15 minutes across visits and skips focus jitter for 10 seconds", async () => {
+    const t = await withDiscussion(async () => null);
+    const page = browserPage(ISSUE);
+    await type(t, page);
+    const first = t.clock.now();
+    const refocus = async (epoch: number, elapsed: number) => {
+      await t.clock.advanceTo(first + elapsed - 250);
+      await type(t, { ...page, focusChangeEpoch: epoch });
+    };
+    expect(t.decideCalls).toHaveLength(1);
+    await type(t, browserPage(THREAD));
+    await refocus(2, 9_750);
+    expect(t.decideCalls).toHaveLength(2);
+    await refocus(3, 10_000);
+    expect(t.decideCalls).toHaveLength(3);
+    await refocus(4, 15 * 60_000 - 250);
+    expect(t.decideCalls).toHaveLength(3);
+    await refocus(5, 15 * 60_000);
+    expect(t.decideCalls).toHaveLength(4);
+    expect(t.shown).toEqual([]);
+  });
+
+  it("keeps short, private, refused and cloud-disabled cases local", async () => {
+    const t = await withDiscussion();
+    await copied(t, SHOT, 6);
+    await type(t, focus("好"));
+    for (const url of [
+      null,
+      THREAD + "?thread_ts=1234567890123.123456",
+      "https://team.slack.com/archives/C" + "A".repeat(245) + "/p1700000000123456",
+      "https://linear.app/team/issue/ABCDEFGHIJK-1",
+      "https://linear.app/team/issue/A-1234567890",
+      "https://www.notion.so/" + "a".repeat(32),
+      "https://drive.google.com/file/d/abcdefghijklmnopqrst/view",
+      "https://github.com/acme/api/actions/runs/7",
+    ]) {
+      await type(t, browserPage(url));
+    }
+    const page = browserPage(ISSUE);
+    await type(t, { ...page, window: { ...page.window!, frame: null } });
+    await type(t, {
+      ...page,
+      veto: "unknown_privacy",
+      window: { ...page.window!, title: "Incognito", anchorUrl: null },
+    });
+    await type(t, focus("", { veto: "secure_field" }));
+    await type(t, nativeReply("x".repeat(501)));
+    await type(t, nativeReply("算了"));
+    await type(t, nativeReply("不发了"));
+    await t.service.applySettings({ ...t.on, fileCloudRankEnabled: false });
+    await type(t, page);
+    await type(t, nativeReply(""));
+    expect(t.decideCalls).toEqual([]);
+    expect(t.shown).toEqual([]);
+  });
+});
+
 describe("ProactivityService", () => {
+  it("only returns a picked directory while the feature stays enabled", async () => {
+    const pickDocFolder = vi.fn(async () => HOME + "/Notes");
+    const t = setup({ pickDocFolder, feature: false });
+    const app = gatedProactivityProvider(t.service);
+    expect(await app.pickAuthorizedDocFolder({})).toBeNull();
+    expect(pickDocFolder).not.toHaveBeenCalled();
+    await t.service.setFeatureEnabled(true);
+    expect(await app.pickAuthorizedDocFolder({})).toEqual({ path: HOME + "/Notes" });
+    const stale = app.pickAuthorizedDocFolder({});
+    await t.service.setFeatureEnabled(false);
+    expect(await stale).toBeNull();
+  });
+
+  it("aborts an excerpt immediately when Settings removes its folder", async () => {
+    const t = setup();
+    let source: context.DocSource | undefined;
+    t.service.setAnchorObserver({
+      setDocSource: (next) => {
+        source = next;
+      },
+      focus: noRelease,
+      privacyVeto: noRelease,
+      clipboard: noRelease,
+      sensorRunning: noRelease,
+    });
+    await t.enable({ ...t.on, authorizedDocRoots: [HOME + "/Notes"] });
+    const pending = Promise.withResolvers<context.LocalDoc[]>();
+    const collect = vi
+      .spyOn(context, "collectAuthorizedLocalDocs")
+      .mockReturnValue(pending.promise);
+    try {
+      const read = source!(new AbortController().signal);
+      const [, roots, , signal] = collect.mock.calls[0]!;
+      expect(roots()).toEqual([HOME + "/Notes"]);
+      const removed = t.service.applySettings({ ...t.on, authorizedDocRoots: [] });
+      expect(signal.aborted).toBe(true);
+      expect(roots()).toEqual([]);
+      pending.resolve([{ name: "stale.md", excerpt: "old" }]);
+      expect(await read).toEqual([]);
+      await removed;
+      expect(await source!(new AbortController().signal)).toEqual([]);
+      expect(collect).toHaveBeenCalledTimes(1);
+    } finally {
+      collect.mockRestore();
+    }
+  });
+
+  it("offers only direct Lane F admissions to the doc source and rechecks consent", async () => {
+    const root = HOME + "/Documents";
+    let roots: string[] = [];
+    const t = setup({
+      authorizedDocRoots: () => roots,
+      realpath: async (path) => path.replace("link.md", "destination.md"),
+    });
+    const listener: { source?: context.DocSource | undefined } = {};
+    t.service.setAnchorObserver({
+      setDocSource: (source) => {
+        listener.source = source;
+      },
+      focus: noRelease,
+      privacyVeto: noRelease,
+      clipboard: noRelease,
+      sensorRunning: noRelease,
+    });
+    await t.enable();
+    await copied(t, root + "/link.md");
+    await copied(t, root + "/build/ignored.md", 6);
+    await copied(t, root + "/direct.md", 7);
+    const collect = vi
+      .spyOn(context, "collectAuthorizedLocalDocs")
+      .mockResolvedValue([]);
+    try {
+      const read = listener.source!;
+      const signal = new AbortController().signal;
+      await read(signal);
+      expect(collect).not.toHaveBeenCalled();
+      roots = [root];
+      await read(signal);
+      expect(collect.mock.calls[0]![0].map((file) => file.path)).toEqual([
+        root + "/direct.md",
+      ]);
+      const liveRoots = collect.mock.calls[0]![1];
+      expect(liveRoots()).toEqual([root]);
+      roots = [];
+      expect(liveRoots()).toEqual([]);
+      roots = [root];
+      t.service.setAnchorObserver(undefined);
+      expect(listener.source).toBeUndefined();
+      expect(liveRoots()).toEqual([]);
+    } finally {
+      collect.mockRestore();
+    }
+  });
+
   it("runs nothing while the server's Proactivity flag is off, whatever Settings say, and stops at once when it goes off", async () => {
     const t = setup({ feature: false });
     await t.service.applySettings(t.on);
@@ -302,6 +827,7 @@ describe("ProactivityService", () => {
     ).toEqual({ shown: false });
     expect(await app.openAccessibilityPermission({})).toEqual({ opened: false });
     expect(await app.pickExcludedApp({})).toBeNull();
+    expect(await app.pickAuthorizedDocFolder({})).toBeNull();
     expect(await app.state()).toEqual(offProactivityState);
     expect(t.hosts()).toBe(0);
     expect(t.accessibilityOpened()).toBe(0);
@@ -1642,13 +2168,11 @@ describe("ProactivityService", () => {
     });
     t.service.setAuthorization({ sessionId: "session-1", workspaceId: "ws-1" });
     await t.enable();
-    const issue = "https://github.com/acme/api/issues/7";
-    const page = focus("", { veto: "not_allowlisted", bundleId: "com.google.Chrome" });
-    t.events().focus({ ...page, window: { ...page.window!, anchorUrl: issue } });
-    const secure = focus("", { veto: "secure_field", bundleId: "com.google.Chrome" });
+    t.events().focus(browserPage(ISSUE));
+    const secure = focus("", { veto: "secure_field" });
     t.events().focus(secure);
     t.events().environment({ ...CALM, locked: true });
-    expect(seen).toEqual([`focus ${issue}`, "privacy", "privacy"]);
+    expect(seen).toEqual([`focus ${ISSUE}`, "privacy", "privacy"]);
   });
 
   it("shows lanes R and T's rows in the card host, hands on their actions, and says when the host took them away", async () => {

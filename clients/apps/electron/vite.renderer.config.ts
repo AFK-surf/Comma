@@ -45,6 +45,12 @@ export default defineConfig({
       "@comma/config": resolve("../../packages/config/src/index.ts"),
       "@comma/core/contract": resolve("../../packages/core/src/contract.ts"),
       "@comma/core/chat": resolve("../../packages/core/src/chat/public.ts"),
+      "@comma/core/public-share": resolve(
+        "../../packages/core/src/hosts/public-share.ts"
+      ),
+      "@comma/core/browser-media": resolve(
+        "../../packages/core/src/hosts/browser-media.ts"
+      ),
       "@comma/core/markdown": resolve("../../packages/core/src/markdown/index.ts"),
       "@comma/core/api-schemas": resolve(
         "../../packages/core/src/comma/api-schemas.ts"

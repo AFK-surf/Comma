@@ -1,0 +1,51 @@
+// Whether a Router reply in Home reaches the person, as the Electron app's Main says it (src/presence.pion
+// `home_replies_shown`, electron-main.module.ts `presence().homeRepliesShown` and system-notification-settings.ts
+// `systemNotificationsMayPost`), with the pinned Invar's readings as its host gives them.
+
+import "comma_app_state"
+import "hostapi"
+
+test "presence: Home replies reach the person only with every part of Main's presence" {
+  let allowed = fn(os : DesktopOs, quitting : Bool, put_away : Bool, notices : Bool, permission : (Bool, String)) -> Bool {
+    home_replies_shown(os~, quitting~, put_away~, notices_allowed=notices, permission~)
+  }
+  debug_assert(allowed(DesktopOs::MacOS, false, false, true, (false, "granted")), "granted")
+  debug_assert(allowed(DesktopOs::Windows, false, false, true, (false, "authorized")), "authorized")
+  debug_assert(allowed(DesktopOs::MacOS, false, false, true, (false, "ask")), "never asked: may post, the prompt comes with the first")
+  debug_assert(allowed(DesktopOs::MacOS, false, false, true, (false, "default")), "default: may post")
+  debug_assert(allowed(DesktopOs::MacOS, false, false, true, (false, "undetermined")), "undetermined: may post")
+  // Settled unknown (readback failed on a host that can post): Electron's systemNotificationsMayPost allows it.
+  debug_assert(allowed(DesktopOs::MacOS, false, false, true, (false, "unknown")), "settled unknown remains eligible")
+  // Each gate missing on its own:
+  debug_assert(!allowed(DesktopOs::Linux, false, false, true, (false, "granted")), "Linux router notices off")
+  debug_assert(!allowed(DesktopOs::MacOS, true, false, true, (false, "granted")), "quitting")
+  debug_assert(!allowed(DesktopOs::MacOS, false, true, true, (false, "granted")), "the first window closed and put away")
+  debug_assert(!allowed(DesktopOs::MacOS, false, false, false, (false, "granted")), "System notifications or Router messages off")
+  debug_assert(!allowed(DesktopOs::MacOS, false, false, true, (true, "unknown")), "pending readback cannot claim Home is reachable")
+  debug_assert(!allowed(DesktopOs::MacOS, false, false, true, (false, "denied")), "refused")
+  debug_assert(!allowed(DesktopOs::MacOS, false, false, true, (false, "unsupported")), "unsupported")
+  debug_assert(!allowed(DesktopOs::MacOS, false, false, true, (false, "")), "empty")
+}
+
+test "presence: the desktop's own entry claims nothing on a host with no way to post" {
+  // (this test program is no GApplication, a Windows program with no app id, a bare macOS one: every setting on,
+  // window not put away; Invar a9a4e42a reports unsupported or Linux router_notices_on is false -> never claims shown)
+  let m = comma_app_state::AppModel::new()
+  debug_assert(m.notices_allowed(true), "the settings are on")
+  let (pending, value) = hostapi::notice_permission_state()
+  debug_assert(!pending && (value == "unsupported" || value == "unknown"), "bare host permission: " + value)
+  debug_assert(!desktop_home_replies_shown(m), "Home replies not counted as reaching the person")
+}
+
+test "presence: the idle reading is said on the log as it crosses two minutes, else at most once each ten minutes" {
+  debug_assert(presence_side(0.0) == 0 && presence_side(119.9) == 0, "under two minutes: present")
+  debug_assert(presence_side(120.0) == 1 && presence_side(3600.0) == 1, "two minutes or more: away")
+  debug_assert(presence_side(-1.0) == 2 && presence_side(0.0 / 0.0) == 2 && presence_side(-5.0) == 2, "not told")
+  debug_assert(presence_log_due(-1, 0L, 1, 5L), "the first reading")
+  debug_assert(!presence_log_due(0, 1000L, 0, 61000L), "the same side a minute on: not said")
+  debug_assert(!presence_log_due(1, 1000L, 1, 1000L + PRESENCE_LOG_EVERY_MS - 1L), "the same side just under the span")
+  debug_assert(presence_log_due(1, 1000L, 1, 1000L + PRESENCE_LOG_EVERY_MS), "the same side once the span is over")
+  debug_assert(presence_log_due(0, 1000L, 1, 2000L), "present to away: said at once")
+  debug_assert(presence_log_due(1, 1000L, 0, 2000L), "away to present: said at once")
+  debug_assert(presence_log_due(0, 1000L, 2, 2000L), "to not told: said at once")
+}

@@ -871,8 +871,16 @@ defmodule SalixIM.ConversationParticipantActor do
 
     reply =
       case reply do
-        {:ok, status} -> {:ok, %{"owner_pid" => Proc.self(), "status" => status}}
-        {:error, _reason} = error -> error
+        {:ok, status} ->
+          {:ok, %{"owner_pid" => Proc.self(), "status" => status}}
+
+        # A new Session can first publish after the subscription starts.
+        # Keep the owner monitor without claiming that the Session is idle.
+        {:error, :participant_status_unavailable} when not is_nil(state.session_ref) ->
+          {:ok, %{"owner_pid" => Proc.self(), "status" => nil}}
+
+        {:error, _reason} = error ->
+          error
       end
 
     {:reply, reply, state}

@@ -115,20 +115,38 @@ defmodule SalixAgent.LiveLlmE2eTest do
 
     @impl true
     def complete_stream(_messages, _tools, on_delta) do
-      owner = SystemsRuntime.PersistentTerm.get({__MODULE__, :owner})
+      case SystemsRuntime.PersistentTerm.get({__MODULE__, :owner}, nil) do
+        owner when is_pid(owner) ->
+          ref = SystemsRuntime.Proc.monitor(owner)
 
-      SystemsRuntime.Proc.send(
-        owner,
-        {:live_llm_capture_provider_blocked, SystemsRuntime.Proc.self()}
-      )
+          try do
+            SystemsRuntime.Proc.send(
+              owner,
+              {:live_llm_capture_provider_blocked, SystemsRuntime.Proc.self()}
+            )
 
-      SystemsRuntime.Proc.receive do
-        :release_live_llm_capture_provider ->
-          on_delta.("capture completed")
-          {:final, "capture completed"}
-      after
-        5_000 ->
-          {:error, %{reason: "capture provider release timed out"}}
+            SystemsRuntime.Proc.receive do
+              :release_live_llm_capture_provider ->
+                on_delta.("capture completed")
+
+                {:assistant, "capture completed",
+                 [
+                   %{
+                     id: "capture-done",
+                     name: "end_turn",
+                     args: %{"outcome" => "done", "no_reply" => true}
+                   }
+                 ]}
+
+              {:DOWN, ^ref, :process, ^owner, _reason} ->
+                {:error, %{reason: "capture provider owner exited"}}
+            end
+          after
+            SystemsRuntime.Proc.demonitor(ref, [:flush])
+          end
+
+        _other ->
+          {:error, %{reason: "capture provider owner not configured"}}
       end
     end
   end
@@ -409,10 +427,8 @@ defmodule SalixAgent.LiveLlmE2eTest do
     end
   end
 
-  defp await_settled_run!(agent_id, session_id, timeout_ms \\ 180_000) do
-    deadline = SystemsClock.monotonic_time(:millisecond) + timeout_ms
-
-    await_captured_run(agent_id, session_id, deadline, %{
+  defp await_settled_run!(agent_id, session_id) do
+    await_captured_run(agent_id, session_id, %{
       deltas: [],
       before: [],
       after: [],
@@ -420,42 +436,37 @@ defmodule SalixAgent.LiveLlmE2eTest do
     })
   end
 
-  defp await_captured_run(agent_id, session_id, deadline, captured) do
-    remaining = max(deadline - SystemsClock.monotonic_time(:millisecond), 0)
-
+  defp await_captured_run(agent_id, session_id, captured) do
     SystemsRuntime.Proc.receive do
       {:live_llm_notification, ^agent_id, {:delta, ^session_id, text}} ->
         captured
         |> Map.update!(:deltas, &[text | &1])
-        |> continue_captured_run(agent_id, session_id, deadline)
+        |> continue_captured_run(agent_id, session_id)
 
       {:live_llm_metering, :before, %{agent_id: ^agent_id, session_id: ^session_id} = fact} ->
         captured
         |> Map.update!(:before, &[fact | &1])
-        |> continue_captured_run(agent_id, session_id, deadline)
+        |> continue_captured_run(agent_id, session_id)
 
       {:live_llm_metering, :after, %{agent_id: ^agent_id, session_id: ^session_id} = fact} ->
         captured
         |> Map.update!(:after, &[fact | &1])
-        |> continue_captured_run(agent_id, session_id, deadline)
+        |> continue_captured_run(agent_id, session_id)
 
       {:live_llm_tool_fact, %{salix_agent_id: ^agent_id, session_id: ^session_id} = fact} ->
         captured
         |> Map.update!(:tool_facts, &[fact | &1])
-        |> continue_captured_run(agent_id, session_id, deadline)
+        |> continue_captured_run(agent_id, session_id)
 
       {:live_llm_notification, ^agent_id, {:session_updated, ^session_id}} ->
-        continue_captured_run(captured, agent_id, session_id, deadline)
+        continue_captured_run(captured, agent_id, session_id)
 
       {:live_llm_notification, ^agent_id, _event} ->
-        await_captured_run(agent_id, session_id, deadline, captured)
-    after
-      remaining ->
-        raise "agent #{agent_id} did not settle; capture=#{inspect(captured)}"
+        await_captured_run(agent_id, session_id, captured)
     end
   end
 
-  defp continue_captured_run(captured, agent_id, session_id, deadline) do
+  defp continue_captured_run(captured, agent_id, session_id) do
     if captured.after != [] and target_session_settled?(agent_id, session_id) do
       captured
       |> drain_captured_run(agent_id, session_id)
@@ -464,7 +475,7 @@ defmodule SalixAgent.LiveLlmE2eTest do
       |> Map.update!(:after, &Enum.reverse/1)
       |> Map.update!(:tool_facts, &Enum.reverse/1)
     else
-      await_captured_run(agent_id, session_id, deadline, captured)
+      await_captured_run(agent_id, session_id, captured)
     end
   end
 
@@ -705,10 +716,12 @@ defmodule SalixAgent.LiveLlmE2eTest do
         )
 
         SystemsRuntime.Proc.send(parent, :live_llm_capture_awaiter_ready)
-        await_settled_run!(agent_id, session_id, 10_000)
+        await_settled_run!(agent_id, session_id)
       end)
 
-    assert_receive :live_llm_capture_awaiter_ready
+    SystemsRuntime.Proc.receive do
+      :live_llm_capture_awaiter_ready -> :ok
+    end
 
     assert {:ok, _} =
              SalixAgent.deliver(
@@ -720,7 +733,11 @@ defmodule SalixAgent.LiveLlmE2eTest do
                source_message_id: "live-e2e-1:#{agent_id}"
              )
 
-    assert_receive {:live_llm_capture_provider_blocked, provider_pid}
+    provider_pid =
+      SystemsRuntime.Proc.receive do
+        {:live_llm_capture_provider_blocked, provider_pid} -> provider_pid
+      end
+
     early_result = SystemsRuntime.Task.yield(awaiter, 1_000)
     SystemsRuntime.Proc.send(provider_pid, :release_live_llm_capture_provider)
 
@@ -974,13 +991,16 @@ defmodule SalixAgent.LiveLlmE2eTest do
         source_message_id: "live-e2e-7:#{a}"
       )
 
-    assert_receive {:live_llm_capability_request,
-                    %{
-                      "source_agent_id" => ^a,
-                      "source_session_id" => ^session_id,
-                      "tool_call_id" => tool_call_id
-                    }},
-                   180_000
+    tool_call_id =
+      SystemsRuntime.Proc.receive do
+        {:live_llm_capability_request,
+         %{
+           "source_agent_id" => ^a,
+           "source_session_id" => ^session_id,
+           "tool_call_id" => tool_call_id
+         }} ->
+          tool_call_id
+      end
 
     # Callback setup commits a wakeable handoff notification beside the durable
     # running call, so the original auto-wait may be consumed before a poll.
@@ -1030,14 +1050,16 @@ defmodule SalixAgent.LiveLlmE2eTest do
                %{"tool_call_id" => tool_call_id, "tool_name" => "permission.request"}
              )
 
-    assert_receive {:live_llm_tool_fact,
-                    %{
-                      salix_agent_id: ^a,
-                      session_id: ^session_id,
-                      tool_name: "fs.write_file",
-                      status: "completed"
-                    }},
-                   180_000
+    SystemsRuntime.Proc.receive do
+      {:live_llm_tool_fact,
+       %{
+         salix_agent_id: ^a,
+         session_id: ^session_id,
+         tool_name: "fs.write_file",
+         status: "completed"
+       }} ->
+        :ok
+    end
 
     eventually(fn ->
       case SalixAgent.AgentWorkspace.read(a, resume_path) do

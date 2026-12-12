@@ -119,6 +119,8 @@ Compare medians of several runs on one host.
 
 Handles are immutable; the Actor and storage CAS select the committed revision, and an old handle cannot establish commit authority. Lifecycle: `new`, `open`, `load`, `admit`, `persist`, `prepare_write`, `fork`, `export` (tests and tools only); commands `step`, `resume`; queries `query`, `get` (most queries are unproved). Queries read `llm_failure_activation_cap`, `runaway_unsettled_round_cap`, `repeated_tool_result_cap`, `input_round_cap` from `:salix_agent`.
 
+`provider_request_input_text` reads one input's text by source ID from the request snapshot. It omits acknowledged, compacted, and passive inputs.
+
 ### Profiling the resident kernel
 
 ```sh

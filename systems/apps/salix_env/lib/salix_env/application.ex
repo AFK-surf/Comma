@@ -27,8 +27,6 @@ defmodule SalixEnv.Application do
       {SystemsRuntime.TaskSupervisor,
        name: SalixEnv.ConnectorRemoteReadTaskSupervisor,
        max_children: connector_remote_read_stream_limit()},
-      {SystemsRuntime.Registry,
-       keys: :unique, name: SalixEnv.VM.Providers.Cloudflare.WorkerRegistry},
       {Bandit,
        plug: SalixEnv.Transfer.Server,
        port: SalixEnv.Transfer.port(),

@@ -98,6 +98,10 @@
                 "minLength": 1,
                 "type": "string"
               },
+              "progressText": {
+                "maxLength": 2048,
+                "type": "string"
+              },
               "runStartedAt": {
                 "maximum": 9007199254740991,
                 "minimum": 1,

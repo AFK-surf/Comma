@@ -20,6 +20,7 @@ defmodule Salix.Bindings.LocalFileImport do
   @behaviour SalixIM.Ports.LocalFileImport
 
   @max_bytes 512 * 1024 * 1024
+  @screen_context_image_max_bytes 4 * 1024 * 1024
   @read_lease_ms 60_000
   @max_display_name_bytes 255
 
@@ -138,16 +139,19 @@ defmodule Salix.Bindings.LocalFileImport do
     end
   end
 
-  defp local_file_size(%{"content" => content}, ref) when is_list(content) do
+  defp local_file_size(%{"content" => content} = message, ref) when is_list(content) do
+    limit =
+      if screen_context_image?(message), do: @screen_context_image_max_bytes, else: @max_bytes
+
     case Enum.find(content, fn
            %{"type" => "local_file", "local_file_ref" => ^ref} -> true
            _ -> false
          end) do
-      %{"size" => size} when is_integer(size) and size >= 0 and size <= @max_bytes ->
+      %{"size" => size} when is_integer(size) and size >= 0 and size <= limit ->
         {:ok, size}
 
       %{} = block when not is_map_key(block, "size") ->
-        {:ok, @max_bytes}
+        {:ok, limit}
 
       _ ->
         {:error, :local_file_unavailable}
@@ -227,12 +231,13 @@ defmodule Salix.Bindings.LocalFileImport do
                block["local_file_ref"],
                Keyword.merge(opts, timeout: remaining)
              ),
-           :ok <- require_reported_size(reported_size, expected_size),
+           image_only? = screen_context_image?(admission.message),
+           :ok <- require_reported_size(reported_size, expected_size, image_only?),
            {:ok, event} <-
              prepare.prepare_managed_write_stream(
                agent_id,
                path,
-               bounded_stream(stream, expected_size),
+               bounded_stream(stream, expected_size, image_only?, block["media_type"]),
                billing_context: delivery["delivery_billing_context"] || %{},
                entrypoint: "local_file_import",
                actor_type: "user"
@@ -432,35 +437,72 @@ defmodule Salix.Bindings.LocalFileImport do
   defp require_operation_result(_result, _message_id, _fingerprint, _path),
     do: {:error, :local_file_operation_conflict}
 
-  defp require_reported_size(nil, _expected), do: :ok
-  defp require_reported_size(size, nil) when is_integer(size) and size in 0..@max_bytes, do: :ok
-  defp require_reported_size(size, size) when is_integer(size), do: :ok
-  defp require_reported_size(_reported, _expected), do: {:error, :local_file_size_mismatch}
+  defp screen_context_image?(message),
+    do:
+      get_in(message, ["metadata", "message_type"]) == "quick_chat" and
+        is_map(get_in(message, ["metadata", "screen_context"]))
 
-  defp bounded_stream(stream, expected_size) do
-    max = expected_size || @max_bytes
+  defp require_reported_size(nil, _expected, _image_only?), do: :ok
+
+  defp require_reported_size(size, expected, image_only?)
+       when is_integer(size) and (is_nil(expected) or size == expected) do
+    limit = if image_only?, do: @screen_context_image_max_bytes, else: @max_bytes
+    if size in 0..limit, do: :ok, else: {:error, :local_file_size_mismatch}
+  end
+
+  defp require_reported_size(_reported, _expected, _image_only?),
+    do: {:error, :local_file_size_mismatch}
+
+  defp bounded_stream(stream, expected_size, image_only?, media_type) do
+    limit = if image_only?, do: @screen_context_image_max_bytes, else: @max_bytes
+    max = min(expected_size || limit, limit)
 
     Stream.transform(
       stream,
-      fn -> 0 end,
-      fn chunk, received when is_binary(chunk) ->
+      fn -> {0, <<>>} end,
+      fn chunk, {received, head} when is_binary(chunk) ->
         next = received + byte_size(chunk)
 
-        if next > max or next > @max_bytes do
-          raise SizeError, message: "local file stream exceeds its declared limit"
-        end
+        if next > max,
+          do: raise(SizeError, message: "local file stream exceeds its declared limit")
 
-        {[chunk], next}
+        next_head =
+          if image_only? and byte_size(head) < 12 do
+            c = head <> chunk
+            if byte_size(c) >= 12, do: binary_part(c, 0, 12), else: c
+          else
+            head
+          end
+
+        if image_only? and byte_size(next_head) >= 12 and
+             not valid_image_magic?(next_head, media_type),
+           do: raise(SizeError, message: "screen context attachment is not a valid image")
+
+        {[chunk], {next, next_head}}
       end,
-      fn received ->
-        if not is_nil(expected_size) and received != expected_size do
-          raise SizeError, message: "local file stream size does not match its declaration"
-        end
+      fn {received, head} ->
+        if not is_nil(expected_size) and received != expected_size,
+          do: raise(SizeError, message: "local file stream size does not match its declaration")
+
+        if image_only? and (byte_size(head) < 12 or not valid_image_magic?(head, media_type)),
+          do: raise(SizeError, message: "screen context attachment is not a valid image")
 
         []
       end
     )
   end
+
+  defp valid_image_magic?(
+         <<0x89, "PNG", 13, 10, 26, 10, _::binary-size(4), _::binary>>,
+         "image/png"
+       ),
+       do: true
+
+  defp valid_image_magic?(<<0xFF, 0xD8, 0xFF, _::binary-size(9), _::binary>>, "image/jpeg"),
+    do: true
+
+  defp valid_image_magic?(<<"RIFF", _::32, "WEBP", _::binary>>, "image/webp"), do: true
+  defp valid_image_magic?(_, _), do: false
 
   defp file_block(block, result) do
     %{

@@ -439,12 +439,13 @@ export class Chat {
     target: ChatTarget,
     text: string,
     requestId: string,
-    messageType?: "quick_chat"
+    messageType?: "quick_chat",
+    extra?: import("./api.ts").QuickChatSendExtra
   ): Effect.Effect<string, CoreError> {
     return Effect.suspend(() =>
       account.closed || this.#ctx.session.current() !== account
         ? Effect.fail(new CoreError("signed_out", "The session ended before the send."))
-        : this.#coordinator.sendRequest(target, text, requestId, messageType)
+        : this.#coordinator.sendRequest(target, text, requestId, messageType, extra)
     ).pipe(
       // The server's refusal keeps its own code, as the core's other requests do.
       Effect.mapError((error) =>

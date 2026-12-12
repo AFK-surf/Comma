@@ -801,7 +801,7 @@ defmodule SalixLlm.TranscribeTest do
       chunks = test_chunks(["one", "two", "three", "four"], [0, 300, 600, 900])
 
       slow_transcribe = fn _cfg, _audio_b64, "mp3", _prompt ->
-        SystemsRuntime.Proc.sleep(200)
+        SystemsRuntime.Proc.sleep(:infinity)
         {:ok, "[00:01] Speaker: eventually"}
       end
 

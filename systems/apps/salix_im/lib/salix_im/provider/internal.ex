@@ -13,6 +13,7 @@ defmodule SalixIM.Provider.Internal do
     Conversations,
     GroupDirectory,
     ProviderRecipientIdentity,
+    TaskMessageText,
     TaskPlacement
   }
 
@@ -37,7 +38,7 @@ defmodule SalixIM.Provider.Internal do
   @conversation_update_string_fields ~w(kind status activity_status title owner_user_id)
   @conversation_update_map_fields ~w(metadata latest_artifact artifact_manifest source_refs)
   @title_batch_limit 20
-  @send_message_params ~w(conversation_id content request_id delivery_filter mentions reply_to_message_id source_message_id)
+  @send_message_params ~w(conversation_id content request_id delivery_filter mentions reply_to_message_id source_message_id task_message_text)
   @router_task_apis ~w(internal.task.create internal.task.add_session internal.task.update internal.task.list internal.task.dismiss internal.task.archive internal.task.unarchive internal.list_task_files)
   @station_read_apis ~w(internal.usage.query internal.station_task.list)
   @station_read_roles ~w(router worker)
@@ -3557,7 +3558,8 @@ defmodule SalixIM.Provider.Internal do
         end
       end)
 
-    with true <-
+    with :ok <- reject_station_task_text_reference(params),
+         true <-
            scope.agent["role"] == "router" ||
              {:error, "only the Router writes in a Task a station hosts"},
          {station_id, thread} <- StationHostedTasks.parse(conversation_id),
@@ -3575,6 +3577,11 @@ defmodule SalixIM.Provider.Internal do
       {:error, reason} -> {:error, station_task_error(reason)}
     end
   end
+
+  defp reject_station_task_text_reference(%{"task_message_text" => _value}),
+    do: {:error, "Use task_message_text only in the Task's original Comma chat."}
+
+  defp reject_station_task_text_reference(_params), do: :ok
 
   defp station_task_say_text(content) when is_binary(content), do: content
 
@@ -5978,22 +5985,26 @@ defmodule SalixIM.Provider.Internal do
             {:ok, conversation} ->
               with {:ok, destination_provenance} <-
                      MeetingActivationAuthorization.provenance_for_conversation(conversation),
+                   {:ok, content, reply_target, task_provenance} <-
+                     TaskMessageText.expand(scope, conversation, params),
                    {:ok, effective_provenance} <-
                      MeetingActivationAuthorization.merge_provenance([
                        activation_provenance,
-                       destination_provenance
+                       destination_provenance,
+                       task_provenance
                      ]),
-                   {:ok, _task_refs} <- validate_task_refs(scope, params["content"]) do
+                   {:ok, _task_refs} <- validate_task_refs(scope, content) do
                 internal_send(
                   scope,
                   conversation,
                   str(params["request_id"]),
-                  params["content"],
+                  content,
                   effective_provenance,
                   delivery_filter,
                   mentions,
-                  message_reply_target(scope, conversation, params)
+                  reply_target || message_reply_target(scope, conversation, params)
                 )
+                |> put_resolved_task_content(reply_target, content)
               end
 
             {:error, :not_found} ->
@@ -6005,6 +6016,11 @@ defmodule SalixIM.Provider.Internal do
       end
     end
   end
+
+  defp put_resolved_task_content({:ok, result}, {_field, _reply_id}, content),
+    do: {:ok, Map.put(result, :resolved_task_content, content)}
+
+  defp put_resolved_task_content(result, _reply_target, _content), do: result
 
   # willow callInternalSendMessage → internalNativeSendMessageResult /
   # internalRoutedSendMessageToolResult (see @moduledoc for the
@@ -6055,6 +6071,7 @@ defmodule SalixIM.Provider.Internal do
            |> put_delivery_filter(delivery_filter)
            |> put_mentions(mentions)
            |> put_task_request(conversation, reply_to_message_id)
+           |> put_home_source_message_ids(scope, conversation)
            |> put_egress_archive_broker(),
          {:ok, append_result} <-
            SalixIM.ConversationServer.append_group_conversation_agent_message(
@@ -6246,6 +6263,44 @@ defmodule SalixIM.Provider.Internal do
   end
 
   defp put_task_request(attrs, _conversation, _reply_to_message_id), do: attrs
+
+  defp put_home_source_message_ids(attrs, scope, %{"kind" => kind, "conversation_id" => cid})
+       when kind in ["", "user_chat"] do
+    with {:ok, group} <- GroupDirectory.get_group(scope.group_id),
+         {:ok, ^cid} <- SalixIM.ConversationIds.group_router(group),
+         ctx = SalixIM.Provider.current_tool_context(),
+         act =
+           if(is_list(ctx["activation_source_message_ids"]),
+             do: ctx["activation_source_message_ids"],
+             else: []
+           ),
+         sources =
+           (act ++ tool_context_source_message_ids(ctx))
+           |> Enum.filter(&(is_binary(&1) and &1 != ""))
+           |> Enum.uniq(),
+         [_ | _] = ids <- resolve_all_conversation_source_ids(sources, cid) do
+      put_message_metadata(attrs, "source_message_ids", ids)
+    else
+      _ -> attrs
+    end
+  end
+
+  defp put_home_source_message_ids(attrs, _scope, _conversation), do: attrs
+
+  defp resolve_all_conversation_source_ids([], _cid), do: []
+
+  defp resolve_all_conversation_source_ids(sources, cid) do
+    Enum.reduce_while(sources, [], fn source, acc ->
+      case SalixIM.ConversationSourceIdentity.message_id(source, cid) do
+        {:ok, id} -> {:cont, [id | acc]}
+        {:error, _} -> {:halt, :incomplete}
+      end
+    end)
+    |> case do
+      :incomplete -> []
+      ids -> ids |> Enum.reverse() |> Enum.uniq()
+    end
+  end
 
   # Who the Message reached, when its filter narrowed it: a person the filter
   # left out was not answered (the send's egress fact reads this).

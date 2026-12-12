@@ -50,6 +50,7 @@ int64_t comma_audio_out_completed(int h);
 int comma_audio_out_clear(int h);
 void comma_audio_out_close(int h);
 char *comma_audio_out_devices(long long *len);
+int comma_audio_play_wav(const char *path);
 
 /* Streaming WAV file writer & crash-interrupted header repair (compiled once in audio_<os>.c). */
 #define COMMA_WAV_SLOTS 16

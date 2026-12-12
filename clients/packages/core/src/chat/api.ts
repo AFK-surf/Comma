@@ -1,9 +1,9 @@
 // The Comma API as chat uses it: the requests a conversation, its sends, its files and the workspace's chat make.
 // The core answers them through the host (chat/http.ts), for the account's session; nothing here holds a credential.
 import type {
-  ChatDraftEntry,
   ChatTaskRunChoice,
   ManualTaskStatus,
+  ScreenContext,
 } from "@comma/chat-contract";
 import type { TaskRef } from "../task-ref.ts";
 import { Data, type Effect } from "effect";
@@ -100,6 +100,12 @@ export type CommaLocalFileRef = {
  * The requests chat makes, as effects: each is the core's request underneath. One that the server refused fails with a
  * CommaApiError; one that got no answer with a plain Error (the network). Interrupting one stops it.
  */
+export type QuickChatSendExtra = {
+  screenContext?: ScreenContext;
+  localFiles?: CommaLocalFileRef[];
+  replyToMessageId?: string;
+};
+
 export interface ChatApi {
   readonly bootstrapWorkspace: Effect.Effect<CommaWorkspaceBootstrap, Error>;
   readonly listWorkspaces: Effect.Effect<CommaWorkspace[], Error>;
@@ -172,10 +178,9 @@ export interface ChatApi {
       clientDeviceId?: string;
       /** Marks how the words came (`quick_chat`); it grants no authority. */
       messageType?: "quick_chat";
-      /** Marks where the words were written when not in this app; display only. */
-      clientEntry?: ChatDraftEntry;
       replyToMessageId?: string;
       localFiles?: CommaLocalFileRef[];
+      screenContext?: ScreenContext;
       /** The question card the message answers: sent as its `question_answer` block. */
       questionAnswer?: {
         questionMessageId: string;

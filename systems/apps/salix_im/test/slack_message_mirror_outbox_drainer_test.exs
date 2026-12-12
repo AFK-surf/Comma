@@ -71,6 +71,9 @@ defmodule SalixIM.SlackMessageMirrorOutboxDrainerTest do
   end
 
   test "a failed batch stays, is counted, and comes back after its backoff" do
+    SystemsClock.manual()
+    on_exit(&SystemsClock.reset/0)
+
     for n <- 1..2, do: :ok = SlackMirrorOutbox.append(row(n))
 
     handler = "outbox-batch-#{SystemsRuntime.Proc.unique_integer([:positive])}"
@@ -91,10 +94,19 @@ defmodule SalixIM.SlackMessageMirrorOutboxDrainerTest do
 
     task =
       SystemsRuntime.Task.async(fn ->
-        OutboxDrainer.drain_once(writer: ScriptedWriter, batch_size: 10, drain_ms: 100)
+        OutboxDrainer.drain_once(
+          writer: ScriptedWriter,
+          batch_size: 10,
+          claim_ttl_ms: 60_000,
+          drain_ms: 100
+        )
       end)
 
-    assert_receive {:write, from, _rows}
+    from =
+      SystemsRuntime.Proc.receive do
+        {:write, from, _rows} -> from
+      end
+
     SystemsRuntime.Proc.send(from, {:answer, {:error, :clickhouse_down}})
 
     assert {:error, :clickhouse_down} = SystemsRuntime.Task.await(task, :infinity)
@@ -102,12 +114,43 @@ defmodule SalixIM.SlackMessageMirrorOutboxDrainerTest do
     assert_received {:batch, %{count: 2}, %{outcome: :failed}}
     assert pending() == 2
 
-    # Held back: attempts 0 -> backoff of one drain interval.
-    assert :idle = OutboxDrainer.drain_once(writer: ScriptedWriter, batch_size: 10, drain_ms: 100)
+    assert %{rows: [[2]]} =
+             Repo.query!("SELECT count(*) FROM slack_mirror_outbox WHERE attempts = 1")
+
+    # Held back: attempts 0 -> backoff of one drain interval (100 ms), replacing
+    # the 60 s claim lease.
+    assert :idle =
+             OutboxDrainer.drain_once(
+               writer: ScriptedWriter,
+               batch_size: 10,
+               claim_ttl_ms: 60_000,
+               drain_ms: 100
+             )
+
     refute_received {:write, _from, _rows}
 
-    SystemsRuntime.Proc.sleep(250)
-    assert :idle = OutboxDrainer.drain_once(writer: ScriptedWriter, batch_size: 10, drain_ms: 100)
+    SystemsClock.advance(99)
+
+    assert :idle =
+             OutboxDrainer.drain_once(
+               writer: ScriptedWriter,
+               batch_size: 10,
+               claim_ttl_ms: 60_000,
+               drain_ms: 100
+             )
+
+    refute_received {:write, _from, _rows}
+
+    SystemsClock.advance(2)
+
+    assert :idle =
+             OutboxDrainer.drain_once(
+               writer: ScriptedWriter,
+               batch_size: 10,
+               claim_ttl_ms: 60_000,
+               drain_ms: 100
+             )
+
     assert_received {:write, _from, rows}
     assert length(rows) == 2
     assert pending() == 0

@@ -1,4 +1,6 @@
 defmodule SalixEnv.DeviceConnectObserverTest do
+  require SystemsRuntime.Proc
+
   use SystemsClock.Case, async: false
 
   alias SalixEnv.Registry
@@ -54,7 +56,12 @@ defmodule SalixEnv.DeviceConnectObserverTest do
   test "a committed connection reaches the product observer, which cannot fail it" do
     SystemsRuntime.put_env(:salix_env, :device_connect_observers, [Observer])
     assert {:ok, _transport, device} = connect("Comma-5D28")
-    assert_receive {:connected, observed}
+
+    observed =
+      SystemsRuntime.Proc.receive do
+        {:connected, observed} -> observed
+      end
+
     assert observed["device_id"] == device["device_id"]
     assert observed["name"] == "Comma-5D28"
     assert observed["group_id"] == device["group_id"]
@@ -74,7 +81,11 @@ defmodule SalixEnv.DeviceConnectObserverTest do
                transport_id: "transport-reconnected"
              )
 
-    assert_receive {:connected, reconnected}
+    reconnected =
+      SystemsRuntime.Proc.receive do
+        {:connected, reconnected} -> reconnected
+      end
+
     assert reconnected["name"] == "Comma-5D28"
     assert reconnected["display_name"] == "Kitchen"
 

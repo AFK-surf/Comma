@@ -396,11 +396,18 @@ defmodule SalixAgent.LiveLlmTerminalReplyE2eTest do
              "final_outcome" => "done"
            }}
         ] do
-      assert_receive {:historical_reply_request, pid}
+      pid =
+        SystemsRuntime.Proc.receive do
+          {:historical_reply_request, pid} -> pid
+        end
+
       HistoricalReply.respond(pid, id, args)
     end
 
-    assert_receive {:historical_reply_request, pid}
+    pid =
+      SystemsRuntime.Proc.receive do
+        {:historical_reply_request, pid} -> pid
+      end
 
     HistoricalReply.finish(pid)
 
@@ -475,7 +482,7 @@ defmodule SalixAgent.LiveLlmTerminalReplyE2eTest do
           {:terminal_telegram_send, ^agent_id, args} ->
             assert args["params"]["text"] =~ "城市"
         after
-          1_000 ->
+          0 ->
             flunk(
               "weather must ask for a city through the current source: " <>
                 inspect(%{messages: settled.messages, events: settled.events}, limit: :infinity)

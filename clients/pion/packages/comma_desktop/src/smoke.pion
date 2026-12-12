@@ -206,6 +206,12 @@ pub fn smoke(w : World, url : String) -> Int {
   let app = comma_host::NetApp::new(host_info(comma_protocol::CommaChannel::Dev, comma_net::os_random_i64()), calls, url, fn(u : String) {
     opened.push(u)
   }, fn(_s : comma_core::Settings) { () })
+  // (the person's presence told as the desktop tells it, Home replies reaching them; the system's idle seconds read on
+  // the net worker as 120, two minutes: a round runs as the account signs in, timer to reading to result with no frame,
+  // and the server is told nothing)
+  app.core.set_presence_host(true)
+  app.core.set_home_replies_shown(true)
+  let idle_reads = AtomicInt::new(0)
   let b = comma_bridge::Bridge::new(app.ports(fn(u : String) { opened.push(u) }, platform_now(), false))
   app.on_step(fn() { b.sync() })
   let m = b.model
@@ -273,13 +279,17 @@ pub fn smoke(w : World, url : String) -> Int {
   let mut home_send_at = 0L
   let home_drafts : Array[String] = []
   let mut logout = false
+  let mut activity_posts = -1L
   let mut quit_start = 0L
   let mut app_key = ""
   let app_answers : Array[(String, json::Json)] = []
   let ticking = AtomicInt::new(1)
   let place = comma_host::Place::{ memory: true, dir: "", keychain_service: "" }
   scope(w, fn(s : Scope) -> Unit {
-    spawn(s, fn() -> Unit { comma_host::run_net(w, calls, comma_host::Sink::Plain(results), place) })
+    spawn(s, fn() -> Unit { comma_host::run_net(w, calls, comma_host::Sink::Plain(results), place, idle=fn() {
+        let _ = idle_reads.fetch_add(1)
+        comma_core::ACTIVITY_IDLE_LIMIT_SECONDS
+      }) })
     // A tick so the script notices a stall (the core ignores a timer it never set).
     spawn(s, fn() -> Unit {
       while ticking.load() == 1 {
@@ -555,6 +565,11 @@ pub fn smoke(w : World, url : String) -> Int {
       } else if stage == 9 && phase == "signed_out" && core.session().cleanup is comma_protocol::Cleanup::Idle && route == comma_app_state::Route::Login {
         let report = stub_report(w, url)
         logout = report.contains("\"logout\": true")
+        // (read strictly: only a number the stub says is counted; none, or not an integer, is -1 and fails)
+        activity_posts = match json::parse(report) {
+          Ok(j) => j.get_i64("activity_posts").unwrap_or(-1L)
+          Err(_) => -1L
+        }
         reread = report.contains("\"reread\": true")
         task_events = json_int(report, "task_events")
         // (every connection open before the reset closed on the server, each one's close timed from the reset; polled
@@ -613,6 +628,16 @@ pub fn smoke(w : World, url : String) -> Int {
   }
   if !logout {
     failures.push("sign-out did not revoke the credential at the server")
+  }
+  if idle_reads.load() == 0 {
+    failures.push("no presence round read the system's idle seconds")
+  } else {
+    mark("presence_idle_read")
+  }
+  if activity_posts < 0L {
+    failures.push("the stub's report gave no count of presence reports")
+  } else if activity_posts != 0L {
+    failures.push("the server was told the person is present (" + activity_posts.to_string() + " reports) with two minutes idle")
   }
   let sb = StringBuilder::new()
   sb.write_string("{\"ok\":" + (if failures.length() == 0 { "true" } else { "false" }))

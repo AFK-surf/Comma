@@ -129,7 +129,12 @@ function OriginMark({ origin }: { origin: InboxOrigin | undefined }) {
       return <StillfailProviderLogo className="size-5" />;
     default:
       return (
-        <svg aria-hidden className="size-4" fill="currentColor" viewBox="2 2 16 16">
+        <svg
+          aria-hidden
+          className="size-[18px]"
+          fill="currentColor"
+          viewBox="2 2 16 16"
+        >
           <path d={commaProductMarkPathData} />
         </svg>
       );

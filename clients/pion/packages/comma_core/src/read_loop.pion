@@ -526,7 +526,7 @@ fn Core::read_task_event(self : Core, c : ChatState, e : comma_protocol::SseEven
 /// empty with the conversation (its run the one remembered for it), its run set by its detail, the whole of it
 /// replaced by each snapshot its stream says of it, cleared when the conversation is let go or its read refused for
 /// good; the Tasks stream and the Worker feeds keep their own word apart (the list's store, task-workers.ts).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct TaskShown {
   line : Option[comma_protocol::ParticipantStatus]
   participants : Array[comma_protocol::TaskParticipantEntry]

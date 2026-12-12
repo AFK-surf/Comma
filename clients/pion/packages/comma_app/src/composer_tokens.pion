@@ -30,7 +30,7 @@ fn u_slice(s : String, a : Int, b : Int) -> String {
 ///|
 /// A token in the composer's words: where its label is (UTF-16, `from` up to `to`), what it stands for (`wire`), and
 /// the card the pointer resting on it shows (its title and line; none without a line).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct ComposerToken {
   pub from : Int
   pub to : Int

@@ -142,7 +142,7 @@ let MAX_PICKED_BYTES : Int = 20 * 1048576
 ///|
 /// Where a page's app is (MiniAppFrame's state while its frame lives): starting (its loader shows), running, failed
 /// (why), or stalled. Failed and stalled stop the page: the notice and Reload in its place.
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum PagePhase {
   Starting
   Running
@@ -153,7 +153,7 @@ pub enum PagePhase {
 ///|
 /// What the watch of a page asks for now: nothing until `ms` from now, a ping (its number), or the app failed to start
 /// or stalled.
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum WatchStep {
   WatchWait(Double)
   WatchPing(Int)

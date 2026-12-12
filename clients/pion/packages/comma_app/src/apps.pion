@@ -982,7 +982,7 @@ pub fn reload_mini_app(m : comma_app_state::AppModel, id : String) -> Unit {
 
 ///|
 /// How far the Apps list is read (AppsRoute's `miniApps` topic): being read with nothing yet, read, or not read.
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum AppsListed {
   Listing
   Listed
@@ -992,7 +992,7 @@ pub enum AppsListed {
 ///|
 /// Where an app run on the page is (MiniAppFrame's state): opening, running, or not running: paused, failed (why, where
 /// it is known), gone or not shared (unavailable) or disabled.
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum AppRun {
   Opening
   Running
@@ -1007,7 +1007,7 @@ pub enum AppRun {
 
 ///|
 /// A Mini App link opened (AppLinkRoute): none, being resolved, or one that did not resolve.
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum AppLinkShown {
   NoLink
   LinkLoading
@@ -1017,7 +1017,7 @@ pub enum AppLinkShown {
 ///|
 /// A Version as an app's settings list it (MiniAppSettingsDialog `versionDescription`): its number, its state
 /// (uploading | ready | failed), whether it is live, and its line (the commit's first seven, its notes: "abcdef1 · Fix").
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct AppVersionRow {
   pub number : Int64
   pub state : String
@@ -1029,7 +1029,7 @@ pub struct AppVersionRow {
 /// An app as its settings show it: its name and line (description, by whom, its repository), whether this Workspace
 /// owns it, who can open it (private | workspace | link), whether it is disabled, its link's URL (the owner's; None:
 /// not shared), its Versions newest first, its backend secrets' names, its screenshots' URLs, and who made it.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct AppSettingsShown {
   pub name : String
   pub line : String
@@ -1051,7 +1051,7 @@ pub fn AppSettingsShown::named(name : String, line : String) -> AppSettingsShown
 
 ///|
 /// An app's settings as read (MiniAppSettingsDialog's `miniApp` topic): being read, read, gone, or not read.
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum AppSettingsRead {
   SettingsLoading
   SettingsReady(AppSettingsShown)
@@ -1063,7 +1063,7 @@ pub enum AppSettingsRead {
 /// A change of an app its settings or its running chrome ask for (`miniApps.*` calls): who can open it, its link
 /// made, reset or stopped, disabled or enabled, deleted, its live Version rolled back, a backend secret set or deleted,
 /// a report, the app removed from this Workspace.
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum AppChange {
   SetVisibility(String)
   LinkCreate

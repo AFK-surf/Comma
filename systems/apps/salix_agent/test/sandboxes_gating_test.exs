@@ -117,25 +117,6 @@ defmodule SalixAgent.SandboxesGatingTest do
     assert @task_create in names("router", [@task_create_entry])
   end
 
-  test "the Router's prompt sends machine work to the Cloud VM or to a sandbox Task, with no placeholder left" do
-    cloud_vm = session_prompt("router")
-    refute cloud_vm =~ "{{"
-    assert cloud_vm =~ ~s({"kind":"cloud_vm"})
-    refute session_prompt("worker") =~ @worker_sandbox_machine_work
-
-    # Sandboxes set up, the Cloud VM not retired: both prompts keep the Cloud VM.
-    sandboxes_on!()
-    assert session_prompt("router") =~ ~s({"kind":"cloud_vm"})
-    refute session_prompt("worker") =~ @worker_sandbox_machine_work
-
-    cloud_vm_retired!()
-    sandbox = session_prompt("router")
-    refute sandbox =~ "{{"
-    refute sandbox =~ "Cloud VM images include"
-    assert sandbox =~ "retired here"
-    assert session_prompt("worker") =~ @worker_sandbox_machine_work
-  end
-
   test "a Group created where sandboxes are set up gets the sandbox tools and prompt; an older Group keeps the Cloud VM" do
     start_supervised!(SalixStore.S3.Fake)
     tenant = SalixAgent.TestSupport.new_tenant_id()
@@ -267,11 +248,5 @@ defmodule SalixAgent.SandboxesGatingTest do
         "status" => status,
         "disabled" => false
       })
-  end
-
-  defp session_prompt(role) do
-    ctx = SalixAgent.TestSupport.with_plugin_projection(%{agent_id: "gating-agent"})
-    disclosure = ToolDisclosure.materialize(role, :internal, ctx)
-    ToolPolicy.session_prompt(role, %{}, nil, :internal, disclosure)
   end
 end

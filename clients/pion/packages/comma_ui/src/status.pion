@@ -13,7 +13,7 @@ import "view"
 
 ///|
 /// An indicator's colour (IndicatorColor).
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum Signal {
   Idle
   Info
@@ -55,7 +55,7 @@ pub fn indicator_node(parent : view::View, signal : Signal, label~ : String = ""
 
 ///|
 /// A task's status (statusMapping.ts: the visible buckets, in order).
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum TaskStatus {
   InProgress
   NeedsReview
@@ -99,11 +99,11 @@ pub fn TaskStatus::look(self : TaskStatus) -> (comma_icons::Icon, Int64) {
 /// A status's name in `loc` (i18n task-status.ts taskStatusBucketLabel).
 pub fn TaskStatus::label(self : TaskStatus, loc : comma_i18n::Locale) -> String {
   let key = match self {
-    TaskStatus::InProgress => comma_i18n::m_tasks_in_progress
-    TaskStatus::NeedsReview => comma_i18n::m_tasks_needs_review
-    TaskStatus::Done => comma_i18n::m_tasks_done
-    TaskStatus::Cancelled => comma_i18n::m_tasks_cancelled
-    TaskStatus::Loops => comma_i18n::m_tasks_status_loops
+    TaskStatus::InProgress => comma_i18n::require_key("tasks_in_progress")
+    TaskStatus::NeedsReview => comma_i18n::require_key("tasks_needs_review")
+    TaskStatus::Done => comma_i18n::require_key("tasks_done")
+    TaskStatus::Cancelled => comma_i18n::require_key("tasks_cancelled")
+    TaskStatus::Loops => comma_i18n::require_key("tasks_status_loops")
   }
   comma_i18n::text(loc, key)
 }
@@ -169,7 +169,7 @@ pub fn status_node(parent : view::View, chosen : signals::Signal[TaskStatus], lo
 /// What stands for a Task whose Loop does not run now, in place of its status's glyph (TaskSummaryCard.tsx
 /// taskStatusIcon): its Loop paused, stopped on an error, or standing between runs: on a schedule, watching for
 /// events, being set up, or another.
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum LoopGlyph {
   LoopPaused
   LoopFailed

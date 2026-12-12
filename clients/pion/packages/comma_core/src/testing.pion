@@ -73,6 +73,8 @@ pub struct FakeHost {
   // Sockets through Salix asked for (id, url, ticket), and those closed or given up.
   pub mesh_carries : Array[(Int, String, String)]
   pub mesh_uncarries : Array[Int]
+  // The idle readings the core asked for (`Effect::ReadIdle`), not answered yet, oldest first.
+  pub idle_asks : Array[Int]
 }
 
 pub fn test_host_info() -> HostInfo {
@@ -125,6 +127,7 @@ pub fn FakeHost::new(info : HostInfo) -> FakeHost {
     mesh_resets: 0,
     mesh_carries: [],
     mesh_uncarries: [],
+    idle_asks: [],
   }
   // (a fake host reaches stations, as the desktop does: `stationMesh`)
   h.core.set_station_mesh(true)
@@ -325,6 +328,7 @@ fn FakeHost::run(self : FakeHost, e : Effect) -> Unit {
     Effect::MeshReset => self.mesh_resets = self.mesh_resets + 1
     Effect::MeshCarry(id, url, ticket) => self.mesh_carries.push((id, url, ticket))
     Effect::MeshUncarry(id) => self.mesh_uncarries.push(id)
+    Effect::ReadIdle(id) => self.idle_asks.push(id)
   }
 }
 
@@ -388,6 +392,33 @@ pub fn FakeHost::mesh_head(self : FakeHost, id : Int, status : Int, headers : Ar
 pub fn FakeHost::mesh_chunk(self : FakeHost, id : Int, text : String) -> Unit {
   self.inputs.push(Input::MeshChunk(id, text.to_bytes()))
   self.pump()
+}
+
+///|
+/// The host's reading of the system's idle seconds for the oldest reading asked (-1: it cannot tell); false when none
+/// was asked.
+pub fn FakeHost::idle_read(self : FakeHost, seconds : Double) -> Bool {
+  if self.idle_asks.length() == 0 {
+    return false
+  }
+  let id = self.idle_asks.remove(0)
+  self.inputs.push(Input::IdleRead(id, seconds))
+  self.pump()
+  true
+}
+
+///|
+/// The host's reading for reading `id` (asked, not answered yet), whichever it is; false when it was not asked.
+pub fn FakeHost::idle_read_id(self : FakeHost, id : Int, seconds : Double) -> Bool {
+  match self.idle_asks.index_of(id) {
+    Some(i) => {
+      let _ = self.idle_asks.remove(i)
+      self.inputs.push(Input::IdleRead(id, seconds))
+      self.pump()
+      true
+    }
+    None => false
+  }
 }
 
 pub fn FakeHost::voice_open(self : FakeHost, conn_id : Int) -> Unit {

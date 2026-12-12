@@ -2,7 +2,7 @@
 // - 1:1 port of `clients/packages/app/src/components/chat/session-history/model/sessionHistoryLive.ts`,
 //   `sessionHistoryEntries.ts`, `sessionHistoryToolLabel.ts`, and `timeline/sessionHistoryTimelineModel.ts`.
 
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct SessionHistoryExecution {
   pub id : String
   pub lane : String
@@ -14,7 +14,7 @@ pub struct SessionHistoryExecution {
   pub live : Bool
 }
 
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct SessionHistoryInputSource {
   pub provider : String
   pub actor_type : String
@@ -22,7 +22,7 @@ pub struct SessionHistoryInputSource {
   pub chat_type : String
 }
 
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct SessionHistoryToolCall {
   pub id : String
   pub name : String
@@ -33,7 +33,7 @@ pub struct SessionHistoryToolCall {
   pub action : String
 }
 
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct SessionHistoryModelMetrics {
   pub model : String
   pub input_tokens : Option[Int64]
@@ -43,7 +43,7 @@ pub struct SessionHistoryModelMetrics {
   pub ttft_ms : Option[Int64]
 }
 
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct SessionHistoryRichRecord {
   pub id : String
   pub kind : String
@@ -69,7 +69,7 @@ pub struct SessionHistoryRichRecord {
   pub raw_json : String
 }
 
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct SessionHistoryRichFeed {
   pub conversation : String
   pub participant : String
@@ -85,7 +85,7 @@ pub struct SessionHistoryRichFeed {
   pub error : String
 }
 
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct SessionHistoryEntry {
   pub id : String
   pub record : SessionHistoryRichRecord
@@ -104,7 +104,7 @@ pub struct SessionHistoryEntry {
   pub tool : Bool
 }
 
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct SessionTimelineSpan {
   pub id : String
   pub target_id : String
@@ -119,7 +119,7 @@ pub struct SessionTimelineSpan {
   pub shape : String
 }
 
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct SessionTimelineModel {
   pub spans : Array[SessionTimelineSpan]
   pub tracks : Array[Int]
@@ -127,7 +127,7 @@ pub struct SessionTimelineModel {
   pub end_ms : Double
 }
 
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct SessionTimelineFold {
   pub start_ms : Double
   pub end_ms : Double
@@ -135,7 +135,7 @@ pub struct SessionTimelineFold {
   pub right : Double
 }
 
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct SessionTimelineAxis {
   pub folds : Array[SessionTimelineFold]
   pub removed_through : Array[Double]
@@ -146,7 +146,7 @@ pub struct SessionTimelineAxis {
   pub to : Double
 }
 
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct SessionIdleMarker {
   pub start_ms : Double
   pub end_ms : Double

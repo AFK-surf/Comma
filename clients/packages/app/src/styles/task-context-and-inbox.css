@@ -5,105 +5,16 @@
   max-width: calc(100vw - var(--spacing-xl) * 2);
   padding: var(--spacing-md);
 }
-.comma-recommendation-source-scroll {
-  max-height: min(480px, 60vh);
-}
-.comma-recommendation-source-card {
-  display: flex;
-  min-width: 0;
-  flex-direction: column;
-  gap: var(--spacing-md);
-  font-size: var(--text-sm);
-  line-height: var(--text-sm--line-height);
-}
-.comma-recommendation-task-objective {
-  margin: 0;
-  color: var(--color-text-primary);
-  font-weight: var(--font-weight-medium);
-}
+
 /* The quoted context previews at most four lines, wrapped lines included. */
-.comma-recommendation-source-detail {
-  display: -webkit-box;
-  overflow: hidden;
-  margin: 0;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 4;
-  line-clamp: 4;
-  border-inline-start: var(--spacing-xxs) solid var(--color-border-primary);
-  padding-inline-start: var(--spacing-md);
-  color: var(--color-text-tertiary);
-  white-space: normal;
-  overflow-wrap: anywhere;
-  text-align: left;
-}
+
 /* Each source line is its own block; a wrapped list item hangs off its bullet. */
-.comma-recommendation-source-line {
-  display: block;
-}
-.comma-recommendation-source-line[data-list-item="true"] {
-  position: relative;
-  padding-inline-start: var(--spacing-lg);
-}
-.comma-recommendation-source-line[data-list-item="true"]::before {
-  position: absolute;
-  inset-inline-start: var(--spacing-xxs);
-  content: "•";
-}
+
 /* A link or mention in the quote is set in the words' own colour, not as a
    chip. A link is underlined, as in message Markdown, and is an anchor, so a
    long one wraps with its line. */
-.comma-recommendation-source-detail .comma-recommendation-context-link {
-  display: inline;
-  border-radius: 0;
-  background: none;
-  color: inherit;
-  padding: 0;
-  font: inherit;
-  white-space: normal;
-  overflow-wrap: anywhere;
-}
-.comma-recommendation-source-detail a.comma-recommendation-context-link {
-  text-decoration-line: underline;
-  text-decoration-color: color-mix(in srgb, currentColor 45%, transparent);
-  text-decoration-thickness: var(--border-width-default);
-  text-underline-offset: var(--spacing-xxs);
-}
-.comma-recommendation-source-detail a.comma-recommendation-context-link:hover {
-  background: none;
-  text-decoration-color: currentColor;
-}
+
 /* A mentioned person stands out from the quoted words, as Slack sets them. */
-.comma-recommendation-source-detail .comma-recommendation-context-link[data-mention] {
-  color: var(--color-text-primary);
-  font-weight: var(--font-weight-medium);
-}
-.comma-recommendation-source-origin {
-  display: flex;
-  min-width: 0;
-  align-items: center;
-  gap: var(--spacing-xs);
-  color: var(--color-text-quaternary);
-  font-size: var(--text-xs);
-  line-height: var(--text-xs--line-height);
-}
-.comma-recommendation-source-origin-mark {
-  display: inline-grid;
-  width: var(--spacing-xl);
-  height: var(--spacing-xl);
-  flex: 0 0 auto;
-  place-items: center;
-}
-.comma-recommendation-source-origin-mark svg,
-.comma-recommendation-source-origin-mark img {
-  width: 100%;
-  height: 100%;
-}
-.comma-recommendation-source-origin-name {
-  overflow: hidden;
-  min-width: 0;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
 
 /* Widgets use the full conversation width and have their own visual shell. */
 .comma-chat-message-assistant[data-widget],

@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Reproducible, synthetic PNG test data. No downloaded media or image-library dependency."""
+import argparse
 from pathlib import Path
 import struct
 import zlib
 
 ROOT = Path(__file__).resolve().parents[1]
-OUTPUT = ROOT / 'app/src/fixtures/res/drawable-nodpi'
+DEFAULT_OUTPUT = ROOT / 'app/src/fixtures/res/drawable-nodpi'
 SIZES = [(640, 640), (960, 540), (540, 960), (1024, 256), (256, 1024)]
 
 
@@ -14,7 +15,10 @@ def chunk(kind, data):
 
 
 def main():
-    OUTPUT.mkdir(parents=True, exist_ok=True)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--output', type=Path, default=DEFAULT_OUTPUT)
+    output = parser.parse_args().output
+    output.mkdir(parents=True, exist_ok=True)
     for index in range(25):
         width, height = SIZES[index % len(SIZES)]
         rows = bytearray()
@@ -26,7 +30,7 @@ def main():
                              (y * 181 // height + index * 31) % 256, 72 + tile * 120))
         header = struct.pack('>IIBBBBB', width, height, 8, 2, 0, 0, 0)
         png = b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', header) + chunk(b'IDAT', zlib.compress(rows, 9)) + chunk(b'IEND', b'')
-        (OUTPUT / f'fixture_image_{index + 1:02d}.png').write_bytes(png)
+        (output / f'fixture_image_{index + 1:02d}.png').write_bytes(png)
 
 
 if __name__ == '__main__':

@@ -95,6 +95,23 @@ defmodule BridgeForTeamsWeb.OperatorLifecycleTest do
               }
             }
 
+          String.contains?(conn.request_path, "/contact/v3/users/") ->
+            open_id = conn.request_path |> String.split("/") |> List.last()
+
+            if open_id == "ou_outsider" do
+              %{"code" => 41050, "msg" => "user not found"}
+            else
+              %{
+                "code" => 0,
+                "data" => %{
+                  "user" => %{
+                    "open_id" => open_id,
+                    "status" => %{"is_activated" => true, "is_frozen" => false}
+                  }
+                }
+              }
+            end
+
           String.contains?(conn.request_path, "/im/v1/chats/") ->
             chat_id = conn.request_path |> String.split("/") |> List.last()
 
@@ -493,10 +510,18 @@ defmodule BridgeForTeamsWeb.OperatorLifecycleTest do
       inspect(heard)
     )
 
-    outside = hear(s, "om_d14_outside", %{"kind" => "wake"}, true)
+    mixed_internal = hear(s, "om_d14_mixed_internal", %{"kind" => "wake"}, true, false)
 
     check(
-      "D14 in a chat with outsiders group triage silences before evaluation with zero Router inputs and zero writes",
+      "D14 in a mixed group (external: true) an internal colleague still wakes the Router",
+      woke?(mixed_internal) and not Enum.any?(mixed_internal.inputs, &(&1 =~ @probation_fact)),
+      inspect(mixed_internal)
+    )
+
+    outside = hear(s, "om_d14_outside", %{"kind" => "wake"}, true, true)
+
+    check(
+      "D14 in a mixed group an external sender is silenced before evaluation with zero Router inputs and zero writes",
       match?(
         %{state: "applied", decision_kind: "silence", reason_code: "external_chat"},
         outside.result
@@ -1050,7 +1075,13 @@ defmodule BridgeForTeamsWeb.OperatorLifecycleTest do
   # and settled as the group triage worker would: what group triage decided,
   # each evaluator request, each write to the chat and each Router input it
   # made.
-  defp hear(s, message_id, answer \\ %{"kind" => "wake"}, outside? \\ false) do
+  defp hear(
+         s,
+         message_id,
+         answer \\ %{"kind" => "wake"},
+         outside? \\ false,
+         external_sender? \\ false
+       ) do
     Process.put(:evaluator_answer, answer)
     Process.put(:evaluated, [])
     Process.put(:chat_writes, [])
@@ -1061,7 +1092,7 @@ defmodule BridgeForTeamsWeb.OperatorLifecycleTest do
     {:ok, connect} = connect_record(s)
 
     # Admit the ambient message while internal so a real triage batch exists,
-    # then flip the live chat audience to `outside?` before `process_batch/2`.
+    # then flip the live chat/sender audience before `process_batch/2`.
     FeishuApiStub.set_external(false)
 
     {:ok, _} =
@@ -1077,7 +1108,7 @@ defmodule BridgeForTeamsWeb.OperatorLifecycleTest do
       SalixIM.GroupTriage.process_batch(batch,
         now: now,
         evaluator: Evaluator,
-        provider_call: chat_api(message_id, at, outside?)
+        provider_call: chat_api(message_id, at, outside?, external_sender?)
       )
 
     :ok = SalixStore.GroupTriage.complete_batch(batch.id, "lifecycle", result, now: now)
@@ -1123,7 +1154,7 @@ defmodule BridgeForTeamsWeb.OperatorLifecycleTest do
   # The Feishu open platform as group triage reads it: the chat's history
   # ends with the message, and the chat is inside or has outsiders. Any
   # other call would write to the chat: it is kept and refused.
-  defp chat_api(message_id, at, outside?) do
+  defp chat_api(message_id, at, outside?, external_sender?) do
     fn _provider, _agent, _connect, op, params ->
       case op do
         op when op in ["get_chat_history", "get_thread_replies"] ->
@@ -1132,6 +1163,19 @@ defmodule BridgeForTeamsWeb.OperatorLifecycleTest do
 
         "get_chat" ->
           {:ok, %{"chat_id" => @group_chat, "external" => outside?, "chat_mode" => "group"}}
+
+        "get_user" ->
+          if external_sender? do
+            {:error, :external}
+          else
+            {:ok,
+             %{
+               "user" => %{
+                 "open_id" => params["user_id"],
+                 "status" => %{"is_activated" => true, "is_frozen" => false}
+               }
+             }}
+          end
 
         "list_chat_members" ->
           {:ok, %{"items" => [%{"member_id" => "ou_alice"}]}}

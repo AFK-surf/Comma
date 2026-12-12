@@ -237,17 +237,17 @@ enum ExtraReq {
   VoicePreview(String)
   VoiceKeyCreated(String)
   VoiceKeyDeleted(String, String)
-  AgentModels(String)
-  Profiles(String)
-  Catalog(String)
-  ModelChange(String, String)
-  // (workspace, profile): a profile answered, or removed
-  ProfileSaved(String, String)
-  ProfileRemoved(String, String)
-  ProfileQuotaChecked(String, String)
-  SignInBegin(String, String)
-  SignInComplete(String, String)
-  SignInPoll(String, String, Int)
+  AgentModels(String, Int, Int)
+  Profiles(String, Int, Int)
+  Catalog(String, Int)
+  ModelChange(String, Int, String)
+  // (workspace, ws_epoch, profile): a profile answered, or removed
+  ProfileSaved(String, Int, String)
+  ProfileRemoved(String, Int, String)
+  ProfileQuotaChecked(String, Int, String)
+  SignInBegin(String, Int, String)
+  SignInComplete(String, Int, String)
+  SignInPoll(String, Int, String, Int)
   Instructions(String)
   SaveInstructions(String)
   // (the read it belongs to, its list): one list of a Requests page's read (task_requests.pion)
@@ -293,7 +293,7 @@ enum ExtraReq {
 
 ///|
 /// Active personal meeting bot session in the current workspace.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct PersonalMeetingSession {
   pub meeting_id : String
   pub status : String
@@ -314,7 +314,7 @@ pub struct PersonalMeetingSession {
 /// Per-profile completion outcome of the last `CheckProfile` (`POST .../quota`) for `id`, isolated per account and
 /// decoupled from profile mutations (`ChangeProfile`/`DeleteProfile`) so concurrent edits never block or overwrite
 /// quota checks.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct ProfileResult {
   pub id : String
   pub seq : Int
@@ -327,7 +327,7 @@ pub struct ProfileResult {
 ///|
 /// A nearby invite read and answered for the connect card: its token, whose it is once read (or that the read failed),
 /// and once accepted whether the inviter may send back (`reciprocal`), or that accepting failed.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct NearbyInvite {
   pub token : String
   pub preview : Option[comma_protocol::InvitePreview]
@@ -337,6 +337,10 @@ pub struct NearbyInvite {
 }
 
 pub struct ExtraView {
+  pub desktop_flags_ready : Bool
+  pub proactivity_enabled : Bool
+  pub point_to_ask_enabled : Bool
+  pub desktop_failures : Array[String]
   pub workspace : String
   pub sessions : Option[Array[comma_protocol::AccountSession]]
   pub sessions_error : Bool
@@ -516,9 +520,22 @@ struct ExtraState {
   // (plan, quote, the request id the change is made with)
   mut preview : Option[(String, comma_protocol::BillingPreview, String)]
   mut models : Option[comma_protocol::AgentModels]
+  // Monotonic per-Core workspace visit counter (never reset on workspace switch / forget_extra):
+  // prevents A -> B -> A revisit races from clearing current-visit busy/reading flags or overwriting state.
+  mut workspace_epoch : Int
+  mut models_gen : Int
+  mut models_reread : Bool
+  mut models_need_recovery : Bool
+  mut models_stale_retries : Int
   mut profiles : Array[comma_protocol::ModelProfile]
+  mut profiles_gen : Int
+  mut profiles_reread : Bool
+  mut profiles_stale_retries : Int
   mut catalog : Option[comma_protocol::ModelCatalog]
   mut profiles_read : Bool
+  mut models_read_error : Option[String]
+  mut profiles_read_error : Option[String]
+  mut catalog_read_error : Option[String]
   mut models_error : Option[String]
   mut sign_in : Option[comma_protocol::SubscriptionSignIn]
   mut sign_in_provider : String
@@ -628,9 +645,20 @@ fn new_extra_state() -> ExtraState {
     checkouts_refused: (0, ""),
     preview: None,
     models: None,
+    workspace_epoch: 0,
+    models_gen: 0,
+    models_reread: false,
+    models_need_recovery: false,
+    models_stale_retries: 0,
     profiles: [],
+    profiles_gen: 0,
+    profiles_reread: false,
+    profiles_stale_retries: 0,
     catalog: None,
     profiles_read: false,
+    models_read_error: None,
+    profiles_read_error: None,
+    catalog_read_error: None,
     models_error: None,
     sign_in: None,
     sign_in_provider: "",
@@ -868,6 +896,10 @@ pub fn Core::extra(self : Core) -> ExtraView {
     }
   }
   ExtraView::{
+    desktop_flags_ready: self.desktop_flags_ready(),
+    proactivity_enabled: self.proactivity_enabled(),
+    point_to_ask_enabled: self.desktop_flags_ready() && self.point_to_ask_enabled,
+    desktop_failures: self.desktop_failures.copy(),
     workspace: x.workspace,
     sessions: x.sessions,
     sessions_error: x.sessions_error,
@@ -998,6 +1030,7 @@ pub fn Core::extra(self : Core) -> ExtraView {
     // (a Requests change is busy while it is in flight under the Account open now, whatever the session)
     busy: {
       let b = x.busy.copy()
+      for change in self.desktop_writes { b.push(change.0) }
       for k in self.requests_busy_keys() {
         if !b.contains(k) {
           b.push(k)
@@ -1098,6 +1131,7 @@ fn Core::forget_extra(self : Core) -> Unit {
   let prefs = self.extra.prefs
   let dismissed = self.extra.credit_dismissed
   let ver = self.extra.ver
+  let ws_epoch = self.extra.workspace_epoch
   self.extra = new_extra_state()
   for k in prefs.keys() {
     match prefs.get(k) {
@@ -1112,6 +1146,7 @@ fn Core::forget_extra(self : Core) -> Unit {
     }
   }
   self.extra.ver = ver + 1
+  self.extra.workspace_epoch = ws_epoch + 1
   self.requests_forget_account()
   self.forget_settings_devices()
 }
@@ -1119,7 +1154,11 @@ fn Core::forget_extra(self : Core) -> Unit {
 // The lease closed: nothing is read or changed any more (an answer under it is dropped).
 fn Core::close_extra(self : Core) -> Unit {
   self.extra.reading.clear()
+  self.extra.profiles_reread = false
+  self.extra.models_reread = false
+  self.extra.models_need_recovery = false
   self.extra.busy.clear()
+  self.extra.waiting.clear()
   self.extra.quota_busy.clear()
   self.extra.sessions_reading = false
   self.bump_extra()
@@ -1153,6 +1192,58 @@ fn Core::extra_profile(self : Core, id : String) -> Option[comma_protocol::Model
 
 fn Core::extra_done(self : Core, area : String) -> Unit {
   self.extra.reading.remove(area)
+}
+
+// Maximum bounded re-reads when an initial (`!profiles_read` / `models.is_none()`) GET returns stale after a concurrent
+// mutation, preventing permanent unread state without risking an unbounded retry loop.
+let MAX_MODEL_STALE_REREADS : Int = 2
+
+// Issues `GET /subscription-accounts` tagged with current `profiles_gen`; if a read is already in flight, marks
+// `profiles_reread` so one fresh read runs once the in-flight one finishes.
+fn Core::read_profiles(self : Core, ws : String) -> Unit {
+  if self.extra.reading.contains("profiles") {
+    self.extra.profiles_reread = true
+    return
+  }
+  self.extra.profiles_reread = false
+  self.extra_read(
+    "profiles",
+    comma_protocol::model_profiles_page_path(ws),
+    ExtraReq::Profiles(ws, self.extra.workspace_epoch, self.extra.profiles_gen),
+  )
+}
+
+// Issues `GET /agent-models` tagged with current `workspace_epoch` and `models_gen`; if a read is already in flight,
+// marks `models_reread` so one fresh read runs once the in-flight one finishes.
+fn Core::read_agent_models(self : Core, ws : String) -> Unit {
+  if self.extra.reading.contains("models") {
+    self.extra.models_reread = true
+    return
+  }
+  self.extra.models_reread = false
+  self.extra_read(
+    "models",
+    comma_protocol::agent_models_path(ws),
+    ExtraReq::AgentModels(ws, self.extra.workspace_epoch, self.extra.models_gen),
+  )
+}
+
+fn Core::models_write_pending(self : Core) -> Bool {
+  let b = self.extra.busy
+  let w = self.extra.waiting
+  b.contains("model:router") || b.contains("model:task") || b.contains("model:place") || b.contains("model:style") ||
+  w.contains("model:router") || w.contains("model:task") || w.contains("model:place") || w.contains("model:style")
+}
+
+fn Core::sync_models_error(self : Core) -> Unit {
+  self.extra.models_error = match self.extra.models_read_error {
+    Some(e) => Some(e)
+    None =>
+      match self.extra.profiles_read_error {
+        Some(e) => Some(e)
+        None => self.extra.catalog_read_error
+      }
+  }
 }
 
 // A change under `key` unless that one is in flight.
@@ -1266,6 +1357,7 @@ fn Core::extra_ws(self : Core) -> Option[(String, String)] {
       if ws.id != self.extra.workspace {
         let prefs = self.extra.prefs
         let ver = self.extra.ver
+        let ws_epoch = self.extra.workspace_epoch
         let sessions = self.extra.sessions
         // (the chat's credit warning watches whichever workspace is current (`useCreditWarning.ts`): its watchers and
         // the dismissals, which are per billing account, stay; the poll moves to this one)
@@ -1317,6 +1409,7 @@ fn Core::extra_ws(self : Core) -> Option[(String, String)] {
         // (the account's sessions are not the workspace's)
         self.extra.sessions = sessions
         self.extra.ver = ver + 1
+        self.extra.workspace_epoch = ws_epoch + 1
         self.extra.workspace = ws.id
         self.extra.group = ws.group_id
         if watchers > 0 {
@@ -1866,6 +1959,7 @@ fn Core::on_ws_extra_cmd(self : Core, cmd : ExtraCmd) -> Unit {
       match self.extra.models {
         Some(mm) => {
           self.extra.models = Some(if which == "router" { comma_protocol::AgentModels::{ ..mm, router: choice } } else { comma_protocol::AgentModels::{ ..mm, task: choice } })
+          self.extra.models_gen = self.extra.models_gen + 1
           let body = comma_protocol::jobj([("selection", comma_protocol::model_choice_json(choice))])
           // (one save per Agent at a time: a choice made meanwhile is saved after it, the last one only, so the server
           // ends on the last choice (models.ts `#setAgentModel`))
@@ -1874,9 +1968,9 @@ fn Core::on_ws_extra_cmd(self : Core, cmd : ExtraCmd) -> Unit {
             self.extra.waiting.set(key, cmd)
             self.bump_extra()
           } else if which == "router" {
-            self.extra_change("model:router", "PUT", comma_protocol::agent_model_path(ws, mm.router_agent), Some(body), ExtraReq::ModelChange(ws, "model:router"))
+            self.extra_change("model:router", "PUT", comma_protocol::agent_model_path(ws, mm.router_agent), Some(body), ExtraReq::ModelChange(ws, self.extra.workspace_epoch, "model:router"))
           } else {
-            self.extra_change("model:task", "PUT", comma_protocol::task_model_path(ws), Some(body), ExtraReq::ModelChange(ws, "model:task"))
+            self.extra_change("model:task", "PUT", comma_protocol::task_model_path(ws), Some(body), ExtraReq::ModelChange(ws, self.extra.workspace_epoch, "model:task"))
           }
         }
         None => ()
@@ -1884,31 +1978,47 @@ fn Core::on_ws_extra_cmd(self : Core, cmd : ExtraCmd) -> Unit {
     }
     ExtraCmd::SetTaskPlace(kind) => {
       match self.extra.models {
-        Some(mm) => self.extra.models = Some(comma_protocol::AgentModels::{ ..mm, place: kind })
+        Some(mm) => {
+          self.extra.models = Some(comma_protocol::AgentModels::{ ..mm, place: kind })
+          self.extra.models_gen = self.extra.models_gen + 1
+        }
         None => ()
       }
-      self.extra_change("model:place", "PUT", comma_protocol::task_place_path(ws), Some(comma_protocol::task_place_body(kind)), ExtraReq::ModelChange(ws, "model:place"))
+      if self.extra.busy.contains("model:place") {
+        self.extra.waiting.set("model:place", cmd)
+        self.bump_extra()
+      } else {
+        self.extra_change("model:place", "PUT", comma_protocol::task_place_path(ws), Some(comma_protocol::task_place_body(kind)), ExtraReq::ModelChange(ws, self.extra.workspace_epoch, "model:place"))
+      }
     }
     ExtraCmd::SetReplyStyle(style) => {
       match self.extra.models {
-        Some(mm) => self.extra.models = Some(comma_protocol::AgentModels::{ ..mm, reply_style: style })
+        Some(mm) => {
+          self.extra.models = Some(comma_protocol::AgentModels::{ ..mm, reply_style: style })
+          self.extra.models_gen = self.extra.models_gen + 1
+        }
         None => ()
       }
-      self.extra_change("model:style", "PUT", comma_protocol::reply_style_path(ws), Some(comma_protocol::jobj([("reply_style", comma_protocol::jstr(style))])), ExtraReq::ModelChange(ws, "model:style"))
+      if self.extra.busy.contains("model:style") {
+        self.extra.waiting.set("model:style", cmd)
+        self.bump_extra()
+      } else {
+        self.extra_change("model:style", "PUT", comma_protocol::reply_style_path(ws), Some(comma_protocol::jobj([("reply_style", comma_protocol::jstr(style))])), ExtraReq::ModelChange(ws, self.extra.workspace_epoch, "model:style"))
+      }
     }
     ExtraCmd::AddProfile(source, key, name) =>
-      self.extra_change("model:profile", "POST", comma_protocol::model_profiles_path(ws), Some(comma_protocol::create_profile_body(source, key.trim(" ").to_string(), name.trim(" ").to_string())), ExtraReq::ModelChange(ws, "model:profile"))
+      self.extra_change("model:profile", "POST", comma_protocol::model_profiles_path(ws), Some(comma_protocol::create_profile_body(source, key.trim(" ").to_string(), name.trim(" ").to_string())), ExtraReq::ModelChange(ws, self.extra.workspace_epoch, "model:profile"))
     ExtraCmd::ChangeProfile(id, field, value) =>
       match self.extra_profile(id) {
         Some(p) => {
           let v = if field == "disabled" { json::Json::Bool(value == "true") } else { comma_protocol::jstr(value.trim(" ").to_string()) }
-          self.extra_change("account:" + id, "PATCH", comma_protocol::model_profile_path(ws, id), Some(comma_protocol::profile_change_body(p.version, field, v)), ExtraReq::ProfileSaved(ws, id))
+          self.extra_change("account:" + id, "PATCH", comma_protocol::model_profile_path(ws, id), Some(comma_protocol::profile_change_body(p.version, field, v)), ExtraReq::ProfileSaved(ws, self.extra.workspace_epoch, id))
         }
         None => ()
       }
     ExtraCmd::DeleteProfile(id) =>
       match self.extra_profile(id) {
-        Some(p) => self.extra_change("account:" + id, "DELETE", comma_protocol::model_profile_path(ws, id), Some(comma_protocol::jobj([("version", comma_protocol::jstr(p.version))])), ExtraReq::ProfileRemoved(ws, id))
+        Some(p) => self.extra_change("account:" + id, "DELETE", comma_protocol::model_profile_path(ws, id), Some(comma_protocol::jobj([("version", comma_protocol::jstr(p.version))])), ExtraReq::ProfileRemoved(ws, self.extra.workspace_epoch, id))
         None => ()
       }
     // (a key's state is the list's: read again; a subscription's quota check uses its own `quota_busy`/`quota_results` lane
@@ -1917,12 +2027,12 @@ fn Core::on_ws_extra_cmd(self : Core, cmd : ExtraCmd) -> Unit {
       match self.extra_profile(id) {
         Some(p) if p.subscription =>
           if !self.extra.quota_busy.contains(id) {
-            if self.extra_request("POST", comma_protocol::model_profile_path(ws, id) + "/quota", Some(comma_protocol::jobj([])), ExtraReq::ProfileQuotaChecked(ws, id)) {
+            if self.extra_request("POST", comma_protocol::model_profile_path(ws, id) + "/quota", Some(comma_protocol::jobj([])), ExtraReq::ProfileQuotaChecked(ws, self.extra.workspace_epoch, id)) {
               self.extra.quota_busy.push(id)
               self.bump_extra()
             }
           }
-        Some(_) => self.extra_read("profiles", comma_protocol::model_profiles_page_path(ws), ExtraReq::Profiles(ws))
+        Some(_) => self.read_profiles(ws)
         None => ()
       }
     ExtraCmd::SignInBegin(provider, account_id, version) => {
@@ -1945,14 +2055,14 @@ fn Core::on_ws_extra_cmd(self : Core, cmd : ExtraCmd) -> Unit {
           ""
         }
         let mode = if comma_protocol::is_device_sign_in(prov) { "device" } else { "" }
-        self.extra_change("model:signin", "POST", comma_protocol::model_profiles_oauth_path(ws), Some(comma_protocol::subscription_sign_in_begin_body(prov, mode, acc, ver)), ExtraReq::SignInBegin(ws, prov))
+        self.extra_change("model:signin", "POST", comma_protocol::model_profiles_oauth_path(ws), Some(comma_protocol::subscription_sign_in_begin_body(prov, mode, acc, ver)), ExtraReq::SignInBegin(ws, self.extra.workspace_epoch, prov))
       }
     }
     ExtraCmd::SignInComplete(attempt_id, code) => {
       let c = code.trim(" \t\r\n").to_string()
       if attempt_id != "" && c != "" {
         self.extra.sign_in_error = ""
-        self.extra_change("model:signin", "POST", comma_protocol::model_profiles_oauth_attempt_path(ws, attempt_id), Some(comma_protocol::subscription_sign_in_complete_body(c)), ExtraReq::SignInComplete(ws, attempt_id))
+        self.extra_change("model:signin", "POST", comma_protocol::model_profiles_oauth_attempt_path(ws, attempt_id), Some(comma_protocol::subscription_sign_in_complete_body(c)), ExtraReq::SignInComplete(ws, self.extra.workspace_epoch, attempt_id))
       }
     }
     ExtraCmd::SignInClear => {
@@ -2247,20 +2357,33 @@ fn Core::open_extra(self : Core, area : String) -> Unit {
     self.extra_read("plans", comma_protocol::BILLING_PLANS_PATH, ExtraReq::Plans)
   } else if area == "models" {
     // (each read again; a refusal before is said again only if one is refused again)
-    self.extra.models_error = None
-    self.extra_read("models", comma_protocol::agent_models_path(ws), ExtraReq::AgentModels(ws))
-    self.extra_read("profiles", comma_protocol::model_profiles_page_path(ws), ExtraReq::Profiles(ws))
-    self.extra_read("catalog", comma_protocol::MODEL_CATALOG_PATH, ExtraReq::Catalog(ws))
+    self.extra.models_read_error = None
+    self.extra.profiles_read_error = None
+    self.extra.catalog_read_error = None
+    self.extra.models_stale_retries = 0
+    self.extra.profiles_stale_retries = 0
+    self.sync_models_error()
+    self.read_agent_models(ws)
+    self.read_profiles(ws)
+    self.extra_read("catalog", comma_protocol::MODEL_CATALOG_PATH, ExtraReq::Catalog(ws, self.extra.workspace_epoch))
   } else if area == "router" {
     // (the Router's name, read once per workspace the window shows (RouterIdentityProvider.tsx `topic: "router"`):
     // only the agent models, which name it)
-    self.extra_read("models", comma_protocol::agent_models_path(ws), ExtraReq::AgentModels(ws))
+    self.extra.models_read_error = None
+    self.extra.models_stale_retries = 0
+    self.sync_models_error()
+    self.read_agent_models(ws)
   } else if area == "profiles" {
     // Tray open refresh (`status-tray-usage.ts` `models.refresh({ only: "profiles" })`): read profiles only, never POST /quota.
-    self.extra.models_error = None
-    self.extra_read("profiles", comma_protocol::model_profiles_page_path(ws), ExtraReq::Profiles(ws))
+    self.extra.profiles_read_error = None
+    self.extra.profiles_stale_retries = 0
+    self.sync_models_error()
+    self.read_profiles(ws)
   } else if area == "general" {
-    self.extra_read("models", comma_protocol::agent_models_path(ws), ExtraReq::AgentModels(ws))
+    self.extra.models_read_error = None
+    self.extra.models_stale_retries = 0
+    self.sync_models_error()
+    self.read_agent_models(ws)
     // (read again; a refusal before is said again only if it is refused again)
     self.extra.instructions_error = false
     self.extra_read("instructions", comma_protocol::router_instructions_path(group), ExtraReq::Instructions(group))
@@ -2416,7 +2539,7 @@ fn Core::on_extra_http(self : Core, gen : Int, req : ExtraReq, r : HttpResult, t
     // 429 on personal meeting join reports personal_meeting_concurrency_limit)
     match (req, e.status) {
       (ExtraReq::RevokeSession(_), Some(404)) => done(Ok(json::Json::Null))
-      (ExtraReq::ModelChange(_, "model:profile"), Some(422)) | (ExtraReq::ProfileSaved(_, _), Some(422)) =>
+      (ExtraReq::ModelChange(_, _, "model:profile"), Some(422)) | (ExtraReq::ProfileSaved(_, _, _), Some(422)) =>
         done(Err(if e.code == "" || e.code == "http_422" || e.code == "unprocessable_entity" { if e.message != "" { e.message } else { "key_rejected" } } else { e.code }))
       // (recommendations.ts `#readProactive`: a 403 is another person's workspace, the owner's alone)
       (ExtraReq::Proactive(_, _), Some(403)) => done(Err("owner_only"))
@@ -3053,108 +3176,184 @@ fn Core::on_extra_answer(self : Core, req : ExtraReq, r : Result[json::Json, Str
         }
         Err(e) => self.extra_settled("voicekey:new", Some(e))
       }
-    ExtraReq::AgentModels(ws) => {
+    ExtraReq::AgentModels(ws, ws_epoch, gen) => {
+      if ws != x.workspace || ws_epoch != x.workspace_epoch {
+        return
+      }
       self.extra_done("models")
-      if ws != x.workspace {
+      let write_busy = self.models_write_pending()
+      if gen != x.models_gen || write_busy {
+        // Stale snapshot (a model/place/style write happened or settled after this GET started, or a write is still
+        // pending): never roll back newer optimistic/saved state and never consume `models_need_recovery`.
+        if !write_busy {
+          if x.models_reread || x.models_need_recovery {
+            self.read_agent_models(ws)
+          } else if x.models.is_none() {
+            if x.models_stale_retries < MAX_MODEL_STALE_REREADS {
+              x.models_stale_retries = x.models_stale_retries + 1
+              self.read_agent_models(ws)
+            } else {
+              x.models_stale_retries = 0
+              x.models_read_error = match then(r, comma_protocol::decode_agent_models) {
+                Ok(_) => Some("stale_refresh")
+                Err(e) => Some(e)
+              }
+              self.sync_models_error()
+            }
+          }
+        }
         return
       }
       match then(r, comma_protocol::decode_agent_models) {
         Ok(mm) => {
           x.models = Some(mm)
-          x.models_error = None
+          x.models_need_recovery = false
+          x.models_read_error = None
+          x.models_stale_retries = 0
+          self.sync_models_error()
         }
-        Err(e) => x.models_error = Some(e)
+        Err(e) => {
+          x.models_read_error = Some(e)
+          self.sync_models_error()
+        }
+      }
+      if x.models_reread {
+        self.read_agent_models(ws)
       }
     }
-    ExtraReq::Profiles(ws) => {
+    ExtraReq::Profiles(ws, ws_epoch, gen) => {
+      if ws != x.workspace || ws_epoch != x.workspace_epoch {
+        return
+      }
       self.extra_done("profiles")
-      if ws != x.workspace {
+      if gen != x.profiles_gen {
+        // Stale snapshot: a save/delete/add/quota/sign-in mutation settled after this GET was issued.
+        // Never overwrite newer profile state; if initial load never landed (`!profiles_read`) or a refresh was
+        // requested while this GET was in flight (`profiles_reread`), trigger one bounded fresh GET (even if the
+        // stale first GET failed), and surface a retryable error if bounded retries are exhausted.
+        if x.profiles_reread {
+          self.read_profiles(ws)
+        } else if !x.profiles_read {
+          if x.profiles_stale_retries < MAX_MODEL_STALE_REREADS {
+            x.profiles_stale_retries = x.profiles_stale_retries + 1
+            self.read_profiles(ws)
+          } else {
+            x.profiles_stale_retries = 0
+            x.profiles_read_error = match then(r, comma_protocol::decode_profile_page) {
+              Ok(_) => Some("stale_refresh")
+              Err(e) => Some(e)
+            }
+            self.sync_models_error()
+          }
+        }
         return
       }
       match then(r, comma_protocol::decode_profile_page) {
         Ok(pg) => {
           x.profiles = pg.0
           x.profiles_read = true
+          x.profiles_stale_retries = 0
+          x.profiles_read_error = None
+          self.sync_models_error()
         }
-        Err(e) => x.models_error = Some(e)
+        Err(e) => {
+          x.profiles_read_error = Some(e)
+          self.sync_models_error()
+        }
+      }
+      if x.profiles_reread {
+        self.read_profiles(ws)
       }
     }
-    ExtraReq::Catalog(ws) => {
-      self.extra_done("catalog")
-      if ws != x.workspace {
+    ExtraReq::Catalog(ws, ws_epoch) => {
+      if ws != x.workspace || ws_epoch != x.workspace_epoch {
         return
       }
+      self.extra_done("catalog")
       match then(r, comma_protocol::decode_model_catalog) {
-        Ok(c) => x.catalog = Some(c)
-        Err(e) => x.models_error = Some(e)
+        Ok(c) => {
+          x.catalog = Some(c)
+          x.catalog_read_error = None
+          self.sync_models_error()
+        }
+        Err(e) => {
+          x.catalog_read_error = Some(e)
+          self.sync_models_error()
+        }
       }
     }
-    ExtraReq::ProfileSaved(ws, id) | ExtraReq::ProfileRemoved(ws, id) => {
+    ExtraReq::ProfileSaved(ws, ws_epoch, id) | ExtraReq::ProfileRemoved(ws, ws_epoch, id) => {
+      if ws != x.workspace || ws_epoch != x.workspace_epoch {
+        return
+      }
       // (the answer: the profile as it is now, or None where it is gone)
       let answer = match (req, r) {
         (_, Err(e)) => Err(e)
-        (ExtraReq::ProfileRemoved(_, _), Ok(_)) => Ok(None)
+        (ExtraReq::ProfileRemoved(_, _, _), Ok(_)) => Ok(None)
         (_, Ok(v)) => match decode_or(v, comma_protocol::decode_model_profile) { Ok(p) => Ok(Some(p)); Err(e) => Err(e) }
       }
       match answer {
-        Ok(now) =>
-          if ws == x.workspace {
-            let kept : Array[comma_protocol::ModelProfile] = []
-            for p in x.profiles {
-              if p.id != id {
-                kept.push(p)
-              } else {
-                match now {
-                  Some(n) =>
-                    // PATCH owns profile metadata (`name`, `disabled`, `key_hint`, `models`, `disabled_models`, `protocol`, `version`);
-                    // unconditionally preserve existing quota fields (`plan`, `observed_at`, `windows` — even when `windows` is `[]`)
-                    // so a late PATCH never resurrects stale quota over a newer POST /quota.
-                    kept.push(comma_protocol::ModelProfile::{
-                      ..n,
-                      plan: p.plan,
-                      observed_at: p.observed_at,
-                      windows: p.windows,
-                    })
-                  None => ()
-                }
+        Ok(now) => {
+          let kept : Array[comma_protocol::ModelProfile] = []
+          for p in x.profiles {
+            if p.id != id {
+              kept.push(p)
+            } else {
+              match now {
+                Some(n) =>
+                  // PATCH owns profile metadata (`name`, `disabled`, `key_hint`, `models`, `disabled_models`, `protocol`, `version`);
+                  // unconditionally preserve existing quota fields (`plan`, `observed_at`, `windows` — even when `windows` is `[]`)
+                  // so a late PATCH never resurrects stale quota over a newer POST /quota.
+                  kept.push(comma_protocol::ModelProfile::{
+                    ..n,
+                    plan: p.plan,
+                    observed_at: p.observed_at,
+                    windows: p.windows,
+                  })
+                None => ()
               }
             }
-            x.profiles = kept
           }
+          x.profiles = kept
+          x.profiles_gen = x.profiles_gen + 1
+        }
         // (changed elsewhere: what holds is read again)
-        Err(e) => if e == "conflict" && ws == x.workspace { self.extra_read("profiles", comma_protocol::model_profiles_page_path(ws), ExtraReq::Profiles(ws)) }
+        Err(e) => if e == "conflict" { self.read_profiles(ws) }
       }
       let err_opt = match answer { Err(e) => Some(e); Ok(_) => None }
       self.extra_settled("account:" + id, err_opt)
     }
-    ExtraReq::ProfileQuotaChecked(ws, id) => {
+    ExtraReq::ProfileQuotaChecked(ws, ws_epoch, id) => {
+      if ws != x.workspace || ws_epoch != x.workspace_epoch {
+        return
+      }
       let answer = match r {
         Err(e) => Err(e)
         Ok(v) => match decode_or(v, comma_protocol::decode_model_profile) { Ok(p) => Ok(p); Err(e) => Err(e) }
       }
       match answer {
-        Ok(n) =>
-          if ws == x.workspace {
-            let kept : Array[comma_protocol::ModelProfile] = []
-            for p in x.profiles {
-              // POST /quota owns quota & check status (`status`, `plan`, `observed_at`, `windows`);
-              // preserve existing metadata (`name`, `disabled`, `key_hint`, `models`, `disabled_models`, `protocol`, `version`)
-              // so a late POST /quota never rolls back a concurrent PATCH.
-              kept.push(if p.id == id {
-                comma_protocol::ModelProfile::{
-                  ..p,
-                  status: n.status,
-                  plan: n.plan,
-                  observed_at: n.observed_at,
-                  windows: n.windows,
-                }
-              } else {
-                p
-              })
-            }
-            x.profiles = kept
+        Ok(n) => {
+          let kept : Array[comma_protocol::ModelProfile] = []
+          for p in x.profiles {
+            // POST /quota owns quota & check status (`status`, `plan`, `observed_at`, `windows`);
+            // preserve existing metadata (`name`, `disabled`, `key_hint`, `models`, `disabled_models`, `protocol`, `version`)
+            // so a late POST /quota never rolls back a concurrent PATCH.
+            kept.push(if p.id == id {
+              comma_protocol::ModelProfile::{
+                ..p,
+                status: n.status,
+                plan: n.plan,
+                observed_at: n.observed_at,
+                windows: n.windows,
+              }
+            } else {
+              p
+            })
           }
-        Err(e) => if e == "conflict" && ws == x.workspace { self.extra_read("profiles", comma_protocol::model_profiles_page_path(ws), ExtraReq::Profiles(ws)) }
+          x.profiles = kept
+          x.profiles_gen = x.profiles_gen + 1
+        }
+        Err(e) => if e == "conflict" { self.read_profiles(ws) }
       }
       let err_opt = match answer { Err(e) => Some(e); Ok(_) => None }
       let keep : Array[String] = []
@@ -3167,45 +3366,42 @@ fn Core::on_extra_answer(self : Core, req : ExtraReq, r : Result[json::Json, Str
       for k in keep {
         x.quota_busy.push(k)
       }
-      if ws == x.workspace {
-        let prev_seq = match x.quota_results.get(id) { Some(pr) => pr.seq; None => 0 }
-        x.quota_results.set(id, ProfileResult::{
-          id,
-          seq: prev_seq + 1,
-          ok: err_opt.is_none(),
-          err: err_opt.unwrap_or(""),
-        })
-      }
+      let prev_seq = match x.quota_results.get(id) { Some(pr) => pr.seq; None => 0 }
+      x.quota_results.set(id, ProfileResult::{
+        id,
+        seq: prev_seq + 1,
+        ok: err_opt.is_none(),
+        err: err_opt.unwrap_or(""),
+      })
       self.bump_extra()
     }
-    ExtraReq::SignInBegin(ws, provider) => {
+    ExtraReq::SignInBegin(ws, ws_epoch, provider) => {
+      if ws != x.workspace || ws_epoch != x.workspace_epoch {
+        return
+      }
       match then(r, comma_protocol::decode_subscription_sign_in) {
         Ok(attempt) => {
-          if ws == x.workspace {
-            x.sign_in = Some(attempt)
-            x.sign_in_provider = provider
-            x.sign_in_error = ""
-            if attempt.mode == "device" {
-              self.schedule_sign_in_poll(attempt.id, attempt.interval)
-            } else if attempt.url != "" {
-              x.pages = x.pages + 1
-              x.page = Some((x.pages, attempt.url))
-            }
+          x.sign_in = Some(attempt)
+          x.sign_in_provider = provider
+          x.sign_in_error = ""
+          if attempt.mode == "device" {
+            self.schedule_sign_in_poll(attempt.id, attempt.interval)
+          } else if attempt.url != "" {
+            x.pages = x.pages + 1
+            x.page = Some((x.pages, attempt.url))
           }
           self.extra_settled("model:signin", None)
         }
         Err(e) => {
-          if ws == x.workspace {
-            self.stop_sign_in_poll()
-            x.sign_in = None
-            x.sign_in_error = e
-          }
+          self.stop_sign_in_poll()
+          x.sign_in = None
+          x.sign_in_error = e
           self.extra_settled("model:signin", Some(e))
         }
       }
     }
-    ExtraReq::SignInPoll(ws, attempt_id, gen) => {
-      if ws != x.workspace || gen != x.sign_in_gen {
+    ExtraReq::SignInPoll(ws, ws_epoch, attempt_id, gen) => {
+      if ws != x.workspace || ws_epoch != x.workspace_epoch || gen != x.sign_in_gen {
         return
       }
       match then(r, comma_protocol::decode_subscription_sign_in_poll) {
@@ -3225,10 +3421,11 @@ fn Core::on_extra_answer(self : Core, req : ExtraReq, r : Result[json::Json, Str
             kept.push(p)
           }
           x.profiles = kept
+          x.profiles_gen = x.profiles_gen + 1
           x.sign_in = None
           x.sign_in_provider = ""
           x.sign_in_error = ""
-          self.extra_read("profiles", comma_protocol::model_profiles_page_path(ws), ExtraReq::Profiles(ws))
+          self.read_profiles(ws)
         }
         Ok(comma_protocol::SubscriptionSignInPoll::PollPending(interval)) => {
           self.schedule_sign_in_poll(attempt_id, interval)
@@ -3240,11 +3437,52 @@ fn Core::on_extra_answer(self : Core, req : ExtraReq, r : Result[json::Json, Str
         }
       }
     }
-    ExtraReq::SignInComplete(ws, _attempt_id) => {
+    ExtraReq::SignInComplete(ws, ws_epoch, _attempt_id) => {
+      if ws != x.workspace || ws_epoch != x.workspace_epoch {
+        return
+      }
       match then(r, comma_protocol::decode_model_profile) {
         Ok(p) => {
-          if ws == x.workspace {
+          self.stop_sign_in_poll()
+          let mut found = false
+          let kept : Array[comma_protocol::ModelProfile] = []
+          for old in x.profiles {
+            if old.id == p.id {
+              kept.push(p)
+              found = true
+            } else {
+              kept.push(old)
+            }
+          }
+          if !found {
+            kept.push(p)
+          }
+          x.profiles = kept
+          x.profiles_gen = x.profiles_gen + 1
+          x.sign_in = None
+          x.sign_in_provider = ""
+          x.sign_in_error = ""
+          self.read_profiles(ws)
+          self.extra_settled("model:signin", None)
+        }
+        Err(e) => {
+          if e == "authorization_expired" {
             self.stop_sign_in_poll()
+            x.sign_in = None
+          }
+          x.sign_in_error = e
+          self.extra_settled("model:signin", Some(e))
+        }
+      }
+    }
+    ExtraReq::ModelChange(ws, ws_epoch, key) => {
+      if ws != x.workspace || ws_epoch != x.workspace_epoch {
+        return
+      }
+      let err = err_of(r)
+      if key == "model:profile" {
+        match then(r, comma_protocol::decode_model_profile) {
+          Ok(p) => {
             let mut found = false
             let kept : Array[comma_protocol::ModelProfile] = []
             for old in x.profiles {
@@ -3259,45 +3497,29 @@ fn Core::on_extra_answer(self : Core, req : ExtraReq, r : Result[json::Json, Str
               kept.push(p)
             }
             x.profiles = kept
-            x.sign_in = None
-            x.sign_in_provider = ""
-            x.sign_in_error = ""
-            self.extra_read("profiles", comma_protocol::model_profiles_page_path(ws), ExtraReq::Profiles(ws))
+            x.profiles_gen = x.profiles_gen + 1
           }
-          self.extra_settled("model:signin", None)
-        }
-        Err(e) => {
-          if ws == x.workspace {
-            if e == "authorization_expired" {
-              self.stop_sign_in_poll()
-              x.sign_in = None
-            }
-            x.sign_in_error = e
-          }
-          self.extra_settled("model:signin", Some(e))
-        }
-      }
-    }
-    ExtraReq::ModelChange(ws, key) => {
-      if key == "model:profile" {
-        match then(r, comma_protocol::decode_model_profile) {
-          Ok(p) => if ws == x.workspace { x.profiles.push(p) }
           Err(_) => ()
         }
+      } else if err.is_none() {
+        // Bump `models_gen` on successful PUT settlement as well as on optimistic dispatch so any GET started
+        // while this PUT was in flight cannot roll back the saved selection when it returns later.
+        x.models_gen = x.models_gen + 1
       }
-      self.extra_settled(key, err_of(r))
+      self.extra_settled(key, err)
       match x.waiting.get(key) {
         Some(next) => {
           x.waiting.remove(key)
-          if ws == x.workspace {
-            self.on_ws_extra_cmd(next)
-          }
+          self.on_ws_extra_cmd(next)
         }
-        // (a refusal shows what holds again)
+        // (a refusal shows what holds again, held in `models_need_recovery` until a non-stale, non-busy read lands)
         None =>
-          if err_of(r).is_some() && ws == x.workspace {
-            self.extra_read("models", comma_protocol::agent_models_path(ws), ExtraReq::AgentModels(ws))
+          if key != "model:profile" && err.is_some() {
+            x.models_need_recovery = true
           }
+      }
+      if key != "model:profile" && !self.models_write_pending() && (x.models_reread || x.models_need_recovery) {
+        self.read_agent_models(ws)
       }
     }
     ExtraReq::Instructions(group) => {
@@ -3717,7 +3939,7 @@ fn Core::on_sign_in_poll(self : Core, epoch : Int, gen : Int, attempt_id : Strin
     return
   }
   let ws = x.workspace
-  if !self.extra_request("POST", comma_protocol::model_profiles_oauth_attempt_path(ws, attempt_id), Some(comma_protocol::subscription_sign_in_complete_body("")), ExtraReq::SignInPoll(ws, attempt_id, gen)) {
+  if !self.extra_request("POST", comma_protocol::model_profiles_oauth_attempt_path(ws, attempt_id), Some(comma_protocol::subscription_sign_in_complete_body("")), ExtraReq::SignInPoll(ws, x.workspace_epoch, attempt_id, gen)) {
     x.sign_in = None
     x.sign_in_error = "offline"
     self.bump_extra()

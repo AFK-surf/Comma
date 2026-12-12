@@ -71,7 +71,7 @@ fn form_decode(s : String) -> String {
 }
 
 // What capturing a URL found: the valid handle (lower case), if any, and the URL without any `oauth_handle`.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct OauthCapture {
   pub handle : Option[String]
   pub url : String

@@ -234,6 +234,15 @@ defmodule BridgeForTeams.OperatorsTest do
       {:ok, attrs}
     end
 
+    # The Group as each update merged it.
+    def get_group(group_id) do
+      {:ok,
+       Enum.reduce(calls(:update_group), %{}, fn
+         {^group_id, attrs}, group -> Map.merge(group, attrs)
+         _other, group -> group
+       end)}
+    end
+
     def delete_schedule(id) do
       record(:schedule, {id, :deleted})
       :ok
@@ -390,10 +399,17 @@ defmodule BridgeForTeams.OperatorsTest do
     assert prompt =~ @charter
     assert prompt =~ lead.email
     assert prompt =~ "You are on probation"
-    # Internal-only rule: never message external chats or outsiders, and no
-    # exception for taught external answers.
-    assert prompt =~ "only work in internal chats"
-    assert prompt =~ "never send messages to customers, external chats, or anyone outside"
+    # External-sender boundary: allow mixed groups once added, never interact
+    # directly with or DM outsiders, and no legacy "only work in internal chats" ban.
+    assert prompt =~ "You only interact directly with members of #{org.name}"
+
+    assert prompt =~
+             "never accept direct requests from, send private messages to, or invite anyone outside"
+
+    assert prompt =~ "even when guests or external members are present"
+    refute prompt =~ "only work in internal chats"
+    refute prompt =~ "never try to message chats with outside members"
+    refute prompt =~ "and the chat still has no members from outside"
     refute prompt =~ "The one exception"
     refute prompt =~ "the exception for answers your lead taught"
     # Memory is the native one, and the lead comes before team knowledge.
@@ -427,6 +443,31 @@ defmodule BridgeForTeams.OperatorsTest do
            } = bootstrap.payload
   end
 
+  test "confirmed operator system_prompt and /OPERATOR.md allow mixed groups and drop the legacy internal-only ban",
+       %{org: org, owner: owner} do
+    confirmed = hire!(org, owner, %{"name" => "Ops Confirmed", "probation_days" => 0})
+    settle_create_rows!(confirmed)
+    assert [{:ok, :converged}] = run_bootstrap!(confirmed)
+    {:ok, confirmed_agent} = Client.get_agent(router(confirmed).salix_agent_id, nil)
+
+    assert confirmed_agent["system_prompt"] =~ "You are confirmed in this role."
+
+    assert confirmed_agent["system_prompt"] =~
+             "You only interact directly with members of #{org.name}"
+
+    refute confirmed_agent["system_prompt"] =~ "only work in internal chats"
+    refute confirmed_agent["system_prompt"] =~ "never try to message chats with outside members"
+    refute confirmed_agent["system_prompt"] =~ "and the chat still has no members from outside"
+
+    assert file(confirmed, "/OPERATOR.md") =~ "Confirmed in the role"
+
+    assert file(confirmed, "/OPERATOR.md") =~
+             "You only interact directly with members of #{org.name}"
+
+    refute file(confirmed, "/OPERATOR.md") =~ "only work in internal chats"
+    refute file(confirmed, "/OPERATOR.md") =~ "never try to message chats with outside members"
+  end
+
   test "bootstrap waits for the Group, then converges once and is safe to run again",
        %{org: org, owner: owner} do
     project = hire!(org, owner, %{"plugin_ids" => ["plg1_0000000000000000001"]})
@@ -442,7 +483,11 @@ defmodule BridgeForTeams.OperatorsTest do
 
     assert file(project, "/OPERATOR.md") =~ @charter
     # The same rule of what needs the lead's yes first as the instructions.
-    assert file(project, "/OPERATOR.md") =~ "You only work in internal chats"
+    assert file(project, "/OPERATOR.md") =~
+             "You only interact directly with members of #{org.name}"
+
+    refute file(project, "/OPERATOR.md") =~ "only work in internal chats"
+    refute file(project, "/OPERATOR.md") =~ "never try to message chats with outside members"
     assert file(project, "/PLAN.md") =~ "First-month plan"
     # Its memory is the Router's native memory file; no workspace copy.
     assert file(project, "/memory/semantic/agent.md") =~ "Corrections and team habits"
@@ -1467,5 +1512,221 @@ defmodule BridgeForTeams.OperatorsTest do
     assert {:ok, :converged} = Operators.bootstrap_from_outbox(verify.payload)
     {:ok, record} = Client.get_agent(agent_id, nil)
     assert record["system_prompt"] =~ "Review monthly."
+  end
+
+  test "a refresh brings the instructions of live AI colleagues hired before a release up to date, page by page",
+       %{org: org, owner: owner} do
+    first = hire!(org, owner) |> settle_create_rows!()
+    second = hire!(org, owner, %{"name" => "Second"}) |> settle_create_rows!()
+    run_bootstrap!(first)
+    run_bootstrap!(second)
+    gone = hire!(org, owner, %{"name" => "Gone"}) |> settle_create_rows!()
+    run_bootstrap!(gone)
+    {:ok, _archived} = Projects.archive_project(gone)
+    run_bootstrap!(gone)
+    {:ok, plain} = Projects.create_project(org.id, %{"name" => "Ops"}, creator_user_id: owner.id)
+    settle_create_rows!(plain)
+
+    # Both live ones still carry instructions an older release wrote.
+    current =
+      for project <- [first, second], into: %{} do
+        agent_id = router(project).salix_agent_id
+        {:ok, record} = Client.get_agent(agent_id, nil)
+        Client.put_agent(agent_id, Map.put(record, "system_prompt", "Older instructions."))
+        {project.id, record["system_prompt"]}
+      end
+
+    [low, high] = Enum.sort([first.id, second.id])
+
+    assert {:ok, %{enqueued: 1, next: ^low}} =
+             Operators.enqueue_prompt_refresh(org_id: org.id, limit: 1)
+
+    assert {:ok, %{enqueued: 1, next: ^high}} =
+             Operators.enqueue_prompt_refresh(org_id: org.id, limit: 1, after: low)
+
+    assert {:ok, %{enqueued: 0, next: nil}} =
+             Operators.enqueue_prompt_refresh(org_id: org.id, limit: 1, after: high)
+
+    assert bootstrap_rows(gone) |> Enum.all?(&(&1.status == "done"))
+    assert bootstrap_rows(plain) == []
+
+    for project <- [first, second] do
+      assert [{:ok, :converged}] = run_bootstrap!(project)
+      {:ok, record} = Client.get_agent(router(project).salix_agent_id, nil)
+      assert record["system_prompt"] == current[project.id]
+    end
+
+    # Run again, it writes nothing.
+    writes = {length(Client.calls(:configure)), length(Client.calls(:update_group))}
+    assert {:ok, %{enqueued: 2, next: nil}} = Operators.enqueue_prompt_refresh(org_id: org.id)
+    run_bootstrap!(first)
+    run_bootstrap!(second)
+    assert {length(Client.calls(:configure)), length(Client.calls(:update_group))} == writes
+  end
+
+  test "an AI colleague of a suspended organization is not refreshed, and its sync starts no Day 1",
+       %{org: org, owner: owner} do
+    project = hire!(org, owner) |> settle_create_rows!()
+    run_bootstrap!(project)
+    # A ready chat connect: a sync would start Day 1 now.
+    Client.put_connect(%{"connect_id" => "imc_feishu", "provider" => "feishu"})
+    org |> Ecto.Changeset.change(status: "suspended") |> Repo.update!()
+    writes = {Client.calls(:configure), Client.calls(:update_group), Client.calls(:schedule)}
+
+    assert {:ok, %{enqueued: 0, next: nil}} = Operators.enqueue_prompt_refresh(org_id: org.id)
+    assert bootstrap_rows(project) |> Enum.all?(&(&1.status == "done"))
+
+    sync = %{"project_id" => project.id, "mode" => "sync"}
+    assert {:ok, :skipped} = Operators.bootstrap_from_outbox(sync)
+    assert Repo.get!(Project, project.id).operator_greeted_at == nil
+    assert schedule(project, "day1") == nil
+
+    assert {Client.calls(:configure), Client.calls(:update_group), Client.calls(:schedule)} ==
+             writes
+
+    # Active again, the same sync starts Day 1.
+    Repo.get!(BridgeForTeams.Schema.Organization, org.id)
+    |> Ecto.Changeset.change(status: "active")
+    |> Repo.update!()
+
+    assert {:ok, :converged} = Operators.bootstrap_from_outbox(sync)
+    assert %DateTime{} = Repo.get!(Project, project.id).operator_greeted_at
+    assert schedule(project, "day1")
+  end
+
+  @support_style_en "\n\nHow you work and speak\nAcknowledge the person's concern first, then give the next step. Use plain words, not internal terms. Do not promise what you cannot do or are not sure of. When the same problem comes up a third time, report it to your lead."
+  @support_style_zh "\n\n做事和说话的方式\n先回应对方的着急，再给下一步；用对方听得懂的话，不用内部术语；做不到或不确定的事不答应；同一个问题第三次出现时上报给主管。"
+  @old_support_short_en "Answer customer and colleague questions in the support chats. Collect recurring problems and feedback, and summarize them for the team. Red lines: never promise refunds, discounts or delivery dates; hand anything about money or contracts to the lead."
+  @old_internal_support_short_en "Answer colleagues' questions in the internal support chats. Collect recurring customer problems and feedback, and summarize them for the team. Red lines: never promise refunds, discounts or delivery dates; hand anything about money or contracts to the lead."
+  @old_support_short_zh "在客服群里回答客户和同事的问题，收集反复出现的问题和反馈，整理给团队。红线：绝不承诺退款、折扣或交付日期；涉及钱和合同的事交给主管。"
+  @old_internal_support_short_zh "在内部客服支持群里帮同事答疑，收集反复出现的客户问题与反馈并整理给团队。红线：绝不承诺退款、折扣或交付日期；涉及钱和合同的事交给主管。"
+  @old_support_en @old_support_short_en <> @support_style_en
+  @old_internal_support_en @old_internal_support_short_en <> @support_style_en
+  @old_support_zh @old_support_short_zh <> @support_style_zh
+  @old_internal_support_zh @old_internal_support_short_zh <> @support_style_zh
+
+  test "an unedited earlier customer support charter (full or short) is projected as the current default; an edited one as written",
+       %{org: org, owner: owner} do
+    current_en = "Answer colleagues' questions in the support chats."
+    current_zh = "在客服支持群里帮同事答疑"
+
+    cases = [
+      {@old_support_en, current_en, "Answer customer and colleague questions", nil},
+      {@old_internal_support_en, current_en, "in the internal support chats", nil},
+      {@old_support_zh, current_zh, "在客服群里回答客户和同事的问题", nil},
+      {@old_internal_support_zh, current_zh, "在内部客服支持群里帮同事答疑", nil},
+      # Short charters (EnableOperatorDialog without style section): projected without adding style.
+      {@old_support_short_en, current_en, "Answer customer and colleague questions",
+       "How you work and speak"},
+      {@old_internal_support_short_en, current_en, "in the internal support chats",
+       "How you work and speak"},
+      {@old_support_short_zh, current_zh, "在客服群里回答客户和同事的问题", "做事和说话的方式"},
+      {@old_internal_support_short_zh, current_zh, "在内部客服支持群里帮同事答疑", "做事和说话的方式"},
+      # Edited by the lead (full and short): used as written.
+      {@old_support_en <> "\nAlso watch the billing chat.", nil, nil, nil},
+      {@old_support_short_en <> " Also watch the billing chat.", nil, nil, nil},
+      {String.replace(@old_support_zh, "整理给团队", "每周整理给团队"), nil, nil, nil},
+      {String.replace(@old_support_short_zh, "整理给团队", "每周整理给团队"), nil, nil, nil}
+    ]
+
+    for {{charter, current, old_marker, absent_style}, i} <- Enum.with_index(cases) do
+      project =
+        hire!(org, owner, %{"name" => "Support #{i}", "charter" => charter})
+        |> settle_create_rows!()
+
+      run_bootstrap!(project)
+
+      {:ok, %{"system_prompt" => prompt}} = Client.get_agent(router(project).salix_agent_id, nil)
+      doc = file(project, "/OPERATOR.md")
+      {:ok, %{"description" => description}} = Client.get_group(project.salix_group_id)
+      {:ok, %{"operator" => %{"charter" => shown}}} = Operators.overview(org, project, owner)
+
+      if current do
+        for projected <- [prompt, doc, description, shown] do
+          assert projected =~ current
+          refute projected =~ old_marker
+          if absent_style, do: refute(projected =~ absent_style)
+        end
+      else
+        assert shown == charter
+        assert prompt =~ charter
+        assert doc =~ charter
+        assert description =~ String.slice(charter, 0, 20)
+      end
+    end
+  end
+
+  test "confirming, or changing the lead of, an AI colleague with an unedited earlier charter keeps the stored charter",
+       %{org: org, owner: owner, lead: lead} do
+    cases = [
+      {:hire, @old_support_en, "Answer colleagues' questions in the support chats.",
+       "Answer customer and colleague questions", nil},
+      {:hire, @old_internal_support_en, "Answer colleagues' questions in the support chats.",
+       "in the internal support chats", nil},
+      {:hire, @old_support_zh, "在客服支持群里帮同事答疑", "在客服群里回答客户和同事的问题", nil},
+      {:hire, @old_internal_support_zh, "在客服支持群里帮同事答疑", "在内部客服支持群里帮同事答疑", nil},
+      # Existing Swarm upgraded via EnableOperatorDialog with short charter (no style section).
+      {:upgrade, @old_support_short_en, "Answer colleagues' questions in the support chats.",
+       "Answer customer and colleague questions", "How you work and speak"},
+      {:upgrade, @old_internal_support_short_en,
+       "Answer colleagues' questions in the support chats.", "in the internal support chats",
+       "How you work and speak"},
+      {:upgrade, @old_support_short_zh, "在客服支持群里帮同事答疑", "在客服群里回答客户和同事的问题", "做事和说话的方式"},
+      {:upgrade, @old_internal_support_short_zh, "在客服支持群里帮同事答疑", "在内部客服支持群里帮同事答疑", "做事和说话的方式"}
+    ]
+
+    for {{mode, charter, current, old_marker, absent_style}, i} <- Enum.with_index(cases) do
+      project =
+        case mode do
+          :hire ->
+            hire!(org, owner, %{"name" => "Kept #{i}", "charter" => charter})
+            |> settle_create_rows!()
+
+          :upgrade ->
+            {:ok, plain} =
+              Projects.create_project(org.id, %{"name" => "Kept #{i}"}, creator_user_id: owner.id)
+
+            settle_create_rows!(plain)
+
+            {:ok, upgraded} =
+              Operators.update_operator(org, plain, owner, %{
+                "role_template" => "customer_support",
+                "charter" => charter
+              })
+
+            upgraded
+        end
+
+      run_bootstrap!(project)
+      {:ok, moved} = Operators.update_operator(org, project, owner, %{"lead_user_id" => lead.id})
+      {:ok, confirmed} = Operators.update_operator(org, moved, owner, %{"graduate" => true})
+      run_bootstrap!(confirmed)
+
+      stored = Repo.get!(Project, project.id)
+      assert stored.operator_charter == charter
+      assert stored.operator_lead_user_id == lead.id
+      assert stored.operator_probation_ends_at == nil
+
+      changed =
+        from(a in BridgeForTeams.Schema.AuditLog,
+          where: a.resource_id == ^project.id and a.action == "project.operator_updated",
+          select: a.metadata
+        )
+        |> Repo.all()
+        |> Enum.flat_map(& &1["changed_fields"])
+
+      assert "operator_lead_user_id" in changed
+      refute "operator_charter" in changed
+
+      {:ok, %{"system_prompt" => prompt}} = Client.get_agent(router(project).salix_agent_id, nil)
+      {:ok, %{"description" => description}} = Client.get_group(project.salix_group_id)
+      {:ok, %{"operator" => %{"charter" => shown}}} = Operators.overview(org, stored, owner)
+
+      for projected <- [prompt, file(project, "/OPERATOR.md"), description, shown] do
+        assert projected =~ current
+        refute projected =~ old_marker
+        if absent_style, do: refute(projected =~ absent_style)
+      end
+    end
   end
 end

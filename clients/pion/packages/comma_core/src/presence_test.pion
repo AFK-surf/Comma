@@ -1,0 +1,196 @@
+// The person's presence at the desktop told each minute (src/activity.pion), as the Electron core's
+// `clients/packages/core/test/activity.test.ts` says it: at once on signing in, then each minute, only while the
+// system's idle seconds are a number under two minutes and Home replies reach the person; one round at a time; the
+// loop the account's, its lease the request's; nothing where the host has no presence.
+
+fn pr_probe(session : String, user : String) -> String {
+  "{\"expires_at\":2000000000,\"session_id\":\"" + session + "\",\"user\":{\"id\":\"" + user + "\",\"email\":\"" + user + "@example.com\"}}"
+}
+
+/// A desktop host with a presence (Home replies reaching the person unless `shown` says not), signed in as u_1 (s_1).
+fn pr_host(shown~ : Bool = true, presence~ : Bool = true) -> FakeHost {
+  let h = FakeHost::new(test_host_info())
+  h.core.set_presence_host(presence)
+  h.core.set_home_replies_shown(shown)
+  h.seed_credential("bearer-1", "s_1", "u_1", "u_1@example.com")
+  h.start()
+  debug_assert(h.respond("GET", "/v1/comma/auth/session", 200, pr_probe("s_1", "u_1")), "signed in")
+  h
+}
+
+let PR_PATH : String = "/v1/comma/auth/session/activity"
+
+/// The reports sent, as the sessions they went out under.
+fn pr_reports(h : FakeHost) -> Array[String] {
+  let out : Array[String] = []
+  for r in h.sent {
+    if r.req.path == PR_PATH && r.req.method == "POST" {
+      out.push(match r.req.lease { Some(l) => l.session_id; None => "none" })
+    }
+  }
+  out
+}
+
+fn pr_probes(h : FakeHost) -> Int {
+  let mut n = 0
+  for r in h.sent {
+    if r.req.path == "/v1/comma/auth/session" {
+      n = n + 1
+    }
+  }
+  n
+}
+
+/// A minute on: its reading asked, read as `idle`, its report (if one goes) answered `status`.
+fn pr_minute(h : FakeHost, idle : Double, status~ : Int = 200) -> Unit {
+  h.advance(ACTIVITY_REPORT_MS)
+  debug_assert(h.idle_read(idle), "a reading asked each minute")
+  let _ = h.respond("POST", PR_PATH, status, "{}")
+}
+
+test "presence: told at once on signing in, then each minute, under the session's lease, with no body" {
+  let h = pr_host()
+  debug_assert(h.idle_asks.length() == 1, "a reading asked at once")
+  debug_assert(h.idle_read(3.0), "read")
+  debug_assert(pr_reports(h) == ["s_1"], "reported at once: " + pr_reports(h).join(","))
+  for r in h.sent {
+    if r.req.path == PR_PATH {
+      debug_assert(r.req.body.is_none(), "no body")
+    }
+  }
+  let _ = h.respond("POST", PR_PATH, 200, "{}")
+  h.advance(ACTIVITY_REPORT_MS - 1L)
+  debug_assert(h.idle_asks.length() == 0, "nothing before the minute")
+  h.advance(1L)
+  debug_assert(h.idle_read(3.0), "a minute on, read again")
+  debug_assert(pr_reports(h).length() == 2, "and reported again")
+}
+
+test "presence: 119 s without input is at the computer, 120 s away; Home replies not reaching the person, nothing" {
+  let h = pr_host()
+  debug_assert(h.idle_read(0.0), "read")
+  let _ = h.respond("POST", PR_PATH, 200, "{}")
+  pr_minute(h, 119.0)
+  debug_assert(pr_reports(h).length() == 2, "119 s: reported")
+  pr_minute(h, 120.0)
+  debug_assert(pr_reports(h).length() == 2, "120 s: away")
+  h.core.set_home_replies_shown(false)
+  h.advance(ACTIVITY_REPORT_MS)
+  debug_assert(h.idle_asks.length() == 0 && pr_reports(h).length() == 2, "Home replies not shown: short-circuits idle read and reports nothing")
+  h.core.set_home_replies_shown(true)
+  h.advance(ACTIVITY_REPORT_MS)
+  // If Home replies stop being shown while the worker's idle read is in flight, still withhold the POST.
+  h.core.set_home_replies_shown(false)
+  debug_assert(h.idle_read(3.0), "in-flight reading returned")
+  debug_assert(pr_reports(h).length() == 2, "shown turned false in flight: nothing posted")
+  h.core.set_home_replies_shown(true)
+  pr_minute(h, 3.0)
+  debug_assert(pr_reports(h).length() == 3, "back and seen")
+}
+
+test "presence: a reading the host cannot tell is no presence, whatever else holds (-1, NaN, a negative)" {
+  let h = pr_host()
+  debug_assert(h.idle_read(-1.0), "read")
+  pr_minute(h, 0.0 / 0.0)
+  pr_minute(h, -5.0)
+  debug_assert(pr_reports(h).length() == 0, "nothing told: " + pr_reports(h).join(","))
+  pr_minute(h, 1.0)
+  debug_assert(pr_reports(h).length() == 1, "a number of seconds again: told")
+}
+
+test "presence: none where the host has no presence (the Web, the phones)" {
+  let h = pr_host(presence=false)
+  h.advance(3L * ACTIVITY_REPORT_MS)
+  debug_assert(h.idle_asks.length() == 0 && pr_reports(h).length() == 0, "nothing asked, nothing told")
+}
+
+test "presence: one round at a time, a reading or a request outstanding holds the next minute's" {
+  let h = pr_host()
+  // (the reading not back a minute on: no second one)
+  h.advance(ACTIVITY_REPORT_MS)
+  debug_assert(h.idle_asks.length() == 1, "one reading outstanding, not two")
+  debug_assert(h.idle_read(1.0), "read late")
+  debug_assert(pr_reports(h).length() == 1, "reported")
+  // (the request not answered a minute on: no reading, no second request)
+  h.advance(ACTIVITY_REPORT_MS - 20000L)
+  debug_assert(h.idle_asks.length() == 0 && pr_reports(h).length() == 1, "the request outstanding holds the minute")
+  // (its 10 s gone, the round ends; the next minute asks again)
+  h.advance(ACTIVITY_REPORT_MS)
+  debug_assert(h.idle_read(1.0), "the next minute reads again")
+  debug_assert(pr_reports(h).length() == 2, "and tells again")
+}
+
+test "presence: a 401 tells the session, and once signed out nothing is read or told" {
+  let h = pr_host()
+  debug_assert(h.idle_read(1.0), "read")
+  debug_assert(h.respond("POST", PR_PATH, 401, "{\"error\":\"unauthorized\"}"), "refused")
+  debug_assert(h.core.account_key == "", "the session told: signed out")
+  let asks = h.idle_asks.length()
+  h.advance(3L * ACTIVITY_REPORT_MS)
+  debug_assert(h.idle_asks.length() == asks && pr_reports(h).length() == 1, "nothing read or told once signed out")
+}
+
+test "presence: a session 409 tells the session; another 409, a 403 or no answer only end the round" {
+  let h = pr_host()
+  debug_assert(h.idle_read(1.0), "read")
+  let probes = pr_probes(h)
+  debug_assert(h.respond("POST", PR_PATH, 409, "{\"error\":\"conflict\"}"), "a plain 409")
+  pr_minute(h, 1.0, status=403)
+  debug_assert(pr_probes(h) == probes, "neither tells the session")
+  h.advance(ACTIVITY_REPORT_MS)
+  debug_assert(h.idle_read(1.0), "read")
+  debug_assert(h.respond("POST", PR_PATH, 409, "{\"error\":\"session_changed\"}"), "a session 409")
+  debug_assert(pr_probes(h) == probes + 1, "the session read again")
+  debug_assert(pr_reports(h).length() == 3, "each minute's round ended, the next went")
+}
+
+test "presence: a new lease of the same account goes on in the same loop; the old lease's late refusal leaves the new one" {
+  let h = pr_host()
+  debug_assert(h.idle_read(1.0), "read")
+  // (s_1's report outstanding as the session moves to s_2)
+  let _ = h.core.api_request("GET", "/v1/test/refresh", None, Pending::Profile(h.core.lease_gen()))
+  let out = h.core.out
+  h.core.out = []
+  for e in out {
+    h.run(e)
+  }
+  debug_assert(h.respond("GET", "/v1/test/refresh", 409, "{\"error\":\"session_changed\"}"), "s_1 refused")
+  debug_assert(h.respond("GET", "/v1/comma/auth/session", 200, pr_probe("s_2", "u_1")), "s_2 read")
+  debug_assert(h.idle_asks.length() == 0, "the same account: the loop goes on, no reading at once")
+  // (s_1's report refused late: s_2 stays, nothing read again)
+  let probes = pr_probes(h)
+  debug_assert(h.respond("POST", PR_PATH, 401, "{\"error\":\"unauthorized\"}"), "s_1's report refused late")
+  debug_assert(pr_probes(h) == probes && h.core.account_key == "u_1", "s_2 untouched")
+  // (a reading outstanding as the lease moves goes out under the lease open as it comes back)
+  h.advance(ACTIVITY_REPORT_MS)
+  debug_assert(h.idle_read(1.0), "read under s_2")
+  debug_assert(pr_reports(h) == ["s_1", "s_2"], "told under s_2: " + pr_reports(h).join(","))
+  // (s_2's own refusal does tell the session)
+  debug_assert(h.respond("POST", PR_PATH, 401, "{\"error\":\"unauthorized\"}"), "s_2's report refused")
+  debug_assert(h.core.account_key == "", "the session told")
+}
+
+test "presence: another account ends the loop and what it waited on; the new account's starts at once" {
+  let h = pr_host()
+  debug_assert(h.idle_read(1.0), "read")
+  let _ = h.respond("POST", PR_PATH, 200, "{}")
+  h.advance(ACTIVITY_REPORT_MS)
+  debug_assert(h.idle_asks.length() == 1, "u_1's reading outstanding")
+  let stale = h.idle_asks[0]
+  // (the session read again is another user's)
+  let _ = h.core.api_request("GET", "/v1/test/refresh", None, Pending::Profile(h.core.lease_gen()))
+  let out = h.core.out
+  h.core.out = []
+  for e in out {
+    h.run(e)
+  }
+  debug_assert(h.respond("GET", "/v1/test/refresh", 409, "{\"error\":\"session_changed\"}"), "s_1 refused")
+  debug_assert(h.respond("GET", "/v1/comma/auth/session", 200, pr_probe("s_9", "u_2")), "u_2 in s_9")
+  debug_assert(h.core.account_key == "u_2", "another account")
+  debug_assert(h.idle_asks.length() == 2, "u_2's reading asked at once")
+  // (u_1's reading back late: nothing told for u_2)
+  debug_assert(h.idle_read_id(stale, 1.0), "u_1's reading answered late")
+  debug_assert(pr_reports(h) == ["s_1"], "u_1's late reading tells nothing: " + pr_reports(h).join(","))
+  debug_assert(h.idle_read(1.0), "u_2's reading")
+  debug_assert(pr_reports(h) == ["s_1", "s_9"], "u_2 told under s_9")
+}

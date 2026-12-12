@@ -23,7 +23,7 @@ pub let SYNCH_MCP_CALL_TIMEOUT_MS : Int64 = 30000L
 
 ///|
 /// One path a `synch_list` page gave (its `entries[]`).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct SynchListEntry {
   pub kind : String // "file" | "dir" | "symlink" | "tombstone" | "socket"
   pub size : Int64

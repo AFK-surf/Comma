@@ -1,12 +1,4 @@
-// The silent PRD's preview in Main (D6, REQ-R-02, REQ-R-03, REQ-R-04): the draft is read with Main's credential into
-// Main's memory, shown to the memory-only preview window through `proactivity.activePreview`, and never written to a
-// file, cache or download of Comma's. Its lease (`valid_until`, at most 60 s) is renewed before it ends; a renewal that
-// is refused (403/404), cannot verify (503), times out or does not get through clears the preview at once. Closing it
-// without Apply clears it and discards the draft on the server (`burn_at = now + 10 s`), with a 10-second undo that the
-// proposal rows show (`undoBanner`, `undoChanged`): the window's state is only ever the one draft it opened.
-// Saving `prd.md` writes the revision the person sees, and only to the file they pick: a temporary file in that
-// directory, fsync, then an atomic rename; a cancelled dialog, a full disk or a draft that expired meanwhile is no
-// success, and none of them discards the draft.
+// Keep drafts in memory. Revalidate their revision and lease both at renewal and before committing a save.
 import { basename, dirname, join } from "node:path";
 import { close, fsync, open as openFd, rename, unlink, write } from "node:fs";
 import { randomBytes } from "node:crypto";
@@ -20,7 +12,7 @@ import {
   type ProactiveDraftPreviewState,
 } from "@comma/native-bridge";
 
-import { clockTimeoutSignal, type MainClock } from "../clock";
+import type { MainClock } from "../clock";
 import type { AuthEpochFence } from "./anchor-trigger";
 import type {
   ApiResult,
@@ -28,16 +20,11 @@ import type {
   ProactiveDraftPreviewLease,
 } from "./proactive-api";
 
-/** A renewal starts this long before the lease ends. */
 export const LEASE_RENEW_AHEAD_MS = 5_000;
-/** The soonest a renewal is made after the last (a lease of a few seconds is not hammered). */
 export const LEASE_RENEW_MIN_MS = 1_000;
-/** No request of the preview waits longer than this. */
 export const PREVIEW_REQUEST_TIMEOUT_MS = 10_000;
-/** The undo of a discard, when the server does not say. */
 export const DEFAULT_UNDO_WINDOW_MS = 10_000;
 
-/** The file system calls of an atomic save, by descriptor (a test gives a failing one). */
 export interface AtomicFs {
   open(path: string, flags: string, mode: number): Promise<number>;
   write(fd: number, data: Uint8Array): Promise<void>;
@@ -78,11 +65,7 @@ export const nodeAtomicFs: AtomicFs = {
 
 export type AtomicWriteResult = "written" | "disk_full" | "write_failed" | "expired";
 
-/**
- * Writes `data` to `path` all or nothing: a new temporary file beside it (same directory, so the rename stays on one
- * volume), written, fsynced and closed, then `mayCommit` asked, then renamed over `path`, then the directory synced.
- * Whatever fails, the temporary file is removed and `path` is as it was.
- */
+// Recheck authorization immediately before rename. Only the completed file may replace the destination.
 export async function writeFileAtomically(
   fs: AtomicFs,
   path: string,
@@ -125,7 +108,6 @@ export async function writeFileAtomically(
   }
 }
 
-/** A link of a preview may be opened only as `https:` without user info. */
 export function isOpenableSourceUrl(raw: string): boolean {
   try {
     const url = new URL(raw);
@@ -139,20 +121,12 @@ export interface EphemeralPreviewDeps {
   clock: MainClock;
   api: ProactiveApi;
   fence: AuthEpochFence;
-  /** Whether `workspaceId` is the signed-in workspace now. */
   isCurrentWorkspace: (workspaceId: string) => boolean;
   publish: (state: ProactiveDraftPreviewState) => void;
-  /** The native save dialog: the chosen path, or null when cancelled. */
   chooseSavePath: (suggestedFileName: string) => Promise<string | null>;
-  /** Opens a checked `https:` URL in the default browser. */
   openExternal: (url: string) => Promise<void>;
-  /**
-   * The memory-only preview window, opened and closed by this manager alone as its preview starts and ends (never
-   * by anyone acting on a draft that may no longer be the one shown).
-   */
   openWindow?: () => void;
   closeWindow?: () => void;
-  /** A discard's undo came or went (the rows show it; the window's state never does). */
   undoChanged?: () => void;
   fs?: AtomicFs;
   tempSuffix?: () => string;
@@ -161,34 +135,22 @@ export interface EphemeralPreviewDeps {
 interface OpenPreview {
   workspaceId: string;
   epoch: number;
-  /** What the person sees: never swapped by a renewal (a newer discussion is only said, `discussionUpdated`). */
   shown: ProactiveDraftPreview;
-  validUntilMs: number;
   renewing: boolean;
   cancelRenew?: (() => void) | undefined;
   cancelExpiry?: (() => void) | undefined;
 }
 
-/** A preview being read from the server, which its window may close before the answer comes. */
-interface LoadingPreview {
-  workspaceId: string;
-  draftId: string;
-  /** The revision when the caller knew it (a proposal row's): a close then discards at once. */
-  draftRev: number | undefined;
+interface LoadingPreview extends DraftIdentity {
   controller: AbortController;
-  /** Closed while loading: its answer opens nothing, and only says the revision to discard. */
   closed: boolean;
 }
 
-/** A discard that did not get through (offline, timed out): sent again, in its epoch, with no text kept. */
-interface PendingDiscard {
-  workspaceId: string;
-  draftId: string;
-  draftRev: number;
+interface PendingDiscard extends RequiredDraft {
   epoch: number;
 }
 
-/** Which draft a state of the window is about (never its text). */
+type RequiredDraft = DraftIdentity & { draftRev: number };
 interface DraftIdentity {
   workspaceId: string;
   draftId: string;
@@ -199,7 +161,6 @@ function draftIdentity({ workspaceId, draftId, draftRev }: DraftIdentity) {
   return { workspaceId, draftId, ...(draftRev === undefined ? {} : { draftRev }) };
 }
 
-/** At most this many discards wait to be sent again; the oldest goes first (its draft still ends with its TTL). */
 export const MAX_PENDING_DISCARDS = 16;
 
 interface UndoBanner {
@@ -210,13 +171,21 @@ interface UndoBanner {
   cancel: () => void;
 }
 
+function openIdentity({ workspaceId, shown }: OpenPreview) {
+  return { workspaceId, draftId: shown.draftId, draftRev: shown.draftRev };
+}
+
+function cancelLease(open?: OpenPreview) {
+  open?.cancelRenew?.();
+  open?.cancelExpiry?.();
+}
+
 export class EphemeralPreviewManager {
   readonly #deps: EphemeralPreviewDeps;
   readonly #fs: AtomicFs;
   #open: OpenPreview | undefined;
   #undo: UndoBanner | undefined;
   #state: ProactiveDraftPreviewState = noProactiveDraftPreviewState;
-  /** Moves with each open and close, so an answer for an older one is dropped. */
   #seq = 0;
   #loading: LoadingPreview | undefined;
   readonly #pendingDiscards = new Map<string, PendingDiscard>();
@@ -227,40 +196,28 @@ export class EphemeralPreviewManager {
     this.#fs = deps.fs ?? nodeAtomicFs;
   }
 
-  /** What the preview window shows now. */
   state(): ProactiveDraftPreviewState {
     return this.#state;
   }
 
-  /** Whether the preview window shows (or is loading) this draft (and revision when given). */
   showsDraft(draftId: string, draftRev?: number) {
-    if (this.#loading) {
-      return (
-        this.#loading.draftId === draftId &&
-        (draftRev === undefined || this.#loading.draftRev === draftRev)
-      );
-    }
+    const draft = this.#loading ?? this.#open?.shown;
     return (
-      this.#open?.shown.draftId === draftId &&
-      (draftRev === undefined || this.#open.shown.draftRev === draftRev)
+      draft?.draftId === draftId &&
+      (draftRev === undefined || draft.draftRev === draftRev)
     );
   }
 
-  /** The draft open now, as the person sees it. */
   get shown(): ProactiveDraftPreview | undefined {
     return this.#open?.shown;
   }
 
-  /** No draft is shown or loading. */
   get idle() {
     return !this.#open && !this.#loading;
   }
 
   #signal(ms = PREVIEW_REQUEST_TIMEOUT_MS) {
-    return AbortSignal.any([
-      this.#deps.fence.signal,
-      clockTimeoutSignal(this.#deps.clock, ms),
-    ]);
+    return this.#deps.fence.requestSignal(this.#deps.clock, ms);
   }
 
   #publish(state: ProactiveDraftPreviewState) {
@@ -273,33 +230,18 @@ export class EphemeralPreviewManager {
     if (!open) return;
     this.#publish({
       status: "open",
-      ...draftIdentity({
-        workspaceId: open.workspaceId,
-        draftId: open.shown.draftId,
-        draftRev: open.shown.draftRev,
-      }),
+      ...openIdentity(open),
       preview: open.shown,
-      lease: { validUntilMs: open.validUntilMs, renewing: open.renewing },
+      lease: { validUntilMs: open.shown.validUntilMs, renewing: open.renewing },
     });
   }
 
-  /**
-   * Forgets the open preview's text and timers; the state says why when `errorCode` is given, for the draft it is
-   * about (the open one unless another is named): no text, only its identity, so the window can try it again.
-   */
   #clearOpen(errorCode?: string, retryable?: boolean, draft?: DraftIdentity) {
     const open = this.#open;
     this.#open = undefined;
     this.#seq++;
-    open?.cancelRenew?.();
-    open?.cancelExpiry?.();
-    const about =
-      draft ??
-      (open && {
-        workspaceId: open.workspaceId,
-        draftId: open.shown.draftId,
-        draftRev: open.shown.draftRev,
-      });
+    cancelLease(open);
+    const about = draft ?? (open && openIdentity(open));
     this.#publish(
       errorCode
         ? {
@@ -312,10 +254,7 @@ export class EphemeralPreviewManager {
     );
   }
 
-  /**
-   * The preview ends: what is loading opens nothing, the text and lease go, and the window closes. Every way a preview
-   * ends comes here.
-   */
+  // Clear state before closing the window. Its close callback may reenter.
   #end(errorCode?: string, retryable?: boolean, draft?: DraftIdentity) {
     const loading = this.#loading;
     this.#loading = undefined;
@@ -327,17 +266,12 @@ export class EphemeralPreviewManager {
     this.#deps.closeWindow?.();
   }
 
-  /**
-   * The preview of `draftId` (and `draftRev` when given) ends, when it is the one shown or loading; another draft or
-   * revision opened since is left exactly as it is: its window, text and lease.
-   */
   #endDraft(draftId: string, draftRev?: number) {
     if (!this.showsDraft(draftId, draftRev)) return false;
     this.#end();
     return true;
   }
 
-  /** REQ-ARCH-03: another account, workspace or epoch. Everything goes, with no request, and the window closes. */
   reset() {
     const hadUndo = this.#undo !== undefined;
     this.#undo?.cancel();
@@ -348,13 +282,8 @@ export class EphemeralPreviewManager {
     this.#end();
   }
 
-  /** The discards still to send (for tests and diagnostics). */
   get pendingDiscards(): readonly PendingDiscard[] {
     return [...this.#pendingDiscards.values()];
-  }
-
-  #fresh(workspaceId: string) {
-    return this.#deps.isCurrentWorkspace(workspaceId);
   }
 
   async previewDraft({
@@ -364,7 +293,6 @@ export class EphemeralPreviewManager {
   }: {
     workspaceId: string;
     draftId: string;
-    /** The revision when known (a proposal row's), so a close while loading discards at once. */
     draftRev?: number | undefined;
   }): Promise<{
     ok: boolean;
@@ -372,7 +300,8 @@ export class EphemeralPreviewManager {
     errorCode?: string;
     retryable?: boolean;
   }> {
-    if (!this.#fresh(workspaceId)) return { ok: false, errorCode: "stale_workspace" };
+    if (!this.#deps.isCurrentWorkspace(workspaceId))
+      return { ok: false, errorCode: "stale_workspace" };
     const epoch = this.#deps.fence.epoch;
     this.#deps.openWindow?.();
     if (this.#open && this.#open.shown.draftId !== draftId) this.#clearOpen();
@@ -405,11 +334,7 @@ export class EphemeralPreviewManager {
         (loading.draftRev !== undefined && result.value.draftRev !== loading.draftRev))
     ) {
       if (!loading.closed && seq === this.#seq && this.#deps.fence.isCurrent(epoch))
-        this.#clearOpen("draft_rev_changed", false, {
-          workspaceId,
-          draftId,
-          draftRev: loading.draftRev,
-        });
+        this.#clearOpen("draft_rev_changed", false, loading);
       return { ok: false, errorCode: "draft_rev_changed", retryable: false };
     }
     if (loading.closed) {
@@ -425,62 +350,41 @@ export class EphemeralPreviewManager {
     }
     if (seq !== this.#seq || !this.#deps.fence.isCurrent(epoch))
       return { ok: false, errorCode: "aborted" };
-    if (result.ok) void this.flushPendingDiscards();
     if (!result.ok) {
       // The window stays, saying why (gently when it may be tried again) for this draft; no text is kept.
-      this.#clearOpen(result.errorCode, result.retryable, {
-        workspaceId,
-        draftId,
-        draftRev: loading.draftRev,
-      });
+      this.#clearOpen(result.errorCode, result.retryable, loading);
       return { ok: false, errorCode: result.errorCode, retryable: result.retryable };
     }
-    return this.#arrived(workspaceId, epoch, result.value);
-  }
-
-  /** A draft read for the window: shown with its lease, unless that lease ended already (then nothing of it stays). */
-  #arrived(workspaceId: string, epoch: number, preview: ProactiveDraftPreview) {
-    const open = this.#show(workspaceId, epoch, preview);
-    if (!open || this.#open !== open) {
-      return {
-        ok: false,
-        errorCode: this.#state.errorCode ?? "lease_expired",
-      } as const;
-    }
-    return { ok: true, preview: open.shown } as const;
-  }
-
-  #show(workspaceId: string, epoch: number, preview: ProactiveDraftPreview) {
-    this.#open?.cancelRenew?.();
-    this.#open?.cancelExpiry?.();
+    void this.flushPendingDiscards();
+    cancelLease(this.#open);
     const open: OpenPreview = {
       workspaceId,
       epoch,
-      shown: preview,
-      validUntilMs: preview.validUntilMs,
+      shown: result.value,
       renewing: false,
     };
     this.#open = open;
     this.#armLease();
-    if (this.#open !== open) return undefined;
-    this.#publishOpen();
-    return open;
+    if (this.#open === open) this.#publishOpen();
+    // Arming or publishing may synchronously close an expired preview.
+    return this.#open === open
+      ? { ok: true, preview: open.shown }
+      : { ok: false, errorCode: this.#state.errorCode ?? "lease_expired" };
   }
 
-  /** Renews before the lease ends; a lease that ends unrenewed clears the preview. */
+  // Whichever ends first, lease or lifetime, clears the preview.
   #armLease() {
     const open = this.#open;
     if (!open) return;
     const now = this.#deps.clock.now();
-    const left = Math.min(open.validUntilMs, open.shown.expiresAtMs) - now;
+    const left = Math.min(open.shown.validUntilMs, open.shown.expiresAtMs) - now;
     const code = (at = this.#deps.clock.now()) =>
       at >= open.shown.expiresAtMs ? "draft_expired" : "lease_expired";
     if (left <= 0) return this.#end(code(now), true);
-    open.cancelExpiry?.();
+    cancelLease(open);
     open.cancelExpiry = this.#deps.clock.setTimer(left, () => {
       if (this.#open === open) this.#end(code(), true);
     });
-    open.cancelRenew?.();
     open.cancelRenew = this.#deps.clock.setTimer(
       Math.max(LEASE_RENEW_MIN_MS, left - LEASE_RENEW_AHEAD_MS),
       () => void this.#renew(open)
@@ -494,6 +398,7 @@ export class EphemeralPreviewManager {
       : this.#deps.api.previewLease(open.workspaceId, draftId, draftRev, signal);
   }
 
+  // Renew metadata only. Never replace the artifact the user saw.
   #applyLease(
     open: OpenPreview,
     fresh: ProactiveDraftPreview | ProactiveDraftPreviewLease
@@ -517,7 +422,6 @@ export class EphemeralPreviewManager {
         fresh.discussionUpdated ||
         ("evidenceRev" in fresh && fresh.evidenceRev !== open.shown.evidenceRev),
     };
-    open.validUntilMs = fresh.validUntilMs;
     this.#armLease();
     if (this.#open !== open) return this.#state.errorCode ?? "lease_expired";
     this.#publishOpen();
@@ -529,7 +433,7 @@ export class EphemeralPreviewManager {
     const seq = this.#seq;
     open.renewing = true;
     this.#publishOpen();
-    const left = open.validUntilMs - this.#deps.clock.now();
+    const left = open.shown.validUntilMs - this.#deps.clock.now();
     const result = await this.#verifyLive(
       open,
       this.#signal(
@@ -550,10 +454,6 @@ export class EphemeralPreviewManager {
     this.#applyLease(open, result.value);
   }
 
-  /**
-   * The preview closes without Apply (its window closed, or Dismiss): the text goes from memory now, then the server
-   * is asked to discard the draft, which it can undo for 10 seconds.
-   */
   async closeWithoutApply(): Promise<{ ok: boolean }> {
     const open = this.#open;
     const loading = this.#loading;
@@ -571,21 +471,13 @@ export class EphemeralPreviewManager {
     return this.#discard(open.workspaceId, open.shown.draftId, open.shown.draftRev);
   }
 
-  async discardDraft({
-    workspaceId,
-    draftId,
-    draftRev,
-  }: {
-    workspaceId: string;
-    draftId: string;
-    draftRev: number;
-  }): Promise<{
+  async discardDraft({ workspaceId, draftId, draftRev }: RequiredDraft): Promise<{
     ok: boolean;
     rowGeneration?: number;
     burnAtMs?: number;
     undoWindowMs?: number;
   }> {
-    if (!this.#fresh(workspaceId)) return { ok: false };
+    if (!this.#deps.isCurrentWorkspace(workspaceId)) return { ok: false };
     // Its window closes now, before the server answers (offline too); a preview of another draft stays as it is.
     this.#endDraft(draftId);
     return this.#discard(workspaceId, draftId, draftRev);
@@ -639,6 +531,7 @@ export class EphemeralPreviewManager {
     return { ok: true, ...result.value };
   }
 
+  // Retry metadata only. No draft bytes survive a discard.
   #keepDiscard(discard: PendingDiscard) {
     this.#pendingDiscards.delete(discard.draftId);
     this.#pendingDiscards.set(discard.draftId, discard);
@@ -646,10 +539,6 @@ export class EphemeralPreviewManager {
       this.#pendingDiscards.delete(this.#pendingDiscards.keys().next().value!);
   }
 
-  /**
-   * Sends the discards that did not get through again (the network is back: a focus, a trigger or an answer came).
-   * Only those of the current epoch; a refusal that would not change (gone, burned, forbidden) is dropped.
-   */
   async flushPendingDiscards() {
     if (this.#flushing || this.#pendingDiscards.size === 0) return;
     this.#flushing = true;
@@ -676,17 +565,10 @@ export class EphemeralPreviewManager {
     }
   }
 
-  /** The discard's undo, for the proposal rows. */
   get undoBanner() {
-    const undo = this.#undo;
-    return undo
-      ? {
-          draftId: undo.draftId,
-          draftRev: undo.draftRev,
-          rowGeneration: undo.rowGeneration,
-          expiresAtMs: undo.expiresAtMs,
-        }
-      : undefined;
+    if (!this.#undo) return undefined;
+    const { draftId, draftRev, rowGeneration, expiresAtMs } = this.#undo;
+    return { draftId, draftRev, rowGeneration, expiresAtMs };
   }
 
   async undoDiscardDraft({
@@ -698,7 +580,8 @@ export class EphemeralPreviewManager {
     draftId: string;
     rowGeneration: number;
   }): Promise<{ ok: boolean; errorCode?: string }> {
-    if (!this.#fresh(workspaceId)) return { ok: false, errorCode: "stale_workspace" };
+    if (!this.#deps.isCurrentWorkspace(workspaceId))
+      return { ok: false, errorCode: "stale_workspace" };
     const epoch = this.#deps.fence.epoch;
     const result = await this.#deps.api.undoDiscard(
       workspaceId,
@@ -715,12 +598,10 @@ export class EphemeralPreviewManager {
     return result.ok ? { ok: true } : { ok: false, errorCode: result.errorCode };
   }
 
-  /** Applied (a Task made of it): the preview goes from memory; returns whether that draft's preview closed. */
   applied(draftId: string, draftRev?: number) {
     return this.#endDraft(draftId, draftRev);
   }
 
-  /** Saved to the person's file and burned on the server: its preview ends, if it is still the one shown. */
   savedAndBurned(draftId: string) {
     this.#endDraft(draftId);
   }
@@ -731,10 +612,7 @@ export class EphemeralPreviewManager {
     draftRev,
     suggestedFileName,
     burnAfterSave,
-  }: {
-    workspaceId: string;
-    draftId: string;
-    draftRev: number;
+  }: RequiredDraft & {
     suggestedFileName: string;
     burnAfterSave: boolean;
   }): Promise<{
@@ -743,7 +621,8 @@ export class EphemeralPreviewManager {
     canceled?: boolean;
     errorCode?: string;
   }> {
-    if (!this.#fresh(workspaceId)) return { ok: false, errorCode: "stale_workspace" };
+    if (!this.#deps.isCurrentWorkspace(workspaceId))
+      return { ok: false, errorCode: "stale_workspace" };
     const open = this.#open;
     // The revision the person sees, locked now: a renewal does not change what is written.
     if (!open || open.shown.draftId !== draftId)
@@ -772,7 +651,7 @@ export class EphemeralPreviewManager {
         this.#open.shown.draftId !== draftId ||
         this.#open.shown.draftRev !== draftRev ||
         this.#open.shown.rowGeneration !== snapshot.rowGeneration ||
-        now >= open.validUntilMs
+        now >= open.shown.validUntilMs
       )
         return "lease_expired";
       return null;
@@ -824,7 +703,6 @@ export class EphemeralPreviewManager {
     return { ok: true, savedPath: path };
   }
 
-  /** Opens one of the open preview's own links, on the person's click, after checking it is `https:`. */
   async openExternalSource({ url }: { url: string }): Promise<{ ok: boolean }> {
     const open = this.#open;
     if (!open || !isOpenableSourceUrl(url)) return { ok: false };
@@ -841,7 +719,6 @@ export class EphemeralPreviewManager {
   }
 }
 
-/** A plain file name for the dialog: no directory, no control characters, locked to `ext`. */
 export function safeFileName(name: string, ext = ".md"): string {
   const plain = [...name]
     .map((c) =>

@@ -8,6 +8,8 @@
       "@comma/config": ["../../packages/config/src/index.ts"],
       "@comma/core/contract": ["../../packages/core/src/contract.ts"],
       "@comma/core/chat": ["../../packages/core/src/chat/public.ts"],
+      "@comma/core/public-share": ["../../packages/core/src/hosts/public-share.ts"],
+      "@comma/core/browser-media": ["../../packages/core/src/hosts/browser-media.ts"],
       "@comma/core/markdown": ["../../packages/core/src/markdown/index.ts"],
       "@comma/core/api-schemas": ["../../packages/core/src/comma/api-schemas.ts"],
       "@comma/core-client": ["../../packages/core-client/src/index.tsx"],

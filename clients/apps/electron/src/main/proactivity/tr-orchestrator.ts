@@ -1,25 +1,11 @@
-// Lanes T and R in Main (REQ-TR-06, REQ-GOV-01, REQ-ARCH-02/03, REQ-R-02..04, REQ-GOV-05): the natural breakpoints at
-// strong anchors become one anchor trigger (and, at a root or ticket anchor, one claim of a ready draft); what comes
-// back is checked again on arrival and shown as floating rows beside the focused window (lane F's card host,
-// `ProactiveFileCardHost`) as the arbiter allows; the reader's actions there and in the preview window go to
-// `/v1/comma/proactive/...` with Main's credential. And the provider of the `proactivity.*` proposal capabilities.
-//
-// Only a sole-member personal workspace whose owner left automatic messages on sends anything: elsewhere a breakpoint
-// is dropped here, with no request (REQ-ARCH-02). One authorization epoch fences it all: a new account or workspace,
-// the sensor off or automatic messages off moves it, which aborts every request in flight, clears the preview from
-// memory and the rows from the screen, and drops every answer of the old epoch (REQ-ARCH-03).
-//
-// Proposals are known by `(mailKey, draftRev)`, never by the server's internal `MailInteraction.generation`.
+// Gate T/R on workspace eligibility and auth epoch. A proposal is identified by mailKey and draftRev.
 import type {
-  LocalCliRuntime,
   ProactiveApplyTarget,
-  ProactiveDraftPreview,
   ProactiveDraftPreviewState,
-  ProactiveLane,
   ProactiveLocalRunState,
 } from "@comma/native-bridge";
 
-import { clockTimeoutSignal, type MainClock } from "../clock";
+import type { MainClock } from "../clock";
 import {
   AnchorPresence,
   AuthEpochFence,
@@ -27,6 +13,8 @@ import {
   type Breakpoint,
   type StrongAnchor,
 } from "./anchor-trigger";
+import { CompanionHistory, type DocSource, type LocalDoc } from "./companion-context";
+import { withDeadline } from "./file-probes";
 import type { ActiveProposalArbiter } from "./arbiter-and-governance";
 import type {
   FileCardRect,
@@ -40,143 +28,67 @@ import {
   type LocalCliStationPort,
   type LocalRunAnswer,
   type LocalRunLaunch,
-  type LocalRunOrigin,
-  type LocalRunPicked,
-  type LocalRunRun,
 } from "./local-run";
-import type { ProactiveApi, ProposalWire } from "./proactive-api";
-import type { AnchorObserver } from "./proactivity-service";
-import { proposalLabels, type ProposalLabels } from "./proposal-labels";
+import type { DraftHandle, ProactiveApi, ProposalWire } from "./proactive-api";
+import { gatedProvider, type AnchorObserver } from "./proactivity-service";
+import { proposalLabels, type ProposalLabels } from "./labels";
 
-/** REQ-TR-06: a T proposal shows only while its anchor is in front or was left at most this long ago. */
 export const T_ARRIVAL_MAX_AWAY_MS = 180_000;
-/** The same anchor is triggered at most once in this long from here (the server's own cooldown is the same). */
 export const TRIGGER_COOLDOWN_MS = 5 * 60 * 1000;
-/** The same root or ticket anchor asks for a ready draft at most once in this long (the claim's lease). */
 export const CLAIM_COOLDOWN_MS = 60_000;
-/** No request of the lanes waits longer than this. */
+export const SAME_VISIT_CLAIM_BACKOFF_MS = [
+  4_000, 8_000, 15_000, 25_000, 35_000,
+] as const;
 export const REQUEST_TIMEOUT_MS = 10_000;
-/**
- * How long a proposal row stays while no one holds it: a glance, not its whole life (the draft stays on the server
- * until it expires, and the owner finds it again among their drafts). The card host counts it, paused under the
- * pointer (`autoDismissMs`), and says when the row left (`proposalClosed`). Its Apply holds it; a failed Apply shows
- * why for `PROPOSAL_FAILED_MS`, a made Task says so, with Open, for `PROPOSAL_CREATED_MS`.
- */
 export const PROPOSAL_GLANCE_WINDOW_MS = 30_000;
 export const PROPOSAL_FAILED_MS = 6_000;
 export const PROPOSAL_CREATED_MS = 4_000;
-/**
- * Main takes a row down itself only this long after its time, for a card host that stopped answering: one that
- * answers says when the row left, however long the pointer held it before.
- */
 export const PROPOSAL_HOST_GRACE_MS = 10_000;
-/** Rows go to another window only once the focus stayed there this long (the last of quick switches). */
 export const PROPOSAL_MOVE_SETTLE_MS = 200;
-/** At most this many rows are up. */
 export const MAX_PROPOSAL_ROWS = 3;
 const MAX_COOLDOWNS = 256;
 const MAX_SHOWN_HISTORY = 512;
 
-export interface ProactiveProposalsProvider {
-  previewDraft(input: {
-    workspaceId: string;
-    draftId: string;
-    draftRev?: number;
-  }): Promise<{
-    ok: boolean;
-    preview?: ProactiveDraftPreview;
-    errorCode?: string;
-    retryable?: boolean;
-  }>;
-  saveDraftLocal(input: {
-    workspaceId: string;
-    draftId: string;
-    draftRev: number;
-    suggestedFileName: string;
-    burnAfterSave: boolean;
-  }): Promise<{
-    ok: boolean;
-    savedPath?: string;
-    canceled?: boolean;
-    errorCode?: string;
-  }>;
-  discardDraft(input: {
-    workspaceId: string;
-    draftId: string;
-    draftRev: number;
-  }): Promise<{
-    ok: boolean;
-    rowGeneration?: number;
-    burnAtMs?: number;
-    undoWindowMs?: number;
-  }>;
-  undoDiscardDraft(input: {
-    workspaceId: string;
-    draftId: string;
-    rowGeneration: number;
-  }): Promise<{ ok: boolean; errorCode?: string }>;
-  applyProposal(input: {
-    workspaceId: string;
-    mailKey: string;
-    lane: ProactiveLane;
-    draftId?: string | undefined;
-    draftRev?: number | undefined;
-    intentEpoch: string;
-    target: ProactiveApplyTarget;
-  }): Promise<{
+type PreviewCommands = Pick<
+  EphemeralPreviewManager,
+  | "previewDraft"
+  | "saveDraftLocal"
+  | "discardDraft"
+  | "undoDiscardDraft"
+  | "openExternalSource"
+>;
+type LocalCommands = Pick<
+  LocalRunDomain,
+  | "refreshLocalRun"
+  | "setLocalCliPreference"
+  | "pickTargetDirectory"
+  | "saveLocalCliChoice"
+  | "clearLocalCliChoice"
+  | "runOnThisMac"
+>;
+
+export interface ProactiveProposalsProvider extends PreviewCommands, LocalCommands {
+  applyProposal(input: ApplyInput & { target: ProactiveApplyTarget }): Promise<{
     ok: boolean;
     taskId?: string;
     conversationId?: string;
     recovered?: boolean;
     errorCode?: string;
   }>;
-  dismissProposal(input: {
-    workspaceId: string;
-    mailKey: string;
-    intentEpoch: string;
-    draftId?: string | undefined;
-  }): Promise<{ ok: boolean }>;
-  openExternalSource(input: { url: string }): Promise<{ ok: boolean }>;
+  dismissProposal(
+    input: Parameters<ProactiveApi["dismiss"]>[0]
+  ): Promise<{ ok: boolean }>;
   listDrafts(input: { workspaceId: string }): Promise<{
     ok: boolean;
-    drafts: {
-      draftId: string;
-      draftRev: number;
-      rootKey: string;
-      mailKey: string;
-      title: string;
-      expiresAtMs: number;
-    }[];
+    drafts: DraftHandle[];
     errorCode?: string;
   }>;
-  /** REQ-GOV-05's local run domain (local-run.ts): every command names its origin and answers only ok or why not. */
-  refreshLocalRun(input: LocalRunOrigin): Promise<LocalRunAnswer>;
-  setLocalCliPreference(
-    input: LocalRunOrigin & {
-      runtime: LocalCliRuntime;
-      enabled: boolean;
-      revision?: number | undefined;
-    }
-  ): Promise<LocalRunAnswer>;
-  pickTargetDirectory(input: LocalRunOrigin): Promise<LocalRunPicked>;
-  saveLocalCliChoice(
-    input: LocalRunOrigin & {
-      runtime: LocalCliRuntime;
-      targetDir: string;
-      revision: number;
-    }
-  ): Promise<LocalRunAnswer>;
-  clearLocalCliChoice(input: LocalRunOrigin): Promise<LocalRunAnswer>;
-  runOnThisMac(input: LocalRunRun): Promise<LocalRunAnswer>;
-  /** The snapshot of the current local run scope the renderer draws (`proactivity.localRun`). */
   localRun(input: void): Promise<ProactiveLocalRunState>;
   activePreview(input: void): Promise<ProactiveDraftPreviewState>;
 }
 
-/** The rows as the card host shows them; the window's appearance is the card host's own to fill. */
 export type ProposalOverlay = Omit<ProactiveProposalsShow, "type" | "appearance">;
 
-/** Where the rows go (ProactivityService's card host); null takes them down. */
 export interface ProposalOverlaySink {
   setProposalOverlay(
     overlay: ProposalOverlay | null,
@@ -191,78 +103,52 @@ export {
   type LocalCliStationPreference,
 } from "./local-run";
 
-/** Where Main's Apply makes the Task: the window's sandbox, or this computer with a confirmation Main just recorded. */
 type ApplyTarget =
   | ProactiveApplyTarget
-  | {
-      kind: "station";
-      deviceId: string;
-      runtime: LocalCliRuntime;
-      targetDir: string;
-      actionGeneration: string;
-    };
+  | (Omit<LocalRunLaunch, "draft"> & { kind: "station" });
 
-/** What lanes T and R need of Electron (index.ts gives it on macOS). */
 export interface ProactiveProposalsPlatform {
-  /** Where rows go when the focused window's frame is unknown: the main display's visible area. */
   fallbackRect: () => FileCardRect;
   chooseSavePath: (suggestedFileName: string) => Promise<string | null>;
   openExternal: (url: string) => Promise<void>;
-  /** The native folder chooser for a local launch's working directory: the chosen path, or null when cancelled. */
   chooseDirectory?: () => Promise<string | null>;
-  /** The memory-only preview window (preview-window.ts); `onClosed` when the person closes it. */
   createPreviewWindow?: (onClosed: () => void) => { open(): void; close(): void };
-  /** Brings Comma's main window forward on a Task an Apply made. */
   openTask?: (task: MadeTask) => void;
 }
 
-/** Where lanes T and R are not available (no macOS sensor, tests): nothing is read or sent. */
-export const unavailableProactiveProposalsProvider: ProactiveProposalsProvider = {
-  previewDraft: async () => ({ ok: false, errorCode: "unavailable" }),
-  saveDraftLocal: async () => ({ ok: false, errorCode: "unavailable" }),
-  discardDraft: async () => ({ ok: false }),
-  undoDiscardDraft: async () => ({ ok: false, errorCode: "unavailable" }),
-  applyProposal: async () => ({ ok: false, errorCode: "unavailable" }),
-  dismissProposal: async () => ({ ok: false }),
-  openExternalSource: async () => ({ ok: false }),
-  listDrafts: async () => ({ ok: false, drafts: [], errorCode: "unavailable" }),
-  refreshLocalRun: async () => ({ ok: false, errorCode: "unavailable" }),
-  setLocalCliPreference: async () => ({ ok: false, errorCode: "unavailable" }),
-  pickTargetDirectory: async () => ({ ok: false, errorCode: "unavailable" }),
-  saveLocalCliChoice: async () => ({ ok: false, errorCode: "unavailable" }),
-  clearLocalCliChoice: async () => ({ ok: false, errorCode: "unavailable" }),
-  runOnThisMac: async () => ({ ok: false, errorCode: "unavailable" }),
-  localRun: async () => ({ scope: null }),
-  activePreview: async () => ({ status: "none" }),
-};
+const skipped = async () => ({ ok: false });
+function declined(errorCode: string): ProactiveProposalsProvider {
+  const refused = async () => ({ ok: false as const, errorCode });
+  return {
+    previewDraft: refused,
+    saveDraftLocal: refused,
+    discardDraft: skipped,
+    undoDiscardDraft: refused,
+    applyProposal: refused,
+    dismissProposal: skipped,
+    openExternalSource: skipped,
+    listDrafts: async () => ({ ok: false, drafts: [], errorCode }),
+    refreshLocalRun: refused,
+    setLocalCliPreference: refused,
+    pickTargetDirectory: refused,
+    saveLocalCliChoice: refused,
+    clearLocalCliChoice: refused,
+    runOnThisMac: refused,
+    localRun: async () => ({ scope: null }),
+    activePreview: async () => ({ status: "none" }),
+  };
+}
+export const unavailableProactiveProposalsProvider = declined("unavailable");
 
-/**
- * The one gate between the app (the native bridge's `proactivity.*` of lanes T and R) and the service: each call goes
- * to the service's epoch exit (`provider`) only while the server's flag is on for the account, else to
- * `unavailableProactiveProposalsProvider`, as lane F's `gatedProactivityProvider` does.
- */
 export function gatedProactiveProposalsProvider(live: {
   readonly provider: ProactiveProposalsProvider;
   readonly featureEnabled: boolean;
 }): ProactiveProposalsProvider {
-  return Object.fromEntries(
-    (
-      Object.keys(
-        unavailableProactiveProposalsProvider
-      ) as (keyof ProactiveProposalsProvider)[]
-    ).map((name) => [
-      name,
-      (input: never) => {
-        const provider = live.featureEnabled
-          ? live.provider
-          : unavailableProactiveProposalsProvider;
-        return (provider[name] as (input: never) => unknown).call(provider, input);
-      },
-    ])
-  ) as unknown as ProactiveProposalsProvider;
+  return gatedProvider(unavailableProactiveProposalsProvider, () =>
+    live.featureEnabled ? live.provider : undefined
+  );
 }
 
-/** Why a proposal or a breakpoint was dropped: a fixed vocabulary, never text. */
 export type DropReason =
   | "ineligible"
   | "no_device"
@@ -277,7 +163,11 @@ export type DropReason =
   | "r_not_at_anchor"
   | "skipped";
 
-export interface ProactiveProposalsDeps {
+export interface ProactiveProposalsDeps extends Omit<
+  ProactiveProposalsPlatform,
+  "createPreviewWindow"
+> {
+  companionContextEnabled?: boolean;
   clock: MainClock;
   api: ProactiveApi;
   overlay: ProposalOverlaySink;
@@ -285,62 +175,33 @@ export interface ProactiveProposalsDeps {
     ActiveProposalArbiter,
     "requestProposalFloat" | "setProposalFloatVisible" | "onProposalFloatPreempted"
   >;
-  /** This computer's device id in a workspace (the connector's), or undefined when it has none. */
   deviceId: (workspaceId: string) => string | undefined;
-  /** The signed-in account's user id, or undefined. */
   userId: () => string | undefined;
-  /** Where rows go when the focused window's frame is unknown: the main display's visible area. */
-  fallbackRect: () => FileCardRect;
   publishPreview: (state: ProactiveDraftPreviewState) => void;
-  chooseSavePath: (suggestedFileName: string) => Promise<string | null>;
-  openExternal: (url: string) => Promise<void>;
-  chooseDirectory?: () => Promise<string | null>;
-  /**
-   * What a local run discloses (REQ-GOV-05): who acts, in which workspace, on which computer. Undefined when unknown
-   * (no local run then).
-   */
   localRunNames?: () =>
     | { userDisplay: string; workspaceName: string; deviceName: string }
     | undefined;
-  /** The local run snapshot, to every window (`proactivity.localRun`). */
   publishLocalRun?: (state: ProactiveLocalRunState) => void;
-  /** Opens (or focuses) the memory-only preview window; closes it. Only the preview manager calls them. */
   openPreviewWindow?: () => void;
   closePreviewWindow?: () => void;
   station: LocalCliStationPort;
-  /** A new one-time `action_generation` (`lcg_` and 32 random hex digits). */
   newActionGeneration?: () => string;
   labels?: () => ProposalLabels;
-  /** Brings Comma's main window forward on a made Task (its group when known, else the Tasks list). */
-  openTask?: (task: MadeTask) => void;
   onDrop?: (reason: DropReason) => void;
-  /** How long a request may take (REQUEST_TIMEOUT_MS). */
   requestTimeoutMs?: number;
-  /** How long a proposal row stays up (PROPOSAL_GLANCE_WINDOW_MS). */
   glanceMs?: number;
   fs?: AtomicFs;
   tempSuffix?: () => string;
 }
 
-interface ApplyInput {
-  workspaceId: string;
-  mailKey: string;
-  lane: ProactiveLane;
-  draftId?: string | undefined;
-  draftRev?: number | undefined;
-  intentEpoch: string;
+type ApplyInput = Omit<Parameters<ProactiveApi["applyTask"]>[0], "target"> & {
   target: ApplyTarget;
-}
+};
 
-/**
- * How an Apply ended; a failure says whether this request certainly made no Task (`refused`), not whether an earlier
- * one did.
- */
 type ApplyAnswer =
   | { ok: true; taskId: string; conversationId: string; recovered: boolean }
   | { ok: false; errorCode: string; refused: boolean };
 
-/** A Task an Apply made, to open in Comma. */
 export interface MadeTask {
   workspaceId: string;
   groupId?: string | undefined;
@@ -350,44 +211,13 @@ export interface MadeTask {
 interface ShownProposal {
   item: ProactiveProposalFloatItem;
   anchorKey: string | undefined;
-  /** Shown only while its anchor is in front (an R draft, or an R that fell back to T). */
   requireAtAnchor: boolean;
   arrivedAtMs: number;
-  /** Main's own end of the row, only for a card host that stopped answering (`PROPOSAL_HOST_GRACE_MS`). */
   cancelExpiry: () => void;
-  /** The Task its Apply made (`created`): its primary action opens it. */
   made?: MadeTask;
 }
 
-/**
- * What each capability answers when the authorization epoch moved while it ran (REQ-ARCH-03): nothing of the old
- * account or workspace (no generation, no draft, no choice, no path).
- */
-const ABORTED: {
-  [K in keyof ProactiveProposalsProvider]: Awaited<
-    ReturnType<ProactiveProposalsProvider[K]>
-  >;
-} = {
-  previewDraft: { ok: false, errorCode: "aborted" },
-  saveDraftLocal: { ok: false, errorCode: "aborted" },
-  discardDraft: { ok: false },
-  undoDiscardDraft: { ok: false, errorCode: "aborted" },
-  applyProposal: { ok: false, errorCode: "aborted" },
-  dismissProposal: { ok: false },
-  openExternalSource: { ok: false },
-  listDrafts: { ok: false, drafts: [], errorCode: "aborted" },
-  refreshLocalRun: { ok: false, errorCode: "aborted" },
-  setLocalCliPreference: { ok: false, errorCode: "aborted" },
-  pickTargetDirectory: { ok: false, errorCode: "aborted" },
-  saveLocalCliChoice: { ok: false, errorCode: "aborted" },
-  clearLocalCliChoice: { ok: false, errorCode: "aborted" },
-  runOnThisMac: { ok: false, errorCode: "aborted" },
-  localRun: { scope: null },
-  activePreview: { status: "none" },
-};
-
-/** The commands that may make a Task on this computer, whose `outcome_unknown` passes an epoch that moved. */
-const LAUNCHES = new Set<keyof ProactiveProposalsProvider>(["runOnThisMac"]);
+const ABORTED = declined("aborted");
 const OUTCOME_UNKNOWN = { ok: false, errorCode: "outcome_unknown" } as const;
 const isOutcomeUnknown = (answer: unknown) =>
   typeof answer === "object" &&
@@ -401,52 +231,42 @@ export class ProactiveProposalsService
   readonly #clock: MainClock;
   readonly #fence = new AuthEpochFence();
   readonly #presence = new AnchorPresence();
+  readonly #history = new CompanionHistory();
+  #docs: DocSource | undefined;
+
+  setDocSource(source: DocSource | undefined) {
+    this.#docs = source;
+  }
   readonly #preview: EphemeralPreviewManager;
   #identity: { sessionId: string | undefined; workspaceId: string | undefined } = {
     sessionId: undefined,
     workspaceId: undefined,
   };
-  /**
-   * Moves whenever the account (its session) or the workspace changes, and only then (the sensor and eligibility move
-   * the authorization epoch too, but are no new identity).
-   */
   #identityGeneration = 0;
-  /**
-   * Whether this account's workspace may use lanes T and R, as read for the identity of `identityGeneration`: a value
-   * read for another session or workspace counts as off, with nothing to reset it.
-   */
   #eligibility = {
     identityGeneration: -1,
     soleMemberPersonal: false,
     automaticMessages: false,
   };
   #sensorRunning = false;
-  /** The server's Proactivity flag for the account (`setFeatureEnabled`): off until it says so. */
   #featureEnabled = false;
-  /** The server said this workspace is not eligible: nothing more is sent until the epoch moves. */
   #serverIneligible = false;
   readonly #shown = new Map<string, ShownProposal>();
   readonly #triggered = new Map<string, number>();
   readonly #claimed = new Map<string, number>();
   readonly #inFlight = new Set<string>();
   #cancelIdle: (() => void) | undefined;
-  /** A privacy veto is in force (a locked or shared screen, a private, excluded or protected window). */
+  #visitEpoch = 0;
+  #followUp:
+    | { anchorKey: string; abort: AbortController; cancel?: (() => void) | undefined }
+    | undefined;
   #privacy = false;
-  /** Aborts the breakpoints' trigger and claim requests (a privacy veto), apart from the epoch. */
   #breakpointAbort = new AbortController();
   #lastFlushAtMs = Number.NEGATIVE_INFINITY;
-  /**
-   * The revisions shown in this epoch (`mailKey#intentEpoch#draftRev`): one proactive showing each. After its glance
-   * the owner opens it on demand; a new revision or intent is shown anew.
-   */
   readonly #shownHistory = new Set<string>();
   readonly #localRun: LocalRunDomain;
 
-  /**
-   * The one way into the capabilities (the native bridge's provider): every call's answer passes the same exit, and
-   * an answer from an epoch that moved while it ran is replaced by its `ABORTED` form, whatever the method; except a
-   * launch's `outcome_unknown` (a Task may have been made), which carries nothing of the old account or workspace.
-   */
+  // Fence every reply. Only an ambiguous launch outcome may cross an epoch change.
   readonly provider: ProactiveProposalsProvider = Object.fromEntries(
     (Object.keys(ABORTED) as (keyof ProactiveProposalsProvider)[]).map((name) => [
       name,
@@ -457,9 +277,9 @@ export class ProactiveProposalsService
           input
         );
         if (this.#fence.isCurrent(epoch)) return answer;
-        return LAUNCHES.has(name) && isOutcomeUnknown(answer)
+        return name === "runOnThisMac" && isOutcomeUnknown(answer)
           ? OUTCOME_UNKNOWN
-          : ABORTED[name];
+          : (ABORTED[name] as (arg: never) => Promise<unknown>)(input);
       },
     ])
   ) as unknown as ProactiveProposalsProvider;
@@ -509,33 +329,30 @@ export class ProactiveProposalsService
     });
     // An F card or an explicit surface came: the rows, an undo too, leave now, with no exit animation.
     deps.arbiter.onProposalFloatPreempted(() => {
-      for (const shown of this.#shown.values()) shown.cancelExpiry();
-      this.#shown.clear();
+      this.#dropRows();
       this.#hideOverlay({ immediate: true });
     });
   }
 
-  /** The workspace the lanes are in now. */
   get workspaceId() {
     return this.#identity.workspaceId;
   }
 
-  /** The current authorization epoch (sent as `auth_epoch`). */
   get authEpoch() {
     return this.#fence.epoch;
   }
 
-  /** The rows up now (for tests and diagnostics). */
   get shownProposals(): ProactiveProposalFloatItem[] {
     return this.#ordered().map((shown) => shown.item);
   }
 
-  /** The preview manager's state. */
   get preview() {
     return this.#preview;
   }
 
-  // -- Authorization and eligibility ------------------------------------------------------
+  get acceptsAnchors() {
+    return this.#enabled();
+  }
 
   #enabled() {
     return (
@@ -554,13 +371,12 @@ export class ProactiveProposalsService
     return !!this.#identity.sessionId && this.#identity.workspaceId === workspaceId;
   }
 
-  /** REQ-ARCH-03: the epoch moves; everything of the old one goes, with no request. */
   #revoke() {
     this.#fence.bump();
     this.#serverIneligible = false;
-    this.#cancelIdle?.();
-    this.#cancelIdle = undefined;
+    this.#endVisit();
     this.#presence.reset();
+    this.#history.clear();
     this.#triggered.clear();
     this.#claimed.clear();
     this.#shownHistory.clear();
@@ -570,7 +386,6 @@ export class ProactiveProposalsService
     this.#clearProposals();
   }
 
-  /** The signed-in account (its session) and workspace; any change is a new epoch. */
   setAuthorization(identity: {
     sessionId: string | undefined;
     workspaceId: string | undefined;
@@ -585,10 +400,6 @@ export class ProactiveProposalsService
     this.#localRun.scopeChanged();
   }
 
-  /**
-   * The local run scope as of now: the signed-in account, the workspace, this computer's device there, while the
-   * server's flag is on. Undefined: no local run here.
-   */
   #localRunScope() {
     const userId = this.#deps.userId();
     const workspaceId = this.#identity.workspaceId;
@@ -606,16 +417,10 @@ export class ProactiveProposalsService
     return { userId, workspaceId, deviceId, ...names };
   }
 
-  /** This computer's device, the account's names or the workspace's may have changed: the local run follows. */
   localRunScopeChanged() {
     this.#localRun.scopeChanged();
   }
 
-  /**
-   * Whether the current workspace may use lanes T and R, as just read for the current account and workspace: a
-   * personal workspace of one member whose owner has automatic messages on. Turning either off is a new epoch; another
-   * account or workspace makes it off until it is read for that one.
-   */
   setEligibility(next: { soleMemberPersonal: boolean; automaticMessages: boolean }) {
     const before = this.#enabled();
     this.#eligibility = { identityGeneration: this.#identityGeneration, ...next };
@@ -628,12 +433,6 @@ export class ProactiveProposalsService
     if (before && !this.#enabled()) this.#revoke();
   }
 
-  /**
-   * The server's Proactivity flag for the account (the client core's workspace list). While it is off nothing of
-   * lanes T and R runs: no trigger or claim is sent, no row shows, no preview opens, and every capability is refused
-   * before it reaches this service (`gatedProactiveProposalsProvider`). Turned off, it is a new epoch: the rows and
-   * the preview (its window too) go at once.
-   */
   setFeatureEnabled(enabled: boolean) {
     if (enabled === this.#featureEnabled) return;
     this.#featureEnabled = enabled;
@@ -641,12 +440,9 @@ export class ProactiveProposalsService
     this.#localRun.scopeChanged();
   }
 
-  /** Whether the server's Proactivity flag is on for the account (see `setFeatureEnabled`). */
   get featureEnabled() {
     return this.#featureEnabled;
   }
-
-  // -- Breakpoints --------------------------------------------------------------------------
 
   focus(observation: AnchorObservation) {
     // A focus without a privacy veto ends the one in force (ProactivityService sends a vetoed focus as `privacyVeto`).
@@ -654,7 +450,16 @@ export class ProactiveProposalsService
     const now = this.#clock.now();
     this.#flushSoon(now);
     if (!this.#enabled()) return;
+    const prevWindowId = this.#presence.currentWindowId;
     const breakpoint = this.#presence.observe(observation, now);
+    if (
+      breakpoint ||
+      prevWindowId !== this.#presence.currentWindowId ||
+      (this.#followUp && !this.#presence.inFront(this.#followUp.anchorKey))
+    ) {
+      this.#visitEpoch++;
+      this.#cancelFollowUp();
+    }
     // An R row (or an R that fell back to T) whose anchor is no longer in front leaves quietly, whatever its state: no
     // dismiss is sent, and an Apply on its way goes on to make its Task (its result shows nowhere else).
     for (const shown of this.#shown.values())
@@ -670,14 +475,12 @@ export class ProactiveProposalsService
     if (breakpoint) void this.#onBreakpoint(breakpoint);
   }
 
-  /** The rows' window moved: the next rows written are placed where it is now (the card host moved the current ones). */
   windowMoved(windowId: number, frame: NonNullable<AnchorObservation["frame"]>) {
     this.#presence.moved(windowId, frame);
     if (this.#placement?.targetWindowNumber === windowId)
       this.#placement = { ...this.#placement, anchorRect: frame };
   }
 
-  /** Beside the focused window now (the main display's visible area when its frame is unknown). */
   #focused() {
     return {
       anchorRect: this.#presence.currentFrame ?? this.#deps.fallbackRect(),
@@ -685,23 +488,17 @@ export class ProactiveProposalsService
     };
   }
 
-  /**
-   * The rows go to the window the focus went to only once it stayed there `PROPOSAL_MOVE_SETTLE_MS` (quick switches:
-   * the last one alone, the card host moving them out and in); back on their own window, they stay. Within their
-   * window, its moves are the card host's (`repositionProposals`): nothing is written for them.
-   */
   #follow() {
     if (this.#shown.size === 0 && !this.#preview.undoBanner) return;
     const placed = this.#placement;
     const next = this.#focused();
+    this.#cancelMove?.();
     if (!placed || placed.targetWindowNumber === next.targetWindowNumber) {
-      this.#cancelMove?.();
       this.#cancelMove = undefined;
       if (!placed) this.#publishSlot();
       else this.#placement = next;
       return;
     }
-    this.#cancelMove?.();
     this.#cancelMove = this.#clock.setTimer(PROPOSAL_MOVE_SETTLE_MS, () => {
       this.#cancelMove = undefined;
       if (this.#placement === undefined) return;
@@ -714,26 +511,28 @@ export class ProactiveProposalsService
     if (this.#enabled() && !this.#privacy) this.#presence.noteClipboardChange();
   }
 
-  /**
-   * A privacy veto (a locked, inactive or shared screen; a private, excluded, full-screen or unjudgeable window; a
-   * secure field): every trigger and claim on its way is aborted, the rows leave, and while it lasts
-   * nothing is triggered or shown. Going into the protected window is no breakpoint of the anchor left for it.
-   */
   privacyVeto() {
     this.#privacy = true;
+    this.#history.clear();
     this.#breakpointAbort.abort(new DOMException("A privacy veto came.", "AbortError"));
     this.#breakpointAbort = new AbortController();
-    this.#cancelIdle?.();
-    this.#cancelIdle = undefined;
+    this.#endVisit();
     this.#presence.interrupt(this.#clock.now());
     this.#clearProposals();
   }
 
-  /** The network may be back: discards that did not get through are sent again, at most every 5 s. */
   #flushSoon(now: number) {
     if (!this.#identity.sessionId || now - this.#lastFlushAtMs < 5_000) return;
     this.#lastFlushAtMs = now;
     void this.#preview.flushPendingDiscards();
+  }
+
+  // A new visit to the same anchor must not inherit a pending claim.
+  #endVisit() {
+    this.#cancelIdle?.();
+    this.#cancelIdle = undefined;
+    this.#visitEpoch++;
+    this.#cancelFollowUp();
   }
 
   #armIdle(now: number) {
@@ -751,17 +550,13 @@ export class ProactiveProposalsService
   }
 
   #signal(extra?: AbortSignal) {
-    return AbortSignal.any([
-      this.#fence.signal,
-      clockTimeoutSignal(
-        this.#clock,
-        this.#deps.requestTimeoutMs ?? REQUEST_TIMEOUT_MS
-      ),
-      ...(extra ? [extra] : []),
-    ]);
+    return this.#fence.requestSignal(
+      this.#clock,
+      this.#deps.requestTimeoutMs ?? REQUEST_TIMEOUT_MS,
+      extra
+    );
   }
 
-  /** Whether `key` may go now; when it may, it is marked as gone. */
   #takeCooldown(map: Map<string, number>, key: string, ms: number, now: number) {
     const last = map.get(key);
     if (last !== undefined && now - last < ms) return false;
@@ -780,7 +575,10 @@ export class ProactiveProposalsService
     const deviceId = this.#deps.deviceId(workspaceId);
     if (!deviceId) return drop("no_device");
     const { anchor } = breakpoint;
+    const context = this.#deps.companionContextEnabled ?? true;
+    if (context) this.#history.visit(anchor, this.#clock.now());
     const epoch = this.#fence.epoch;
+    const visitEpoch = this.#visitEpoch;
     const now = this.#clock.now();
     const base = {
       workspace_id: workspaceId,
@@ -790,9 +588,7 @@ export class ProactiveProposalsService
       auth_epoch: epoch,
       client_ts: now,
     };
-    // A ready draft is claimed only at its root or a ticket edge: a shared Notion or Drive document claims nothing.
-    // And only while the anchor is in front (a pause on it): an R draft is never shown after the person left it, so a
-    // breakpoint of leaving claims nothing.
+    // Claim only on an idle pause at a root or ticket, never on departure or at a shared document.
     if (
       !anchor.documentEdge &&
       breakpoint.kind === "idle_pause" &&
@@ -818,8 +614,31 @@ export class ProactiveProposalsService
       )
     )
       return drop("cooldown");
+    let docs: LocalDoc[] = [];
+    if (context && this.#docs) {
+      const stop = new AbortController();
+      const signal = AbortSignal.any([
+        this.#fence.signal,
+        breakpointAbort.signal,
+        stop.signal,
+      ]);
+      docs = await withDeadline(this.#clock, 200, this.#docs(signal), [], () =>
+        stop.abort()
+      );
+      if (!this.#fence.isCurrent(epoch) || !this.#enabled()) return drop("stale_epoch");
+      if (breakpointAbort.signal.aborted || this.#privacy) return drop("privacy");
+    }
+    const companions = context
+      ? this.#history.recent(anchor.key, this.#clock.now())
+      : [];
     const answer = await this.#deps.api.anchorTrigger(
-      { ...base, breakpoint_kind: breakpoint.kind, client_ts: this.#clock.now() },
+      {
+        ...base,
+        breakpoint_kind: breakpoint.kind,
+        client_ts: this.#clock.now(),
+        ...(companions.length ? { companion_anchors: companions } : {}),
+        ...(docs.length ? { local_docs: docs } : {}),
+      },
       this.#signal(breakpointAbort.signal)
     );
     if (!this.#fence.isCurrent(epoch)) return drop("stale_epoch");
@@ -832,13 +651,113 @@ export class ProactiveProposalsService
       this.#serverIneligible = true;
       return drop("ineligible");
     }
+    if (
+      breakpoint.kind === "idle_pause" &&
+      answer.value.ok &&
+      answer.value.skippedReason === null &&
+      !answer.value.proposal &&
+      answer.value.lane === "R" &&
+      !anchor.documentEdge &&
+      this.#visitEpoch === visitEpoch &&
+      this.#presence.inFront(anchor.key)
+    ) {
+      this.#scheduleSameVisitClaim(
+        anchor,
+        workspaceId,
+        deviceId,
+        epoch,
+        visitEpoch,
+        breakpointAbort
+      );
+      return;
+    }
     if (!answer.value.ok || !answer.value.proposal) return drop("skipped");
     this.#receive(answer.value.proposal, anchor, epoch);
   }
 
-  // -- Proposal rows -------------------------------------------------------------------------
+  #cancelFollowUp() {
+    const seq = this.#followUp;
+    if (!seq) return;
+    this.#followUp = undefined;
+    seq.cancel?.();
+    seq.abort.abort();
+  }
 
-  /** A proposal arrived for `anchor`: checked again now, then shown as the arbiter allows. */
+  #hasShownAnchor(anchorKey: string) {
+    for (const shown of this.#shown.values())
+      if (shown.anchorKey === anchorKey) return true;
+    return false;
+  }
+
+  // Stop on a visit change, even if the next visit has the same anchor key.
+  #scheduleSameVisitClaim(
+    anchor: StrongAnchor,
+    workspaceId: string,
+    deviceId: string,
+    epoch: number,
+    visitEpoch: number,
+    breakpointAbort: AbortController
+  ) {
+    this.#cancelFollowUp();
+    const seq = {
+      anchorKey: anchor.key,
+      abort: new AbortController(),
+      cancel: undefined as (() => void) | undefined,
+    };
+    this.#followUp = seq;
+    const stop = () => {
+      if (this.#followUp === seq) this.#cancelFollowUp();
+    };
+    const stillValid = () =>
+      this.#followUp === seq &&
+      this.#visitEpoch === visitEpoch &&
+      this.#fence.isCurrent(epoch) &&
+      this.#enabled() &&
+      !this.#privacy &&
+      !breakpointAbort.signal.aborted &&
+      !seq.abort.signal.aborted &&
+      this.#presence.inFront(anchor.key) &&
+      !this.#hasShownAnchor(anchor.key);
+    const step = (attempt: number) => {
+      if (!stillValid() || attempt >= SAME_VISIT_CLAIM_BACKOFF_MS.length) return stop();
+      seq.cancel = this.#clock.setTimer(SAME_VISIT_CLAIM_BACKOFF_MS[attempt]!, () => {
+        seq.cancel = undefined;
+        void run(attempt);
+      });
+    };
+    const run = async (attempt: number) => {
+      if (!stillValid()) return stop();
+      if (this.#deps.arbiter.requestProposalFloat() === "suppressed")
+        return step(attempt + 1);
+      const claimed = await this.#deps.api.claim(
+        {
+          workspace_id: workspaceId,
+          anchor_type: anchor.type,
+          anchor_key: anchor.key,
+          device_id: deviceId,
+          auth_epoch: epoch,
+          client_ts: this.#clock.now(),
+        },
+        this.#signal(AbortSignal.any([breakpointAbort.signal, seq.abort.signal]))
+      );
+      if (!stillValid()) return stop();
+      if (!claimed.ok) return claimed.retryable ? step(attempt + 1) : stop();
+      if (claimed.value.ok && claimed.value.proposal) {
+        stop();
+        this.#receive(claimed.value.proposal, anchor, epoch);
+        return;
+      }
+      if (claimed.value.skippedReason === "not_eligible") this.#serverIneligible = true;
+      if (
+        claimed.value.skippedReason === "abstain" ||
+        (claimed.value.ok && claimed.value.skippedReason === null)
+      )
+        step(attempt + 1);
+      else stop();
+    };
+    step(0);
+  }
+
   #receive(proposal: ProposalWire, anchor: StrongAnchor, epoch: number) {
     const drop = this.#deps.onDrop ?? (() => undefined);
     if (!this.#fence.isCurrent(epoch) || !this.#enabled()) return drop("stale_epoch");
@@ -896,6 +815,7 @@ export class ProactiveProposalsService
       cancelExpiry: () => undefined,
     };
     this.#shown.set(proposal.key, shown);
+    if (this.#followUp?.anchorKey === anchor.key) this.#cancelFollowUp();
     // Only the row leaves when its time is up: no dismiss or discard is sent.
     this.#holdFor(
       shown,
@@ -912,7 +832,6 @@ export class ProactiveProposalsService
     this.#publishSlot();
   }
 
-  /** A row's words, in the app's language: by its source, lane and state (the server sends only its title). */
   #worded(item: ProactiveProposalFloatItem): ProactiveProposalFloatItem {
     const labels = (this.#deps.labels ?? (() => proposalLabels("en")))();
     return {
@@ -928,10 +847,6 @@ export class ProactiveProposalsService
     };
   }
 
-  /**
-   * How long the row stays while no one holds it (`autoDismissMs`, counted by the card host), or until Main takes it
-   * (undefined). Main ends it itself only well after, for a card host that stopped answering.
-   */
   #holdFor(shown: ShownProposal, ms: number | undefined) {
     shown.cancelExpiry();
     const { autoDismissMs: _was, ...item } = shown.item;
@@ -943,7 +858,6 @@ export class ProactiveProposalsService
     this.#backstop(shown, ms);
   }
 
-  /** Main's own end of a row, `ms` from now plus the grace: only for a card host that stopped answering. */
   #backstop(shown: ShownProposal, ms: number) {
     shown.cancelExpiry();
     shown.cancelExpiry = this.#clock.setTimer(
@@ -955,12 +869,6 @@ export class ProactiveProposalsService
     );
   }
 
-  /**
-   * The card host holds rows under the pointer (`proposalsHeld`, when the hold starts and every 5 seconds of it): each
-   * row it names, still up here and with a time, keeps Main's own end `remainingMs` (what it has left once let go)
-   * plus the grace from now. What the host counts (`autoDismissMs`) is never written again for it; a host that stopped
-   * answering holds nothing, and its rows end with the grace after their time.
-   */
   proposalsHeld(event: {
     items: readonly {
       itemId: string;
@@ -982,7 +890,6 @@ export class ProactiveProposalsService
     }
   }
 
-  /** The card host's time for a row ran out and it took the row down: it is gone here too. */
   proposalClosed(event: { itemId: string; mailKey?: string | undefined }) {
     const shown = [...this.#shown.values()].find(
       (entry) => entry.item.id === event.itemId
@@ -1008,37 +915,33 @@ export class ProactiveProposalsService
     this.#publishSlot();
   }
 
-  /** The rows are down: the next ones go beside the focused window, and no move waits. */
   #unplace() {
     this.#placement = undefined;
     this.#cancelMove?.();
     this.#cancelMove = undefined;
   }
 
-  /** The card host went away with the rows: they are not up any more (a later proposal shows anew). */
   proposalOverlayLost() {
     this.#unplace();
-    for (const shown of this.#shown.values()) shown.cancelExpiry();
-    this.#shown.clear();
+    this.#dropRows();
     this.#lastSlot = undefined;
     this.#deps.arbiter.setProposalFloatVisible(false);
   }
 
-  /** Every row leaves now (preempted, or a new epoch). */
-  #clearProposals() {
+  #dropRows() {
     for (const shown of this.#shown.values()) shown.cancelExpiry();
     this.#shown.clear();
+  }
+
+  #clearProposals() {
+    this.#dropRows();
     this.#publishSlot();
   }
 
   #lastSlot: string | undefined;
-  /** The window the rows were last written beside, while they are up. */
   #placement: { anchorRect: FileCardRect; targetWindowNumber: number } | undefined;
-  /** A move of the rows to the window the focus went to, waiting for the focus to settle there. */
   #cancelMove: (() => void) | undefined;
 
-  /** Writes the rows (and a discard's undo) beside the focused window, or takes them down. */
-  /** Takes the whole block down (rows and undo), when anything of it is up. */
   #hideOverlay({ immediate = false }: { immediate?: boolean } = {}) {
     this.#unplace();
     this.#deps.arbiter.setProposalFloatVisible(false);
@@ -1084,7 +987,6 @@ export class ProactiveProposalsService
     this.#deps.overlay.setProposalOverlay(overlay);
   }
 
-  /** The card host reports the reader's action on a row (`proposalAction`). */
   async onProposalAction(action: ProposalActionEvent): Promise<void> {
     const workspaceId = this.#identity.workspaceId;
     if (!workspaceId || !this.#identity.sessionId) return;
@@ -1157,11 +1059,6 @@ export class ProactiveProposalsService
     }
   }
 
-  /** Changes how a shown proposal reads (its Apply's state) and writes the slot. */
-  /**
-   * Changes how a shown proposal reads (its Apply's state) and how long it then stays while no one holds it
-   * (`holdMs`; none: until Main takes it), and writes the rows.
-   */
   #setState(
     mailKey: string,
     next:
@@ -1178,21 +1075,10 @@ export class ProactiveProposalsService
     this.#publishSlot();
   }
 
-  // -- The provider -------------------------------------------------------------------------
+  readonly previewDraft: PreviewCommands["previewDraft"] = (input) =>
+    this.#preview.previewDraft(input);
 
-  /** Reads the draft into the memory-only preview (whose window the manager opens). */
-  previewDraft(input: { workspaceId: string; draftId: string; draftRev?: number }) {
-    return this.#preview.previewDraft(input);
-  }
-
-  async saveDraftLocal(input: {
-    workspaceId: string;
-    draftId: string;
-    draftRev: number;
-    suggestedFileName: string;
-    burnAfterSave: boolean;
-  }) {
-    // Saved and burned, the manager ends that draft's preview (if it is still the one shown); its proposal leaves.
+  async saveDraftLocal(input: Parameters<PreviewCommands["saveDraftLocal"]>[0]) {
     const saved = await this.#preview.saveDraftLocal(input);
     if (saved.ok && input.burnAfterSave && saved.errorCode === undefined) {
       for (const shown of this.#shown.values())
@@ -1201,50 +1087,23 @@ export class ProactiveProposalsService
     return saved;
   }
 
-  /**
-   * Discard: the manager ends that draft's preview now, before the server answers (offline too; the discard is sent
-   * again later), and the 10-second undo stays in the rows alone. Nothing closes when the answer comes.
-   */
-  discardDraft(input: { workspaceId: string; draftId: string; draftRev: number }) {
-    return this.#preview.discardDraft(input);
-  }
+  readonly discardDraft: PreviewCommands["discardDraft"] = (input) =>
+    this.#preview.discardDraft(input);
+  readonly undoDiscardDraft: PreviewCommands["undoDiscardDraft"] = (input) =>
+    this.#preview.undoDiscardDraft(input);
+  readonly openExternalSource: PreviewCommands["openExternalSource"] = (input) =>
+    this.#preview.openExternalSource(input);
 
-  undoDiscardDraft(input: {
-    workspaceId: string;
-    draftId: string;
-    rowGeneration: number;
-  }) {
-    return this.#preview.undoDiscardDraft(input);
-  }
-
-  /** The preview window closed: without Apply, the draft is discarded (with its undo). */
   previewWindowClosed() {
     void this.#preview.closeWithoutApply();
   }
 
-  /** The preview window's Apply: once the Task is made, Comma's main window opens on it. */
   applyProposal(input: ApplyInput & { target: ProactiveApplyTarget }) {
     return this.#apply(input, "window").then((answer) =>
-      answer.ok
-        ? {
-            ok: true,
-            taskId: answer.taskId,
-            conversationId: answer.conversationId,
-            recovered: answer.recovered,
-          }
-        : { ok: false, errorCode: answer.errorCode }
+      answer.ok ? answer : { ok: false, errorCode: answer.errorCode }
     );
   }
 
-  /**
-   * Makes the Task. Its row, if one is up, shows it: applying, then failed (why), or made: from a row, the row says so
-   * with Open for a moment; from the preview window, the row leaves and Comma's main window opens on the Task.
-   *
-   * A failure says whether this request certainly made no Task (`refused`): a check here refused it, or the API call
-   * says it had no effect (`noEffect`, decided where the request is sent). It says nothing of earlier requests: the
-   * draft's Task may already exist. Any other failure, an epoch that moved while it was under way included, may have
-   * made the Task.
-   */
   async #apply(input: ApplyInput, from: "row" | "window"): Promise<ApplyAnswer> {
     if (!this.#isCurrentWorkspace(input.workspaceId))
       return { ok: false, errorCode: "stale_workspace", refused: true };
@@ -1352,12 +1211,7 @@ export class ProactiveProposalsService
     };
   }
 
-  async dismissProposal(input: {
-    workspaceId: string;
-    mailKey: string;
-    intentEpoch: string;
-    draftId?: string | undefined;
-  }) {
+  async dismissProposal(input: Parameters<ProactiveApi["dismiss"]>[0]) {
     if (!this.#isCurrentWorkspace(input.workspaceId)) return { ok: false };
     // Its row leaves at once, whatever the server answers.
     this.#remove(input.mailKey);
@@ -1367,7 +1221,6 @@ export class ProactiveProposalsService
     return { ok: result.ok && this.#fence.isCurrent(epoch) };
   }
 
-  /** The owner's active drafts (handles, no text): to open one whose row left. */
   async listDrafts(input: { workspaceId: string }) {
     if (!this.#isCurrentWorkspace(input.workspaceId))
       return { ok: false, drafts: [], errorCode: "stale_workspace" };
@@ -1383,28 +1236,9 @@ export class ProactiveProposalsService
       : { ok: false, drafts: [], errorCode: result.errorCode };
   }
 
-  /**
-   * Makes a draft's Task on this computer with the confirmation the local run domain just recorded. A failure keeps its
-   * code only when this request certainly made no Task (an earlier one may have); otherwise it is `outcome_unknown`
-   * (this request may have made the Task, and the station then starts it). One that threw may have been sent too.
-   */
-  #launchHere(launch: LocalRunLaunch): Promise<LocalRunAnswer> {
+  #launchHere({ draft, ...station }: LocalRunLaunch): Promise<LocalRunAnswer> {
     return this.#apply(
-      {
-        workspaceId: launch.draft.workspaceId,
-        mailKey: launch.draft.mailKey,
-        lane: "R",
-        draftId: launch.draft.draftId,
-        draftRev: launch.draft.draftRev,
-        intentEpoch: launch.draft.intentEpoch,
-        target: {
-          kind: "station",
-          deviceId: launch.deviceId,
-          runtime: launch.runtime,
-          targetDir: launch.targetDir,
-          actionGeneration: launch.actionGeneration,
-        },
-      },
+      { ...draft, lane: "R", target: { ...station, kind: "station" } },
       "window"
     ).then(
       (answer) =>
@@ -1418,48 +1252,21 @@ export class ProactiveProposalsService
     );
   }
 
-  refreshLocalRun(input: LocalRunOrigin) {
-    return this.#localRun.refreshLocalRun(input);
-  }
-
-  setLocalCliPreference(
-    input: LocalRunOrigin & {
-      runtime: LocalCliRuntime;
-      enabled: boolean;
-      revision?: number | undefined;
-    }
-  ) {
-    return this.#localRun.setLocalCliPreference(input);
-  }
-
-  pickTargetDirectory(input: LocalRunOrigin) {
-    return this.#localRun.pickTargetDirectory(input);
-  }
-
-  saveLocalCliChoice(
-    input: LocalRunOrigin & {
-      runtime: LocalCliRuntime;
-      targetDir: string;
-      revision: number;
-    }
-  ) {
-    return this.#localRun.saveLocalCliChoice(input);
-  }
-
-  clearLocalCliChoice(input: LocalRunOrigin) {
-    return this.#localRun.clearLocalCliChoice(input);
-  }
-
-  runOnThisMac(input: LocalRunRun) {
-    return this.#localRun.runOnThisMac(input);
-  }
+  readonly refreshLocalRun: LocalCommands["refreshLocalRun"] = (input) =>
+    this.#localRun.refreshLocalRun(input);
+  readonly setLocalCliPreference: LocalCommands["setLocalCliPreference"] = (input) =>
+    this.#localRun.setLocalCliPreference(input);
+  readonly pickTargetDirectory: LocalCommands["pickTargetDirectory"] = (input) =>
+    this.#localRun.pickTargetDirectory(input);
+  readonly saveLocalCliChoice: LocalCommands["saveLocalCliChoice"] = (input) =>
+    this.#localRun.saveLocalCliChoice(input);
+  readonly clearLocalCliChoice: LocalCommands["clearLocalCliChoice"] = (input) =>
+    this.#localRun.clearLocalCliChoice(input);
+  readonly runOnThisMac: LocalCommands["runOnThisMac"] = (input) =>
+    this.#localRun.runOnThisMac(input);
 
   async localRun(): Promise<ProactiveLocalRunState> {
     return this.#localRun.state();
-  }
-
-  openExternalSource(input: { url: string }) {
-    return this.#preview.openExternalSource(input);
   }
 
   async activePreview(): Promise<ProactiveDraftPreviewState> {

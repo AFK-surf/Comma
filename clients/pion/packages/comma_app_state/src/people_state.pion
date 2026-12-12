@@ -7,7 +7,7 @@
 
 ///|
 /// Where a Task together being written stands: being written, being started, or refused (the words said).
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum TogetherStage {
   TogetherEditing
   TogetherStarting
@@ -17,7 +17,7 @@ pub enum TogetherStage {
 ///|
 /// A Task together being written: the People it is with (User ids), the addresses invited, its key, where it stands,
 /// and whether the address dialog is open (`inviting`; opened first when it was opened to invite by email).
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct TogetherDraft {
   pub with : Array[String]
   pub emails : Array[String]
@@ -28,7 +28,7 @@ pub struct TogetherDraft {
 
 ///|
 /// What People's Task together asks of the model.
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum PeopleAct {
   // Opened with these People (none: by email, the address asked first when `by_email`).
   TogetherOpen(Array[String], Bool)

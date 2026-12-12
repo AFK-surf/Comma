@@ -23,7 +23,10 @@ defmodule BillingCore.FeeControl.ServerTest do
         Server.check(attrs("slow", held_query(owner)), server: server)
       end)
 
-    assert_receive {:query_held, worker}
+    worker =
+      SystemsRuntime.Proc.receive do
+        {:query_held, worker} -> worker
+      end
 
     try do
       assert {:ok, %{cache_hit: true, query_performed: false}} =
@@ -55,7 +58,10 @@ defmodule BillingCore.FeeControl.ServerTest do
         Server.check(%{refresh | query_fun: held_query(owner)}, server: server)
       end)
 
-    assert_receive {:query_held, worker}
+    worker =
+      SystemsRuntime.Proc.receive do
+        {:query_held, worker} -> worker
+      end
 
     try do
       assert {:ok, %{balance_snapshot: 0}} =
@@ -94,7 +100,11 @@ defmodule BillingCore.FeeControl.ServerTest do
         end
       end)
 
-    assert_receive {:query_held, worker}
+    worker =
+      SystemsRuntime.Proc.receive do
+        {:query_held, worker} -> worker
+      end
+
     monitor = SystemsRuntime.Proc.monitor(worker)
 
     assert SystemsRuntime.Task.await(caller, :infinity) in [
@@ -102,7 +112,9 @@ defmodule BillingCore.FeeControl.ServerTest do
              {:error, :fee_control_check_timeout}
            ]
 
-    assert_receive {:DOWN, ^monitor, :process, ^worker, _}
+    SystemsRuntime.Proc.receive do
+      {:DOWN, ^monitor, :process, ^worker, _} -> :ok
+    end
 
     assert {:ok, _} =
              Server.check(attrs("other", fn -> %{balance_snapshot: 100} end), server: server)

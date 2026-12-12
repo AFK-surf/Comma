@@ -17,7 +17,7 @@ pub fn task_status_targets(state : TaskState) -> Array[(TaskState, String)] {
 /// A choice of what a Task runs on next (taskRunOptions.ts TaskRunOption): its key, its model's name ("" the place's
 /// default), the place it stands under (`salix` Comma's cloud, else a device's station named), the model's maker, and
 /// what is sent.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct TaskRunOption {
   pub id : String
   pub model : String

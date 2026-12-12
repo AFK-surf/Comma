@@ -56,6 +56,8 @@ defmodule CommaWeb.ProactiveImage do
 
     payload = %{"outputLanguage" => locale, "title" => read["title"], "messages" => msgs}
 
+    payload = CommaWeb.ProactiveLocalDocs.attach(payload, read)
+
     with true <- byte_size(Jason.encode!(payload)) <= 48_000 || {:error, :image_invalid_format},
          {:ok, _} <- live_cfg.(),
          {:ok, raw} <- ports.image_brief.(payload, max_tokens: 1_024, tools: []),

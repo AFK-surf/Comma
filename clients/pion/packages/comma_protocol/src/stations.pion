@@ -99,7 +99,7 @@ pub fn decode_station_credential(v : json::Json, path : String) -> Result[Statio
 
 /// A profile a new Task can run on (`GET /overview`'s `profiles`, `StationProfile`): its runtimes, its default model,
 /// the models it offers and each one's efforts.
-#derive(Eq, Debug)
+#derive(Eq)
 pub struct StationProfile {
   pub id : String
   pub name : String

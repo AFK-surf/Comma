@@ -9,7 +9,7 @@ import "signals"
 ///|
 /// The app's tabs in the bar's order (AppTab): Home, Inbox and People in slots of their own; Apps, Drive, Plugins and
 /// Settings as rows of the menu the last slot grows into (`inMenu`).
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum Tab {
   Home
   Inbox
@@ -57,7 +57,7 @@ pub fn Tab::id(self : Tab) -> String {
 
 ///|
 /// A page Settings pushes onto its stack (SettingsRoute).
-#derive(Eq, Debug)
+#derive(Eq)
 pub enum SettingsPage {
   Profile
   Workspaces

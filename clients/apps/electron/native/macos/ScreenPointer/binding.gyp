@@ -1,0 +1,1 @@
+{"targets":[{"target_name":"comma_screen_pointer","sources":["src/screen_pointer.mm"],"defines":["NAPI_VERSION=8"],"xcode_settings":{"CLANG_CXX_LANGUAGE_STANDARD":"c++20","CLANG_ENABLE_OBJC_ARC":"YES","MACOSX_DEPLOYMENT_TARGET":"13.0"},"libraries":["-framework Foundation","-framework AppKit","-framework ApplicationServices","-framework CoreGraphics","-framework ImageIO"]}]}

@@ -383,12 +383,6 @@ model {
     link ../../../clients/packages/recommendation-contract/src/index.ts 'Client SSOT'
   }
 
-  impl_recommendation_media = code_module 'Electron Recommendation Media Loader' {
-    description '生成式 native capability；Main 仅接收 credential-free HTTPS，经 public DNS pin、redirect 重验、deadline、尺寸/格式检查后解码重编码为 bounded PNG；Web 只显示 text/action fallback'
-    technology 'recommendationMedia.load leaf + Electron Main'
-    link ../../../clients/apps/electron/src/main/modules/recommendation-media/index.ts 'Main owner'
-  }
-
   product_user .maps_to impl_product_users '产品身份落点'
   comma_workspace_product .maps_to impl_comma_workspace 'Comma scope 落点'
   bft_organization_product .maps_to impl_bft_scope 'Organization record'
@@ -420,7 +414,6 @@ model {
   product_recommendation .maps_to impl_recommendation_profile 'member-scoped product projection SSOT'
   product_recommendation .maps_to impl_recommendation_runtime '有界 source facts → 受限 renderer'
   product_recommendation .maps_to impl_recommendation_contract '严格版本化 snapshot/template schema'
-  product_recommendation .maps_to impl_recommendation_media 'Electron-only progressive image enhancement；失败不改变 snapshot'
   product_recommendation_action .maps_to impl_recommendation_contract 'action kind 与字段由 schema 限定'
 
   extend comma_platform {

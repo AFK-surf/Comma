@@ -31,6 +31,19 @@ defmodule CommaWeb.RecommendationLarkMemberSource do
   @applink %{"feishu" => "https://applink.feishu.cn", "lark" => "https://applink.larksuite.com"}
 
   @doc false
+  def im_url(provider, "oc_" <> _ = id), do: chat_url(provider, id)
+
+  def im_url(provider, "om_" <> _ = id), do: "#{@applink[provider]}/client/message/open?id=#{id}"
+
+  def im_url(provider, "omt_" <> _ = id) do
+    domain = if provider == "feishu", do: "feishu.cn", else: "larksuite.com"
+    "https://www.#{domain}/messenger/thread/#{id}"
+  end
+
+  defp chat_url(provider, chat),
+    do: "#{@applink[provider]}/client/chat/open?openChatId=#{URI.encode_www_form(chat)}"
+
+  @doc false
   def clear_cache do
     if SystemsRuntime.ETS.whereis(@cache_table) != :undefined do
       SystemsRuntime.ETS.delete_all_objects(@cache_table)
@@ -190,9 +203,8 @@ defmodule CommaWeb.RecommendationLarkMemberSource do
                 %{
                   "source" => provider,
                   "text" => text(msg),
-                  "ts" => iso(msg["create_time"]),
-                  "permalink" =>
-                    "#{@applink[provider]}/client/chat/open?openChatId=#{URI.encode_www_form(chat)}",
+                  "ts" => message_time(msg["create_time"]),
+                  "permalink" => chat_url(provider, chat),
                   "channel" => names[chat]
                 }
                 |> Map.reject(fn {_k, v} -> v in [nil, ""] end)
@@ -331,9 +343,8 @@ defmodule CommaWeb.RecommendationLarkMemberSource do
       [
         %{
           "text" => text,
-          "permalink" =>
-            "#{@applink[provider]}/client/chat/open?openChatId=#{URI.encode_www_form(chat)}",
-          "messageTimestamp" => iso(message["create_time"]),
+          "permalink" => chat_url(provider, chat),
+          "messageTimestamp" => message_time(message["create_time"]),
           "memberRelation" => relation,
           "chat" => chat_name,
           "sender" => sender
@@ -490,10 +501,13 @@ defmodule CommaWeb.RecommendationLarkMemberSource do
 
   defp timestamp(_value), do: 0
 
-  defp iso(ms) do
-    case timestamp(ms) do
-      0 -> nil
-      value -> value |> DateTime.from_unix!(:millisecond) |> DateTime.to_iso8601()
+  @doc false
+  def message_time(ms) do
+    with value when value > 0 <- timestamp(ms),
+         {:ok, time} <- DateTime.from_unix(value, :millisecond) do
+      DateTime.to_iso8601(time)
+    else
+      _ -> nil
     end
   end
 

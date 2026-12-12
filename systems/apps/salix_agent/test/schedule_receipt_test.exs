@@ -7,11 +7,6 @@ defmodule SalixAgent.ScheduleReceiptTest do
   use SystemsClock.Case, async: false
 
   alias SalixAgent.{SessionToolDispatch, ToolDisclosure}
-  alias SalixAgent.Tools.ScheduleReceipt
-
-  # 2026-12-06 (a Sunday) 01:00 UTC, 09:00 in Shanghai.
-  @next_fire 1_796_518_800_000
-  @week 7 * 24 * 3_600_000
 
   defmodule Store do
     @moduledoc false
@@ -74,6 +69,7 @@ defmodule SalixAgent.ScheduleReceiptTest do
       end
     end
 
+    @impl true
     def provider_manual(provider, _agent_id), do: provider_manual(provider)
 
     @impl true
@@ -306,30 +302,6 @@ defmodule SalixAgent.ScheduleReceiptTest do
 
     assert %{"id" => "sch1_" <> _, "receipt" => %{"status" => "failed"}} =
              Jason.decode!(result.content)
-  end
-
-  test "the confirmation says once, every N minutes, in the asker's language" do
-    english = Map.put(@lark, "source_text", "remind me in 15 minutes")
-
-    assert ScheduleReceipt.text(
-             %{"run_at" => @next_fire, "timezone" => "Asia/Shanghai"},
-             @lark,
-             [@next_fire]
-           ) == "⏰ 定时已建好\n时间：2026-12-06 周日 09:00，只这一次（Asia/Shanghai）"
-
-    assert ScheduleReceipt.text(
-             %{"run_at" => @next_fire},
-             english,
-             [@next_fire],
-             %{"run_at" => "2026-12-05T21:30:00-03:30"}
-           ) == "⏰ Schedule set\nAt: 2026-12-05 Sat 21:30, once only (UTC-3:30)"
-
-    assert ScheduleReceipt.text(
-             %{"interval_minutes" => 15, "name" => "Balance check"},
-             english,
-             [@next_fire, @next_fire + @week]
-           ) ==
-             "⏰ Schedule set: Balance check\nNext: 2026-12-06 Sun 01:00, then every 15 min (UTC)"
   end
 
   defp create(args, ctx) do

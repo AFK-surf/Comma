@@ -128,7 +128,6 @@ WORKDIR /src
 RUN corepack enable
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml .npmrc ./
 COPY patches ./patches
-COPY website/package.json website/package.json
 COPY observability/grafana/package.json observability/grafana/package.json
 COPY clients ./clients
 RUN pnpm install --frozen-lockfile --ignore-scripts --filter "@comma/bft..."
